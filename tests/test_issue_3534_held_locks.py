@@ -68,6 +68,11 @@ def _read_directly(path):
             file.read(100)
 
 
+def _left_behind(before):
+    """Records added since ``before``: other tests in this process may still hold stores, or let them go now."""
+    return [locks for locks in bootstrap._store_locks if not any(locks is other for other in before)]
+
+
 def _open(path):
     store = MessageStore(path)
     store.hold_locks()
@@ -393,6 +398,7 @@ def _at_lock(monkeypatch, action):
 @pytest.mark.parametrize("moment", [1, 2, 3, 4])
 def test_an_interrupt_leaves_nothing_behind(tmp_path, monkeypatch, moment):
     """Ctrl+C before or after one of the two locks is set: the close cleans up as always."""
+    before = list(bootstrap._store_locks)
     path = tmp_path / "lcm.db"
     store = MessageStore(path)
 
@@ -405,7 +411,7 @@ def test_an_interrupt_leaves_nothing_behind(tmp_path, monkeypatch, moment):
         store.hold_locks()
     monkeypatch.undo()
     store.close()
-    assert bootstrap._store_locks == []
+    assert _left_behind(before) == []
     assert _free(path) == BOTH
 
 
@@ -467,6 +473,7 @@ def test_not_outside_wal_mode(tmp_path):
 
 @pytest.mark.parametrize("state", ["no fcntl", "not supported", "in memory"])
 def test_without_such_locks_the_store_works_as_before(tmp_path, monkeypatch, state):
+    before = list(bootstrap._store_locks)
     if state == "no fcntl":
         monkeypatch.setattr(bootstrap, "fcntl", None)
     elif state == "not supported":
@@ -478,7 +485,7 @@ def test_without_such_locks_the_store_works_as_before(tmp_path, monkeypatch, sta
     assert not store._file_locks
     assert _append(store, "hello") == 1
     store.close()
-    assert bootstrap._store_locks == []
+    assert _left_behind(before) == []
 
 
 class TestFork:
@@ -648,11 +655,36 @@ def test_the_check_logs_nothing_for_other_files(tmp_path, caplog):
     store.close()
 
 
+def test_a_second_copy_of_the_plugin_adds_no_second_hook(tmp_path, monkeypatch):
+    import importlib
+    from pathlib import Path
+
+    from tests.recorder_replay import load_plugin, unload_plugin
+
+    _open(tmp_path / "first.db").close()  # this copy's hook is in place
+    def refuse(hook):
+        raise AssertionError("a second audit hook")
+
+    monkeypatch.setattr(bootstrap.sys, "addaudithook", refuse)
+    copy = load_plugin(Path(bootstrap.__file__).parent, prefix="lcm_second_copy")
+    try:
+        store = importlib.import_module(copy.__name__ + ".store").MessageStore(tmp_path / "lcm.db")
+        store.hold_locks()
+        assert len(store._file_locks) == 2  # its locks, with the one hook of the process
+        _replace_under(store, str(tmp_path / "lcm.db"), "a backup")
+        sqlite3.connect(tmp_path / "lcm.db").close()  # an opening of the replaced store lets go of the copy's locks
+        assert not any(store._file_locks is locks for locks in sys.modules[copy.__name__ + ".db_bootstrap"]._store_locks)
+        store.close()
+    finally:
+        unload_plugin(copy)
+
+
 def test_no_locks_without_the_check_for_a_replaced_store(tmp_path, monkeypatch):
     def refuse(hook):
         raise ValueError("no more hooks")
 
     monkeypatch.setattr(bootstrap, "_watching_for_replaced_stores", False)
+    monkeypatch.delattr(sqlite3, "_lcm_x_store_checks", raising=False)
     monkeypatch.setattr(bootstrap.sys, "addaudithook", refuse)
     path = tmp_path / "lcm.db"
     store = MessageStore(path)

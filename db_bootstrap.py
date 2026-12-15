@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -385,12 +386,32 @@ _watching_for_replaced_stores = False
 
 
 def _watch_for_replaced_stores() -> None:
-    """Once per process, with the first locks: every SQLite opening asks ``_let_go_of_a_replaced_store`` first."""
+    """With the first locks: every SQLite opening asks ``_let_go_of_a_replaced_store`` first.
+
+    One audit hook for the whole process, kept on the ``sqlite3`` module, also when this module is loaded again under
+    another name (a plugin loaded twice): a hook cannot be removed, and each one costs every audited call, ``id()``
+    among them. If the hook cannot be added, the store gets no locks.
+    """
     global _watching_for_replaced_stores
-    if not _watching_for_replaced_stores:
-        # Cannot be removed; it does nothing while no store is held. If it cannot be added, the store gets no locks.
-        sys.addaudithook(_let_go_of_a_replaced_store)
-        _watching_for_replaced_stores = True
+    if _watching_for_replaced_stores:
+        return
+    checks = getattr(sqlite3, "_lcm_x_store_checks", None)
+    if checks is None:
+        checks = []
+
+        def watch(event: str, args: tuple, checks: list = checks) -> None:
+            if event == "sqlite3.connect":
+                for check in list(checks):
+                    function = check()
+                    if function is not None:
+                        function(event, args)
+
+        sys.addaudithook(watch)
+        sqlite3._lcm_x_store_checks = checks
+    checks[:] = [check for check in checks if check() is not None]
+    if not any(check() is _let_go_of_a_replaced_store for check in checks):
+        checks.append(weakref.ref(_let_go_of_a_replaced_store))
+    _watching_for_replaced_stores = True
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
