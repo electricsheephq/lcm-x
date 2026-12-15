@@ -10,7 +10,7 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 A patch release on v0.32.0, cut from main on `release/v0.32.1`. No schema change and no changed default; the rollback target is v0.32.0.
 
-- Fix: On SQLite versions with the WAL-reset fault (before 3.51.3), the plugin now copies its write-ahead log into the database only while it holds the write lock, so a commit at the same moment can no longer damage the store. Restart every Hermes process on the machine after the update, because one process without the fix can still cause the damage. Fixed SQLite versions work as before. Refs #1085.
+- Fix: On SQLite versions with the WAL-reset fault (before 3.51.3, other than 3.44.6 to 3.44.x and 3.50.7 to 3.50.x, which have SQLite's own fix), the plugin now copies its write-ahead log into the database only while it holds the write lock, so a commit at the same moment can no longer damage the store. Restart every Hermes process on the machine after the update, because one process without the fix can still cause the damage. Fixed SQLite versions work as before. Refs #1085.
 - Fix: Background summaries now see the text of messages with pictures and the start and end of large tool results.
 - Fix: a chat no longer stops compacting after you write a short text such as "continue" twice (#1555). It happened when
   LCM-X had kept the earlier copy in view after its summary: the next passes paid for a summary and then refused it with
@@ -20,7 +20,7 @@ A patch release on v0.32.0, cut from main on `release/v0.32.1`. No schema change
 - Fix: Messages that Hermes sends again with an id LCM-X already knows, and with the same text, are no
   longer stored a second time. This happened after a broken-off turn, after a restart and in chats with
   a Hermes task list, and the copies then came up twice in search. LCM-X's own summary block is no
-  longer stored as if the user had typed it. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set. If a finished compaction never reaches
+  longer stored as if the user had typed it. The check for known ids works with `LCM_HOST_MESSAGE_UID=shadow`, the default, not with `on` or `off`. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set. If a finished compaction never reaches
   Hermes (the process ends first), old messages can stay out of the model's sight for longer than before,
   until the next summary is saved; they stay in the store.
 - Fix: Large searches now return results when full-text search falls back to matching words, and report how many words were skipped.
@@ -88,7 +88,7 @@ A patch release on v0.32.0, cut from main on `release/v0.32.1`. No schema change
 - Fix: With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` (off by default), a `lcm_retrieve` search through `lcm_recent` could return no sources once the day's summary was ready. Such a search now answers with the single summaries, as it does while no day, week or month summary exists. They can be opened with `lcm_expand`. Direct `lcm_recent` calls are unchanged (#3544).
 - Fix: a chat compacts again when the text behind its summary is stored behind the messages that follow it. LCM-X
   tied the first message of the chat to that late stored message, and every compaction ended without a summary
-  (#3548; @Alberto7131 sent a fix for the same fault in #3549).
+  (#3548; @Alberto7131 sent a fix for the same fault in #3549). With `LCM_HOST_MESSAGE_UID=shadow`, the default, some of these chats still stop compacting; `/new` helps there.
 - Fix: With Hermes 0.23.6 and newer, a message that Hermes joins behind its own
   task list is stored again. It was missing when a turn broke off after a
   compaction with an open task list and you wrote again.
