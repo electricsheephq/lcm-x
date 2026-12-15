@@ -674,10 +674,12 @@ Useful environment variables:
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
 | `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
-| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. |
-| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. |
+| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
+| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
+| `LCM_ROLLUP_WINDOWED_READ_ENABLED` | `false` | Reserved for windowed reads by the rollup builder. Has no effect yet. Example: `LCM_ROLLUP_WINDOWED_READ_ENABLED=false`. |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
@@ -701,6 +703,7 @@ Useful environment variables:
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `4` | Stage-1 prescreen breadth for two-stage KNN: `M = multiplier × k` lowest-Hamming-distance survivors are exact-rescored |
 | `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order. When the embedding privacy residual detector refuses a candidate snippet, no rerank request is sent to Voyage (query embedding may already have run). The rerank stage keeps the incoming order and reports `provenance.rerank` as `skipped: privacy-withheld candidate (N of M)` (N refused snippets in a window of M); any other embedding privacy-policy error (a refused query, a policy revision mismatch, a dispatch-time check) fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_RERANK_MODEL` | `rerank-2.5-lite` | Voyage reranker model used by `lcm_recall`; set `rerank-2.5` for the quality-oriented model |
+| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Reserved for rerunning full-text recall for exact queries after its time share expires. Has no effect yet. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
 | `LCM_RECALL_DELIVERY_ORDER` | `score` | Config field `recall_delivery_order`; `time` delivers the same selected hits oldest to newest by host observation time, then untimed hits and summaries in score order. Ties keep score order. Applies only to model-called hits delivery; session delivery and internal recall keep their existing order. Unknown values warn and use `score`. |
 | `LCM_RECALL_HIDE_COPIES` | `off` | Config field `recall_hide_copies`. Set `all` to group marked copies after fusion in agent-called `lcm_recall` with default delivery. Use `/lcm doctor dedupe mark` to populate markers. Grouping does not refill an arm's candidate slots. Unknown values use `off`. See [retrieval tools](retrieval-tools.md#grouping-marked-copies). |
 | `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, hits delivery reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
@@ -750,25 +753,34 @@ only on synthetic conversations with a stand-in model; its tighter retry has not
 
 Version `4` keeps the 2× output ceiling and records rules and requests as dated events with their stated scope,
 end and source message IDs. Version `5` adds terse wording, sender-origin guidance and leaf instructions to state
-a rule's end when the source states or implies one. Its date audit excludes today and dates within one day of the
-node's time window, so the log does not count every date without a source.
+a rule's end when the source states or implies one. The date audit reads only `YYYY-MM-DD` dates in a reply.
+Its unsourced-date count excludes today and dates within one day of the node's time window.
+
+For agents that read untrusted content, consider keeping prompt version `5` off.
+Version `5` lowers the chance that a summary reports text from tools, files or other agents as a
+person's instruction. It can still happen. Quoting label-like text and adding a per-call code to
+real labels are safeguards. A replay found no measured gain from the code over the version `5` rules
+alone. If the stamped text cannot be coded, the summariser gets the labels without the code.
+A leaf stored whole has no per-call code.
 
 Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the summariser is missing the current date.
 A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
-A tilde marks a stored save time when a plausible host time is unavailable. With stamps on, LCM-X prefixes
-body lines that match a message-label pattern with `> `, including the first line, and the patterns can miss some lookalikes.
-Keep prompt version `5` off for agents that read untrusted content such as web pages, email,
-or files from others until real message labels carry a per-call code.
+A tilde marks a stored save time when a plausible host time is unavailable. Each provider call marks real leaf
+labels with a fresh code. LCM-X also quotes body lines that match a label pattern with `> `, including the first line.
 A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest
-usable times are at least one minute apart, the stamp shows both. Version `5` marks it `USER(SENDER RECORDED)` only if the host recorded a sender for every covered user row.
-`USER(NO SENDER)` marks a line with incomplete or missing sender records. These tags describe sender metadata
-only. Identity and authentication require separate evidence. The tags appear when LCM-X finds sender evidence
-for the conversation and the call includes a tagged user line. Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display
-times in that zone. The default is UTC.
+usable times are at least one minute apart, the stamp shows both. Version `5` marks a user label
+`USER(SENDER RECORDED)` only if every covered user row has a recorded sender whose ID starts with a platform
+in `LCM_SUMMARY_SENDER_PLATFORMS` or `lcm.summary_sender_platforms` in config.yaml. The environment takes
+precedence. Enter a comma-separated list. Names are lowercased on load. Other tagged user lines use
+`USER(NO SENDER)`. The tags appear when LCM-X finds sender evidence for the conversation and the call
+includes a tagged user line. A recorded sender identifies the account the host named, and establishing
+who typed the line requires separate evidence.
+Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display times in that zone. The default is UTC.
 
 `LCM_SUMMARY_COVERAGE_LINE=true` adds a line to new leaf and condensed nodes. A condensed node derives the
 range from its children's stored messages. Enabling the setting leaves existing summaries as written until
 level-3 repair recomputes the coverage line of a node it repairs.
+A leaf stored whole preserves source lines that look like the generated coverage line.
 Rollups strip any exact coverage lines copied to the start of their output.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
@@ -938,6 +950,7 @@ to opt out; tune the four `LCM_ROLLUP_*` controls above if needed, and restart H
 are UTC calendar periods. Enabling the feature creates its tables lazily; a
 disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
+A failed rollup build logs a warning naming the period.
 
 A new leaf summary marks every day it covers stale, along with the containing
 weeks and months. A merge leaves those rollups ready. Background passes build

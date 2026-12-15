@@ -23,6 +23,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import SummaryCircuitBreaker
+from hermes_lcm.summary_outcome import SummaryOutcomeKind
 
 PAD = " alpha beta gamma delta" * 30
 ACCEPTED = "Earlier turns.\nExpand for details about: turns"
@@ -150,6 +151,58 @@ def test_t2_two_provider_failures_open_the_circuit(monkeypatch):
         "source text " * 80, source_tokens=200, token_budget=50, circuit_breaker=breaker)
     assert level == 3 and len(provider.calls) == 2
     assert not breaker.allows("")
+
+
+@pytest.mark.parametrize(("status", "kind", "error_class", "calls"), [
+    (404, SummaryOutcomeKind.CONFIG_ERROR, "config_error", 1),
+    (503, SummaryOutcomeKind.FAILURE, "provider_failure", 2),
+], ids=["config", "transient"])
+def test_t2_stamp_code_only_changes_error_logs(tmp_path, monkeypatch, caplog, status, kind, error_class, calls):
+    code = "3f9a2c"
+    monkeypatch.setattr(escalation, "secrets", SimpleNamespace(token_hex=lambda _size: code + "0" * 26))
+    classify = escalation.classify_summary_outcome
+    classifications = []
+
+    def observe_classification(attempt, facts):
+        outcome = classify(attempt, facts)
+        classifications.append((attempt.error, outcome.kind))
+        return outcome
+
+    monkeypatch.setattr(escalation, "classify_summary_outcome", observe_classification)
+
+    for stamps_on in (False, True):
+        caplog.clear()
+        classifications.clear()
+        sent = []
+        echo = f" · k={code}" if stamps_on else ""
+        # Both errors say "unknown model"; losing the 503 status would turn a transient failure into a config error.
+        error = RuntimeError(f"unknown model{echo}")
+        error.status_code = status
+
+        def provider(*, messages, **_kwargs):
+            sent.append(f" · k={code}]:" in messages[1]["content"])
+            raise error
+
+        monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(call_llm=provider))
+        source, _ = lcm_engine._serialize_leaf_input(
+            [{"role": "user", "content": "Synthetic question."}],
+            config=LCMConfig(summary_input_stamps=stamps_on), hermes_home=str(tmp_path), session_id="S",
+            stamps=[(11, None, False)],
+        )
+        breaker = SummaryCircuitBreaker()
+        with caplog.at_level(logging.DEBUG, logger=escalation.__name__):
+            result = escalation.summarize_with_escalation(
+                source, source_tokens=escalation.count_tokens(source), token_budget=50, circuit_breaker=breaker,
+            )
+        assert sent == [stamps_on] * calls
+        assert classifications == [(error, kind)] * calls
+        assert breaker.route_status([""])["last_error_class"] == error_class
+        assert breaker.in_config_episode("") is (kind is SummaryOutcomeKind.CONFIG_ERROR)
+        assert not breaker.allows("")
+        assert result == (str(source), 3)
+        log_text = "unknown model · k=…" if stamps_on else "unknown model"
+        assert f"LLM summarization failed: {log_text}" in caplog.messages
+        assert all(code not in message for message in caplog.messages)
 
 
 # -- T3: content rejections have their own threshold ---------------------------------------------------------
