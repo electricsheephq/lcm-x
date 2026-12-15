@@ -156,6 +156,13 @@ So restart every Hermes process after an update, and keep to these rules:
   belong to each other.
 - **Maintenance from a second process,** for example a chunk backfill: first stop
   every Hermes process that uses the store, not only the gateway.
+- **Restoring a backup:** only with every Hermes process that uses the store
+  stopped. Put the backup in place as `lcm.db` and remove the old `lcm.db-wal` and
+  `lcm.db-shm` before the first start. A backup put over the store while Hermes
+  runs can be damaged as soon as another program opens it, for example a second
+  Hermes process or a script. This also holds when a direct read in the running
+  process has happened before: without LCM-X's own locks such a store could
+  survive, with them it is damaged like any other restore under a running agent.
 - **`@folder:`, `@file:` and the file browser:** from LCM-X v0.32.1 on, the
   store goes on Hermes' list of open databases when it opens. Once it is there,
   these three leave its files alone. If Hermes refuses the entry, the next

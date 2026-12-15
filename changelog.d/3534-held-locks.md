@@ -6,4 +6,5 @@
   Hermes process after the update: one that still runs an older LCM-X has no such protection. When somebody puts a backup
   over `lcm.db` while Hermes runs, the next opening lets go of the old store's locks, so the backup opens as it did before. A direct read during a write
   or a search can still do harm, and a short moment remains while the last agent on a store closes. So the rules in the
-  operator guide stay.
+  operator guide stay. Restore a backup only with every Hermes process stopped: a backup put over the store while Hermes
+  runs can still be damaged once another program opens it.
