@@ -22,6 +22,7 @@ This page states what we are building and how we will know it works. The [roadma
    - The promise covers everything the agent sees and does: subagent sessions ([#1931](https://github.com/electricsheephq/lcm-x/issues/1931)), retries, crashes and restarts ([#1837](https://github.com/electricsheephq/lcm-x/issues/1837), [#1838](https://github.com/electricsheephq/lcm-x/issues/1838), [#1451](https://github.com/electricsheephq/lcm-x/issues/1451)), and every harness LCM-X serves (from LCM-X for Claude Code).
    - Every release is gated on 0 lost rows. A known exception is a bug against this promise, not a limit of it: each one is tracked and listed in that release's Known issues.
    - **Nothing lost from view** is the second level: what is kept also stays within the model's reach. Rows dropped from the model's working set ([#2004](https://github.com/electricsheephq/lcm-x/issues/2004)) and compaction that never engages ([#1998](https://github.com/electricsheephq/lcm-x/issues/1998)) are bugs against it. So is a cap in assembly or in a recall tool that hides kept rows without telling the model that more exists ([#2883](https://github.com/electricsheephq/lcm-x/issues/2883), [#2885](https://github.com/electricsheephq/lcm-x/issues/2885)).
+   - **Within reach** means the model can get the content back: a summary that links to its rows, a reference it can expand, or recall that finds it. It does not mean that the content is in the prompt, or that every row was matched exactly when it left the prompt.
    - The one rewrite is a cleanup (on by default from v0.27.0) that moves a large tool output into a file and leaves a reference the agent can expand.
    - Two opt-ins discard content by design: durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) and message ignore patterns (`LCM_IGNORE_MESSAGE_PATTERNS`).
    - Deleting on purpose: the operator's `/lcm doctor clean apply` (off by default, takes a backup first) and, once it ships, forgetting a memory on request ([#1171](https://github.com/electricsheephq/lcm-x/issues/1171)).
@@ -61,6 +62,7 @@ This page states what we are building and how we will know it works. The [roadma
 ## Principles
 
 - **Lossless before clever.** A change that can lose or duplicate a stored row does not ship, however much it improves anything else.
+- **Degrade, never refuse.** When prepared or derived work does not fit exactly (a prepared summary whose range moved, an index that is still catching up), the product uses the part that fits and falls back for the rest. A feature that stops working to avoid a blemish in the prompt is a bug against "unnoticed". The store rule is unchanged: a change that can lose or duplicate a stored row does not ship.
 - **Improve what we depend on.** When the limit between users and the objective sits in something LCM-X depends on (the storage engine, a host, the models we measure with), working on that dependency itself is in scope, not only working around it inside LCM-X.
 - **Proven quality ships on.**
   - A feature becomes the default when it passes one pre-declared, paired measurement on held-out questions, read by a frontier model.
