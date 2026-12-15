@@ -1716,6 +1716,7 @@ class LCMEngine(
                 hermes_home=hermes_home,
                 event_time_dates=self._config.event_time_dates,
             )
+            self._store.hold_locks()
             self._store._stuck_window_keys = load_stuck_window_keys(self._store)
             self._dag = SummaryDAG(db_path, event_time_dates=self._config.event_time_dates)
             if self._config.temporal_rollups_enabled:
@@ -1769,18 +1770,13 @@ class LCMEngine(
         store.set_context_window_tokens(session_id, self.context_length)
         return store.get_context_window_tokens(session_id)
 
+    # The message store comes last: its locks cover the others (#3534).
+    _CLOSING_ORDER = ("_adaptive_retrieval", "_dag", "_lifecycle", "_assertions", "_entities", "_query_views", "_store")
+
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
         self._discard_prepared_leaves()
-        for attr in (
-            "_adaptive_retrieval",
-            "_store",
-            "_dag",
-            "_lifecycle",
-            "_assertions",
-            "_entities",
-            "_query_views",
-        ):
+        for attr in self._CLOSING_ORDER:
             helper = self.__dict__.get(attr)
             if attr == "_store" and any(
                 tail["store"] is helper for tail in self._pending_session_tails
@@ -15433,8 +15429,7 @@ class LCMEngine(
             self._unregister_active_engine_binding,
             *(
                 helper.close
-                for attr in ("_adaptive_retrieval", "_store", "_dag", "_lifecycle",
-                             "_assertions", "_entities", "_query_views")
+                for attr in self._CLOSING_ORDER
                 if (helper := self.__dict__.get(attr)) is not None
             ),
         ]
