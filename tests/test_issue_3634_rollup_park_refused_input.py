@@ -16,7 +16,7 @@ from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.escalation import SummaryCircuitBreaker, SummarySpendGuard
 from hermes_lcm.rollup_builder import build_day, build_week, run_rollup_maintenance
 from hermes_lcm.rollup_store import RollupStore
-from hermes_lcm.tokens import count_tokens
+from hermes_lcm.tokens import count_messages_tokens, count_tokens
 
 DAY = date(2026, 11, 10)
 MONDAY = DAY - timedelta(days=1)
@@ -600,3 +600,108 @@ def test_level_two_acceptance_after_size_refusal(parts, add_node, maintenance, p
     assert _row(store)["summary"] == ACCEPTED
     assert _row(store)["status"] == "ready"
     assert breaker._failures == {}
+
+
+def _open_main_rollup_circuit(config, breaker):
+    config.summary_model = "main"
+    config.summary_fallback_models = ("backup",)
+    main_key = ROLLUP_KEY + "main"
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure(main_key)
+    assert not breaker.allows(main_key)
+    return main_key
+
+
+def test_skipped_level_one_route_defers_until_both_levels_refuse(parts, add_node, clock, maintenance, provider):
+    store, _, config = parts
+    run, breaker, _ = maintenance
+    main_key = _open_main_rollup_circuit(config, breaker)
+    add_node()
+
+    def refuse_after_closing_main(_prompt, _max_tokens, model):
+        assert model == "backup"
+        breaker.record_success(main_key)
+        provider.answer = lambda *_: SIZE_REFUSAL
+        return SIZE_REFUSAL
+
+    provider.answer = refuse_after_closing_main
+    assert run() == 1
+    assert [(limit, model) for _, limit, model in provider.calls] == [
+        (24, "backup"), (12, "main"), (12, "backup"),
+    ]
+    row = _row(store)
+    assert row["status"] == "stale"
+    assert row["error"] == LEVEL3_REASON
+    assert row["source_fingerprint"] is None
+
+    clock.current += HOUR
+    assert run() == 1
+    assert [(limit, model) for _, limit, model in provider.calls[3:]] == [
+        (24, "main"), (24, "backup"), (12, "main"), (12, "backup"),
+    ]
+    _assert_parked(_row(store))
+
+
+def test_skipped_level_one_route_can_fit_after_cooldown(parts, add_node, clock, maintenance, provider):
+    store, _, config = parts
+    run, breaker, _ = maintenance
+    main_key = _open_main_rollup_circuit(config, breaker)
+    config.l2_budget_ratio = 1.5
+    add_node()
+    windows = {"main": 0, "backup": 0}
+    request_sizes = []
+
+    def fit_window(prompt, max_tokens, model):
+        policy, _, source = prompt.partition(escalation._SUMMARY_CONTENT_SEPARATOR)
+        # Use the same nonce for each request so framing adds a stable token cost.
+        messages = escalation._frame_summary_request(policy, source, "ab" * escalation._SUMMARY_NONCE_BYTES)
+        total = count_messages_tokens(messages) + max_tokens
+        if not request_sizes:
+            assert model == "backup"
+            # The skipped main request has the same prompt and limit as backup's L1.
+            windows["main"] = total
+            breaker.record_success(main_key)
+        request_sizes.append(total)
+        return SIZE_REFUSAL if total > windows[model] else ACCEPTED
+
+    provider.answer = fit_window
+    assert run() == 1
+    assert [(limit, model) for _, limit, model in provider.calls] == [
+        (24, "backup"), (36, "main"), (36, "backup"),
+    ]
+    assert request_sizes[0] == windows["main"] < request_sizes[1]
+    row = _row(store)
+    assert row["status"] == "stale"
+    assert row["error"] == LEVEL3_REASON
+    assert row["source_fingerprint"] is None
+
+    clock.current += HOUR
+    assert run() == 1
+    assert [(limit, model) for _, limit, model in provider.calls[3:]] == [(24, "main")]
+    assert request_sizes[3] == windows["main"]
+    row = _row(store)
+    assert row["status"] == "ready"
+    assert row["summary"] == ACCEPTED
+
+
+@pytest.mark.parametrize("level_one_models, expected", [
+    pytest.param(("main", "backup"), rollup_builder.RollupContextLengthRefused, id="both-levels"),
+    pytest.param((), rollup_builder.RollupLevel3NotStored, id="level-two-only"),
+    pytest.param(("backup",), rollup_builder.RollupLevel3NotStored, id="main-missing-at-level-one"),
+])
+def test_parking_gate_requires_all_routes_at_both_levels(parts, level_one_models, expected):
+    _, _, config = parts
+    config.summary_model = "main"
+    config.summary_fallback_models = ("backup",)
+
+    def refuse(_text, *, attempt_outcomes, route_key_prefix, **_kwargs):
+        for level, models in ((1, level_one_models), (2, ("main", "backup"))):
+            attempt_outcomes.extend((level, route_key_prefix + model, "CONTEXT_LENGTH") for model in models)
+        return ACCEPTED, 3
+
+    with pytest.raises(expected) as raised:
+        rollup_builder._summarize_capped(
+            SOURCE, target_tokens=12, max_tokens=20, config=config, summarizer=refuse,
+            circuit_breaker=None, spend_guard=None,
+        )
+    assert type(raised.value) is expected

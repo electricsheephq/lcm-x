@@ -442,7 +442,7 @@ def _summarize_capped(
                     _ROLLUP_ROUTE_KEY_PREFIX + model
                     for model in escalation._summary_model_chain(config.summary_model, config.summary_fallback_models)
                 }
-                if chain_keys == {key for level, key, _ in attempt_outcomes if level == 2}:
+                if chain_keys == {key for level, key, _ in attempt_outcomes if level == 1} == {key for level, key, _ in attempt_outcomes if level == 2}:
                     raise RollupContextLengthRefused(max(1, previous_tokens))
             raise RollupLevel3NotStored(max(1, previous_tokens))
         if getattr(config, "summary_coverage_line", False):
