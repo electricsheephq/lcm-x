@@ -484,6 +484,8 @@ def test_r3_split_carrier_without_a_carrier_shape_matches_assembly(tmp_path, hos
         assert engine._generated_context_carrier_remainder(carrier) == rows[0]["content"]
         active = [carrier, *rows[1:]]
         expected = [{"role": "user", "content": summary}, *rows[2:]]
+        if case == "list-content-next":  # the host keeps it apart from the list row, so it is model-only (#3586)
+            expected[0]["display_metadata"] = {"model_only": True}
         engine._ingest_cursor, engine._ingest_cursor_needs_reconcile = len(active), False
         result = engine._survival_fit(active, list(active), 0, "test",
                                       request_cap=engine._survival_measure(expected))

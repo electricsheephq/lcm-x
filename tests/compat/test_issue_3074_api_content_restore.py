@@ -30,7 +30,6 @@ def _contain_host_imports(host_root):
     from pathlib import Path
 
     from hermes_lcm import compaction as compaction_module
-    from hermes_lcm import engine as engine_module
     from hermes_lcm import host_uid_emit
 
     root = Path(os.path.realpath(host_root))
@@ -56,8 +55,7 @@ def _contain_host_imports(host_root):
             else:
                 delattr(parent, child)
     # Process-wide host probes this test answers from the real host; later tests run against stubs and never expect
-    # those answers (the compressor's metadata key, the post-tool reanchor parameter, the message UID contract).
-    engine_module._model_only_display_metadata_key.cache_clear()
+    # those answers (the post-tool reanchor parameter, the message UID contract).
     compaction_module._host_has_post_tool_reanchor.cache_clear()
     host_uid_emit._host_uid_capability = uid_capability
 

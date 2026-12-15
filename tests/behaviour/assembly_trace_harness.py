@@ -497,7 +497,6 @@ def observe(case: Scenario, root: Path) -> Trace:
         if case.metadata:
             host.MODEL_ONLY_DISPLAY_METADATA_KEY = 'model_only'  # type: ignore[attr-defined]
         patch.setitem(sys.modules, 'agent.context_compressor', host)
-        engine_module._model_only_display_metadata_key.cache_clear()
         patch.setattr(engine_module, '_host_estimate', lambda _rows: None)
         settings = dict(embeddings_enabled=False, temporal_rollups_enabled=False,
                         fresh_tail_count=1, fresh_tail_max_tokens=0, leaf_chunk_tokens=800,
@@ -651,7 +650,6 @@ def observe(case: Scenario, root: Path) -> Trace:
             for path in sorted((root / 'home' / 'payloads').glob('**/*')):
                 if path.is_file():
                     events.append('payload ' + str(path.relative_to(root)) + ' sha256=' + hashlib.sha256(path.read_bytes()).hexdigest())
-        engine_module._model_only_display_metadata_key.cache_clear()
         importlib.import_module('hermes_lcm.retrieval_core')._reset_vector_store_pool()
     return events
 

@@ -101,11 +101,21 @@ def real_msg_tokens(m):
     return 4 + HEX_TOK_PER_CHAR * hexc + TEXT_TOK_PER_CHAR * other
 
 
+# Hermes 1.0.3 PERSISTENCE_ONLY_MESSAGE_FIELDS (agent/message_metadata.py:48-55, with the durable-row and repair
+# names it imports): its estimator skips them (agent/model_metadata.py:2454), as the request builder never sends them.
+HOST_PERSISTENCE_ONLY_FIELDS = frozenset({
+    "timestamp", "display_kind", "display_metadata", "_row_id", "_submit_row_session_id", "_merged_turn_prefix",
+    "message_uid", "_absorbed_message_uids", "_tool_call_uids", "_tool_call_uid", "_merged_durable_rows",
+    "_unnamed_durable_rows", "_retired_durable_rows", "_db_row_snapshot", "_canonical_row", "_restored_from_store",
+})
+
+
 def host_rough(msgs):
     """agent/model_metadata.py:2349-2366,2567-2569 over the wire row (ASCII only here: (len+3)//4)."""
     total = 0
     for m in msgs:
-        text = str({k: v for k, v in m.items() if not str(k).startswith("_") and k != "timestamp"})
+        text = str({k: v for k, v in m.items()
+                    if not str(k).startswith("_") and k not in HOST_PERSISTENCE_ONLY_FIELDS})
         total += (len(text) + 3) // 4
     return total
 
