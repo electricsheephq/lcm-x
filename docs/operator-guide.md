@@ -726,6 +726,7 @@ Useful environment variables:
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
+| `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
@@ -1004,7 +1005,7 @@ Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
 ### Temporal rollup operations
 
 Temporal rollups are on by default. Set `LCM_TEMPORAL_ROLLUPS_ENABLED=false`
-to opt out; tune the four `LCM_ROLLUP_*` controls above if needed, and restart Hermes. Rollup periods
+to opt out. Restart Hermes after changing these settings. Rollup periods
 are UTC calendar periods. Enabling the feature creates its tables lazily; a
 disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
@@ -1032,7 +1033,8 @@ messages per session, so a larger day waits the 24 hours. Until a ready daily su
 `lcm_recent` answers for it from the day's stored summaries instead, within the same length limit; the
 [retrieval tools](retrieval-tools.md) page describes those responses and their uncovered-message handles.
 Automatic attempts use the
-rollup spend guard and a 60-minute cooldown per row. After compaction,
+rollup spend guard and a 60-minute cooldown per row. With the default
+`LCM_ROLLUP_BUILDS_PER_TURN=0`, after compaction,
 maintenance runs additional bounded passes for the remaining closed days and
 the eligible early retries. It requests another pass only while the rollup
 spend guard has more calls left than twice the larger of the calls this pass
@@ -1048,6 +1050,49 @@ cooldown, while deferred or reclaimed builds leave rows stale and may use their
 one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
 ceiling for that period.
+
+Set `LCM_ROLLUP_BUILDS_PER_TURN` above zero to give each completed turn's
+session a fresh allowance of that many build starts and request a background
+pass. Each turn end replaces any unused allowance. A build spends one slot
+when it first calls the summarizer. Restores, deferrals before summarization,
+deletions of rollup rows with no sources, and re-parks use no slot. With no
+allowance, a pass can still drain invalidations, reclaim expired leases and
+seed rows. The per-pass build limit, time budget and spend guard still apply.
+
+At turn end, LCM-X uses the prompt size the provider reported for the turn's last
+request. With a positive compaction threshold, LCM-X withdraws the allowance and
+skips the background pass request when that size reaches the threshold. A
+threshold of zero or less leaves the allowance available.
+
+The reported size excludes the turn's final answer and the next user message.
+If their addition brings the prompt to the threshold, the pause misses that
+crossing and a rollup model call can run alongside compaction. The per-turn
+allowance still applies. A provider that reports no prompt size never triggers
+the pause. A paused session whose compaction makes no progress stays paused and
+builds no rollups in this mode.
+
+An admitted build that has yet to call the summarizer defers. A model call
+already running finishes, and a pass still makes short store transactions for
+claims, publication and invalidation drains.
+
+In per-turn mode, all automatic passes use the allowance. They check for early
+retries in the same order as other eligible work, so a newer day may use the
+slot first. They request no follow-up passes. Work still pending after the
+session's last turn waits for its next completed turn. A session bind has no
+allowance of its own. Each process keeps allowances for at most 256 sessions.
+If the process drops a session's allowance, automatic passes for that session
+build nothing until its next completed turn. When requests with different
+settings share a queued job, the first job's settings apply. A queued job with
+the setting at zero retains the default behavior, including follow-up passes
+bounded by the spend guard. A turn-end request adds at most one queued job
+per session and can be refused when the 64-job queue is full. A day requested
+by `lcm_recent` is lost from the request if the queue refuses it or the pass
+expires before seeding it ([#3640](https://github.com/electricsheephq/lcm-x/issues/3640)).
+
+Rollups use the summaries as they stand when the build runs. An old day whose
+summaries have already been merged is built from that merged text. A later
+merge by itself leaves the existing rollup ready. Use `/lcm rollups rebuild`
+to redo a range. Rebuilds can start with an empty allowance.
 
 When every route in the summary model chain is tried at both level 1 and
 level 2 and refuses each request solely for size, the rollup stays stale and is

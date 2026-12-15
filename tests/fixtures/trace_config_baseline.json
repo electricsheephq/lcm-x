@@ -134,6 +134,7 @@
     "reserve_tokens_floor": 0,
     "rollup_aggregate_max_tokens": 20000,
     "rollup_builds_per_pass": 2,
+    "rollup_builds_per_turn": 0,
     "rollup_daily_max_tokens": 15000,
     "rollup_daily_target_tokens": 5000,
     "rollup_maintenance_budget_ms": 5000,
