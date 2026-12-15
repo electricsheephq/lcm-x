@@ -132,6 +132,37 @@ def test_expired_exact_rerun_keeps_semantic_hits(expiring_fts_case):
     assert "full-text rerun expired" in _reasons(payload)
 
 
+def test_busy_workers_skip_exact_rerun_and_keep_semantic_hits(expiring_fts_case, monkeypatch):
+    case, deadlines, starts = expiring_fts_case
+    real_arm = lcm_tools._lcm_recall_fts_arm
+    slots = lcm_tools._lcm_full_text_worker_slots
+
+    def saturate_rerun(*args, **kwargs):
+        if not deadlines:
+            return real_arm(*args, **kwargs)
+        acquired = 0
+        try:
+            for _ in range(lcm_tools._LCM_FULL_TEXT_MAX_WORKERS):
+                assert slots.acquire(blocking=False)
+                acquired += 1
+            return real_arm(*args, **kwargs)
+        finally:
+            for _ in range(acquired):
+                slots.release()
+
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", saturate_rerun)
+    payload = _recall(case, IDENTIFIER)
+
+    assert starts == [100.0, 102.0]
+    assert payload.get("timeout", False) is False
+    assert case.node in {hit.get("node_id") for hit in payload["hits"]}
+    assert payload["provenance"]["coverage"]["fts"] == "none"
+    reasons = _reasons(payload)
+    assert CAPPED_REASON in reasons
+    assert "full-text rerun skipped: workers busy" in reasons
+    assert "full-text rerun expired" not in reasons
+
+
 @pytest.mark.parametrize("semantic_hits", [True, False], ids=["optional", "base"])
 def test_rerun_deadline_reserves_time_only_with_semantic_hits(expiring_fts_case, monkeypatch, semantic_hits):
     case, deadlines, starts = expiring_fts_case
