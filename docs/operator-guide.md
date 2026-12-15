@@ -1068,9 +1068,10 @@ threshold of zero or less leaves the allowance available.
 The reported size excludes the turn's final answer and the next user message.
 If their addition brings the prompt to the threshold, the pause misses that
 crossing and a rollup model call can run alongside compaction. The per-turn
-allowance still applies. If the provider never reports a prompt size, the recorded
-size stays zero and the pause never starts. If only the final response omits
-usage, a prompt size recorded earlier in the turn still counts.
+allowance still applies. Every response the host reports updates the recorded
+prompt size. A response reported without a prompt size sets it to zero. If the
+provider never reports a prompt size, or the turn's last reported response has
+none, the pause does not start and the turn's allowance is granted.
 A paused session whose compaction makes no progress stays paused and
 builds no rollups in this mode.
 
