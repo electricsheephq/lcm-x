@@ -1079,6 +1079,40 @@ def test_r2a4_reports_licences_visibly(tmp_path):
     assert "lcm [3, 7] host rows [3, 7]" in im and "tags T02" in im
 
 
+def test_issue_map_says_no_bars_declared_for_an_issue_kept_without_bars(tmp_path):
+    """#3586: an open issue kept in ISSUES with no bars has nothing to pass, so a passing cell is not a PASS on it."""
+    assert cells.ISSUES[871][0] == ()
+    out = make(tmp_path, rows=clean_rows(), events=clean_events())
+    rec = {"cell": "crash-between-end-and-start/rotation", "host": "h", "plugin_ref": "r", "plugin_sha": "a" * 40,
+           "host_sha": "b" * 40, "targets": [871], **out}
+    report.write(tmp_path, [rec], 1.0)
+    row = next(line for line in (tmp_path / "ISSUE-MAP.md").read_text().splitlines() if line.startswith("| 871 |"))
+    assert "| no bars declared |" in row and "PASS" not in row
+
+
+def test_issue_map_keeps_the_not_covered_reason_for_an_issue_without_bars(tmp_path):
+    """#3586 review: an issue kept without bars whose targeting cell errored still says NOT COVERED, with the reason."""
+    assert cells.ISSUES[871][0] == ()
+    out = make(tmp_path, rows=clean_rows(), events=clean_events())
+    rec = {"cell": "crash-between-end-and-start/rotation", "host": "h", "plugin_ref": "r", "plugin_sha": "a" * 40,
+           "host_sha": "b" * 40, "targets": [871], **out, "verdict": "ERROR", "reason": "probe crashed before turn 3"}
+    report.write(tmp_path, [rec], 1.0)
+    row = next(line for line in (tmp_path / "ISSUE-MAP.md").read_text().splitlines() if line.startswith("| 871 |"))
+    assert "| NOT COVERED (probe crashed before turn 3) |" in row and "no bars declared" not in row
+
+
+def test_issue_map_keeps_the_partial_error_mark_for_an_issue_without_bars(tmp_path):
+    """#3586 review: with one live and one errored targeting cell, the no-bars row still says some cells errored."""
+    assert cells.ISSUES[871][0] == ()
+    out = make(tmp_path, rows=clean_rows(), events=clean_events())
+    base = {"host": "h", "plugin_ref": "r", "plugin_sha": "a" * 40, "host_sha": "b" * 40, "targets": [871], **out}
+    live = {**base, "cell": "crash-between-end-and-start/rotation"}
+    errored = {**base, "cell": "crash-between-end-and-start/errored-copy", "verdict": "ERROR", "reason": "probe crashed"}
+    report.write(tmp_path, [live, errored], 1.0)
+    row = next(line for line in (tmp_path / "ISSUE-MAP.md").read_text().splitlines() if line.startswith("| 871 |"))
+    assert "| no bars declared (some ERROR/UNSUPPORTED) |" in row and "PASS" not in row
+
+
 def test_r2a4_541_gate_cell_injects_once_and_the_persistent_cell_gates_deficits():
     by = {c["id"]: c for c in cells.select("publication-failure/*")}
     once, always = by["publication-failure/rotation-child"], by["publication-failure/rotation-child-persistent"]

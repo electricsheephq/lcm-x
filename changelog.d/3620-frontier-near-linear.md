@@ -1,0 +1,1 @@
+- Fix: Speed up rollup builds and recent-memory lookups when they check many summaries for overlapping coverage.

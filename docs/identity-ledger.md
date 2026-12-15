@@ -172,7 +172,8 @@ A session-end pass deferred under contention is absent from the durable host-uid
   existing version, carrier, composite and rollback cases, and the shadow window reports the generated, carrier and
   composite outcomes next to the counted bindings. Any disagreement that would lose, duplicate or reorder a row is
   fixed, or that case stays on the content rules. #891 (fork-child anchor scope) is fixed.
-- **A deployed host carries uids.** Today no managed runtime sends them.
+- **A deployed host carries uids.** Every supported Hermes (1.0.3 and later) mints `message_uid` and lists it as
+  persistence-only (`agent/message_metadata.py`).
 - **Persistence-only probe.** The host declares `message_uid` persistence-only. The probe runs once per process
   and fails closed.
 - **Default stays `shadow`.** `on` ships as an opt-in value, and the default stays `shadow` for at least one minor.

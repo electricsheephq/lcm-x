@@ -275,6 +275,7 @@ def _host_summary_carrier_split():
 
 
 _HOST_JSON_CONTENT_PREFIX = chr(0) + "json:"  # the host decodes such content before it classifies a row
+_STEER_DISPLAY_KIND = "steer"  # Hermes' agent.prompt_builder.STEER_DISPLAY_KIND on every supported host
 
 
 def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any, *, joined: bool = False) -> bool:
@@ -296,13 +297,9 @@ def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any, *, join
         # Unknown, so predict the merge: a predicted merge that does not happen only leaves
         # generated context visible, while a missed one can hide a human row.
         carrier = False
-    try:
-        from agent.prompt_builder import STEER_DISPLAY_KIND
-    except (ImportError, AttributeError):
-        STEER_DISPLAY_KIND = "steer"
     return (
         not carrier
-        and previous.get("display_kind") != STEER_DISPLAY_KIND
+        and previous.get("display_kind") != _STEER_DISPLAY_KIND
         # Hermes 0.21.5 merges JSON-sentinel strings too. Predicting a merge on
         # newer hosts only leaves generated context visible; it cannot hide users.
         and all(isinstance(row.get("content", ""), str) for row in (previous, following))
@@ -2094,16 +2091,6 @@ class LCMEngine(
         """
         return self._bypass_compress_state().get("_last_compression_status", "idle")
 
-    @last_compression_status.setter
-    def last_compression_status(self, value: str) -> None:
-        """Allow host to reset status before each compress() pass.
-
-        Without a setter, ``setattr(engine, "last_compression_status", "")``
-        in ``conversation_compression.py`` raises ``AttributeError: property
-        has no setter``, crashing context compression.
-        """
-        self._bypass_compress_state()["_last_compression_status"] = value
-
     @property
     def last_compression_noop_reason(self) -> str:
         """Human-readable reason for the latest no-op compression decision."""
@@ -3475,9 +3462,7 @@ class LCMEngine(
             if not self._bypasses_lcm_context_management():
                 self._turn_start_defer_mid_turn_id = None
                 self._end_turn_start_defer_episode()
-            base = getattr(super(), "on_turn_complete", None)
-            if callable(base):
-                base(messages, usage=usage, **meta)
+            super().on_turn_complete(messages, usage=usage, **meta)
             # The pinned hosts skip post_llm_call when interrupted. Failed-only
             # turns may still fire it; meta has no final-response/hook-fired bit.
             if not meta.get("interrupted"):
@@ -5810,18 +5795,15 @@ class LCMEngine(
             ):
                 compressor = state.get("_host_fallback_compressor")
                 fallback_session_id = state.get("_host_fallback_session_id", "") or previous_session_id
-                on_session_end = getattr(compressor, "on_session_end", None)
-                if callable(on_session_end) and fallback_session_id:
+                if fallback_session_id:
                     try:
-                        on_session_end(fallback_session_id, [])
+                        compressor.on_session_end(fallback_session_id, [])
                     except Exception:
                         logger.debug("LCM host fallback compressor session-start reset failed", exc_info=True)
-                on_session_reset = getattr(compressor, "on_session_reset", None)
-                if callable(on_session_reset):
-                    try:
-                        on_session_reset()
-                    except Exception:
-                        logger.debug("LCM host fallback compressor reset failed", exc_info=True)
+                try:
+                    compressor.on_session_reset()
+                except Exception:
+                    logger.debug("LCM host fallback compressor reset failed", exc_info=True)
                 self._clear_host_fallback_state(state)
         if (
             boundary_reason == "compression"
@@ -6991,12 +6973,10 @@ class LCMEngine(
         for state in self._host_fallback_states():
             if state.get("_host_fallback_compressor") is not None:
                 compressor = state.get("_host_fallback_compressor")
-                on_session_reset = getattr(compressor, "on_session_reset", None)
-                if callable(on_session_reset):
-                    try:
-                        on_session_reset()
-                    except Exception:
-                        logger.debug("LCM host fallback compressor reset failed", exc_info=True)
+                try:
+                    compressor.on_session_reset()
+                except Exception:
+                    logger.debug("LCM host fallback compressor reset failed", exc_info=True)
                 self._clear_host_fallback_state(state)
         self._pending_reset_session_id = self._session_id
         self._pending_reset_conversation_id = self._conversation_id
