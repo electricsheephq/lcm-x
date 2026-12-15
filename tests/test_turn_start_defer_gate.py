@@ -48,6 +48,7 @@ def test_off_matches_base_host_gate_and_request_trace(issue_2863_engine, monkeyp
 @pytest.fixture
 def make_engine(tmp_path, monkeypatch):
     model.force_char_estimate(monkeypatch)
+    model.stub_relay_turn(monkeypatch)
     monkeypatch.setattr(compaction, "_host_has_post_tool_reanchor", lambda: True)
     monkeypatch.setattr(survival_fit, "_host_estimate", lambda messages: None)
     engines = []
@@ -142,7 +143,7 @@ def test_turn_phase_fails_open(make_engine, monkeypatch, boundary):
     # Keep the interruption exercise outside the stopped-tail ingest path.
     if boundary == "interrupt":
         monkeypatch.setattr(eng, "note_turn_complete", lambda: None)
-    eng.update_from_response({"stop_reason": "tool_use"})
+    model.respond(eng, {}, "tool_use")
     assert eng.should_compress(TRIGGER) is False
     if boundary == "restart":
         eng = make_engine()
@@ -162,7 +163,7 @@ def test_turn_phase_fails_open(make_engine, monkeypatch, boundary):
 @pytest.mark.parametrize("session_id", ["rotated", "session"], ids=["rotation", "in-place"])
 def test_compression_rotation_keeps_phase_and_equal_ceiling_passes(make_engine, session_id):
     eng = make_engine()
-    eng.update_from_response({"stop_reason": "tool_use"})
+    model.respond(eng, {}, "tool_use")
     eng.on_session_start(session_id, boundary_reason="compression", old_session_id="session", platform="cli")
     assert eng.should_compress(CEILING - 1) is False
     assert eng.should_compress(CEILING) is True
@@ -174,7 +175,7 @@ def test_compression_rotation_keeps_phase_and_equal_ceiling_passes(make_engine, 
 @pytest.mark.parametrize("bad_input", [False, True], ids=["normal", "canonicalization-error"])
 def test_compress_entry_reopens_gate_until_the_next_tool_response(make_engine, monkeypatch, bad_input):
     eng = make_engine()
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
 
     if bad_input:
@@ -188,7 +189,7 @@ def test_compress_entry_reopens_gate_until_the_next_tool_response(make_engine, m
         assert result is msgs
     assert eng.should_compress(TRIGGER) is True
 
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
 
 
@@ -327,7 +328,7 @@ def test_reversed_response_order_fails_open(pinned_response_hook):
 @pytest.mark.parametrize("entry", ["response", "note_turn_complete", "on_turn_complete", "compress"])
 def test_bypassed_entry_preserves_foreground_phase(make_engine, monkeypatch, binding, entry):
     eng = make_engine()
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
 
     with monkeypatch.context() as patch:
@@ -337,7 +338,7 @@ def test_bypassed_entry_preserves_foreground_phase(make_engine, monkeypatch, bin
             patch.setattr(eng, f"_session_{binding}", True)
         try:
             if entry == "response":
-                eng.update_from_response({"finish_reason": "stop"})
+                model.respond(eng, {}, "stop")
             elif entry == "note_turn_complete":
                 eng.note_turn_complete()
             elif entry == "on_turn_complete":
@@ -352,7 +353,7 @@ def test_bypassed_entry_preserves_foreground_phase(make_engine, monkeypatch, bin
 
 def test_late_auxiliary_compress_preserves_foreground_phase(make_engine, monkeypatch):
     eng = make_engine()
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
     monkeypatch.setattr(eng, "_maybe_reclassify_late_auxiliary_before_compaction_write",
                         lambda: eng._mark_thread_context_stateless("child"))
@@ -377,7 +378,7 @@ def test_missing_relay_import_is_cached(make_engine, monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", missing_relay)
     for _ in range(2):
-        eng.update_from_response({"finish_reason": "tool_calls"})
+        model.respond(eng, {}, "tool_calls")
         assert eng.should_compress(TRIGGER) is False
     assert imports == ["agent.relay_runtime"]
 
@@ -389,7 +390,7 @@ def test_forced_overflow_matches_off_below_the_defer_ceiling(make_engine):
     results = []
     for setting in (0, 0.70):
         eng = make_engine(setting, max_assembly_tokens=cap)
-        eng.update_from_response({"stop_reason": "tool_use"})
+        model.respond(eng, {}, "tool_use")
         assert eng.should_compress(cap) is True
         result = eng.compress(messages, current_tokens=cap)
         assert model.count_messages_tokens(result) <= cap
@@ -405,7 +406,7 @@ def test_survival_fit_matches_off_above_the_defer_ceiling(make_engine):
     results = []
     for setting in (0, 0.70):
         eng = make_engine(setting, window=window, large_output_externalization_enabled=False)
-        eng.update_from_response({"stop_reason": "tool_use"})
+        model.respond(eng, {}, "tool_use")
         assert eng.should_compress(observed) is True
         result = eng.compress(messages, current_tokens=observed)
         assert eng._last_survival_fit
