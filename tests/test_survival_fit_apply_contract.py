@@ -91,8 +91,7 @@ def test_no_shrink_records_failure_and_keeps_state(fit_engine: Any, after: int, 
     assert engine._survival_fit_emission == {"previous": True}
     engine._survival_record.assert_called_once_with(
         "contract", 0, [], 100, 100, 70, False, "", shortened=False)
-    # The store guard warns once about this test's new unstamped store; only the fit's own records count here.
-    assert [record.getMessage() for record in caplog.records if record.name != "hermes_lcm.store_owner"] == [
+    assert [record.getMessage() for record in caplog.records] == [
         "LCM survival fit could not shorten the list (before=100, budget=70, reason=contract)"]
 
 

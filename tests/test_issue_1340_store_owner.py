@@ -105,7 +105,7 @@ def test_accepted_table(tmp_path, bind, monkeypatch, caplog, kind, existing, sta
     assert probes == ([path.as_uri() + "?mode=ro"] if decision in {"unstamped", "stamp-match"} else [])
     assert ("re-stamped" in caplog.text) == (decision == "own-path" and stamp is not None and stamp != new_stamp)
     warnings = [record for record in caplog.records if "will not claim it" in record.message]
-    assert [record.levelname for record in warnings] == (["WARNING"] if decision in {"new", "unstamped"} else [])
+    assert [record.levelname for record in warnings] == (["WARNING"] if decision == "unstamped" else [])
 
 
 def test_cold_foreign_refusal_is_cached_before_registration(tmp_path, bind, monkeypatch, caplog):

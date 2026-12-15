@@ -605,7 +605,7 @@ containment root, is the exception: it always comes from the process environment
 Keep one store per profile at `<home>/lcm.db`. If a gateway passes down
 `LCM_DATABASE_PATH`, verify that it points to the intended profile's store.
 LCM-X stamps only stores in a profile's home. A store at a custom path stays
-unstamped: LCM-X logs a warning when it opens one and does not refuse other
+unstamped: LCM-X logs a warning when it opens an existing one and does not refuse other
 profiles that open it. Move the store into its profile home to stamp it, or set
 `LCM_ALLOW_SHARED_DATABASE=true` for deliberate sharing. A store stamped in its
 home and later opened from a custom path keeps its profile's name: after renaming

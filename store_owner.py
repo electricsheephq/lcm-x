@@ -169,8 +169,9 @@ class StoreGuard:
                 except sqlite3.Error as exc:
                     self.stamp_status = "pending"
                     logger.warning("LCM-X could not update the ownership stamp for %s: %s", self.identity, exc)
-        if self.decision in {"shared", "new", "unstamped"}:
-            key = ("unstamped" if self.decision == "new" else self.decision, self.identity)
+        # D4 creates the store silently; every later non-owner open of it is D5 and warns once per process.
+        if self.decision in {"shared", "unstamped"}:
+            key = (self.decision, self.identity)
             with _log_lock:
                 if key in _logged:
                     return
