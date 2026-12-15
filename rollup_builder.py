@@ -162,8 +162,10 @@ class RollupContextLengthRefused(RollupLevel3NotStored):
     """Every route refused the period's full input for size."""
 
 
-def _rollup_park_key(fingerprint: str, config: LCMConfig) -> str:
-    return "parked:" + _stable_hash([fingerprint, config.summary_model, list(config.summary_fallback_models)])
+def _rollup_park_key(
+    fingerprint: str, config: LCMConfig, *, target_tokens: int, max_tokens: int,
+) -> str:
+    return "parked:" + _stable_hash([fingerprint, _summary_controls(config), target_tokens, max_tokens])
 
 
 def _park_context_length_refusal(
@@ -553,12 +555,16 @@ def build_day(
                 for source in sorted(sources, key=lambda source: int(source["node_id"]))
             ]
         )
-        park_key = _rollup_park_key(fingerprint, config)
+        target_tokens = config.rollup_daily_target_tokens
+        max_tokens = config.rollup_daily_max_tokens
+        park_key = _rollup_park_key(
+            fingerprint, config, target_tokens=target_tokens, max_tokens=max_tokens,
+        )
         if attempt_cutoff is not None and token.source_fingerprint == park_key:
             store.park_refused(token, _PARK_REASON, park_key)
             return None
         if attempt_cutoff is not None and _restore_unchanged_rollup(
-            store, token, source_ids, fingerprint, max_tokens=config.rollup_daily_max_tokens,
+            store, token, source_ids, fingerprint, max_tokens=max_tokens,
         ):
             return store.get_rollup("day", day.isoformat(), scope, **page)
         text = "\n\n".join(
@@ -567,8 +573,8 @@ def build_day(
         )
         summary, token_count = _summarize_capped(
             text,
-            target_tokens=config.rollup_daily_target_tokens,
-            max_tokens=config.rollup_daily_max_tokens,
+            target_tokens=target_tokens,
+            max_tokens=max_tokens,
             config=config,
             summarizer=summarizer,
             circuit_breaker=circuit_breaker,
@@ -888,7 +894,8 @@ def _build_aggregate(
             return None
 
         fingerprint = _stable_hash(days)
-        park_key = _rollup_park_key(fingerprint, config)
+        max_tokens = config.rollup_aggregate_max_tokens
+        park_key = _rollup_park_key(fingerprint, config, target_tokens=max_tokens, max_tokens=max_tokens)
         if attempt_cutoff is not None and token.source_fingerprint == park_key:
             store.park_refused(token, _PARK_REASON, park_key)
             return None
@@ -903,7 +910,7 @@ def _build_aggregate(
             return None
         source_ids = [int(source["node_id"]) for source in frontier_sources]
         if attempt_cutoff is not None and _restore_unchanged_rollup(
-            store, token, source_ids, fingerprint, max_tokens=config.rollup_aggregate_max_tokens,
+            store, token, source_ids, fingerprint, max_tokens=max_tokens,
         ):
             return store.get_rollup(period_kind, start.isoformat(), scope, **page)
         text = "\n\n".join(
@@ -912,8 +919,8 @@ def _build_aggregate(
         )
         summary, token_count = _summarize_capped(
             text,
-            target_tokens=config.rollup_aggregate_max_tokens,
-            max_tokens=config.rollup_aggregate_max_tokens,
+            target_tokens=max_tokens,
+            max_tokens=max_tokens,
             config=config,
             summarizer=summarizer,
             circuit_breaker=circuit_breaker,

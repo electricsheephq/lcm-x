@@ -1439,7 +1439,10 @@ def _invoke_summary_llm_routes(
         if attempt_outcomes is not None:
             if outcome.kind not in (SummaryOutcomeKind.ACCEPTED, SummaryOutcomeKind.VERBATIM_SMALL_SOURCE):
                 entries, level = attempt_outcomes
-                entries.append((level, route_key, outcome.kind.name))
+                outcome_name = outcome.kind.name
+                if outcome.kind is SummaryOutcomeKind.CONTEXT_LENGTH and is_summary_quota_error(error):
+                    outcome_name = "CONTEXT_LENGTH_QUOTA_LIKE"
+                entries.append((level, route_key, outcome_name))
             if one_try and (error is not None or not accepted):
                 break
         if catchup_refusal:

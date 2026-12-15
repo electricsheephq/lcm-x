@@ -518,6 +518,49 @@ def test_11_live_circuit_unchanged(parts, add_node, maintenance, provider):
     assert not breaker.allows("backup")
 
 
+def test_quota_like_context_refusal_keeps_hourly_retry(parts, add_node, clock, maintenance, provider):
+    store, _, _ = parts
+    run, breaker, _ = maintenance
+    breaker.record_failure("")
+    failures = dict(breaker._failures)
+    provider.answer = lambda *_: RuntimeError(
+        "Error code: 402 - monthly token limit reached for your plan; check billing"
+    )
+    add_node()
+
+    for call_count in (2, 4):
+        assert run() == 1
+        assert len(provider.calls) == call_count
+        row = _row(store)
+        assert row["status"] == "stale"
+        assert row["error"] == LEVEL3_REASON
+        assert row["source_fingerprint"] is None
+        assert breaker._failures == failures
+        assert breaker._rejections == {}
+        assert breaker.allows("")
+        assert breaker.allows(ROLLUP_KEY)
+        clock.current += HOUR
+
+
+@pytest.mark.parametrize("setting, value", [
+    ("rollup_daily_max_tokens", 40),
+    ("custom_instructions", "Keep key decisions."),
+])
+def test_summary_settings_change_releases_park(parts, add_node, clock, maintenance, provider, setting, value):
+    store, _, config = parts
+    run, _, _ = maintenance
+    add_node()
+    assert run() == 1
+    _assert_parked(_row(store))
+
+    setattr(config, setting, value)
+    provider.answer = lambda *_: ACCEPTED
+    clock.current += HOUR
+    assert run() == 1
+    assert len(provider.calls) == 3
+    assert _row(store)["status"] == "ready"
+
+
 @pytest.mark.parametrize(
     "answer, kind, failures, rejections",
     [

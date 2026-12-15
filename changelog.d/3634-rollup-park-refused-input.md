@@ -1,1 +1,1 @@
-- Fix: Park rollups whose full input exceeds every summary route's context window without tripping the rollup circuit. Retry when the sources or model chain change, or on an operator rebuild.
+- Fix: Park rollups when every summary route refuses the full input solely for size, without tripping the rollup circuit. Retry when the sources or the rollup's LCM-X summary settings change, or on an operator rebuild.
