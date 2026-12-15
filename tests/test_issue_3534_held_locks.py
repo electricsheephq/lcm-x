@@ -652,6 +652,52 @@ def test_any_connection_by_path_lets_go_of_a_replaced_store(tmp_path):
     assert _run(CHECK, path, rows) == 0
 
 
+@pytest.mark.parametrize("spelling", ["a missing folder and ..", "a URI with a tab in a folder name"])
+def test_the_check_reads_the_path_as_sqlite_does(tmp_path, spelling):
+    folder = tmp_path / ("with\ttab" if "tab" in spelling else "plain")
+    folder.mkdir()
+    path = folder / "lcm.db"
+    old = _open(path)
+    rows = _replace_under(old, path, "a backup")
+    if "tab" in spelling:
+        conn = sqlite3.connect(f"file:{path}?mode=rw", uri=True)
+    else:
+        conn = sqlite3.connect(str(folder / "missing" / ".." / "lcm.db"))
+    assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == rows
+    conn.close()
+    assert old._file_locks == {}
+    old.close()
+    assert _run(CHECK, path, rows) == 0
+
+
+def test_the_warning_comes_after_the_release_and_outside_the_guard(tmp_path):
+    """A log handler can fail, or open a database of its own from another thread: neither may stop the release."""
+    seen = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            other = threading.Thread(target=lambda: seen.append(bootstrap._store_locks_guard.acquire(timeout=2)
+                                                                and bootstrap._store_locks_guard.release() is None))
+            other.start()
+            other.join()
+            raise OSError("the log folder is gone")
+
+    handler = Handler(logging.WARNING)
+    bootstrap.logger.addHandler(handler)
+    try:
+        path = tmp_path / "lcm.db"
+        old = _open(path)
+        rows = _replace_under(old, path, "a backup")
+        new = _open(path)
+    finally:
+        bootstrap.logger.removeHandler(handler)
+    assert seen == [True] and old._file_locks == {}
+    _append(new, "after the restore")
+    new.close()
+    old.close()
+    assert _run(CHECK, path, rows + 1) == 0
+
+
 def test_another_opening_of_the_same_store_keeps_the_locks(tmp_path):
     path = tmp_path / "lcm.db"
     first = _open(path)

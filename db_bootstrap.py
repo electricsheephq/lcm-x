@@ -24,7 +24,7 @@ import weakref
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Iterable, Sequence
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 try:
     import fcntl
@@ -365,12 +365,12 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
     """
     if event != "sqlite3.connect" or not _store_locks:
         return
+    replaced = []
     try:
         path = os.fsdecode(args[0])
         if path.startswith("file:"):
-            path = unquote(urlsplit(path).path)
-        if os.path.islink(path):  # SQLite follows it and keeps -shm beside the real file; a linked folder is the same
-            path = os.path.realpath(path)
+            path = _path_of_uri(path)
+        path = os.path.realpath(path)  # as SQLite: links followed, "." and ".." taken out
         try:
             shm = os.stat(path + "-shm")
         except FileNotFoundError:
@@ -383,11 +383,25 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         with _store_locks_guard:
             if any(file in locks for locks in _store_locks):
                 return  # the store at the path is one we hold
-            for locks in [locks for locks in _store_locks if (shm.st_dev, shm.st_ino) in locks]:
-                logger.warning("LCM store was replaced while it was open; its old locks are released")
+            replaced = [locks for locks in _store_locks if (shm.st_dev, shm.st_ino) in locks]
+            for locks in replaced:
                 release_store_locks(locks)
     except Exception as exc:  # an audit hook that raises would stop every opening in the process
-        logger.debug("LCM store: no check for a replaced store: %s", type(exc).__name__)  # no path in a log
+        replaced = []
+        with suppress(Exception):
+            logger.debug("LCM store: no check for a replaced store: %s", type(exc).__name__)  # no path in a log
+    if replaced:  # after the release and outside the guard: a log handler may fail, or open a database itself
+        with suppress(Exception):
+            logger.warning("LCM store was replaced while it was open; its old locks are released")
+
+
+def _path_of_uri(uri: str) -> str:
+    """The file of an SQLite ``file:`` URI, read as SQLite reads it (``urlsplit`` drops tabs and line breaks)."""
+    rest = uri[len("file:"):].split("?", 1)[0].split("#", 1)[0]
+    if rest.startswith("//"):
+        slash = rest.find("/", 2)
+        rest = rest[slash:] if slash != -1 else ""
+    return unquote(rest)
 
 
 _watching_for_replaced_stores = False
