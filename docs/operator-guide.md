@@ -677,6 +677,7 @@ Useful environment variables:
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_WINDOWED_READ_ENABLED` | `false` | Reserved for windowed reads by the rollup builder. Has no effect yet. Example: `LCM_ROLLUP_WINDOWED_READ_ENABLED=false`. |
@@ -782,6 +783,18 @@ range from its children's stored messages. Enabling the setting leaves existing 
 level-3 repair recomputes the coverage line of a node it repairs.
 A leaf stored whole preserves source lines that look like the generated coverage line.
 Rollups strip any exact coverage lines copied to the start of their output.
+
+`LCM_SUMMARY_CITATION_DATES=true` writes the day beside a cited message number, for example
+`(#12 on 12-04)` or `(#12, #15 on 12-04 to 12-05)`. It applies to new summaries that cover more than one
+local day, because the coverage line already shows the day of the others. A line that already shows a
+date such as `2026-12-04`, `12-04` or `4 December` gets none, and neither does a line whose nearest
+heading shows that very day. When the model copied a day in this form beside a message number, LCM-X
+checks it against the stored message and corrects it. A tilde marks a day known only from the save time.
+The year appears only when the summary covers more than one year.
+The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
+without stamps the messages reach the model without their numbers. For the same reason LCM-X adds no
+days to a summary rewritten by level-3 repair. Existing summaries keep their text.
+An issue or pull request number written as `(#12)` also gets a day when the summary covers message 12.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input
