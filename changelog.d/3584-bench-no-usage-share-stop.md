@@ -1,1 +1,0 @@
-- Bench: bench/fmp no longer stops a run when a Codex account's weekly window passes 95% (the --quota-stop option is gone), and the C1 compaction-probe throttle no longer pauses at 85% or stops when it cannot read the counter. A run still stops when the provider reports a usage limit (#3584).

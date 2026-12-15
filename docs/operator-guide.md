@@ -421,6 +421,10 @@ provenance through upgrade, rollback and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
+- **v0.32.1.** The store's format is the same as in v0.32.0; keep the database. On SQLite older than 3.51.3
+  the damage guard is gone again after going back (#1085). A reply in a chat that is not the current one, whose
+  long command output v0.32.1 stored in full, is stored only with that chat's next message (#3602); nothing stored
+  is lost.
 - **v0.32.0.** It changes the store's schema. v0.31.5 and v0.31.4 run on the changed store; keep the database. If
   v0.32.0 registered cloud embeddings on its own, the older release goes on sending message text to that
   provider until you set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false`; the v0.32.0 notes say what else stays.
