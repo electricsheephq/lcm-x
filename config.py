@@ -67,21 +67,18 @@ def _resolved_profile_home(raw_home: str) -> str:
 def lcm_env():
     """Resolve the home before consulting its registration pin.
 
-    Non-routing hosts keep live process-env semantics, including partial older
-    APIs. Only positively detected routing may fail closed; never call get_secret.
+    Non-routing hosts and processes without Hermes keep live process-env
+    semantics. Only positively detected routing may fail closed; never call get_secret.
     """
     try:
         from agent import secret_scope
-        routed = getattr(secret_scope, "serves_routed_profile", None)
-        multiplex = getattr(secret_scope, "is_multiplex_active", None)
-        routing = routed() if callable(routed) else callable(multiplex) and multiplex()
+        routing = secret_scope.serves_routed_profile()
     except Exception:
         return os.environ
     if not routing:
         return os.environ
     try:
-        scope_home = getattr(secret_scope, "current_secret_scope_home", lambda: None)
-        bound_home = scope_home()
+        bound_home = secret_scope.current_secret_scope_home()
         from hermes_cli.config import get_hermes_home
         home = get_hermes_home()
         home = _resolved_profile_home(str(home)) if home else None
@@ -99,10 +96,7 @@ def lcm_env():
         if mapping is None:
             if home in _profile_envs:
                 return _profile_envs[home]
-            # Floor hosts cannot stamp scope provenance: an unbound read must
-            # use its own pin or defaults, never reconstruct/borrow a scope.
-            build = getattr(secret_scope, "build_profile_secret_scope", None)
-            mapping = build(Path(home)) if home and callable(routed) and callable(build) else {}
+            mapping = secret_scope.build_profile_secret_scope(Path(home)) if home else {}
         return MappingProxyType(ChainMap({"HERMES_HOME": home}, mapping)) if home else mapping
     except Exception:
         return {}
