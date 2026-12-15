@@ -267,23 +267,27 @@ def canonical_frontier(
         leaf_set: min(group, key=lambda node: (-node.depth, node.node_id))
         for leaf_set, group in by_leaf_set.items()
     }
-    leaf_sets = list(representatives)
-    for index, left in enumerate(leaf_sets):
-        for right in leaf_sets[index + 1 :]:
-            if left & right and not (left <= right or right <= left):
-                raise CanonicalFrontierOverlapError(
-                    "summary lineages partially overlap without containment"
-                )
+    by_size: dict[int, list[frozenset[int]]] = {}
+    for leaf_set in representatives:
+        by_size.setdefault(len(leaf_set), []).append(leaf_set)
 
-    maximal = {
-        leaf_set
-        for leaf_set in leaf_sets
-        if not any(leaf_set < other for other in leaf_sets)
-    }
-    selected_ids = {
-        representatives[leaf_set].node_id
-        for leaf_set in maximal
-    }
+    # Sort only distinct sizes. Their sum is bounded by the total leaf memberships.
+    latest_by_leaf: dict[int, int] = {}
+    selected_ids: set[int] = set()
+    for size in sorted(by_size, reverse=True):
+        for leaf_set in by_size[size]:
+            node_id = representatives[leaf_set].node_id
+            previous = latest_by_leaf.get(next(iter(leaf_set)))
+            # In descending size order, each earlier overlapping set must contain
+            # this set. Then all leaves share the same most recent set (or none).
+            for leaf_id in leaf_set:
+                if latest_by_leaf.get(leaf_id) != previous:
+                    raise CanonicalFrontierOverlapError(
+                        "summary lineages partially overlap without containment"
+                    )
+                latest_by_leaf[leaf_id] = node_id
+            if previous is None:
+                selected_ids.add(node_id)
     return [node for node in nodes if node.node_id in selected_ids]
 
 
