@@ -78,13 +78,18 @@ does not expose this source SHA.
 ## Scanner and consent boundary
 
 The scanner remains enabled. The committed medium-or-higher baseline in
-`tests/fixtures/catalog-scanner-findings.json` includes `proc_access` (high) in
-`cpu_capacity.py` and `python_subprocess` (medium) in `inactive_record.py` and
-`runtime_identity.py`, with occurrence counts (2, 1 and 1 respectively). Added or
-removed medium-or-higher occurrences fail the real-host cell; critical findings fail.
-The CPU detector's read-only proc discovery currently produces CAUTION; no path
-literal is disguised to change that verdict. Historical 0.28.1 and rc1 payloads
-scan SAFE with the measured upstream scanner.
+`tests/fixtures/catalog-scanner-findings.json` is `python_subprocess` (medium) in
+`inactive_record.py` and `runtime_identity.py`, one occurrence each, as the scanner
+of the two pinned hosts (Hermes 1.0.3 and the pinned upstream main, plugin-guard-v17)
+reports it. Added or removed medium-or-higher occurrences fail the real-host cell;
+critical findings fail. Hermes 1.0.3 and later treat a read-only `/proc/self/cgroup`
+or `/proc/self/mountinfo` read as benign (`hermes_cli/plugins_install_scan_context.py`
+`is_own_proc_read`), so the CPU detector's proc discovery in `cpu_capacity.py` no
+longer produces the two `proc_access` (high) findings, and the candidate scans SAFE.
+Older hosts reported them and scanned CAUTION; no path literal is disguised to change
+that verdict. On these hosts the historical 0.28.1 payload scans CAUTION: a docstring
+in its `ingest_pem_scan.py` names a PEM header line, which the `embedded_private_key`
+rule flags (high in a docstring); later payloads reword it.
 
 The real-host cell uses isolated local Git transport and the ordinary catalog,
 scanner, checkout, revision metadata and engine loader. It proves those mechanics

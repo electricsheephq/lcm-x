@@ -1,6 +1,6 @@
 """Prepare pinned hosts, enforce the absolute gate, and compare reliability matrices.
 
-    python -m bench.instruments.reliability.ci prep --host ref-0.21.5 --root "$RUNNER_TEMP/hosts" --out hosts.json
+    python -m bench.instruments.reliability.ci prep --host upstream-v1.0.3 --root "$RUNNER_TEMP/hosts" --out hosts.json
     python -m bench.instruments.reliability.ci gate r1/results.jsonl r2/results.jsonl --open-issues open-issues.txt
 
 The gate fails on any ERROR, and on a FAIL in the G-REL-1 cell set unless every failed bar is declared by an
@@ -161,7 +161,9 @@ def gate(results: list[dict], open_issues: set[int], per_file: dict[str, list[di
                 if not failed and r["verdict"] != "FAIL":
                     continue
                 if failed:
-                    failed &= set(bars) | ({"B9"} if lane == "acp-process" and r["host"] == "upstream-uid" else set())
+                    # B9 gates on every host for the acp-process cells (before #3586 only on one retired pin);
+                    # a host without the flush seams scores B9 UNSUPPORTED, never FAIL.
+                    failed &= set(bars) | ({"B9"} if lane == "acp-process" else set())
                     if not failed:
                         continue
             uncovered = sorted(failed - declared)

@@ -58,6 +58,17 @@ def ensure_agent_context_engine_importable() -> None:
         def compress(self, messages, current_tokens=None, focus_topic=None):  # pragma: no cover - fallback default
             return messages
 
+        def prune_tool_results_only(self, messages, current_tokens=None, *, cold_cache=False, turn_start=None):
+            return messages, 0
+
+        def select_context(
+            self, request_messages, *, conversation_messages=None, incoming_message=None, budget_tokens: int = 0
+        ):
+            return None
+
+        def on_turn_complete(self, messages, usage=None, **kwargs) -> None:
+            return None
+
         def should_compress_preflight(self, messages) -> bool:
             return False
 
