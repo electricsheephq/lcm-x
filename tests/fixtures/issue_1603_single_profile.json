@@ -355,6 +355,6 @@
     "threshold_full_sweep_enabled": true,
     "turn_start_defer_ceiling": 0.0,
     "recall_exact_rerun_enabled": false,
-    "rollup_windowed_read_enabled": false
+    "rollup_paged_read_enabled": false
   }
 }

@@ -10,7 +10,7 @@ import logging
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple, Optional, Sequence
@@ -26,7 +26,7 @@ from .db_bootstrap import (
 )
 from .message_content import canonical_text
 from .sqlite_session import ConnectionPolicy, open_connection
-from .sqlite_util import _is_sqlite_locked_error
+from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
 
 logger = logging.getLogger(__name__)
 
@@ -132,14 +132,33 @@ class RollupStore:
             datetime.now(timezone.utc) + timedelta(seconds=_BUILD_LEASE_SECONDS)
         ).isoformat()
 
-    def _row_to_rollup(self, row: sqlite3.Row | None) -> dict[str, object] | None:
+    def _row_to_rollup(
+        self, row: sqlite3.Row | None, *, page_size: int | None = None,
+    ) -> dict[str, object] | None:
         if row is None:
             return None
         rollup_id = int(row["rollup_id"])
-        source_rows = self._conn.execute(
-            "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ? ORDER BY node_id",
-            (rollup_id,),
-        ).fetchall()
+        if page_size is None:
+            source_rows = self._conn.execute(
+                "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ? ORDER BY node_id",
+                (rollup_id,),
+            ).fetchall()
+        else:
+            # get_rollup holds the lock and snapshot from before the parent SELECT.
+            if page_size < 1:
+                raise ValueError("rollup page_size must be positive")
+            source_rows = []
+            after = float("-inf")
+            while True:
+                page = self._conn.execute(
+                    "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ? AND node_id > ? "
+                    "ORDER BY node_id LIMIT ?",
+                    (rollup_id, after, page_size),
+                ).fetchall()
+                source_rows.extend(page)
+                if len(page) < page_size:
+                    break
+                after = page[-1]["node_id"]
         return {
             "rollup_id": rollup_id,
             "period_kind": row["period_kind"],
@@ -160,16 +179,24 @@ class RollupStore:
         period_kind: str,
         period_start: str,
         scope: str,
+        *,
+        page_size: int | None = None,
     ) -> dict[str, object] | None:
-        row = self._conn.execute(
-            """
-            SELECT *
-            FROM lcm_rollups
-            WHERE period_kind = ? AND period_start = ? AND scope = ?
-            """,
-            (period_kind, period_start, scope),
-        ).fetchone()
-        return self._row_to_rollup(row)
+        with ExitStack() as stack:
+            if page_size is not None:
+                stack.enter_context(self._write_lock)
+                stack.enter_context(_sqlite_savepoint(self._conn))
+            row = self._conn.execute(
+                """
+                SELECT *
+                FROM lcm_rollups
+                WHERE period_kind = ? AND period_start = ? AND scope = ?
+                """,
+                (period_kind, period_start, scope),
+            ).fetchone()
+            if page_size is None:
+                return self._row_to_rollup(row)
+            return self._row_to_rollup(row, page_size=page_size)
 
     def upsert_building(
         self, period_kind: str, period_start: str, scope: str, *,

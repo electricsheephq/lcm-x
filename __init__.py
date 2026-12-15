@@ -260,7 +260,7 @@ def _preanswer_recall(active_engine, recall_args):
     raw = active_engine.handle_tool_call(
         "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False,
         later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-        summary_event_time=False,
+        summary_event_time=False, exact_rerun=False,
     )
     payload = json.loads(raw) if isinstance(raw, str) else raw
     hits = payload.get("hits") if isinstance(payload, dict) else None
@@ -634,26 +634,23 @@ def register(ctx):
 
     # Ship the same recall contract through both Hermes plugin skill
     # registration (explicit qualified loads) and the installer's ordinary
-    # profile skill link (normal discovery). Older hosts simply lack this
-    # capability and keep their existing schema-driven behavior.
+    # profile skill link (normal discovery).
     skill_root = Path(__file__).resolve().parent / "skills" / "hermes-lcm"
-    register_skill = getattr(ctx, "register_skill", None)
-    if callable(register_skill):
-        try:
-            register_skill(
-                "hermes-lcm",
-                skill_root / "SKILL.md",
-                description=(
-                    "Use, configure, diagnose, and recall exact evidence "
-                    "with the Hermes-LCM lossless context plugin."
-                ),
-            )
-        except Exception as exc:
-            logger.warning(
-                "LCM bundled skill registration did not complete; normal "
-                "profile skill discovery may still be available: %s",
-                exc,
-            )
+    try:
+        ctx.register_skill(
+            "hermes-lcm",
+            skill_root / "SKILL.md",
+            description=(
+                "Use, configure, diagnose, and recall exact evidence "
+                "with the Hermes-LCM lossless context plugin."
+            ),
+        )
+    except Exception as exc:
+        logger.warning(
+            "LCM bundled skill registration did not complete; normal "
+            "profile skill discovery may still be available: %s",
+            exc,
+        )
 
     if active:
         def _lcm_prompt_section(info):
@@ -670,13 +667,9 @@ def register(ctx):
             except Exception:
                 return ""
 
-        register_section = getattr(ctx, "register_system_prompt_section", None)
-        if callable(register_section):
-            try:
-                register_section("lcm-x", _lcm_prompt_section)
-            except (TypeError, ValueError):
-                logger.info("LCM system-prompt section unavailable on this Hermes host; continuing")
-        else:
+        try:
+            ctx.register_system_prompt_section("lcm-x", _lcm_prompt_section)
+        except (AttributeError, TypeError, ValueError):
             logger.info("LCM system-prompt section unavailable on this Hermes host; continuing")
 
     # Subscribe to the host's explicit subagent lifecycle events when available.
@@ -992,35 +985,28 @@ def register(ctx):
             except Exception as exc:
                 logger.debug("LCM post_llm_call ingest error: %s", exc)
 
-        register_hook = getattr(ctx, "register_hook", None)
-        if callable(register_hook):
-            register_hook("post_llm_call", _on_post_llm_call)
-            logger.debug("LCM registered post_llm_call hook for per-turn ingest")
-            try:
-                register_hook("pre_api_request", _on_live_delegate_child_list)
-            except Exception as exc:
-                logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
-            if active and config.turn_start_defer_ceiling:
-                # Hermes can report a normalized stop reason separately from usage.
-                def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
-                    if active and session_id and turn_id:
-                        use_active_lcm_engine(
-                            lambda active_engine: active_engine._note_turn_start_defer_response(
-                                finish_reason, turn_id=turn_id,
-                            ),
-                            session_id=session_id,
-                            timeout=0,
-                        )
+        ctx.register_hook("post_llm_call", _on_post_llm_call)
+        logger.debug("LCM registered post_llm_call hook for per-turn ingest")
+        try:
+            ctx.register_hook("pre_api_request", _on_live_delegate_child_list)
+        except Exception as exc:
+            logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
+        if active and config.turn_start_defer_ceiling:
+            # Hermes can report a normalized stop reason separately from usage.
+            def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
+                if active and session_id and turn_id:
+                    use_active_lcm_engine(
+                        lambda active_engine: active_engine._note_turn_start_defer_response(
+                            finish_reason, turn_id=turn_id,
+                        ),
+                        session_id=session_id,
+                        timeout=0,
+                    )
 
-                try:
-                    register_hook("post_api_request", _on_post_api_request)
-                except Exception as exc:
-                    logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
-        else:
-            logger.warning(
-                "LCM-X: this Hermes host has no plugin register_hook (below the supported floor); "
-                "the per-turn ingest hook is not registered. Upgrade Hermes."
-            )
+            try:
+                ctx.register_hook("post_api_request", _on_post_api_request)
+            except Exception as exc:
+                logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 

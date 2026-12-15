@@ -555,11 +555,11 @@ Hermes host discovery/status mismatch, not an LCM storage or compaction failure.
 
 ### Startup log mentions `context-engine schemas` or `Path B fallback`
 
-This is expected on older Hermes hosts that do not advertise
-`context_engine_tool_handlers_receive_messages`, including Hermes Agent v0.16.
-LCM tools are still available through the context-engine schema/dispatch path
-(Path B). The plugin intentionally avoids standalone plugin-registry tool
-registration (Path A) on those hosts because Path A would shadow Path B and lose
+This is expected on every supported Hermes (1.0.3 and later): no host advertises
+`context_engine_tool_handlers_receive_messages`, so LCM tools are served through
+the context-engine schema/dispatch path (Path B), the live path rather than a
+fallback. The plugin intentionally avoids standalone plugin-registry tool
+registration (Path A) on such hosts because Path A would shadow Path B and lose
 current-turn ingest.
 
 Healthy signals are the same as above: selected context engine `lcm-x`, 13 default
@@ -695,7 +695,7 @@ Useful environment variables:
 | `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
-| `LCM_ROLLUP_WINDOWED_READ_ENABLED` | `false` | Reserved for windowed reads by the rollup builder. Has no effect yet. Example: `LCM_ROLLUP_WINDOWED_READ_ENABLED=false`. |
+| `LCM_ROLLUP_PAGED_READ_ENABLED` | `false` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. Off by default. |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
@@ -719,7 +719,7 @@ Useful environment variables:
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `4` | Stage-1 prescreen breadth for two-stage KNN: `M = multiplier × k` lowest-Hamming-distance survivors are exact-rescored |
 | `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order. When the embedding privacy residual detector refuses a candidate snippet, no rerank request is sent to Voyage (query embedding may already have run). The rerank stage keeps the incoming order and reports `provenance.rerank` as `skipped: privacy-withheld candidate (N of M)` (N refused snippets in a window of M); any other embedding privacy-policy error (a refused query, a policy revision mismatch, a dispatch-time check) fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_RERANK_MODEL` | `rerank-2.5-lite` | Voyage reranker model used by `lcm_recall`; set `rerank-2.5` for the quality-oriented model |
-| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Reserved for rerunning full-text recall for exact queries after its time share expires. Has no effect yet. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
+| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Lets the recall tool retry full-text search for identifier and quoted queries whose full-text time share expired, even when semantic search returned hits. The optional rerun uses at most half the time left in the request (`recall_query_timeout_s`, default 8 s). Per-turn proactive recall and the pre-answer evidence hook skip this optional rerun. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
 | `LCM_RECALL_DELIVERY_ORDER` | `score` | Config field `recall_delivery_order`; `time` delivers the same selected hits oldest to newest by host observation time, then untimed hits and summaries in score order. Ties keep score order. Applies only to model-called hits delivery; session delivery and internal recall keep their existing order. Unknown values warn and use `score`. |
 | `LCM_RECALL_HIDE_COPIES` | `off` | Config field `recall_hide_copies`. Set `all` to group marked copies after fusion in agent-called `lcm_recall` with default delivery. Use `/lcm doctor dedupe mark` to populate markers. Grouping does not refill an arm's candidate slots. Unknown values use `off`. See [retrieval tools](retrieval-tools.md#grouping-marked-copies). |
 | `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, hits delivery reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
@@ -802,9 +802,12 @@ Rollups strip any exact coverage lines copied to the start of their output.
 `LCM_SUMMARY_CITATION_DATES=true` writes the day beside a cited message number, for example
 `(#12 on 12-04)` or `(#12, #15 on 12-04 to 12-05)`. It applies to new summaries that cover more than one
 local day, because the coverage line already shows the day of the others. A line that already shows a
-date such as `2026-12-04`, `12-04` or `4 December` gets none, and neither does a line whose nearest
-heading shows that very day. When the model copied a day in this form beside a message number, LCM-X
-checks it against the stored message and corrects it. A tilde marks a day known only from the save time.
+date such as `2026-12-04`, `12-04`, `12/04` or `4 December` gets none, and neither does a line whose nearest
+heading shows that very day. LCM-X leaves message numbers between backticks or in fenced code blocks
+as written. When the model copied a day in this form beside a message number, LCM-X checks it against
+the stored message and corrects it. In a summary that covers one day it removes such a day instead,
+because the coverage line shows that day, and it also removes a day beside a message without a usable
+time. A tilde marks a day known only from the save time.
 The year appears only when the summary covers more than one year.
 The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
 without stamps the messages reach the model without their numbers. For the same reason LCM-X adds no
@@ -1179,16 +1182,24 @@ session.
 
 ### Hermes checkpoint gate (`compression.checkpoint_required`)
 
-Hermes's opt-in `compression.checkpoint_required` gate refuses, at agent init,
-an engine that may rewrite or remove host-transcript messages outside
-`compress()`; that check is the compaction-authority resolver
-`engine_compacts_outside_compress` (hermes-agent#94983). LCM-X declares
-`compacts_outside_compress = False` (#2215): `compress()` is the only place it
-rewrites or removes host-transcript messages, so the check accepts it. With the
-gate armed, Hermes's `compress()` also needs an active API-v2 checkpoint memory
-provider, which Hermes does not bundle; arm the gate only with one installed.
-The gate is off by default and LCM-X never sets it. On a Hermes build without
-the gate, or without the resolver, the declaration does nothing.
+LCM-X declares `compacts_outside_compress = False` (#2215): `compress()` is the
+only place it rewrites or removes host-transcript messages. The declaration was
+written for the compaction-authority resolver `engine_compacts_outside_compress`
+(hermes-agent#94983), which would refuse such an engine at agent init. No
+supported Hermes (1.0.3 or current main) has that resolver or rejects any engine
+on `compacts_outside_compress`, so today nothing reads the declaration. Hermes's
+opt-in `compression.checkpoint_required` setting does exist: armed, it withholds
+proactive tool-result pruning and server-side native compaction, and Hermes's
+`compress()` needs an active API-v2 checkpoint memory provider, which Hermes does
+not bundle; arm it only with one installed. It is off by default and LCM-X never
+sets it.
+
+One agent-init refusal does exist, independent of the context engine: with
+`compression.checkpoint_required` on and the `codex_app_server` API mode, Hermes
+raises `RuntimeError` (`BLOCKED_MISSING_PREREQUISITE`) when it builds the agent,
+because the codex app-server compacts its own thread without a pre-compaction
+boundary (`agent/conversation_compression_checkpoint.py`, called from
+`agent/agent_init.py`). Disable the setting or use another API mode.
 
 ### Preset inspection and dry-run suggestions
 

@@ -244,8 +244,7 @@ def put_store_on_host_list(path: str) -> None:
 
             track_connection(path)
         except Exception as exc:
-            if not (isinstance(exc, ModuleNotFoundError) and exc.name == "hermes_cli.sqlite_safe_read"):
-                failed(exc)  # an older Hermes without the list gets none while it runs
+            failed(exc)
 
     try:
         threading.Thread(target=enter, name="lcm-host-list", daemon=True).start()

@@ -20,8 +20,10 @@ def host_uid_capable() -> bool:
     global _host_uid_capability
     if _host_uid_capability is None:
         try:
-            fields = import_module("agent.message_metadata").PERSISTENCE_ONLY_MESSAGE_FIELDS
-            _host_uid_capability = "message_uid" in fields
+            # Every supported Hermes (>=1.0.3) lists message_uid in PERSISTENCE_ONLY_MESSAGE_FIELDS; without the
+            # module (no Hermes, or the unit-test stand-in) the probe still fails closed.
+            import_module("agent.message_metadata")
+            _host_uid_capability = True
         except Exception:
             _host_uid_capability = False
     return _host_uid_capability

@@ -67,29 +67,22 @@ def _resolved_profile_home(raw_home: str) -> str:
 def lcm_env():
     """Resolve the home before consulting its registration pin.
 
-    Non-routing hosts keep live process-env semantics, including partial older
-    APIs. Only positively detected routing may fail closed; never call get_secret.
+    Non-routing hosts and processes without Hermes keep live process-env
+    semantics. Only positively detected routing may fail closed; never call get_secret.
     """
     try:
         from agent import secret_scope
-        routed = getattr(secret_scope, "serves_routed_profile", None)
-        multiplex = getattr(secret_scope, "is_multiplex_active", None)
-        routing = routed() if callable(routed) else callable(multiplex) and multiplex()
+        routing = secret_scope.serves_routed_profile()
     except Exception:
         return os.environ
     if not routing:
         return os.environ
     try:
-        scope_home = getattr(secret_scope, "current_secret_scope_home", lambda: None)
-        bound_home = scope_home()
-        try:
-            from hermes_cli.config import get_hermes_home
-            home = get_hermes_home()
-        except ImportError:
-            home = bound_home
+        bound_home = secret_scope.current_secret_scope_home()
+        from hermes_cli.config import get_hermes_home
+        home = get_hermes_home()
         home = _resolved_profile_home(str(home)) if home else None
-        current_scope = getattr(secret_scope, "current_secret_scope", lambda: None)
-        mapping = current_scope()
+        mapping = secret_scope.current_secret_scope()
         if mapping is not None and bound_home:
             try:
                 from hermes_constants import get_hermes_home_override
@@ -103,10 +96,7 @@ def lcm_env():
         if mapping is None:
             if home in _profile_envs:
                 return _profile_envs[home]
-            # Floor hosts cannot stamp scope provenance: an unbound read must
-            # use its own pin or defaults, never reconstruct/borrow a scope.
-            build = getattr(secret_scope, "build_profile_secret_scope", None)
-            mapping = build(Path(home)) if home and callable(routed) and callable(build) else {}
+            mapping = secret_scope.build_profile_secret_scope(Path(home)) if home else {}
         return MappingProxyType(ChainMap({"HERMES_HOME": home}, mapping)) if home else mapping
     except Exception:
         return {}
@@ -519,59 +509,104 @@ def _parse_yaml_fallback_scalar(value: str):
         return value
 
 
+def _config_yaml_file_identity(cfg_path: Path) -> tuple | None:
+    """Stat identity of the file, or None when it cannot be statted (fresh-read path)."""
+    try:
+        st = cfg_path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+# Parsed-document cache for _load_hermes_config_yaml (#3515). One plugin
+# registration makes ~11 calls against the same profile file and each call used
+# to parse the whole document (measured: ~1.0 s of every process start-up). A
+# parse is a pure function of the file bytes plus the parser that reads them,
+# so rows key on file identity — path + (dev, ino, size, mtime_ns, ctime_ns) —
+# pinned to the parser object that produced the document. Every call re-stats
+# the file, so the staleness *decision* is never cached; any doubt (no row,
+# changed identity, swapped parser) takes the original uncached path, and so
+# does every failure (stat, read, parse — only successful parses are stored).
+# One row per path: a rewrite replaces the row instead of accumulating
+# history, and a file that cannot be statted (deleted, or a race with a
+# rename-replace) retires its row, so a recreation is never served stale —
+# the absence marker the host's declaration cache carries in its signature.
+# Two in-place rewrites inside one coarse clock tick with identical size are
+# indistinguishable by stat identity; that is the same assumption the host's
+# pm/declaration_cache and plugin_catalog memos make, and in-place same-size
+# same-tick config writers do not exist (editors rename over the file, which
+# moves ino/ctime). Cached documents are SHARED across callers — callers must
+# treat the returned dict as read-only (all in-tree callers already do), the
+# same contract as the host's plugin-catalog memo.
+_CONFIG_YAML_CACHE: dict[str, tuple[tuple, object, dict]] = {}
+
+
 def _load_hermes_config_yaml(cfg_path: Path | None = None) -> dict[str, Any]:
+    """Read the profile config.yaml; the parsed document is cached per file identity.
+
+    The returned dict is shared with other callers: treat it as read-only.
+    """
     cfg_path = _hermes_config_path() if cfg_path is None else cfg_path
+    key = str(cfg_path)
+    identity = _config_yaml_file_identity(cfg_path)
+    parser = yaml if yaml is not None else ruamel_yaml
+    if identity is None:
+        _CONFIG_YAML_CACHE.pop(key, None)  # absent/unstattable: retire the row
+    else:
+        row = _CONFIG_YAML_CACHE.get(key)
+        if row is not None and row[0] == identity and row[1] is parser:
+            return row[2]
     try:
         text = cfg_path.read_text()
     except Exception:
         return {}
-    if yaml is not None:
+    doc: dict[str, Any] | None = None
+    if parser is not None:
         try:
-            loaded = yaml.safe_load(text) or {}
-            return loaded if isinstance(loaded, dict) else {}
+            if parser is yaml:
+                loaded = yaml.safe_load(text) or {}
+            else:
+                loaded = _plain_yaml_value(ruamel_yaml.YAML(typ="safe", pure=True).load(text))
+            doc = loaded if isinstance(loaded, dict) else {}
         except Exception:
             return {}
-
-    if ruamel_yaml is not None:
-        try:
-            loaded = _plain_yaml_value(ruamel_yaml.YAML(typ="safe", pure=True).load(text))
-            return loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            return {}
-
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip()
-        content = line
-        quoted_scalar = r"(?:^\s*|^[^:#]*:\s*)(?:" + _YAML_QUOTED_SCALAR + ")"
-        if line.partition(":")[2].lstrip().startswith("["):
-            quoted_scalar = r"(?<=[\[,])\s*(?:" + _YAML_QUOTED_SCALAR + ")|" + quoted_scalar
-        for match in re.finditer(quoted_scalar + r"|(?<!\S)#", line):
-            if match.group() == "#":
-                content = line[:match.start()]
-                break
-        if ":" not in content:
-            continue
-        indent = len(line) - len(line.lstrip(" \t"))
-        key, raw_value = line.strip().split(":", 1)
-        # Unquote the key as well as the value below. PyYAML resolves `"": 0.5`
-        # to an empty-string key, which callers reject; without this the
-        # fallback keeps the literal two-character key `""` and the entry
-        # survives. That divergence only appears where PyYAML is absent, so it
-        # passes locally and fails in CI.
-        key = key.strip().strip("'\"")
-        while stack and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1] if stack else root
-        value = raw_value.strip()
-        if not value or value.startswith("#"):
-            child: dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-            continue
-        parent[key] = _parse_yaml_fallback_scalar(value)
-    return root
+    else:
+        root: dict[str, Any] = {}
+        stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
+        for raw_line in text.splitlines():
+            line = raw_line.rstrip()
+            content = line
+            quoted_scalar = r"(?:^\s*|^[^:#]*:\s*)(?:" + _YAML_QUOTED_SCALAR + ")"
+            if line.partition(":")[2].lstrip().startswith("["):
+                quoted_scalar = r"(?<=[\[,])\s*(?:" + _YAML_QUOTED_SCALAR + ")|" + quoted_scalar
+            for match in re.finditer(quoted_scalar + r"|(?<!\S)#", line):
+                if match.group() == "#":
+                    content = line[:match.start()]
+                    break
+            if ":" not in content:
+                continue
+            indent = len(line) - len(line.lstrip(" \t"))
+            key_name, raw_value = line.strip().split(":", 1)
+            # Unquote the key as well as the value below. PyYAML resolves `"": 0.5`
+            # to an empty-string key, which callers reject; without this the
+            # fallback keeps the literal two-character key `""` and the entry
+            # survives. That divergence only appears where PyYAML is absent, so it
+            # passes locally and fails in CI.
+            key_name = key_name.strip().strip("'\"")
+            while stack and indent <= stack[-1][0]:
+                stack.pop()
+            parent = stack[-1][1] if stack else root
+            value = raw_value.strip()
+            if not value or value.startswith("#"):
+                child: dict[str, Any] = {}
+                parent[key_name] = child
+                stack.append((indent, child))
+                continue
+            parent[key_name] = _parse_yaml_fallback_scalar(value)
+        doc = root
+    if identity is not None:
+        _CONFIG_YAML_CACHE[key] = (identity, parser, doc)
+    return doc
 
 
 _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
@@ -1231,7 +1266,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
     _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
     _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool),
-    _EnvFieldSpec("rollup_windowed_read_enabled", "LCM_ROLLUP_WINDOWED_READ_ENABLED", bool),
+    _EnvFieldSpec("rollup_paged_read_enabled", "LCM_ROLLUP_PAGED_READ_ENABLED", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1755,7 +1790,7 @@ class LCMConfig:
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
     # The history switches came after the summary fields; appended last for the same reason.
     recall_exact_rerun_enabled: bool = False
-    rollup_windowed_read_enabled: bool = False
+    rollup_paged_read_enabled: bool = False
     # The citation-date switch came after the history switches; appended last for the same reason.
     summary_citation_dates: bool = False
 

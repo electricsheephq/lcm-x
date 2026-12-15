@@ -436,6 +436,18 @@ def test_issue_3587_raising_carrier_split_predicts_merge(monkeypatch):
                                                     {"role": "user", "content": "Human."}) is True
 
 
+@pytest.mark.parametrize("prompt_builder", ["absent", "present"])
+def test_steer_row_never_predicts_a_merge(monkeypatch, prompt_builder):
+    """#3586: the steer kind is the literal every supported host uses; no agent.prompt_builder lookup."""
+    module = ModuleType("agent.prompt_builder")
+    module.STEER_DISPLAY_KIND = "not-steer"  # a lookup would change the verdict; the literal must not
+    monkeypatch.setitem(sys.modules, "agent.prompt_builder", module if prompt_builder == "present" else None)
+    following = {"role": "user", "content": _HUMAN}
+    assert engine_module._host_will_merge_user_rows(
+        {"role": "user", "content": "Steer text.", "display_kind": "steer"}, following) is False
+    assert engine_module._host_will_merge_user_rows({"role": "user", "content": "Plain text."}, following) is True
+
+
 @pytest.mark.parametrize("key", ["model_only", "host_model_only"])
 @pytest.mark.parametrize("following", [
     {"role": "assistant", "content": "A human-visible reply."},
