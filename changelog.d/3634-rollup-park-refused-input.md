@@ -1,0 +1,1 @@
+- Fix: Park rollups when every summary route refuses the full input solely for size, without tripping the rollup circuit. Retry when the sources or the rollup's LCM-X summary settings change, or on an operator rebuild.

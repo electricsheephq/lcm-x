@@ -1020,6 +1020,17 @@ one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
 ceiling for that period.
 
+When every route in the summary model chain is tried at both level 1 and
+level 2 and refuses each request solely for size, the rollup stays stale and is
+marked parked. That refusal does not open the rollup circuit or pause other
+rollup builds. Maintenance retries a parked rollup when its sources change or
+when one of the LCM-X summary settings used for that rollup changes. An operator
+can also retry a parked period with `/lcm rollups rebuild`.
+
+With the default empty `summary_model`, Hermes selects the model. If you
+change that model in Hermes, run `/lcm rollups rebuild` for the parked period.
+Changing only the Hermes model leaves the rollup parked.
+
 A week or month becomes `ready` once every day with content has a `ready`
 daily rollup. If a closed content day has no row, the aggregate queues it for
 a later pass. Publishing a changed daily marks its containing week and month
