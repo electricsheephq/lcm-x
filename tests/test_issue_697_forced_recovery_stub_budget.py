@@ -151,8 +151,10 @@ def test_t5_non_forced_assembly_matches_base_message_bytes(engine):
         stub_over_cap_tool_results=False,
     )
 
-    # Literal base output, verified by the red-base run before changing engine.py.
+    # Literal base output, verified by the red-base run before changing engine.py (including the model-only mark
+    # since #3586).
     assert json.dumps(out, ensure_ascii=False).encode() == (
         b'[{"role": "system", "content": "system"}, {"role": "user", '
-        b'"content": "[Current user objective preserved from compacted history]\\nrun tools"}]'
+        b'"content": "[Current user objective preserved from compacted history]\\nrun tools", '
+        b'"display_metadata": {"model_only": true}}]'
     )

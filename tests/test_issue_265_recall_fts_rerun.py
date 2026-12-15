@@ -341,6 +341,7 @@ def test_summaries_only_recall_never_reruns_its_fallback_fts(recall_case, monkey
 @pytest.mark.parametrize("mode", ("saturation", "uncapped"))
 def test_no_rerun_without_capped_expiry(recall_case, monkeypatch, mode):
     case = recall_case
+    # Unlike real saturation, this case uses a deadline-shaped payload without the busy marker to guard the cap check.
     case.make_fts(capped=mode == "saturation", advance=mode != "saturation")
     monkeypatch.setattr(lcm_tools, "_resolve_recall_provider", lambda *_a, **_k: None)
     payload = _recall(case)

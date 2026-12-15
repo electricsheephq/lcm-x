@@ -604,4 +604,4 @@ def test_host_equal_or_none_preserves_p1_e2_base_bytes(tmp_path, monkeypatch, es
     out = trace[0]["out"]
     assert out[1]["content"].startswith("reply to T4") and not trace[0]["inserted"]
     digest = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
-    assert digest == "753a59bec6fddd1e0c9ec4777d5e3b0b808d69edefaee038d38b65639f1acbad", digest
+    assert digest == "1763c4d0b867b6b3f90f236b5ffcedef62b0da10cbaf23d09b349fc81ca45654", digest

@@ -338,6 +338,7 @@ jobs:
           - bench/instruments/history_card/tests
           - bench/instruments/quick_card/tests
           - bench/instruments/reliability
+          - bench/instruments/s2_realclock/tests
           - bench/instruments/scale389/tests
           - bench/scoreboard
           - bench/tools/tests
@@ -406,7 +407,7 @@ jobs:
           python scripts/ci/check_tests_ran.py
           --junit reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4}/main.xml
           reports/test-{3.11,3.12,3.13,3.14}/privacy.xml
-          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-scale389-tests,scoreboard,tools-tests}.xml
+          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-s2_realclock-tests,instruments-scale389-tests,scoreboard,tools-tests}.xml
 
   session-end-attribution-cost:
     runs-on: ubuntu-latest
