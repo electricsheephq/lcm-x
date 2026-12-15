@@ -547,6 +547,7 @@ _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # budget; hybrid recall reserves the remainder for provider resolution, vector
 # arms, hydration, fusion, and optional reranking.
 _LCM_RECALL_FTS_MAX_BUDGET_FRACTION = 0.25
+_LCM_RECALL_EXACT_RERUN_TIME_SHARE = 0.5
 # Disclosure for a capped FTS expiry. Removed again when the arm is re-run (#265).
 _LCM_RECALL_FTS_CAPPED_REASON = "full-text arm capped to preserve semantic recall budget"
 # The vector-corpus preflight guards the budget split above, so its own scan
@@ -5358,12 +5359,15 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     def _run_fts_arm(fallback: bool = False, *, optional_rerun: bool = False) -> None:
         nonlocal timed_out, served_fts_index, fts_capped_expiry
         fts_deadline = deadline
+        if optional_rerun:
+            start = time.monotonic()
+            fts_deadline = min(deadline, start + (deadline - start) * _LCM_RECALL_EXACT_RERUN_TIME_SHARE)
         fts_sub_budget_applied = False
         configured_provider = provider_override or str(
             getattr(engine._config, "embedding_provider", "") or ""
         ).strip()
         configured_model = effective_embedding_model(configured_provider, getattr(engine._config, "embedding_model", ""))
-        # A fallback gets the full remaining budget (#887).
+        # The ordinary fallback keeps the full remaining budget (#887).
         semantic_available = (
             not fallback
             and embeddings_enabled
@@ -5698,6 +5702,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # queries can also retry with semantic hits in hand. Per-turn recall (proactive
     # recall and the pre-answer evidence hook) opts out of that extension so it
     # keeps the original per-turn behavior.
+    # The optional rerun uses at most half the remaining time, so delivery keeps the rest.
     fts_rerun = (
         fts_capped_expiry
         and not arm_hits.get("summary")
