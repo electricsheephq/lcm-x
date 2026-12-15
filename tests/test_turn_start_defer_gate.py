@@ -350,6 +350,20 @@ def test_a_dropped_hook_fails_open_and_the_next_deferral_starts_a_new_episode(pi
     assert eng._turn_start_deferred_checks == 2
 
 
+def test_a_new_turn_logs_info_even_when_the_last_turn_ended_without_a_callback(pinned_response_hook, caplog):
+    """#3586 review: a turn that ends on a terminal failure skips on_turn_complete, and a one-message next turn runs
+    no gate check before its first deferral. That deferral starts its own episode."""
+    eng, current, hooks = pinned_response_hook()
+    with caplog.at_level(logging.DEBUG):
+        for turn_id in ("turn-1", "turn-2"):
+            current.turn_id = turn_id  # no completion callback and no gate check between the turns
+            eng.update_from_response({"prompt_tokens": TRIGGER})
+            hooks["post_api_request"](session_id="hook-session", turn_id=turn_id, finish_reason="tool_use")
+            assert eng.should_compress(TRIGGER) is False
+    assert _deferral_levels(caplog) == [logging.INFO, logging.INFO]
+    assert eng._turn_start_deferred_checks == 2
+
+
 def test_reversed_response_order_fails_open(pinned_response_hook):
     eng, current, hooks = pinned_response_hook()
     hooks["post_api_request"](session_id="hook-session", turn_id=current.turn_id, finish_reason="tool_calls")

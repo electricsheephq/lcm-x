@@ -1123,6 +1123,7 @@ class LCMEngine(
         # None is turn start. An empty ID denotes a direct response from a host without turn IDs.
         self._turn_start_defer_mid_turn_id: str | None = None
         self._turn_start_defer_logged = False
+        self._turn_start_defer_logged_turn_id: str | None = None  # The turn whose deferral set the logged flag.
         self._turn_start_deferred_checks = 0
         self._turn_start_defer_seen: set[tuple[int, int, float, bool]] = set()
         self._window_anchored_trigger: tuple[int, int] | None = None
