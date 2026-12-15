@@ -15532,7 +15532,7 @@ class LCMEngine(
         threshold = int(self.threshold_tokens or 0)
         prompt_tokens = int(self.last_prompt_tokens or 0)
         # Zero is the fallback when the provider did not report a prompt size.
-        if threshold > 0 and prompt_tokens >= 0.85 * threshold:
+        if threshold > 0 and prompt_tokens >= threshold:
             _set_turn_allowance(key, 0)
             return
         _set_turn_allowance(key, count)

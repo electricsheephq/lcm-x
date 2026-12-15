@@ -330,20 +330,21 @@ def test_two_turn_ends_replace_allowance_when_threshold_is_zero(turn_path):
 @pytest.mark.parametrize(
     "threshold,window,prompt_tokens,expected_allowance",
     [
-        pytest.param(10_000, 20_000, 8_499, 1, id="below-85-percent"),
-        pytest.param(10_000, 20_000, 8_500, 0, id="at-85-percent"),
+        pytest.param(10_000, 20_000, 9_999, 1, id="below-threshold"),
         pytest.param(10_000, 20_000, 10_000, 0, id="at-threshold"),
+        pytest.param(10_000, 20_000, 10_001, 0, id="above-threshold"),
         pytest.param(0, 20_000, 9_999, 1, id="compaction-disabled"),
-        pytest.param(10_000, 0, 8_499, 1, id="zero-window-below-85-percent"),
-        pytest.param(10_000, 0, 8_500, 0, id="zero-window-at-85-percent"),
-        pytest.param(10_000, None, 8_499, 1, id="unknown-window-below-85-percent"),
-        pytest.param(10_000, None, 8_500, 0, id="unknown-window-at-85-percent"),
+        pytest.param(10_000, 0, 9_999, 1, id="zero-window-below-threshold"),
+        pytest.param(10_000, 0, 10_000, 0, id="zero-window-at-threshold"),
+        pytest.param(10_000, None, 9_999, 1, id="unknown-window-below-threshold"),
+        pytest.param(10_000, None, 10_000, 0, id="unknown-window-at-threshold"),
         pytest.param(2_000, 20_000, 0, 1, id="missing-provider-usage"),
-        pytest.param(100_000, 1_000_000, 10_000, 1, id="large-window-below-85-percent"),
-        pytest.param(100_000, 1_000_000, 90_000, 0, id="large-window-above-85-percent"),
+        pytest.param(100_000, 1_000_000, 99_999, 1, id="large-window-below-threshold"),
+        pytest.param(100_000, 1_000_000, 100_000, 0, id="large-window-at-threshold"),
+        pytest.param(750_000, 1_000_000, 675_000, 1, id="post-compaction-at-90-percent"),
     ],
 )
-def test_turn_request_yields_at_compaction_margin(
+def test_turn_request_yields_at_compaction_threshold(
     session, monkeypatch, threshold, window, prompt_tokens, expected_allowance,
 ):
     session.threshold_tokens = threshold
@@ -474,7 +475,7 @@ def test_registry_evicts_oldest_and_next_turn_restores_it(turn_path, monkeypatch
     assert len(calls) == 1
 
 
-def test_near_compaction_defers_admitted_build_before_its_first_call(session, monkeypatch, rollup_clock, caplog):
+def test_threshold_withdrawal_defers_admitted_build_before_its_first_call(session, monkeypatch, rollup_clock, caplog):
     session.threshold_tokens = 10_000
     when = rollup_clock[0] - timedelta(days=2)
     day = when.date().isoformat()
@@ -486,7 +487,7 @@ def test_near_compaction_defers_admitted_build_before_its_first_call(session, mo
     build_day = rollup_builder.build_day
 
     def withdraw(*args, **kwargs):
-        session.last_prompt_tokens = 8_500
+        session.last_prompt_tokens = 10_000
         session._schedule_rollups_after_turn()
         return build_day(*args, **kwargs)
 
@@ -507,7 +508,7 @@ def test_near_compaction_defers_admitted_build_before_its_first_call(session, mo
     assert not any(record.message.startswith("LCM rollup build:") for record in caplog.records)
 
 
-def test_near_compaction_during_model_call_keeps_that_build_and_stops_the_pass(
+def test_threshold_withdrawal_during_model_call_keeps_that_build_and_stops_the_pass(
     turn_path, monkeypatch, rollup_clock,
 ):
     engine, module, end_turn, calls = turn_path
@@ -535,7 +536,7 @@ def test_near_compaction_during_model_call_keeps_that_build_and_stops_the_pass(
     try:
         assert started.wait(10)
         assert builder._remaining_turn_allowance(key) == 1
-        engine.last_prompt_tokens = 8_500
+        engine.last_prompt_tokens = 10_000
         end_turn()
         assert key not in builder._TURN_ALLOWANCES
     finally:
@@ -543,7 +544,7 @@ def test_near_compaction_during_model_call_keeps_that_build_and_stops_the_pass(
     assert engine.drain_rollup_maintenance(10)
     assert passes == [(2, False, 1)]
     assert sorted(_days(engine).values()) == ["ready", "stale"]
-    engine.last_prompt_tokens = 8_499
+    engine.last_prompt_tokens = 9_999
     end_turn()
     assert engine.drain_rollup_maintenance(10)
     assert passes == [(2, False, 1), (2, False, 1)]

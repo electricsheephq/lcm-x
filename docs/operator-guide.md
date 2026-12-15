@@ -1061,11 +1061,16 @@ seed rows. The per-pass build limit, time budget and spend guard still apply.
 
 At turn end, LCM-X uses the prompt size the provider reported for the turn's last
 request. With a positive compaction threshold, LCM-X withdraws the allowance and
-skips the request when that size reaches 85% of the threshold. A threshold of
-zero or less leaves the allowance available. A provider that reports no prompt
-size never triggers withdrawal. A session whose compaction makes no progress
-stays paused until compaction succeeds and a completed turn reports a size below
-85% of the threshold.
+skips the background pass request when that size reaches the threshold. A
+threshold of zero or less leaves the allowance available.
+
+The reported size excludes the turn's final answer and the next user message.
+If their addition brings the prompt to the threshold, the pause misses that
+crossing and a rollup model call can run alongside compaction. The per-turn
+allowance still applies. A provider that reports no prompt size never triggers
+the pause. A paused session whose compaction makes no progress stays paused and
+builds no rollups in this mode.
+
 An admitted build that has yet to call the summarizer defers. A model call
 already running finishes, and a pass still makes short store transactions for
 claims, publication and invalidation drains.
