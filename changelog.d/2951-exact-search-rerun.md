@@ -1,0 +1,1 @@
+- New: Opt-in exact recall retries capped full-text search for identifiers and quoted phrases even when semantic search finds results. An expired retry preserves the semantic results.

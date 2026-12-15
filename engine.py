@@ -99,6 +99,7 @@ from .summary_stamps import (
     LeafPolicyContext,
     Stamp,
     StampedLeafText,
+    citation_dates_enabled,
     leaf_input_label,
     leaf_policy_context,
     origin_tags_enabled,
@@ -7266,7 +7267,7 @@ class LCMEngine(
                 "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
                 "snippet_window_hits", "extra_entries",
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
-                "require_summary_leads",
+                "require_summary_leads", "exact_rerun",
             }}
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
@@ -12292,6 +12293,7 @@ class LCMEngine(
                         self._dag.connection, source_ids, "nodes", summary_text,
                         getattr(self._config, "summary_time_zone", "UTC"),
                         **({"deterministic": True} if level == 3 else {}),
+                        **({"citation_dates": True} if citation_dates_enabled(self._config) else {}),
                     )
             except Exception as exc:
                 warn_summary_annotation("merged coverage line", exc)
@@ -12816,6 +12818,7 @@ class LCMEngine(
                 # relevance floor below filters the 6 hits without refill, so an
                 # FTS-only anchor under the floor would displace an eligible hit.
                 fts_anchor=False,
+                exact_rerun=False,
                 delivery_unit="hits",
                 delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
                 snippet_window_hits=0, extra_entries=0,

@@ -331,6 +331,7 @@
     "summary_circuit_breaker_cooldown_seconds": 300,
     "summary_circuit_breaker_failure_threshold": 2,
     "summary_circuit_breaker_rejection_threshold": 6,
+    "summary_citation_dates": false,
     "summary_coverage_line": false,
     "summary_fallback_models": [
       "fixture-a",
@@ -354,6 +355,6 @@
     "threshold_full_sweep_enabled": true,
     "turn_start_defer_ceiling": 0.0,
     "recall_exact_rerun_enabled": false,
-    "rollup_windowed_read_enabled": false
+    "rollup_paged_read_enabled": false
   }
 }
