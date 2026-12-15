@@ -638,6 +638,25 @@ class RollupStore:
             )
         return int(cur.rowcount or 0) > 0
 
+    def park_refused(self, token: RollupBuildToken, reason: str, park_key: str) -> bool:
+        """Release an owned build and remember the input its model chain refused."""
+        with self._write_transaction():
+            cur = self._conn.execute(
+                """
+                UPDATE lcm_rollups
+                SET status = 'stale', error = ?, lease_expires_at = NULL, lease_nonce = '',
+                    source_fingerprint = CASE WHEN source_fingerprint GLOB ? THEN ? ELSE ? END
+                WHERE rollup_id = ? AND generation = ? AND lease_nonce = ?
+                  AND status = 'building'
+                """,
+                (
+                    canonical_text(reason), CATCHUP_FINGERPRINT_GLOB,
+                    CATCHUP_FINGERPRINT_PREFIX + park_key, park_key,
+                    int(token.rollup_id), int(token.generation), str(token.nonce),
+                ),
+            )
+        return int(cur.rowcount or 0) > 0
+
     def resolve_no_source(self, token: RollupBuildToken) -> bool:
         """Clear a claimed period that turned out to have no source content.
 
