@@ -164,11 +164,19 @@ def stub_relay_turn(monkeypatch, turn_id="turn-1"):
     return current
 
 
-def respond(eng, usage, reason):
+def respond(eng, usage, reason, *, idless=False):
     """One provider response in the supported host's order (#3586): usage, which never carries a response reason
-    (agent/turn_usage.py), then the post_api_request hook with the reason for the host's current turn."""
+    (agent/turn_usage.py), then the post_api_request hook with the reason for the host's current turn. `idless`
+    models a host without relay turn ids, which only the direct (turn_id=None) branch can arm."""
     eng.update_from_response(usage)
-    eng._note_turn_start_defer_response(reason, turn_id=eng._host_turn_id_for_deferral() or None)
+    if not eng._config.turn_start_defer_ceiling:
+        return  # LCM-X registers post_api_request only when the ceiling is set (__init__.py).
+    if idless:
+        eng._note_turn_start_defer_response(reason)
+        return
+    turn_id = eng._host_turn_id_for_deferral()
+    assert turn_id, "no relay turn: install stub_relay_turn() or pass idless=True"
+    eng._note_turn_start_defer_response(reason, turn_id=turn_id)
 
 
 def stub_summarizer(chunk, focus_topic=None, **_kw):

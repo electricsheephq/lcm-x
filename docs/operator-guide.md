@@ -609,7 +609,7 @@ trigger (unanchored). Global and per-model ratio triggers below the effective
 ceiling are quiet while they retain their window-derived value. Both warnings
 include the token values and name the cap when it limits deferral. The first
 deferral in each episode logs at INFO and subsequent deferrals log at DEBUG.
-An episode runs from its first deferral until a gate check that does not defer,
+An episode runs from its first deferral until a foreground gate check that does not defer,
 the turn's final response, the turn end, a foreground pass or a session reset.
 `/lcm status` shows the configured ceiling as a share and in tokens beside the
 trigger, plus `turn_start_deferred_checks`, the number of gate checks deferred
@@ -621,7 +621,7 @@ Useful environment variables:
 | Variable | Default | Use |
 |----------|---------|-----|
 | `LCM_CONTEXT_THRESHOLD` | `0.75` | Fraction of the context window that triggers LCM compaction; the survival fit (`LCM_SURVIVAL_FIT`) protects against overflow, so the trigger does not need to be low for safety |
-| `LCM_TURN_START_DEFER_CEILING` | `0` | Opt-in fraction of the current model window. Below this ceiling, the automatic gate defers a pass after a tool-use response: the Hermes `post_api_request` hook arms that phase when its `finish_reason` is `tool_use` or `tool_calls`, and each response's usage clears it until the hook re-arms it, so a dropped hook uses the normal gate. Starting a foreground compaction pass clears that phase until the next tool-use response. So if a foreground pass at or above the ceiling, or on forced overflow, leaves the prompt above the trigger, the host's next pre-API check in the same turn can start another pass, as with the setting off. The host's progress latch and attempt cap bound it; that pass logs no deferral line and does not move `turn_start_deferred_checks`. Turn starts, forced overflow and pressure at or above the ceiling use the normal gates. |
+| `LCM_TURN_START_DEFER_CEILING` | `0` | Opt-in fraction of the current model window. Below this ceiling, the automatic gate defers a pass after a tool-use response: the Hermes `post_api_request` hook arms that phase when its `finish_reason` is `tool_use` or `tool_calls`, and each response that reports usage clears it until the hook re-arms it, so a dropped hook uses the normal gate. Hermes skips that usage call for a response without usage (unless a compaction verdict is pending), so such a response leaves the phase the previous tool response armed. Starting a foreground compaction pass clears that phase until the next tool-use response. So if a foreground pass at or above the ceiling, or on forced overflow, leaves the prompt above the trigger, the host's next pre-API check in the same turn can start another pass, as with the setting off. The host's progress latch and attempt cap bound it; that pass logs no deferral line and does not move `turn_start_deferred_checks`. Turn starts, forced overflow and pressure at or above the ceiling use the normal gates. |
 | `LCM_ABSOLUTE_THRESHOLD_TOKENS` | `0` | If `> 0`, force compaction at this absolute prompt-token count instead of `context_length × LCM_CONTEXT_THRESHOLD`. Cross-model context-health setpoint (common coding default: `130000`) so large windows do not delay compaction and degrade recall. Also settable as `lcm.context_threshold_tokens` in config.yaml; the environment variable wins when it holds an integer (`0` turns the YAML value off); an empty or non-integer value falls back to the YAML key. |
 | `LCM_MODEL_THRESHOLDS` | empty | Per-model threshold fractions, for example `"glm-5.3:0.115"`. Each key is matched as a substring of the active route's model name (the longest key wins) and takes priority over `LCM_CONTEXT_THRESHOLD`. Also settable as `lcm.model_thresholds` in config.yaml |
 | `LCM_FRESH_TAIL_COUNT` | `24` | Recent messages protected from compaction |
@@ -679,9 +679,10 @@ Useful environment variables:
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
-| `LCM_ROLLUP_WINDOWED_READ_ENABLED` | `false` | Reserved for windowed reads by the rollup builder. Has no effect yet. Example: `LCM_ROLLUP_WINDOWED_READ_ENABLED=false`. |
+| `LCM_ROLLUP_PAGED_READ_ENABLED` | `false` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. Off by default. |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
@@ -705,7 +706,7 @@ Useful environment variables:
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `4` | Stage-1 prescreen breadth for two-stage KNN: `M = multiplier × k` lowest-Hamming-distance survivors are exact-rescored |
 | `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order. When the embedding privacy residual detector refuses a candidate snippet, no rerank request is sent to Voyage (query embedding may already have run). The rerank stage keeps the incoming order and reports `provenance.rerank` as `skipped: privacy-withheld candidate (N of M)` (N refused snippets in a window of M); any other embedding privacy-policy error (a refused query, a policy revision mismatch, a dispatch-time check) fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_RERANK_MODEL` | `rerank-2.5-lite` | Voyage reranker model used by `lcm_recall`; set `rerank-2.5` for the quality-oriented model |
-| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Reserved for rerunning full-text recall for exact queries after its time share expires. Has no effect yet. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
+| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Lets the recall tool retry full-text search for identifier and quoted queries whose full-text time share expired, even when semantic search returned hits. The optional rerun uses at most half the time left in the request (`recall_query_timeout_s`, default 8 s). Per-turn proactive recall and the pre-answer evidence hook skip this optional rerun. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
 | `LCM_RECALL_DELIVERY_ORDER` | `score` | Config field `recall_delivery_order`; `time` delivers the same selected hits oldest to newest by host observation time, then untimed hits and summaries in score order. Ties keep score order. Applies only to model-called hits delivery; session delivery and internal recall keep their existing order. Unknown values warn and use `score`. |
 | `LCM_RECALL_HIDE_COPIES` | `off` | Config field `recall_hide_copies`. Set `all` to group marked copies after fusion in agent-called `lcm_recall` with default delivery. Use `/lcm doctor dedupe mark` to populate markers. Grouping does not refill an arm's candidate slots. Unknown values use `off`. See [retrieval tools](retrieval-tools.md#grouping-marked-copies). |
 | `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, hits delivery reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
@@ -784,6 +785,21 @@ range from its children's stored messages. Enabling the setting leaves existing 
 level-3 repair recomputes the coverage line of a node it repairs.
 A leaf stored whole preserves source lines that look like the generated coverage line.
 Rollups strip any exact coverage lines copied to the start of their output.
+
+`LCM_SUMMARY_CITATION_DATES=true` writes the day beside a cited message number, for example
+`(#12 on 12-04)` or `(#12, #15 on 12-04 to 12-05)`. It applies to new summaries that cover more than one
+local day, because the coverage line already shows the day of the others. A line that already shows a
+date such as `2026-12-04`, `12-04`, `12/04` or `4 December` gets none, and neither does a line whose nearest
+heading shows that very day. LCM-X leaves message numbers between backticks or in fenced code blocks
+as written. When the model copied a day in this form beside a message number, LCM-X checks it against
+the stored message and corrects it. In a summary that covers one day it removes such a day instead,
+because the coverage line shows that day, and it also removes a day beside a message without a usable
+time. A tilde marks a day known only from the save time.
+The year appears only when the summary covers more than one year.
+The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
+without stamps the messages reach the model without their numbers. For the same reason LCM-X adds no
+days to a summary rewritten by level-3 repair. Existing summaries keep their text.
+An issue or pull request number written as `(#12)` also gets a day when the summary covers message 12.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input

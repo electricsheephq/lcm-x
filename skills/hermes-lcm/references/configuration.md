@@ -138,9 +138,11 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
   window. A nonzero setting must be finite, positive and below `1 - LCM_SURVIVAL_RESERVE`.
   Invalid values disable deferral and appear once in `config_source_warnings`. The tool-turn
   phase comes from the Hermes `post_api_request` hook: a `finish_reason` of `tool_use` or
-  `tool_calls` for the host's current turn arms it. Each response's usage clears it until the
-  hook re-arms it, so without that signal (a dropped or refused hook) the gate uses normal
-  trigger behavior. The usual gates apply at turn start,
+  `tool_calls` for the host's current turn arms it. Each response that reports usage clears it
+  until the hook re-arms it, so without that signal (a dropped or refused hook) the gate uses
+  normal trigger behavior. Hermes skips that usage call for a response without usage (unless a
+  compaction verdict is pending), so such a response leaves the phase the previous tool response
+  armed. The usual gates apply at turn start,
   at or above the ceiling and during forced overflow.
   Starting a foreground compaction pass clears the tool-use phase until the next tool-use response.
   So if a foreground pass at or above the ceiling, or on forced overflow, leaves the prompt above the
@@ -157,8 +159,8 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
   token values and name the cap when it limits deferral. Global and per-model
   ratio triggers below the effective ceiling are quiet while they retain their
   window-derived value. The first deferral in each episode logs at INFO and
-  subsequent deferrals log at DEBUG. An episode runs from its first deferral until a gate check
-  that does not defer, the turn's final response, the turn end, a foreground pass or a session
+  subsequent deferrals log at DEBUG. An episode runs from its first deferral until a foreground gate
+  check that does not defer, the turn's final response, the turn end, a foreground pass or a session
   reset. When enabled, `/lcm status` shows the
   configured ceiling as a share and in tokens beside the trigger, plus
   `turn_start_deferred_checks`, the number of gate checks deferred since the
@@ -305,6 +307,7 @@ A published retained-occurrence escape logs one WARNING per pass naming the stor
 - `LCM_SUMMARY_INPUT_STAMPS` (default `false`; env only): adds stored row IDs and times to leaf input and the current date and time to leaf and merge prompt policy. A tilde marks save time. Versions `4` and `5` warn when stamps are off because the summariser is missing the current date. Each provider call marks real leaf labels with a fresh code. LCM-X also quotes body lines that match a label pattern. A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest usable times are at least one minute apart, the stamp shows both. The version `5` date audit reads only `YYYY-MM-DD` dates in a reply. Its unsourced-date count excludes today and dates within one day of the node's time window. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 - `LCM_SUMMARY_SENDER_PLATFORMS` (default `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local`): comma-separated sender platforms, lowercased on load. Also `lcm.summary_sender_platforms` in config.yaml. The environment takes precedence. With version `5` and input stamps, sender tags appear only when LCM-X finds sender evidence for the conversation. A tag is `USER(SENDER RECORDED)` when every covered user row has a recorded sender from a listed platform, and `USER(NO SENDER)` otherwise. Empty or invalid values warn and keep the default. Including `*` allows every platform. A recorded sender identifies the account the host named, and establishing who typed the line requires separate evidence.
 - `LCM_SUMMARY_COVERAGE_LINE` (default `false`; env only): adds a first line with the time and ID ranges of the stored messages a new leaf or condensed summary covers. Enabling this leaves existing summaries as written until a later level-3 repair recomputes the line of a node it repairs. A leaf stored whole preserves source lines that match the generated format. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
+- `LCM_SUMMARY_CITATION_DATES` (default `false`; env only): in a new summary that covers more than one local day, writes the day beside a cited message number as in `(#12 on 12-04)`, with `~` for a save time, when the line shows no date such as `12-04` or `12/04`. LCM-X leaves message numbers between backticks or in fenced code blocks as written. It needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 - `LCM_SUMMARY_TIME_ZONE` (default `UTC`; env only): IANA display zone for stamps, the policy date and coverage lines, for example `Asia/Tokyo`. An unknown or unavailable zone falls back to UTC with a config warning. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 
 For agents that read untrusted content, consider keeping prompt version `5` off.
@@ -371,6 +374,7 @@ without changing its behavior until removal.
 | `LCM_SUMMARY_PROMPT_VERSION` | `int` | `1` | — | — |
 | `LCM_SUMMARY_INPUT_STAMPS` | `bool` | `false` | — | — |
 | `LCM_SUMMARY_COVERAGE_LINE` | `bool` | `false` | — | — |
+| `LCM_SUMMARY_CITATION_DATES` | `bool` | `false` | — | — |
 | `LCM_SUMMARY_TIME_ZONE` | `str` | `"UTC"` | — | — |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `str` | `"telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local"` | — | — |
 | `LCM_EXTRACTION_ENABLED` | `bool` | `false` | — | — |
@@ -482,7 +486,7 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `float` | `600.0` | — | — |
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `bool` | `false` | — | — |
 | `LCM_RECALL_EXACT_RERUN_ENABLED` | `bool` | `false` | — | — |
-| `LCM_ROLLUP_WINDOWED_READ_ENABLED` | `bool` | `false` | — | — |
+| `LCM_ROLLUP_PAGED_READ_ENABLED` | `bool` | `false` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 If Ollama listens only on IPv6, override the default `http://127.0.0.1:11434` with `LCM_OLLAMA_BASE_URL=http://[::1]:11434` or use `http://localhost:11434` as its value.

@@ -89,6 +89,7 @@ from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _short_summary_part_tex
 from .summary_stamps import (
     DateAudit,
     SenderOrigins,
+    citation_dates_enabled,
     committed_stamp_times,
     merge_append_source_ids,
     message_stamps,
@@ -509,8 +510,12 @@ class CompactionMixin:
                 ceiling_tokens = self._turn_start_defer_ceiling_tokens(ceiling, self.context_length)
                 if tokens < ceiling_tokens:
                     with self._compaction_gate:
-                        level = logging.DEBUG if self._turn_start_defer_logged else logging.INFO
+                        # A turn that ended without a completion callback must not lend its logged flag to the next.
+                        armed = self._turn_start_defer_mid_turn_id
+                        same_turn = getattr(self, "_turn_start_defer_logged_turn_id", None) == armed
+                        level = logging.DEBUG if self._turn_start_defer_logged and same_turn else logging.INFO
                         self._turn_start_defer_logged = True
+                        self._turn_start_defer_logged_turn_id = armed
                         self._turn_start_deferred_checks += 1
                     try:
                         logger.log(
@@ -5238,6 +5243,7 @@ class CompactionMixin:
                     self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
                     getattr(self._config, "summary_time_zone", "UTC"),
                     **({"deterministic": True} if leaf.level == 3 else {}),
+                    **({"citation_dates": True} if citation_dates_enabled(self._config) else {}),
                 )
             except Exception as exc:
                 warn_summary_annotation("leaf coverage line", exc)
