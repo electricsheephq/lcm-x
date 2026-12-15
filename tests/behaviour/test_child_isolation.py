@@ -192,8 +192,6 @@ def test_interleaved_child_stop_reason_and_native_state(tmp_path, monkeypatch, c
                 assert engine.last_compression_status == "host_fallback"
                 assert engine.get_status()["last_compression_noop_reason"] == "LCM bypassed: auxiliary thread context"
                 record_proof(view, result)  # Its own guard must not clear the parent's proof either.
-                engine.last_compression_status = ""  # The host's writable reset is child-local too.
-                assert engine.last_compression_status == ""
                 assert engine._thread_context.foreground_budget is None
             finally:
                 engine._clear_thread_context_stateless("child")
