@@ -604,12 +604,15 @@ containment root, is the exception: it always comes from the process environment
 
 Keep one store per profile at `<home>/lcm.db`. If a gateway passes down
 `LCM_DATABASE_PATH`, verify that it points to the intended profile's store.
-LCM-X stamps only stores in a profile's home. A store at a custom path stays
-unstamped: LCM-X logs a warning when it opens an existing one and does not refuse other
-profiles that open it. Move the store into its profile home to stamp it, or set
+LCM-X stamps only stores in a profile's home. A store that has only ever been at
+a custom path stays unstamped: LCM-X logs a warning when it opens an existing one
+and does not refuse other profiles that open it. To stamp it, move it into its
+profile's home and point `LCM_DATABASE_PATH` there or unset it; or set
 `LCM_ALLOW_SHARED_DATABASE=true` for deliberate sharing. A store stamped in its
-home and later opened from a custom path keeps its profile's name: after renaming
-that profile, move the store back into its home or set `LCM_ALLOW_SHARED_DATABASE=true`.
+home keeps that stamp when it is opened from a custom path: other profiles are
+refused, and so is that profile after a rename. Then move the store into the
+renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
+`LCM_ALLOW_SHARED_DATABASE=true`.
 
 Malformed boolean, integer, or float values in the uniform `LCM_*` field loader
 keep the default and appear in `config_source_warnings` in `lcm_status` JSON,
