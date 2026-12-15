@@ -12,9 +12,10 @@ from hermes_lcm import evidence_compiler
 from .test_issue_265_recall_fts_rerun import (
     CAPPED_REASON,
     MockProvider,
-    _assert_reran_once_under_remaining_deadline,
+    _add_summary,
     _freeze_vector_store_clock,
     _reasons,
+    _seed_summary_vectors,
     recall_case as recall_case,
     recall_engine as recall_engine,
 )
@@ -31,8 +32,35 @@ def exact_case(recall_case, monkeypatch):
     return recall_case
 
 
-def _recall(case, query):
-    return json.loads(lcm_tools.lcm_recall({"query": query, "include": "all"}, engine=case.engine))
+@pytest.fixture
+def expiring_fts_case(exact_case, monkeypatch):
+    case = exact_case
+    case.node = _add_summary(
+        case.engine, "quarterly kanban migration summary", session_id="session-b",
+        created_at=1.0, source_ids=[case.sid],
+    )
+    _seed_summary_vectors(case.engine, [(case.node, (1.0, 0.0))])
+    deadlines, starts = [], []
+    real_worker = lcm_tools._lcm_grep_full_text_with_deadline
+
+    def record_deadline(args, *, deadline, **kwargs):
+        deadlines.append(deadline)
+        starts.append(case.clock[0])
+        return real_worker(args, deadline=deadline, **kwargs)
+
+    def slow_search(*_args, **_kwargs):
+        # Simulate search taking its whole budget. The real worker checks the
+        # clock after search returns and generates the timeout payload.
+        case.clock[0] = deadlines[-1]
+        return json.dumps({"results": []})
+
+    monkeypatch.setattr(lcm_tools, "_lcm_grep_full_text_with_deadline", record_deadline)
+    monkeypatch.setattr(lcm_tools, "_lcm_grep_full_text", slow_search)
+    return case, deadlines, starts
+
+
+def _recall(case, query, **kwargs):
+    return json.loads(lcm_tools.lcm_recall({"query": query, "include": "all"}, engine=case.engine, **kwargs))
 
 
 @pytest.mark.parametrize("query", [IDENTIFIER, QUOTED], ids=["identifier", "quoted"])
@@ -43,7 +71,8 @@ def test_exact_query_recovers_target_with_semantic_hits(exact_case, query):
     )
     case.make_fts()
     payload = _recall(case, query)
-    _assert_reran_once_under_remaining_deadline(case)
+    assert case.starts == [100.0, 102.0]
+    assert [call[0] for call in case.calls] == [102.0, 105.0]
     assert target in {hit.get("store_id") for hit in payload["hits"]}
     assert case.node in {hit.get("node_id") for hit in payload["hits"]}
     assert payload["provenance"]["fts_rerun"] is True
@@ -83,17 +112,44 @@ def test_exact_query_does_not_rerun_after_request_deadline(exact_case, monkeypat
     assert "fts_rerun" not in payload["provenance"]
 
 
-def test_expired_exact_rerun_keeps_semantic_hits(exact_case):
-    case = exact_case
-    case.make_fts("expire")
+def test_expired_exact_rerun_keeps_semantic_session_evidence(expiring_fts_case):
+    case, _, _ = expiring_fts_case
+    payload = _recall(case, IDENTIFIER, delivery_unit="session")
+    assert case.sid in {hit.get("store_id") for hit in payload["hits"]}
+    assert payload["provenance"]["delivery"]["unit"] == "session"
+    assert payload.get("timeout", False) is False
+    assert "full-text rerun expired" in _reasons(payload)
+
+
+def test_expired_exact_rerun_keeps_semantic_hits(expiring_fts_case):
+    case, _, _ = expiring_fts_case
     payload = _recall(case, IDENTIFIER)
-    _assert_reran_once_under_remaining_deadline(case)
-    assert "timeout" not in payload
+    assert payload.get("timeout", False) is False
     assert case.node in {hit.get("node_id") for hit in payload["hits"]}
     assert payload["provenance"]["fts_rerun"] is True
     assert payload["provenance"]["coverage"]["fts"] == "none"
     assert CAPPED_REASON in _reasons(payload)
     assert "full-text rerun expired" in _reasons(payload)
+
+
+@pytest.mark.parametrize("semantic_hits", [True, False], ids=["optional", "base"])
+def test_rerun_deadline_reserves_time_only_with_semantic_hits(expiring_fts_case, monkeypatch, semantic_hits):
+    case, deadlines, starts = expiring_fts_case
+    request_deadline = case.clock[0] + case.engine._config.recall_query_timeout_s
+    if not semantic_hits:
+        monkeypatch.setattr(lcm_tools, "_resolve_recall_provider", lambda *_args, **_kwargs: None)
+
+    payload = _recall(case, IDENTIFIER)
+
+    assert payload["provenance"]["fts_rerun"] is True
+    assert starts == [100.0, 102.0]
+    assert len(deadlines) == 2
+    assert deadlines[0] == starts[1]
+    assert case.clock[0] == deadlines[1]
+    if semantic_hits:
+        assert 0 < deadlines[1] - starts[1] <= (request_deadline - starts[1]) / 2
+    else:
+        assert deadlines[1] == request_deadline
 
 
 def test_proactive_quoted_recall_does_not_retry_with_semantic_hits(tmp_path, monkeypatch):
