@@ -1090,6 +1090,17 @@ def test_issue_map_says_no_bars_declared_for_an_issue_kept_without_bars(tmp_path
     assert "| no bars declared |" in row and "PASS" not in row
 
 
+def test_issue_map_keeps_the_not_covered_reason_for_an_issue_without_bars(tmp_path):
+    """#3586 review: an issue kept without bars whose targeting cell errored still says NOT COVERED, with the reason."""
+    assert cells.ISSUES[871][0] == ()
+    out = make(tmp_path, rows=clean_rows(), events=clean_events())
+    rec = {"cell": "crash-between-end-and-start/rotation", "host": "h", "plugin_ref": "r", "plugin_sha": "a" * 40,
+           "host_sha": "b" * 40, "targets": [871], **out, "verdict": "ERROR", "reason": "probe crashed before turn 3"}
+    report.write(tmp_path, [rec], 1.0)
+    row = next(line for line in (tmp_path / "ISSUE-MAP.md").read_text().splitlines() if line.startswith("| 871 |"))
+    assert "| NOT COVERED (probe crashed before turn 3) |" in row and "no bars declared" not in row
+
+
 def test_r2a4_541_gate_cell_injects_once_and_the_persistent_cell_gates_deficits():
     by = {c["id"]: c for c in cells.select("publication-failure/*")}
     once, always = by["publication-failure/rotation-child"], by["publication-failure/rotation-child-persistent"]

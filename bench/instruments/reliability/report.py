@@ -81,6 +81,8 @@ def issue_status(rows: list[dict], capability: str, bars: tuple) -> tuple[str, s
     if not live:
         why = "; ".join(sorted({str(r.get("reason"))[:90] for r in rows})) if rows else capability
         return f"NOT COVERED ({why or 'no targeting cell'})", ""
+    if not bars:  # an issue kept without bars has nothing a live cell could pass (#3586)
+        return "no bars declared", ""
     unapplied = [b for b in bars if not any(b in (r.get("applicable_bars") or ()) for r in live)]
     if unapplied:  # a bar no targeting cell evaluated is not a pass
         return f"NOT COVERED on {'/'.join(unapplied)} (no targeting cell applies it)", ""
@@ -195,8 +197,7 @@ def write(out: Path, results: list[dict], wall: float, lcm_env: dict | None = No
             cells_for = targeting.get(issue, [])
             for h in hosts:
                 hr = [r for r in rs if r["host"] == h and r["cell"] in cells_for]
-                status, sig = (("not run", "") if not hr and cells_for else
-                               ("no bars declared", "") if not issue_bars else issue_status(hr, capability, issue_bars))
+                status, sig = ("not run", "") if not hr and cells_for else issue_status(hr, capability, issue_bars)
                 im.append(f"| {issue} | {'/'.join(issue_bars)} | {', '.join(f'`{c}`' for c in cells_for) or '-'} "
                           f"| {h} | {status} | {sig} |")
         im += ["", "### Host-parity licences (D-A): licensed rows per cell", ""]
