@@ -1155,13 +1155,20 @@ LCM-X declares `compacts_outside_compress = False` (#2215): `compress()` is the
 only place it rewrites or removes host-transcript messages. The declaration was
 written for the compaction-authority resolver `engine_compacts_outside_compress`
 (hermes-agent#94983), which would refuse such an engine at agent init. No
-supported Hermes (1.0.3 or current main) has that resolver or an agent-init
-refusal, so today nothing reads the declaration. Hermes's opt-in
-`compression.checkpoint_required` setting does exist: armed, it withholds
+supported Hermes (1.0.3 or current main) has that resolver or rejects any engine
+on `compacts_outside_compress`, so today nothing reads the declaration. Hermes's
+opt-in `compression.checkpoint_required` setting does exist: armed, it withholds
 proactive tool-result pruning and server-side native compaction, and Hermes's
 `compress()` needs an active API-v2 checkpoint memory provider, which Hermes does
 not bundle; arm it only with one installed. It is off by default and LCM-X never
 sets it.
+
+One agent-init refusal does exist, independent of the context engine: with
+`compression.checkpoint_required` on and the `codex_app_server` API mode, Hermes
+raises `RuntimeError` (`BLOCKED_MISSING_PREREQUISITE`) when it builds the agent,
+because the codex app-server compacts its own thread without a pre-compaction
+boundary (`agent/conversation_compression_checkpoint.py`, called from
+`agent/agent_init.py`). Disable the setting or use another API mode.
 
 ### Preset inspection and dry-run suggestions
 

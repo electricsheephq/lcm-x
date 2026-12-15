@@ -145,7 +145,7 @@ def test_turn_complete_always_reaches_the_host_base_method(tmp_path, monkeypatch
 
     calls = []
     monkeypatch.setattr(ContextEngine, "on_turn_complete",
-                        lambda self, messages, usage=None, **meta: calls.append((messages, usage, meta)), raising=False)
+                        lambda self, messages, usage=None, **meta: calls.append((messages, usage, meta)))
     with engine_context(tmp_path, window=200_000) as engine:
         engine.on_turn_complete([], usage={"prompt_tokens": 1}, turn_id="t1")
     assert calls == [([], {"prompt_tokens": 1}, {"turn_id": "t1"})]
