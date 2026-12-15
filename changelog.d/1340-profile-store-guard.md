@@ -6,5 +6,6 @@
   profile's home keeps that stamp when it is opened from a custom path: other profiles are refused, and so is that profile
   after a rename. Then move the store into the renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
   `LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses it stopped, together with every file
-  whose name starts with the store's file name (its `-wal`, `-shm` and `.records` files). Tools that open copies of a store
-  under another profile's name set `LCM_ALLOW_SHARED_DATABASE=true`.
+  whose name starts with the store's file name (its `-wal`, `-shm` and `.records` files), each renamed with the same ending
+  (`a.db-wal` becomes `lcm.db-wal`). Tools that open copies of a store under another profile's name set
+  `LCM_ALLOW_SHARED_DATABASE=true`.

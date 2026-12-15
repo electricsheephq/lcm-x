@@ -614,7 +614,8 @@ refused, and so is that profile after a rename. Then move the store into the
 renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
 `LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses
 it stopped, and move every file whose name starts with the store's file name
-(its `-wal`, `-shm` and `.records` files among them), as
+(its `-wal`, `-shm` and `.records` files among them), giving each the new name
+with the same ending (`a.db-wal` becomes `lcm.db-wal`), as
 [While Hermes runs, leave the store's files alone](#while-hermes-runs-leave-the-stores-files-alone)
 describes.
 
