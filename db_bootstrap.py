@@ -371,16 +371,16 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         if path.startswith("file:"):
             path = _path_of_uri(path)
         path = os.path.realpath(path)  # as SQLite: links followed, "." and ".." taken out
-        try:
-            shm = os.stat(path + "-shm")
-        except FileNotFoundError:
-            return  # SQLite makes a new -shm, which none of our locks is on
-        try:
-            database = os.stat(path)
-            file = (database.st_dev, database.st_ino)
-        except FileNotFoundError:
-            file = None  # SQLite makes a new one
-        with _store_locks_guard:
+        with _store_locks_guard:  # the files as they are now, not before another thread changed the records
+            try:
+                shm = os.stat(path + "-shm")
+            except FileNotFoundError:
+                return  # SQLite makes a new -shm, which none of our locks is on
+            try:
+                database = os.stat(path)
+                file = (database.st_dev, database.st_ino)
+            except FileNotFoundError:
+                file = None  # SQLite makes a new one
             if any(file in locks for locks in _store_locks):
                 return  # the store at the path is one we hold
             replaced = [locks for locks in _store_locks if (shm.st_dev, shm.st_ino) in locks]
@@ -417,6 +417,8 @@ def _watch_for_replaced_stores() -> None:
     global _watching_for_replaced_stores
     if _watching_for_replaced_stores:
         return
+    if getattr(sqlite3, "_lcm_x_store_hook_refused", False):
+        raise RuntimeError("no audit hook")  # an earlier attempt failed: no second hook
     checks = getattr(sqlite3, "_lcm_x_store_checks", None)
     if checks is None:
         checks = []
@@ -438,9 +440,12 @@ def _watch_for_replaced_stores() -> None:
         checks.append(weakref.ref(answer))
         try:
             sys.audit("sqlite3.connect", ":memory:")  # the event alone: no connection, which other code might count
+        except Exception:
+            pass  # another hook refused the event: as if not heard
         finally:
             checks[:] = [check for check in checks if check() is not answer]
         if not heard:
+            sqlite3._lcm_x_store_hook_refused = True
             raise RuntimeError("no audit hook")
         sqlite3._lcm_x_store_checks = checks
     checks[:] = [check for check in checks if check() is not None]

@@ -762,6 +762,7 @@ def test_no_locks_when_the_hook_is_refused_without_an_error(tmp_path, monkeypatc
     """Another hook that answers the event of a new hook with a RuntimeError: addaudithook returns, and adds nothing."""
     monkeypatch.setattr(bootstrap, "_watching_for_replaced_stores", False)
     monkeypatch.delattr(sqlite3, "_lcm_x_store_checks", raising=False)
+    monkeypatch.setattr(sqlite3, "_lcm_x_store_hook_refused", False, raising=False)
     monkeypatch.setattr(bootstrap.sys, "addaudithook", lambda hook: None)
     path = tmp_path / "lcm.db"
     store = MessageStore(path)
@@ -771,6 +772,28 @@ def test_no_locks_when_the_hook_is_refused_without_an_error(tmp_path, monkeypatc
     _read_directly(path)
     assert _free(path) == BOTH  # as without the guard
     store.close()
+
+
+def test_a_refused_probe_adds_no_second_hook(tmp_path, monkeypatch):
+    """Another hook refuses the probe's event: no locks, now or at the next opening, and no hook added each time."""
+    added, audit = [], sys.audit
+
+    def veto(event, *args):
+        if event == "sqlite3.connect":
+            raise RuntimeError("refused")
+        audit(event, *args)
+
+    monkeypatch.setattr(bootstrap, "_watching_for_replaced_stores", False)
+    monkeypatch.delattr(sqlite3, "_lcm_x_store_checks", raising=False)
+    monkeypatch.setattr(sqlite3, "_lcm_x_store_hook_refused", False, raising=False)
+    monkeypatch.setattr(bootstrap.sys, "addaudithook", added.append)
+    monkeypatch.setattr(bootstrap.sys, "audit", veto)
+    for name in ("a.db", "b.db"):
+        store = MessageStore(tmp_path / name)
+        store.hold_locks()
+        assert store._file_locks == {}
+        store.close()
+    assert len(added) == 1
 
 
 def test_no_locks_without_the_check_for_a_replaced_store(tmp_path, monkeypatch):
