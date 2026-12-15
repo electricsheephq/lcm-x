@@ -364,6 +364,18 @@ def test_lookback_gates_use_their_own_passes(lookback_arms, capsys):
     assert any(line.startswith("G8 PASS — ") for line in lines)
 
 
+@pytest.mark.parametrize("expected_days", [30, 60.0, None])
+def test_child_expected_day_count_voids_a_full_size_reading(lookback_arms, capsys, expected_days):
+    child = lookback_arms["on"].children()[1]
+    child.update(final_day_rows=31, final_fixture_day_rows=30)
+    if expected_days is None:
+        del child["expected_day_rows"]
+    else:
+        child["expected_day_rows"] = expected_days
+    lines = verdict(lookback_arms, capsys, 3)
+    assert f"on regular cycle 2 expected_day_rows {expected_days!r} (expected 60)" in lines[-1]
+
+
 @pytest.mark.parametrize(("exercised", "code", "label"), [
     (True, 1, "FAIL"), (False, 3, "VOID"),
 ])

@@ -9,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 
 from bench.instruments.rollup_turn_cell.cell import harness_sha256, sleep_for_call
-from bench.instruments.rollup_turn_cell.read import load_arm
-from bench.instruments.rollup_turn_cell.run import CELL, main
+from bench.instruments.rollup_turn_cell.read import load_arm, read_rows
+from bench.instruments.rollup_turn_cell.run import CELL, Arm, main
 
 TREE = Path(__file__).resolve().parents[4]
 # Drain after each hook so the worker runs one real pass per turn without clock sleeps.
@@ -242,6 +242,24 @@ def test_cycle_uses_registered_turn_hook_and_real_compaction(tmp_path, no_wait_c
             assert not (out / "idle").exists()
 
 
+def test_full_size_lookback_cycle_covers_every_fixture_day(tmp_path, no_wait_child):
+    tree = Path(os.environ.get("ROLLUP_CELL_TREE_WITH_LOOKBACK") or TREE).resolve()
+    builder = tree / "rollup_builder.py"
+    if not builder.is_file() or "def _discover_closed_periods(" not in builder.read_text():
+        pytest.skip("no tree with look-back discovery; set ROLLUP_CELL_TREE_WITH_LOOKBACK")
+
+    parameters = dict(cycles=1, turns=10, spacing=0.008, sleep=0.012, nodes=1386)
+    arm = Arm("on", tree, tmp_path, parameters)
+    arm.cycle(1)
+
+    regular, = arm.meta["children"]
+    assert arm.meta["lookback"] is True
+    assert regular["expected_day_rows"] == regular["final_fixture_day_rows"] == 60
+    rows = read_rows(tmp_path)
+    assert len(rows["turns"]) == 10
+    assert sum(row["discovery_finished"] is False for row in rows["passes"]) >= 2
+
+
 def test_runner_refuses_nonempty_output(tmp_path):
     sentinel = tmp_path / "existing"
     sentinel.touch()
@@ -272,6 +290,13 @@ def test_harness_hash_includes_only_loaded_bench_files_by_path_and_content(tmp_p
     outside.write_bytes(b"outside bench")
     loaded("test_harness_external", outside)
     (bench / "unused.py").write_bytes(b"not imported")
+    assert original == harness_sha256(tmp_path)
+
+    instrument = bench / "instruments" / "rollup_turn_cell"
+    instrument.mkdir(parents=True)
+    script = instrument / "cell.py"
+    script.write_bytes(b"instrument entry point")
+    loaded("__main__", script)
     assert original == harness_sha256(tmp_path)
 
     second.write_bytes(b"changed")

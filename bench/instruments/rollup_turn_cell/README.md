@@ -37,8 +37,10 @@ The runner records each tree's commit, checkout status and clean status.
 Each child imports the stand-in host from its product tree's
 `bench/instruments/gate_kit/live_rows/`. At exit each child hashes the files
 actually loaded from that tree's `bench/` directory, using the paths and
-contents of modules in `sys.modules`, sorted by relative path. The reader
-voids a reading if any child's hash is missing or the hashes differ.
+contents of modules in `sys.modules`, sorted by relative path. The child
+excludes `bench/instruments/rollup_turn_cell/` from the hash because every arm
+uses the same instrument. The reader voids a reading if any child's hash is
+missing or the hashes differ.
 The reader takes two distinct commit hashes or prefixes of at least nine
 characters, prints them with each arm's recorded commit, and voids a run if an
 arm has a commit mismatch, is outside a Git checkout or has local changes.
@@ -47,8 +49,9 @@ The two runs of each control arm measure noise at the same session size.
 ## Run one reading
 
 Use a bench server with separate clean product checkouts. Run these commands
-from the checkout containing the instrument. Set `BASE_TREE` and
-`CANDIDATE_TREE` to the product checkouts and `OUT` to a fresh output directory.
+from the checkout containing the instrument, which can also be the candidate
+checkout. Set `BASE_TREE` and `CANDIDATE_TREE` to the product checkouts and
+`OUT` to a fresh output directory.
 For the reading that gates a release, the candidate is the commit on main
 that merges the look-back slice (1c). The base is that candidate with the
 look-back merge and then the builds-per-turn merge (1b) reverted with
@@ -80,9 +83,10 @@ rehearsal or a void result, 1 for a failure and 0 for a pass.
 `meta.json` records each child's starting one-minute load, fixture counts,
 harness hash, and whether it wrote a traceback. It also records the expected
 number of fixture days and, after the final drain, the total number of day rows
-for the session and how many fixture days have rows. A full-size reading is VOID if any child's
-fixture counts are missing or differ from zero pending events, 30 stale day
-rows and zero other rollup rows. `DONE` marks a completed arm. `turns.jsonl` and
+for the session and how many fixture days have rows. A full-size reading is
+VOID unless every child reports zero pending events, 30 stale day rows, zero
+other rollup rows and 60 expected fixture days. `DONE` marks a completed arm.
+`turns.jsonl` and
 `compactions.jsonl` record elapsed times and whether a build was already in
 flight at call entry. Each compaction row records `model_calls`, the number
 of foreground stand-in calls during `compress()`, and `nodes_published`,
@@ -141,3 +145,11 @@ synthetic session size. Real host overhead, provider latency and rate limits,
 and sessions larger than 1,386 summaries are outside this measurement. The
 fixture uses first-depth summaries, so G7 does not measure the cost of the
 day-content test on merged summaries.
+
+## Tests
+
+Run `python -m pytest -q bench/instruments/rollup_turn_cell/tests` from the
+instrument checkout. Set `ROLLUP_CELL_BASE_TREE` to a base checkout for the
+base fixture test. Set `ROLLUP_CELL_TREE_WITHOUT_LOOKBACK` and
+`ROLLUP_CELL_TREE_WITH_LOOKBACK` to candidate checkouts without and with
+look-back discovery, respectively. Use absolute paths for all three variables.

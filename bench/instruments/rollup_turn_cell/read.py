@@ -278,6 +278,9 @@ def fixture_errors(arms):
         for child in arm.meta["children"]:
             if child.get("fixture") != expected:
                 yield f"{name} {child['kind']} cycle {child['cycle']} fixture counts {child.get('fixture')} (expected {expected})"
+            expected_days = child.get("expected_day_rows")
+            if type(expected_days) is not int or expected_days != 60:
+                yield f"{name} {child['kind']} cycle {child['cycle']} expected_day_rows {expected_days!r} (expected 60)"
 
 
 def report_gates(arms, base_commit, candidate_commit, emit):

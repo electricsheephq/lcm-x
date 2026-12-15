@@ -408,12 +408,13 @@ def run(args, launch):
 
 def harness_sha256(tree):
     root = (tree / "bench").resolve()
+    instrument = root / "instruments" / "rollup_turn_cell"
     files = set()
     for module in tuple(sys.modules.values()):
         filename = getattr(module, "__file__", None)
         if filename:
             path = Path(filename).resolve()
-            if path.is_relative_to(root):
+            if path.is_relative_to(root) and not path.is_relative_to(instrument):
                 files.add(path.relative_to(root).as_posix())
     if not files:
         return None
