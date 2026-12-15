@@ -172,6 +172,8 @@ class ForegroundBudget:
         self.pre_leaf = None  # #1127: the PhaseSqlTrace of the pre-leaf phase while it runs
         self.host = 0.0  # D5: seconds inside the host's native compressor (a bypassed session), not LCM work
         self.selected = False  # #1162: this compaction selected a leaf chunk (its zero-leaf pass counts)
+        self.trigger = "unknown"
+        self.summary_timeouts = 0
         self.summary_failure = ""  # #1162: sticky across every summary call/route in this pass
 
     def summary_rejection_reason(self) -> str:
@@ -1388,6 +1390,8 @@ def _invoke_summary_llm_routes(
             if catchup_refusal:
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
+        if budget is not None and isinstance(error, TimeoutError):
+            budget.summary_timeouts += 1
         started, ended = attempt.timing.started, attempt.timing.ended
         if error is not None and not (one_try or catchup_refusal):
             note_error(error)

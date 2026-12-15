@@ -1218,6 +1218,7 @@ class CompactionMixin:
         self._last_compression_noop_reason = ""  # #1162: a fit's cause belongs to this pass
         _summary_call.error = None  # the thread-local summary failure must not outlive its pass
         budget = self._foreground_budget = self._new_foreground_budget()  # #605 K1: the clock starts here
+        budget.trigger = "forced" if force else "automatic"
         thread_context = getattr(self, "_thread_context", None)  # D5: per thread; the engine is shared with live children
         outer_refusal = getattr(thread_context, "compress_refusal", None)
         refusal = None
@@ -1748,7 +1749,9 @@ class CompactionMixin:
                         " blocked=store_id:%d,role:%s,kind:%s" % blocked[:3] if blocked else empty_input,  # #1162
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
                         (" escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped))
-                         if escaped else "") + refused)
+                         if escaped else "") + refused,
+                        extra={"lcm_trigger": budget.trigger, "lcm_summary_timeouts": budget.summary_timeouts,
+                               "lcm_leaves": budget.leaves, "lcm_stop_reason": reason.split(" ", 1)[0]})
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
         if yielded or self._bypasses_lcm_context_management():

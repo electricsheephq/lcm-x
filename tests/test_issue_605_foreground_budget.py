@@ -743,3 +743,34 @@ def test_settings_parse_clamp_and_fall_back(tmp_path, monkeypatch, env, expected
         assert engine._foreground_budget_seconds() == expected
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_contribution_compaction_stop_fields(tmp_path, monkeypatch, clock, caplog, force):
+    engine = _engine(tmp_path, summary_model="primary", summary_fallback_models=["fallback"])
+    _provider(monkeypatch, clock, primary=None, fallback=20.0)
+    try:
+        view = _view()
+        engine.ingest(view)
+        with caplog.at_level(logging.INFO, logger="hermes_lcm"):
+            engine.compress(view, current_tokens=engine.threshold_tokens + 1, force=force)
+        record, = [r for r in caplog.records if r.getMessage().startswith("LCM compaction stop:")]
+        assert record.lcm_trigger == ("forced" if force else "automatic")
+        assert record.lcm_summary_timeouts >= 1
+        assert record.lcm_leaves == len(_leaves(engine)) > 0
+        assert record.lcm_stop_reason in record.getMessage()
+    finally:
+        engine.shutdown()
+
+
+def test_contribution_no_timeout_on_healthy_turn(tmp_path, monkeypatch, clock, caplog):
+    engine = _engine(tmp_path)
+    _provider(monkeypatch, clock, default=29.0)
+    try:
+        _compress(engine, _view(), caplog)
+        record, = [r for r in caplog.records if r.getMessage().startswith("LCM compaction stop:")]
+        assert record.lcm_summary_timeouts == 0
+        assert record.lcm_stop_reason == "soft_target_reached"
+        assert record.lcm_trigger == "automatic"
+    finally:
+        engine.shutdown()
