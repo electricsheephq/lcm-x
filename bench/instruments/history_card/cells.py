@@ -5,7 +5,7 @@ import logging
 import sqlite3
 import time
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from types import SimpleNamespace
@@ -173,9 +173,11 @@ class _BuildFailures(logging.Handler):
     def __init__(self):
         super().__init__(logging.DEBUG)
         self.observed_level = None
+        self._levelno = logging.NOTSET
 
     def emit(self, record):
-        if record.getMessage() == "LCM temporal rollup build failed":
+        if record.levelno > self._levelno and record.getMessage().startswith("LCM temporal rollup build failed"):
+            self._levelno = record.levelno
             self.observed_level = record.levelname
 
 
@@ -183,17 +185,42 @@ def _build_rollups(store, dag, config, scope):
     def summarize(text, **_kwargs):
         return text, 1
 
+    elapsed_ms = {}
+    read_ms = {}
+
+    def measure(period, build):
+        read_seconds = 0.0
+
+        def timed(read):
+            def wrapper(*args, **kwargs):
+                nonlocal read_seconds
+                start = time.perf_counter()
+                try:
+                    return read(*args, **kwargs)
+                finally:
+                    read_seconds += time.perf_counter() - start
+
+            return wrapper
+
+        with ExitStack() as stack:
+            for name in ("_scope_frontier", "_canonical_aggregate_sources", "_rollup_source_ids"):
+                stack.enter_context(patch.object(rollup_builder, name, timed(getattr(rollup_builder, name))))
+            stack.enter_context(patch.object(store, "get_rollup", timed(store.get_rollup)))
+            start = time.perf_counter()
+            build(store, dag, config, scope, DAY, summarizer=summarize)
+            elapsed_ms[period] = (time.perf_counter() - start) * 1000
+        read_ms[period] = read_seconds * 1000
+
     failures = _BuildFailures()
     logger = rollup_builder.logger
     level = logger.level
     logger.addHandler(failures)
     logger.setLevel(logging.DEBUG)
     try:
-        rollup_builder.build_day(store, dag, config, scope, DAY, summarizer=summarize)
+        measure("day", rollup_builder.build_day)
         day = store.get_rollup("day", DAY.isoformat(), scope)
-        log_level = failures.observed_level
-        rollup_builder.build_week(store, dag, config, scope, DAY, summarizer=summarize)
-        rollup_builder.build_month(store, dag, config, scope, DAY, summarizer=summarize)
+        measure("week", rollup_builder.build_week)
+        measure("month", rollup_builder.build_month)
     finally:
         logger.removeHandler(failures)
         logger.setLevel(level)
@@ -207,13 +234,13 @@ def _build_rollups(store, dag, config, scope):
         if row and row["status"] == "ready"
     }
     source_node_ids = {period: row["source_node_ids"] for period, row in ready.items()}
-    return {
+    answer = {
         "day": DAY.isoformat(),
         "outcome": "built" if "day" in ready else "failed",
         "day_status": day["status"] if day else "missing",
         "exception_class": error.partition(": ")[0] if day and day["status"] == "failed" and error else None,
         "error": error,
-        "failure_log_level": log_level,
+        "failure_log_level": failures.observed_level,
         "week": week["status"] if week else "missing",
         "month": month["status"] if month else "missing",
         "week_outcome": "built" if "week" in ready else "failed",
@@ -227,6 +254,7 @@ def _build_rollups(store, dag, config, scope):
             for period, ids in source_node_ids.items()
         },
     }
+    return answer, elapsed_ms, read_ms
 
 
 def rollup_cell(db, *, old_summaries=OLD_SUMMARIES):
@@ -247,10 +275,10 @@ def rollup_cell(db, *, old_summaries=OLD_SUMMARIES):
             raise RuntimeError(f"History card fixture {fixture} still has rollup invalidations")
         before = _tables(db)
         with store_check(db) as counts:
-            answer = _build_rollups(store, dag, config, scope)
+            answer, elapsed_ms, read_ms = _build_rollups(store, dag, config, scope)
         after = _tables(db)
     counts["tables_changed"] = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
     counts["fixture"] = fixture
     item_id = f"{DAY}/under-limit" if fixture == "under-limit" else DAY.isoformat()
     return [dict(cell="B", item_id=item_id, kind="rollup_day", fixture=fixture, expect="built",
-                 answer=answer, status=answer["outcome"])], counts
+                 answer=answer, elapsed_ms=elapsed_ms, read_ms=read_ms, status=answer["outcome"])], counts

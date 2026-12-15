@@ -1,1 +1,0 @@
-- New: Declared a default-off switch for windowed rollup reads. It is reserved and has no effect yet.
