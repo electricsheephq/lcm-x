@@ -3,6 +3,7 @@
     "_embeddings_enabled_supplied": false,
     "absolute_threshold_tokens": 0,
     "adaptive_retrieval_enabled": false,
+    "allow_shared_database": false,
     "assertion_extraction_enabled": false,
     "assertion_extraction_max_sources_per_pass": 4,
     "assertion_extraction_model": "",

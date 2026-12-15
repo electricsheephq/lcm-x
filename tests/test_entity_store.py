@@ -229,7 +229,10 @@ def test_shared_database_profile_isolation(tmp_path, monkeypatch, resolution):
     host = SimpleNamespace() if resolution == 'missing' else SimpleNamespace(
         profile_name_for_home=lambda home: Path(home).name if resolution == 'names' else None)
     monkeypatch.setitem(sys.modules, 'hermes_constants', host)
-    config = LCMConfig(database_path=str(tmp_path / 'lcm.db'), entities_enabled=True)
+    monkeypatch.setenv('LCM_ALLOW_SHARED_DATABASE', 'true')
+    monkeypatch.setenv('LCM_DATABASE_PATH', str(tmp_path / 'lcm.db'))
+    monkeypatch.setenv('LCM_ENTITIES_ENABLED', 'true')
+    config = LCMConfig.from_env()
     engines = [LCMEngine(config=config, hermes_home=str(tmp_path / p)) for p in ('A', 'B')]
     try:
         stores = [engine._entities for engine in engines]

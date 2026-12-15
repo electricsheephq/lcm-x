@@ -242,7 +242,7 @@ def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_pat
     module, _ = load_profile(register=False)
     config = importlib.import_module(module.__name__ + ".config")
     with host.bind(tmp_path):
-        assert asdict(config.LCMConfig.from_env()) == fixture["expected"]
+        assert asdict(config.LCMConfig.from_env()) == {**fixture["expected"], "allow_shared_database": False}
         for key in ("VOYAGE_API_KEY", "SILICONFLOW_API_KEY", "LCM_EMBEDDING_API_KEY"):
             assert config.lcm_env_get(key) == fixture["env"][key]
         command = importlib.import_module(module.__name__ + ".command")

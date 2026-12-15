@@ -423,6 +423,7 @@ without changing its behavior until removal.
 | `LCM_SUMMARY_TIMEOUT_MS` | `int` | `120000` | `> 0` | — |
 | `LCM_EXPANSION_TIMEOUT_MS` | `int` | `120000` | — | — |
 | `LCM_DATABASE_PATH` | `str` | `""` | — | — |
+| `LCM_ALLOW_SHARED_DATABASE` | `bool` | `false` | — | — |
 | `LCM_EMBEDDINGS_ENABLED` | `bool` | `true` | — | — |
 | `LCM_RERANK_ENABLED` | `bool` | `false` | — | — |
 | `LCM_RERANK_MODEL` | `str` | `"rerank-2.5-lite"` | — | — |

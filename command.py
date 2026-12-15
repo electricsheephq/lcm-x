@@ -22,6 +22,7 @@ from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
 from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
 from .command_auth import CommandInvocation, Decision, authorize
+from .store_owner import StoreOwnerRefused
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
 from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
@@ -6434,12 +6435,14 @@ def handle_lcm_command(
                                      and (not context_conversation_id or context_conversation_id == active._conversation_id)),
         )
         return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
-    if not session_engine_resolved:
-        result = handle_lcm_command(raw_args, engine)
-        if decision is Decision.ALLOW_WITH_STORE:
-            return result + f"\nstore: {engine._store.db_path}"
-        return result
-    if not tokens:
-        return _status_text(engine)
-
-    return route(tokens[0], tokens[1:], engine, globals())
+    try:
+        if not session_engine_resolved:
+            result = handle_lcm_command(raw_args, engine)
+            if decision is Decision.ALLOW_WITH_STORE:
+                return result + f"\nstore: {engine._store.db_path}"
+            return result
+        if not tokens:
+            return _status_text(engine)
+        return route(tokens[0], tokens[1:], engine, globals())
+    except StoreOwnerRefused as exc:
+        return str(exc)
