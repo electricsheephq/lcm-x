@@ -520,11 +520,11 @@ otherwise.
 
 When the agent invokes `lcm_recall` through the plugin's tool dispatch (the
 native tool or the registered tool), it logs one `LCM recall timing:` line at
-INFO without query text, IDs, or retrieved content. The `fts_runs` field lists
-one outcome per full-text run in order, separated by commas. The codes are
-`ok` (returned without error), `capped` (the first run's sub-deadline
-expired), `expired` (another timeout), `busy` (all workers were occupied), and
-`error` (another failure). With no full-text run it reports `fts_runs=none`.
+INFO without query text, IDs, or retrieved content. The `fts_runs` field covers
+recall's own full-text arm, excluding the opt-in later-statements search.
+It lists comma-separated outcomes in order: `ok` (returned without error),
+`capped` (sub-deadline expired), `expired` (another timeout), `busy` (all
+workers occupied), `error` (another failure), or `none` if the arm did not run.
 A recall the plugin runs internally writes no such line, and neither does the
 read-only MCP reader. The response includes `provenance.elapsed_ms` only for
 a request timeout (including one while a vector arm hydrates its hits), a

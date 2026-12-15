@@ -170,6 +170,34 @@ def test_uncapped_deadline_expiry_still_sets_timeout(recall_case, monkeypatch, c
     assert "fts_runs=expired" in timing
 
 
+def test_raised_timeout_reports_expired_without_request_timeout(recall_case, monkeypatch, caplog):
+    def expire(*args, **kwargs):
+        raise TimeoutError("synthetic full-text arm deadline")
+
+    recall_case.engine._config.embeddings_enabled = False
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", expire)
+    result, timing = _dispatch(recall_case, caplog)
+
+    assert "full-text arm unavailable" in _reasons(result)
+    assert "timeout" not in result
+    assert "fts_runs=expired" in timing
+
+
+def test_unexpected_full_text_exception_is_logged_and_propagates(recall_case, monkeypatch, caplog):
+    error = RuntimeError("synthetic full-text arm failure")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_fts_arm", fail)
+    with pytest.raises(RuntimeError) as caught:
+        _dispatch(recall_case, caplog)
+
+    assert caught.value is error
+    timing, = [rec.message for rec in caplog.records if rec.message.startswith("LCM recall timing: ")]
+    assert "fts_runs=error" in timing.split()
+
+
 def test_timing_logs_none_without_full_text_run(recall_case, monkeypatch, caplog):
     case = recall_case
     _seed_summary_vectors(case.engine, [(case.node, (1.0, 0.0))])

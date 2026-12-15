@@ -5433,8 +5433,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
         if fts_error is not None:
             coverage["fts"] = "none"
-            # A timeout at the deliberate FTS cap leaves time for semantic
-            # recall. Only classify it as capped while the request has time left.
+            # Count a timeout as the deliberate cap only after the FTS
+            # sub-deadline has passed and while the request still has time left.
             capped_expiry = (
                 fts_sub_budget_applied
                 and bool(fts_error.get("timeout"))

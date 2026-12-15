@@ -72,6 +72,8 @@ def _recall_metadata(payload):
               ("worker_capacity", "worker capacity is exhausted" in reason),
               ("arm_failed", "arm failed:" in reason),
               ("timeout", payload.get("timeout") or "timed out" in reason),
+              ("fts_busy", "full-text arm skipped: workers busy" in reason
+               or "full-text rerun skipped: workers busy" in reason),
               ("summary_vectors_unavailable", "summary vectors are unavailable" in reason),
               ("other", reason or payload.get("degraded"))]
     return {"arms_run": list(payload.get("provenance", {}).get("arms_run", [])),
