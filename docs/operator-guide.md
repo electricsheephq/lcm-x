@@ -540,11 +540,11 @@ Hermes host discovery/status mismatch, not an LCM storage or compaction failure.
 
 ### Startup log mentions `context-engine schemas` or `Path B fallback`
 
-This is expected on older Hermes hosts that do not advertise
-`context_engine_tool_handlers_receive_messages`, including Hermes Agent v0.16.
-LCM tools are still available through the context-engine schema/dispatch path
-(Path B). The plugin intentionally avoids standalone plugin-registry tool
-registration (Path A) on those hosts because Path A would shadow Path B and lose
+This is expected on every supported Hermes (1.0.3 and later): no host advertises
+`context_engine_tool_handlers_receive_messages`, so LCM tools are served through
+the context-engine schema/dispatch path (Path B), the live path rather than a
+fallback. The plugin intentionally avoids standalone plugin-registry tool
+registration (Path A) on such hosts because Path A would shadow Path B and lose
 current-turn ingest.
 
 Healthy signals are the same as above: selected context engine `lcm-x`, 13 default
@@ -1138,16 +1138,17 @@ session.
 
 ### Hermes checkpoint gate (`compression.checkpoint_required`)
 
-Hermes's opt-in `compression.checkpoint_required` gate refuses, at agent init,
-an engine that may rewrite or remove host-transcript messages outside
-`compress()`; that check is the compaction-authority resolver
-`engine_compacts_outside_compress` (hermes-agent#94983). LCM-X declares
-`compacts_outside_compress = False` (#2215): `compress()` is the only place it
-rewrites or removes host-transcript messages, so the check accepts it. With the
-gate armed, Hermes's `compress()` also needs an active API-v2 checkpoint memory
-provider, which Hermes does not bundle; arm the gate only with one installed.
-The gate is off by default and LCM-X never sets it. On a Hermes build without
-the gate, or without the resolver, the declaration does nothing.
+LCM-X declares `compacts_outside_compress = False` (#2215): `compress()` is the
+only place it rewrites or removes host-transcript messages. The declaration was
+written for the compaction-authority resolver `engine_compacts_outside_compress`
+(hermes-agent#94983), which would refuse such an engine at agent init. No
+supported Hermes (1.0.3 or current main) has that resolver or an agent-init
+refusal, so today nothing reads the declaration. Hermes's opt-in
+`compression.checkpoint_required` setting does exist: armed, it withholds
+proactive tool-result pruning and server-side native compaction, and Hermes's
+`compress()` needs an active API-v2 checkpoint memory provider, which Hermes does
+not bundle; arm it only with one installed. It is off by default and LCM-X never
+sets it.
 
 ### Preset inspection and dry-run suggestions
 
