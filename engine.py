@@ -2277,6 +2277,11 @@ class LCMEngine(
         if self._turn_start_defer_mid_turn_id is None:
             self._end_turn_start_defer_episode()
 
+    def _clear_turn_start_defer_phase(self) -> None:
+        if not self._config.turn_start_defer_ceiling or self._bypasses_lcm_context_management():
+            return
+        self._turn_start_defer_mid_turn_id = None  # The episode, and its logged flag, outlive one response.
+
     def _turn_start_defer_is_mid_turn(self) -> bool:
         turn_id = self._turn_start_defer_mid_turn_id
         return turn_id is not None and (not turn_id or turn_id == self._host_turn_id_for_deferral())
@@ -2356,7 +2361,9 @@ class LCMEngine(
             self._pending_after_pass_prompt = None
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
-        self._note_turn_start_defer_response(usage.get("stop_reason") or usage.get("finish_reason"))
+        # The host's usage carries no response reason; its post_api_request hook re-arms the phase after this clear.
+        # The clear lets a dropped hook fail open; the episode ends at a gate miss, the final response or turn end.
+        self._clear_turn_start_defer_phase()
 
         cache_keys = {"cache_read_tokens", "cache_write_tokens"}
         self.cache_metrics_available = any(key in usage for key in cache_keys)

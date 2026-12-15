@@ -4,6 +4,7 @@ import builtins
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import logging
 import sys
 from types import SimpleNamespace
 
@@ -314,6 +315,39 @@ def test_busy_hook_lease_drops_observation_and_fails_open(pinned_response_hook, 
     assert eng.should_compress(TRIGGER) is True
     hook(**event)
     assert eng.should_compress(TRIGGER) is False
+
+
+def _deferral_levels(caplog):
+    return [r.levelno for r in caplog.records if r.getMessage().startswith("LCM automatic compaction deferred:")]
+
+
+def test_a_tool_turn_logs_one_info_per_deferral_episode(pinned_response_hook, caplog):
+    """#3586: each response's usage clears the phase and the hook re-arms it; the episode, and its INFO, span both."""
+    eng, current, hooks = pinned_response_hook()
+    responses = 4
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(responses):
+            eng.update_from_response({"prompt_tokens": TRIGGER})
+            hooks["post_api_request"](session_id="hook-session", turn_id=current.turn_id, finish_reason="tool_use")
+            assert eng.should_compress(TRIGGER) is False
+    assert _deferral_levels(caplog) == [logging.INFO] + [logging.DEBUG] * (responses - 1)
+    assert eng._turn_start_deferred_checks == responses
+
+
+def test_a_dropped_hook_fails_open_and_the_next_deferral_starts_a_new_episode(pinned_response_hook, caplog):
+    eng, current, hooks = pinned_response_hook()
+    event = dict(session_id="hook-session", turn_id=current.turn_id, finish_reason="tool_use")
+    with caplog.at_level(logging.DEBUG):
+        eng.update_from_response({"prompt_tokens": TRIGGER})
+        hooks["post_api_request"](**event)
+        assert eng.should_compress(TRIGGER) is False
+        eng.update_from_response({"prompt_tokens": TRIGGER})  # this response's hook is dropped
+        assert eng.should_compress(TRIGGER) is True
+        eng.update_from_response({"prompt_tokens": TRIGGER})
+        hooks["post_api_request"](**event)
+        assert eng.should_compress(TRIGGER) is False
+    assert _deferral_levels(caplog) == [logging.INFO, logging.INFO]
+    assert eng._turn_start_deferred_checks == 2
 
 
 def test_reversed_response_order_fails_open(pinned_response_hook):

@@ -51,7 +51,7 @@ def deferral_levels(caplog):
 
 
 def defer(eng):
-    eng.update_from_response({"stop_reason": "tool_use", "prompt_tokens": TRIGGER})
+    host_model.respond(eng, {"prompt_tokens": TRIGGER}, "tool_use")
     assert eng.should_compress() is False
 
 
@@ -287,7 +287,7 @@ def test_an_episode_ends_at_phase_clear_or_gate_miss(make_engine, caplog, bounda
         defer(eng)
         defer(eng)
         if boundary == "final_response":
-            eng.update_from_response({"stop_reason": "end_turn"})
+            host_model.respond(eng, {}, "end_turn")
         elif boundary == "on_turn_complete":
             eng.on_turn_complete([])
         elif boundary == "compress":
