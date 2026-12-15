@@ -507,8 +507,9 @@ arms return nothing qualifies too. The re-run replaces the capped reason. On
 success it reports full-text coverage `ok`. On failure it reports
 `full-text arm unavailable`, plus `timeout` when the failure was timeout-shaped
 (the request deadline expired, or the worker pool was saturated).
-`provenance.fts_rerun: true` marks a response where the re-run happened; the
-key is absent otherwise.
+`provenance.fts_rerun: true` marks a response where a re-run was attempted;
+when it could not run, the degraded reasons record the failure. The key is absent
+otherwise.
 
 When the agent invokes `lcm_recall` through the plugin's tool dispatch (the
 native tool or the registered tool), it logs one `LCM recall timing:` line at
