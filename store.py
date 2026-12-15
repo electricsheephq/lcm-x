@@ -1012,12 +1012,14 @@ class MessageStore:
     _file_locks = None
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
-                 event_time_dates: bool | None = None):
+                 event_time_dates: bool | None = None, store_guard=None):
         self.ingest_prelock_counts = Counter()
         self._ingest_prelock_state = None
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
+        if store_guard is not None:
+            store_guard(self.db_identity)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
             event_time_dates = (
@@ -1050,6 +1052,8 @@ class MessageStore:
         put_store_on_host_list(self.db_identity)  # first: opening can wait for another writer
         self._init_db()
         put_store_on_host_list(self.db_identity)  # a new store has its file only now
+        if store_guard is not None:
+            store_guard.finish(self)
 
     def hold_locks(self) -> None:
         """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""

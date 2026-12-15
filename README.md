@@ -740,6 +740,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_FOREGROUND_HARD_SECONDS` | `120` | Sweep hard bound, counted from `compress()` entry: no summariser call starts unless it is expected to end, with a finalize reserve, by then, and none gets a timeout past it (`0` or invalid = `120`) |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
+| `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
 | `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
 | `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
@@ -751,6 +752,11 @@ that would begin inside an assistant tool-call/result group is moved back to tha
 assistant even when doing so exceeds a configured bound.
 
 ### Filtering and storage settings
+
+Keep one store per Hermes profile at `<home>/lcm.db`. LCM-X refuses a
+database stamped for another profile when opened outside that default path.
+Check inherited `LCM_DATABASE_PATH` values on gateways serving multiple
+profiles, and set `LCM_ALLOW_SHARED_DATABASE=true` only for deliberate sharing.
 
 Recall experiments can opt into a different recency floor or stemmed full-text
 grep through `config.yaml` (the corresponding environment variables take precedence):

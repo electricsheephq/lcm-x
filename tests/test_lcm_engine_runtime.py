@@ -602,12 +602,11 @@ def test_config_database_path_profile_rebind_updates_externalization_home(tmp_pa
     monkeypatch.setattr("hermes_lcm.ingest_protection._non_tool_text_over_floor", lambda text, config, **_: bool(text))
     home_a = tmp_path / "profile-a"
     home_b = tmp_path / "profile-b"
-    config = LCMConfig(
-        database_path=str(tmp_path / "shared-lcm.db"),
-        large_output_externalization_enabled=True,
-        large_output_externalization_threshold_chars=10,
-    )
-    engine = LCMEngine(config=config, hermes_home=str(home_a))
+    monkeypatch.setenv("LCM_ALLOW_SHARED_DATABASE", "true")
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "shared-lcm.db"))
+    monkeypatch.setenv("LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED", "true")
+    monkeypatch.setenv("LCM_LARGE_OUTPUT_EXTERNALIZATION_THRESHOLD_CHARS", "10")
+    engine = LCMEngine(hermes_home=str(home_a))
     try:
         engine.on_session_start(
             "session-a",

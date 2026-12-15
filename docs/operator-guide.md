@@ -602,6 +602,23 @@ environment: put `LCM_*` settings and provider keys in each profile's `.env` or
 configured secret source instead of exporting them. `LCM_HERMES_BASE_DIR`, the storage
 containment root, is the exception: it always comes from the process environment.
 
+Keep one store per profile at `<home>/lcm.db`. If a gateway passes down
+`LCM_DATABASE_PATH`, verify that it points to the intended profile's store.
+LCM-X stamps only stores in a profile's home. A store that has only ever been at
+a custom path stays unstamped: LCM-X logs a warning when it opens an existing one
+and does not refuse other profiles that open it. To stamp it, move it into its
+profile's home and point `LCM_DATABASE_PATH` there or unset it; or set
+`LCM_ALLOW_SHARED_DATABASE=true` for deliberate sharing. A store stamped in its
+home keeps that stamp when it is opened from a custom path: other profiles are
+refused, and so is that profile after a rename. Then move the store into the
+renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
+`LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses
+it stopped, and move every file whose name starts with the store's file name
+(its `-wal`, `-shm` and `.records` files among them), giving each the new name
+with the same ending (`a.db-wal` becomes `lcm.db-wal`), as
+[While Hermes runs, leave the store's files alone](#while-hermes-runs-leave-the-stores-files-alone)
+describes.
+
 Malformed boolean, integer, or float values in the uniform `LCM_*` field loader
 keep the default and appear in `config_source_warnings` in `lcm_status` JSON,
 `/lcm status`, and the `lcm_doctor` configuration check. For example,
@@ -711,6 +728,7 @@ Useful environment variables:
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
+| `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_SQLITE_MMAP_SIZE` | `268435456` | SQLite mapped-read size in bytes; `0` disables mapping. Invalid or negative values fall back with one WARNING per process. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup (previous behavior); a negative value never checks on startup. Structural checks always run regardless. |
 | `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |

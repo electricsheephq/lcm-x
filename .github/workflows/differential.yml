@@ -87,6 +87,7 @@ jobs:
             sqlite_util.py
             store.py
             store_complete.py
+            store_owner.py
             stuck_window.py
             summary_attempt.py
             summary_input_clip.py
