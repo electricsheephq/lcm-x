@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from bench.instruments.history_card.run import ARMS as HISTORY_ARMS
-from bench.instruments.history_card.run import load_cells, rt
+from bench.instruments.history_card.run import SWITCHES, load_cells, rt
 
 ARMS = {arm: {**HISTORY_ARMS["all-off"], **HISTORY_ARMS[arm]} for arm in ("all-off", "s2-on")}
 
@@ -35,9 +35,12 @@ def run_arm(args, cell, engine, targets, stamp, meta):
                 for position in range(1, count + 1):
                     results.append(probe.recall(engine, round_no=round_no, kind=kind,
                                                 position=position, target=targets[query]))
+        write_jsonl(args.out / "results.jsonl", results)
+        runs_path = args.out / "runs.jsonl"
+        # Preserve a snapshot even if a worker fails to finish the drain.
+        write_jsonl(runs_path, [row.copy() for row in probe.worker_runs])
         probe.drain()
-    write_jsonl(args.out / "results.jsonl", results)
-    write_jsonl(args.out / "runs.jsonl", probe.worker_runs)
+    write_jsonl(runs_path, probe.worker_runs)
     write_json(args.out / "meta.json", meta)
 
 
@@ -82,15 +85,20 @@ def child(args):
     from bench.instruments.s2_realclock import cell
 
     meta = {
-        "arm": args.arm, "settings": ARMS[args.arm], "scale": args.scale,
+        "arm": args.arm, "scale": args.scale,
         "rounds": args.rounds, "heavy": args.heavy, "light": args.light,
         "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rt.REPO, text=True).strip(),
+        "dirty": bool(subprocess.check_output(
+            ["git", "--no-optional-locks", "status", "--porcelain"], cwd=rt.REPO, text=True,
+        ).strip()),
         "python_version": platform.python_version(), "sqlite_version": sqlite3.sqlite_version,
         "load_1m": load_at_start, "max_store_mib": args.max_store_mib,
     }
     with cell.fixture(args.out / "lcm.db", args.max_store_mib * 1024**2) as (engine, targets, stamp):
-        meta["recall_query_timeout_s"] = engine._config.recall_query_timeout_s
-        meta["embedding_stub"] = engine._config.embedding_provider
+        config = engine._config
+        meta["settings"] = {f"LCM_{name.upper()}": str(getattr(config, name)).lower() for name in SWITCHES}
+        meta["recall_query_timeout_s"] = config.recall_query_timeout_s
+        meta["embedding_stub"] = config.embedding_provider
         if args.calibrate:
             calibrate(args, cell, engine, targets, stamp, meta)
         else:

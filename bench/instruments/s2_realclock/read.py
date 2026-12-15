@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 from statistics import median
 
+COUNT_KEYS = ("rounds", "heavy", "light")
+RERUN_EXPIRED = "full-text rerun expired"
+
 
 def load_jsonl(path):
     with path.open(encoding="utf-8") as stream:
@@ -23,9 +26,11 @@ def load_arm(folder, arm):
     } or meta["recall_query_timeout_s"] != 8.0:
         raise ValueError(f"unexpected settings in {folder}")
     results = load_jsonl(folder / "results.jsonl")
+    if arm == "all-off" and any(RERUN_EXPIRED in row["degraded_reasons"] for row in results):
+        raise ValueError(f"all-off reported {RERUN_EXPIRED} in {folder}")
     sequence = [(r, kind, i) for r in range(1, meta["rounds"] + 1)
                 for kind in ("heavy", "light") for i in range(1, meta[kind] + 1)]
-    if not sequence or sequence != [(row["round"], row["kind"], row["position"]) for row in results]:
+    if sequence != [(row["round"], row["kind"], row["position"]) for row in results]:
         raise ValueError(f"incomplete or out-of-order call sequence in {folder}")
     return meta, results, load_jsonl(folder / "runs.jsonl")
 
@@ -36,18 +41,14 @@ def gate(name, passed, numbers, *, control=False):
     return verdict
 
 
-def light_findings(off, on):
-    lower_hits, new_none, new_busy = [], [], []
-    for before, after in zip(off, on, strict=True):
-        where = f"r{before['round']}/m{before['position']}"
-        old, new = before["fts_hits"], after["fts_hits"]
-        if new < old:
-            lower_hits.append(f"{where} {old}→{new}")
-        if after["fts_coverage"] == "none" and before["fts_coverage"] != "none":
-            new_none.append(where)
-        if after["busy_pool"] and not before["busy_pool"]:
-            new_busy.append(where)
-    return lower_hits, new_none, new_busy
+def reports_busy_pool(row):
+    # Capacity telemetry also covers "none" reported with a generic unavailable
+    # reason. A cap or a rerun expiry can produce "none" without a busy pool.
+    return row["busy_pool"] or any(
+        reason.startswith(("full-text ", "lcm-full-text "))
+        and any(marker in reason for marker in ("workers busy", "pool busy", "capacity is exhausted"))
+        for reason in row["degraded_reasons"]
+    )
 
 
 def format_ms(values):
@@ -58,7 +59,7 @@ def read_pair(off_dir, on_dir):
     arms = (load_arm(off_dir, "all-off"), load_arm(on_dir, "s2-on"))
     off_meta, off, _ = arms[0]
     on_meta, on, _ = arms[1]
-    for key in ("git_commit", "scale", "rounds", "heavy", "light", "embedding_stub"):
+    for key in ("git_commit", "scale", *COUNT_KEYS, "embedding_stub"):
         if off_meta[key] != on_meta[key]:
             raise ValueError(f"arm metadata differs on {key}")
     if [row["query"] for row in off] != [row["query"] for row in on]:
@@ -66,13 +67,22 @@ def read_pair(off_dir, on_dir):
     off_light, on_light = ([row for row in rows if row["kind"] == "light"] for rows in (off, on))
     off_heavy, on_heavy = ([row for row in rows if row["kind"] == "heavy"] for rows in (off, on))
 
-    fewer, none, busy = light_findings(off_light, on_light)
+    fewer = [
+        f"r{before['round']}/m{before['position']} {before['fts_hits']}→{after['fts_hits']}"
+        for before, after in zip(off_light, on_light, strict=True)
+        if after["fts_hits"] < before["fts_hits"]
+    ]
     g1 = gate("G1", not fewer, f"s2-on had fewer full-text hits in {len(fewer)}/{len(off_light)} light calls"
               f"{': ' + ', '.join(fewer) if fewer else ''}")
-    g2 = gate("G2", not (none or busy), f"new full-text coverage none {len(none)}/{len(off_light)}"
-              f" [{', '.join(none)}]; new busy-pool reason {len(busy)}/{len(off_light)} [{', '.join(busy)}]")
+    busy = [
+        f"r{after['round']}/{after['kind']}{after['position']}"
+        for before, after in zip(off, on, strict=True)
+        if reports_busy_pool(after) and not reports_busy_pool(before)
+    ]
+    g2 = gate("G2", not busy, f"new full-text busy pool in {len(busy)}/{len(off)} calls"
+              f"{': ' + ', '.join(busy) if busy else ''}")
     capped = [sum(row["first_fts_capped_expiry"] for row in rows) for rows in (off_heavy, on_heavy)]
-    expired = sum("full-text rerun expired" in row["degraded_reasons"] for row in on_heavy)
+    expired = sum(RERUN_EXPIRED in row["degraded_reasons"] for row in on_heavy)
     n = len(off_heavy)
     g3 = gate("G3", capped == [n, n] and expired * 2 >= n,
               f"first full-text attempt hit its cap all-off {capped[0]}/{n}, s2-on {capped[1]}/{n}; "
@@ -86,16 +96,22 @@ def read_pair(off_dir, on_dir):
               "1-minute load at start (need at most 2.0): "
               + ", ".join(f"{arm} {load:.3f}{' (VOID)' if load > 2.0 else ''}" for arm, load in loads), control=True)
 
-    if "VOID" in (g3, g4, g5):
+    if any(meta[key] < 4 for meta in (off_meta, on_meta) for key in COUNT_KEYS):
+        print("rehearsal, not a reading")
+    elif g5 == "VOID":
         print("Outcome: VOID; rerun.")
     elif "FAIL" in (g1, g2):
-        print("Outcome: S2 stays opt-in for v0.33.0.")
+        print("Outcome: S2 stays opt-in for v0.33.0, per the ruling. "
+              "The readings say whether lingering workers are the cause.")
+    elif "VOID" in (g3, g4):
+        print("Outcome: VOID; rerun.")
     else:
-        print("Outcome: S2 goes on by default.")
+        print("Outcome: S2 goes on by default, per the ruling.")
 
     print("Readings")
     for meta, results, runs in arms:
         arm = meta["arm"]
+        print(f"{arm} commit {meta['git_commit']}, dirty={meta.get('dirty', 'unknown')}")
         overrun = [run["past_deadline_ms"] for run in runs if run["abandoned"]]
         if overrun:
             print(f"{arm} abandoned workers past deadline (ms): "

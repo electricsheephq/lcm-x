@@ -20,7 +20,7 @@ python -m bench.instruments.s2_realclock.read "$scratch/all-off" "$scratch/s2-on
 
 Each arm runs four rounds by default, with four heavy calls followed by four light calls per round. Use `--rounds`, `--heavy`, and `--light` for rehearsals. Both arms keep paged read off and the shipped eight-second recall deadline. `results.jsonl` captures each call and its pool state at entry. `runs.jsonl` captures each admitted full-text worker from entry through connection and watchdog cleanup. The caller’s capacity rejection is recorded even when recall reports the generic unavailable reason. `meta.json` identifies the run and its starting load. `DONE` marks complete arm output.
 
-The reader compares light calls at the same round and position. A release reading requires first-attempt caps on all heavy calls, expired reruns on at least half the S2 heavy calls, successful all-off light controls, and a starting load at or below 2.0 for each arm. A failed control makes the pair VOID.
+The reader compares full-text hits on matched light calls and checks for newly busy full-text workers on every matched call. A release reading needs at least four rounds with four heavy and four light calls per round. Starting load above 2.0 in either arm voids the pair. Otherwise, fewer light-call hits or a newly busy pool with S2 on means S2 stays opt-in. If neither happens, the first-attempt caps, S2 rerun expiries and all-off light calls must pass their controls for S2 to go on by default.
 
 ```bash
 python -m pytest bench/instruments/s2_realclock/tests/test_s2_realclock.py -q

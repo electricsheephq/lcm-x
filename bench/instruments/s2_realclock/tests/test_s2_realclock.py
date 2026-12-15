@@ -21,6 +21,8 @@ def test_two_arm_realclock_smoke(tmp_path):
         run("run", "--arm", arm, "--rounds", 1, "--heavy", 1, "--light", 1, "--scale", 4, "--out", folder)
         for name in ("results.jsonl", "runs.jsonl", "meta.json", "DONE"):
             assert (folder / name).is_file()
+        meta = json.loads((folder / "meta.json").read_text())
+        assert isinstance(meta["dirty"], bool)
         rows = [json.loads(line) for line in (folder / "results.jsonl").read_text().splitlines()]
         assert [row["kind"] for row in rows] == ["heavy", "light"]
         assert all(row["summary_coverage"] == "full" for row in rows)
@@ -34,4 +36,5 @@ def test_two_arm_realclock_smoke(tmp_path):
     assert [line[:2] for line in report.splitlines() if line.startswith("G")] == [f"G{i}" for i in range(1, 6)]
     assert "G3 VOID" in report
     assert "G4 PASS" in report
-    assert "Outcome: VOID" in report
+    assert "rehearsal, not a reading" in report.splitlines()
+    assert "Outcome:" not in report
