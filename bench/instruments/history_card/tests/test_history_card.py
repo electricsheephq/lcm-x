@@ -33,9 +33,10 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         monkeypatch.setenv(key, "true")
     monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
     expected_settings = {
+        "default": {},
         "all-off": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_PAGED_READ_ENABLED": "false"},
-        "s2-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "true"},
-        "s3-on": {"LCM_ROLLUP_PAGED_READ_ENABLED": "true"},
+        "s2-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "true", "LCM_ROLLUP_PAGED_READ_ENABLED": "false"},
+        "s3-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_PAGED_READ_ENABLED": "true"},
     }
     answers = {}
     for arm, settings in expected_settings.items():
@@ -46,12 +47,13 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         rows = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
         assert len(rows) == 5
         assert card["settings"] == settings
+        paged_read = arm in {"default", "s3-on"}
         assert card["effective_switches"] == {
             "recall_exact_rerun_enabled": arm == "s2-on",
-            "rollup_paged_read_enabled": arm == "s3-on",
+            "rollup_paged_read_enabled": paged_read,
         }
         recall_counts = {"found": 2, "absent": 1} if arm == "s2-on" else {"absent": 3}
-        rollup_counts = {"built": 2} if arm == "s3-on" else {"failed": 1, "built": 1}
+        rollup_counts = {"built": 2} if paged_read else {"failed": 1, "built": 1}
         assert card["counts"] == {"A": recall_counts, "B": rollup_counts}
         for checks in card["store_checks"].values():
             for check in checks:
@@ -67,13 +69,14 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         assert control["outcome"] == control["week_outcome"] == control["month_outcome"] == "built"
         assert control["day_status"] == control["week"] == control["month"] == "ready"
         over_limit = next(row["answer"] for row in rows if row.get("fixture") == "over-limit")
-        status = "ready" if arm == "s3-on" else "failed"
+        status = "ready" if paged_read else "failed"
         assert over_limit["day_status"] == over_limit["week"] == over_limit["month"] == status
         hashes = control["summary_sha256"]
         assert set(hashes) == {"day", "week", "month"}
         assert all(len(digest) == 64 for digest in hashes.values())
         answers[arm] = [{key: value for key, value in row.items() if key not in {"arm", "elapsed_ms", "read_ms"}}
                         for row in rows]
+    assert answers["default"] == answers["s3-on"]
     assert [row for row in answers["s3-on"] if row.get("fixture") != "over-limit"] == [
         row for row in answers["all-off"] if row.get("fixture") != "over-limit"
     ]
@@ -131,6 +134,7 @@ def test_recall_preserves_degraded_reasons(cells, tmp_path, monkeypatch, structu
 
 
 def test_rollup_at_original_and_raised_limit(cells, tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_ROLLUP_PAGED_READ_ENABLED", "false")
     rows, _ = cells.rollup_cell(tmp_path / "baseline.db")
     failed = rows[0]["answer"]
     assert failed["day_status"] == "failed"

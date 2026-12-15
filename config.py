@@ -1790,7 +1790,7 @@ class LCMConfig:
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
     # The history switches came after the summary fields; appended last for the same reason.
     recall_exact_rerun_enabled: bool = False
-    rollup_paged_read_enabled: bool = False
+    rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
     summary_citation_dates: bool = False
 

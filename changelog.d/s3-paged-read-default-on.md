@@ -1,0 +1,1 @@
+- Changed: Day, week and month rollup builds use paged reads by default. Set `LCM_ROLLUP_PAGED_READ_ENABLED=false` to restore the 4,096-row work limit.
