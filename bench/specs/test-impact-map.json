@@ -138,7 +138,6 @@
   "tokens.py",
   "db_bootstrap.py",
   "store.py",
-  "store_owner.py",
   "ingest_protection.py",
   "externalize.py",
   "sqlite_session.py",

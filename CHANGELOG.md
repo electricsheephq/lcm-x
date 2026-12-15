@@ -6,13 +6,6 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-- Fix: LCM-X refuses a database stamped for a different Hermes profile when opened outside the active profile's
-  default store path. Set `LCM_ALLOW_SHARED_DATABASE=true` to share a store deliberately. Check inherited
-  `LCM_DATABASE_PATH` settings on gateways that serve multiple profiles (#1340).
-  A profile renamed after its store was created through an explicit path outside its home is refused, because the stamp
-  holds the old name: move the store into the profile's home or set `LCM_ALLOW_SHARED_DATABASE=true`. Tools that open copies
-  of a store under another profile's name set `LCM_ALLOW_SHARED_DATABASE=true`.
-
 ## v0.32.0 (recall within a time window, a day-by-day `lcm_recent`, dates from a message's own time, and cloud embeddings that set themselves up)
 
 main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31.4, plus v0.31.5's summary-head fix (#3427).
