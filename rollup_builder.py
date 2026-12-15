@@ -1082,8 +1082,12 @@ def run_rollup_maintenance(
     circuit_breaker: object | None = None,
     spend_guard: SummarySpendGuard | None = None,
     on_catchup_remaining: Callable[[], None] | None = None,
+    usage: list | None = None,
 ) -> int:
-    """Run one bounded pass and return the number of builds that began summarizing."""
+    """Run one bounded pass and return the number of builds that began summarizing.
+
+    If supplied, usage receives the same fields as the per-build INFO records.
+    """
     store: RollupStore | None = None
     started_at = monotonic()
     try:
@@ -1182,8 +1186,44 @@ def run_rollup_maintenance(
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
             nonlocal summarization_started
+            nonlocal level, passes, requests, input_tokens_est, output_tokens_est
             summarization_started = True
-            return summarize_with_escalation(text, **kwargs)
+            passes += 1
+            outcomes = None
+            before = None
+            try:
+                # With one_try, the absence of the list changes where escalation stops.
+                if not kwargs.get("one_try"):
+                    outcomes = kwargs.get("attempt_outcomes")
+                    if outcomes is None:
+                        outcomes = []
+                        kwargs["attempt_outcomes"] = outcomes
+                    before = len(outcomes)
+            except Exception:
+                pass
+
+            response = None
+            try:
+                response = summarize_with_escalation(text, **kwargs)
+                return response
+            finally:
+                # Count the attempts already recorded even if escalation raised.
+                try:
+                    accepted = 0
+                    if response is not None:
+                        summary, level = response
+                        accepted = int(level in (1, 2))
+                    call_requests = accepted
+                    if before is not None:
+                        call_requests += len(outcomes) - before
+                    requests += call_requests
+                    source_tokens = kwargs.get("source_tokens")
+                    if isinstance(source_tokens, int):
+                        input_tokens_est += call_requests * int(source_tokens)
+                    if accepted:
+                        output_tokens_est += int(count_tokens(summary))
+                except Exception:
+                    pass
 
         for kind, start, catchup in rows:
             # A post-compaction pass can be the only pass covering a new leaf.
@@ -1211,6 +1251,12 @@ def run_rollup_maintenance(
             if catchup:
                 catchup_remaining.remove((kind, start))
             summarization_started = False
+            level = passes = requests = input_tokens_est = output_tokens_est = 0
+            build_started_at = None
+            try:
+                build_started_at = monotonic()
+            except Exception:
+                pass
             result = builders[kind](
                 store,
                 dag,
@@ -1227,6 +1273,28 @@ def run_rollup_maintenance(
             made_progress |= result is not None or summarization_started
             if summarization_started:
                 builds_started += 1
+                elapsed_ms = 0
+                try:
+                    if build_started_at is not None:
+                        elapsed_ms = int((monotonic() - build_started_at) * 1000)
+                except Exception:
+                    pass
+                try:
+                    fields = {
+                        "kind": kind, "period": start, "built": "yes" if result is not None else "no",
+                        "level": int(level), "passes": int(passes), "requests": int(requests),
+                        "input_tokens_est": int(input_tokens_est), "output_tokens_est": int(output_tokens_est),
+                        "elapsed_ms": int(elapsed_ms),
+                    }
+                    logger.info(
+                        "LCM rollup build: kind=%s period=%s built=%s level=%d passes=%d requests=%d "
+                        "input_tokens_est=%d output_tokens_est=%d elapsed_ms=%d",
+                        *fields.values(),
+                    )
+                    if usage is not None:
+                        usage.append(fields)
+                except Exception:
+                    pass
         if made_progress and catchup_remaining:
             request_follow_up()
         return builds_started

@@ -1,0 +1,1 @@
+- New: Background rollup builds log model requests, estimated token usage, and elapsed time.

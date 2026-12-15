@@ -992,6 +992,17 @@ disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
 A failed rollup build logs a warning naming the period.
 
+Background maintenance emits one `LCM rollup build` INFO line for each build
+that calls the summarizer. The `kind` and `period` fields give the day, week or
+month and its UTC start date, and `built` says whether the builder returned a
+rollup. The `level` is the last returned escalation level (0 if none returned),
+`passes` counts summarizer calls, `requests` counts model attempts including
+fallbacks, and `elapsed_ms` is the builder's wall time in milliseconds.
+`input_tokens_est` adds the source size for each request and
+`output_tokens_est` adds the tokens in accepted model summaries across all
+passes, using LCM-X's own token counter to estimate both independently of
+provider-reported usage.
+
 A new leaf summary marks every day it covers stale, along with the containing
 weeks and months. A merge leaves those rollups ready. Background passes build
 closed UTC periods for the session. They try days first, then weeks and months,
