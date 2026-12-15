@@ -194,8 +194,9 @@ def test_t2_the_sweep_on_held_pass_at_the_ceiling(tmp_path, monkeypatch, summari
         engine.shutdown()
 
 
-# -- T3: the ordinary sweep is byte-identical to v0.24.9-rc1. The sweep-held ceiling pass is an exit fit over the
-# window budget, which #2039 changed on purpose: it now cuts whole turns under the exit cap, so its pin moved. --------
+# -- T3: the ordinary sweep is byte-identical to v0.24.9-rc1 (including the model-only mark since #3586). The
+# sweep-held ceiling pass is an exit fit over the window budget, which #2039 changed on purpose: it now cuts whole
+# turns under the exit cap, so its pin moved. -----------------------------------------------------------------------
 
 _SWEEP_ON_RC1 = {
     "loop": "8addd17e33d8b74055a6fdc4b455e99976f129df3c28ae656ca4a9851c569c58",  # #3586: generated rows carry display_metadata.model_only (was 092beb47)
@@ -220,7 +221,7 @@ def test_t3_sweep_on_output_is_byte_identical_to_rc1(tmp_path, monkeypatch, summ
         engine.shutdown()
 
 
-# -- T4: passes that end in no exit fit are unchanged ----------------------------------------------------------------
+# -- T4: passes that end in no exit fit are unchanged (including the model-only mark since #3586) --------------------
 
 _UNCHANGED_RC1 = {
     "forced_overflow": "dcb1bff15153ef3c30198769a4102a4ebfc7033c87472151ef0c72df6449f3d8",  # #3586: generated rows carry display_metadata.model_only (was 6301e5d4)

@@ -121,7 +121,7 @@ def bounded_objective_scenario(engine, window, objective_tokens, pairs, node_cou
 
 
 def context_digest(messages):
-    """Pin byte-for-byte rc5 output without storing the large synthetic payload."""
+    """Pin byte-for-byte rc5 output (including the model-only mark since #3586) without storing the large synthetic payload."""
     return hashlib.sha256(json.dumps(messages, ensure_ascii=False).encode()).hexdigest()
 
 
