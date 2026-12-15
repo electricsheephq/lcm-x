@@ -1,6 +1,7 @@
 """Rebuild and verify hosted capture generations in fresh folders."""
 from contextlib import closing, contextmanager
 import fcntl
+import importlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import unicodedata
 
-from . import cloud_copy, cloud_delta, config
+from . import cloud_copy, cloud_delta
 
 OWNER_FILE = 'capture-owner.json'
 HERMES_MARKERS = ('config.yaml', 'state.db')
@@ -131,9 +132,17 @@ def _within(path, parent):
     return normalized[0].is_relative_to(normalized[1])
 
 
+def _resolve_hermes_home():
+    try:
+        hermes_cfg = importlib.import_module('hermes_cli.config')
+        return Path(hermes_cfg.get_hermes_home()).expanduser()
+    except Exception:
+        return Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser()
+
+
 def _safe_path(path, *, cache=False):
     path = Path(path).resolve()
-    hermes = config.resolve_hermes_home().expanduser().resolve()
+    hermes = _resolve_hermes_home().resolve()
     if _within(path, hermes) or (cache and _within(hermes, path)) or any(
             (parent / name).exists() for parent in (path, *path.parents)
             for name in (OWNER_FILE, *HERMES_MARKERS)):
