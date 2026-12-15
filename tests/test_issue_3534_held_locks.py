@@ -332,7 +332,7 @@ def test_it_never_asks_for_a_file_alone(tmp_path, monkeypatch):
     """Another program that opens the store at that moment would be told that it is locked."""
     kinds, lock_handles = [], bootstrap._lock_handles
     monkeypatch.setattr(bootstrap, "_lock_handles",
-                        lambda locks, kind, **kwargs: (kinds.append(kind), lock_handles(locks, kind, **kwargs)))
+                        lambda locks, kind, **kwargs: (kinds.append(kind), lock_handles(locks, kind, **kwargs))[1])
     for _ in range(3):
         _open(tmp_path / "lcm.db").close()
     assert set(kinds) == {fcntl.F_RDLCK, fcntl.F_UNLCK}
@@ -606,6 +606,39 @@ def test_a_store_replaced_under_an_open_one_opens_as_without_the_guard(tmp_path,
     assert _run(CHECK, path, rows + 1 if closes_first == "the new one" else "any") == 0
 
 
+def test_a_linked_store_replaced_under_an_open_one_opens_as_without_the_guard(tmp_path):
+    """lcm.db is a link to a file elsewhere: SQLite keeps -shm beside the real file, and so does the check."""
+    real = tmp_path / "disk" / "lcm.db"
+    link = tmp_path / "home" / "lcm.db"
+    real.parent.mkdir()
+    link.parent.mkdir()
+    link.symlink_to(real)
+    old = _open(link)
+    rows = _replace_under(old, real, "a backup")
+    new = _open(link)
+    assert old._file_locks == {}
+    _append(new, "after the restore")
+    new.close()
+    old.close()
+    assert _free(real) == BOTH
+    assert _run(CHECK, real, rows + 1) == 0
+
+
+def test_a_store_replaced_before_its_locks_are_set_gets_none(tmp_path):
+    """As Hermes' lockguard: a lock only on files that this process has open. The database at the path is not one."""
+    path = tmp_path / "lcm.db"
+    old = MessageStore(path)
+    rows = _replace_under(old, path, "a backup")
+    old.hold_locks()
+    assert old._file_locks == {}
+    new = _open(path)
+    _append(new, "after the restore")
+    new.close()
+    old.close()
+    assert _free(path) == BOTH
+    assert _run(CHECK, path, rows + 1) == 0
+
+
 def test_any_connection_by_path_lets_go_of_a_replaced_store(tmp_path):
     """Not only an engine: a checkpoint's own connection or a recall opens the path too."""
     path = tmp_path / "lcm.db"
@@ -677,6 +710,21 @@ def test_a_second_copy_of_the_plugin_adds_no_second_hook(tmp_path, monkeypatch):
         store.close()
     finally:
         unload_plugin(copy)
+
+
+def test_no_locks_when_the_hook_is_refused_without_an_error(tmp_path, monkeypatch):
+    """Another hook that answers the event of a new hook with a RuntimeError: addaudithook returns, and adds nothing."""
+    monkeypatch.setattr(bootstrap, "_watching_for_replaced_stores", False)
+    monkeypatch.delattr(sqlite3, "_lcm_x_store_checks", raising=False)
+    monkeypatch.setattr(bootstrap.sys, "addaudithook", lambda hook: None)
+    path = tmp_path / "lcm.db"
+    store = MessageStore(path)
+    store.hold_locks()
+    assert store._file_locks == {} and bootstrap._watching_for_replaced_stores is False
+    assert not hasattr(sqlite3, "_lcm_x_store_checks")
+    _read_directly(path)
+    assert _free(path) == BOTH  # as without the guard
+    store.close()
 
 
 def test_no_locks_without_the_check_for_a_replaced_store(tmp_path, monkeypatch):

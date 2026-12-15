@@ -278,12 +278,13 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_inherited_store_locks)
 
 
-def _lock_handles(locks: _StoreLocks, kind: int) -> None:
+def _lock_handles(locks: _StoreLocks, kind: int) -> set:
     """Set or lift our lock on every handle that this process has of these files. SQLite's own handles are among them.
 
     The lock belongs to the open handle and ends with it. SQLite's own locks belong to the process; nothing here changes
-    them.
+    them. Returns the files that had a handle.
     """
+    found = set()
     for handle in range(8192):  # they are given out lowest first, and Hermes allows itself 4,096 open files
         try:
             os.get_inheritable(handle)  # fails for a number that is not open; os.fstat would let other threads run each time
@@ -300,9 +301,11 @@ def _lock_handles(locks: _StoreLocks, kind: int) -> None:
             command, record = 37, struct.pack("hhqqi4x", kind, 0, *place, 0)
         try:
             fcntl.fcntl(handle, command, record)
+            found.add((file.st_dev, file.st_ino))
         except OSError as exc:
-            if exc.errno != errno.EBADF:  # closed in the meantime, or open for writing only
+            if exc.errno != errno.EBADF and kind != fcntl.F_UNLCK:  # closed in the meantime, or open for writing only
                 raise
+    return found
 
 
 def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) -> None:
@@ -329,9 +332,12 @@ def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) ->
             _store_locks.append(locks)
             _watch_for_replaced_stores()
             locks.update(files)  # before the first lock is set: the close cleans up after an interrupt
-            _lock_handles(locks, fcntl.F_RDLCK)
+            if _lock_handles(locks, fcntl.F_RDLCK) != set(files):
+                # As Hermes' lockguard: only files that this process has open. Otherwise somebody replaced the store
+                # since it opened, and a lock on its old -shm would only keep SQLite from resetting it.
+                raise OSError(errno.ENOENT, "a file of the store has no handle here")
     except Exception as exc:
-        logger.debug("LCM store: no locks of its own: %s", exc)
+        logger.debug("LCM store: no locks of its own: %s", type(exc).__name__)  # no path in a log
         release_store_locks(locks)
 
 
@@ -363,6 +369,7 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         path = os.fsdecode(args[0])
         if path.startswith("file:"):
             path = unquote(urlsplit(path).path)
+        path = os.path.realpath(path)  # SQLite follows a link to the database and keeps -shm beside the real file
         try:
             shm = os.stat(path + "-shm")
         except FileNotFoundError:
@@ -407,6 +414,19 @@ def _watch_for_replaced_stores() -> None:
                         function(event, args)
 
         sys.addaudithook(watch)
+        # A hook that refuses new hooks with a RuntimeError makes addaudithook return without adding one: ask.
+        heard = []
+
+        def answer(event: str, args: tuple) -> None:
+            heard.append(event)
+
+        checks.append(weakref.ref(answer))
+        try:
+            sqlite3.connect(":memory:").close()
+        finally:
+            checks[:] = [check for check in checks if check() is not answer]
+        if not heard:
+            raise RuntimeError("no audit hook")
         sqlite3._lcm_x_store_checks = checks
     checks[:] = [check for check in checks if check() is not None]
     if not any(check() is _let_go_of_a_replaced_store for check in checks):
