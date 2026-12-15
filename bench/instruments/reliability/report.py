@@ -82,7 +82,7 @@ def issue_status(rows: list[dict], capability: str, bars: tuple) -> tuple[str, s
         why = "; ".join(sorted({str(r.get("reason"))[:90] for r in rows})) if rows else capability
         return f"NOT COVERED ({why or 'no targeting cell'})", ""
     if not bars:  # an issue kept without bars has nothing a live cell could pass (#3586)
-        return "no bars declared", ""
+        return "no bars declared" + (" (some ERROR/UNSUPPORTED)" if len(live) < len(rows) else ""), ""
     unapplied = [b for b in bars if not any(b in (r.get("applicable_bars") or ()) for r in live)]
     if unapplied:  # a bar no targeting cell evaluated is not a pass
         return f"NOT COVERED on {'/'.join(unapplied)} (no targeting cell applies it)", ""
