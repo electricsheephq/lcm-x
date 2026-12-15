@@ -1094,22 +1094,30 @@ by `lcm_recent` is lost from the request if the queue refuses it or the pass
 expires before seeding it ([#3640](https://github.com/electricsheephq/lcm-x/issues/3640)).
 
 With per-turn builds on, catch-up discovers missing closed days with summary content
-inside `LCM_ROLLUP_LOOKBACK_DAYS`. Use at least 2 days for yesterday,
-14 for last week and 62 for last month to keep those periods inside the window.
+inside `LCM_ROLLUP_LOOKBACK_DAYS`. The window includes its edge day, today's UTC
+date minus the look-back. A look-back of 1 covers yesterday, 13 covers the last
+full week on any weekday, and 61 covers the last full month. If a session can sit
+idle for days, add that many days to the look-back.
 A pass checks up to 31 days and creates up to 16 missing rows during discovery.
 Coverage is kept in memory per session and database, so a restart walks the dates
-again. Existing day rows, reader requests, invalidation and operator rebuilds
-remain eligible outside the window.
+again. Existing day rows, reader requests and invalidation remain eligible outside
+the window.
 
 Automatic weeks and months must lie entirely inside the window and the dates
 discovery has covered. They need at least one day row, with all day rows ready.
 A parked or failed day blocks the period. In per-turn mode, automatic maintenance skips
 building or rebuilding a week or month outside the window or crossing its edge, even if a
-day rebuild makes it stale, so readers fall back to its days until you run `/lcm rollups rebuild`
-or set the look-back to 0. An idle week spanned only by
-a merged summary has no day row and gets no rollup. Discovery checks the day's
-sources and a builder checks the summary frontier. If the builder finds an
-additional content day, it defers and seeds the missing row as before.
+day rebuild makes it stale. Readers fall back to its days.
+
+`/lcm rollups rebuild` builds directly at any age. In per-turn mode, automatic
+passes finish a week or month that the rebuild deferred or did not attempt only
+if the period lies entirely inside the window. For a period outside the window,
+run the rebuild for that week or month again once its days are ready, or set the
+look-back to 0.
+
+An idle week spanned only by a merged summary has no day row and gets no rollup.
+Discovery checks the day's sources and a builder checks the summary frontier.
+If the builder finds an additional content day, it defers and seeds the missing row as before.
 
 Catch-up builds old days from the summaries as they stand. An old day whose
 summaries have already been merged is built from that merged text. A later

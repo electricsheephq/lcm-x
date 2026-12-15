@@ -341,6 +341,29 @@ def test_week_waits_without_claim_then_beats_older_day(history, blocked):
         assert history.row("day", old)["status"] == "stale"
 
 
+def test_week_waits_for_stale_day_when_another_day_is_ready(history, monkeypatch):
+    monday = date(2026, 7, 6)
+    tuesday = monday + DAY
+    history.leaf(monday)
+    history.leaf(tuesday)
+    history.ready(monday)
+    history.seed(("day", tuesday), ("week", monday))
+    previously_built_at = noon(monday + 7 * DAY).isoformat()
+    history.update("week", monday, built_at=previously_built_at)
+    build_week = Mock(wraps=builder.build_week)
+    monkeypatch.setattr(builder, "build_week", build_week)
+
+    attempts = history.run(1)
+    build_week.assert_not_called()
+    assert history.row("week", monday)["built_at"] == previously_built_at
+    assert attempts == [("day", tuesday)]
+    assert history.row("day", tuesday)["status"] == "ready"
+
+    assert history.run(1) == [("week", monday)]
+    build_week.assert_called_once()
+    assert history.row("week", monday)["status"] == "ready"
+
+
 def test_straddling_week_and_older_days_are_never_claimed_or_seeded(history):
     week = date(2026, 7, 6)
     history.config.rollup_lookback_days = (history.today - week).days - 2
