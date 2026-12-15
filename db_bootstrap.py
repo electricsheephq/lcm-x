@@ -337,8 +337,9 @@ def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) ->
                 # since it opened, and a lock on its old -shm would only keep SQLite from resetting it.
                 raise OSError(errno.ENOENT, "a file of the store has no handle here")
     except Exception as exc:
-        logger.debug("LCM store: no locks of its own: %s", type(exc).__name__)  # no path in a log
-        release_store_locks(locks)
+        release_store_locks(locks)  # first: a log handler may fail
+        with suppress(Exception):
+            logger.debug("LCM store: no locks of its own: %s", type(exc).__name__)  # no path in a log
 
 
 def release_store_locks(locks: _StoreLocks) -> None:
@@ -401,7 +402,7 @@ def _path_of_uri(uri: str) -> str:
     if rest.startswith("//"):
         slash = rest.find("/", 2)
         rest = rest[slash:] if slash != -1 else ""
-    return unquote(rest)
+    return unquote(rest).split("\0", 1)[0]  # SQLite's name ends at an encoded NUL
 
 
 _watching_for_replaced_stores = False

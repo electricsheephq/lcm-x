@@ -652,15 +652,16 @@ def test_any_connection_by_path_lets_go_of_a_replaced_store(tmp_path):
     assert _run(CHECK, path, rows) == 0
 
 
-@pytest.mark.parametrize("spelling", ["a missing folder and ..", "a URI with a tab in a folder name"])
+@pytest.mark.parametrize("spelling", ["a missing folder and ..", "a URI with a tab in a folder name",
+                                      "a URI with an encoded NUL"])
 def test_the_check_reads_the_path_as_sqlite_does(tmp_path, spelling):
     folder = tmp_path / ("with\ttab" if "tab" in spelling else "plain")
     folder.mkdir()
     path = folder / "lcm.db"
     old = _open(path)
     rows = _replace_under(old, path, "a backup")
-    if "tab" in spelling:
-        conn = sqlite3.connect(f"file:{path}?mode=rw", uri=True)
+    if "URI" in spelling:
+        conn = sqlite3.connect(f"file:{path}{'%00junk' if 'NUL' in spelling else ''}?mode=rw", uri=True)
     else:
         conn = sqlite3.connect(str(folder / "missing" / ".." / "lcm.db"))
     assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == rows
