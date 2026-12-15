@@ -110,7 +110,9 @@ def test_quiesce_stops_between_provider_batches_and_resumes(tmp_path, scheduler,
         assert len(stopped) == 1
         assert f"database={config.database_path}" in stopped[0].getMessage()
         assert "scope=embeddings" in stopped[0].getMessage()
-        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+        warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert all(record.name == "hermes_lcm.store_owner" and "will not claim it" in record.message
+                   for record in warnings)
         table = "lcm_embedding_meta" if corpus == "summaries" else "lcm_chunk_meta"
         with sqlite3.connect(config.database_path) as conn:
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 2

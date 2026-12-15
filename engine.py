@@ -231,6 +231,7 @@ from .sqlite_util import (
 )
 from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
+from .store_owner import StoreGuard, StoreOwnerRefused, opener_profile
 from .summary_prefix import (
     _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, verify_summary_prefix,
 )
@@ -1178,6 +1179,8 @@ class LCMEngine(
         self._storage_ready = False
         self._storage_binding = False
         self._storage_open_warning_logged = False
+        self._storage_owner = None
+        self._storage_owner_warnings = set()
 
         self._session_id: str = ""
         self._pending_host_session_id = ""
@@ -1674,10 +1677,20 @@ class LCMEngine(
                 return
             if self._stable_use_closed:
                 raise RuntimeError("LCM engine is closed")
+            owner = self._storage_owner
+            if owner is not None and owner.decision == "foreign" and owner.key == (
+                self._config.database_path, self._hermes_home,
+                self._config.allow_shared_database, opener_profile(self._hermes_home),
+            ):
+                owner.raise_refusal()
             self._storage_binding = True
             try:
                 self._bind_storage(self._db_path, self._hermes_home)
                 self._storage_ready = True
+            except StoreOwnerRefused:
+                self._detach_storage()
+                self._warn_storage_refusal(self._storage_owner)
+                raise
             except Exception as exc:
                 if not self._storage_open_warning_logged:
                     self._storage_open_warning_logged = True
@@ -1701,12 +1714,15 @@ class LCMEngine(
         self._query_views = None
         self._adaptive_retrieval = None
         self._assertion_extractor = None
+        owner = StoreGuard(self._config.database_path, hermes_home, self._config.allow_shared_database)
+        self._storage_owner = owner
         try:
             self._store = MessageStore(
                 db_path,
                 ingest_protection_config=self._config,
                 hermes_home=hermes_home,
                 event_time_dates=self._config.event_time_dates,
+                store_guard=owner,
             )
             self._store.hold_locks()
             self._store._stuck_window_keys = load_stuck_window_keys(self._store)
@@ -1780,6 +1796,37 @@ class LCMEngine(
                     close()
                 except Exception:
                     logger.debug("LCM failed closing %s during profile rebind", attr, exc_info=True)
+
+    def _detach_storage(self) -> None:
+        # A pending tail retains its own store, then closes it on drain.
+        for attr in (*self._CLOSING_ORDER, "_assertion_extractor"):
+            self.__dict__[attr] = None
+
+    def _warn_storage_refusal(self, owner: StoreGuard) -> None:
+        if owner.key not in self._storage_owner_warnings:
+            self._storage_owner_warnings.add(owner.key)
+            logger.warning("%s", owner.refusal)
+
+    def _check_bound_store_owner(self, db_path: Path, home: str) -> None:
+        store = self.__dict__["_store"]
+        previous = self._storage_owner
+        owner = StoreGuard(
+            self._config.database_path, home, self._config.allow_shared_database,
+            pending_creator=previous.pending_creator if previous is not None else None,
+        )
+        try:
+            owner(store.db_identity, store.connection)
+            owner.finish(store, warm=True)
+        except StoreOwnerRefused:
+            self._reset_profile_runtime_state()
+            self._close_storage()
+            self._detach_storage()
+            self._hermes_home, self._db_path = home, db_path
+            self._storage_ready = False
+            self._storage_owner = owner
+            self._warn_storage_refusal(owner)
+            raise
+        self._storage_owner = owner
 
     def _assertion_extraction_model(self) -> str:
         return str(
@@ -1861,8 +1908,22 @@ class LCMEngine(
         self._clear_thread_context_stateless()
         self._reset_session_scoped_runtime_state()
 
+    @contextmanager
+    def _storage_rebind_scope(self, *, check_bound_owner: bool):
+        while True:
+            with self._storage_lock:
+                store = self.__dict__.get("_store") if self._storage_ready and check_bound_owner else None
+                if store is None:
+                    yield
+                    return
+            # Ingest can look up lazy helpers while it holds the store's write lock.
+            with store._write_lock, self._storage_lock:
+                if self._storage_ready and store is self.__dict__.get("_store"):
+                    yield
+                    return
+
     def _rebind_storage_for_home(self, hermes_home: str = "") -> bool:
-        with self._storage_lock:
+        with self._storage_rebind_scope(check_bound_owner=bool(hermes_home and self._config.database_path)):
             return self._rebind_storage_for_home_unlocked(hermes_home)
 
     def _rebind_storage_for_home_unlocked(self, hermes_home: str = "") -> bool:
@@ -1886,6 +1947,7 @@ class LCMEngine(
         if self._config.database_path:
             current_home = str(self._hermes_home or "")
             current_store_home = str(getattr(getattr(self, "_store", None), "_hermes_home", "") or "")
+            self._check_bound_store_owner(db_path, hermes_home)
             if current_home == str(hermes_home) and current_store_home == str(hermes_home):
                 return False
             self._hermes_home = hermes_home
@@ -4923,9 +4985,6 @@ class LCMEngine(
             self._remember_foreground_rebind_candidate(session_id)
             self._foreground_session_id = session_id
             self._foreground_session_platform = self._session_platform
-        if "hermes_home" in kwargs:
-            self._hermes_home = kwargs["hermes_home"]
-
         update_model_is_authoritative = (
             self._context_length_source == "update_model"
             and self._update_model_pending_session_start
@@ -5705,8 +5764,13 @@ class LCMEngine(
         # The post-LLM hook also binds here under stable engine use, without
         # entering the public wrapper.
         self._retry_session_end_tails()
-        if "hermes_home" in kwargs:
-            self._rebind_storage_for_home(str(kwargs.get("hermes_home") or ""))
+        home = str(kwargs.get("hermes_home") or "")
+        if home:
+            self._rebind_storage_for_home(home)
+        elif not self._hermes_home:
+            with self._storage_rebind_scope(check_bound_owner=True):
+                if not self._hermes_home and self._storage_ready:
+                    self._check_bound_store_owner(self._db_path, "")
         if getattr(self, "_legacy_conversation_ids_store", None) is not self._store:
             try:  # #581: one probe per bound store for legacy unnormalized conversation ids
                 if refresh_legacy_conversation_ids(self._store.connection) is not None:
@@ -7242,6 +7306,8 @@ class LCMEngine(
                     self._ingest_messages(messages, **host_view)
                     self._record_ingest_success()
                     self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
+            except StoreOwnerRefused as exc:
+                return json.dumps({"error": str(exc)})
             except Exception as e:
                 self._record_ingest_failure("tool-call ingest", e)
 
@@ -7265,8 +7331,13 @@ class LCMEngine(
                 else contextlib.nullcontext()
             )
             try:
+                owner = getattr(self, "_storage_owner", None)
+                if owner is not None and owner.refusal:
+                    self._ensure_storage()
                 with recall_timing:
                     result = handler(tool_args, engine=self, **tool_kwargs)
+            except StoreOwnerRefused as exc:
+                return json.dumps({"error": str(exc)})
             except sqlite3.DatabaseError as exc:
                 answer = damaged_store_answer(self, exc)
                 if answer is None:
@@ -7293,9 +7364,14 @@ class LCMEngine(
         git_identity = _git_runtime_identity(_PLUGIN_ROOT)
         session_id = self.current_session_id
         conversation_id = self.current_conversation_id
+        try:
+            database_path = self._store.db_path
+        except StoreOwnerRefused:
+            database_path = self._db_path
         lifecycle_state = None
         lifecycle_error = ""
-        if conversation_id:
+        owner = self._storage_owner
+        if conversation_id and not (owner and owner.refusal):
             try:
                 lifecycle_state = self._lifecycle.get_by_conversation(conversation_id)
             except Exception as exc:  # pragma: no cover - defensive
@@ -7309,8 +7385,9 @@ class LCMEngine(
             "plugin_path": str(_PLUGIN_ROOT),
             "module_path": str(Path(__file__).resolve()),
             "hermes_home": str(self._hermes_home or ""),
-            "database_path": str(self._store.db_path),
+            "database_path": str(database_path),
             "database_path_source": self._database_path_source(),
+            "database_owner": owner.report() if owner is not None else None,
             "session_id": session_id,
             "session_platform": self.current_session_platform,
             "session_bound": bool(session_id),

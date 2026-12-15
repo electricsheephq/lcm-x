@@ -77,6 +77,7 @@ TURN_PATH_FILES = {
     "session_patterns.py",  # Session matches choose LCM management versus host fallback.
     "sqlite_util.py",  # Owns the transaction/retry that commits a leaf and its frontier.
     "store.py",  # Ingest protection and row normalization decide what a turn stores.
+    "store_owner.py",  # The profile guard decides whether a turn can bind the store.
     "stuck_window.py",  # A user-armed reset changes leaf selection for one pass.
     "tool_registry.py",  # Selects model-facing schemas exposed on the default turn.
     "reset_state.py",  # resets the ingest cursor and compaction progress on rotation

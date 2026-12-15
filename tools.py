@@ -25,6 +25,7 @@ from typing import Any, Dict, TYPE_CHECKING
 
 from . import recall_delivery
 from .cpu_capacity import effective_cpus
+from .store_owner import StoreOwnerRefused
 from .externalize import (
     _inspect_top_level_json_string_fields_before_content as _externalized_top_level_fields_before_content,
     _read_externalized_payload_metadata_prefix_from_handle,
@@ -6628,19 +6629,25 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     )
     inactive_payload = {"inactive_process": inactive_process} if inactive_process else {}
     if not session_id:
+        identity = engine.get_runtime_identity()
+        refusal = (identity.get("database_owner") or {}).get("refusal")
         return json.dumps({
-            "error": "No active session",
-            "runtime_identity": engine.get_runtime_identity(),
+            "error": refusal or "No active session",
+            "runtime_identity": identity,
             "token_counter": token_counter_status(),
             "identity_migration": getattr(engine, "identity_migration", None),
             **inactive_payload,
-            "embeddings": _lcm_status_embeddings(engine),
+            "embeddings": (_lcm_status_embeddings(engine) if not refusal
+                           else {"enabled": bool(engine._config.embeddings_enabled)}),
             "config": _lcm_status_config(engine),
             "config_sources": dict(getattr(engine._config, "config_sources", {}) or {}),
         })
 
     # Store stats
-    store_messages = engine._store.get_session_count(session_id)
+    try:
+        store_messages = engine._store.get_session_count(session_id)
+    except StoreOwnerRefused as exc:
+        return json.dumps({"error": str(exc)})
     store_tokens = engine._store.get_session_token_total(session_id)
 
     # DAG stats by depth
