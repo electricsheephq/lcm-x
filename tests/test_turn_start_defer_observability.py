@@ -9,6 +9,7 @@ import pytest
 from hermes_lcm import command
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from tests import test_issue_2863_host_contract as host_model
 from tests.test_command_status import status_engine
 
 
@@ -17,7 +18,8 @@ TRIGGER = 500_000
 
 
 @pytest.fixture
-def make_engine(tmp_path):
+def make_engine(tmp_path, monkeypatch):
+    host_model.stub_relay_turn(monkeypatch)
     engines = []
 
     def create(ceiling=0.70, **options):
@@ -48,8 +50,8 @@ def deferral_levels(caplog):
     return [r.levelno for r in caplog.records if r.getMessage().startswith("LCM automatic compaction deferred:")]
 
 
-def defer(eng):
-    eng.update_from_response({"stop_reason": "tool_use", "prompt_tokens": TRIGGER})
+def defer(eng, *, idless=False):
+    host_model.respond(eng, {"prompt_tokens": TRIGGER}, "tool_use", idless=idless)
     assert eng.should_compress() is False
 
 
@@ -88,7 +90,7 @@ def test_c_window_anchored_ratio_is_quiet(make_engine, caplog, model, trigger):
     bind(eng, model=model)
     assert eng.threshold_tokens == trigger
     assert eng.should_compress(trigger) is True
-    eng.update_from_response({"stop_reason": "tool_use"})
+    host_model.respond(eng, {}, "tool_use")
     assert eng.should_compress(trigger) is False
     assert warnings(caplog) == []
 
@@ -99,7 +101,7 @@ def test_assembly_cap_at_the_ratio_trigger_makes_the_ceiling_inert(make_engine, 
     eng.update_model(model, WINDOW)
     bind(eng, model=model)
     assert eng.threshold_tokens == 400_000
-    eng.update_from_response({"stop_reason": "tool_use"})
+    host_model.respond(eng, {}, "tool_use")
     assert eng.should_compress(399_999) is False
     assert eng.should_compress(400_000) is True  # The assembly cap forces overflow recovery.
     message, = warnings(caplog)
@@ -111,7 +113,7 @@ def test_assembly_cap_at_the_ratio_trigger_makes_the_ceiling_inert(make_engine, 
 def test_assembly_cap_below_the_absolute_trigger_makes_the_ceiling_inert(make_engine, caplog):
     eng = make_engine(absolute_threshold_tokens=500_000, max_assembly_tokens=400_000)
     bind(eng)
-    eng.update_from_response({"stop_reason": "tool_use"})
+    host_model.respond(eng, {}, "tool_use")
     assert eng.should_compress(399_999) is False
     assert eng.should_compress(400_000) is True
     message, = warnings(caplog)
@@ -125,7 +127,7 @@ def test_assembly_cap_between_a_lowered_trigger_and_the_ceiling_limits_deferral(
     bind(eng)
     assert warnings(caplog) == []
     eng.threshold_tokens = 128_000  # Hermes lowers the trigger after bind.
-    eng.update_from_response({"stop_reason": "tool_use"})
+    host_model.respond(eng, {}, "tool_use")
     assert eng.should_compress(599_999) is False
     assert eng.should_compress(600_000) is True
     message, = warnings(caplog)
@@ -146,7 +148,7 @@ def test_host_auxiliary_clamp_after_bind_warns_once_at_the_lowered_trigger(make_
     message, = warnings(caplog)
     assert "unanchored" in message
     assert "ceiling_tokens=700000" in message and "threshold_tokens=128000" in message
-    eng.update_from_response({"stop_reason": "tool_use"})
+    host_model.respond(eng, {}, "tool_use")
     for _ in range(3):
         assert eng.should_compress(128_000) is False
     assert warnings(caplog) == [message]
@@ -161,7 +163,7 @@ def test_inert_warning_is_reevaluated_after_host_auxiliary_clamp(make_engine, ca
     assert "inert" in inert
     assert "ceiling_tokens=700000" in inert and "threshold_tokens=800000" in inert
     eng.threshold_tokens = 128_000
-    eng.update_from_response({"stop_reason": "tool_use"})
+    host_model.respond(eng, {}, "tool_use")
     for _ in range(3):
         assert eng.should_compress(128_000) is False
     first, unanchored = warnings(caplog)
@@ -269,11 +271,11 @@ def test_e_idless_host_starts_a_new_episode_at_turn_completion(make_engine, capl
     monkeypatch.setattr(eng, "_relay_current_turn", None)
     assert eng._host_turn_id_for_deferral() == ""
     with caplog.at_level(logging.DEBUG):
-        defer(eng)
-        defer(eng)
+        defer(eng, idless=True)
+        defer(eng, idless=True)
         eng.note_turn_complete()
-        defer(eng)
-        defer(eng)
+        defer(eng, idless=True)
+        defer(eng, idless=True)
     assert deferral_levels(caplog) == [logging.INFO, logging.DEBUG, logging.INFO, logging.DEBUG]
 
 
@@ -285,7 +287,7 @@ def test_an_episode_ends_at_phase_clear_or_gate_miss(make_engine, caplog, bounda
         defer(eng)
         defer(eng)
         if boundary == "final_response":
-            eng.update_from_response({"stop_reason": "end_turn"})
+            host_model.respond(eng, {}, "end_turn")
         elif boundary == "on_turn_complete":
             eng.on_turn_complete([])
         elif boundary == "compress":
@@ -318,7 +320,7 @@ def test_g_off_is_quiet_and_preserves_status_bytes(make_engine, caplog, tmp_path
     with caplog.at_level(logging.DEBUG):
         bind(eng)
         eng.update_model("wide", WINDOW)
-        eng.update_from_response({"stop_reason": "tool_use"})
+        host_model.respond(eng, {}, "tool_use")
         assert eng.should_compress(TRIGGER) is True
     assert warnings(caplog) == []
     assert deferral_levels(caplog) == []
