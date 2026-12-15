@@ -2042,7 +2042,7 @@ def test_stale_day_reuses_published_text_without_a_provider_attempt(
     real_publish = store.mark_ready
     published = []
 
-    def read_sources(*args):
+    def read_sources(*args, **kwargs):
         if concurrent_publish:
             other = RollupStore(dag.db_path)
             try:
@@ -2052,7 +2052,7 @@ def test_stale_day_reuses_published_text_without_a_provider_attempt(
                 )
             finally:
                 other.close()
-        return real_sources(*args)
+        return real_sources(*args, **kwargs)
 
     def publish(*args):
         result = real_publish(*args)
