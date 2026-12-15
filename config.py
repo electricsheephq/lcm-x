@@ -1230,6 +1230,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
     _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
+    _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool),
+    _EnvFieldSpec("rollup_windowed_read_enabled", "LCM_ROLLUP_WINDOWED_READ_ENABLED", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1751,6 +1753,10 @@ class LCMConfig:
     summary_coverage_line: bool = False
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
+    # The history switches came after the summary fields; appended last for the same reason.
+    recall_exact_rerun_enabled: bool = False
+    rollup_windowed_read_enabled: bool = False
+    # The citation-date switch came after the history switches; appended last for the same reason.
     summary_citation_dates: bool = False
 
     @staticmethod
