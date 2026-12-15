@@ -245,8 +245,10 @@ def test_sidecar_fault_rolls_back_only_sidecar(tmp_path, monkeypatch, caplog):
             with closing(sqlite3.connect(engine._store.db_path)) as conn:
                 assert conn.execute("SELECT session_id, content FROM messages").fetchall() == [(SESSION, X)]
             engine.ingest([row])
+        # The store guard's unstamped-store warning names the store path, which holds this test's name.
         sidecar_warnings = [r for r in caplog.records
-                            if r.levelname == "WARNING" and "sidecar" in r.getMessage()]
+                            if r.levelname == "WARNING" and "sidecar" in r.getMessage()
+                            and r.name != "hermes_lcm.store_owner"]
         assert len(sidecar_warnings) == 1
         assert Y not in caplog.text
         engine.ingest([row])
