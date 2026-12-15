@@ -101,8 +101,14 @@ def test_capped_recall_with_and_without_forced_rerun(cells, tmp_path, monkeypatc
         "identifier": "found", "quoted": "found", "plain": "absent",
     }
     for before, after in zip(off, on, strict=True):
-        assert before["answer"]["first_fts_capped_expiry"] and after["answer"]["first_fts_capped_expiry"]
-        assert before["answer"]["semantic_hit_returned"] and after["answer"]["semantic_hit_returned"]
+        for row in (before, after):
+            answer = row["answer"]
+            diagnostic = (
+                f"kind={row['kind']!r}, degraded_reason={answer['degraded_reason']!r}, "
+                f"elapsed_ms={row['elapsed_ms']}"
+            )
+            assert answer["first_fts_capped_expiry"], diagnostic
+            assert answer["semantic_hit_returned"], diagnostic
         assert before["answer"]["arms_called"] == ["fts", "summary", "chunk"]
         if after["kind"] in {"identifier", "quoted"}:
             assert after["answer"]["arms_called"] == ["fts", "summary", "chunk", "fts"]
