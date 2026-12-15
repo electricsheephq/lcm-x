@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -135,7 +136,9 @@ def test_expired_exact_rerun_keeps_semantic_hits(expiring_fts_case):
 def test_busy_workers_skip_exact_rerun_and_keep_semantic_hits(expiring_fts_case, monkeypatch):
     case, deadlines, starts = expiring_fts_case
     real_arm = lcm_tools._lcm_recall_fts_arm
-    slots = lcm_tools._lcm_full_text_worker_slots
+    # A fresh pool: workers abandoned by earlier tests in this process must not hold its slots.
+    slots = threading.BoundedSemaphore(lcm_tools._LCM_FULL_TEXT_MAX_WORKERS)
+    monkeypatch.setattr(lcm_tools, "_lcm_full_text_worker_slots", slots)
 
     def saturate_rerun(*args, **kwargs):
         if not deadlines:
