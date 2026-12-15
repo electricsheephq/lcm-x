@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+sys.dont_write_bytecode = True
+
 
 def _load_tree():
     paths = os.environ.get("PYTHONPATH")
@@ -55,17 +57,21 @@ def _reducer_fixtures(node_type, size):
     yield "nested-closure", nodes, {size: root.source_node_ids}
 
 
-def _reducer_rows(frontier, node_type, size, runs):
+def _reducer_rows(frontier, node_type, size, runs, trace_memory=True):
     for fixture, nodes, lineage in _reducer_fixtures(node_type, size):
         for run in range(1, runs + 1):
-            tracemalloc.start()
-            try:
-                start = time.perf_counter()
-                selected = frontier(nodes, source_lineage=lineage)
-                elapsed_ms = (time.perf_counter() - start) * 1000
-                _, peak_bytes = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
+            # Time an untraced call; tracing slows the call several-fold.
+            start = time.perf_counter()
+            selected = frontier(nodes, source_lineage=lineage)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            peak_bytes = None
+            if trace_memory:
+                tracemalloc.start()
+                try:
+                    frontier(nodes, source_lineage=lineage)
+                    _, peak_bytes = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
             yield dict(part="A", fixture=fixture, size=size, run=run, elapsed_ms=elapsed_ms,
                        peak_bytes=peak_bytes, selected_count=len(selected))
 
@@ -114,6 +120,8 @@ def main():
     parser.add_argument("--runs", type=int, default=4)
     parser.add_argument("--parts", choices=("A", "B", "AB"), default="AB")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--trace-memory", action=argparse.BooleanOptionalAction, default=True,
+                        help="also run each Part A call once under tracemalloc for its peak memory")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -124,6 +132,7 @@ def main():
         parser.error("--out must be empty")
 
     tree = _load_tree()
+    import hermes_lcm.rollup_periods as rollup_periods
     from hermes_lcm.rollup_periods import CoverageNode, canonical_frontier
 
     if "B" in args.parts:
@@ -133,6 +142,8 @@ def main():
     tracked_status = _git_value(tree, "status", "--porcelain", "--untracked-files=no")
     meta = dict(
         git_commit=_git_value(tree, "rev-parse", "HEAD"),
+        rollup_periods_file=str(Path(rollup_periods.__file__).resolve()),
+        trace_memory=args.trace_memory,
         git_tracked_dirty=bool(tracked_status) if tracked_status is not None else None,
         python=platform.python_version(),
         platform=platform.platform(),
@@ -145,7 +156,7 @@ def main():
     with (args.out / "results.jsonl").open("x", encoding="utf-8") as results:
         for size in args.sizes:
             if "A" in args.parts:
-                for row in _reducer_rows(canonical_frontier, CoverageNode, size, args.runs):
+                for row in _reducer_rows(canonical_frontier, CoverageNode, size, args.runs, args.trace_memory):
                     results.write(json.dumps(row) + "\n")
             if "B" in args.parts:
                 for row in _build_rows(cells.rollup_cell, size, args.runs):

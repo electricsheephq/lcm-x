@@ -139,6 +139,8 @@ def test_seeded_frontier_matches_reference():
             "duplicates": (forest + duplicates, None),
             "closure": (forest, closure),
             "overlap": (leaves + overlap, None),
+            # No common superset: the first set seen for each shared leaf is one of the two.
+            "overlap-top": (leaves + overlap[:2], None),
             "cycle": (forest + cycle, None),
             "cycle-before-overlap": (leaves + overlap + cycle, None),
             "closure-cycle": (forest, {root.node_id: (1003,), 1003: (root.node_id,)}),
