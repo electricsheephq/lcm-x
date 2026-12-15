@@ -4,9 +4,15 @@ This offline cell measures how much time the host spends in the registered
 `post_llm_call` hook and `compress()`. It compares the base tree with the
 candidate at setting 0, then compares setting 1 with setting 0.
 
-Each child starts one fresh synthetic session with 1,386 summary nodes spread
-over 60 UTC days and 30 stale closed-day rollups. It sends 40 exchanges, two
-seconds apart, and calls `compress(force=True)` after turns 10, 20, 30 and 40. The child
+Each child seeds 1,386 summary nodes across the 60 UTC days ending three days
+before today. The fixture models history written before the rollup triggers
+existed. The child clears the synthetic session's pending source events before
+seeding stale day rows for the 30 most recent populated days, or all populated
+days if there are fewer than 30. It verifies those exact rows, zero pending
+events and zero other rollup rows before driving turns.
+
+The child sends 40 exchanges, two seconds apart, and calls
+`compress(force=True)` after turns 10, 20, 30 and 40. It
 checks that every compaction called the model stand-in and published a new
 summary node. The same six-message fresh tail, 1,500-token leaf threshold and
 offline token estimate apply to every arm.
@@ -26,6 +32,10 @@ foreground compaction stand-in answers immediately.
 | `on` | Candidate | 1 |
 
 The runner records each tree's commit, checkout status and clean status.
+Each child imports the stand-in host from its product tree's
+`bench/instruments/gate_kit/live_rows/`. The runner hashes the source files there
+by relative name and content in sorted order, skipping `__pycache__/` folders
+and `*.pyc` files. The reader voids a reading if the recorded hashes differ.
 The reader takes two distinct commit hashes or prefixes of at least nine
 characters, prints them with each arm's recorded commit, and voids a run if an
 arm has a commit mismatch, is outside a Git checkout or has local changes.
@@ -36,15 +46,19 @@ The two runs of each control arm measure noise at the same session size.
 Use a bench server with separate clean product checkouts. Run these commands
 from the checkout containing the instrument. Set `BASE_TREE` and
 `CANDIDATE_TREE` to the product checkouts and `OUT` to a fresh output directory.
-This example uses the maintainers' pins for slice 1b alone. For slices 1b and
-1c together, use the same base and the commit on main that merges slice 1c as
-the candidate.
+For the reading that gates a release, the candidate is the commit on main
+that merges the look-back slice (1c). The base is that candidate with the
+look-back merge and then the builds-per-turn merge (1b) reverted with
+`git revert -m 1` in a local commit that is never pushed. Use base
+`b75442bd1` and candidate `4875f7f1e` to attribute a failure to the
+builds-per-turn slice alone.
 
 ```bash
 python -m bench.instruments.rollup_turn_cell.run --reading \
   --base-tree "$BASE_TREE" --tree "$CANDIDATE_TREE" --out "$OUT"
 python -m bench.instruments.rollup_turn_cell.read \
-  --base-commit b75442bd1 --candidate-commit 4875f7f1e \
+  --base-commit "$(git -C "$BASE_TREE" rev-parse HEAD)" \
+  --candidate-commit "$(git -C "$CANDIDATE_TREE" rev-parse HEAD)" \
   "$OUT/base-1" "$OUT/base-2" "$OUT/off-1" "$OUT/off-2" "$OUT/on"
 ```
 
@@ -60,10 +74,15 @@ path. The runner requires an empty output directory. Set `--cycles`, `--turns`,
 `--spacing`, `--sleep` and `--nodes` for a rehearsal. The reader returns 3 for a
 rehearsal or a void result, 1 for a failure and 0 for a pass.
 
-`meta.json` records each child's starting one-minute load and whether it wrote
-a traceback. `DONE` marks a completed arm. `turns.jsonl` and
+`meta.json` records each child's starting one-minute load, fixture counts
+and whether it wrote a traceback. A full-size reading is VOID if any child's
+fixture counts are missing or differ from zero pending events, 30 stale day
+rows and zero other rollup rows. `DONE` marks a completed arm. `turns.jsonl` and
 `compactions.jsonl` record elapsed times and whether a build was already in
-flight at call entry. `holds.jsonl` records the background pass's write
+flight at call entry. Each compaction row records `model_calls`, the number
+of foreground stand-in calls during `compress()`, and `nodes_published`,
+the session's summary node count after compaction minus its count before.
+`holds.jsonl` records the background pass's write
 transaction and DAG lock intervals. `builds.jsonl` ties those holds to each
 build and records model-call intervals and the fields from `LCM rollup build`.
 Each observed maintenance pass writes to `passes.jsonl`, with its cycle,
@@ -83,8 +102,8 @@ repeats.
 | G1 | The larger off hook p95 is at most the larger base hook p95 plus the larger of base and off noise, with a 1 ms floor. |
 | G2 | The on hook p95 minus the larger off hook p95 is at most off noise plus 10 ms. |
 | G3 | The on compaction p95 minus the larger off compaction p95 is at most off noise, floored at 2% of that off p95. |
-| G4 | No writer or DAG lock hold overlaps a rollup model call in the same child and thread. The longest on writer hold is under 250 ms. The longest DAG hold is reported without a duration bar. This gate includes the extra cycles. |
-| G5 | In the regular on cycles, every cycle starts at least 20 builds, at least half the turns start with a build in flight, and at least one compaction starts with a build in flight. Base and off start zero builds from turn ends. |
+| G4 | No writer or DAG lock hold overlaps a rollup model call in the same child and thread. The longest on writer hold is under 250 ms. The longest DAG hold is reported without a duration bar. Overlap and duration checks include the extra cycles. VOID if any arm's regular cycles record zero writer holds or zero DAG holds. |
+| G5 | In each regular on cycle, at least 20 builds start, at least half that cycle's turns start with a build in flight, and at least one of its compactions starts with a build in flight. Base and off start zero builds from turn ends. |
 | G6 | Every arm has four regular cycles. Every child's starting load is at most 2.0 and zero children wrote a traceback. |
 | G7 | In regular on passes started before discovery finished, the p95 of time outside the builders is under 100 ms. VOID if any regular cycle has no such pass. |
 | G8 | In idle passes started after discovery finished, wall time p95 is under 20 ms and there are zero frontier reads. VOID if fewer than 20 such passes ran or any of them started a build. |
@@ -94,10 +113,23 @@ has finished when the coverage entry includes yesterday through at least 90
 days before today, in UTC. The reader reports both gates as `not measured` on
 earlier candidates.
 
-A G1–G4, G7 or G8 failure outranks a void gate only when the arms supporting
-that failure satisfy their own validity checks. The reader also reports hook p50 and
-p99, the longest writer and DAG holds, and build, request and estimated token
-counts per arm.
+A G1–G4, G7 or G8 failure outranks a void gate only when every arm the gate
+compares passes its own G5 and G6 checks. A timeout cycle without a capped
+call voids the outcome only when there is no such failure. Wrong trees,
+nonstandard parameters, rounds run out of order and unreadable arms always
+void the outcome.
+
+The reader reports hook p50 and p99, the longest writer and DAG holds, build,
+request and estimated token counts, and the number of turns and compactions
+that started with a build in flight for each arm. It also reports the larger
+off compaction p95 minus the larger base compaction p95 alongside the larger
+of the base and off compaction noise.
+
+For each arm the reader sums compactions, foreground model calls and nodes
+published over the regular cycles. G3 prints the signed difference. When on
+is faster than the larger off p95 by more than the noise bar, G3 passes and
+adds an informational note with the work totals for on, off-1 and off-2 side
+by side. The counts show whether on's compactions did less work.
 
 The cell calls the plugin directly, uses a stand-in model, and covers one
 synthetic session size. Real host overhead, provider latency and rate limits,

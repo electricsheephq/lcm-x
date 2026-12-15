@@ -1,5 +1,7 @@
 """Approved bars tested against synthetic, clock-free observations."""
 
+import json
+
 import pytest
 
 from bench.instruments.rollup_turn_cell import read
@@ -7,6 +9,11 @@ from bench.instruments.rollup_turn_cell.run import ARMS, BASE, DEFAULTS
 
 BASE_COMMIT = "a" * 40
 CANDIDATE_COMMIT = "b" * 40
+FIXTURE = dict(pending_events=0, stale_days=30, other_rows=0)
+
+
+def hold(lock, hold_ms, cycle=1, thread=1, start=0, end=0.25):
+    return dict(lock=lock, hold_ms=hold_ms, cycle=cycle, thread=thread, start=start, end=end)
 
 
 @pytest.fixture
@@ -19,26 +26,29 @@ def arms():
             "turns": [dict(cycle=c, turn=t, hook_ms=10.0, build_in_flight=on and t <= 20)
                       for c in cycles for t in range(1, 41)],
             "compactions": [dict(cycle=c, index=i, compress_ms=100.0,
-                                 build_in_flight=on and (c, i) == (1, 1))
+                                 model_calls=position + i, nodes_published=i,
+                                 build_in_flight=on and i == 1)
                             for c in cycles for i in range(1, 5)],
             "builds": [dict(cycle=c, calls=[dict(start=1, end=2, thread=1)], origin="turn", record=None)
                        for c in cycles for _ in range(20)] if on else [],
-            "holds": [],
+            "holds": [hold("write", 1), hold("dag", 1)],
             "passes": [],
         }
         children = [dict(cycle=c, kind="regular", started_ns=c * 10 + position,
-                         load_1m=2.0, traceback=False, returncode=0) for c in cycles]
+                         load_1m=2.0, traceback=False, returncode=0, fixture=FIXTURE.copy()) for c in cycles]
         limited = {}
         if on:
             children.append(dict(cycle=5, kind="timeout", started_ns=100,
-                                 load_1m=2.0, traceback=False, returncode=0))
+                                 load_1m=2.0, traceback=False, returncode=0, fixture=FIXTURE.copy()))
             limited = {"builds": [dict(cycle=5, calls=[dict(thread=1, start=1.0, end=2.0,
                                                           timeout_s=1.0, timed_out=True)])],
-                       "turns": [{"hook_ms": 100000}], "compactions": [{"compress_ms": 100000}]}
+                       "turns": [{"hook_ms": 100000}],
+                       "compactions": [dict(compress_ms=100000, model_calls=100, nodes_published=100)]}
         commit = BASE_COMMIT if name in BASE else CANDIDATE_COMMIT
         result[name] = read.Arm(
             meta={**DEFAULTS, "git_commit": commit, "git_checkout": True, "git_clean": True,
-                  "children": children, "lookback": False},
+                  "children": children, "lookback": False, "host_sha256": "c" * 64,
+                  "arm": name, "rollup_builds_per_turn": int(on)},
             rows=rows, limited=limited,
         )
     return result
@@ -59,10 +69,6 @@ def verdict(arms, capsys, exit_code, *, gate=None, candidate=CANDIDATE_COMMIT):
 def set_time(arm, table, key, time_ms):
     for row in arm.rows[table]:
         row[key] = time_ms
-
-
-def hold(lock, hold_ms, cycle=1, thread=1, start=0, end=0.25):
-    return dict(lock=lock, hold_ms=hold_ms, cycle=cycle, thread=thread, start=start, end=end)
 
 
 def test_all_gates_pass_and_timeout_does_not_enter_percentiles(arms, capsys):
@@ -101,14 +107,39 @@ def test_g2_ignores_base_noise_and_has_no_one_ms_floor(arms, capsys):
     verdict(arms, capsys, 1, gate="G2 FAIL")
 
 
-@pytest.mark.parametrize(("off", "on", "code"), [(100, 102, 0), (100, 102.01, 1),
-                                               (100, 97.99, 0), (105, 110, 0), (105, 110.01, 1)])
-def test_g3_one_sided_off_spread_with_two_percent_floor(arms, capsys, off, on, code):
+@pytest.mark.parametrize(("off", "on", "code", "faster_note"), [
+    (100, 102, 0, False), (100, 102.01, 1, False),
+    (100, 99, 0, False), (100, 98, 0, False), (100, 97.99, 0, True),
+    (105, 110, 0, False), (105, 110.01, 1, False),
+    (105, 100, 0, False), (105, 99.99, 0, True),
+])
+def test_g3_one_sided_off_spread_with_two_percent_floor(arms, capsys, off, on, code, faster_note):
     set_time(arms["off-2"], "compactions", "compress_ms", off)
     set_time(arms["on"], "compactions", "compress_ms", on)
     lines = verdict(arms, capsys, code, gate=f"G3 {'FAIL' if code else 'PASS'}")
-    assert any(f"on p95 {on:.3f} ms, larger off p95 {off:.3f} ms, on minus off {on - off:+.3f} ms, noise "
-               in line for line in lines)
+    g3 = next(line for line in lines if line.startswith("G3 "))
+    assert f"on p95 {on:.3f} ms, larger off p95 {off:.3f} ms, on minus off {on - off:+.3f} ms, noise " in g3
+    assert ("on is faster than the larger off by more than the noise bar" in g3) is faster_note
+    if faster_note:
+        assert "reported, not failed" in g3
+        assert g3.endswith(
+            "on: 16 compactions, 104 model calls, 40 nodes published | "
+            "off-1: 16 compactions, 72 model calls, 40 nodes published | "
+            "off-2: 16 compactions, 88 model calls, 40 nodes published"
+        )
+
+
+def test_report_sums_compaction_work_in_regular_cycles_for_every_arm(arms, capsys):
+    lines = verdict(arms, capsys, 0)
+    for name, calls in zip(ARMS, (40, 56, 72, 88, 104), strict=True):
+        assert f"{name} compaction work — 16 compactions, {calls} model calls, 40 nodes published" in lines
+
+
+def test_compaction_rows_without_work_counts_keep_their_verdict(arms, capsys):
+    for row in arms["on"].rows["compactions"]:
+        del row["model_calls"], row["nodes_published"]
+    lines = verdict(arms, capsys, 0, gate="G3 PASS")
+    assert "on compaction work — 16 compactions, n/a model calls, n/a nodes published" in lines
 
 
 @pytest.mark.parametrize("lock", ["dag", "write"])
@@ -130,12 +161,22 @@ def test_g4_checks_timeout_cycle_separately_and_ignores_other_threads(arms, caps
     verdict(arms, capsys, 1, gate="G4 FAIL")
 
 
+@pytest.mark.parametrize("lock", ["dag", "write"])
+def test_g4_requires_both_locks_in_each_arms_regular_cycles(arms, capsys, lock):
+    on = arms["on"]
+    on.rows["holds"] = [row for row in on.rows["holds"] if row["lock"] != lock]
+    on.limited["holds"] = [hold(lock, 1, cycle=5)]
+    lines = verdict(arms, capsys, 3, gate="G4 VOID")
+    assert any(f"on missing {lock} holds" in line for line in lines)
+
+
 @pytest.mark.parametrize("gap", ["short_cycle", "low_overlap", "no_compaction", "off_turn", "base_turn"])
 def test_g5_voids_missing_exercise(arms, capsys, gap):
     if gap == "short_cycle":
         arms["on"].rows["builds"].pop()
     elif gap == "low_overlap":
         arms["on"].rows["turns"][0]["build_in_flight"] = False
+        arms["on"].rows["turns"][60]["build_in_flight"] = True
     elif gap == "no_compaction":
         arms["on"].rows["compactions"][0]["build_in_flight"] = False
     else:
@@ -161,6 +202,26 @@ def test_three_cycles_is_a_rehearsal(arms, capsys):
     assert "rehearsal, not a reading" in verdict(arms, capsys, 3, gate="G6 VOID")[-1]
 
 
+@pytest.mark.parametrize("fixture", [
+    None, {**FIXTURE, "pending_events": 1}, {**FIXTURE, "stale_days": 29}, {**FIXTURE, "other_rows": 1},
+])
+def test_child_fixture_counts_void_a_full_size_reading(arms, capsys, fixture):
+    child = arms["on"].meta["children"][-1]
+    if fixture is None:
+        del child["fixture"]
+    else:
+        child["fixture"] = fixture
+    set_time(arms["on"], "turns", "hook_ms", 99)
+    lines = verdict(arms, capsys, 3, gate="G2 FAIL")
+    assert "on timeout cycle 5 fixture counts" in lines[-1]
+
+
+def test_small_fixture_has_only_the_rehearsal_reason(arms, capsys):
+    arms["base-1"].meta["nodes"] = 12
+    arms["base-1"].meta["children"][0]["fixture"]["stale_days"] = 12
+    assert verdict(arms, capsys, 3)[-1] == "Outcome: VOID — rehearsal, not a reading"
+
+
 @pytest.mark.parametrize(("void_arm", "bad_gate", "code"), [
     ("base-1", "G5", 1), ("off-1", "G5", 3), ("base-1", "G6", 1), ("off-1", "G6", 3),
 ])
@@ -172,6 +233,63 @@ def test_fail_outranks_void_only_with_valid_comparison_arms(arms, capsys, void_a
         arms[void_arm].meta["children"][0]["traceback"] = True
     lines = verdict(arms, capsys, code, gate="G2 FAIL")
     assert any(line.startswith(f"{bad_gate} VOID") for line in lines)
+
+
+@pytest.mark.parametrize("gate_fails", [False, True])
+def test_uncapped_timeout_cycle_only_voids_without_a_valid_fail(arms, capsys, gate_fails):
+    arms["on"].limited["builds"][0]["calls"][0]["timed_out"] = False
+    if gate_fails:
+        set_time(arms["on"], "turns", "hook_ms", 99)
+    lines = verdict(arms, capsys, 1 if gate_fails else 3)
+    assert ("on timeout cycle did not exercise a capped call" in lines[-1]) == (not gate_fails)
+
+
+def test_noninterleaved_rounds_void_even_with_a_failed_gate(arms, capsys):
+    arms["base-1"].meta["children"][0]["started_ns"] = 25
+    set_time(arms["on"], "turns", "hook_ms", 99)
+    assert "regular cycles were not interleaved by round" in verdict(arms, capsys, 3, gate="G2 FAIL")[-1]
+
+
+@pytest.mark.parametrize("missing", ["spacing", "hook_ms", "turn"])
+def test_reader_voids_an_arm_with_missing_metadata_or_row_key(arms, tmp_path, capsys, missing):
+    arm = arms["base-1"]
+    if missing == "spacing":
+        del arm.meta[missing]
+    else:
+        del arm.rows["turns"][0][missing]
+    set_time(arms["on"], "turns", "hook_ms", 99)
+    folders = []
+    for name, arm in arms.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "meta.json").write_text(json.dumps(arm.meta))
+        (folder / "DONE").touch()
+        for pane, rows in ((folder, arm.rows), (folder / "timeout", arm.limited)):
+            if rows:
+                pane.mkdir(exist_ok=True)
+                for table in read.TABLES:
+                    (pane / f"{table}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows.get(table, [])))
+        folders.append(str(folder))
+    assert read.main(["--base-commit", BASE_COMMIT, "--candidate-commit", CANDIDATE_COMMIT, *folders]) == 3
+    output = capsys.readouterr().out
+    assert "Outcome: VOID — could not parse arm" in output
+    assert repr(missing) in output
+    assert "FAIL" not in output
+
+
+def test_report_includes_overlap_and_off_minus_base_compaction_p95_without_a_gate(arms, capsys):
+    for name, value in zip(read.CONTROLS, (70, 90, 99, 100), strict=True):
+        set_time(arms[name], "compactions", "compress_ms", value)
+    lines = verdict(arms, capsys, 0)
+    assert any(line.startswith("on commit") and line.endswith("80 turns and 4 compactions") for line in lines)
+    assert "Larger off minus larger base compaction p95 — +10.000 ms, larger base/off noise 20.000 ms" in lines
+
+
+def test_standin_host_hash_mismatch_voids_even_with_a_failed_gate(arms, capsys):
+    for name in (*read.OFF, "on"):
+        arms[name].meta["host_sha256"] = "d" * 64
+    set_time(arms["on"], "turns", "hook_ms", 99)
+    assert "stand-in host hashes differ" in verdict(arms, capsys, 3, gate="G2 FAIL")[-1]
 
 
 @pytest.mark.parametrize(("change", "reason"), [
@@ -209,7 +327,7 @@ def lookback_arms(arms):
     on = arms["on"]
     on.meta["lookback"] = True
     on.meta["children"].append(dict(cycle=6, kind="idle", started_ns=101, load_1m=2.0,
-                                    traceback=False, returncode=0))
+                                    traceback=False, returncode=0, fixture=FIXTURE.copy()))
     on.rows["passes"] = [dict(cycle=c, discovery_finished=False, own_ms=99.99, wall_ms=3000)
                          for c in range(1, 5)]
     on.rows["passes"].append(dict(cycle=1, discovery_finished=True, own_ms=1000))

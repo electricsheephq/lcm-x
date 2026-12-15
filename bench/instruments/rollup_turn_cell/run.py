@@ -1,6 +1,7 @@
 """Run an offline rollup-turn cell, with one fresh child per cycle."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -44,6 +45,21 @@ def tree_identity(tree):
     return identity
 
 
+def host_sha256(tree):
+    root = tree / "bench/instruments/gate_kit/live_rows"
+    digest = hashlib.sha256()
+    paths = []
+    for directory, subdirs, files in os.walk(root):
+        if "__pycache__" in subdirs:
+            subdirs.remove("__pycache__")
+        paths.extend(Path(directory) / name for name in files if not name.endswith(".pyc"))
+    for path in sorted(paths, key=lambda path: path.relative_to(root).as_posix()):
+        if path.is_file():
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 class Arm:
     def __init__(self, arm, tree, out, parameters):
         self.out = out
@@ -53,6 +69,7 @@ class Arm:
         self.meta = {
             "arm": arm, "tree": str(tree), "out": str(out), **parameters,
             **tree_identity(tree),
+            "host_sha256": host_sha256(tree),
             "python_version": platform.python_version(),
             "rollup_builds_per_turn": int(arm == "on"), "children": [],
         }

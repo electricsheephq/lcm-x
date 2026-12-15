@@ -230,7 +230,8 @@ class Probe(logging.Handler):
                     stack.enter_context(patch.object(builder, name, observe_frontier(getattr(builder, name))))
             if limited:
                 stack.enter_context(patch.object(builder, "_summary_controls", limit_timeout))
-            stack.enter_context(patch.object(builder.logger, "level", logging.INFO))
+            stack.callback(builder.logger.setLevel, builder.logger.level)
+            builder.logger.setLevel(logging.INFO)
             builder.logger.addHandler(self)
             stack.callback(builder.logger.removeHandler, self)
             yield
@@ -251,13 +252,17 @@ class Probe(logging.Handler):
         return dict(turns=turns, compactions=compactions, holds=self.holds, builds=self.builds, passes=self.passes)
 
 
+def stale_periods(days):
+    return [day.isoformat() for day in sorted(days, reverse=True)[:30]]
+
+
 def seed(engine, node_class, store_class, count):
     today = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
     days = [today - timedelta(days=offset) for offset in range(3, 63)]
     populated = set()
     for index in range(count):
         day = days[index * 60 // count]
-        populated.add(day)
+        populated.add(day.date())
         stamp = day.timestamp()
         text = f"Synthetic historical summary {index}. " + "The group reviewed planning notes and discussed next steps. " * 4
         source = engine._store.append(SESSION, {"role": "user", "content": text, "timestamp": stamp})
@@ -265,12 +270,26 @@ def seed(engine, node_class, store_class, count):
             session_id=SESSION, depth=0, summary=text, source_ids=[source], source_type="messages",
             token_count=12, source_token_count=12, created_at=stamp, earliest_at=stamp, latest_at=stamp,
         ))
-    # For tiny fixtures, prefer populated days and fill the remaining stale rows.
-    stale = (sorted(populated, reverse=True) + [day for day in days if day not in populated])[:30]
     with closing(store_class(engine._dag.db_path)) as store:
-        store.drain_invalidations()
-        store.seed_missing([("day", day.date().isoformat(), SESSION) for day in stale])
-    return {day.date() for day in populated}
+        # Model history written before the rollup triggers existed.
+        with store._write_transaction():
+            store.connection.execute("DELETE FROM lcm_rollup_invalidations WHERE scope = ?", (SESSION,))
+        store.seed_missing([("day", period, SESSION) for period in stale_periods(populated)])
+    return populated
+
+
+def check_fixture(engine, days, launch):
+    conn = engine._dag.connection
+    pending = conn.execute(
+        "SELECT count(*) FROM lcm_rollup_invalidations WHERE scope = ?", (SESSION,),
+    ).fetchone()[0]
+    rows = conn.execute("SELECT period_kind, period_start, status FROM lcm_rollups WHERE scope = ?", (SESSION,)).fetchall()
+    stale = {period for kind, period, status in rows if kind == "day" and status == "stale"}
+    counts = dict(pending_events=pending, stale_days=len(stale), other_rows=len(rows) - len(stale))
+    launch["fixture"] = counts
+    expected = stale_periods(days)
+    if pending or stale != set(expected) or counts["other_rows"]:
+        raise RuntimeError(f"unexpected fixture counts {counts}, expected {len(expected)} stale days on the seeded dates")
 
 
 def prepare_idle(engine, builder, store_class, days):
@@ -306,16 +325,19 @@ def drive(engine, hook, probe, args):
              context_compressor=engine, conversation_history=history)
         turns.append(dict(cycle=probe.cycle, turn=turn, start=start, hook_ms=(time.monotonic() - start) * 1000))
         if not args.idle and turn % 10 == 0:
-            calls = probe.foreground_calls
-            before = summary_count(engine)
+            calls_before = probe.foreground_calls
+            nodes_before = summary_count(engine)
             start = time.monotonic()
             result = engine.compress(history, force=True)
             elapsed = (time.monotonic() - start) * 1000
-            if probe.foreground_calls <= calls or summary_count(engine) <= before:
+            model_calls = probe.foreground_calls - calls_before
+            nodes_published = summary_count(engine) - nodes_before
+            if model_calls < 1 or nodes_published < 1:
                 raise RuntimeError(f"compaction {turn // 10} did not summarize and publish a node")
             if isinstance(result, list):
                 history = result
-            compactions.append(dict(cycle=probe.cycle, index=turn // 10, start=start, compress_ms=elapsed))
+            compactions.append(dict(cycle=probe.cycle, index=turn // 10, start=start, compress_ms=elapsed,
+                                    model_calls=model_calls, nodes_published=nodes_published))
     return turns, compactions
 
 
@@ -325,7 +347,7 @@ def summary_count(engine):
     ).fetchone()[0]
 
 
-def run(args):
+def run(args, launch):
     plugin, auxiliary = load_plugin(args.tree, Path(os.environ["HERMES_HOME"]))
     from hermes_lcm import engine as engine_module
     from hermes_lcm import rollup_builder, tokens
@@ -347,6 +369,7 @@ def run(args):
             if not engine.drain_rollup_maintenance(10):
                 raise RuntimeError("initial session bind did not drain")
             days = seed(engine, SummaryNode, RollupStore, args.nodes)
+            check_fixture(engine, days, launch)
             if args.idle:
                 prepare_idle(engine, rollup_builder, RollupStore, days)
             with probe.installed(engine_module, rollup_builder, RollupStore, auxiliary, args.limited):
@@ -357,7 +380,8 @@ def run(args):
                         raise RuntimeError("cycle did not drain rollup maintenance")
         finally:
             engine.shutdown()
-    return probe.observations(turns, compactions), lookback
+    launch["lookback"] = lookback
+    return probe.observations(turns, compactions)
 
 
 def main():
@@ -374,10 +398,13 @@ def main():
     special.add_argument("--limited", action="store_true")
     special.add_argument("--idle", action="store_true")
     args = parser.parse_args()
-    (args.scratch / "launch.json").write_text(json.dumps(launch))
-    rows, lookback = run(args)
-    (args.scratch / "rows.json").write_text(json.dumps(rows))
-    (args.scratch / "launch.json").write_text(json.dumps({**launch, "lookback": lookback}))
+    launch_path = args.scratch / "launch.json"
+    launch_path.write_text(json.dumps(launch))
+    try:
+        rows = run(args, launch)
+        (args.scratch / "rows.json").write_text(json.dumps(rows))
+    finally:
+        launch_path.write_text(json.dumps(launch))
 
 
 if __name__ == "__main__":

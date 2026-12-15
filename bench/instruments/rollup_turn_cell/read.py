@@ -58,7 +58,7 @@ def load_arm(folder, name):
             expected = [(cycle, i) for cycle in numbers for i in range(1, length + 1)]
             if [(row["cycle"], row[index]) for row in arm.rows[table]] != expected:
                 raise ValueError(f"incomplete or out-of-order {table}")
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         arm.error = str(exc)
     return arm
 
@@ -88,7 +88,9 @@ def lock_check(arm, name):
         violations += sum(any(overlaps_call(hold, call) for call in calls.get(hold["cycle"], []))
                           for hold in holds)
         write_max = max(write_max, longest(holds, "write"))
-    return violations, write_max, bool(violations or (name == "on" and write_max >= 250))
+    recorded = {row["lock"] for row in arm.rows["holds"]}
+    missing = sorted({"write", "dag"} - recorded)
+    return violations, write_max, bool(violations or (name == "on" and write_max >= 250)), missing
 
 
 def coverage(arm, name):
@@ -96,21 +98,26 @@ def coverage(arm, name):
     if name != "on":
         from_turn = sum(row["origin"] == "turn" for row in started)
         return from_turn == 0, f"{from_turn} started by turn end"
-    per_cycle = Counter(row["cycle"] for row in started)
-    counts = [per_cycle[child["cycle"]] for child in arm.children()]
-    turns = arm.rows.get("turns", [])
-    overlap = sum(row["build_in_flight"] for row in turns)
-    compactions = sum(row["build_in_flight"] for row in arm.rows.get("compactions", []))
-    valid = bool(counts and min(counts) >= 20 and turns and overlap * 2 >= len(turns) and compactions >= 1)
-    return valid, f"build starts by cycle {counts}, turn overlap {overlap}/{len(turns)}, compaction overlap {compactions}"
+    builds = Counter(row["cycle"] for row in started)
+    turns = Counter(row["cycle"] for row in arm.rows["turns"])
+    turn_overlap = Counter(row["cycle"] for row in arm.rows["turns"] if row["build_in_flight"])
+    compaction_overlap = Counter(row["cycle"] for row in arm.rows["compactions"] if row["build_in_flight"])
+    cycles = [child["cycle"] for child in arm.children()]
+    valid = bool(cycles) and all(
+        builds[c] >= 20 and turns[c] and turn_overlap[c] * 2 >= turns[c] and compaction_overlap[c] >= 1
+        for c in cycles
+    )
+    detail = ", ".join(f"{c}: {builds[c]} builds, {turn_overlap[c]}/{turns[c]} turns, "
+                       f"{compaction_overlap[c]} compactions overlapping" for c in cycles)
+    return valid, f"overlap by cycle [{detail}]"
 
 
 def clean(arm):
     children = arm.meta.get("children", [])
     valid = (not arm.error and len(arm.children()) == DEFAULTS["cycles"]
-             and all(row.get("load_1m", math.inf) <= 2.0
+             and all(row["load_1m"] <= 2.0
                      and not row["traceback"] and row["returncode"] == 0 for row in children))
-    loads = ", ".join(f"{row.get('load_1m', math.inf):.2f}" for row in children)
+    loads = ", ".join(f"{row['load_1m']:.2f}" for row in children)
     return valid, (f"{len(arm.children())} regular cycles, start loads [{loads}], "
                    f"{sum(row['traceback'] for row in children)} tracebacks"
                    + (f", {arm.error}" if arm.error else ""))
@@ -121,7 +128,7 @@ def noise(values, names, floor=0.0):
     return max(abs(first - second), floor)
 
 
-def latency_gates(hook, compaction):
+def latency_gates(hook, compaction, work):
     if all(hook[name] is not None for name in CONTROLS):
         base = max(hook[name] for name in BASE)
         off = max(hook[name] for name in OFF)
@@ -142,15 +149,31 @@ def latency_gates(hook, compaction):
         on = compaction["on"]
         delta = on - off
         spread = noise(compaction, OFF, 0.02 * off)
-        yield "G3", delta <= spread, (
+        detail = (
             f"on p95 {on:.3f} ms, larger off p95 {off:.3f} ms, on minus off {delta:+.3f} ms, noise {spread:.3f} ms"
-        ), (*OFF, "on")
+        )
+        if delta < -spread:
+            comparison = " | ".join(f"{name}: {work[name]}" for name in ("on", *OFF))
+            detail += (
+                "; on is faster than the larger off by more than the noise bar (reported, not failed); "
+                f"compare compaction work: {comparison}"
+            )
+        yield "G3", delta <= spread, detail, (*OFF, "on")
     else:
         yield "G3", None, "missing compaction times", (*OFF, "on")
 
 
 def fmt(value):
     return "n/a" if value is None else f"{value:.3f}"
+
+
+def compaction_work(rows):
+    totals = {}
+    for key in ("model_calls", "nodes_published"):
+        counts = [row.get(key) for row in rows]
+        totals[key] = sum(counts) if all(isinstance(count, int) for count in counts) else "n/a"
+    return (f"{len(rows)} compactions, {totals['model_calls']} model calls, "
+            f"{totals['nodes_published']} nodes published")
 
 
 def diagnostics(name, arm, expected_commit):
@@ -162,15 +185,13 @@ def diagnostics(name, arm, expected_commit):
     tokens_out = sum(row["output_tokens_est"] for row in records)
     hook = "/".join(fmt(percentile(rows, "hook_ms", p)) for p in (0.50, 0.95, 0.99))
     compress = fmt(percentile(arm.rows.get("compactions", []), "compress_ms", 0.95))
-    print(f"{name} commit {arm.meta.get('git_commit') or 'unknown'} "
-          f"(expected {expected_commit}), hook p50/p95/p99 {hook} ms, compaction p95 {compress} ms, "
-          f"longest write/DAG hold {longest(holds, 'write'):.3f}/{longest(holds, 'dag'):.3f} ms, "
-          f"build records {len(records)}, requests {requests}, estimated tokens in/out {tokens_in}/{tokens_out}")
-
-
-def gate(name, status, detail):
-    print(f"{name} {status} — {detail}")
-    return status
+    turn_overlap = sum(row["build_in_flight"] for row in rows)
+    compaction_overlap = sum(row["build_in_flight"] for row in arm.rows["compactions"])
+    return (f"{name} commit {arm.meta.get('git_commit') or 'unknown'} "
+            f"(expected {expected_commit}), hook p50/p95/p99 {hook} ms, compaction p95 {compress} ms, "
+            f"longest write/DAG hold {longest(holds, 'write'):.3f}/{longest(holds, 'dag'):.3f} ms, "
+            f"build records {len(records)}, requests {requests}, estimated tokens in/out {tokens_in}/{tokens_out}, "
+            f"build in flight at start of {turn_overlap} turns and {compaction_overlap} compactions")
 
 
 def reading_order(arms):
@@ -179,12 +200,12 @@ def reading_order(arms):
     return [cycle for _, cycle, _ in starts] == [n for n in range(1, 5) for _ in ARMS]
 
 
-def timeout_probe(arm):
+def timeout_probe(arm, emit):
     calls = [call for build in arm.limited.get("builds", []) for call in build["calls"]]
     cut = sum(call["timed_out"] and 0 <= call["timeout_s"] < arm.meta["sleep"] for call in calls)
     holds = arm.limited.get("holds", [])
-    print(f"on timeout cycle — capped calls {cut}/{len(calls)}, "
-          f"longest write/DAG hold {longest(holds, 'write'):.3f}/{longest(holds, 'dag'):.3f} ms")
+    emit(f"on timeout cycle — capped calls {cut}/{len(calls)}, "
+         f"longest write/DAG hold {longest(holds, 'write'):.3f}/{longest(holds, 'dag'):.3f} ms")
     return len(arm.children("timeout")) == 1 and cut > 0
 
 
@@ -210,6 +231,7 @@ def lookback_gates(arm):
 
 def tree_errors(arms, base_commit, candidate_commit):
     resolved = {True: set(), False: set()}
+    host_hashes = set()
     for name, arm in arms.items():
         base = name in BASE
         expected = base_commit if base else candidate_commit
@@ -222,17 +244,39 @@ def tree_errors(arms, base_commit, candidate_commit):
             resolved[base].add(commit)
         if arm.meta.get("git_checkout") is True and arm.meta.get("git_clean") is not True:
             yield f"{name} tree has local changes or its clean status is unknown"
+        host_hash = arm.meta.get("host_sha256")
+        if host_hash:
+            host_hashes.add(host_hash)
+        else:
+            yield f"{name} stand-in host hash is missing"
     if base_commit == candidate_commit or resolved[True] & resolved[False]:
         yield "base and candidate commits must differ"
     if any(len(commits) > 1 for commits in resolved.values()):
         yield "arms for the same pin recorded different commits"
+    if len(host_hashes) > 1:
+        yield "stand-in host hashes differ across arms"
 
 
-def report(arms, base_commit, candidate_commit):
-    print(f"Base commit {base_commit}, candidate commit {candidate_commit}")
+def fixture_errors(arms):
+    expected = dict(pending_events=0, stale_days=30, other_rows=0)
     for name, arm in arms.items():
-        diagnostics(name, arm, base_commit if name in BASE else candidate_commit)
-    timeout_ok = timeout_probe(arms["on"])
+        if arm.meta["nodes"] != DEFAULTS["nodes"]:
+            continue
+        for child in arm.meta["children"]:
+            if child.get("fixture") != expected:
+                yield f"{name} {child['kind']} cycle {child['cycle']} fixture counts {child.get('fixture')} (expected {expected})"
+
+
+def report_gates(arms, base_commit, candidate_commit, emit):
+    def gate(name, status, detail):
+        emit(f"{name} {status} — {detail}")
+        return status
+
+    work = {name: compaction_work(arm.rows["compactions"]) for name, arm in arms.items()}
+    for name, arm in arms.items():
+        emit(diagnostics(name, arm, base_commit if name in BASE else candidate_commit))
+        emit(f"{name} compaction work — {work[name]}")
+    timeout_ok = timeout_probe(arms["on"], emit)
     exercised = {name: coverage(arm, name) for name, arm in arms.items()}
     clean_run = {name: clean(arm) for name, arm in arms.items()}
     valid_arm = {name: exercised[name][0] and clean_run[name][0] for name in arms}
@@ -240,18 +284,30 @@ def report(arms, base_commit, candidate_commit):
     hook = {name: percentile(arm.rows.get("turns", []), "hook_ms", 0.95) for name, arm in arms.items()}
     compaction = {name: percentile(arm.rows.get("compactions", []), "compress_ms", 0.95)
                   for name, arm in arms.items()}
+    compaction_delta = "n/a"
+    if all(compaction[name] is not None for name in CONTROLS):
+        delta = max(compaction[name] for name in OFF) - max(compaction[name] for name in BASE)
+        spread = max(noise(compaction, BASE), noise(compaction, OFF))
+        compaction_delta = f"{delta:+.3f} ms, larger base/off noise {spread:.3f} ms"
+    emit(f"Larger off minus larger base compaction p95 — {compaction_delta}")
+
     valid_fail = False
     gates = []
-    for name, passed, detail, involved in latency_gates(hook, compaction):
+    for name, passed, detail, involved in latency_gates(hook, compaction, work):
         gates.append(gate(name, "VOID" if passed is None else "PASS" if passed else "FAIL", detail))
         valid_fail |= passed is False and all(valid_arm[arm] for arm in involved)
 
     checks = {name: lock_check(arm, name) for name, arm in arms.items()}
-    failed = [name for name, (_, _, fail) in checks.items() if fail]
+    missing = [f"{name} missing {' and '.join(locks)} holds"
+               for name, (_, _, _, locks) in checks.items() if locks]
+    failed = [name for name, (_, _, fail, _) in checks.items() if fail]
     detail = "; ".join(f"{name} {count} overlaps, max write {maximum:.3f} ms"
-                       for name, (count, maximum, _) in checks.items())
-    gates.append(gate("G4", "FAIL" if failed else "PASS" if all(arm.rows for arm in arms.values()) else "VOID", detail))
-    valid_fail |= any(valid_arm[name] for name in failed)
+                       for name, (count, maximum, _, _) in checks.items())
+    if missing:
+        gates.append(gate("G4", "VOID", "; ".join([*missing, detail])))
+    else:
+        gates.append(gate("G4", "FAIL" if failed else "PASS", detail))
+        valid_fail |= any(valid_arm[name] for name in failed)
 
     for name, checks in (("G5", exercised), ("G6", clean_run)):
         gates.append(gate(name, "PASS" if all(ok for ok, _ in checks.values()) else "VOID",
@@ -268,17 +324,16 @@ def report(arms, base_commit, candidate_commit):
         for name in ("G7", "G8"):
             gates.append(gate(name, "VOID", "candidate look-back capability is unknown"))
 
-    rehearsal = any(arm.meta and any(arm.meta[key] != value for key, value in DEFAULTS.items())
+    rehearsal = any(any(arm.meta[key] != value for key, value in DEFAULTS.items())
                     for arm in arms.values())
-    four_per_arm = all(len(arm.children()) == DEFAULTS["cycles"]
-                       and all("started_ns" in child for child in arm.children()) for arm in arms.values())
+    four_per_arm = all(len(arm.children()) == DEFAULTS["cycles"] for arm in arms.values())
     out_of_order = four_per_arm and not reading_order(arms)
-    reasons = list(tree_errors(arms, base_commit, candidate_commit))
+    reasons = [*tree_errors(arms, base_commit, candidate_commit), *fixture_errors(arms)]
     if rehearsal:
         reasons.append("rehearsal, not a reading")
     if out_of_order:
         reasons.append("regular cycles were not interleaved by round")
-    if not timeout_ok:
+    if not timeout_ok and not valid_fail:
         reasons.append("on timeout cycle did not exercise a capped call")
     if reasons:
         outcome = "VOID — " + "; ".join(reasons)
@@ -289,7 +344,23 @@ def report(arms, base_commit, candidate_commit):
         outcome, code = "PASS", 0
     else:
         outcome, code = "VOID", 3
-    print(f"Outcome: {outcome}")
+    emit(f"Outcome: {outcome}")
+    return code
+
+
+def report(arms, base_commit, candidate_commit):
+    print(f"Base commit {base_commit}, candidate commit {candidate_commit}")
+    errors = [f"{name}: {arm.error}" for name, arm in arms.items() if arm.error]
+    if errors:
+        print("Outcome: VOID — could not parse arm: " + "; ".join(errors))
+        return 3
+    lines = []
+    try:
+        code = report_gates(arms, base_commit, candidate_commit, lines.append)
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"Outcome: VOID — could not parse arm metadata or rows: {exc}")
+        return 3
+    print("\n".join(lines))
     return code
 
 
