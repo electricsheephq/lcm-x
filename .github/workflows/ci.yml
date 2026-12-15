@@ -338,6 +338,7 @@ jobs:
           - bench/instruments/history_card/tests
           - bench/instruments/quick_card/tests
           - bench/instruments/reliability
+          - bench/instruments/rollup_turn_cell/tests
           - bench/instruments/s2_realclock/tests
           - bench/instruments/scale389/tests
           - bench/scoreboard
