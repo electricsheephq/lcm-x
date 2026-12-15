@@ -1,0 +1,1 @@
+- Fix: Exact recall now says when busy workers prevented a full-text retry from starting.

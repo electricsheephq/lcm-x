@@ -2139,10 +2139,13 @@ def _lcm_grep_full_text_with_deadline(
             name="lcm-full-text",
             worker_slots=_lcm_full_text_worker_slots,
         )
-    except (_WorkerCapacityError, TimeoutError):
-        return _lcm_grep_deadline_error(
+    except (_WorkerCapacityError, TimeoutError) as exc:
+        payload = _lcm_grep_deadline_error(
             str(args.get("mode") or "semantic").lower(), "full_text"
         )
+        if args.get("mode") == "recall" and isinstance(exc, _WorkerCapacityError):
+            payload["_workers_busy"] = True  # Private to recall's optional rerun.
+        return payload
     except Exception as exc:
         return {
             "error": f"full-text fallback failed: {damaged_store_answer(engine, exc) or exc}",
@@ -5406,7 +5409,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             timing.record("fts", fts_started)
         if optional_rerun and fts_error is not None and fts_error.get("timeout"):
             coverage["fts"] = "none"
-            degraded_reasons.append("full-text rerun expired")
+            if fts_error.pop("_workers_busy", False):
+                degraded_reasons.append("full-text rerun skipped: workers busy")
+            else:
+                degraded_reasons.append("full-text rerun expired")
             return
         if fallback and fts_capped_expiry:
             degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)

@@ -141,8 +141,12 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
   `tool_calls` for the host's current turn arms it. Each response that reports usage clears it
   until the hook re-arms it, so without that signal (a dropped or refused hook) the gate uses
   normal trigger behavior. Hermes skips that usage call for a response without usage (unless a
-  compaction verdict is pending), so such a response leaves the phase the previous tool response
-  armed. The usual gates apply at turn start,
+  compaction verdict is pending), so such a response does not clear the phase. Its
+  `post_api_request` hook still runs: a `tool_use` or `tool_calls` reason keeps the phase armed,
+  any other reason for the host's current turn clears it and ends the deferral episode. If no hook
+  observation for the current turn reaches LCM-X (the hook was dropped, carried no session or turn
+  id, or named another turn), the phase the previous tool response armed stays.
+  The usual gates apply at turn start,
   at or above the ceiling and during forced overflow.
   Starting a foreground compaction pass clears the tool-use phase until the next tool-use response.
   So if a foreground pass at or above the ceiling, or on forced overflow, leaves the prompt above the
