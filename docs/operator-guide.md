@@ -998,6 +998,13 @@ one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
 ceiling for that period.
 
+When every route in the summary model chain refuses a rollup's full input for
+size, the rollup stays stale and is marked parked. That refusal does not open
+the rollup circuit or pause other rollup builds. On later automatic claims,
+maintenance checks the sources and configured model chain again. It resumes
+summarizing when either changes. An operator can also retry a parked period
+with `/lcm rollups rebuild`.
+
 A week or month becomes `ready` once every day with content has a `ready`
 daily rollup. If a closed content day has no row, the aggregate queues it for
 a later pass. Publishing a changed daily marks its containing week and month

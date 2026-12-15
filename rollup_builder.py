@@ -36,6 +36,9 @@ _FRONTIER_TOTAL_LIMIT = 65_536
 _MAINTENANCE_CANDIDATE_WINDOW = 64
 # #669: rollups record circuit results under their own keys, never the live route's.
 _ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"
+_PARK_REASON = (
+    "incomplete: input does not fit the summary model's context window; parked until its sources change"
+)
 
 _PENDING_ROLLUPS_SQL = """
     SELECT period_kind, period_start
@@ -153,6 +156,21 @@ class RollupLevel3NotStored(RuntimeError):
     def __init__(self, source_tokens: int, *, reason: str = "summary at level 3"):
         super().__init__(reason)
         self.source_tokens = source_tokens
+
+
+class RollupContextLengthRefused(RollupLevel3NotStored):
+    """Every route refused the period's full input for size."""
+
+
+def _rollup_park_key(fingerprint: str, config: LCMConfig) -> str:
+    return "parked:" + _stable_hash([fingerprint, config.summary_model, list(config.summary_fallback_models)])
+
+
+def _park_context_length_refusal(
+    store: RollupStore, token: RollupBuildToken, kind: str, period: date, park_key: str,
+) -> None:
+    store.park_refused(token, _PARK_REASON, park_key)
+    logger.warning("LCM rollup %s %s: %s", kind, period, _PARK_REASON)
 
 
 def _defer_level3(store: RollupStore, token: RollupBuildToken, kind: str, exc: RollupLevel3NotStored) -> None:
@@ -396,6 +414,7 @@ def _summarize_capped(
     hard_max = max(1, int(max_tokens))
     candidate = text
     previous_tokens = count_tokens(candidate)
+    attempt_outcomes: list | None = []
 
     while True:
         summary, level = summarizer(
@@ -406,12 +425,23 @@ def _summarize_capped(
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
+            context_length_rescue=attempt_outcomes is not None,
+            attempt_outcomes=attempt_outcomes,
             **_summary_controls(config),
         )
         if isinstance(spend_guard, _ContinuationSpendGuard) and spend_guard.refused:
             raise RollupLevel3NotStored(max(1, previous_tokens), reason="continuation spend reserve reached")
         summary = str(summary)
         if level == 3 and summary != text:  # #669: a verbatim level 3 (#652) is still stored
+            if attempt_outcomes and all(
+                kind == escalation.SummaryOutcomeKind.CONTEXT_LENGTH.name for _, _, kind in attempt_outcomes
+            ):
+                chain_keys = {
+                    _ROLLUP_ROUTE_KEY_PREFIX + model
+                    for model in escalation._summary_model_chain(config.summary_model, config.summary_fallback_models)
+                }
+                if chain_keys == {key for level, key, _ in attempt_outcomes if level == 2}:
+                    raise RollupContextLengthRefused(max(1, previous_tokens))
             raise RollupLevel3NotStored(max(1, previous_tokens))
         if getattr(config, "summary_coverage_line", False):
             summary = strip_leading_coverage_lines(summary)
@@ -425,6 +455,7 @@ def _summarize_capped(
             return truncated, count_tokens(truncated)
         candidate = summary
         previous_tokens = summary_tokens
+        attempt_outcomes = None
 
 
 def _mark_failed(
@@ -522,6 +553,10 @@ def build_day(
                 for source in sorted(sources, key=lambda source: int(source["node_id"]))
             ]
         )
+        park_key = _rollup_park_key(fingerprint, config)
+        if attempt_cutoff is not None and token.source_fingerprint == park_key:
+            store.park_refused(token, _PARK_REASON, park_key)
+            return None
         if attempt_cutoff is not None and _restore_unchanged_rollup(
             store, token, source_ids, fingerprint, max_tokens=config.rollup_daily_max_tokens,
         ):
@@ -546,6 +581,9 @@ def build_day(
             # from the new daily (maintainer #388 blocker 5 — aggregate rebuild).
             store.stale_aggregates_for_day(day, scope)
         return store.get_rollup("day", day.isoformat(), scope, **page)
+    except RollupContextLengthRefused:
+        _park_context_length_refusal(store, token, "day", day, park_key)
+        return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, "day", exc)
         return None
@@ -850,6 +888,10 @@ def _build_aggregate(
             return None
 
         fingerprint = _stable_hash(days)
+        park_key = _rollup_park_key(fingerprint, config)
+        if attempt_cutoff is not None and token.source_fingerprint == park_key:
+            store.park_refused(token, _PARK_REASON, park_key)
+            return None
         constituent_source_ids = _rollup_source_ids(
             store,
             [int(row["rollup_id"]) for _day_key, row in ready],
@@ -884,6 +926,9 @@ def _build_aggregate(
             return None
         store.mark_ready(token, summary, token_count, source_ids, fingerprint)
         return store.get_rollup(period_kind, start.isoformat(), scope, **page)
+    except RollupContextLengthRefused:
+        _park_context_length_refusal(store, token, period_kind, start, park_key)
+        return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, period_kind, exc)
         return None

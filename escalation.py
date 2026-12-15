@@ -1274,6 +1274,7 @@ def _invoke_summary_llm_chain(
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
     one_try: bool = False,
+    attempt_outcomes: tuple[list, int] | None = None,
 ) -> Optional[str]:
     """Record failures only when the whole route chain ends without a usable result."""
     chain_error = None
@@ -1296,6 +1297,7 @@ def _invoke_summary_llm_chain(
             deadline=deadline, route_key_prefix=route_key_prefix, budget=budget,
             verbatim_small_source=verbatim_small_source, context_length_rescue=context_length_rescue,
             note_error=note_error, one_try=one_try,
+            attempt_outcomes=attempt_outcomes,
         )
     except Exception:
         if budget is not None and chain_error:
@@ -1326,6 +1328,7 @@ def _invoke_summary_llm_routes(
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
     one_try: bool = False,
+    attempt_outcomes: tuple[list, int] | None = None,
 ) -> Optional[str]:
     """``deadline`` (absolute ``time.monotonic()``) bounds every route attempt (#666); a foreground ``budget``
     (#605) replaces it: it admits each attempt and caps its timeout at the usable time left.
@@ -1406,11 +1409,14 @@ def _invoke_summary_llm_routes(
             deadline_installed=attempt.timing.deadline_installed, now=now,
             usable_deadline=catchup_deadline if catchup_refusal else budget.usable_deadline,
         ):
+            if attempt_outcomes is not None:
+                entries, level = attempt_outcomes
+                entries.append((level, route_key, SummaryOutcomeKind.BUDGET_CUT.name))
             if catchup_refusal:
                 budget.end_catchup()
             raise budget.stop("summariser call cut by the foreground budget")
         # A refused larger input says nothing about the health of the route.
-        if one_try and (error is not None or not accepted):
+        if attempt_outcomes is None and one_try and (error is not None or not accepted):
             break
         outcome = classify_summary_outcome(attempt, SummaryOutcomeFacts(
             budget_present=budget is not None and not catchup_refusal,
@@ -1430,6 +1436,12 @@ def _invoke_summary_llm_routes(
                            and source_tokens is not None else 0),
             context_length_rescue=context_length_rescue,
         ))
+        if attempt_outcomes is not None:
+            if outcome.kind not in (SummaryOutcomeKind.ACCEPTED, SummaryOutcomeKind.VERBATIM_SMALL_SOURCE):
+                entries, level = attempt_outcomes
+                entries.append((level, route_key, outcome.kind.name))
+            if one_try and (error is not None or not accepted):
+                break
         if catchup_refusal:
             if outcome.kind is SummaryOutcomeKind.FAILURE:
                 budget.end_catchup()
@@ -1781,6 +1793,7 @@ def summarize_with_escalation(
     policy_context: str = "",
     prompt_scope: str = "",
     one_try: bool = False,
+    attempt_outcomes: list | None = None,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1799,8 +1812,10 @@ def summarize_with_escalation(
     ``verbatim_small_source`` (#605 F2; the foreground leaf and condensation callers): a source within
     ``l3_truncate_tokens`` is returned whole as level 3, with no call. Up to twice that bound, the first
     non-empty, not-shorter result returns the source whole as level 3 without a circuit event (#722).
-    ``context_length_rescue`` (#751; the leaf rescue only): a context-length refusal is no circuit failure, and
-    ``provenance["context_length_error"]`` is set so the caller can retry a smaller chunk.
+    ``context_length_rescue`` (#751, the leaf rescue; rollup builds set it too, #3634): a context-length refusal
+    is no circuit failure, and ``provenance["context_length_error"]`` is set so the caller can retry a smaller
+    chunk.
+    ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1839,6 +1854,7 @@ def summarize_with_escalation(
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
         one_try=one_try,
+        **({"attempt_outcomes": (attempt_outcomes, 1)} if attempt_outcomes is not None else {}),
     )
 
     if l1_result:
@@ -1873,6 +1889,7 @@ def summarize_with_escalation(
         budget=budget,
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
+        **({"attempt_outcomes": (attempt_outcomes, 2)} if attempt_outcomes is not None else {}),
     )
 
     if l2_result:

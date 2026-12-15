@@ -1,0 +1,1 @@
+- Fix: Park rollups whose full input exceeds every summary route's context window without tripping the rollup circuit. Retry when the sources or model chain change, or on an operator rebuild.
