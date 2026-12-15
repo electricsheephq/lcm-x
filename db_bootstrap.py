@@ -369,7 +369,8 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         path = os.fsdecode(args[0])
         if path.startswith("file:"):
             path = unquote(urlsplit(path).path)
-        path = os.path.realpath(path)  # SQLite follows a link to the database and keeps -shm beside the real file
+        if os.path.islink(path):  # SQLite follows it and keeps -shm beside the real file; a linked folder is the same
+            path = os.path.realpath(path)
         try:
             shm = os.stat(path + "-shm")
         except FileNotFoundError:
@@ -422,7 +423,7 @@ def _watch_for_replaced_stores() -> None:
 
         checks.append(weakref.ref(answer))
         try:
-            sqlite3.connect(":memory:").close()
+            sys.audit("sqlite3.connect", ":memory:")  # the event alone: no connection, which other code might count
         finally:
             checks[:] = [check for check in checks if check() is not answer]
         if not heard:
