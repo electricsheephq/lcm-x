@@ -1,1 +1,0 @@
-- New: Declared a default-off switch for exact-query full-text reruns. It is reserved and has no effect yet.

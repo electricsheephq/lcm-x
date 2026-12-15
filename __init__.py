@@ -260,7 +260,7 @@ def _preanswer_recall(active_engine, recall_args):
     raw = active_engine.handle_tool_call(
         "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False,
         later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-        summary_event_time=False,
+        summary_event_time=False, exact_rerun=False,
     )
     payload = json.loads(raw) if isinstance(raw, str) else raw
     hits = payload.get("hits") if isinstance(payload, dict) else None

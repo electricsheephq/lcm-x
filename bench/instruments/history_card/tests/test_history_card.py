@@ -1,4 +1,3 @@
-import inspect
 import json
 import os
 import socket
@@ -51,8 +50,9 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
             "recall_exact_rerun_enabled": arm == "s2-on",
             "rollup_paged_read_enabled": arm == "s3-on",
         }
+        recall_counts = {"found": 2, "absent": 1} if arm == "s2-on" else {"absent": 3}
         rollup_counts = {"built": 2} if arm == "s3-on" else {"failed": 1, "built": 1}
-        assert card["counts"] == {"A": {"absent": 3}, "B": rollup_counts}
+        assert card["counts"] == {"A": recall_counts, "B": rollup_counts}
         for checks in card["store_checks"].values():
             for check in checks:
                 assert [check[name] for name in ("lost", "changed", "duplicated")] == [0, 0, 0]
@@ -74,30 +74,37 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         assert all(len(digest) == 64 for digest in hashes.values())
         answers[arm] = [{key: value for key, value in row.items() if key not in {"arm", "elapsed_ms", "read_ms"}}
                         for row in rows]
-    assert answers["s2-on"] == answers["all-off"]
     assert [row for row in answers["s3-on"] if row.get("fixture") != "over-limit"] == [
         row for row in answers["all-off"] if row.get("fixture") != "over-limit"
     ]
+    for before, after in zip(answers["all-off"], answers["s2-on"], strict=True):
+        if before["kind"] in {"identifier", "quoted"}:
+            assert after["status"] == "found"
+            assert after["answer"]["fts_rerun"] is True
+            assert after["answer"]["semantic_hit_returned"] is True
+        else:
+            assert after == before
 
 
 def test_capped_recall_with_and_without_forced_rerun(cells, tmp_path, monkeypatch):
-    tools = cells.tools
-    baseline, _ = cells.recall_cell(tmp_path / "baseline.db")
-    source = inspect.getsource(tools.lcm_recall)
-    guard = '        and not arm_hits.get("summary")\n        and not arm_hits.get("chunk")\n'
-    assert source.count(guard) == 1
-    # Keep the cap and deadline guard. Only bypass the two semantic-hit vetoes.
-    patched = {}
-    exec(compile(source.replace(guard, ""), tools.__file__, "exec"), vars(tools), patched)
-    monkeypatch.setattr(tools, "lcm_recall", patched["lcm_recall"])
-    forced, _ = cells.recall_cell(tmp_path / "forced.db")
-    for before, after in zip(baseline, forced, strict=True):
+    monkeypatch.setenv("LCM_RECALL_EXACT_RERUN_ENABLED", "false")
+    off, _ = cells.recall_cell(tmp_path / "off.db")
+    monkeypatch.setenv("LCM_RECALL_EXACT_RERUN_ENABLED", "true")
+    on, _ = cells.recall_cell(tmp_path / "on.db")
+    assert {row["kind"]: row["status"] for row in off} == {
+        "identifier": "absent", "quoted": "absent", "plain": "absent",
+    }
+    assert {row["kind"]: row["status"] for row in on} == {
+        "identifier": "found", "quoted": "found", "plain": "absent",
+    }
+    for before, after in zip(off, on, strict=True):
         assert before["answer"]["first_fts_capped_expiry"] and after["answer"]["first_fts_capped_expiry"]
         assert before["answer"]["semantic_hit_returned"] and after["answer"]["semantic_hit_returned"]
         assert before["answer"]["arms_called"] == ["fts", "summary", "chunk"]
-        assert after["answer"]["arms_called"] == ["fts", "summary", "chunk", "fts"]
-        assert before["status"] == "absent"
-    assert any(row["kind"] in {"identifier", "quoted"} and row["status"] == "found" for row in forced)
+        if after["kind"] in {"identifier", "quoted"}:
+            assert after["answer"]["arms_called"] == ["fts", "summary", "chunk", "fts"]
+        else:
+            assert after["answer"]["arms_called"] == ["fts", "summary", "chunk"]
 
 
 def test_recall_records_query_routes(cells, tmp_path):
