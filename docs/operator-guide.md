@@ -158,14 +158,18 @@ So restart every Hermes process after an update, and keep to these rules:
   every Hermes process that uses the store, not only the gateway.
 - **Restoring a backup:** only with every process that uses the store stopped:
   every Hermes process, and any SQLite tool such as `sqlite3` or a database
-  browser. Put the backup in place as `lcm.db`, and its `.records` file, if it has
-  one, as `lcm.db.records`: the two belong to each other (see
-  [records](records.md)). Remove the old `lcm.db-wal` and `lcm.db-shm` before the
-  first start. A backup put over the store while Hermes
-  runs can be damaged as soon as another program opens it, for example a second
-  Hermes process or a script. This also holds when a direct read in the running
-  process has happened before: without LCM-X's own locks such a store could
-  survive, with them it is damaged like any other restore under a running agent.
+  browser. First move every file of the current store aside, that is every file
+  whose name starts with `lcm.db` (its `-wal`, `-shm`, `.records` and
+  `.records-journal` among them). Then put the backup's files in place, all of
+  them under the store's names: `lcm.db`, and the `-wal` and `-shm` that belong
+  to the backup if it has them (a copy taken with Hermes stopped does). A
+  `/lcm backup` also writes a `.records` file named after the backup; it goes
+  back as `lcm.db.records`, because the two belong to each other (see
+  [records](records.md)). A backup put over the store while Hermes runs can be
+  damaged as soon as another program opens it, for example a second Hermes
+  process or a script. This also holds when a direct read in the running process
+  has happened before: without LCM-X's own locks such a store could survive, with
+  them it is damaged like any other restore under a running agent.
 - **`@folder:`, `@file:` and the file browser:** from LCM-X v0.32.1 on, the
   store goes on Hermes' list of open databases when it opens. Once it is there,
   these three leave its files alone. If Hermes refuses the entry, the next
