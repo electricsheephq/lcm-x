@@ -992,7 +992,7 @@ def register(ctx):
         except Exception as exc:
             logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
         if active and config.turn_start_defer_ceiling:
-            # Hermes can report a normalized stop reason separately from usage.
+            # Hermes reports the normalized finish reason only through this hook; its usage never carries one.
             def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
                 if active and session_id and turn_id:
                     use_active_lcm_engine(
