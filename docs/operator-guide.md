@@ -1059,17 +1059,24 @@ deletions of rollup rows with no sources, and re-parks use no slot. With no
 allowance, a pass can still drain invalidations, reclaim expired leases and
 seed rows. The per-pass build limit, time budget and spend guard still apply.
 
-If the session's prompt tokens meet or exceed its positive compaction threshold
-at turn end, LCM-X withdraws the allowance and skips the request. An admitted
-build that has yet to call the summarizer defers. A model call already running
-finishes, and a pass still makes short store transactions for claims,
-publication and invalidation drains. A threshold of zero or less leaves the
-allowance available. The next completed turn below the threshold grants it again.
+At turn end, LCM-X uses the prompt size the provider reported for the turn's last
+request. With a positive compaction threshold, LCM-X withdraws the allowance and
+skips the request when that size reaches 85% of the threshold. A threshold of
+zero or less leaves the allowance available. A provider that reports no prompt
+size never triggers withdrawal. A session whose compaction makes no progress
+stays paused until compaction succeeds and a completed turn reports a size below
+85% of the threshold.
+An admitted build that has yet to call the summarizer defers. A model call
+already running finishes, and a pass still makes short store transactions for
+claims, publication and invalidation drains.
 
 In per-turn mode, all automatic passes use the allowance. They check for early
 retries in the same order as other eligible work, so a newer day may use the
-slot first. They request no follow-up passes. Work still pending after the last
-turn waits for another turn or session bind. When requests with different
+slot first. They request no follow-up passes. Work still pending after the
+session's last turn waits for its next completed turn. A session bind has no
+allowance of its own. Each process keeps allowances for at most 256 sessions.
+If the process drops a session's allowance, automatic passes for that session
+build nothing until its next completed turn. When requests with different
 settings share a queued job, the first job's settings apply. A queued job with
 the setting at zero retains the default behavior, including follow-up passes
 bounded by the spend guard. A turn-end request adds at most one queued job

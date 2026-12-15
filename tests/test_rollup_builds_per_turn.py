@@ -198,16 +198,23 @@ def test_nonpositive_turn_request_has_no_queries_locks_or_queue(session, monkeyp
     allowance_lock = MagicMock(wraps=rollup_builder._TURN_ALLOWANCE_LOCK)
     queue = Mock()
     scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
-    with monkeypatch.context() as patch:
-        patch.setattr(session, "_storage_lock", lock)
-        patch.setattr(rollup_builder, "_TURN_ALLOWANCE_LOCK", allowance_lock)
-        patch.setattr(scheduler, "schedule", queue)
-        session._schedule_rollups_after_turn()
-    dag_connection.set_trace_callback(None)
-    store_connection.set_trace_callback(None)
-    assert queries == []
-    assert lock.mock_calls == allowance_lock.mock_calls == queue.mock_calls == []
-    assert rollup_builder._TURN_ALLOWANCES == {}
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "_storage_lock", lock)
+            patch.setattr(rollup_builder, "_TURN_ALLOWANCE_LOCK", allowance_lock)
+            patch.setattr(scheduler, "schedule", queue)
+            session._schedule_rollups_after_turn()
+            assert queries == []
+            assert lock.mock_calls == allowance_lock.mock_calls == queue.mock_calls == []
+            assert rollup_builder._TURN_ALLOWANCES == {}
+
+            session._config.rollup_builds_per_turn = 1
+            session._schedule_rollups_after_turn()
+            allowance_lock.__enter__.assert_called_once()
+            queue.assert_called_once()
+    finally:
+        dag_connection.set_trace_callback(None)
+        store_connection.set_trace_callback(None)
 
 
 @pytest.mark.parametrize("value", [0, -3])
@@ -320,6 +327,42 @@ def test_two_turn_ends_replace_allowance_when_threshold_is_zero(turn_path):
     assert engine.drain_rollup_maintenance(10)
 
 
+@pytest.mark.parametrize(
+    "threshold,window,prompt_tokens,expected_allowance",
+    [
+        pytest.param(10_000, 20_000, 8_499, 1, id="below-85-percent"),
+        pytest.param(10_000, 20_000, 8_500, 0, id="at-85-percent"),
+        pytest.param(10_000, 20_000, 10_000, 0, id="at-threshold"),
+        pytest.param(0, 20_000, 9_999, 1, id="compaction-disabled"),
+        pytest.param(10_000, 0, 8_499, 1, id="zero-window-below-85-percent"),
+        pytest.param(10_000, 0, 8_500, 0, id="zero-window-at-85-percent"),
+        pytest.param(10_000, None, 8_499, 1, id="unknown-window-below-85-percent"),
+        pytest.param(10_000, None, 8_500, 0, id="unknown-window-at-85-percent"),
+        pytest.param(2_000, 20_000, 0, 1, id="missing-provider-usage"),
+        pytest.param(100_000, 1_000_000, 10_000, 1, id="large-window-below-85-percent"),
+        pytest.param(100_000, 1_000_000, 90_000, 0, id="large-window-above-85-percent"),
+    ],
+)
+def test_turn_request_yields_at_compaction_margin(
+    session, monkeypatch, threshold, window, prompt_tokens, expected_allowance,
+):
+    session.threshold_tokens = threshold
+    session.context_length = window
+    session.last_prompt_tokens = prompt_tokens
+    key = session._rollup_maintenance_key(_SESSION)
+    rollup_builder._set_turn_allowance(key, 2)
+    schedule = Mock()
+    monkeypatch.setattr(session, "_schedule_rollup_maintenance", schedule)
+
+    session._schedule_rollups_after_turn()
+
+    assert rollup_builder._remaining_turn_allowance(key) == expected_allowance
+    if expected_allowance:
+        schedule.assert_called_once_with(_SESSION)
+    else:
+        schedule.assert_not_called()
+
+
 def test_no_candidate_turn_pass_skips_frontier_and_model(turn_path, monkeypatch):
     engine, module, end_turn, calls = turn_path
     frontier = Mock()
@@ -344,16 +387,36 @@ def test_exhausted_allowance_blocks_compaction_bind_and_recent_builds(turn_path,
     assert passes == [(1, False, 1)]
     assert builder._remaining_turn_allowance(key) == 0
 
+    def candidate_states():
+        return {
+            start: (built_at, generation, error)
+            for start, built_at, generation, error in engine._dag.connection.execute(
+                "SELECT period_start, built_at, generation, error FROM lcm_rollups "
+                "WHERE scope=? AND period_kind='day' AND status='stale'",
+                (_SESSION,),
+            )
+        }
+
+    existing = now - timedelta(days=2)
+    _add_leaf(engine, monkeypatch, existing, "Existing stale leaf", store_module=module("store"))
+    with _rollups(engine, module("rollup_store").RollupStore) as rollups:
+        rollups.drain_invalidations()
+    expected_states = candidate_states()
+    assert existing.date().isoformat() in expected_states
+
     when = now - timedelta(days=3)
     day = when.date().isoformat()
     _add_leaf(engine, monkeypatch, when, "Pending leaf", store_module=module("store"))
+    expected_states[day] = (None, 0, None)  # The outbox and recent seeding both insert a fresh row.
     engine._schedule_rollup_maintenance(_SESSION, after_compaction=True)
     assert engine.drain_rollup_maintenance(10)
     assert _days(engine)[day] == "stale"  # The pass drained the outbox.
+    assert candidate_states() == expected_states
 
     engine.on_session_start(_SESSION, platform="telegram", conversation_id=_SESSION, context_length=_WINDOW)
     assert engine.drain_rollup_maintenance(10)
     assert _days(engine)[day] == "stale"
+    assert candidate_states() == expected_states
 
     with _rollups(engine, module("rollup_store").RollupStore) as rollups, rollups.connection:
         rollups.connection.execute(
@@ -364,6 +427,7 @@ def test_exhausted_allowance_blocks_compaction_bind_and_recent_builds(turn_path,
     engine.handle_tool_call("lcm_recent", {"period": f"date:{day}"})
     assert engine.drain_rollup_maintenance(10)
     assert _days(engine)[day] == "stale"  # The recent request durably seeded the row.
+    assert candidate_states() == expected_states
     assert passes == [(1, False, 1), (1, True, 0), (1, False, 0), (1, False, 0)]
     assert len(calls) == 1
 
@@ -410,7 +474,8 @@ def test_registry_evicts_oldest_and_next_turn_restores_it(turn_path, monkeypatch
     assert len(calls) == 1
 
 
-def test_compaction_due_defers_admitted_build_before_its_first_call(session, monkeypatch, rollup_clock, caplog):
+def test_near_compaction_defers_admitted_build_before_its_first_call(session, monkeypatch, rollup_clock, caplog):
+    session.threshold_tokens = 10_000
     when = rollup_clock[0] - timedelta(days=2)
     day = when.date().isoformat()
     _add_leaf(session, monkeypatch, when, "Admitted leaf", store_module=store)
@@ -421,7 +486,7 @@ def test_compaction_due_defers_admitted_build_before_its_first_call(session, mon
     build_day = rollup_builder.build_day
 
     def withdraw(*args, **kwargs):
-        session.last_prompt_tokens = session.threshold_tokens
+        session.last_prompt_tokens = 8_500
         session._schedule_rollups_after_turn()
         return build_day(*args, **kwargs)
 
@@ -442,10 +507,11 @@ def test_compaction_due_defers_admitted_build_before_its_first_call(session, mon
     assert not any(record.message.startswith("LCM rollup build:") for record in caplog.records)
 
 
-def test_compaction_due_during_model_call_keeps_that_build_and_stops_the_pass(
+def test_near_compaction_during_model_call_keeps_that_build_and_stops_the_pass(
     turn_path, monkeypatch, rollup_clock,
 ):
     engine, module, end_turn, calls = turn_path
+    engine.threshold_tokens = 10_000
     builder = module("rollup_builder")
     key = engine._rollup_maintenance_key(_SESSION)
     engine._config.rollup_builds_per_turn = 2
@@ -469,7 +535,7 @@ def test_compaction_due_during_model_call_keeps_that_build_and_stops_the_pass(
     try:
         assert started.wait(10)
         assert builder._remaining_turn_allowance(key) == 1
-        engine.last_prompt_tokens = engine.threshold_tokens
+        engine.last_prompt_tokens = 8_500
         end_turn()
         assert key not in builder._TURN_ALLOWANCES
     finally:
@@ -477,7 +543,7 @@ def test_compaction_due_during_model_call_keeps_that_build_and_stops_the_pass(
     assert engine.drain_rollup_maintenance(10)
     assert passes == [(2, False, 1)]
     assert sorted(_days(engine).values()) == ["ready", "stale"]
-    engine.last_prompt_tokens = engine.threshold_tokens - 1
+    engine.last_prompt_tokens = 8_499
     end_turn()
     assert engine.drain_rollup_maintenance(10)
     assert passes == [(2, False, 1), (2, False, 1)]
