@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import multiprocessing
 import sqlite3
 import sys
 import traceback
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -19,6 +22,7 @@ if "hermes_lcm" not in sys.modules:
 from hermes_lcm import engine_registry, unended_catchup as catchup
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.store_owner import STAMP_KEY, StoreGuard
 from tests.test_issue_2042_unended_failed_turn import FAILED_TURN_NOTICE, _quiesce
 
 MARKER = 1_900_000_000
@@ -417,6 +421,60 @@ def test_ten_minute_enqueue_cadence_and_disabled_gate(case, monkeypatch):
     assert Counter(catchup.unended_catchup_counts()) - before == {
         "candidates": 1, "recovered_candidates": 1, "recovered_rows": 2}
     case.assert_rows(failed_rows())
+
+
+@pytest.mark.parametrize("guard_enabled", [False, True], ids=["unguarded", "guarded"])
+def test_empty_home_catchup_recovers_stamped_default_store(tmp_path, monkeypatch, caplog, guard_enabled):
+    profiles = ModuleType("hermes_cli.profiles")
+    profiles.current_profile_name = lambda *, default: "default"
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", profiles)
+    constants = ModuleType("hermes_constants")
+    constants.profile_name_for_home = lambda home: None
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    if not guard_enabled:
+        monkeypatch.setattr(StoreGuard, "__call__", lambda *args: None)
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    host = Host(home, create=True)
+    db_path = home / "lcm.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO metadata VALUES (?, ?)", (STAMP_KEY, "default"))
+    config = LCMConfig(database_path=str(db_path), embeddings_enabled=False, temporal_rollups_enabled=False,
+                       host_row_recovery_enabled=True)
+    jobs = []
+    monkeypatch.setattr(catchup._HOST_ROW_RECOVERY_SCHEDULER, "schedule", lambda key, job: jobs.append(job) or True)
+    monkeypatch.setattr(LCMEngine, "_enqueue_host_row_recovery", lambda *args: None)
+    monkeypatch.setattr(catchup, "_now", lambda: MARKER)
+    engine = LCMEngine(config=config, hermes_home="")
+    try:
+        engine.bind_session_state(host, "next-2042")
+        engine.on_session_start("next-2042", platform="desktop", context_length=128000)
+        assert engine._hermes_home == ""
+        if guard_enabled:
+            assert engine.get_runtime_identity()["database_owner"]["decision"] == "stamp-match"
+        assert len(jobs) == 1
+        jobs[0]()  # Activate catch-up before the failed turn.
+        marker_key = "unended_catchup_since:" + hashlib.sha256(str(Path.cwd().resolve()).encode()).hexdigest()[:16]
+        assert engine._store.connection.execute("SELECT value FROM metadata WHERE key=?", (marker_key,)).fetchone()
+        history = failed_rows()
+        host.write(rows=history)
+        before = Counter(catchup.unended_catchup_counts())
+        monkeypatch.setattr(catchup, "_now", lambda: NOW)
+        engine._enqueue_unended_catchup("next-2042", {})
+        assert len(jobs) == 2
+        jobs[1]()
+        assert "refused database" not in caplog.text
+        assert Counter(catchup.unended_catchup_counts()) - before == {
+            "candidates": 1, "recovered_candidates": 1, "recovered_rows": len(history)}
+        rows = engine._store.get_session_messages(SID)
+        assert [(row["role"], row["content"]) for row in rows] == [
+            (row["role"], row["content"]) for row in history]
+    finally:
+        _quiesce()
+        engine._unregister_active_engine_binding()
+        engine._close_storage()
 
 
 def _spawn_catchup(config, home, db_path, barrier, results):

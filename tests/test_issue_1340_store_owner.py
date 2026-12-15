@@ -155,6 +155,29 @@ def test_unverified_is_retryable(tmp_path, bind, monkeypatch, caplog, stage):
     assert store_owner.read_stamp is real_read
 
 
+def test_refusal_warning_once_per_decision(tmp_path, bind, monkeypatch, caplog):
+    path = stamped_file(tmp_path / "external.db", "other")
+    engine = bind(db=path)
+
+    def fail_read(connection):
+        raise sqlite3.OperationalError("read failure")
+
+    with monkeypatch.context() as inject:
+        inject.setattr(store_owner, "read_stamp", fail_read)
+        with pytest.raises(StoreOwnerUnverified):
+            engine._ensure_storage()
+    key = engine._storage_owner.key
+
+    with pytest.raises(StoreOwnerRefused, match="foreign ownership"):
+        engine._ensure_storage()
+    assert engine._storage_owner.key == key
+    with pytest.raises(StoreOwnerRefused, match="foreign ownership"):
+        engine._ensure_storage()
+    first, second = [record.message for record in caplog.records if "refused database" in record.message]
+    assert "unverified ownership" in first
+    assert "foreign ownership" in second
+
+
 def test_legacy_warning_once_and_no_claim(tmp_path, bind, caplog):
     path = tmp_path / "outside.db"
     with closing(sqlite3.connect(path)):

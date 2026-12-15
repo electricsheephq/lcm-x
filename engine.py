@@ -1803,8 +1803,9 @@ class LCMEngine(
             self.__dict__[attr] = None
 
     def _warn_storage_refusal(self, owner: StoreGuard) -> None:
-        if owner.key not in self._storage_owner_warnings:
-            self._storage_owner_warnings.add(owner.key)
+        key = (owner.key, owner.decision)
+        if key not in self._storage_owner_warnings:
+            self._storage_owner_warnings.add(key)
             logger.warning("%s", owner.refusal)
 
     def _check_bound_store_owner(self, db_path: Path, home: str) -> None:
