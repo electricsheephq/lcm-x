@@ -246,19 +246,13 @@ _CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED = False
 _LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED = False
 
 
-@lru_cache(maxsize=1)
-def _model_only_display_metadata_key() -> Optional[str]:
-    """Older hosts keep today's display behavior; resolve the host capability once."""
-    try:
-        from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
-        return MODEL_ONLY_DISPLAY_METADATA_KEY
-    except (ImportError, AttributeError):
-        return None
+# Hermes' MODEL_ONLY_DISPLAY_METADATA_KEY (agent/context_compressor.py), the same on every supported host (>=1.0.3).
+_MODEL_ONLY_DISPLAY_METADATA_KEY = "model_only"
 
 
 def _model_only_display_metadata_keys() -> frozenset:
-    """Every key that can hide a row: the literal key and the host-advertised one."""
-    return frozenset(k for k in ("model_only", _model_only_display_metadata_key()) if k)
+    """Every key that can hide a row."""
+    return frozenset((_MODEL_ONLY_DISPLAY_METADATA_KEY,))
 
 
 def _host_summary_carrier_split():
@@ -314,7 +308,7 @@ def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = F
     """
     if not generated_rows:
         return
-    key = _model_only_display_metadata_key()
+    key = _MODEL_ONLY_DISPLAY_METADATA_KEY
     generated_ids = {id(row) for row in generated_rows}
     hide_keys = _model_only_display_metadata_keys()
     start = 0
@@ -335,8 +329,6 @@ def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = F
                 continue
             original = row.get("display_metadata") or {}
             if generated_only:
-                if key is None:
-                    continue
                 metadata = {**original, key: True}
             else:
                 metadata = {k: v for k, v in original.items() if k not in hide_keys}

@@ -185,7 +185,7 @@ def test_first_attempt_with_summary_prefix_matches_base(tmp_path, monkeypatch):
         assert out[1]["content"] == summary["content"]
         assert engine._survival_measure(out) <= budget
         serialized = PAYLOAD_REF.sub(r"payload_\1.json", json.dumps(out, sort_keys=True))
-        assert hashlib.sha256(serialized.encode()).hexdigest() == "ac9c2e9e418003a5209e84913cfbcad1d9d05d8d4c1f2735ca27c9d91fd19ec2"
+        assert hashlib.sha256(serialized.encode()).hexdigest() == "ece384b4deb57f4ffef2aa694d43fb58f12651a6ac8da37adb0106aea3947e22"
 
 
 def _fit_attempts(engine, monkeypatch):

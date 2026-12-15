@@ -278,13 +278,13 @@ def _solo_snapshot(engine, results):
     return {**_snapshot(engine), "returned_lists_sha256": _digest(json.dumps(results, sort_keys=True))}
 
 
-# Characterization of the two synthetic shapes on origin/main at 0ff64e73.
+# Characterization of the two synthetic shapes on origin/main at 0ff64e73 (including the model-only mark since #3586).
 PROBE_SOLO = {
     "depth_counts": {0: 21, 1: 3},
     "nodes_and_edges_sha256": "4b85ab389d2404b8495f25514bf03ff5d2ec7be461cc4b546edfe5f5d2a4e1f6",
     "summary_frontier": [16, 17, 18, 19, 20, 21, 22, 23, 24, 13, 14, 15],
     "raw_frontier": 41,
-    "returned_lists_sha256": "6f004799485728cd5da33776ff539584895932d9d6ab5132710213dd6f725d3c",
+    "returned_lists_sha256": "636cdea200c2a06ec8ab9a63982ea8f032c203260d6a7b9995fbbf5ed74d7b1e",
 }
 ROUTINE_SOLO = {
     "depth_counts": {0: 6, 1: 3, 2: 1},

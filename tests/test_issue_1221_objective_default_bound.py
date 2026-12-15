@@ -121,15 +121,15 @@ def bounded_objective_scenario(engine, window, objective_tokens, pairs, node_cou
 
 
 def context_digest(messages):
-    """Pin byte-for-byte rc5 output without storing the large synthetic payload."""
+    """Pin byte-for-byte rc5 output (including the model-only mark since #3586) without storing the large synthetic payload."""
     return hashlib.sha256(json.dumps(messages, ensure_ascii=False).encode()).hexdigest()
 
 
 @pytest.mark.parametrize("window,objective_tokens,pairs,node_count,node_tokens,kept_nodes,total,digest", [
     (32_768, 18_000, 2, 8, 3_000, 2, 27_839,
-     "16ca530d97f1ed547eb1af0f5b53f62abad0d9ff3c97f50986b867f61501dd55"),
+     "156c1844e52de792d04df5c8e36ff49216815f48c16e595edaa7ab09c70128c8"),
     (131_072, 8_000, 42, 12, 2_500, 9, 110_139,
-     "1dd0c96c844df000749fec1160361be1acd900722a6cbe17977552231978db0d"),
+     "f164cf43d74bf18284c5ca71ad2e35f055c3156d13d41a7ab431513ec8ae9b02"),
 ])
 def test_fitting_objective_shares_default_bound_like_rc5(
     engine, window, objective_tokens, pairs, node_count, node_tokens, kept_nodes, total, digest,
@@ -153,7 +153,7 @@ def test_over_bound_objective_without_survival_fit_matches_rc5(engine):
     assembled = engine._assemble_context(system, tail, include_lcm_note=False, persist=False)
     fitted = engine._survival_fit(source, assembled, tokens.count_messages_tokens(source), "issue-1221-a3-disabled")
     assert context_digest(assembled) == context_digest(fitted) == (
-        "66ff945b818c7b7d10c80d35f884d04f75bc8a99d3d4c5bca66edff1b5de172a"
+        "d5f1a82dc5ccd1d98496b0d804939eafd80f8e8a862c6d8752597f46a56f4d72"
     )
 
 
