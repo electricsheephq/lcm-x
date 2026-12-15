@@ -3,13 +3,14 @@
 import importlib.util
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import types
 import weakref
 
 import pytest
 
-from hermes_lcm import command, engine as engine_module, engine_registry
+from hermes_lcm import command, engine as engine_module, engine_registry, runtime_identity
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import VectorStore
@@ -122,7 +123,9 @@ def test_unresolved_session_read_names_fallback_store(plugin, engines, monkeypat
         plugin, monkeypatch, prototype, {"HERMES_SESSION_ID": "other-profile"}
     )
 
-    assert handler(raw_args) == expected + f"\nstore: {prototype._config.database_path}"
+    assert stable_status(handler(raw_args)) == stable_status(
+        expected + f"\nstore: {prototype._config.database_path}"
+    )
     assert _snapshot(prototype) == before
 
 
@@ -192,6 +195,41 @@ def test_cold_start_same_profile_matches_resolved_output(
     assert stable_status(fallback(raw_args)) == stable_status(expected)
     if raw_args == "embed warmup":
         assert _snapshot(prototype)["lcm_embedding_profile"] == 2
+
+
+@pytest.mark.parametrize("raw_args", ["doctor", "status"])
+def test_cold_start_same_profile_matches_when_git_probes_time_out(
+    plugin, engines, monkeypatch, raw_args,
+):
+    prototype, _session = engines
+    context = {"HERMES_SESSION_ID": "fresh-session", "HERMES_SESSION_PROFILE": "launch"}
+    run = runtime_identity.subprocess.run
+    git_outputs = {
+        ("status", "--porcelain"): "",
+        ("rev-parse", "HEAD"): "1" * 40,
+        ("rev-parse", "--abbrev-ref", "HEAD"): "test-branch",
+        ("config", "--get", "remote.origin.url"): "",
+    }
+    time_out = False
+
+    def run_git_probe(argv, **kwargs):
+        if argv[0] != "git":
+            return run(argv, **kwargs)
+        if time_out:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, stdout=git_outputs[tuple(argv[3:])])
+
+    monkeypatch.setattr(runtime_identity.subprocess, "run", run_git_probe)
+    resolved, _ = _handler(plugin, monkeypatch, prototype, context, prototype)
+    expected = resolved(raw_args)
+
+    fallback, _ = _handler(plugin, monkeypatch, prototype, context)
+    time_out = True
+    actual = fallback(raw_args)
+
+    assert "plugin_git_branch: test-branch" in expected
+    assert "plugin_git_branch: (unavailable)" in actual
+    assert stable_status(actual) == stable_status(expected)
 
 
 def test_different_profile_read_refuses(plugin, engines, monkeypatch):
