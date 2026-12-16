@@ -133,19 +133,21 @@ def _within(path, parent):
 
 
 def _hermes_home(hermes_home=None):
+    homes = []
     if hermes_home is not None:
-        return Path(hermes_home).expanduser().resolve()
+        homes.append(Path(hermes_home).expanduser().resolve())
     try:
         get_hermes_home = importlib.import_module('hermes_cli.config').get_hermes_home
-        return Path(get_hermes_home()).expanduser().resolve()
+        homes.append(Path(get_hermes_home()).expanduser().resolve())
     except Exception:
-        return Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
+        pass
+    homes.append(Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve())
+    return tuple(dict.fromkeys(homes))
 
 
 def _safe_path(path, *, cache=False, hermes_home=None):
     path = Path(path).resolve()
-    hermes = _hermes_home(hermes_home)
-    if _within(path, hermes) or (cache and _within(hermes, path)) or any(
+    if any(_within(path, hermes) or (cache and _within(hermes, path)) for hermes in _hermes_home(hermes_home)) or any(
             (parent / name).exists() for parent in (path, *path.parents)
             for name in (OWNER_FILE, *HERMES_MARKERS)):
         raise cloud_copy.Refused('restore_target_is_home')

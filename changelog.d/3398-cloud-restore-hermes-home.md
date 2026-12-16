@@ -1,1 +1,1 @@
-- Fix: Cloud restore now asks Hermes for its home folder when checking restore targets on Windows (#3398).
+- Fix: Cloud restore now asks Hermes for its home folder when checking restore targets (#3398).

@@ -30,8 +30,13 @@ def main(argv=None):
     sub = commands.add_parser('restore')
     for name in ('copy-id', 'bucket-dir', 'prefix', 'generation', 'to'):
         sub.add_argument('--' + name, required=True, type=int if name == 'generation' else str)
-    for name in ('origin', 'owner-file', 'objects-dir', 'hermes-home'):
+    for name in ('origin', 'owner-file', 'objects-dir'):
         sub.add_argument('--' + name, type=Path)
+    sub.add_argument(
+        '--hermes-home',
+        type=Path,
+        help='Additional Hermes home directory to refuse as a restore target (adds to, never removes, other home checks).',
+    )
     sub.add_argument('--transcript', action='append', default=[])
     args = parser.parse_args(argv)
     if 'hermes_lcm' not in sys.modules:

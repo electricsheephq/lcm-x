@@ -108,3 +108,46 @@ def test_cloud_restore_safe_path_uses_host_home(monkeypatch, tmp_path):
     with pytest.raises(cloud_copy.Refused) as exc_explicit:
         cloud_restore._safe_path(custom_home / "restore", hermes_home=custom_home)
     assert exc_explicit.value.args[0] == "restore_target_is_home"
+
+
+def test_cloud_restore_safe_path_refuses_all_candidate_homes_in_profile_layout(monkeypatch, tmp_path):
+    from hermes_lcm import cloud_copy, cloud_restore
+
+    root_home = tmp_path / ".hermes"
+    profile_home = tmp_path / "profile-a"
+    sibling_profile = tmp_path / "profile-b"
+    for home in (root_home, profile_home, sibling_profile):
+        home.mkdir(parents=True)
+
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    _install_fake_host(monkeypatch, profile_home)
+
+    for home in (root_home, profile_home, sibling_profile):
+        with pytest.raises(cloud_copy.Refused) as exc:
+            cloud_restore._safe_path(home / "restore", hermes_home=sibling_profile)
+        assert exc.value.args[0] == "restore_target_is_home"
+
+        with pytest.raises(cloud_copy.Refused) as exc_cache:
+            cloud_restore._safe_path(home / "cache", cache=True, hermes_home=sibling_profile)
+        assert exc_cache.value.args[0] == "restore_target_is_home"
+
+    outside = tmp_path / "outside-restore"
+    assert cloud_restore._safe_path(outside, hermes_home=sibling_profile) == outside.resolve()
+
+
+def test_cloud_restore_safe_path_mistyped_hermes_home_still_refuses_real_home(monkeypatch, tmp_path):
+    from hermes_lcm import cloud_copy, cloud_restore
+
+    real_home = tmp_path / "RealHermesHome"
+    real_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(real_home))
+    mistyped_home = tmp_path / "nonexistent-home"
+
+    with pytest.raises(cloud_copy.Refused) as exc:
+        cloud_restore._safe_path(real_home / "restore", hermes_home=mistyped_home)
+    assert exc.value.args[0] == "restore_target_is_home"
+
+    with pytest.raises(cloud_copy.Refused) as exc_cache:
+        cloud_restore._safe_path(real_home / "cache", cache=True, hermes_home=mistyped_home)
+    assert exc_cache.value.args[0] == "restore_target_is_home"
