@@ -53,7 +53,7 @@ from the checkout containing the instrument, which can also be the candidate
 checkout. Set `BASE_TREE` and `CANDIDATE_TREE` to the product checkouts and
 `OUT` to a fresh output directory.
 Keep `OUT` outside both product checkouts: a file written inside a checkout
-makes it dirty, and the reader voids a reading taken from a dirty checkout.
+can make it dirty, and the reader voids a reading taken from a dirty checkout.
 For the reading that gates a release, the candidate is the commit on main
 that merges the look-back slice (1c). The base is that candidate with the
 look-back merge and then the builds-per-turn merge (1b) reverted with
@@ -149,12 +149,14 @@ fixture uses first-depth summaries, so G7 does not measure the cost of the
 day-content test on merged summaries.
 A lock hold is timed from just after the lock is taken until just after it is
 released, so a recorded hold can differ from the true one by the scheduler
-delay at either edge. The runner records
-each product checkout's commit and clean state once, when it builds the arms,
-and the reader checks that the run happened as specified; neither detects a
-checkout changed during the run or result files edited or lost afterwards, so
-take a reading from checkouts nothing else writes to and read it in place right
-after the run.
+delay at either edge. The runner records each product checkout's commit and
+clean state when it builds the arms, before the first cycle, and the reader
+checks that the run happened as specified. A file changed in a product
+checkout during the run goes unseen unless it is one of the stand-in host
+files the harness hash covers. Values edited in the result files after the
+run, and rows lost from the hold, build and pass tables, also go unseen. So
+take a reading from checkouts nothing else writes to and read it in place
+right after the run.
 
 ## Tests
 
