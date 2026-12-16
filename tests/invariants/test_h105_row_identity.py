@@ -198,3 +198,40 @@ def test_note_copies_match_the_host() -> None:
     else:
         assert saved_audio == AUDIO_SAVED
     print("ROWS-A absent on this host: " + json.dumps(absent))
+
+
+@pytest.mark.parametrize("shape", ["model-switch", "resume-guidance"])
+def test_noted_row_through_compaction_is_stored_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                     shape: str) -> None:
+    """The preflight compress sees the noted row last; the finalizer then rewrites that dict in place to the clean
+    text before ``post_llm_call`` hands ``list(messages)`` to LCM-X's turn-end ingest (agent/turn_finalizer.py:799
+    -> :298, then :519-527; v1.0.3 :784 -> :285, then :506-514). The compress pass ingests at compaction.py:3599."""
+    from tests.harness import ScriptedSummarizer, pin_char_counter
+
+    pin_char_counter(monkeypatch)
+    ScriptedSummarizer("healthy").install(monkeypatch)
+    live_content, saved_content = USER_SHAPES[shape]
+    history = [row(role, f"{role} turn {i}: " + "context words " * 40, 10. + i, f"{role[0]}{i}")
+               for i in range(16) for role in ("user", "assistant")]
+    counts: dict[str, Any] = {}
+
+    def person(engine: Any, label: str) -> None:
+        rows = engine._store.get_session_messages("S")
+        mine = [str(r["content"])[:40] for r in rows if r["role"] == "user" and str(r["content"]).endswith(TEXT)]
+        counts[label] = {"rows": len(rows), "person": len(mine), "heads": mine}
+
+    with engine_context(tmp_path, window=128000, session_id="S", conversation_id="conv") as engine:
+        engine._config.fresh_tail_count = 4
+        view = list(engine.compress([*deepcopy(history), row("user", live_content, 100., "u1")], force=True))
+        counts["status"] = engine._last_compression_status
+        counts["last_row_noted"] = view[-1].get("content") == live_content
+        person(engine, "after_compress")
+        view[-1]["content"] = saved_content  # the finalizer's in-place override
+        view.append(row("assistant", "reply", 101., "a1"))
+        engine.ingest(list(view))
+        person(engine, "after_turn_end")
+        engine.ingest([*view, row("user", "next request", 110., "u2")])
+        person(engine, "after_next_turn")
+    print("ROWS-A-E2E " + shape + " " + json.dumps(counts, sort_keys=True))
+    assert counts["status"] == "compacted", counts
+    assert [counts[k]["person"] for k in ("after_compress", "after_turn_end", "after_next_turn")] == [1, 1, 1], counts
