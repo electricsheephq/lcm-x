@@ -87,6 +87,7 @@ from .externalize import (
     load_externalized_payload,
     maybe_externalize_tool_output,
     payload_lookup_scope,
+    read_externalized_payload_structured_owner,
 )
 from .extraction import (
     extract_before_compaction,
@@ -755,11 +756,19 @@ def _serialize_leaf_input(
         if id(msg) in saved_tool_payloads:
             preview = saved_tool_payloads[id(msg)]
         else:
-            try:
-                preview = _read_leaf_payload(
-                    content, config, hermes_home, kind="tool_result", tool_call_id=tool_id, session_id=session_id)
-            except LeafPrepUnavailable:
+            owner = read_externalized_payload_structured_owner(
+                extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home,
+            )
+            if owner == ("tool_result", tool_id, session_id):
+                return ""
+            if owner is not None:
                 preview = None
+            else:
+                try:
+                    preview = _read_leaf_payload(
+                        content, config, hermes_home, kind="tool_result", tool_call_id=tool_id, session_id=session_id)
+                except LeafPrepUnavailable:
+                    preview = None
             # #1409: the turn keeps the placeholder for a saved list or object. The worker restores it whole.
             if isinstance(preview, (list, dict)):
                 return ""
