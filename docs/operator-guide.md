@@ -1067,20 +1067,20 @@ At the end of each completed turn, LCM-X compares the prompt size it last
 recorded with the compaction threshold. With a positive threshold, it
 withdraws the allowance and skips the background pass request when the
 recorded size is at or over the threshold. A threshold of zero or less leaves
-the allowance available. An interrupted turn skips this step and leaves the
-allowance as it was.
+the allowance available. A turn that does not reach this step, such as an
+interrupted one, leaves the allowance as it was.
 
 The recorded size changes in these ways:
 
 - A response that Hermes reports with usage for the session's own
-  conversation sets it to that response's prompt size.
-- After a compaction Hermes clears it, and the pause cannot start again
+  conversation sets it to the prompt size in that report.
+- Hermes's own compaction clears it, and the pause then cannot start again
   until a response with usage is reported.
 - A response without usage never raises it. Hermes skips the usage report
   for such a response unless a compaction verdict is pending; in that one
   case the report sets the size to zero.
-- A session or conversation change sets it to zero. A model switch leaves
-  it as it was.
+- A switch to another session or conversation, or a reset, sets it to
+  zero. A model switch leaves it as it was.
 
 So a provider that never reports usage does not start the pause. The
 exception is a switch from a model whose provider did report: the old size
