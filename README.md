@@ -266,7 +266,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 ### Prerequisites
 
 - Hermes Agent 1.0.3 or later (`requires_hermes` in `plugin.yaml`); on an older Hermes, stay on LCM-X v0.32.x
-- Not supported: Hermes' opt-in Codex app-server runtime (`model.openai_runtime: codex_app_server`). Codex and GPT models work with LCM-X in Hermes' default runtime: unset that setting, or set it to `auto` ([#3653](https://github.com/electricsheephq/lcm-x/issues/3653))
+- Not supported: Hermes' opt-in Codex app-server runtime (`model.openai_runtime: codex_app_server`, or `model.api_mode: codex_app_server`). Codex and GPT models work with LCM-X in Hermes' default runtime: unset `model.openai_runtime` or set it to `auto`, and set `model.api_mode` to another mode or unset it ([#3653](https://github.com/electricsheephq/lcm-x/issues/3653))
 - Python 3.11+
 - No required third-party runtime dependencies
 
