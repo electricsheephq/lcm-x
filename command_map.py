@@ -69,9 +69,9 @@ def _collect_compaction(engine: Any) -> dict[str, Any] | None:
     duration = _measure(sweep.get("duration_ms"))
     budget = sweep.get("budget_exhausted")
     raw_reason = sweep.get("stop_reason")
-    # Only a finished pass recounts the returned list with LCM-X's counter: compaction.py's finished record alone
-    # carries post_drain_condensation_skipped. Running, no-op and early-error records carry the start figure
-    # forward, and that is Hermes' own count when Hermes gave one, so the map says "not measured" instead.
+    # Only a finished sweep record counts its own output with LCM-X's counter (before the final fit): compaction.py's
+    # finished record alone carries post_drain_condensation_skipped. Running, no-op and early-error records carry the
+    # start figure forward, and that is Hermes' own count when Hermes gave one, so the map says "not measured" instead.
     measured = "post_drain_condensation_skipped" in sweep
     record.update(
         status=_code(sweep.get("status")),
@@ -164,17 +164,17 @@ def _display(value: Any, unit: str = "") -> str:
     return str(_known(value))
 
 
-def _sweep_note(facts: MapFacts) -> str | None:
-    if facts.last_compaction is None:
-        return "no threshold sweep recorded since start"
-    # A rebind resets the session's compaction count but keeps the engine's last sweep record.
-    if facts.compression_count == 0:
-        return "no compaction in this session yet; this sweep may belong to an earlier session on this engine"
-    return None
+_SWEEP_SCOPE = "the last threshold sweep this engine recorded; it may be from an earlier session on this engine"
+_NO_SWEEP = "no threshold sweep recorded since start"
+
+
+def _sweep_note(facts: MapFacts) -> str:
+    # The record carries no session of its own, and a rebind keeps it, so the map states its scope every time.
+    return _NO_SWEEP if facts.last_compaction is None else _SWEEP_SCOPE
 
 
 def render_map(facts: MapFacts) -> str:
-    """Render a prompt snapshot, last compaction and health scorecard."""
+    """Render a prompt snapshot, the last threshold sweep and the health scorecard."""
     prompt = facts.prompt
     counter = facts.token_counter.get("counter") or "unknown"
     lines = ["Prompt"]
@@ -186,12 +186,10 @@ def render_map(facts: MapFacts) -> str:
     lines.extend(["", "Last threshold sweep", f"Compactions in this session: {_display(facts.compression_count)}"])
     sweep = facts.last_compaction
     if sweep is None:
-        lines.append("no threshold sweep recorded since start")
+        lines.append(_NO_SWEEP)
     else:
         duration = sweep.get("duration_seconds")
-        note = _sweep_note(facts)
-        if note:
-            lines.append(f"Note: {note}")
+        lines.append(f"Scope: {_SWEEP_SCOPE}")
         lines.extend([
             f"Status: {_known(sweep.get('status'))}",
             f"Stop reason: {'text not shown' if sweep.get('stop_reason_hidden') else _known(sweep.get('stop_reason'))}",

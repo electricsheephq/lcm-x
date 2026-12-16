@@ -516,7 +516,7 @@ def _help_text(error: str | None = None) -> str:
         "LCM command help",
         "- /lcm or /lcm status: show current LCM runtime/session status",
         "- /lcm doctor: run read-only LCM health checks",
-        "- /lcm map: read-only map of the prompt and the last compaction, with a health scorecard (/lcm map json for JSON)",
+        "- /lcm map: read-only map of the prompt and the last threshold sweep, with a health scorecard (/lcm map json for JSON)",
         "- /lcm doctor clean: best-effort scan of obvious junk/noise session candidates without deleting anything",
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",

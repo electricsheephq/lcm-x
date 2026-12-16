@@ -269,10 +269,11 @@ def test_no_depth_result_reads_unknown_not_no(engine):
     assert "met at stop: unknown" in row["detail"]
 
 
-def test_a_sweep_from_before_a_rebind_is_marked(engine):
-    engine.compression_count = 0
-    text = command.handle_lcm_command("map", engine)
-    assert "may belong to an earlier session on this engine" in text
-    assert "earlier session" in _output(engine)["sweep_note"]
-    engine.compression_count = 2
-    assert _output(engine)["sweep_note"] is None
+def test_the_sweep_scope_is_stated_whatever_the_session_count(engine):
+    # The record has no session of its own and a rebind keeps it, so its scope is stated every time.
+    for count in (0, 2):
+        engine.compression_count = count
+        assert "may be from an earlier session on this engine" in command.handle_lcm_command("map", engine)
+        assert "earlier session" in _output(engine)["sweep_note"]
+    engine._last_threshold_full_sweep = {}
+    assert _output(engine)["sweep_note"] == "no threshold sweep recorded since start"
