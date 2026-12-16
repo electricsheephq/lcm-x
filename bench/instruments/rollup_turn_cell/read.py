@@ -176,9 +176,9 @@ def latency_gates(hook, compaction, work):
                 "; on is faster than the larger off by more than the allowance (reported, not failed); "
                 f"compare compaction work: {comparison}"
             )
-        yield "G3", delta <= allowance, detail, (*OFF, "on")
+        yield "G3", delta <= allowance, detail, ARMS
     else:
-        yield "G3", None, "missing compaction times, margin n/a", (*OFF, "on")
+        yield "G3", None, "missing compaction times, margin n/a", ARMS
 
 
 def off_compaction_gate(compaction):

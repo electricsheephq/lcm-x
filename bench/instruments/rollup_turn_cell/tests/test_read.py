@@ -291,6 +291,18 @@ def test_fail_outranks_void_only_with_valid_comparison_arms(arms, capsys, void_a
     assert any(line.startswith(f"{bad_gate} VOID") for line in lines)
 
 
+@pytest.mark.parametrize(("base_arm", "child_update", "code", "g6_status"), [
+    ("base-1", {"traceback": True}, 3, "VOID"),
+    ("base-1", {}, 1, "PASS"),
+    ("base-2", {"load_1m": 2.01}, 3, "VOID"),
+])
+def test_g3_fail_outranks_void_only_with_valid_arms(arms, capsys, base_arm, child_update, code, g6_status):
+    set_time(arms["on"], "compactions", "compress_ms", 130)
+    arms[base_arm].meta["children"][0].update(child_update)
+    lines = verdict(arms, capsys, code, gate="G3 FAIL")
+    assert any(line.startswith(f"G6 {g6_status} — ") for line in lines)
+
+
 @pytest.mark.parametrize("bad_gate", ["G5", "G6"])
 @pytest.mark.parametrize(("void_arm", "code"), [("base-1", 3), ("off-1", 3), ("on", 1)])
 def test_g9_fail_outranks_void_only_with_valid_controls(arms, capsys, bad_gate, void_arm, code):

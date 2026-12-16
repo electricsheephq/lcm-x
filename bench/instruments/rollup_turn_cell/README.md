@@ -126,8 +126,9 @@ days before today, in UTC. The reader reports both gates as `not measured` on
 earlier candidates.
 
 A G1–G4, G7, G8 or G9 failure outranks a void gate only when every arm the gate
-compares passes its own G5 and G6 checks. A timeout cycle without a capped
-call voids the outcome only when there is no such failure. Wrong trees,
+compares passes its own G5 and G6 checks. G3 counts all five arms because its
+allowance uses the base arms' compaction noise. A timeout cycle without a
+capped call voids the outcome only when there is no such failure. Wrong trees,
 nonstandard parameters, rounds run out of order and unreadable arms always
 void the outcome.
 
