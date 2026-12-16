@@ -1,0 +1,1 @@
+- Changed: the real-host CI checks now also run on Hermes 1.0.5, and the pinned upstream main moved to a December 2026 commit. Hermes 1.0.3 stays the oldest supported Hermes.
