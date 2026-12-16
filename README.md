@@ -19,7 +19,7 @@ hermes config set context.engine lcm-x
 
 This installs the version the Hermes catalog currently pins, which can trail the [latest release](https://github.com/electricsheephq/lcm-x/releases/latest) by a few days (see [catalog payload](docs/operations/catalog-payload.md)).
 The default local setup needs no API key; optional cloud embeddings and Voyage reranking use configured provider keys (see [embeddings setup](docs/embeddings-setup.md)).
-The first line installs and enables the plugin; the second selects it as the context engine (both checked on a clean Hermes 0.23.0 home). Restart Hermes afterwards.
+The first line installs and enables the plugin; the second selects it as the context engine (both need Hermes 1.0.3 or newer). Restart Hermes afterwards.
 
 ### Activate it
 
@@ -197,12 +197,13 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 
 ## Project status
 
-The latest stable release is the one marked **Latest** on the
-[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (plugin
-`hermes-lcm-x`, engine `lcm-x`). Its notes say what changed, what is still open and how
-to go back. See [project status](docs/project-status.md) for how releases are made and qualified.
-From LCM-X v0.33.0, LCM-X requires Hermes 1.0.3 or newer (#3586); v0.32.x supports older Hermes, so on an older
-Hermes stay on LCM-X v0.32.x. The latest release carries
+This tree is v0.33.0 (plugin `hermes-lcm-x`, engine `lcm-x`), a minor release on
+[v0.32.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.32.1). The
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) marks the latest
+stable release. See [project status](docs/project-status.md) for the release summary
+and how releases are made and qualified.
+It requires Hermes 1.0.3 or newer (#3586). On an older Hermes, stay on v0.32.1.
+This release carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
 is an independent flag that transforms only the provider-bound copy — see
@@ -215,8 +216,8 @@ Stable release identity and the continuing `main` development line are
 separate proof planes; do not describe an arbitrary `main` checkout as the
 installed stable product.
 
-Releases are cut from a `release/*` branch, so the version a `main` checkout reports
-(`plugin.yaml`) can be older than the latest release. Verify a release by its tag and commit.
+The `release/v0.33.0` branch, cut from `main` at `d083abf0`, carries the identity
+`hermes-lcm-x v0.33.0`. The `v0.33.0-rc1` tag carries it first. Verify a release by its tag and commit.
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
 `LCM_ASSERTIONS_ENABLED` adds `lcm_query_state`, `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
 adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
@@ -386,11 +387,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.33.0, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.33.0 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -1522,8 +1523,9 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project conduct expectations
 and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 See the [releases page](https://github.com/electricsheephq/lcm-x/releases),
 [tags page](https://github.com/electricsheephq/lcm-x/tags), and
-[CHANGELOG](CHANGELOG.md) for version history. The release marked **Latest** is the current
-stable one; verify its exact SHA before installation.
+[CHANGELOG](CHANGELOG.md) for version history. At the v0.33.0 cut, the latest stable
+release was `v0.32.1` (`4508e0dd582a884f2eaea9a64434c7dc7b9a1c9c`).
+Verify the exact SHA before installation.
 
 ## License
 

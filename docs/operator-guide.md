@@ -388,11 +388,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.33.0, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.33.0 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -400,14 +400,19 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. A `main` checkout reports the version in its `plugin.yaml`, which can be older than
-the latest release.
+and tag. v0.33.0 is a minor release on [v0.32.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.32.1),
+cut from `main` at `d083abf0` on `release/v0.33.0`. The `v0.33.0-rc1` tag carries it
+first. It requires Hermes 1.0.3 or newer. On an older Hermes, stay on v0.32.1.
+The gauntlet runs at the last rc tag, and the GA tree must be that rc tree plus the GA release-notes file.
 
 ### Going back to an earlier release
 
-The current stable release is the one marked **Latest** on the
-[releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
-release name the release to go back to and what changes on the way. Take a SQLite-safe backup
+At the v0.33.0 cut, the latest stable release was v0.32.1, tagged at
+`4508e0dd582a884f2eaea9a64434c7dc7b9a1c9c`. v0.33.0 changes no tables or columns.
+v0.32.1 ignores the new profile stamp in the metadata table and rebuilds any rollups
+that v0.33.0 set aside after a refusal. To roll back, reinstall v0.32.1 with
+`--force --ref 4508e0dd582a884f2eaea9a64434c7dc7b9a1c9c` and keep the database.
+Each release's notes name its rollback target and what changes on the way. Take a SQLite-safe backup
 first, reinstall the earlier release (`--force --ref <its commit>`) and keep the database as it is:
 restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
 provenance through upgrade, rollback and re-upgrade.
@@ -620,7 +625,9 @@ it stopped, and move every file whose name starts with the store's file name
 (its `-wal`, `-shm` and `.records` files among them), giving each the new name
 with the same ending (`a.db-wal` becomes `lcm.db-wal`), as
 [While Hermes runs, leave the store's files alone](#while-hermes-runs-leave-the-stores-files-alone)
-describes.
+describes. Saved tool results stay in the opening profile's `lcm-large-outputs` folder,
+or in the folder that `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH` names, so a store moved
+into another profile's folder needs its results copied to where the new profile looks.
 
 Malformed boolean, integer, or float values in the uniform `LCM_*` field loader
 keep the default and appear in `config_source_warnings` in `lcm_status` JSON,
@@ -630,7 +637,7 @@ raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
 Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 `LCM_DEFERRED_MAINTENANCE_ENABLED` adds one deprecation warning on the same
-channel when enabled; it will be removed in v0.33.0. Its behavior is unchanged until
+channel when enabled; it will be removed in a later release. Its behavior is unchanged until
 removal (#1246), and `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it
 is on. The cache-friendly condensation and transcript GC keys were removed in
 v0.30.0; they are parsed and ignored, with one logger warning per process when
