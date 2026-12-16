@@ -93,7 +93,7 @@ absent when empty. Any other assistant row is surplus.
 On the September upstream-main pin (6f7a7991) and upstream-uid a restart resumed the parent session and abandoned the
 rotation child whose last row is the interrupted turn's reply, so the host kept a reply the plugin is never shown
 again; the scorer fails that run on B1 and B2, tracked in #2624. Both pins retired with the Hermes 1.0.3 floor
-(#3586), and #2624 now excuses that failure on no host; on both current pins the acp-process cells that would show it
+(#3586), and #2624 now excuses that failure on no host; on every current pin the acp-process cells that would show it
 are UNSUPPORTED (viewer-only), so no FAIL of this shape reaches the gate.
 - **B1** every `[Tnn]` user tag (`[A-Z]\d{2,3}`: T100-T103 on 100-turn cells) and `reply to Tnn` sits in
   exactly as many stored rows as expected,
@@ -390,8 +390,8 @@ remain opt-in; these in-process controls do not establish release readiness.
 PC-1 --out <dir>` runs it and writes CONTROL.json (HOLDS or the mismatches). PC-1 is a differential: lcm-x `47bd28e7` (before #498, the #494 fix) vs `ae1fb16d`: `baseline/in-place/acp` PASSes
 at both, `acp-trailing/in-place` FAILs only at `47bd28e7` (the host's post-commit-proof persist strip). It held on
 ref-0.21.5, rs34-0.21.5 and the September upstream-main; customer-0.21.2 passes both refs (no such strip). Since the
-Hermes 1.0.3 floor (#3586) it requires upstream-v1.0.3, rs34-0.21.5 and upstream-main, and it has not run on the two
-pinned hosts yet.
+Hermes 1.0.3 floor (#3586) it requires upstream-v1.0.3, upstream-v1.0.5, rs34-0.21.5 and upstream-main, and it has
+not run on the pinned hosts yet.
 
 ## Limits
 In-process only: no real `hermes acp`/gateway process, transport, model or timing. Gateway timestamp
@@ -454,24 +454,26 @@ names its hosts in its own matrix (adding a `hosts.ci.json` entry alone adds no 
 | upstream-v1.0.3, upstream-main | 3.14 |
 
 The release manager updates the pins in `hosts.ci.json` with every minor release and at least monthly.
-On Hermes v0.23.6, v1.0.2 and v1.0.3, `hermes-acp` is only a viewer: the agent and the plugin run in a gateway daemon.
-Both pinned hosts are viewer-only (`return GatewayACPAgent()` in `acp_adapter/server.py` of 0d114645 and 60f02fd5,
-which `process_cell.viewer_only` detects). The `acp-process` cells neither kill that daemon at a crash nor end it after
-a cell, so on both pinned hosts every `acp-process` cell is UNSUPPORTED with that reason. Until the R2 lane drives the
+On Hermes v0.23.6, v1.0.2, v1.0.3 and v1.0.5, `hermes-acp` is only a viewer: the agent and the plugin run in a gateway
+daemon. Every pinned host is viewer-only (`return GatewayACPAgent()` in `acp_adapter/server.py` of 0d114645, e84079c3
+and 1eb1c8f2, which `process_cell.viewer_only` detects). The `acp-process` cells neither kill that daemon at a crash nor
+end it after a cell, so on every pinned host every `acp-process` cell is UNSUPPORTED with that reason. Until the R2 lane drives the
 gateway daemon, R2 gates nothing on the pinned hosts: the B9 rule of the acp-process exact cells, the retirement of
 #2624 and every other acp-process gate have no effect anywhere. The in-process cells cover the other crashes there,
 but not a crash between the reply and its storage (the `reply-held-crash/*` cells). In-process, Hermes 1.0.x keeps the
 P8 audit's resolvers in its store package (`persistence/sqlite/conversation/_store/transcript_repair.py`), where the
-audit now looks for them (#3586). The audit observes the host's flushes there: in this change's own run on both
-pinned hosts, `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and `p8-control/none` PASS.
+audit now looks for them (#3586). The audit observes the host's flushes there: in #3597's own run on upstream-v1.0.3
+and upstream-main (60f02fd5), `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and
+`p8-control/none` PASS; upstream-v1.0.5 and the 1eb1c8f2 main pin have not run them yet.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
-stay on LCM-X v0.32.x. upstream-main is a recent upstream main commit (60f02fd5), re-pinned with the floor; the
-September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated upstream head and the 0.21.x hosts
-(the 0.21.3 floor and the 0.21.5 and r34 hosts) were retired then, and no reliability excuse carries over to a
-pinned host by its name. A host without the post-tool re-anchor (0.21.3, 0.21.4) replaces the live tool results with
+stay on LCM-X v0.32.x. upstream-v1.0.5 is the newest Hermes release (e84079c3), pinned on 2026-12-16 for real-host.yml
+and host-suite.yml, not the nightly. upstream-main is a recent upstream main commit (1eb1c8f2 since 2026-12-16; the
+floor re-pinned it to 60f02fd5); the September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated
+upstream head and the 0.21.x hosts (the 0.21.3 floor and the 0.21.5 and r34 hosts) were retired then, and no
+reliability excuse carries over to a pinned host by its name. A host without the post-tool re-anchor (0.21.3, 0.21.4) replaces the live tool results with
 its own dangling-tail notices on such turns while it stores the dispatched results; B2 then expects the dispatched
 result and reports it under `host_wire_notice_licensed`. The licence is scoped by host sha to 0.21.4
-(`tool_calls.HOSTS_WITHOUT_POST_TOOL_REANCHOR`); both pinned hosts re-anchor. `ci.py prep`
+(`tool_calls.HOSTS_WITHOUT_POST_TOOL_REANCHOR`); every pinned host re-anchors. `ci.py prep`
 fetches the sha and installs it editable with `[acp,edge-tts,bedrock,vertex,anthropic]` (the harness verifies git HEAD
 and cites source); R1 all cells and R2 acp-process all cells run with `--plugin-ref HEAD`; MATRIX.md is the job
 summary and results are uploaded. `ci.py gate` fails on any ERROR, on a FAIL in the G-REL-1 cell set unless every
@@ -503,7 +505,7 @@ Omit `baseline_run` to use the scheduled baseline selection for the candidate re
 with the candidate and previous GA runs.
 The exact-cell additions in `ci.CELL_GATE` are: R2 `continuity/forced-compaction-then-turn/{in-place,rotation}`
 at B1/B2/B3/B4/B8/F4 and B9 on every host (B9 gated only on the retired upstream-uid before #3586; a host without the
-flush seams scores B9 UNSUPPORTED). Both pinned hosts report these acp-process cells UNSUPPORTED (viewer-only), so they
+flush seams scores B9 UNSUPPORTED). Every pinned host is viewer-only, so these acp-process cells are UNSUPPORTED and
 gate nothing there yet. R1 `native-on-off/{v0.23.3,v0.24.3}/in-place`
 at B3/B4/B8; and R1 `overflow-recovery-restart/{in-place,rotation}` and `upgrade-crash-after-rotation/rotation`
 at B1/B2, on every pinned host (the stamp-only excuses of #534/#1508 and #1501/#1506 were scoped to hosts the
@@ -522,7 +524,7 @@ PASS or FAIL fails closed even when its counts are clean, because its scenario w
 
 ### Claim boundary
 R2 proves the plugin's behaviour through a real `hermes acp` process, with every model route at a deterministic
-localhost fake, only on a host whose `hermes acp` runs the agent itself. Both current pins are viewer-only, so R2 proves
+localhost fake, only on a host whose `hermes acp` runs the agent itself. Every current pin is viewer-only, so R2 proves
 nothing about them until the lane drives the gateway daemon. It does not prove live-model behaviour, the gateway process, several sessions in
 one process, or the process-side publication-failure hook (R2b, #569), and it says nothing about customer boxes.
 
@@ -539,8 +541,9 @@ keep their previous scoring. A flushed dict whose address resolves to no row is 
 On R2 the same controls inject after the second commit inside the ACP subprocess.
 The nightly gate checks this pattern per host and transport, with B9 required in each FAIL's failed bars.
 `controls.py` records the measured must-support pairs, where missing or UNSUPPORTED controls gate; other pairs
-may be UNSUPPORTED, but any PASS/FAIL must match. Since #3586 both pinned hosts are required in-process, where the
-pattern was measured on both; acp-process requires no host, because both pins are viewer-only there.
+may be UNSUPPORTED, but any PASS/FAIL must match. Since #3586 the pinned hosts are required in-process; the pattern
+was measured on upstream-v1.0.3 and the 60f02fd5 main pin, not yet on upstream-v1.0.5 or the 1eb1c8f2 main pin.
+acp-process requires no host, because every pin is viewer-only there.
 Disable wraps with `LCM_RELIABILITY_P8=off` or `--lcm-env LCM_RELIABILITY_P8=off`; faults stay.
 
 ## Held-reply crash (#2624)
