@@ -11,6 +11,10 @@ from pathlib import Path
 from bench.instruments.rollup_turn_cell.run import ARMS, BASE, DEFAULTS, OFF, TABLES
 
 CONTROLS = (*BASE, *OFF)
+# Chosen after a dry run on a development machine and before any bench reading.
+COMPACTION_ALLOWANCE_FLOOR_MS = 25.0
+HOOK_MARGIN_NOTE_LIMIT_MS = 1
+COMPACTION_MARGIN_NOTE_LIMIT_MS = 5
 
 
 @dataclass
@@ -128,14 +132,27 @@ def noise(values, names, floor=0.0):
     return max(abs(first - second), floor)
 
 
+def compaction_allowance(compaction):
+    return max(noise(compaction, BASE), noise(compaction, OFF), COMPACTION_ALLOWANCE_FLOOR_MS)
+
+
+def margin_detail(margin, limit_ms):
+    note = f" (within {limit_ms} ms of its bar)" if abs(margin) < limit_ms else ""
+    return f"margin {margin:+.3f} ms{note}"
+
+
 def latency_gates(hook, compaction, work):
     if all(hook[name] is not None for name in CONTROLS):
         base = max(hook[name] for name in BASE)
         off = max(hook[name] for name in OFF)
         spread = max(noise(hook, BASE, 1.0), noise(hook, OFF, 1.0))
-        yield "G1", off <= base + spread, f"off {off:.3f} <= base {base:.3f} + noise {spread:.3f} ms", CONTROLS
+        detail = (
+            f"off {off:.3f} <= base {base:.3f} + noise {spread:.3f} ms, "
+            f"{margin_detail(base + spread - off, HOOK_MARGIN_NOTE_LIMIT_MS)}"
+        )
+        yield "G1", off <= base + spread, detail, CONTROLS
     else:
-        yield "G1", None, "missing hook times", CONTROLS
+        yield "G1", None, "missing hook times, margin n/a", CONTROLS
 
     if all(hook[name] is not None for name in (*OFF, "on")):
         delta = hook["on"] - max(hook[name] for name in OFF)
@@ -144,23 +161,37 @@ def latency_gates(hook, compaction, work):
     else:
         yield "G2", None, "missing hook times", (*OFF, "on")
 
-    if all(compaction[name] is not None for name in (*OFF, "on")):
+    if all(compaction[name] is not None for name in ARMS):
         off = max(compaction[name] for name in OFF)
         on = compaction["on"]
         delta = on - off
-        spread = noise(compaction, OFF, 0.02 * off)
+        allowance = compaction_allowance(compaction)
         detail = (
-            f"on p95 {on:.3f} ms, larger off p95 {off:.3f} ms, on minus off {delta:+.3f} ms, noise {spread:.3f} ms"
+            f"on p95 {on:.3f} ms, larger off p95 {off:.3f} ms, on minus off {delta:+.3f} ms, "
+            f"allowance {allowance:.3f} ms, {margin_detail(allowance - delta, COMPACTION_MARGIN_NOTE_LIMIT_MS)}"
         )
-        if delta < -spread:
+        if delta < -allowance:
             comparison = " | ".join(f"{name}: {work[name]}" for name in ("on", *OFF))
             detail += (
-                "; on is faster than the larger off by more than the noise bar (reported, not failed); "
+                "; on is faster than the larger off by more than the allowance (reported, not failed); "
                 f"compare compaction work: {comparison}"
             )
-        yield "G3", delta <= spread, detail, (*OFF, "on")
+        yield "G3", delta <= allowance, detail, ARMS
     else:
-        yield "G3", None, "missing compaction times", (*OFF, "on")
+        yield "G3", None, "missing compaction times, margin n/a", ARMS
+
+
+def off_compaction_gate(compaction):
+    if any(compaction[name] is None for name in CONTROLS):
+        return None, "missing control compaction times, margin n/a"
+    base = max(compaction[name] for name in BASE)
+    off = max(compaction[name] for name in OFF)
+    delta = off - base
+    allowance = compaction_allowance(compaction)
+    return delta <= allowance, (
+        f"larger off p95 {off:.3f} ms, larger base p95 {base:.3f} ms, off minus base {delta:+.3f} ms, "
+        f"allowance {allowance:.3f} ms, {margin_detail(allowance - delta, COMPACTION_MARGIN_NOTE_LIMIT_MS)}"
+    )
 
 
 def fmt(value):
@@ -300,12 +331,6 @@ def report_gates(arms, base_commit, candidate_commit, emit):
     hook = {name: percentile(arm.rows.get("turns", []), "hook_ms", 0.95) for name, arm in arms.items()}
     compaction = {name: percentile(arm.rows.get("compactions", []), "compress_ms", 0.95)
                   for name, arm in arms.items()}
-    compaction_delta = "n/a"
-    if all(compaction[name] is not None for name in CONTROLS):
-        delta = max(compaction[name] for name in OFF) - max(compaction[name] for name in BASE)
-        spread = max(noise(compaction, BASE), noise(compaction, OFF))
-        compaction_delta = f"{delta:+.3f} ms, larger base/off noise {spread:.3f} ms"
-    emit(f"Larger off minus larger base compaction p95 — {compaction_delta}")
 
     valid_fail = False
     gates = []
@@ -339,6 +364,10 @@ def report_gates(arms, base_commit, candidate_commit, emit):
     else:
         for name in ("G7", "G8"):
             gates.append(gate(name, "VOID", "candidate look-back capability is unknown"))
+
+    passed, detail = off_compaction_gate(compaction)
+    gates.append(gate("G9", "VOID" if passed is None else "PASS" if passed else "FAIL", detail))
+    valid_fail |= passed is False and all(valid_arm[arm] for arm in CONTROLS)
 
     rehearsal = any(any(arm.meta[key] != value for key, value in DEFAULTS.items())
                     for arm in arms.values())
