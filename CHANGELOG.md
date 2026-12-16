@@ -19,7 +19,8 @@ A minor release on v0.32.1, cut from main on `release/v0.33.0`. It needs Hermes 
   after a rename. Then move the store into the renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
   `LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses it stopped, together with every file
   whose name starts with the store's file name (its `-wal`, `-shm` and `.records` files), each renamed with the same ending
-  (`a.db-wal` becomes `lcm.db-wal`). Tools that open copies of a store under another profile's name set
+  (`a.db-wal` becomes `lcm.db-wal`). Saved tool results stay in the `lcm-large-outputs` folder of the profile that opens the
+  store, so a store moved into another profile's folder needs the old folder's results copied across. Tools that open copies of a store under another profile's name set
   `LCM_ALLOW_SHARED_DATABASE=true`.
 - Fix: A saved content file notes whether the content was a list or an object, so background summaries read it in the same form as a turn does (#1409).
 - Changed: the real-host CI checks now also run on Hermes 1.0.5, and the pinned upstream main moved to a December 2026 commit. Hermes 1.0.3 stays the oldest supported Hermes.
@@ -47,7 +48,7 @@ A minor release on v0.32.1, cut from main on `release/v0.33.0`. It needs Hermes 
 - Fix: Speed up rollup builds and recent-memory lookups when they check many summaries for overlapping coverage.
 - Fix: Recall keeps semantic hits when the full-text worker pool is busy and reports the outcome of each full-text attempt in its timing log.
 - Fix: Park rollups when every summary route refuses the full input solely for size, without tripping the rollup circuit. Retry when the sources or the rollup's LCM-X summary settings change, or on an operator rebuild.
-- New: `/lcm map` shows what fills the model's context (Hermes' fixed load, the summaries, the recent messages kept as they are, the room left) and what the last threshold compaction did, with a short health scorecard; `/lcm map json` gives the same as JSON. It reads only what the engine already holds and writes nothing (#3662).
+- New: `/lcm map` shows the last real prompt against the compaction trigger and the room left before it, and what the last threshold compaction this engine recorded did (the summary prefix against its target and, when measured, Hermes' fixed load), with a short health scorecard; `/lcm map json` gives the same as JSON. It reads only what the engine already holds and changes nothing in the chats; on an engine that has not opened its store yet, it can create an empty one (#3671) (#3662).
 - New: Background rollup builds log model requests, estimated token usage, and elapsed time.
 - New: Set `LCM_ROLLUP_BUILDS_PER_TURN` to build rollups after completed turns with a per-session allowance. The setting is off by default.
 - New: Automatic rollup catch-up discovers closed days within `LCM_ROLLUP_LOOKBACK_DAYS` and builds eligible periods nearest first when `LCM_ROLLUP_BUILDS_PER_TURN` is above zero.

@@ -623,7 +623,9 @@ renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
 `LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses
 it stopped, and move every file whose name starts with the store's file name
 (its `-wal`, `-shm` and `.records` files among them), giving each the new name
-with the same ending (`a.db-wal` becomes `lcm.db-wal`), as
+with the same ending (`a.db-wal` becomes `lcm.db-wal`). Saved tool results stay in
+the `lcm-large-outputs` folder of the profile that opens the store, so a store moved
+into another profile's folder needs the old folder's results copied across too, as
 [While Hermes runs, leave the store's files alone](#while-hermes-runs-leave-the-stores-files-alone)
 describes.
 
@@ -635,7 +637,7 @@ raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
 Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 `LCM_DEFERRED_MAINTENANCE_ENABLED` adds one deprecation warning on the same
-channel when enabled; it will be removed in v0.33.0. Its behavior is unchanged until
+channel when enabled; it will be removed in a later release. Its behavior is unchanged until
 removal (#1246), and `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it
 is on. The cache-friendly condensation and transcript GC keys were removed in
 v0.30.0; they are parsed and ignored, with one logger warning per process when

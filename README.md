@@ -19,7 +19,7 @@ hermes config set context.engine lcm-x
 
 This installs the version the Hermes catalog currently pins, which can trail the [latest release](https://github.com/electricsheephq/lcm-x/releases/latest) by a few days (see [catalog payload](docs/operations/catalog-payload.md)).
 The default local setup needs no API key; optional cloud embeddings and Voyage reranking use configured provider keys (see [embeddings setup](docs/embeddings-setup.md)).
-The first line installs and enables the plugin; the second selects it as the context engine (both checked on a clean Hermes 0.23.0 home). Restart Hermes afterwards.
+The first line installs and enables the plugin; the second selects it as the context engine (both need Hermes 1.0.3 or newer). Restart Hermes afterwards.
 
 ### Activate it
 
