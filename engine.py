@@ -8295,7 +8295,8 @@ class LCMEngine(
         content = msg.get("content")
         if not isinstance(content, str):
             return None
-        pos = self._verified_lcm_summary_prefix(content, trial_lines)[0]
+        pos = (self._verified_lcm_summary_prefix(content, trial_lines)[0]
+               if trial_lines else self._verified_lcm_summary_prefix_end(content))
         if pos is None:
             return None
         for separator in ("\n\n---\n\n", "\n\n"):
@@ -13797,9 +13798,10 @@ class LCMEngine(
                 budget_head_ids=budget_head_ids,
                 discard_leading_assistant_witnesses=leading_msg is None and not result,
             )
+        trial_verification = {"trial_lines": trial_lines} if trial_lines else {}
         carried_tail, tail_selected = self._emit_summary_carrier(
             summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
-            source_id if tail_selected and tail_selected[0] is unwrapped else None, trial_lines=trial_lines,
+            source_id if tail_selected and tail_selected[0] is unwrapped else None, **trial_verification,
         )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
                                          proactive_msg, generated_context_row, tail_selected)

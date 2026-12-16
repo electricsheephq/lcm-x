@@ -4530,10 +4530,12 @@ class CompactionMixin:
                     or entry.kind not in {"summary", "objective"}):
                 return False
             spans.append(separator + entry.generated_span + separator)
-        legacy_coverage = any("\nCovers: " in span for span in spans)
+        load_coverage = getattr(self, "_load_legacy_coverage_line", None)
+        if load_coverage is not None and not any("\nCovers: " in span for span in spans):
+            load_coverage = None
         for node in self._summary_frontier_nodes():
-            if legacy_coverage:
-                self._load_legacy_coverage_line(node)
+            if load_coverage is not None:
+                node = load_coverage(node)
             if not any(separator + part + separator in span
                        for part in summary_part_renderings(node) for span in spans):
                 return False
