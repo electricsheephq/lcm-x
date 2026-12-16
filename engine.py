@@ -752,17 +752,21 @@ def _serialize_leaf_input(
     def read_preview(index):
         nonlocal unavailable
         msg, content, tool_id = pending[index]
-        if id(msg) not in saved_tool_payloads:
+        if id(msg) in saved_tool_payloads:
+            preview = saved_tool_payloads[id(msg)]
+        else:
             try:
-                saved_tool_payloads[id(msg)] = _read_leaf_payload(
+                preview = _read_leaf_payload(
                     content, config, hermes_home, kind="tool_result", tool_call_id=tool_id, session_id=session_id)
             except LeafPrepUnavailable:
-                saved_tool_payloads[id(msg)] = None
-        if (preview := saved_tool_payloads[id(msg)]) is None:
+                preview = None
+            # #1409: the turn keeps the placeholder for a saved list or object. The worker restores it whole.
+            if isinstance(preview, (list, dict)):
+                return ""
+            saved_tool_payloads[id(msg)] = preview
+        if preview is None:
             unavailable += 1
             return ""
-        # #1409: the reader returns saved tool text as its redacted preview. A saved list or object has no text preview,
-        # so the turn keeps its placeholder for it, as before; the worker restores it whole.
         return preview if isinstance(preview, str) else ""
 
     def render(values, label_ends=None):
