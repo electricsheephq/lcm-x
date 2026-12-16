@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import command, tokens
+from hermes_lcm import command, command_auth, tokens
 from hermes_lcm.command_router import route
 
 
@@ -32,6 +32,7 @@ def engine(monkeypatch):
             "summary_prefix_tokens_after": 78_000,
             "summary_prefix_target_tokens": 80_000,
             "budget_exhausted": False,
+            "post_drain_condensation_skipped": False,
             "depth_target_tokens": 165_000,
             "fixed_load_tokens": 150_000,
             "whole_prompt_tokens_after": 233_000,
@@ -62,6 +63,7 @@ def test_routes_and_extra_argument_help(engine):
 def test_depth_target_and_prefix_warnings(engine):
     rows = _rows(_output(engine))
     assert rows["depth_target_unreached"]["status"] == "warn"
+    assert rows["depth_target_unreached"]["number"] == 165_000
     assert "summary_prefix_target_reached" in rows["depth_target_unreached"]["detail"]
     assert rows["real_prompt_above_depth_target"]["status"] == "warn"
     assert rows["real_prompt_above_depth_target"]["number"] == 237_774
@@ -129,7 +131,7 @@ def test_partial_publication_failure_record_renders(engine):
     result = command.handle_lcm_command("map", engine)
     assert "publication_lock" in result
     assert "1.2 seconds" in result
-    assert "Returned list: unknown" in result
+    assert "Returned list: not measured" in result
     assert _rows(_output(engine))["summary_prefix_at_cap"]["status"] == "n/a"
 
 
@@ -190,3 +192,77 @@ def test_malformed_fields_are_unknown(engine):
     for row_id in ("depth_target_unreached", "real_prompt_above_depth_target",
                    "summary_prefix_at_cap", "depth_target_reachable", "headroom_to_trigger"):
         assert rows[row_id]["status"] == "n/a"
+
+
+@pytest.mark.parametrize("status", ["noop", "partial", "error", "running"])
+def test_unfinished_record_does_not_show_the_start_figure_as_the_returned_list(engine, status):
+    # compaction.py writes a running record whose tokens_after is the start figure (Hermes' own count when it
+    # gave one); no-op, partial-without-a-pass and error records spread it. Only a finished pass recounts the list.
+    engine._last_threshold_full_sweep = {
+        "status": status, "leaf_passes": 0, "condensation_passes": 0, "total_passes": 0, "duration_ms": 900,
+        "tokens_before": 237_774, "tokens_after": 237_774, "summary_prefix_tokens_before": 78_000,
+        "summary_prefix_tokens_after": 78_000, "summary_prefix_target_tokens": 80_000,
+        "stop_reason": "soft_target_reached", "budget_exhausted": False,
+    }
+    text = command.handle_lcm_command("map", engine)
+    assert "Prompt at start: 237,774 (Hermes' count when it gave one, else tiktoken)" in text
+    assert "Returned list: not measured" in text
+    assert "Other messages: not measured" in text
+    assert "237,774 tiktoken" not in text
+    output = _output(engine)
+    assert output["last_compaction"]["tokens_after"] == "not measured"
+    assert output["units"]["last_compaction"]["tokens_before"] == "host when given, else tiktoken"
+
+
+def test_running_record_leaves_the_depth_flag_unread(engine):
+    engine._last_threshold_full_sweep.update(status="running", stop_reason="")
+    engine._last_threshold_full_sweep.pop("post_drain_condensation_skipped")
+    assert _rows(_output(engine))["depth_target_unreached"]["status"] == "n/a"
+
+
+def test_cleared_trigger_reports_no_headroom(engine):
+    engine.threshold_tokens = 0
+    output = _output(engine)
+    assert output["prompt"]["headroom_to_trigger"] == "unknown"
+    assert _rows(output)["headroom_to_trigger"]["status"] == "n/a"
+
+
+def test_equal_boundaries_warn(engine):
+    engine.last_prompt_tokens = engine.threshold_tokens
+    engine._last_threshold_full_sweep.update(depth_target_tokens=230_000)
+    rows = _rows(_output(engine))
+    assert (rows["headroom_to_trigger"]["status"], rows["headroom_to_trigger"]["number"]) == ("warn", 0)
+    assert (rows["depth_target_reachable"]["status"], rows["depth_target_reachable"]["number"]) == ("warn", 230_000)
+
+
+def test_negative_other_messages_is_unknown(engine):
+    engine._last_threshold_full_sweep.update(tokens_after=70_000)
+    assert _output(engine)["last_compaction"]["other_message_tokens"] == "unknown"
+
+
+def test_json_with_extra_argument_is_help_with_the_store_suffix(engine):
+    engine._store = SimpleNamespace(db_path="/fake/map-store.sqlite")
+    result = command.handle_lcm_command("map json extra", engine, session_engine_resolved=False)
+    assert result.startswith("`/lcm map` accepts an optional `json` subcommand.")
+    assert result.endswith("\nstore: /fake/map-store.sqlite")
+
+
+@pytest.mark.parametrize("args", ["map", "map json", "MAP Json"])
+def test_another_session_needs_ownership(engine, args):
+    engine._session_id = "bound"
+    engine._conversation_id = ""
+    result = command.handle_lcm_command(args, engine, session_context_present=True, context_session_id="invoker")
+    assert result == command_auth.Decision.OWNERSHIP_UNPROVEN.value
+
+
+def test_private_text_in_fields_the_map_reads_never_shows(engine, monkeypatch):
+    sentinel = "PRIVATE SENTINEL"
+    monkeypatch.setattr(tokens, "token_counter_status", lambda: {
+        "counter": "tiktoken", "encoding": f"{sentinel} encoding", "state": "ready",
+    })
+    engine._last_threshold_full_sweep.update(stop_reason=f"the user wrote {sentinel}", status=f"{sentinel} status")
+    text = command.handle_lcm_command("map", engine)
+    raw_json = command.handle_lcm_command("map json", engine)
+    assert sentinel not in text and sentinel not in raw_json
+    assert "Stop reason: text not shown" in text
+    assert json.loads(raw_json)["last_compaction"]["stop_reason_hidden"] is True

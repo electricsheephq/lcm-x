@@ -16,6 +16,7 @@ _MESSAGE_COUNTS = (
     "summary_prefix_tokens_after", "summary_prefix_target_tokens",
 )
 _DEPTH_FIELDS = ("depth_target_tokens", "fixed_load_tokens", "whole_prompt_tokens_after")
+_NOT_MEASURED = "not measured"
 
 
 @dataclass(frozen=True)
@@ -67,20 +68,30 @@ def _collect_compaction(engine: Any) -> dict[str, Any] | None:
     }
     duration = _measure(sweep.get("duration_ms"))
     budget = sweep.get("budget_exhausted")
+    raw_reason = sweep.get("stop_reason")
+    # Only a finished pass recounts the returned list with LCM-X's counter: compaction.py's finished record alone
+    # carries post_drain_condensation_skipped. Running, no-op and early-error records carry the start figure
+    # forward, and that is Hermes' own count when Hermes gave one, so the map says "not measured" instead.
+    measured = "post_drain_condensation_skipped" in sweep
+    other = _difference(record.get("tokens_after"), record.get("summary_prefix_tokens_after")) if measured else None
     record.update(
         status=_code(sweep.get("status")),
-        stop_reason=_code(sweep.get("stop_reason")),
+        stop_reason=_code(raw_reason),
+        stop_reason_hidden=bool(isinstance(raw_reason, str) and raw_reason and _code(raw_reason) is None),
         duration_ms=duration,
         duration_seconds=round(duration / 1000, 1) if duration is not None else None,
-        other_message_tokens=_difference(record.get("tokens_after"), record.get("summary_prefix_tokens_after")),
+        other_message_tokens=(other if other is None or other >= 0 else None) if measured else _NOT_MEASURED,
         budget_exhausted=budget if type(budget) is bool else None,
     )
+    if not measured:
+        record["tokens_after"] = _NOT_MEASURED
     met = sweep.get("depth_target_met")
     optional_fields = (*_DEPTH_FIELDS, "depth_target_met", "depth_token_scale", "provider_prompt_tokens_next_request")
     if any(key in sweep for key in optional_fields):
         record.update({key: _count(sweep.get(key)) for key in _DEPTH_FIELDS})
         record.update(
-            depth_target_met=met if type(met) is bool else None,
+            # A record still marked running never reached its stop, so its flag says nothing yet.
+            depth_target_met=met if type(met) is bool and record.get("status") != "running" else None,
             depth_token_scale=_measure(sweep.get("depth_token_scale")),
             provider_prompt_tokens_next_request=_provider_prompt(engine, sweep),
         )
@@ -90,7 +101,9 @@ def _collect_compaction(engine: Any) -> dict[str, Any] | None:
 def collect_map(engine: Any) -> MapFacts:
     """Snapshot the diagnostic fields needed by either renderer."""
     prompt = {field: _count(getattr(engine, field, None)) for field in _PROMPT_FIELDS}
-    prompt.update(headroom_to_trigger=_difference(prompt.get("threshold_tokens"), prompt.get("last_prompt_tokens")))
+    threshold = prompt.get("threshold_tokens")
+    # A cleared context length sets the trigger to 0; there is no headroom to report then.
+    prompt.update(headroom_to_trigger=_difference(threshold, prompt.get("last_prompt_tokens")) if threshold else None)
     counter = tokens.token_counter_status()
     if not isinstance(counter, dict):
         counter = {}
@@ -127,7 +140,8 @@ def _scorecard(facts: MapFacts) -> list[dict]:
     char_estimate = counter == "char_estimate"
     return [
         _row("depth_target_unreached", not met if has_depth_flag else None,
-             int(met) if has_depth_flag else None, f"Recorded depth flag (1=met) at stop: {reason or 'unknown'}."),
+             target if has_depth_flag else None,
+             f"Depth target met at stop: {'yes' if met else 'no'}; stop reason: {reason or 'unknown'}.", "host"),
         _row("real_prompt_above_depth_target", provider > target if target and provider is not None else None,
              provider, "Next real host prompt compared with the depth target.", "host"),
         _row("summary_prefix_at_cap", reason == "summary_prefix_target_reached" if prefix_target and reason else None,
@@ -169,12 +183,12 @@ def render_map(facts: MapFacts) -> str:
         duration = sweep.get("duration_seconds")
         lines.extend([
             f"Status: {_known(sweep.get('status'))}",
-            f"Stop reason: {_known(sweep.get('stop_reason'))}",
+            f"Stop reason: {'text not shown' if sweep.get('stop_reason_hidden') else _known(sweep.get('stop_reason'))}",
             f"Passes: {_display(sweep.get('total_passes'))} total, "
             f"{_display(sweep.get('leaf_passes'))} leaf, {_display(sweep.get('condensation_passes'))} condensation",
             f"Duration: {f'{duration:.1f} seconds' if duration is not None else 'unknown'}",
             f"Budget exhausted: {_known(sweep.get('budget_exhausted'))}",
-            f"List before: {_display(sweep.get('tokens_before'), counter)}",
+            f"Prompt at start: {_display(sweep.get('tokens_before'))} (Hermes' count when it gave one, else {counter})",
             f"Returned list: {_display(sweep.get('tokens_after'), counter)}",
             f"Summary prefix: {_display(sweep.get('summary_prefix_tokens_after'), counter)} "
             f"(before {_display(sweep.get('summary_prefix_tokens_before'), counter)}, "
@@ -204,6 +218,7 @@ def render_map_json(facts: MapFacts) -> str:
     sweep = facts.last_compaction
     counter = facts.token_counter.get("counter") or "unknown"
     compaction_units = dict.fromkeys((*_MESSAGE_COUNTS, "other_message_tokens"), counter)
+    compaction_units.update(tokens_before=f"host when given, else {counter}")
     if sweep is not None and "depth_target_tokens" in sweep:
         compaction_units.update(dict.fromkeys(
             ("depth_target_tokens", "fixed_load_tokens", "provider_prompt_tokens_next_request"), "host",
