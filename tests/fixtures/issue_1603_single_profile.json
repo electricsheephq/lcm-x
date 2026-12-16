@@ -335,6 +335,7 @@
     "summary_circuit_breaker_rejection_threshold": 6,
     "summary_citation_dates": false,
     "summary_coverage_line": false,
+    "summary_coverage_line_legacy": false,
     "summary_fallback_models": [
       "fixture-a",
       "fixture-b"

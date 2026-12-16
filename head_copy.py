@@ -11,7 +11,9 @@ import sqlite3
 from functools import cache
 from types import SimpleNamespace
 
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, complete_summary_coverage, verify_summary_prefix
+from .summary_prefix import (
+    _LCM_SUMMARY_PART_HEADER_RE, complete_summary_coverage, load_legacy_coverage_line, verify_summary_prefix,
+)
 
 
 def _head_copy_shape_sql(prefix=""):
@@ -62,8 +64,9 @@ def _verify_marked_head_copy(conn, row) -> tuple[int, int | None, list[int]] | N
         node = conn.execute(
             "SELECT session_id, depth, summary, expand_hint FROM summary_nodes WHERE node_id=?", (node_id,)
         ).fetchone()
-        return SimpleNamespace(node_id=node_id, session_id=node[0], depth=node[1],
-                               summary=node[2], expand_hint=node[3] or "") if node else None
+        result = SimpleNamespace(node_id=node_id, session_id=node[0], depth=node[1],
+                                 summary=node[2], expand_hint=node[3] or "") if node else None
+        return load_legacy_coverage_line(conn, result) if "\nCovers: " in content else result
 
     @cache
     def predecessors():

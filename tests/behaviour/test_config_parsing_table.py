@@ -90,6 +90,7 @@ CONFIG_ROWS = (
     ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', False),
     ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', False),
     ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', False),
+    ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
     ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),

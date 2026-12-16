@@ -1134,6 +1134,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_prompt_version", "LCM_SUMMARY_PROMPT_VERSION", int),
     _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
     _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool),
+    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool),
     _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
@@ -1799,6 +1800,7 @@ class LCMConfig:
     summary_citation_dates: bool = False
     rollup_builds_per_turn: int = 0
     rollup_lookback_days: int = 90
+    summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:

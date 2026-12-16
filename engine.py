@@ -19,7 +19,7 @@ import time
 import uuid
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from functools import cached_property, lru_cache, wraps
@@ -103,9 +103,11 @@ from .summary_stamps import (
     citation_dates_enabled,
     leaf_input_label,
     leaf_policy_context,
+    legacy_coverage_line,
     origin_tags_enabled,
     quote_summary_label_lines as _quote_summary_label_lines,
     record_summary_dates,
+    strip_leading_coverage_lines,
     stamp_label,
     stamped_leaf_cost,
     summary_date_audit,
@@ -234,7 +236,8 @@ from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
 from .store_owner import StoreGuard, StoreOwnerRefused, opener_profile
 from .summary_prefix import (
-    _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, verify_summary_prefix,
+    _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, legacy_coverage_key, legacy_summary_digest,
+    load_legacy_coverage_line, read_legacy_coverage_entry, verify_summary_prefix,
 )
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
@@ -8254,7 +8257,15 @@ class LCMEngine(
         session_id = getattr(self, "_session_id", "")
         if dag is None or not session_id:
             return None, []
-        return self._verify_summary_prefix(content, dag.get_node, lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE)
+        return self._verify_summary_prefix(
+            content, self._summary_prefix_getter(content), lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
+        )
+
+    def _summary_prefix_getter(self, content):
+        get_node = self._dag.get_node
+        if "\nCovers: " not in content:
+            return get_node
+        return lambda node_id: load_legacy_coverage_line(self._store.connection, get_node(node_id))
 
     @staticmethod
     def _verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
@@ -12427,8 +12438,61 @@ class LCMEngine(
 
     def _rendered_summary_frontier_tokens(self, nodes: Optional[List[SummaryNode]] = None) -> int:
         """#977: the frontier as assembly renders it (headers, expand hints, separators, message framing)."""
-        parts = [_summary_part_text(node) for node in (self._summary_frontier_nodes() if nodes is None else nodes)]
+        parts = [self._render_summary_part(node) for node in (self._summary_frontier_nodes() if nodes is None else nodes)]
         return count_message_tokens({"role": "user", "content": "\n\n---\n\n".join(parts)}) if parts else 0
+
+    def _render_summary_part(self, node, *, persist=False):
+        if getattr(self._config, "summary_coverage_line_legacy", False):
+            node.legacy_coverage_line = self._legacy_summary_coverage(node, persist=persist)
+        elif getattr(node, "legacy_coverage_line", None):
+            return _summary_part_text(node, include_legacy=False)
+        return _summary_part_text(node)
+
+    def _legacy_summary_coverage(self, node, *, persist):
+        if (not node.source_ids or (node.summary.startswith("Covers: ")
+                                   and strip_leading_coverage_lines(node.summary) != node.summary)):
+            return None
+        store = self._store
+        zone = self._config.summary_time_zone
+        budget = getattr(self._thread_context, "foreground_budget", None)
+        failures = vars(budget).setdefault("legacy_coverage_failures", set()) if budget is not None else set()
+        if node.node_id in failures:
+            return None
+        try:
+            entry = read_legacy_coverage_entry(store.connection, node)
+            if entry is not None and entry["zone"] == zone:
+                return entry["line"]
+            deadline = time.monotonic() + 0.1  # Optional annotation gets a short budget even outside compress.
+            if budget is not None:
+                deadline = min(deadline, budget.step_deadline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("summary coverage lookup expired")
+            if str(store.db_path) == ":memory:":
+                line = legacy_coverage_line(store.connection, node, zone, deadline=deadline)
+            else:
+                uri = Path(store.db_path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - time.monotonic()))) as conn:
+                    conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                    line = legacy_coverage_line(conn, node, zone, deadline=deadline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("summary coverage lookup expired")
+            if line and persist:
+                conn = store.connection
+                if not store._write_lock.acquire(blocking=False):
+                    failures.add(node.node_id)
+                    return None
+                try:
+                    with _temporary_sqlite_busy_timeout([conn], 0), store.atomic():
+                        store.write_metadata_json([legacy_coverage_key(node.node_id)], json.dumps({
+                            "line": line, "zone": zone, "summary_sha256": legacy_summary_digest(node),
+                        }))
+                finally:
+                    store._write_lock.release()
+            return line or None
+        except (sqlite3.Error, TimeoutError, ValueError, TypeError) as exc:
+            failures.add(node.node_id)
+            warn_summary_annotation("legacy coverage line", exc)
+            return None
 
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
         return self._select_sweep_condensation_group(self._summary_frontier_nodes())
@@ -13097,7 +13161,7 @@ class LCMEngine(
                 if content is None:
                     content = row.get("content")
                 if row.get("role") in {"user", "assistant"} and has_head_copy_shape(content):
-                    end, node_ids = verify_summary_prefix(content, self._dag.get_node, owners.__contains__)
+                    end, node_ids = verify_summary_prefix(content, self._summary_prefix_getter(content), owners.__contains__)
                     visible_nodes.update(node_ids)
                     if (end == len(content)
                             and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))
@@ -13156,7 +13220,7 @@ class LCMEngine(
                     replacement.update(store_id=source_id, session_id=source["session_id"])
                 else:
                     prefix = (row["content"][:prefix_end] if missing == node_ids else
-                              "\n\n---\n\n".join(_summary_part_text(self._dag.get_node(node_id)) for node_id in missing))
+                              "\n\n---\n\n".join(self._render_existing_summary_part(node_id) for node_id in missing))
                     replacement["content"] = prefix if source_visible else f"{prefix}\n\n{source['content']}"
                 projected.append(replacement)
             if source_visible and addressed and source_id not in seen_sources:
@@ -13215,7 +13279,7 @@ class LCMEngine(
             else:
                 if owners is None:
                     owners = {self._session_id, *self._rotation_predecessor_session_ids(self._session_id)}
-                _, node_ids = verify_summary_prefix(content, self._dag.get_node, owners.__contains__)
+                _, node_ids = verify_summary_prefix(content, self._summary_prefix_getter(content), owners.__contains__)
             visible_nodes.update(node_ids)
 
         if sources:
@@ -13242,7 +13306,7 @@ class LCMEngine(
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
             if missing:
                 content = prefix if missing == node_ids else "\n\n---\n\n".join(
-                    _summary_part_text(self._dag.get_node(node_id)) for node_id in missing
+                    self._render_existing_summary_part(node_id) for node_id in missing
                 )
                 heads[prefix] = {"role": "user", "content": content}
                 available.update(missing)
@@ -13253,6 +13317,12 @@ class LCMEngine(
         anchor_count = self._leading_anchor_count(kept)
         kept[anchor_count:anchor_count] = restored
         return kept, restored
+
+    def _render_existing_summary_part(self, node_id):
+        node = self._dag.get_node(node_id)
+        if getattr(self._config, "summary_coverage_line_legacy", False):
+            load_legacy_coverage_line(self._store.connection, node)
+        return _summary_part_text(node)
 
     @staticmethod
     def _has_independent_api_content(row):
@@ -13609,7 +13679,7 @@ class LCMEngine(
                     if node.node_id in omitted:
                         continue
                     part_keys.append((group, node.node_id))
-                    summary_parts.append(_summary_part_text(node))
+                    summary_parts.append(self._render_summary_part(node, persist=persist))
 
         retained_generated_context_parts: list[str] = []
         summary_message: Optional[Dict[str, Any]] = None
@@ -14398,7 +14468,7 @@ class LCMEngine(
                     stub_over_cap_tool_results=True,
                 )
                 if any(
-                    (msg.get("content") or "") == content
+                    self._matches_overflow_summary_head(content, msg.get("content") or "")
                     for msg in (candidate[1:] if system_msg is not None else candidate)
                 ):
                     return candidate
@@ -14529,6 +14599,18 @@ class LCMEngine(
             })
             return self._sanitize_active_context_messages(fallback[:-1]) + [placeholder]
         return candidate
+
+    def _matches_overflow_summary_head(self, held, rendered):
+        if held == rendered:
+            return True
+        if "\nCovers: " not in held and "\nCovers: " not in rendered:
+            return False
+        held_end, held_ids = self._verified_lcm_summary_prefix(held)
+        end, node_ids = self._verified_lcm_summary_prefix(rendered)
+        if held_end != len(held) or end != len(rendered) or held_ids != node_ids:
+            return False
+        get_node = self._summary_prefix_getter(held + "\n" + rendered)
+        return any(getattr(get_node(node_id), "legacy_coverage_line", None) for node_id in node_ids)
 
     @staticmethod
     def _looks_like_active_summary_blob(content: str) -> bool:
