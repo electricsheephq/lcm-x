@@ -78,7 +78,7 @@ def set_time(arm, table, key, time_ms):
 def test_all_gates_pass_and_timeout_does_not_enter_percentiles(arms, capsys):
     lines = verdict(arms, capsys, 0)
     assert [line.split(" — ")[0] for line in lines if line.startswith("G")] == [
-        *(f"G{i} PASS" for i in range(1, 7)), "G7 not measured", "G8 not measured",
+        *(f"G{i} PASS" for i in range(1, 7)), "G7 not measured", "G8 not measured", "G9 PASS",
     ]
     assert all(line.endswith("candidate has no look-back code") for line in lines if "not measured" in line)
     assert any(line.startswith("on timeout cycle") and "1/1" in line for line in lines)
@@ -112,18 +112,18 @@ def test_g2_ignores_base_noise_and_has_no_one_ms_floor(arms, capsys):
 
 
 @pytest.mark.parametrize(("off", "on", "code", "faster_note"), [
-    (100, 102, 0, False), (100, 102.01, 1, False),
-    (100, 99, 0, False), (100, 98, 0, False), (100, 97.99, 0, True),
-    (105, 110, 0, False), (105, 110.01, 1, False),
-    (105, 100, 0, False), (105, 99.99, 0, True),
+    (100, 124.9, 0, False), (100, 125, 0, False), (100, 125.1, 1, False),
+    (100, 99, 0, False), (100, 75, 0, False), (100, 74.99, 0, True),
+    (140, 170, 0, False), (140, 180, 0, False), (140, 180.01, 1, False),
+    (140, 100, 0, False), (140, 99.99, 0, True),
 ])
-def test_g3_one_sided_off_spread_with_two_percent_floor(arms, capsys, off, on, code, faster_note):
+def test_g3_one_sided_allowance_with_25_ms_floor(arms, capsys, off, on, code, faster_note):
     set_time(arms["off-2"], "compactions", "compress_ms", off)
     set_time(arms["on"], "compactions", "compress_ms", on)
     lines = verdict(arms, capsys, code, gate=f"G3 {'FAIL' if code else 'PASS'}")
     g3 = next(line for line in lines if line.startswith("G3 "))
-    assert f"on p95 {on:.3f} ms, larger off p95 {off:.3f} ms, on minus off {on - off:+.3f} ms, noise " in g3
-    assert ("on is faster than the larger off by more than the noise bar" in g3) is faster_note
+    assert f"on p95 {on:.3f} ms, larger off p95 {off:.3f} ms, on minus off {on - off:+.3f} ms, allowance " in g3
+    assert ("on is faster than the larger off by more than the allowance" in g3) is faster_note
     if faster_note:
         assert "reported, not failed" in g3
         assert g3.endswith(
@@ -131,6 +131,58 @@ def test_g3_one_sided_off_spread_with_two_percent_floor(arms, capsys, off, on, c
             "off-1: 16 compactions, 72 model calls, 40 nodes published | "
             "off-2: 16 compactions, 88 model calls, 40 nodes published"
         )
+
+
+def test_g3_uses_base_noise(arms, capsys):
+    set_time(arms["base-1"], "compactions", "compress_ms", 60)
+    set_time(arms["on"], "compactions", "compress_ms", 130)
+    verdict(arms, capsys, 0, gate="G3 PASS")
+
+
+def test_g3_has_no_percentage_floor(arms, capsys):
+    for arm, time_ms in zip(ARMS, (4999, 5000, 4999, 5000, 5060), strict=True):
+        set_time(arms[arm], "compactions", "compress_ms", time_ms)
+    verdict(arms, capsys, 1, gate="G3 FAIL")
+
+
+@pytest.mark.parametrize("arm", ["base-1", "base-2", "off-1", "off-2", "on"])
+def test_g3_requires_all_arms_and_g9_requires_only_controls(arms, capsys, arm):
+    arms[arm].rows["compactions"].clear()
+    lines = verdict(arms, capsys, 3, gate="G3 VOID")
+    g9_status = "PASS" if arm == "on" else "VOID"
+    assert any(line.startswith(f"G9 {g9_status} — ") for line in lines)
+
+
+@pytest.mark.parametrize(("off", "code", "label"), [
+    ((124.9, 124.9), 0, "PASS"), ((125, 125), 0, "PASS"), ((125, 125.1), 1, "FAIL"),
+])
+def test_g9_compares_larger_off_with_larger_base(arms, capsys, off, code, label):
+    for arm, time_ms in zip(read.CONTROLS, (99, 100, *off), strict=True):
+        set_time(arms[arm], "compactions", "compress_ms", time_ms)
+    verdict(arms, capsys, code, gate=f"G9 {label}")
+
+
+@pytest.mark.parametrize("controls", [(60, 100, 129, 130), (99, 100, 90, 130)])
+def test_g9_uses_larger_control_noise(arms, capsys, controls):
+    for arm, time_ms in zip(read.CONTROLS, controls, strict=True):
+        set_time(arms[arm], "compactions", "compress_ms", time_ms)
+    lines = verdict(arms, capsys, 0, gate="G9 PASS")
+    assert any(line.startswith("G9 PASS — ") and "allowance 40.000 ms" in line for line in lines)
+
+
+@pytest.mark.parametrize("margin", [-5.1, -5, -4.9, -1.1, -1, -0.9, 0, 0.9, 1, 1.1, 4.9, 5, 5.1])
+def test_gate_margins_and_strict_note_boundary(arms, capsys, margin):
+    for name in read.OFF:
+        set_time(arms[name], "turns", "hook_ms", 11 - margin)
+        set_time(arms[name], "compactions", "compress_ms", 125 - margin)
+    set_time(arms["on"], "compactions", "compress_ms", 150 - 2 * margin)
+    lines = verdict(arms, capsys, 1 if margin < 0 else 0)
+    status = "FAIL" if margin < 0 else "PASS"
+    for name, limit in (("G1", 1), ("G3", 5), ("G9", 5)):
+        line = next(line for line in lines if line.startswith(f"{name} "))
+        assert line.startswith(f"{name} {status} — ")
+        note = f" (within {limit} ms of its bar)" if abs(margin) < limit else ""
+        assert line.endswith(f"margin {margin:+.3f} ms{note}")
 
 
 def test_report_sums_compaction_work_in_regular_cycles_for_every_arm(arms, capsys):
@@ -239,6 +291,34 @@ def test_fail_outranks_void_only_with_valid_comparison_arms(arms, capsys, void_a
     assert any(line.startswith(f"{bad_gate} VOID") for line in lines)
 
 
+@pytest.mark.parametrize(("base_arm", "child_update", "code", "g6_status"), [
+    ("base-1", {"traceback": True}, 3, "VOID"),
+    ("base-1", {}, 1, "PASS"),
+    ("base-2", {"load_1m": 2.01}, 3, "VOID"),
+])
+def test_g3_fail_outranks_void_only_with_valid_arms(arms, capsys, base_arm, child_update, code, g6_status):
+    set_time(arms["on"], "compactions", "compress_ms", 130)
+    arms[base_arm].meta["children"][0].update(child_update)
+    lines = verdict(arms, capsys, code, gate="G3 FAIL")
+    assert any(line.startswith(f"G6 {g6_status} — ") for line in lines)
+
+
+@pytest.mark.parametrize("bad_gate", ["G5", "G6"])
+@pytest.mark.parametrize(("void_arm", "code"), [("base-1", 3), ("off-1", 3), ("on", 1)])
+def test_g9_fail_outranks_void_only_with_valid_controls(arms, capsys, bad_gate, void_arm, code):
+    for name in read.OFF:
+        set_time(arms[name], "compactions", "compress_ms", 130)
+    if bad_gate == "G5":
+        if void_arm == "on":
+            arms["on"].rows["builds"].pop()
+        else:
+            arms[void_arm].rows["builds"] = arms["on"].rows["builds"][:1]
+    else:
+        arms[void_arm].meta["children"][0]["traceback"] = True
+    lines = verdict(arms, capsys, code, gate="G9 FAIL")
+    assert any(line.startswith(f"{bad_gate} VOID — ") for line in lines)
+
+
 @pytest.mark.parametrize("gate_fails", [False, True])
 def test_uncapped_timeout_cycle_only_voids_without_a_valid_fail(arms, capsys, gate_fails):
     arms["on"].limited["builds"][0]["calls"][0]["timed_out"] = False
@@ -286,12 +366,14 @@ def test_reader_voids_an_arm_with_invalid_metadata_or_rows(arms, tmp_path, capsy
     assert "FAIL" not in output
 
 
-def test_report_includes_overlap_and_off_minus_base_compaction_p95_without_a_gate(arms, capsys):
+def test_report_includes_overlap_and_reports_off_minus_base_compaction_p95_in_g9(arms, capsys):
     for name, value in zip(read.CONTROLS, (70, 90, 99, 100), strict=True):
         set_time(arms[name], "compactions", "compress_ms", value)
     lines = verdict(arms, capsys, 0)
     assert any(line.startswith("on commit") and line.endswith("80 turns and 4 compactions") for line in lines)
-    assert "Larger off minus larger base compaction p95 — +10.000 ms, larger base/off noise 20.000 ms" in lines
+    assert any(line.startswith("G9 PASS — ") and "off minus base +10.000 ms, allowance 25.000 ms" in line
+               for line in lines)
+    assert not any(line.startswith("Larger off minus larger base compaction p95") for line in lines)
 
 
 @pytest.mark.parametrize(("hash_value", "reason"), [
@@ -361,7 +443,9 @@ def lookback_arms(arms):
 
 def test_lookback_gates_use_their_own_passes(lookback_arms, capsys):
     lines = verdict(lookback_arms, capsys, 0, gate="G7 PASS")
-    assert any(line.startswith("G8 PASS — ") for line in lines)
+    assert [line.split(" — ")[0] for line in lines if line.startswith("G")] == [
+        f"G{i} PASS" for i in range(1, 10)
+    ]
 
 
 @pytest.mark.parametrize("expected_days", [30, 60.0, None])

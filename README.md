@@ -266,6 +266,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 ### Prerequisites
 
 - Hermes Agent 1.0.3 or later (`requires_hermes` in `plugin.yaml`); on an older Hermes, stay on LCM-X v0.32.x
+- Not supported: Hermes' `codex_app_server` API mode. Use another API mode with LCM-X ([#3653](https://github.com/electricsheephq/lcm-x/issues/3653))
 - Python 3.11+
 - No required third-party runtime dependencies
 
