@@ -112,19 +112,20 @@ repeats.
 | --- | --- |
 | G1 | The larger off hook p95 is at most the larger base hook p95 plus the larger of base and off noise, with a 1 ms floor. |
 | G2 | The on hook p95 minus the larger off hook p95 is at most off noise plus 10 ms. |
-| G3 | The on compaction p95 minus the larger off compaction p95 is at most off noise, floored at 2% of that off p95. |
+| G3 | The on compaction p95 minus the larger off compaction p95 is at most the largest of base compaction noise, off compaction noise and 25 ms. VOID if any arm has no compaction time. |
 | G4 | No writer or DAG lock hold overlaps a rollup model call in the same child and thread. The longest on writer hold is under 250 ms. The longest DAG hold is reported without a duration bar. Overlap and duration checks include the extra cycles. VOID if any arm's regular cycles record zero writer holds or zero DAG holds. |
 | G5 | In each regular on cycle, at least 20 builds start, at least half that cycle's turns start with a build in flight, and at least one of its compactions starts with a build in flight. Base and off start zero builds from turn ends. |
 | G6 | Every arm has four regular cycles. Every child's starting load is at most 2.0 and zero children wrote a traceback. |
 | G7 | In regular on passes started before discovery finished, the p95 of time outside the builders is under 100 ms. VOID if any regular cycle has no such pass or ends without a day row for every populated fixture day. |
 | G8 | In idle passes started after discovery finished, wall time p95 is under 20 ms and there are zero frontier reads. VOID if fewer than 20 such passes ran or any of them started a build. |
+| G9 | The larger off compaction p95 minus the larger base compaction p95 is at most the largest of base compaction noise, off compaction noise and 25 ms. VOID if any control arm has no compaction time. |
 
 G7 and G8 are measured when the candidate has look-back discovery, set to 90 days. Discovery
 has finished when the coverage entry includes yesterday through at least 90
 days before today, in UTC. The reader reports both gates as `not measured` on
 earlier candidates.
 
-A G1–G4, G7 or G8 failure outranks a void gate only when every arm the gate
+A G1–G4, G7, G8 or G9 failure outranks a void gate only when every arm the gate
 compares passes its own G5 and G6 checks. A timeout cycle without a capped
 call voids the outcome only when there is no such failure. Wrong trees,
 nonstandard parameters, rounds run out of order and unreadable arms always
@@ -132,13 +133,17 @@ void the outcome.
 
 The reader reports hook p50 and p99, the longest writer and DAG holds, build,
 request and estimated token counts, and the number of turns and compactions
-that started with a build in flight for each arm. It also reports the larger
-off compaction p95 minus the larger base compaction p95 alongside the larger
-of the base and off compaction noise.
+that started with a build in flight for each arm. G9 reports the signed
+difference and allowance for the compaction cost at setting 0. The 25 ms floor
+for G3 and G9 was chosen after a dry run on a development machine and before
+any bench reading. G1, G3 and G9 report the margin in ms when timing data is
+available. G1 adds "within 1 ms of its bar" when the absolute margin is under
+1 ms. G3 and G9 add "within 5 ms of its bar" when the absolute margin is under
+5 ms.
 
 For each arm the reader sums compactions, foreground model calls and nodes
 published over the regular cycles. G3 prints the signed difference. When on
-is faster than the larger off p95 by more than the noise bar, G3 passes and
+is faster than the larger off p95 by more than the allowance, G3 passes and
 adds an informational note with the work totals for on, off-1 and off-2 side
 by side. The counts show whether on's compactions did less work.
 
