@@ -1063,23 +1063,37 @@ deletions of rollup rows with no sources, and re-parks use no slot. With no
 allowance, a pass can still drain invalidations, reclaim expired leases and
 seed rows. The per-pass build limit, time budget and spend guard still apply.
 
-At turn end, LCM-X uses the last prompt size the engine recorded.
-With a positive compaction threshold, LCM-X withdraws the allowance and
-skips the background pass request when that size reaches the threshold. A
-threshold of zero or less leaves the allowance available.
+At the end of each completed turn, LCM-X compares the prompt size it last
+recorded with the compaction threshold. With a positive threshold, it
+withdraws the allowance and skips the background pass request when the
+recorded size is at or over the threshold. A threshold of zero or less leaves
+the allowance available. An interrupted turn skips this step and leaves the
+allowance as it was.
 
-The reported size excludes the turn's final answer and the next user message.
+The recorded size changes in these ways:
+
+- A response that Hermes reports with usage for the session's own
+  conversation sets it to that response's prompt size.
+- After a compaction Hermes clears it, and the pause cannot start again
+  until a response with usage is reported.
+- A response without usage never raises it. Hermes skips the usage report
+  for such a response unless a compaction verdict is pending; in that one
+  case the report sets the size to zero.
+- A session or conversation change sets it to zero. A model switch leaves
+  it as it was.
+
+So a provider that never reports usage does not start the pause. The
+exception is a switch from a model whose provider did report: the old size
+stays until the next compaction or session change.
+
+The recorded size excludes the turn's final answer and the next user message.
 If their addition brings the prompt to the threshold, the pause misses that
 crossing and a rollup model call can run alongside compaction. The per-turn
-allowance still applies. Every response the host reports updates the recorded
-prompt size. A response reported without a prompt size sets it to zero. If the
-provider never reports a prompt size, or the turn's last reported response has
-none, the pause does not start and the turn's allowance is granted.
-Hermes reports a response that carries no usage only when it is the first
-response reported since a compaction. Any other response without usage is
-not reported, and the recorded size stays as it was.
-A session whose turns keep ending with a reported prompt size at or over the
-threshold stays paused and builds no rollups in this mode.
+allowance still applies.
+
+A session whose turns keep ending with a recorded size at or over the
+threshold stays paused, and no automatic rollup build starts in this mode.
+An operator's rebuild still runs.
 
 An admitted build that has yet to call the summarizer defers. A model call
 already running finishes, and a pass still makes short store transactions for
