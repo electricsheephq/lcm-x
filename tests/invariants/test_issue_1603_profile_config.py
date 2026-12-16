@@ -362,6 +362,7 @@ def test_environment_read_inventory():
             "GIT_OPTIONAL_LOCKS=0 subprocess for the git status probe: the process environment is passed through "
             "to git, not profile configuration (#2884)",
         ("__init__.py", "_engine_took_slot"): "HERMES_HOME: process launch identity for inactive-record ownership, not profile configuration",
+        ("cloud_restore.py", "_hermes_home"): "HERMES_HOME: scalar restore destination guard, not profile configuration (isolated from config.py by test_A4_isolation)",
         ("adapters/claude-code/bin/lcmx_hook.py", "main"):
             "Claude Code plugin hook: the harness's own variables (capture switch, config dir, plugin paths), "
             "never Hermes profile configuration",
@@ -430,7 +431,7 @@ def test_environment_read_inventory():
             if key == ("embedding_provider.py", "__init__"):
                 call = parents.get(parents.get(node))
                 assert isinstance(call, ast.Call) and ast.literal_eval(call.args[0]) == "FASTEMBED_CACHE_PATH"
-            if key == ("__init__.py", "_engine_took_slot"):
+            if key in {("__init__.py", "_engine_took_slot"), ("cloud_restore.py", "_hermes_home")}:
                 call = parents.get(parents.get(node))
                 assert isinstance(call, ast.Call) and ast.literal_eval(call.args[0]) == "HERMES_HOME"
     assert not failures, "\n".join(failures)

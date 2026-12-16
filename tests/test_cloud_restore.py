@@ -322,6 +322,16 @@ def test_A4_isolation(fixture, tmp_path):
     assert (tmp_path / 'restored/lcm.db').read_bytes() == checked(fixture).read_bytes()
     assert (tmp_path / 'restored/manifest.json').read_bytes() == head_path(fixture, 1).read_bytes()
     assert fingerprint(fixture[0]) == before
+    custom_home = tmp_path / 'custom-host-home'
+    custom_home.mkdir()
+    isolated_env = {k: v for k, v in env.items() if k != 'HERMES_HOME'}
+    refused = subprocess.run([sys.executable, '-I', '-S', '-B', str(ROOT / 'scripts/lcm_x_cloud.py'),
+                              'restore', '--copy-id', COPY, '--bucket-dir', str(fixture[1].inner.root),
+                              '--prefix', 'copies', '--generation', '1',
+                              '--hermes-home', str(custom_home), '--to', str(custom_home / 'restored')],
+                             capture_output=True, text=True, env=isolated_env, timeout=90)
+    assert refused.returncode == 2, refused.stderr + refused.stdout
+    assert json.loads(refused.stdout)['code'] == 'restore_target_is_home'
 
 
 @pytest.mark.parametrize('force_copy', [False, True])

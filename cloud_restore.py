@@ -1,6 +1,7 @@
 """Rebuild and verify hosted capture generations in fresh folders."""
 from contextlib import closing, contextmanager
 import fcntl
+import importlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,6 @@ import tempfile
 import unicodedata
 
 from . import cloud_copy, cloud_delta
-from .config import resolve_hermes_home
 
 OWNER_FILE = 'capture-owner.json'
 HERMES_MARKERS = ('config.yaml', 'state.db')
@@ -49,7 +49,7 @@ def _object_path(root, key=''):
     return path
 
 
-def materialize(manifest, stored_bytes, fetch, folder, *, held=None, objects_dir=None, _fd=None):
+def materialize(manifest, stored_bytes, fetch, folder, *, held=None, objects_dir=None, _fd=None, hermes_home=None):
     """Build privately, then install and roll back only entries created under the claim.
 
     held is reserved for refresh's private patch input. Part A rebuilds in full.
@@ -57,7 +57,7 @@ def materialize(manifest, stored_bytes, fetch, folder, *, held=None, objects_dir
     folder = Path(folder)
     if _fd is None:
         with _claim(folder) as fd:
-            return materialize(manifest, stored_bytes, fetch, folder, held=held, objects_dir=objects_dir, _fd=fd)
+            return materialize(manifest, stored_bytes, fetch, folder, held=held, objects_dir=objects_dir, _fd=fd, hermes_home=hermes_home)
     saved, directories, owned, payload_fd = [], set(), [], None
     database = manifest['database']
     refs = {r['key']: r for r in database['base']['parts']}
@@ -66,7 +66,7 @@ def materialize(manifest, stored_bytes, fetch, folder, *, held=None, objects_dir
     def checked_fetch(key):
         data = cloud_delta._fetch(refs[key], fetch)
         if objects_dir is not None:
-            path = _safe_path(_object_path(objects_dir, key))
+            path = _safe_path(_object_path(objects_dir, key), hermes_home=hermes_home)
             if _within(path, folder) or _within(folder, path):
                 raise cloud_copy.Refused('restore_objects_overlap')
             if not path.parent.exists():
@@ -132,9 +132,19 @@ def _within(path, parent):
     return normalized[0].is_relative_to(normalized[1])
 
 
-def _safe_path(path, *, cache=False):
+def _hermes_home(hermes_home=None):
+    if hermes_home is not None:
+        return Path(hermes_home).expanduser().resolve()
+    try:
+        get_hermes_home = importlib.import_module('hermes_cli.config').get_hermes_home
+        return Path(get_hermes_home()).expanduser().resolve()
+    except Exception:
+        return Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
+
+
+def _safe_path(path, *, cache=False, hermes_home=None):
     path = Path(path).resolve()
-    hermes = resolve_hermes_home().resolve()
+    hermes = _hermes_home(hermes_home)
     if _within(path, hermes) or (cache and _within(hermes, path)) or any(
             (parent / name).exists() for parent in (path, *path.parents)
             for name in (OWNER_FILE, *HERMES_MARKERS)):
@@ -144,8 +154,8 @@ def _safe_path(path, *, cache=False):
     return path
 
 
-def _target(to):
-    to = _safe_path(to)
+def _target(to, *, hermes_home=None):
+    to = _safe_path(to, hermes_home=hermes_home)
     if to.exists() and not to.is_dir():
         raise cloud_copy.Refused('restore_target_not_empty')
     to.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -202,23 +212,23 @@ def _reader(to, manifest, message, reader_argv):
 
 
 def restore(transport, prefix, copy_id, generation, to, *, origin=None, owner_file=None,
-            transcripts=(), objects_dir=None, reader_argv=None):
+            transcripts=(), objects_dir=None, reader_argv=None, hermes_home=None):
     """Restore a named generation; four ordered checks retain a failed copy."""
     to = Path(to).resolve()
     if objects_dir is not None:
-        objects_dir = _safe_path(_object_path(objects_dir), cache=True)
+        objects_dir = _safe_path(_object_path(objects_dir), cache=True, hermes_home=hermes_home)
         if _within(objects_dir, to) or _within(to, objects_dir):
             raise cloud_copy.Refused('restore_objects_overlap')
-    to = _target(to)
+    to = _target(to, hermes_home=hermes_home)
     with _claim(to) as fd:
-        return _restore(transport, prefix, copy_id, generation, to, origin, owner_file, transcripts, objects_dir, reader_argv, fd)
+        return _restore(transport, prefix, copy_id, generation, to, origin, owner_file, transcripts, objects_dir, reader_argv, fd, hermes_home=hermes_home)
 
 
-def _restore(transport, prefix, copy_id, generation, to, origin, owner_file, transcripts, objects_dir, reader_argv, fd):
+def _restore(transport, prefix, copy_id, generation, to, origin, owner_file, transcripts, objects_dir, reader_argv, fd, *, hermes_home=None):
     manifest, stored = cloud_copy._head(transport, prefix, copy_id, generation=generation)
     try:
         materialize(manifest, stored, lambda key: transport.get(prefix + '/' + key), to,
-                    objects_dir=objects_dir, _fd=fd)
+                    objects_dir=objects_dir, _fd=fd, hermes_home=hermes_home)
     except cloud_copy.Refused as error:
         if 'key' in error.detail:
             error.detail['key'] = prefix + '/' + error.detail['key']

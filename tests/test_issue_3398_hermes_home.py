@@ -102,3 +102,9 @@ def test_cloud_restore_safe_path_uses_host_home(monkeypatch, tmp_path):
     with pytest.raises(cloud_copy.Refused) as exc_cache:
         cloud_restore._safe_path(tmp_path, cache=True)
     assert exc_cache.value.args[0] == "restore_target_is_home"
+
+    custom_home = tmp_path / "ExplicitHostHome"
+    custom_home.mkdir()
+    with pytest.raises(cloud_copy.Refused) as exc_explicit:
+        cloud_restore._safe_path(custom_home / "restore", hermes_home=custom_home)
+    assert exc_explicit.value.args[0] == "restore_target_is_home"

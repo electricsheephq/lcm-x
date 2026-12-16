@@ -30,7 +30,7 @@ def main(argv=None):
     sub = commands.add_parser('restore')
     for name in ('copy-id', 'bucket-dir', 'prefix', 'generation', 'to'):
         sub.add_argument('--' + name, required=True, type=int if name == 'generation' else str)
-    for name in ('origin', 'owner-file', 'objects-dir'):
+    for name in ('origin', 'owner-file', 'objects-dir', 'hermes-home'):
         sub.add_argument('--' + name, type=Path)
     sub.add_argument('--transcript', action='append', default=[])
     args = parser.parse_args(argv)
@@ -63,7 +63,7 @@ def main(argv=None):
         if args.command == 'restore':
             result = cloud_restore.restore(transport, prefix, args.copy_id, args.generation, args.to,
                 origin=args.origin, owner_file=args.owner_file, transcripts=args.transcript,
-                objects_dir=args.objects_dir, reader_argv=None)
+                objects_dir=args.objects_dir, reader_argv=None, hermes_home=args.hermes_home)
         else:
             hooks = cloud_guard.install(args.home, args.copy_id, transport, prefix, uploader=cloud_copy) if args.command == 'publish' else {}
             manifest = cloud_copy.publish(args.home, args.copy_id, transport, prefix,
