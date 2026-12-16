@@ -1,0 +1,192 @@
+"""Exercise the memory-only prompt map with fake engines."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_lcm import command, tokens
+from hermes_lcm.command_router import route
+
+
+@pytest.fixture
+def engine(monkeypatch):
+    monkeypatch.setattr(tokens, "token_counter_status", lambda: {
+        "counter": "tiktoken", "encoding": "cl100k_base", "state": "ready",
+    })
+    return SimpleNamespace(
+        context_length=400_000,
+        threshold_tokens=240_000,
+        last_prompt_tokens=237_774,
+        compression_count=2,
+        _last_threshold_full_sweep={
+            "status": "completed",
+            "stop_reason": "summary_prefix_target_reached",
+            "total_passes": 3,
+            "leaf_passes": 2,
+            "condensation_passes": 1,
+            "duration_ms": 1250,
+            "tokens_before": 170_000,
+            "tokens_after": 83_000,
+            "summary_prefix_tokens_before": 72_000,
+            "summary_prefix_tokens_after": 78_000,
+            "summary_prefix_target_tokens": 80_000,
+            "budget_exhausted": False,
+            "depth_target_tokens": 165_000,
+            "fixed_load_tokens": 150_000,
+            "whole_prompt_tokens_after": 233_000,
+            "depth_target_met": False,
+            "depth_token_scale": 1.0,
+            "provider_prompt_tokens_next_request": 237_774,
+        },
+    )
+
+
+def _output(engine):
+    return json.loads(command.handle_lcm_command("map json", engine))
+
+
+def _rows(output):
+    return {row["id"]: row for row in output["scorecard"]}
+
+
+def test_routes_and_extra_argument_help(engine):
+    handlers = vars(command)
+    assert "Prompt" in route("map", [], engine, handlers)
+    assert "prompt" in json.loads(route("MAP", ["json"], engine, handlers))
+    result = route("map", ["extra"], engine, handlers)
+    assert result.startswith("`/lcm map` accepts an optional `json` subcommand.")
+    assert "/lcm map json for JSON" in result
+
+
+def test_depth_target_and_prefix_warnings(engine):
+    rows = _rows(_output(engine))
+    assert rows["depth_target_unreached"]["status"] == "warn"
+    assert "summary_prefix_target_reached" in rows["depth_target_unreached"]["detail"]
+    assert rows["real_prompt_above_depth_target"]["status"] == "warn"
+    assert rows["real_prompt_above_depth_target"]["number"] == 237_774
+    assert rows["summary_prefix_at_cap"]["status"] == "warn"
+    assert rows["headroom_to_trigger"]["status"] == "pass"
+    assert rows["headroom_to_trigger"]["number"] == 2226
+
+
+def test_met_depth_target_uses_the_recorded_flag(engine):
+    engine._last_threshold_full_sweep.update(
+        depth_target_met=True, stop_reason="depth_target_reached",
+        provider_prompt_tokens_next_request=150_000,
+    )
+    rows = _rows(_output(engine))
+    assert rows["depth_target_unreached"]["status"] == "pass"
+    assert rows["real_prompt_above_depth_target"]["status"] == "pass"
+    assert rows["summary_prefix_at_cap"]["status"] == "pass"
+
+
+@pytest.mark.parametrize("sweep", [{}, {"status": "never_run", "total_passes": 0}])
+def test_no_compaction_recorded(engine, sweep):
+    engine._last_threshold_full_sweep = sweep
+    engine.last_prompt_tokens = 0
+    result = command.handle_lcm_command("map", engine)
+    assert "no compaction recorded since start" in result
+    assert "Prompt" in result
+    rows = _rows(_output(engine))
+    assert {row_id for row_id, row in rows.items() if row["status"] == "n/a"} == {
+        "depth_target_unreached", "real_prompt_above_depth_target",
+        "summary_prefix_at_cap", "depth_target_reachable", "headroom_to_trigger",
+    }
+
+
+@pytest.mark.parametrize("provider_field, is_pending, expected", [
+    ({}, False, "unavailable"),
+    ({"provider_prompt_tokens_next_request": None}, False, "unavailable"),
+    ({"provider_prompt_tokens_next_request": None}, True, "pending"),
+])
+def test_next_request_prompt_unobserved(engine, provider_field, is_pending, expected):
+    sweep = engine._last_threshold_full_sweep
+    sweep.pop("provider_prompt_tokens_next_request")
+    sweep.update(provider_field)
+    engine._pending_after_pass_prompt = (sweep if is_pending else {}, 233_000, 165_000)
+    output = _output(engine)
+    assert output["last_compaction"]["provider_prompt_tokens_next_request"] == expected
+    assert _rows(output)["real_prompt_above_depth_target"]["status"] == "n/a"
+    assert expected in command.handle_lcm_command("map", engine)
+
+
+def test_char_estimate_counter_is_reported_as_warning(engine, monkeypatch):
+    monkeypatch.setattr(tokens, "token_counter_status", lambda: {
+        "counter": "char_estimate", "encoding": "", "state": "unavailable",
+    })
+    row = _rows(_output(engine))["token_counter"]
+    assert row["status"] == "warn"
+    assert "characters / 4" in row["detail"]
+    assert "83,000 char_estimate" in command.handle_lcm_command("map", engine)
+
+
+def test_partial_publication_failure_record_renders(engine):
+    engine._last_threshold_full_sweep = dict(
+        status="error", stop_reason="publication_lock", total_passes=3,
+        leaf_passes=2, condensation_passes=1, duration_ms=1250,
+    )
+    result = command.handle_lcm_command("map", engine)
+    assert "publication_lock" in result
+    assert "1.2 seconds" in result
+    assert "Returned list: unknown" in result
+    assert _rows(_output(engine))["summary_prefix_at_cap"]["status"] == "n/a"
+
+
+def test_unresolved_engine_json_omits_store_suffix(engine):
+    engine._store = SimpleNamespace(db_path="/fake/map-store.sqlite")
+    kwargs = {"session_engine_resolved": False}
+    result = command.handle_lcm_command("MAP jSoN", engine, **kwargs)
+    assert "prompt" in json.loads(result)
+    assert "store:" not in result
+    assert engine._store.db_path not in result
+    assert command.handle_lcm_command("map", engine, **kwargs).endswith(
+        "\nstore: /fake/map-store.sqlite"
+    )
+
+
+@pytest.mark.parametrize("target, expected", [(165_000, "warn"), (330_000, "pass")])
+def test_depth_target_reachable_includes_peak_host_remainder(engine, target, expected):
+    engine._last_threshold_full_sweep.update(depth_target_tokens=target)
+    row = _rows(_output(engine))["depth_target_reachable"]
+    assert row["status"] == expected
+    assert row["number"] == 230_000
+    assert "mixed units" in row["detail"]
+    assert "peak host remainder" in row["detail"]
+
+
+def test_json_is_sorted_and_reports_only_map_facts(engine):
+    sentinel = "PRIVATE MESSAGE SENTINEL"
+    engine.messages = [{"role": "user", "content": sentinel}]
+    text = command.handle_lcm_command("map", engine)
+    raw_json = command.handle_lcm_command("map json", engine)
+    output = json.loads(raw_json)
+    assert raw_json == json.dumps(output, sort_keys=True)
+    assert sentinel not in text
+    assert sentinel not in raw_json
+    assert output["prompt"] == {
+        "context_length": 400_000, "threshold_tokens": 240_000,
+        "last_prompt_tokens": 237_774, "headroom_to_trigger": 2226,
+    }
+    assert output["last_compaction"]["other_message_tokens"] == 5000
+    assert output["last_compaction"]["whole_prompt_tokens_after"] == 233_000
+    assert "233,000" in text and "estimate" in text
+    assert "150,000 host" in text and "peak host remainder" in text
+
+
+def test_malformed_fields_are_unknown(engine):
+    engine.last_prompt_tokens = True
+    del engine.threshold_tokens
+    engine._last_threshold_full_sweep.update(
+        stop_reason="/fake/path", duration_ms=float("inf"), depth_target_met="false",
+        provider_prompt_tokens_next_request="237774", fixed_load_tokens=[],
+    )
+    output = _output(engine)
+    assert output["prompt"]["headroom_to_trigger"] == "unknown"
+    compaction = output["last_compaction"]
+    assert compaction["duration_seconds"] == compaction["stop_reason"] == "unknown"
+    assert compaction["provider_prompt_tokens_next_request"] == "unknown"
+    rows = _rows(output)
+    for row_id in ("depth_target_unreached", "real_prompt_above_depth_target",
+                   "summary_prefix_at_cap", "depth_target_reachable", "headroom_to_trigger"):
+        assert rows[row_id]["status"] == "n/a"
