@@ -37,6 +37,7 @@ def load_source_lineage(
     root_node_ids: Sequence[int],
     *,
     limit: int,
+    page_size: int | None = None,
 ) -> dict[int, tuple[int, ...]]:
     """Load lineage without leaking the TEMP-staging transaction to callers."""
     with _sqlite_savepoint(connection):
@@ -44,6 +45,7 @@ def load_source_lineage(
             connection,
             root_node_ids,
             limit=limit,
+            page_size=page_size,
         )
 
 
@@ -52,6 +54,7 @@ def _load_source_lineage_staged(
     root_node_ids: Sequence[int],
     *,
     limit: int,
+    page_size: int | None = None,
 ) -> dict[int, tuple[int, ...]]:
     """Load a bounded transitive node-source graph for candidate roots.
 
@@ -65,6 +68,8 @@ def _load_source_lineage_staged(
     if not roots:
         return {}
     work_limit = max(0, int(limit))
+    if page_size is not None and page_size < 1:
+        raise ValueError("lineage page_size must be positive")
     if len(roots) > work_limit:
         raise RuntimeError(f"source lineage exceeds bounded work limit ({limit})")
 
@@ -132,17 +137,43 @@ def _load_source_lineage_staged(
             )
 
             edge_budget = work_limit - edge_work
-            edge_rows = connection.execute(
-                """
-                SELECT parent.node_id, CAST(edge.value AS INTEGER)
-                FROM temp.lcm_lineage_current current
-                JOIN summary_nodes parent ON parent.node_id = current.node_id
-                JOIN json_each(parent.source_ids) edge
-                WHERE parent.source_type = 'nodes'
-                LIMIT ?
-                """,
-                (edge_budget + 1,),
-            ).fetchall()
+            if page_size is None:
+                edge_rows = connection.execute(
+                    """
+                    SELECT parent.node_id, CAST(edge.value AS INTEGER)
+                    FROM temp.lcm_lineage_current current
+                    JOIN summary_nodes parent ON parent.node_id = current.node_id
+                    JOIN json_each(parent.source_ids) edge
+                    WHERE parent.source_type = 'nodes'
+                    LIMIT ?
+                    """,
+                    (edge_budget + 1,),
+                ).fetchall()
+            else:
+                edge_rows = []
+                after = (float("-inf"), -1)
+                while True:
+                    remaining_edges = edge_budget - len(edge_rows)
+                    page = connection.execute(
+                        """
+                        SELECT parent.node_id, CAST(edge.value AS INTEGER), COALESCE(edge.key, -1)
+                        FROM temp.lcm_lineage_current current
+                        JOIN summary_nodes parent ON parent.node_id = current.node_id
+                        JOIN json_each(parent.source_ids) edge
+                        WHERE parent.source_type = 'nodes'
+                          AND (current.node_id, COALESCE(edge.key, -1)) > (?, ?)
+                        ORDER BY current.node_id, COALESCE(edge.key, -1)
+                        LIMIT ?
+                        """,
+                        (*after, min(page_size, remaining_edges) + 1),
+                    ).fetchall()
+                    if len(page) > remaining_edges:
+                        raise RuntimeError(f"source lineage exceeds bounded work limit ({limit})")
+                    edge_rows.extend((parent, source) for parent, source, _ in page[:page_size])
+                    if len(page) <= page_size:
+                        break
+                    parent, _, index = page[page_size - 1]
+                    after = (parent, index)
             if len(edge_rows) > edge_budget:
                 raise RuntimeError(
                     f"source lineage exceeds bounded work limit ({limit})"
@@ -236,23 +267,27 @@ def canonical_frontier(
         leaf_set: min(group, key=lambda node: (-node.depth, node.node_id))
         for leaf_set, group in by_leaf_set.items()
     }
-    leaf_sets = list(representatives)
-    for index, left in enumerate(leaf_sets):
-        for right in leaf_sets[index + 1 :]:
-            if left & right and not (left <= right or right <= left):
-                raise CanonicalFrontierOverlapError(
-                    "summary lineages partially overlap without containment"
-                )
+    by_size: dict[int, list[frozenset[int]]] = {}
+    for leaf_set in representatives:
+        by_size.setdefault(len(leaf_set), []).append(leaf_set)
 
-    maximal = {
-        leaf_set
-        for leaf_set in leaf_sets
-        if not any(leaf_set < other for other in leaf_sets)
-    }
-    selected_ids = {
-        representatives[leaf_set].node_id
-        for leaf_set in maximal
-    }
+    # Sort only distinct sizes. Their sum is bounded by the total leaf memberships.
+    latest_by_leaf: dict[int, int] = {}
+    selected_ids: set[int] = set()
+    for size in sorted(by_size, reverse=True):
+        for leaf_set in by_size[size]:
+            node_id = representatives[leaf_set].node_id
+            previous = latest_by_leaf.get(next(iter(leaf_set)))
+            # In descending size order, each earlier overlapping set must contain
+            # this set. Then all leaves share the same most recent set (or none).
+            for leaf_id in leaf_set:
+                if latest_by_leaf.get(leaf_id) != previous:
+                    raise CanonicalFrontierOverlapError(
+                        "summary lineages partially overlap without containment"
+                    )
+                latest_by_leaf[leaf_id] = node_id
+            if previous is None:
+                selected_ids.add(node_id)
     return [node for node in nodes if node.node_id in selected_ids]
 
 

@@ -7,6 +7,8 @@ import json
 import logging
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Callable, Sequence
 
@@ -22,6 +24,7 @@ from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore,
 )
 from .sqlite_util import _sqlite_savepoint
+from .summary_stamps import strip_leading_coverage_lines
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -31,9 +34,13 @@ _FAILED_ROLLUP_BACKOFF = timedelta(seconds=30)
 _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
 _FRONTIER_WORK_LIMIT = 4_096
+_FRONTIER_TOTAL_LIMIT = 65_536
 _MAINTENANCE_CANDIDATE_WINDOW = 64
 # #669: rollups record circuit results under their own keys, never the live route's.
 _ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"
+_PARK_REASON = (
+    "incomplete: input does not fit the summary model's context window; parked until its sources change"
+)
 
 _PENDING_ROLLUPS_SQL = """
     SELECT period_kind, period_start
@@ -104,7 +111,7 @@ _FAILED_AGGREGATES_SQL = """
 
 
 class RollupWorkLimitExceeded(RuntimeError):
-    """Raised when correctness would require more than one bounded work pass."""
+    """Raised when a canonical rollup read would exceed its work budget."""
 
 
 class _ContinuationSpendGuard:
@@ -153,6 +160,23 @@ class RollupLevel3NotStored(RuntimeError):
         self.source_tokens = source_tokens
 
 
+class RollupContextLengthRefused(RollupLevel3NotStored):
+    """Every route refused the period's full input for size."""
+
+
+def _rollup_park_key(
+    fingerprint: str, config: LCMConfig, *, target_tokens: int, max_tokens: int,
+) -> str:
+    return "parked:" + _stable_hash([fingerprint, _summary_controls(config), target_tokens, max_tokens])
+
+
+def _park_context_length_refusal(
+    store: RollupStore, token: RollupBuildToken, kind: str, period: date, park_key: str,
+) -> None:
+    store.park_refused(token, _PARK_REASON, park_key)
+    logger.warning("LCM rollup %s %s: %s", kind, period, _PARK_REASON)
+
+
 def _defer_level3(store: RollupStore, token: RollupBuildToken, kind: str, exc: RollupLevel3NotStored) -> None:
     store.defer_incomplete(token, f"incomplete: {exc}; not stored")
     logger.warning("LCM rollup not stored: %s (rollup %d %s, source_tokens=%d)",
@@ -178,18 +202,37 @@ def _stable_hash(value: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _scope_frontier(dag: SummaryDAG, scope: str) -> list[dict[str, object]]:
+def _read_node_pages(
+    connection, sql, params, *, page_size: int, total_limit: int | None = None, label: str = "",
+):
+    """Read ascending node IDs from a caller-owned snapshot."""
+    rows = []
+    after = float("-inf")
+    fetch_limit = page_size if total_limit is None else page_size + 1
+    while True:
+        page = connection.execute(sql, (*params, after, fetch_limit)).fetchall()
+        if total_limit is not None and len(rows) + len(page) > total_limit:
+            raise RollupWorkLimitExceeded(f"{label} exceeds bounded work limit ({total_limit})")
+        rows.extend(page[:page_size])
+        if len(page) < fetch_limit:
+            return rows
+        after = page[page_size - 1][0]
+
+
+def _scope_frontier(
+    dag: SummaryDAG, scope: str, *, page_size: int | None = None, total_limit: int | None = None,
+) -> list[dict[str, object]]:
     """Load a scope frontier without retaining its TEMP-staging snapshot."""
     with dag._db_lock:
         connection = dag.connection
         if connection is None:
             return []
         with _sqlite_savepoint(connection):
-            return _scope_frontier_staged(dag, scope)
+            return _scope_frontier_staged(dag, scope, page_size=page_size, total_limit=total_limit)
 
 
 def _scope_frontier_staged(
-    dag: SummaryDAG, scope: str
+    dag: SummaryDAG, scope: str, *, page_size: int | None = None, total_limit: int | None = None,
 ) -> list[dict[str, object]]:
     """The scope's canonical frontier nodes with normalized interval bounds.
 
@@ -208,15 +251,21 @@ def _scope_frontier_staged(
         connection = dag.connection
         if connection is None:
             return []
-        # Probe without an expression ORDER BY first. The session index can stop
-        # at the sentinel row, so an oversized scope never scans/sorts its corpus.
-        id_rows = connection.execute(
-            "SELECT node_id FROM summary_nodes WHERE session_id = ? LIMIT ?",
-            (scope, _FRONTIER_WORK_LIMIT + 1),
-        ).fetchall()
-        if len(id_rows) > _FRONTIER_WORK_LIMIT:
-            raise RollupWorkLimitExceeded(
-                f"scope frontier exceeds bounded work limit ({_FRONTIER_WORK_LIMIT})"
+        limit = _FRONTIER_WORK_LIMIT if total_limit is None else total_limit
+        if page_size is None:
+            # The session index can stop at the sentinel without sorting.
+            id_rows = connection.execute(
+                "SELECT node_id FROM summary_nodes WHERE session_id = ? LIMIT ?",
+                (scope, limit + 1),
+            ).fetchall()
+            if len(id_rows) > limit:
+                raise RollupWorkLimitExceeded(f"scope frontier exceeds bounded work limit ({limit})")
+        else:
+            id_rows = _read_node_pages(
+                connection,
+                "SELECT node_id FROM summary_nodes WHERE session_id = ? AND node_id > ? "
+                "ORDER BY node_id LIMIT ?",
+                (scope,), page_size=page_size, total_limit=limit, label="scope frontier",
             )
         if not id_rows:
             return []
@@ -231,19 +280,24 @@ def _scope_frontier_staged(
                 "INSERT INTO temp.lcm_scope_frontier_ids(node_id) VALUES(?)",
                 ((int(row[0]),) for row in id_rows),
             )
-            # Any sort below is over a set already proven to contain at most
-            # 4,096 rows. The temp-table join also avoids a dynamic IN-list.
-            rows = connection.execute(
-                """
+            sql = """
                 SELECT node.node_id, node.depth, node.summary, node.source_ids,
                        node.source_type,
                        COALESCE(node.earliest_at, node.created_at) AS earliest_at,
                        COALESCE(node.latest_at, node.created_at) AS latest_at
                 FROM temp.lcm_scope_frontier_ids wanted
                 JOIN summary_nodes node ON node.node_id = wanted.node_id
-                ORDER BY COALESCE(node.latest_at, node.created_at), node.node_id
-                """
-            ).fetchall()
+            """
+            if page_size is None:
+                rows = connection.execute(
+                    sql + "ORDER BY COALESCE(node.latest_at, node.created_at), node.node_id"
+                ).fetchall()
+            else:
+                rows = _read_node_pages(
+                    connection, sql + "WHERE wanted.node_id > ? ORDER BY node.node_id LIMIT ?",
+                    (), page_size=page_size,
+                )
+                rows.sort(key=lambda row: (row[6] is not None, row[6], row[0]))
         finally:
             connection.execute("DELETE FROM temp.lcm_scope_frontier_ids")
 
@@ -288,7 +342,8 @@ def _scope_frontier_staged(
             source_lineage = load_source_lineage(
                 connection,
                 [candidate.node_id for candidate in candidates],
-                limit=_FRONTIER_WORK_LIMIT,
+                limit=limit,
+                **({"page_size": page_size} if page_size is not None else {}),
             )
         except RuntimeError as exc:
             raise RollupWorkLimitExceeded(str(exc)) from exc
@@ -307,7 +362,10 @@ def _scope_frontier_staged(
         return frontier
 
 
-def _daily_sources(dag: SummaryDAG, scope: str, day: date) -> list[dict[str, object]]:
+def _daily_sources(
+    dag: SummaryDAG, scope: str, day: date, *,
+    page_size: int | None = None, total_limit: int | None = None,
+) -> list[dict[str, object]]:
     """Return canonical frontier nodes whose full interval intersects ``day``.
 
     A condensed child and its condensing parent must not both feed rollups: the
@@ -323,7 +381,7 @@ def _daily_sources(dag: SummaryDAG, scope: str, day: date) -> list[dict[str, obj
     day_end = day_start + timedelta(days=1).total_seconds()
     return [
         {"node_id": node["node_id"], "summary": node["summary"]}
-        for node in _scope_frontier(dag, scope)
+        for node in _scope_frontier(dag, scope, page_size=page_size, total_limit=total_limit)
         if node["covered_start"] is not None
         and node["covered_end"] is not None
         and float(node["covered_start"]) < day_end
@@ -332,6 +390,7 @@ def _daily_sources(dag: SummaryDAG, scope: str, day: date) -> list[dict[str, obj
 
 
 def _summary_controls(config: LCMConfig) -> dict[str, object]:
+    version = getattr(config, "summary_prompt_version", 1)
     return {
         "model": config.summary_model,
         "reasoning_effort": config.summary_reasoning_effort,
@@ -339,7 +398,8 @@ def _summary_controls(config: LCMConfig) -> dict[str, object]:
         "l2_budget_ratio": config.l2_budget_ratio,
         "custom_instructions": config.custom_instructions,
         "fallback_models": config.summary_fallback_models,
-        "prompt_version": getattr(config, "summary_prompt_version", 1),
+        "prompt_version": version,
+        **({"prompt_scope": "rollup"} if version in (4, 5) else {}),
     }
 
 
@@ -358,6 +418,7 @@ def _summarize_capped(
     hard_max = max(1, int(max_tokens))
     candidate = text
     previous_tokens = count_tokens(candidate)
+    attempt_outcomes: list | None = []
 
     while True:
         summary, level = summarizer(
@@ -368,13 +429,28 @@ def _summarize_capped(
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
+            context_length_rescue=attempt_outcomes is not None,
+            attempt_outcomes=attempt_outcomes,
             **_summary_controls(config),
         )
         if isinstance(spend_guard, _ContinuationSpendGuard) and spend_guard.refused:
             raise RollupLevel3NotStored(max(1, previous_tokens), reason="continuation spend reserve reached")
         summary = str(summary)
         if level == 3 and summary != text:  # #669: a verbatim level 3 (#652) is still stored
+            if attempt_outcomes and all(
+                kind == escalation.SummaryOutcomeKind.CONTEXT_LENGTH.name for _, _, kind in attempt_outcomes
+            ):
+                chain_keys = {
+                    _ROLLUP_ROUTE_KEY_PREFIX + model
+                    for model in escalation._summary_model_chain(config.summary_model, config.summary_fallback_models)
+                }
+                if chain_keys == {key for level, key, _ in attempt_outcomes if level == 1} == {key for level, key, _ in attempt_outcomes if level == 2}:
+                    raise RollupContextLengthRefused(max(1, previous_tokens))
             raise RollupLevel3NotStored(max(1, previous_tokens))
+        if getattr(config, "summary_coverage_line", False):
+            summary = strip_leading_coverage_lines(summary)
+            if not summary.strip():
+                raise ValueError("empty rollup summary")
         summary_tokens = count_tokens(summary)
         if summary_tokens <= hard_max:
             return summary, summary_tokens
@@ -383,36 +459,34 @@ def _summarize_capped(
             return truncated, count_tokens(truncated)
         candidate = summary
         previous_tokens = summary_tokens
-
-
-def _publish_rollup(
-    store: RollupStore,
-    token: RollupBuildToken,
-    summary: str,
-    token_count: int,
-    source_ids: Sequence[int],
-    fingerprint: str,
-) -> bool:
-    try:
-        return store.mark_ready(token, summary, token_count, source_ids, fingerprint)
-    except Exception as exc:
-        logger.warning(
-            "LCM temporal rollup publication failed for rollup %d (%s)",
-            token.rollup_id, type(exc).__name__,
-        )
-        raise
+        attempt_outcomes = None
 
 
 def _mark_failed(
-    store: RollupStore, token: "RollupBuildToken | None", exc: Exception
+    store: RollupStore,
+    token: RollupBuildToken | None,
+    exc: Exception,
+    *,
+    kind: str,
+    period: date | None,
 ) -> None:
+    recorded = None
     if token is not None:
         try:
             # Generation-guarded: a superseded builder's late exception must not
             # flip a newer ready/stale row to failed (maintainer #387 blocker 2).
-            store.mark_failed(token, f"{type(exc).__name__}: {exc}")
+            recorded = store.mark_failed(token, f"{type(exc).__name__}: {exc}")
         except Exception:
             logger.debug("LCM temporal rollup failure state could not be persisted", exc_info=True)
+    rollup = f", rollup {token.rollup_id}" if token is not None else ""
+    details = (kind, period if period is not None else "unknown", type(exc).__name__, rollup)
+    if recorded is False:
+        logger.debug(
+            "LCM temporal rollup build failure was not recorded for %s %s (%s%s)",
+            *details, exc_info=True,
+        )
+        return
+    logger.warning("LCM temporal rollup build failed for %s %s (%s%s)", *details)
     logger.debug("LCM temporal rollup build failed", exc_info=True)
 
 
@@ -432,9 +506,7 @@ def _restore_unchanged_rollup(
     ):
         return False
     # A rejected publication on a superseded lease needs no provider call.
-    _publish_rollup(
-        store, token, token.summary, token.token_count, source_ids, fingerprint,
-    )
+    store.mark_ready(token, token.summary, token.token_count, source_ids, fingerprint)
     return True
 
 
@@ -453,6 +525,7 @@ def build_day(
 ) -> dict[str, object] | None:
     """Build one UTC daily rollup without allowing failures into the caller."""
     token: RollupBuildToken | None = None
+    day: date | None = None
     try:
         summarizer = summarizer or summarize_with_escalation
         day = _as_date(period_date)
@@ -467,7 +540,9 @@ def build_day(
         )
         if token is None:
             return None
-        sources = _daily_sources(dag, scope, day)
+        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
+        read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
+        sources = _daily_sources(dag, scope, day, **read_options)
         if not sources:
             # A stale day with no summary node to build from must resolve, not
             # linger stale forever consuming a per-pass build slot (maintainer
@@ -482,35 +557,46 @@ def build_day(
                 for source in sorted(sources, key=lambda source: int(source["node_id"]))
             ]
         )
+        target_tokens = config.rollup_daily_target_tokens
+        max_tokens = config.rollup_daily_max_tokens
+        park_key = _rollup_park_key(
+            fingerprint, config, target_tokens=target_tokens, max_tokens=max_tokens,
+        )
+        if attempt_cutoff is not None and token.source_fingerprint == park_key:
+            store.park_refused(token, _PARK_REASON, park_key)
+            return None
         if attempt_cutoff is not None and _restore_unchanged_rollup(
-            store, token, source_ids, fingerprint, max_tokens=config.rollup_daily_max_tokens,
+            store, token, source_ids, fingerprint, max_tokens=max_tokens,
         ):
-            return store.get_rollup("day", day.isoformat(), scope)
+            return store.get_rollup("day", day.isoformat(), scope, **page)
         text = "\n\n".join(
             f"[Summary node {source['node_id']}]\n{source['summary']}"
             for source in sources
         )
         summary, token_count = _summarize_capped(
             text,
-            target_tokens=config.rollup_daily_target_tokens,
-            max_tokens=config.rollup_daily_max_tokens,
+            target_tokens=target_tokens,
+            max_tokens=max_tokens,
             config=config,
             summarizer=summarizer,
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
         )
-        published = _publish_rollup(store, token, summary, token_count, source_ids, fingerprint)
+        published = store.mark_ready(token, summary, token_count, source_ids, fingerprint)
         if published:
             # A (re)built daily makes any already-published week/month that
             # covered the previous daily outdated: stale them so they rebuild
             # from the new daily (maintainer #388 blocker 5 — aggregate rebuild).
             store.stale_aggregates_for_day(day, scope)
-        return store.get_rollup("day", day.isoformat(), scope)
+        return store.get_rollup("day", day.isoformat(), scope, **page)
+    except RollupContextLengthRefused:
+        _park_context_length_refusal(store, token, "day", day, park_key)
+        return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, "day", exc)
         return None
     except Exception as exc:
-        _mark_failed(store, token, exc)
+        _mark_failed(store, token, exc, kind="day", period=day)
         return None
 
 
@@ -572,6 +658,9 @@ def _days_with_content(
     scope: str,
     start: date,
     end: date,
+    *,
+    page_size: int | None = None,
+    total_limit: int | None = None,
 ) -> set[str]:
     """UTC days in ``[start, end]`` that have canonical-frontier content for ``scope``.
 
@@ -581,7 +670,7 @@ def _days_with_content(
     day counts as content for that day, even without a leaf there. A day with
     no frontier content legitimately has no daily rollup.
     """
-    frontier = _scope_frontier(dag, scope)
+    frontier = _scope_frontier(dag, scope, page_size=page_size, total_limit=total_limit)
     result: set[str] = set()
     current = start
     while current <= end:
@@ -601,24 +690,33 @@ def _days_with_content(
     return result
 
 
-def _rollup_source_ids(store: RollupStore, rollup_ids: Sequence[int]) -> list[int]:
+def _rollup_source_ids(
+    store: RollupStore, rollup_ids: Sequence[int], *,
+    page_size: int | None = None, total_limit: int | None = None,
+) -> list[int]:
     if not rollup_ids or store.connection is None:
         return []
     placeholders = ",".join("?" for _ in rollup_ids)
-    rows = store.connection.execute(
-        f"""
+    params = [int(rollup_id) for rollup_id in rollup_ids]
+    sql = f"""
         SELECT DISTINCT node_id
         FROM lcm_rollup_sources
         WHERE rollup_id IN ({placeholders})
-        ORDER BY node_id
-        """,
-        [int(rollup_id) for rollup_id in rollup_ids],
-    ).fetchall()
+    """
+    if page_size is None:
+        rows = store.connection.execute(sql + "ORDER BY node_id", params).fetchall()
+    else:
+        with store._write_lock, _sqlite_savepoint(store.connection):
+            rows = _read_node_pages(
+                store.connection, sql + "AND node_id > ? ORDER BY node_id LIMIT ?", params,
+                page_size=page_size, total_limit=total_limit, label="aggregate source union",
+            )
     return [int(row[0]) for row in rows]
 
 
 def _canonical_aggregate_sources(
-    dag: SummaryDAG, source_ids: Sequence[int]
+    dag: SummaryDAG, source_ids: Sequence[int], *,
+    page_size: int | None = None, total_limit: int | None = None,
 ) -> list[dict[str, object]]:
     """Resolve aggregate sources without retaining a TEMP-staging snapshot."""
     with dag._db_lock:
@@ -626,17 +724,21 @@ def _canonical_aggregate_sources(
         if connection is None:
             return []
         with _sqlite_savepoint(connection):
-            return _canonical_aggregate_sources_staged(dag, source_ids)
+            return _canonical_aggregate_sources_staged(
+                dag, source_ids, page_size=page_size, total_limit=total_limit,
+            )
 
 
 def _canonical_aggregate_sources_staged(
-    dag: SummaryDAG, source_ids: Sequence[int]
+    dag: SummaryDAG, source_ids: Sequence[int], *,
+    page_size: int | None = None, total_limit: int | None = None,
 ) -> list[dict[str, object]]:
     """Resolve one bounded canonical node frontier for aggregate publication."""
     unique_ids = list(dict.fromkeys(int(node_id) for node_id in source_ids))
-    if len(unique_ids) > _FRONTIER_WORK_LIMIT:
+    limit = _FRONTIER_WORK_LIMIT if total_limit is None else total_limit
+    if len(unique_ids) > limit:
         raise RollupWorkLimitExceeded(
-            f"aggregate frontier exceeds bounded work limit ({_FRONTIER_WORK_LIMIT})"
+            f"aggregate frontier exceeds bounded work limit ({limit})"
         )
     if not unique_ids:
         return []
@@ -656,19 +758,24 @@ def _canonical_aggregate_sources_staged(
                 "INSERT INTO temp.lcm_aggregate_source_ids(node_id) VALUES(?)",
                 ((node_id,) for node_id in unique_ids),
             )
-            rows = connection.execute(
-                """
+            sql = """
                 SELECT node.node_id, node.depth, node.summary, node.source_ids,
                        node.source_type,
                        COALESCE(node.earliest_at, node.created_at),
                        COALESCE(node.latest_at, node.created_at)
                 FROM temp.lcm_aggregate_source_ids wanted
                 JOIN summary_nodes node ON node.node_id = wanted.node_id
-                ORDER BY node.node_id
-                """
-            ).fetchall()
+            """
+            if page_size is None:
+                rows = connection.execute(sql + "ORDER BY node.node_id").fetchall()
+            else:
+                rows = _read_node_pages(
+                    connection, sql + "WHERE wanted.node_id > ? ORDER BY node.node_id LIMIT ?",
+                    (), page_size=page_size,
+                )
             source_lineage = load_source_lineage(
-                connection, unique_ids, limit=_FRONTIER_WORK_LIMIT
+                connection, unique_ids, limit=limit,
+                **({"page_size": page_size} if page_size is not None else {}),
             )
         except RuntimeError as exc:
             raise RollupWorkLimitExceeded(str(exc)) from exc
@@ -738,6 +845,7 @@ def _build_aggregate(
     catchup: bool,
 ) -> dict[str, object] | None:
     token: RollupBuildToken | None = None
+    start: date | None = None
     try:
         summarizer = summarizer or summarize_with_escalation
         start, end = _period_window(period_kind, period_start)
@@ -760,7 +868,9 @@ def _build_aggregate(
         # aggregate, which is released back to stale (token-guarded) with a
         # recorded reason so it rebuilds once the daily catches up. Days with no
         # content do not block.
-        content_days = _days_with_content(dag, scope, start, end)
+        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
+        read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
+        content_days = _days_with_content(dag, scope, start, end, **read_options)
         if _defer_for_pending_days(store, token, scope, content_days, statuses):
             return None
 
@@ -786,27 +896,33 @@ def _build_aggregate(
             return None
 
         fingerprint = _stable_hash(days)
+        max_tokens = config.rollup_aggregate_max_tokens
+        park_key = _rollup_park_key(fingerprint, config, target_tokens=max_tokens, max_tokens=max_tokens)
+        if attempt_cutoff is not None and token.source_fingerprint == park_key:
+            store.park_refused(token, _PARK_REASON, park_key)
+            return None
         constituent_source_ids = _rollup_source_ids(
             store,
             [int(row["rollup_id"]) for _day_key, row in ready],
+            **read_options,
         )
-        frontier_sources = _canonical_aggregate_sources(dag, constituent_source_ids)
+        frontier_sources = _canonical_aggregate_sources(dag, constituent_source_ids, **read_options)
         if not frontier_sources:
             store.defer_incomplete(token, "incomplete: no canonical aggregate sources")
             return None
         source_ids = [int(source["node_id"]) for source in frontier_sources]
         if attempt_cutoff is not None and _restore_unchanged_rollup(
-            store, token, source_ids, fingerprint, max_tokens=config.rollup_aggregate_max_tokens,
+            store, token, source_ids, fingerprint, max_tokens=max_tokens,
         ):
-            return store.get_rollup(period_kind, start.isoformat(), scope)
+            return store.get_rollup(period_kind, start.isoformat(), scope, **page)
         text = "\n\n".join(
             f"[Summary node {source['node_id']}]\n{source['summary']}"
             for source in frontier_sources
         )
         summary, token_count = _summarize_capped(
             text,
-            target_tokens=config.rollup_aggregate_max_tokens,
-            max_tokens=config.rollup_aggregate_max_tokens,
+            target_tokens=max_tokens,
+            max_tokens=max_tokens,
             config=config,
             summarizer=summarizer,
             circuit_breaker=circuit_breaker,
@@ -814,16 +930,19 @@ def _build_aggregate(
         )
         # A merge during summarization can span an idle day without a leaf
         # invalidation. Recheck completeness before publishing the aggregate.
-        content_days = _days_with_content(dag, scope, start, end)
+        content_days = _days_with_content(dag, scope, start, end, **read_options)
         if _defer_for_pending_days(store, token, scope, content_days, _daily_statuses(store, start, end, scope)):
             return None
-        _publish_rollup(store, token, summary, token_count, source_ids, fingerprint)
-        return store.get_rollup(period_kind, start.isoformat(), scope)
+        store.mark_ready(token, summary, token_count, source_ids, fingerprint)
+        return store.get_rollup(period_kind, start.isoformat(), scope, **page)
+    except RollupContextLengthRefused:
+        _park_context_length_refusal(store, token, period_kind, start, park_key)
+        return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, period_kind, exc)
         return None
     except Exception as exc:
-        _mark_failed(store, token, exc)
+        _mark_failed(store, token, exc, kind=period_kind, period=start)
         return None
 
 
@@ -965,8 +1084,12 @@ def run_rollup_maintenance(
     circuit_breaker: object | None = None,
     spend_guard: SummarySpendGuard | None = None,
     on_catchup_remaining: Callable[[], None] | None = None,
+    usage: list | None = None,
 ) -> int:
-    """Run one bounded pass and return the number of builds that began summarizing."""
+    """Run one bounded pass and return the number of builds that began summarizing.
+
+    If supplied, usage receives the same fields as the per-build INFO records.
+    """
     store: RollupStore | None = None
     started_at = monotonic()
     try:
@@ -975,6 +1098,10 @@ def run_rollup_maintenance(
         connection = dag.connection
         if limit <= 0 or budget_ms <= 0 or connection is None:
             return 0
+        turn_key = None
+        count = getattr(config, "rollup_builds_per_turn", 0)
+        if type(count) is int and count > 0:
+            turn_key = (str(Path(dag.db_path).resolve()), str(scope))
         remaining_at_start = spend_guard.remaining() if spend_guard is not None else float("inf")
         made_progress = False
 
@@ -982,7 +1109,7 @@ def run_rollup_maintenance(
             return (monotonic() - started_at) * 1000 < budget_ms
 
         def request_follow_up() -> None:
-            if not after_compaction or on_catchup_remaining is None:
+            if turn_key is not None or not after_compaction or on_catchup_remaining is None:
                 return
             if spend_guard is not None and remaining_at_start != float("inf"):
                 remaining = spend_guard.remaining()
@@ -1015,6 +1142,17 @@ def run_rollup_maintenance(
             return 0
         now = datetime.now(timezone.utc)
         _seed_closed_periods(connection, store, scope, seed, now, within_budget)
+        coverage = None
+        if turn_key is not None and within_budget():
+            lookback = getattr(config, "rollup_lookback_days", 90)
+            if type(lookback) is not int:
+                lookback = 90
+            try:
+                coverage = _discover_closed_periods(
+                    connection, store, turn_key, now.date(), lookback, within_budget,
+                )
+            except Exception:
+                logger.debug("LCM rollup discovery failed", exc_info=True)
         today = now.date().isoformat()
         retry_before = (now - _FAILED_ROLLUP_BACKOFF).isoformat()
         attempt_cutoff = (now - _ATTEMPT_COOLDOWN).isoformat()
@@ -1029,16 +1167,19 @@ def run_rollup_maintenance(
             (_FAILED_ROLLUPS_SQL, (scope, retry_before, *bounds)),
             (_FAILED_AGGREGATES_SQL, (scope, retry_before, *bounds)),
         ):
+            if turn_key is not None and query in (_PENDING_AGGREGATES_SQL, _FAILED_AGGREGATES_SQL):
+                continue
             if time_budget_reached():
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
         catchup_remaining = set()
-        if after_compaction:
+        if after_compaction or turn_key is not None:
             # Check one extra row per query for work beyond this pass's candidate
             # window. Determine eligibility before building so a slow summary
             # cannot leave us doing coverage reads after the deadline.
             params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query + 1)
-            for query in (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL):
+            queries = (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL) if turn_key is None else (_CATCHUP_DAYS_SQL,)
+            for query in queries:
                 if time_budget_reached():
                     return 0
                 for index, (kind, start) in enumerate(connection.execute(query, params)):
@@ -1050,9 +1191,22 @@ def run_rollup_maintenance(
                     catchup_remaining.add((kind, start))
                     if index < candidates_per_query:
                         rows.append((kind, start, True))
+        if turn_key is not None and coverage is not None:
+            if time_budget_reached():
+                return 0
+            aggregates = connection.execute(
+                _COVERED_AGGREGATES_SQL,
+                dict(scope=scope, lower=coverage[0], upper=coverage[1], cutoff=attempt_cutoff,
+                     retry_before=retry_before, catchup=CATCHUP_FINGERPRINT_GLOB, limit=candidates_per_query),
+            ).fetchall()
+            rows.extend((kind, start, bool(early)) for kind, start, early in aggregates)
+            catchup_remaining.update((kind, start) for kind, start, early in aggregates if early)
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
-        rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
+        if turn_key is None:
+            rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
+        else:
+            rows.sort(key=_nearest_rollup_first, reverse=True)
         if time_budget_reached():
             return 0
         builders: dict[str, Callable[..., dict[str, object] | None]] = {
@@ -1065,8 +1219,50 @@ def run_rollup_maintenance(
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
             nonlocal summarization_started
+            nonlocal level, passes, requests, input_tokens_est, output_tokens_est
+            if turn_key is not None and not summarization_started and not _charge_turn_allowance(turn_key):
+                source_tokens = kwargs.get("source_tokens")
+                raise RollupLevel3NotStored(
+                    source_tokens if isinstance(source_tokens, int) else 1,
+                    reason="turn allowance withdrawn",
+                )
             summarization_started = True
-            return summarize_with_escalation(text, **kwargs)
+            passes += 1
+            outcomes = None
+            before = None
+            try:
+                # With one_try, the absence of the list changes where escalation stops.
+                if not kwargs.get("one_try"):
+                    outcomes = kwargs.get("attempt_outcomes")
+                    if outcomes is None:
+                        outcomes = []
+                        kwargs["attempt_outcomes"] = outcomes
+                    before = len(outcomes)
+            except Exception:
+                pass
+
+            response = None
+            try:
+                response = summarize_with_escalation(text, **kwargs)
+                return response
+            finally:
+                # Count the attempts already recorded even if escalation raised.
+                try:
+                    accepted = 0
+                    if response is not None:
+                        summary, level = response
+                        accepted = int(level in (1, 2))
+                    call_requests = accepted
+                    if before is not None:
+                        call_requests += len(outcomes) - before
+                    requests += call_requests
+                    source_tokens = kwargs.get("source_tokens")
+                    if isinstance(source_tokens, int):
+                        input_tokens_est += call_requests * int(source_tokens)
+                    if accepted:
+                        output_tokens_est += int(count_tokens(summary))
+                except Exception:
+                    pass
 
         for kind, start, catchup in rows:
             # A post-compaction pass can be the only pass covering a new leaf.
@@ -1075,6 +1271,8 @@ def run_rollup_maintenance(
                 if made_progress and follow_up_needed:
                     request_follow_up()
                 return builds_started
+            if turn_key is not None and not _remaining_turn_allowance(turn_key):
+                break
             if time_budget_reached(follow_up_needed=follow_up_needed):
                 return builds_started
             if not catchup:
@@ -1094,6 +1292,12 @@ def run_rollup_maintenance(
             if catchup:
                 catchup_remaining.remove((kind, start))
             summarization_started = False
+            level = passes = requests = input_tokens_est = output_tokens_est = 0
+            build_started_at = None
+            try:
+                build_started_at = monotonic()
+            except Exception:
+                pass
             result = builders[kind](
                 store,
                 dag,
@@ -1110,6 +1314,28 @@ def run_rollup_maintenance(
             made_progress |= result is not None or summarization_started
             if summarization_started:
                 builds_started += 1
+                elapsed_ms = 0
+                try:
+                    if build_started_at is not None:
+                        elapsed_ms = int((monotonic() - build_started_at) * 1000)
+                except Exception:
+                    pass
+                try:
+                    fields = {
+                        "kind": kind, "period": start, "built": "yes" if result is not None else "no",
+                        "level": int(level), "passes": int(passes), "requests": int(requests),
+                        "input_tokens_est": int(input_tokens_est), "output_tokens_est": int(output_tokens_est),
+                        "elapsed_ms": int(elapsed_ms),
+                    }
+                    logger.info(
+                        "LCM rollup build: kind=%s period=%s built=%s level=%d passes=%d requests=%d "
+                        "input_tokens_est=%d output_tokens_est=%d elapsed_ms=%d",
+                        *fields.values(),
+                    )
+                    if usage is not None:
+                        usage.append(fields)
+                except Exception:
+                    pass
         if made_progress and catchup_remaining:
             request_follow_up()
         return builds_started
@@ -1119,3 +1345,175 @@ def run_rollup_maintenance(
     finally:
         if store is not None:
             store.close()
+
+
+_TURN_ALLOWANCE_LIMIT = 256
+_TURN_ALLOWANCE_LOCK = Lock()
+_TURN_ALLOWANCES: dict[tuple[str, str], int] = {}
+
+
+def _set_turn_allowance(key: tuple[str, str], count: int) -> None:
+    with _TURN_ALLOWANCE_LOCK:
+        # A new turn makes this entry the newest, even when replacing a balance.
+        _TURN_ALLOWANCES.pop(key, None)
+        if count > 0:
+            _TURN_ALLOWANCES[key] = count
+            if len(_TURN_ALLOWANCES) > _TURN_ALLOWANCE_LIMIT:
+                del _TURN_ALLOWANCES[next(iter(_TURN_ALLOWANCES))]
+
+
+def _remaining_turn_allowance(key: tuple[str, str]) -> int:
+    with _TURN_ALLOWANCE_LOCK:
+        return _TURN_ALLOWANCES.get(key, 0)
+
+
+def _charge_turn_allowance(key: tuple[str, str]) -> bool:
+    with _TURN_ALLOWANCE_LOCK:
+        remaining = _TURN_ALLOWANCES.get(key, 0)
+        if remaining == 1:
+            del _TURN_ALLOWANCES[key]
+        elif remaining > 1:
+            _TURN_ALLOWANCES[key] = remaining - 1
+        return remaining > 0
+
+
+_LOOKBACK_LOCK = Lock()
+# Inclusive lower and upper bounds, followed by the session's earliest summary day.
+_LOOKBACK_COVERAGE: dict[tuple[str, str], tuple[date, date, date]] = {}
+_DISCOVERY_DAYS = 31
+_DISCOVERY_ROWS = 16
+_ONE_DAY = timedelta(days=1)
+
+_AGGREGATE_LAST_DAY_SQL = """
+    CASE period_kind
+        WHEN 'week' THEN date(period_start, '+6 days')
+        ELSE date(period_start, '+1 month', '-1 day')
+    END
+"""
+
+_MISSING_AGGREGATES_SQL = f"""
+    WITH periods AS (
+        SELECT DISTINCT k.kind AS period_kind,
+            CASE k.kind
+                WHEN 'week' THEN date(d.period_start, 'weekday 0', '-6 days')
+                ELSE date(d.period_start, 'start of month')
+            END AS period_start
+        FROM lcm_rollups d
+        CROSS JOIN (SELECT 'week' AS kind UNION ALL SELECT 'month') k
+        WHERE d.period_kind = 'day' AND d.scope = :scope
+            AND d.period_start BETWEEN :lower AND :upper
+    ), spans AS (
+        SELECT *, {_AGGREGATE_LAST_DAY_SQL} AS last_day FROM periods
+    )
+    SELECT p.period_kind, p.period_start, :scope
+    FROM spans p
+    WHERE p.period_start >= :lower AND p.last_day <= :upper
+        AND NOT EXISTS (
+            SELECT 1 FROM lcm_rollups r
+            WHERE r.scope = :scope AND r.period_kind = p.period_kind AND r.period_start = p.period_start
+        )
+    ORDER BY p.last_day DESC, p.period_kind DESC
+    LIMIT :limit
+"""
+
+_COVERED_AGGREGATES_SQL = f"""
+    WITH spans AS (
+        SELECT period_kind, period_start, scope, built_at, {_AGGREGATE_LAST_DAY_SQL} AS last_day
+        FROM lcm_rollups
+        WHERE period_kind IN ('week', 'month') AND scope = :scope
+            AND period_start BETWEEN :lower AND :upper
+            AND (
+                (status = 'stale' AND (built_at IS NULL OR built_at <= :cutoff
+                    OR (failed_at IS NULL AND source_fingerprint GLOB :catchup)))
+                OR (status = 'failed' AND (failed_at IS NULL OR failed_at <= :retry_before)
+                    AND (built_at IS NULL OR built_at <= :cutoff))
+            )
+    )
+    SELECT a.period_kind, a.period_start, COALESCE(a.built_at > :cutoff, 0)
+    FROM spans a
+    WHERE a.last_day <= :upper
+        AND EXISTS (
+            SELECT 1 FROM lcm_rollups d
+            WHERE d.scope = a.scope AND d.period_kind = 'day'
+                AND d.period_start BETWEEN a.period_start AND a.last_day AND d.status = 'ready'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM lcm_rollups d
+            WHERE d.scope = a.scope AND d.period_kind = 'day'
+                AND d.period_start BETWEEN a.period_start AND a.last_day AND d.status <> 'ready'
+        )
+    ORDER BY a.last_day DESC, a.period_kind DESC
+    LIMIT :limit
+"""
+
+
+def _discover_closed_periods(connection, store, key, today, lookback, within_budget) -> tuple[str, str] | None:
+    scope = key[1]
+    yesterday = today - _ONE_DAY
+    edge = date.fromordinal(max(1, today.toordinal() - lookback)) if lookback > 0 else date.min
+    with _LOOKBACK_LOCK:
+        entry = _LOOKBACK_COVERAGE.get(key)
+    if entry is None:
+        (timestamp,) = connection.execute(
+            "SELECT MIN(COALESCE(earliest_at, created_at)) FROM summary_nodes WHERE session_id = ?",
+            (scope,),
+        ).fetchall()[0]
+        if timestamp is None:
+            return None
+        earliest = datetime.fromtimestamp(timestamp, timezone.utc).date()
+        lower, upper = today, yesterday
+    else:
+        lower, upper, earliest = entry
+        if (yesterday - upper).days > _DISCOVERY_DAYS or (edge - upper).days > 1 or lower > today:
+            # Resume near the present after a gap, keeping the cached summary bound.
+            lower, upper = today, yesterday
+
+    floor = max(edge, earliest)
+    forward = min(_DISCOVERY_DAYS, max(0, (yesterday - upper).days))
+    backward = min(_DISCOVERY_DAYS - forward, max(0, (lower - floor).days))
+    days = [upper + n * _ONE_DAY for n in range(1, forward + 1)]
+    days.extend(lower - n * _ONE_DAY for n in range(1, backward + 1))
+    targets = []
+    if days and within_budget():
+        existing = {row[0] for row in connection.execute(
+            "SELECT period_start FROM lcm_rollups WHERE scope = ? AND period_kind = 'day' "
+            "AND (period_start BETWEEN ? AND ? OR period_start BETWEEN ? AND ?)",
+            (scope, (lower - backward * _ONE_DAY).isoformat(), lower.isoformat(), upper.isoformat(),
+             (upper + forward * _ONE_DAY).isoformat()),
+        )}
+        for day in days:
+            if not within_budget() or len(targets) >= _DISCOVERY_ROWS:
+                break
+            start = day.isoformat()
+            if start not in existing:
+                end = _period_end("day", day)
+                if day_sources(
+                    connection, (scope,), (end - _ONE_DAY).timestamp(), end.timestamp(), cap=_FRONTIER_WORK_LIMIT,
+                ).nodes:
+                    targets.append(("day", start, scope))
+            if day > upper:
+                upper = day
+            else:
+                lower = day
+        store.seed_missing(targets)
+    if lower <= floor:
+        lower = edge  # No summary can have content on the skipped older days.
+    bounds = max(edge, lower).isoformat(), min(yesterday, upper).isoformat()
+    if len(targets) < _DISCOVERY_ROWS and within_budget():
+        missing = connection.execute(
+            _MISSING_AGGREGATES_SQL,
+            dict(scope=scope, lower=bounds[0], upper=bounds[1], limit=_DISCOVERY_ROWS - len(targets)),
+        ).fetchall()
+        if within_budget():
+            store.seed_missing(missing)
+    with _LOOKBACK_LOCK:
+        _LOOKBACK_COVERAGE.pop(key, None)
+        _LOOKBACK_COVERAGE[key] = (lower, upper, earliest)
+        if len(_LOOKBACK_COVERAGE) > _TURN_ALLOWANCE_LIMIT:
+            del _LOOKBACK_COVERAGE[next(iter(_LOOKBACK_COVERAGE))]
+    return bounds
+
+
+def _nearest_rollup_first(row) -> tuple[datetime, int]:
+    kind, start, _ = row
+    return _period_end(kind, start), ("month", "week", "day").index(kind)

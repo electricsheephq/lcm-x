@@ -25,6 +25,7 @@ from typing import Any, Dict, TYPE_CHECKING
 
 from . import recall_delivery
 from .cpu_capacity import effective_cpus
+from .store_owner import StoreOwnerRefused
 from .externalize import (
     _inspect_top_level_json_string_fields_before_content as _externalized_top_level_fields_before_content,
     _read_externalized_payload_metadata_prefix_from_handle,
@@ -110,7 +111,7 @@ from .retrieval_core import (
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    normalize_search_sort, recall_content_terms,
+    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
@@ -274,6 +275,7 @@ def _get_externalized_payload(
     payload = load_externalized_payload(ref, config=engine._config, hermes_home=engine._hermes_home)
     if payload is None:
         return None
+    payload.pop("structured", None)
     payload_session_id = payload.get("session_id") or ""
     if require_profile_containment and not payload_session_id:
         return None
@@ -546,6 +548,7 @@ _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # budget; hybrid recall reserves the remainder for provider resolution, vector
 # arms, hydration, fusion, and optional reranking.
 _LCM_RECALL_FTS_MAX_BUDGET_FRACTION = 0.25
+_LCM_RECALL_EXACT_RERUN_TIME_SHARE = 0.5
 # Disclosure for a capped FTS expiry. Removed again when the arm is re-run (#265).
 _LCM_RECALL_FTS_CAPPED_REASON = "full-text arm capped to preserve semantic recall budget"
 # The vector-corpus preflight guards the budget split above, so its own scan
@@ -880,6 +883,7 @@ def _expand_message_sources(
                         hermes_home=engine._hermes_home,
                     )
                     if externalized is not None:
+                        externalized.pop("structured", None)
                         expanded["externalized"] = externalized
                         break
         messages.append(expanded)
@@ -2136,10 +2140,13 @@ def _lcm_grep_full_text_with_deadline(
             name="lcm-full-text",
             worker_slots=_lcm_full_text_worker_slots,
         )
-    except (_WorkerCapacityError, TimeoutError):
-        return _lcm_grep_deadline_error(
+    except (_WorkerCapacityError, TimeoutError) as exc:
+        payload = _lcm_grep_deadline_error(
             str(args.get("mode") or "semantic").lower(), "full_text"
         )
+        if args.get("mode") == "recall" and isinstance(exc, _WorkerCapacityError):
+            payload["_workers_busy"] = True  # Private to recall.
+        return payload
     except Exception as exc:
         return {
             "error": f"full-text fallback failed: {damaged_store_answer(engine, exc) or exc}",
@@ -5113,6 +5120,7 @@ class _RecallTiming:
         self.fusion_started: float | None = None
         self.timeout = False
         self.fts_capped = False
+        self.fts_runs: list[str] = []
         self.vector_cut = False
         self.completed_vector_scans: set[str] = set()
         self.arms: list[str] = []
@@ -5155,8 +5163,9 @@ class _RecallTiming:
 
     def log(self) -> None:
         fields = " ".join(f"{key}_ms={value}" for key, value in self.snapshot().items())
-        logger.info("LCM recall timing: %s timeout=%s fts_capped=%s arms_run=%s",
-                    fields, self.timeout, self.fts_capped, ",".join(self.arms))
+        logger.info("LCM recall timing: %s timeout=%s fts_capped=%s arms_run=%s fts_runs=%s",
+                    fields, self.timeout, self.fts_capped, ",".join(self.arms),
+                    ",".join(self.fts_runs) or "none")
 
 
 _recall_dispatch_timing: ContextVar[list[_RecallTiming] | None] = ContextVar(
@@ -5341,7 +5350,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     embedding_query_metrics: list[dict[str, Any]] = []
     timed_out = False
     fts_capped_expiry = False
-    fts_rerun = False
     provider: Any = None
 
     def _has_usable_vector_corpus(provider_name: str, model_name: str) -> bool:
@@ -5354,16 +5362,18 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     served_fts_index = "plain"
     # -- FTS arm (the default-on value: works with embeddings disabled) --
-    def _run_fts_arm(fallback: bool = False) -> None:
+    def _run_fts_arm(fallback: bool = False, *, optional_rerun: bool = False) -> None:
         nonlocal timed_out, served_fts_index, fts_capped_expiry
         fts_deadline = deadline
+        if optional_rerun:
+            start = time.monotonic()
+            fts_deadline = min(deadline, start + (deadline - start) * _LCM_RECALL_EXACT_RERUN_TIME_SHARE)
         fts_sub_budget_applied = False
         configured_provider = provider_override or str(
             getattr(engine._config, "embedding_provider", "") or ""
         ).strip()
         configured_model = effective_embedding_model(configured_provider, getattr(engine._config, "embedding_model", ""))
-        # A fallback runs because the semantic arm already failed, so it gets the
-        # whole remaining budget rather than the cap reserved for that arm (#887).
+        # The ordinary fallback keeps the full remaining budget (#887).
         semantic_available = (
             not fallback
             and embeddings_enabled
@@ -5387,6 +5397,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             fts_deadline = now + fts_budget_s
             fts_sub_budget_applied = fts_deadline < deadline
         fts_started = time.monotonic()
+        fts_raised_timeout = False
         try:
             hits, fts_error = _lcm_recall_fts_arm(
                 engine,
@@ -5396,28 +5407,35 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 excluded_session_ids=excluded_session_ids,
                 **(time_window or {}),
             )
-        except (_WorkerCapacityError, TimeoutError) as exc:
+        except _WorkerCapacityError:
+            hits, fts_error = [], {"_workers_busy": True}
+        except TimeoutError as exc:
+            fts_raised_timeout = True
             hits, fts_error = [], {"error": str(exc)}
+        except Exception:
+            timing.fts_runs.append("error")
+            raise
         finally:
             timing.record("fts", fts_started)
+        if fts_error is not None and fts_error.pop("_workers_busy", False):
+            coverage["fts"] = "none"
+            timing.fts_runs.append("busy")
+            if fallback and fts_capped_expiry:
+                degraded_reasons.append("full-text rerun skipped: workers busy")
+            else:
+                degraded_reasons.append("full-text arm skipped: workers busy")
+            return
+        if optional_rerun and fts_error is not None and fts_error.get("timeout"):
+            coverage["fts"] = "none"
+            timing.fts_runs.append("expired")
+            degraded_reasons.append("full-text rerun expired")
+            return
+        if fallback and fts_capped_expiry:
+            degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
         if fts_error is not None:
             coverage["fts"] = "none"
-            # The sub-budget above is a DELIBERATE cap, so its expiry is not
-            # budget exhaustion: the request still has time left and the vector
-            # arms are about to spend it. Reporting it as the request-level
-            # ``timeout`` would tell the agent its whole recall was cut short
-            # when in fact only this arm was fenced -- an assertion the run
-            # itself refutes. It degrades as missing FTS coverage instead
-            # (coverage stays in the none/ok vocabulary, with its own reason),
-            # and a genuine request-deadline overrun still falls through to the
-            # exhaustion branch below.
-            # ``timeout``-shaped errors are not all deadline expiries: worker
-            # saturation returns the same shape (``_run_within_deadline``
-            # raises ``_WorkerCapacityError``; ``_lcm_grep_full_text_with_
-            # deadline`` converts both causes to the deadline payload). The
-            # cap may only take credit when the sub-deadline actually elapsed
-            # -- otherwise an arm that never ran would be reported as
-            # deliberately fenced.
+            # Count a timeout as the deliberate cap only after the FTS
+            # sub-deadline has passed and while the request still has time left.
             capped_expiry = (
                 fts_sub_budget_applied
                 and bool(fts_error.get("timeout"))
@@ -5427,13 +5445,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if capped_expiry:
                 fts_capped_expiry = True
                 timing.fts_capped = True
+                timing.fts_runs.append("capped")
                 degraded_reasons.append(_LCM_RECALL_FTS_CAPPED_REASON)
             else:
+                timing.fts_runs.append("expired" if fts_raised_timeout or fts_error.get("timeout") else "error")
                 degraded_reasons.append("full-text arm unavailable")
                 if DAMAGED_STORE in str(fts_error.get("error")):
                     degraded_reasons.append(fts_error["error"])
                 timed_out = timed_out or bool(fts_error.get("timeout"))
         else:
+            timing.fts_runs.append("ok")
             served_fts_index = getattr(hits, "fts_index", "plain")
             arm_hits["fts"] = hits
             coverage["fts"] = "ok"
@@ -5687,23 +5708,29 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     finally:
                         timing.record("chunk", arm_started)
 
-    # -- FTS re-run (#265). The sub-budget cap is a bet that the semantic arms
-    # will spend the rest of the request. When the capped FTS arm expired and no
-    # semantic arm then produced a hit (provider unusable, or reference-strict
-    # summaries that yielded only non-evidence leads), FTS is again the only arm
-    # that can return evidence, so it runs ONCE more under the REQUEST deadline.
-    # Never runs when a semantic arm has hits, and never past the deadline. As a
-    # fallback run it gets no sub-budget, and a failure is classified like an
-    # uncapped FTS failure, including a worker-capacity timeout before the deadline.
-    if (
+    # -- Retry capped FTS once within the request deadline if the semantic arms
+    # returned no hits (#265). With exact reruns enabled, identifier and quoted
+    # queries can also retry with semantic hits in hand. Per-turn recall (proactive
+    # recall and the pre-answer evidence hook) opts out of that extension so it
+    # keeps the original per-turn behavior.
+    # The optional rerun uses at most half the remaining time, so delivery keeps the rest.
+    fts_rerun = (
         fts_capped_expiry
         and not arm_hits.get("summary")
         and not arm_hits.get("chunk")
         and time.monotonic() < deadline
-    ):
+    )
+    exact_rerun = (
+        fts_capped_expiry
+        and not fts_rerun
+        and kwargs.get("exact_rerun", True)
+        and getattr(engine._config, "recall_exact_rerun_enabled", False)
+        and (is_identifier_shaped_query(query) or bool(extract_quoted_phrases(query)))
+        and time.monotonic() < deadline
+    )
+    if fts_rerun or exact_rerun:
         fts_rerun = True
-        degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
-        _run_fts_arm(fallback=True)
+        _run_fts_arm(fallback=True, optional_rerun=exact_rerun)
 
     timing.fusion_started = time.monotonic()
     ordered, arm_order, arm_weights = fuse_candidates(
@@ -6602,19 +6629,25 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     )
     inactive_payload = {"inactive_process": inactive_process} if inactive_process else {}
     if not session_id:
+        identity = engine.get_runtime_identity()
+        refusal = (identity.get("database_owner") or {}).get("refusal")
         return json.dumps({
-            "error": "No active session",
-            "runtime_identity": engine.get_runtime_identity(),
+            "error": refusal or "No active session",
+            "runtime_identity": identity,
             "token_counter": token_counter_status(),
             "identity_migration": getattr(engine, "identity_migration", None),
             **inactive_payload,
-            "embeddings": _lcm_status_embeddings(engine),
+            "embeddings": (_lcm_status_embeddings(engine) if not refusal
+                           else {"enabled": bool(engine._config.embeddings_enabled)}),
             "config": _lcm_status_config(engine),
             "config_sources": dict(getattr(engine._config, "config_sources", {}) or {}),
         })
 
     # Store stats
-    store_messages = engine._store.get_session_count(session_id)
+    try:
+        store_messages = engine._store.get_session_count(session_id)
+    except StoreOwnerRefused as exc:
+        return json.dumps({"error": str(exc)})
     store_tokens = engine._store.get_session_token_total(session_id)
 
     # DAG stats by depth
@@ -6663,8 +6696,6 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "provider": full_status.get("provider", ""),
         "raw_context_length": full_status.get("raw_context_length", engine.context_length),
         "context_length": engine.context_length,
-        "effective_context_length_cap": full_status.get("effective_context_length_cap"),
-        "effective_context_length_reason": full_status.get("effective_context_length_reason", ""),
         "context_length_source": full_status.get("context_length_source", ""),
         "configured_context_threshold": full_status.get("configured_context_threshold", engine._config.context_threshold),
         "context_threshold": full_status.get("context_threshold", engine._config.context_threshold),

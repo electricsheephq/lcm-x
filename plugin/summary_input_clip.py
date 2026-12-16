@@ -17,7 +17,7 @@ def externalized_preview(content: str) -> str:
     return f"\n[preview: {content[:600]} … {content[-300:]}]"
 
 
-def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[str]] = None) -> List[str]:
+def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[str]] = None, *, preview_room=None, read_preview=None) -> List[str]:
     """Keep legacy floors and cap whole saved previews separately.
 
     ``kinds`` distinguishes message contents, arguments and externalized previews.
@@ -30,12 +30,18 @@ def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[st
         # Labels and placeholders sit outside the text limit, so a chunk of many large results needs its own cap.
         # An eighth holds every preview of a chunk the turn builds from full results (900 of 12,000+ characters each).
         left = budget_tokens // 8
+        if preview_room is not None and not (left := preview_room(out, left)):
+            return out  # the turn's slots are still empty
         for index in reversed(range(len(kinds))):
             if kinds[index] == "saved_preview":
-                if (size := count_tokens(out[index])) <= left:
+                preview = out[index] if read_preview is None else read_preview(index)
+                if (size := count_tokens(preview)) <= left:
                     left -= size
+                    out[index] = preview
                 else:
                     out[index] = ""
+                    if read_preview is not None:
+                        break  # unread turn slots are already empty
         return out
     # Messages and arguments keep at least as many characters as v0.26.0;
     # previews have no legacy floor. Text tokens are bounded by the legacy

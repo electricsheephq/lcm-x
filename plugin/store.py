@@ -35,7 +35,9 @@ from .db_bootstrap import (
     ensure_message_stem_fts,
     held_checkpoint,
     mark_migration_step_complete,
+    hold_store_locks,
     put_store_on_host_list,
+    release_store_locks,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -1007,14 +1009,17 @@ class MessageStore:
     """SQLite-backed immutable message store."""
 
     _ingest_prelock = True
+    _file_locks = None
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
-                 event_time_dates: bool | None = None):
+                 event_time_dates: bool | None = None, store_guard=None):
         self.ingest_prelock_counts = Counter()
         self._ingest_prelock_state = None
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
+        if store_guard is not None:
+            store_guard(self.db_identity)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
             event_time_dates = (
@@ -1047,6 +1052,14 @@ class MessageStore:
         put_store_on_host_list(self.db_identity)  # first: opening can wait for another writer
         self._init_db()
         put_store_on_host_list(self.db_identity)  # a new store has its file only now
+        if store_guard is not None:
+            store_guard.finish(self)
+
+    def hold_locks(self) -> None:
+        """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""
+        if not self._file_locks:
+            self._file_locks = {}
+            hold_store_locks(self._conn, self.db_identity, self._file_locks)
 
     def _init_db(self):
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
@@ -3885,6 +3898,8 @@ class MessageStore:
                 held_checkpoint(conn)
             except sqlite3.Error:
                 pass  # best-effort only; don't let this mask the real close()
+            if self._file_locks:
+                release_store_locks(self._file_locks)
             conn.close()
             self._conn = None
 

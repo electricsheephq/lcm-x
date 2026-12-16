@@ -902,6 +902,7 @@ def protect_message_for_ingest(
                     config=config,
                     hermes_home=hermes_home,
                     tool_name=tool_name,
+                    structured=isinstance(original_content, (list, dict)),
                 )
             if externalized:
                 msg["content"] = externalized["placeholder"]

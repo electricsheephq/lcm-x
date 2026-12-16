@@ -1,40 +1,14 @@
-"""Codex OAuth route detection and effective context-window caps.
+"""Codex OAuth route detection.
 
-Isolated from ``engine.py`` (WS5 seam) so the Codex-specific routing policy —
-which model slugs are on the ChatGPT Codex OAuth route and what effective
-context window that route enforces — lives in one cohesive place. These are
+Isolated from ``engine.py`` (WS5 seam) so the Codex-specific routing checks —
+which provider is the ChatGPT Codex OAuth route and which model slugs on it
+get the gpt-5.5 threshold auto-raise — live in one cohesive place. These are
 pure helpers with no engine state; ``compaction_policy.py`` composes them with
-the compaction threshold and active-assembly policy.
+the compaction threshold policy. LCM budgets against the context length the
+host passes on this route, as on every other provider (#3596).
 """
 
 from __future__ import annotations
-
-# ChatGPT Codex OAuth exposes provider-enforced context windows that can be
-# materially lower than the same model slug on direct OpenAI/OpenRouter routes.
-# Hermes Agent resolves these from chatgpt.com/backend-api/codex/models, with
-# this table as its fallback. LCM sees only the host-advertised context_length;
-# when that value was explicitly overridden above the real Codex OAuth window,
-# we still have to budget against the effective provider window or compaction
-# fires too late and provider requests can overflow.
-_CODEX_OAUTH_CONTEXT_CAPS: dict[str, int] = {
-    "gpt-5.1-codex-max": 272_000,
-    "gpt-5.1-codex-mini": 272_000,
-    "gpt-5.3-codex-spark": 128_000,
-    "gpt-5.3-codex": 272_000,
-    "gpt-5.2-codex": 272_000,
-    # Codex-auth access to gpt-5.4/5.4-mini ends 2026-08-31; rows stay for API
-    # routes. Migrate to gpt-5.6-sol (quality) or gpt-5.6-luna (cost); see
-    # bench/FINDING-F59-COMPACTION-PILOT-P0.md.
-    "gpt-5.4-mini": 272_000,
-    "gpt-5.5": 272_000,
-    "gpt-5.4": 272_000,
-    "gpt-5.2": 272_000,
-    # Live lcm_status measured 272,000 (source=update_model, 2026-08-20 S3);
-    # production evidence is pinned in tests/test_context_aware_clamping.py.
-    # 372K left 272,001-372,000 unclamped, risking late compaction/overflow (#263).
-    "gpt-5.6": 272_000,
-    "gpt-5": 272_000,
-}
 
 
 def _bare_model_slug(model: str | None) -> str:
@@ -43,35 +17,6 @@ def _bare_model_slug(model: str | None) -> str:
 
 def _is_openai_codex_route(provider: str | None) -> bool:
     return (provider or "").strip().lower() == "openai-codex"
-
-
-def _codex_oauth_context_cap(model: str | None, provider: str | None) -> int | None:
-    """Return LCM's best-known Codex OAuth effective context cap.
-
-    This intentionally mirrors Hermes Agent's hardcoded fallback policy, not the
-    direct OpenAI model catalog. A host-provided context_length may be a user
-    override or stale cache entry; Codex OAuth still enforces these lower route
-    windows.
-    """
-    if not _is_openai_codex_route(provider):
-        return None
-    bare_model = _bare_model_slug(model)
-    if not bare_model:
-        return None
-    if bare_model.endswith("-900k"):
-        try:
-            from agent.model_metadata import is_codex_context_variant
-        except ImportError:
-            pass  # Older hosts retain the conservative family cap.
-        else:
-            if is_codex_context_variant(bare_model):
-                return 900_000
-    for slug, cap in sorted(
-        _CODEX_OAUTH_CONTEXT_CAPS.items(), key=lambda item: len(item[0]), reverse=True
-    ):
-        if slug in bare_model:
-            return cap
-    return None
 
 
 def _is_codex_gpt55_route(model: str | None, provider: str | None) -> bool:
