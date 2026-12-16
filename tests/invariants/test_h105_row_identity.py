@@ -79,6 +79,7 @@ def outcome(engine: Any, phase_counts: dict, label: str, expected: int) -> None:
     rows = engine._store.get_session_messages("S")
     phase_counts[label] = len(rows)
     phase_counts[label + "_tool_names"] = [r.get("tool_name") for r in rows if r["role"] == "tool"]
+    phase_counts[label + "_users"] = [str(r["content"])[:40] for r in rows if r["role"] == "user"]
     phase_counts[label + "_reconcile"] = {k: engine._last_ingest_reconciliation.get(k)
                                          for k in ("action", "reason", "cursor")}
     phase_counts[label + "_expected"] = expected
