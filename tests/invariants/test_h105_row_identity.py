@@ -1,17 +1,15 @@
 """I1, floor report B13 rows 1 and 3: one host row, seen live, on the next turn and after a restart, is stored once.
 
-Rows are built as Hermes v1.0.5 (e84079c395) builds them. Every row carries the host's ``message_uid`` and stamp.
-Notes the host sends to the model only are copied below; ``test_note_copies_match_the_host`` checks the copies
-against the host's own helpers when ``LCM_REAL_HERMES_SRC`` names a host tree.
-- model note: gateway/slash_commands_model.py:243; skills note: gateway/slash_commands.py:1357-1372 and
-  hermes_cli/cli_info_mixin.py:1186-1193; speech note: speech/synthesis/streaming.py:55.
-- order: gateway/run_turn_runner.py:1084-1149 (model, then resume, then skills outermost); CLI
-  hermes_cli/cli_chat_turn_mixin.py:538-552 (model, skills, speech outermost).
+Rows are built as Hermes v1.0.5 (e84079c395) builds them, each with the host's ``message_uid`` and stamp. Model-only
+notes are copied below; ``test_note_copies_match_the_host`` checks them against the host's own helpers.
+- model note: gateway/slash_commands_model.py:243; skills note: gateway/slash_commands.py:1358-1372 and
+  hermes_cli/cli_info_mixin.py:1186-1193; speech note: speech/synthesis/streaming.py:55. Order: gateway/run_turn_runner.py
+  :1084-1149 (model, resume, skills outermost); CLI hermes_cli/cli_chat_turn_mixin.py:538-552 (model, skills, speech).
 - clip note kept in the saved row: run_turn_runner.py:1185-1188 with gateway/run_inbound_native_media.py:113-121.
-- saved row: agent/turn_finalizer.py:296 rewrites the live dict in place; agent/session_persistence.py:202 saves
-  ``tool_name or name``; session_rules/turns.py:1341-1345 saves an audio part as an omission marker.
-- name-only tool rows: agent/turn_tool_round.py:126-133; a restored row carries ``tool_name``
-  (persistence/conversation/messages.py:619).
+- saved row: agent/turn_finalizer.py:296 rewrites the live dict in place; agent/session_persistence.py:74-84 keeps the
+  live text as ``api_content`` and :203 saves ``tool_name or name``; session_rules/turns.py:1341-1345 saves audio as a
+  marker. Name-only tool rows: agent/turn_tool_round.py:126-133; restored rows carry ``tool_name`` (persistence/
+  conversation/messages.py:619).
 """
 from __future__ import annotations
 
@@ -72,7 +70,7 @@ USER_SHAPES = {
 
 
 def row(role: str, content: Any, stamp: float, uid: str, **extra: Any) -> dict[str, Any]:
-    return {"role": role, "content": content, "timestamp": stamp, "message_uid": uid.ljust(32, "0"), **extra}
+    return {"role": role, "content": content, "timestamp": stamp, "message_uid": uid.encode().hex().ljust(32, "0"), **extra}
 
 
 def outcome(engine: Any, phase_counts: dict, label: str, expected: int) -> None:
@@ -120,7 +118,8 @@ def test_user_row_with_host_note_is_stored_once(tmp_path: Path, shape: str, next
     head = [row("user", "earlier request", 10., "u0"), row("assistant", "earlier reply", 11., "a0")]
     current = row("user", deepcopy(live_content), 20., "u1")
     tail = [row("assistant", "reply", 21., "a1"), row("user", "next request", 30., "u2")]
-    saved = [*head, row("user", saved_content, 20., "u1"), *tail]
+    sidecar = {"api_content": live_content} if isinstance(live_content, str) else {}  # an audio list has none
+    saved = [*head, row("user", saved_content, 20., "u1", **sidecar), *tail]
 
     def advance(live: list[dict]) -> list[dict]:
         if next_turn == "transcript":  # the gateway rebuilds history from the saved rows each turn
@@ -141,9 +140,11 @@ TOOL_SHAPES = {  # shape: (keys on the live first result, keys on the restored f
 }
 
 
+@pytest.mark.parametrize("restore", ["cli", "gateway"])
 @pytest.mark.parametrize("shape", list(TOOL_SHAPES))
-def test_tool_row_name_keys_store_once(tmp_path: Path, shape: str) -> None:
-    """A mixed batch: the invalid call's result first (turn_tool_round.py:126-133), then a real result."""
+def test_tool_row_name_keys_store_once(tmp_path: Path, shape: str, restore: str) -> None:
+    """A mixed batch: the invalid call's result first (turn_tool_round.py:126-133), then a real result.
+    The gateway restore drops the stamp of every tool-call and tool row (gateway/run.py:1267-1270)."""
     live_keys, restored_keys = TOOL_SHAPES[shape]
     calls = [{"id": f"call_{n}", "type": "function", "function": {"name": n, "arguments": "{}"}}
              for n in ("no_such_tool", "probe")]
@@ -156,6 +157,8 @@ def test_tool_row_name_keys_store_once(tmp_path: Path, shape: str) -> None:
 
     restored = batch(restored_keys)
     restored[3].pop("name")  # a restored row carries tool_name only
+    for item in restored[1:4] if restore == "gateway" else ():
+        item.pop("timestamp")
     counts = three_phases(tmp_path, batch(live_keys), lambda live: [*live, row("user", "next", 30., "u2")],
                           [*restored, row("user", "next", 30., "u2")])
     assert_once(counts)
