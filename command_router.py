@@ -17,6 +17,8 @@ class Route:
 
 ROUTES = (
     Route(("status",), "_status_text"),
+    Route(("map",), "_map_text"),
+    Route(("map", "json"), "_map_json_text"),
     Route(("doctor",), "_doctor_text"),
     Route(("doctor", "clean"), "_doctor_clean_text"),
     Route(("doctor", "source"), "_doctor_source_text"),
@@ -48,6 +50,7 @@ ROUTES = (
 
 FALLBACK_HELP = {
     "status": "`/lcm status` does not accept extra arguments.",
+    "map": "`/lcm map` accepts an optional `json` subcommand.",
     "doctor": (
         "`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, "
         "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "

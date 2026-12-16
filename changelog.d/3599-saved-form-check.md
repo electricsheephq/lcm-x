@@ -1,0 +1,2 @@
+- Fix: The turn now checks the ends of saved tool-result files for the list or object flag, avoiding full reads for recognized structured results when building summary previews (#3599).
+- Changed: In a turn, a saved list or object that is recognised from the end of its file gets no raw-text excerpt in the summary input, even when it does not decode back to its saved form. The preview room such an excerpt used goes to older saved text results of the same piece. The background worker still shows the excerpt, and the content stays stored and readable with `lcm_expand` (#3599).

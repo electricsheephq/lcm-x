@@ -1100,6 +1100,42 @@ def _read_externalized_payload_metadata_prefix_from_handle(
     return "".join(text_parts), fields, False, prefix_truncated
 
 
+def read_externalized_payload_structured_owner(
+    ref: str, *, config, hermes_home: str = "",
+) -> tuple[str, str, str] | None:
+    """Return kind, call and session for a saved structured payload, if known."""
+    try:
+        if not ref or Path(ref).name != ref:
+            return None
+        storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
+        path = storage_dir / ref
+        if not path.is_file():
+            return None
+        with path.open("rb", buffering=0) as handle:
+            end = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, end - 4096))
+            _, newline, suffix = handle.read(4096).partition(b"\n")
+            if not newline:
+                return None
+            # A cut inside a nested value leaves extra closing delimiters.
+            # Parse the suffix as an object to require a top-level flag.
+            tail = json.loads("{" + suffix.decode("utf-8"))
+            if not isinstance(tail, dict) or tail.get("structured") is not True:
+                return None
+            handle.seek(0)
+            _, fields, content_seen, _ = _read_externalized_payload_metadata_prefix_from_handle(
+                handle, max_read_bytes=4096,
+            )
+        if not content_seen:
+            return None
+        for key in ("kind", "tool_call_id", "session_id"):
+            if key not in fields or (key in tail and tail[key] != fields[key]):
+                return None
+        return fields["kind"], fields["tool_call_id"], fields["session_id"]
+    except Exception:
+        return None
+
+
 def read_externalized_payload_metadata_prefix(
     path: Path,
     *,
