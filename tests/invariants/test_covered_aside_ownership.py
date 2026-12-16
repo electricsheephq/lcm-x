@@ -9,6 +9,7 @@ from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants.test_covered_messages_aside import (
     _call,
     _emitted_carrier,
+    _ends_as_main,
     _open_aside,
     _result,
     _staged_view,
@@ -133,23 +134,19 @@ def test_second_choice_covers_a_stored_copy_of_the_host_message(tmp_path, monkey
 @pytest.mark.parametrize("short", [False, True], ids=["full-choice", "before-row-eight"])
 @pytest.mark.parametrize("uid", [True, False], ids=["host-ids", "timestamps"])
 def test_a_reordered_holder_never_claims_an_equal_occurrence(tmp_path, monkeypatch, summaries, uid, cold, short):
-    _state_db(tmp_path, [("S", None, None)])
-    engine = _open_aside(tmp_path)
-    try:
+    """#3202: the retry refuses the reordered holder's claim, gives no result, and the pass ends as without the retry."""
+    def run(path):
+        _state_db(path, [("S", None, None)])
+        engine = _open_aside(path)
         view, ids = _chat(engine, [2, 3, 5, 6, 9, 8, 7, 10], uid=uid, short=short)
         if cold:
             _persist_head(engine, view)
             engine.shutdown()
-            engine = _open_aside(tmp_path)
+            engine = _open_aside(path)
             assert engine._active_emission_proof()["emissions"][0]["retained_source"]["store_id"] == ids[1007.0]
-        before = _rows(engine)
-        already = set(_covered(engine))
-        result, _ = _assert_pass(engine, monkeypatch, view, ids, already, head=view[0])
-        assert result == view
-        assert set(_covered(engine)) == already and not summaries
-        assert _rows(engine) == before
-    finally:
-        engine.shutdown()
+        return engine, engine.compress(view, current_tokens=count_messages_tokens(view))
+
+    _ends_as_main(tmp_path, monkeypatch, run, summaries)
 
 
 @pytest.mark.parametrize("head_source", [None, 1], ids=["plain-head", "row-one-carrier"])
@@ -157,17 +154,29 @@ def test_a_reordered_holder_never_claims_an_equal_occurrence(tmp_path, monkeypat
 @pytest.mark.parametrize("short", [False, True], ids=["full-choice", "before-row-eight"])
 @pytest.mark.parametrize("uid", [True, False], ids=["host-ids", "timestamps"])
 def test_second_choice_refuses_a_reordered_occurrence(tmp_path, monkeypatch, summaries, uid, cold, short, head_source):
+    if head_source is not None:
+        # #3202: with a row-one carrier the retry refuses the reordered occurrence, gives no result, and the pass
+        # ends as without the retry.
+        def run(path):
+            _state_db(path, [("S", None, None)])
+            engine = _open_aside(path)
+            view, ids = _chat(engine, [2, 3, 5, 6, 9, 8, 7, 10], uid=uid, short=short, head_source=head_source)
+            if cold:
+                _persist_head(engine, view)
+                engine.shutdown()
+                engine = _open_aside(path)
+                assert engine._active_emission_proof()["emissions"][0]["retained_source"]["store_id"] == ids[1001.0]
+            return engine, engine.compress(view, current_tokens=count_messages_tokens(view))
+
+        _ends_as_main(tmp_path, monkeypatch, run, summaries)
+        return
     _state_db(tmp_path, [("S", None, None)])
     engine = _open_aside(tmp_path)
     try:
         view, ids = _chat(engine, [2, 3, 5, 6, 9, 8, 7, 10], uid=uid, short=short, head_source=head_source)
         if cold:
-            if head_source is not None:
-                _persist_head(engine, view)
             engine.shutdown()
             engine = _open_aside(tmp_path)
-            if head_source is not None:
-                assert engine._active_emission_proof()["emissions"][0]["retained_source"]["store_id"] == ids[1001.0]
         before = _rows(engine)
         already = set(_covered(engine))
         sent = deepcopy(view)
@@ -180,17 +189,23 @@ def test_second_choice_refuses_a_reordered_occurrence(tmp_path, monkeypatch, sum
 
 
 def test_a_fresh_tail_holder_is_not_summarized_behind_its_back(tmp_path, monkeypatch, summaries):
-    _state_db(tmp_path, [("S", None, None)])
-    engine = _open_aside(tmp_path)
-    try:
+    """#3202: in the first pass the retry gives no result and the pass ends as without it. In the next pass the holder
+    is read or stays uncovered."""
+    def run(path):
+        _state_db(path, [("S", None, None)])
+        engine = _open_aside(path)
         view, ids = _chat(engine, [2, 3, 5, 6, 7, 8], tail_holder=True)
-        already = set(_covered(engine))
-        result, _ = _assert_pass(engine, monkeypatch, view, ids, already, head=view[0])
-        assert result == view and set(_covered(engine)) == already and not summaries
+        run.ids = ids
+        return engine, engine.compress(view, current_tokens=count_messages_tokens(view))
 
+    _ends_as_main(tmp_path, monkeypatch, run, summaries)
+    (tmp_path / "next").mkdir()
+    engine, result = run(tmp_path / "next")
+    ids, already = run.ids, set(_covered(engine))
+    try:
         _persist_head(engine, result)
         engine.shutdown()
-        engine = _open_aside(tmp_path)
+        engine = _open_aside(tmp_path / "next")
         turn = [_user("a new question", 20), {**_user("answer", 21), "role": "assistant"}]
         view = result + turn
         engine.ingest(deepcopy(view))
@@ -238,10 +253,11 @@ def test_the_visible_copy_stays_when_only_the_hidden_copy_is_covered(tmp_path, m
 
 
 @pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
-def test_second_choice_refuses_an_unplaced_occurrence_with_a_stored_host_id(tmp_path, summaries, cold):
-    _state_db(tmp_path, [("S", None, None)])
-    engine = _open_aside(tmp_path)
-    try:
+def test_second_choice_refuses_an_unplaced_occurrence_with_a_stored_host_id(tmp_path, monkeypatch, summaries, cold):
+    """#3202: the retry refuses the unplaced occurrence, gives no result, and the pass ends as without the retry."""
+    def run(path):
+        _state_db(path, [("S", None, None)])
+        engine = _open_aside(path)
         texts = ("go on", "covered long " * 300, "question three " * 40, "answer four " * 30,
                  "continue", "answer six " * 30, "continue", "answer eight " * 200, "tail question", "tail reply")
         stored = [_user(text, n) for n, text in enumerate(texts, 1)]
@@ -250,22 +266,11 @@ def test_second_choice_refuses_an_unplaced_occurrence_with_a_stored_host_id(tmp_
         view, stored_ids = _staged_view(engine, stored, 5, [n - 1 for n in (1, 7, 2, 3, 4, 6, 5, 8, 9, 10)])
         if cold:
             engine.shutdown()
-            engine = _open_aside(tmp_path)
-        before = _rows(engine)
-        already = set(stored_ids[:5])
-        assert set(_covered(engine)) == already
-        # The retry gives no result and the pass ends as on main: no summary, nothing newly covered.
-        # Main's own ending may merge two adjacent assistant messages, so the list is compared by text.
-        result = engine.compress(view, current_tokens=count_messages_tokens(view))
-        assert engine._last_compression_status != "compacted"
-        shown = "\n".join(str(row.get("content")) for row in result)
-        assert all(shown.count(text) >= count for text, count in Counter(text.strip() for text in texts).items()), (
-            "a message's text left the list"
-        )
-        assert set(_covered(engine)) == already and not summaries
-        assert _rows(engine) == before
-    finally:
-        engine.shutdown()
+            engine = _open_aside(path)
+        assert set(_covered(engine)) == set(stored_ids[:5])
+        return engine, engine.compress(view, current_tokens=count_messages_tokens(view))
+
+    _ends_as_main(tmp_path, monkeypatch, run, summaries)
 
 
 def test_second_choice_checks_timestamps_when_host_ids_are_off(tmp_path, monkeypatch, summaries):
@@ -323,9 +328,9 @@ def _assert_retry_stops_before(engine, monkeypatch, view, ids, contradicted_stam
     def observe(state, leaf, action, dependents, step_done):
         choice = retry(state, leaf, action, dependents, step_done)
         if choice is not None:
-            second, _ = choice
+            second, _, commit = choice
             (_, _, consumed, _, _), _, _ = engine._proven_leaf_consumption(second, second.summary_input_chunk, dependents)
-            retry_touched.update(row.get("timestamp") for row in [*state.budget.aside_rows, *consumed])
+            retry_touched.update(row.get("timestamp") for row in [*commit.aside_rows, *consumed])
         return choice
 
     monkeypatch.setattr(engine, "_retry_covered_leaf", observe)

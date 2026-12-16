@@ -282,8 +282,9 @@ def _run_passes(writer, view, shape, mode, conversation, caplog):
     elif (shape, mode) in {("uid-off", "off"), ("host-without-uid", "unset"), ("host-without-uid", "shadow")}:
         assert not skipped
         assert not refused
-        assert [item["leaves"] for item in passes] == [8]
-        assert frontier == 25
+        # #3202: the retry stores its own leaf and the call returns; the next call goes on.
+        assert [item["leaves"] for item in passes] == [1]
+        assert frontier == 10
         assert Counter(_covered(writer)) == Counter(row[0] for row in after if row[0] <= frontier)
     elif shape in _REFUSED and not (mode == "on" and shape in _UID_TRIM_PROGRESS):
         assert not skipped

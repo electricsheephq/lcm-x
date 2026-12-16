@@ -99,13 +99,50 @@ def test_one_compress_commits_the_aside_only_with_its_leaf(tmp_path, monkeypatch
             assert _covered(engine) == ids[:6]
         assert [row["store_id"] for row in _rows(engine)] == ids
         logs = [r.message for r in caplog.records if "covered messages set aside" in r.message]
-        assert logs == [f"LCM covered messages set aside: 1 {'stayed' if failure else 'left'}"]
+        # #3202: the aside is recorded only with its stored leaf.
+        assert logs == ([] if failure else ["LCM covered messages set aside: 1 left"])
     finally:
         engine.shutdown()
 
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+_ROW_KEYS = ("store_id", "source", "role", "content", "tool_call_id", "tool_calls", "tool_name", "conversation_id",
+             "observed_at")
+
+
+def _outcome(engine, result):
+    """What a pass leaves: the returned list, the stored rows, the summary nodes and their sources, the status."""
+    return {
+        "result": result,
+        "rows": [{key: row.get(key) for key in _ROW_KEYS} for row in _rows(engine)],
+        "nodes": [(node.node_id, node.depth, node.summary, list(node.source_ids), node.source_type)
+                  for node in engine._dag.get_session_nodes(engine._session_id)],
+        "status": (engine._last_compression_status, engine._last_compression_noop_reason),
+    }
+
+
+def _ends_as_main(tmp_path, monkeypatch, run, summaries=None):
+    """#3202: ``run(path)`` builds a chat in a fresh store and compresses it; it returns ``(engine, result)``. The control
+    is the same chat with the retry unable to act. Both end alike. Returns both outcomes and their summary calls."""
+    outcomes = []
+    for name in ("retry", "control"):
+        path = tmp_path / name
+        path.mkdir()
+        before = len(summaries) if summaries is not None else 0
+        with monkeypatch.context() as patch:
+            if name == "control":
+                patch.setattr(lcm_engine.LCMEngine, "_retry_covered_leaf", lambda *args, **kwargs: None)
+            engine, result = run(path)
+            try:
+                outcomes.append({**_outcome(engine, result),
+                                 "calls": len(summaries) - before if summaries is not None else None})
+            finally:
+                engine.shutdown()
+    assert outcomes[0] == outcomes[1]
+    return outcomes
 
 
 def test_healthy_repeated_text_chats_match_base(tmp_path, summaries):
@@ -437,9 +474,10 @@ def test_retry_reads_unproven_rows_between_covered_runs(tmp_path, monkeypatch, s
 
 
 def test_retry_refuses_a_second_choice_that_still_has_a_covered_row(tmp_path, monkeypatch, summaries, caplog):
-    _state_db(tmp_path, [("S", None, None)])
-    engine = _open_aside(tmp_path)
-    try:
+    """#3202: the retry refuses, gives no result and records no aside; the pass ends as without the retry."""
+    def run(path):
+        _state_db(path, [("S", None, None)])
+        engine = _open_aside(path)
         view, ids = _seed(engine, uid=False)
         view = view[1:]
         prepare = engine._leaf_summary_input
@@ -453,14 +491,11 @@ def test_retry_refuses_a_second_choice_that_still_has_a_covered_row(tmp_path, mo
             return rows, originals, claims
 
         monkeypatch.setattr(engine, "_leaf_summary_input", include_covered_row)
-        caplog.set_level(logging.INFO)
-        result = engine.compress(view, current_tokens=count_messages_tokens(view))
-        assert not summaries
-        assert result == view and _covered(engine) == ids[:5]
-        assert [r.message for r in caplog.records if "covered messages set aside" in r.message] == [
-            "LCM covered messages set aside: 1 stayed"]
-    finally:
-        engine.shutdown()
+        return engine, engine.compress(view, current_tokens=count_messages_tokens(view))
+
+    caplog.set_level(logging.INFO)
+    _ends_as_main(tmp_path, monkeypatch, run, summaries)
+    assert not [r.message for r in caplog.records if "covered messages set aside" in r.message]
 
 
 def _call(i, uid=True):
@@ -528,27 +563,20 @@ def test_a_recorded_stuck_chat_compacts_again(tmp_path, summaries):
         engine.shutdown()
 
 
-def test_a_recorded_trimmed_proof_stays_stuck_when_neither_claimant_owns_the_row(tmp_path, summaries):
-    engine, chat = _recorded_stuck_chat(tmp_path, "trimmed-proof")
-    view = chat["list"]
-    nodes = engine._dag.get_session_nodes(engine._session_id)
-    try:
+def test_a_recorded_trimmed_proof_stays_stuck_when_neither_claimant_owns_the_row(tmp_path, monkeypatch, summaries):
+    """#3202: neither claimant owns the row, so the retry gives no result; every turn ends as without the retry."""
+    def run(path):
+        engine, chat = _recorded_stuck_chat(path, "trimmed-proof")
+        view, trail = chat["list"], []
         for turn in [[], *chat["turns"]]:
-            before = _rows(engine)
             view = [*view, *deepcopy(turn)]
             engine._no_progress_hold = None
             engine._clear_persisted_no_progress_hold()
-            result = engine.compress(view, current_tokens=chat["threshold"] + 1)
-            assert result == view
-            assert engine._dag.get_session_nodes(engine._session_id) == nodes
-            after = _rows(engine)
-            assert after[:len(before)] == before
-            assert [(row["observed_at"], row["role"], row["content"]) for row in after[len(before):]] == [
-                (row["timestamp"], row["role"], row["content"]) for row in turn
-            ]
-        assert not summaries
-    finally:
-        engine.shutdown()
+            trail.append((engine.compress(view, current_tokens=chat["threshold"] + 1),
+                          engine._last_compression_status, engine._last_compression_noop_reason))
+        return engine, trail
+
+    _ends_as_main(tmp_path, monkeypatch, run, summaries)
 
 
 _STEER = "\n[OUT-OF-BAND USER MESSAGE]\nSend the next report to Lee\n[/OUT-OF-BAND USER MESSAGE]"
