@@ -49,6 +49,16 @@ AUDIO = [{"type": "text", "text": TEXT}, {"type": "input_audio", "input_audio": 
 AUDIO_SAVED = TEXT + "\n[audio omitted: not kept in saved history]"
 
 
+@pytest.fixture(autouse=True)
+def uid_mode(monkeypatch: pytest.MonkeyPatch) -> str:
+    """``H105_UID_MODE`` (test-only) sets LCM_HOST_MESSAGE_UID (config.py:305-322, read live; shadow by default)."""
+    from hermes_lcm.config import host_message_uid_mode
+
+    if mode := os.environ.get("H105_UID_MODE"):
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    return host_message_uid_mode()
+
+
 def note(text: str, *notes: str) -> str:
     """hermes_cli/cli_render.py:855 and run_turn_runner.py:1077 on a string: each note goes in front."""
     for item in notes:
@@ -101,7 +111,7 @@ def three_phases(tmp_path: Path, live: list[dict], next_turn, restored: list[dic
         view = [*deepcopy(restored), row("assistant", "second reply", 31., "a2"), row("user", "third", 40., "u3")]
         engine.ingest(view)
         outcome(engine, counts, "restart", len(view))
-    counts["label"] = verdict(counts)
+    counts["label"], counts["uid_mode"] = verdict(counts), os.environ.get("LCM_HOST_MESSAGE_UID", "unset")
     print("ROWS-A " + json.dumps(counts, sort_keys=True))
     return counts
 
@@ -224,6 +234,7 @@ def test_noted_row_through_compaction_is_stored_once(tmp_path: Path, monkeypatch
                         leaf_chunk_tokens=400, context_threshold=0.001) as engine:
         view = list(engine.compress([*deepcopy(history), row("user", live_content, 100., "u1")], force=True))
         counts["status"] = [engine._last_compression_status, engine._last_compression_noop_reason]
+        counts["uid_mode"] = os.environ.get("LCM_HOST_MESSAGE_UID", "unset")
         counts["last_row_noted"] = view[-1].get("content") == live_content
         person(engine, "after_compress")
         view[-1]["content"] = saved_content  # the finalizer's in-place override
