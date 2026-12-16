@@ -1074,7 +1074,8 @@ The recorded size changes in these ways:
 
 - A response that Hermes reports with usage for the session's own
   conversation sets it to the prompt size in that report.
-- Hermes's own compaction clears it, and the pause then cannot start again
+- A compaction that Hermes runs (an automatic one, an overflow recovery or
+  a manual `/compress`) clears it, and the pause then cannot start again
   until a response with usage is reported.
 - A response without usage never raises it. Hermes skips the usage report
   for such a response unless a compaction verdict is pending; in that one
