@@ -1,6 +1,6 @@
 # LCM-X project state
 
-This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. The [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) names the current release; this page does not repeat it. The summaries below carry their own dates.
+This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. The [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) names the current release. The v0.33.0-rc1 identity below records the release cut.
 
 ## Naming and compatibility
 
@@ -12,7 +12,7 @@ The project is **LCM-X — Lossless Context Memory eXtension**. From v0.24.0 (#4
 | Plugin manifest and install directory | `hermes-lcm-x` (legacy, v0.23.x and earlier: `hermes-lcm`) |
 | Runtime context engine | `lcm-x` (legacy alias `lcm` accepted with a deprecation warning) |
 | Bundled skill | `hermes-lcm` (unchanged) |
-| Latest stable | The release marked **Latest** on the [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (ships `hermes-lcm-x` / `lcm-x`) |
+| Latest stable at the v0.33.0 cut | `v0.32.1@4508e0dd582a884f2eaea9a64434c7dc7b9a1c9c` (ships `hermes-lcm-x` / `lcm-x`) |
 
 The rename is a breaking change with a documented migration path; see the operator guide's migration section. Historical notes and upstream evidence retain the names and identities used when they were created.
 
@@ -20,7 +20,9 @@ The rename is a breaking change with a documented migration path; see the operat
 
 Each release since v0.27.0 has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) goes back to v0.16.
 
-The rest of this section is the summary of v0.30.0, kept from its GA (2026-11-12, `6260c31fbce11e4cd542878f1f6a37410d678ae8`). The stable release before it was `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
+v0.33.0 is a minor release on [v0.32.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.32.1). It requires Hermes 1.0.3 or newer. On an older Hermes, stay on v0.32.1. Day, week and month rollup builds read in pages by default (`LCM_ROLLUP_PAGED_READ_ENABLED=true`). Set it to `false` to restore the 4,096-summary limit. Outside the active profile's default store path, LCM-X refuses a store stamped for another Hermes profile unless `LCM_ALLOW_SHARED_DATABASE=true`. No tables or columns change. To roll back, reinstall v0.32.1 with `--force --ref 4508e0dd582a884f2eaea9a64434c7dc7b9a1c9c` and keep the database.
+
+The following summary of v0.30.0 comes from its GA (2026-11-12, `6260c31fbce11e4cd542878f1f6a37410d678ae8`). The stable release before it was `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
 
 The [published GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.0) describe a minor release that works toward "nothing lost": storing each message once across retries, replays and restarts. The schema version stays 5, with no new columns in `messages`; the ingest ledger adds its own tables. Rolling back to v0.29.2 loses no rows; one case stores a copy (#2552). No answer-quality gain is claimed. Local semantic recall stays the shipped default, as from v0.29.0:
 
@@ -34,7 +36,7 @@ The [published GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v
 
 The source snapshot used for this reconciliation is `main@2c1ca2c9aa639cd00fc615680d3164e75a4c4e92`. Stable and main are different proof planes: stable is the released product baseline, while main contains later development and documentation work. Do not describe a main checkout as the installed stable release merely because it contains stable commits.
 
-v0.30.0 is its sixth candidate's tree plus the release notes. Its candidates were cut from main up to rc3 and from rc4 on the `release/v0.30.x` branch, so main stayed open during the gate. Later v0.30.x patch trains, starting with v0.30.1, are cut from that branch. Main still carries the identity `0.30.0` (`hermes-lcm-x`). The order after v0.30.0, including LCM-X for Claude Code as its own release unit and the cloud steps, is in the [roadmap](../ROADMAP.md#the-order-roadmap-v6). Releases with product code are rc-first under `bench/specs/RELEASE-READINESS-V1.md`; the release identity test keeps `plugin.yaml`, README, the operator guide, CHANGELOG and the bug-report template synchronized.
+v0.30.0 is its sixth candidate's tree plus the release notes. Its candidates were cut from main up to rc3 and from rc4 on the `release/v0.30.x` branch, so main stayed open during the gate. Later v0.30.x patch trains, starting with v0.30.1, are cut from that branch. This tree carries the identity `hermes-lcm-x v0.33.0`, cut from `main@d083abf0c12472ac2e8d63f3732d79f84cf4c363` on `release/v0.33.0`. The `v0.33.0-rc1` tag carries it first. The order after v0.30.0, including LCM-X for Claude Code as its own release unit and the cloud steps, is in the [roadmap](../ROADMAP.md#the-order-roadmap-v6). Releases with product code are rc-first under `bench/specs/RELEASE-READINESS-V1.md`; the release identity test keeps `plugin.yaml`, README, the operator guide, CHANGELOG and the bug-report template synchronized.
 
 ## Reference-agent acceptance state
 
