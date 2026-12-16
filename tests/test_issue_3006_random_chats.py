@@ -32,6 +32,8 @@ BEFORE = {
     458: (6, 2, True, 0), 459: (3, 13, True, 3), 461: (6, 4, True, 0), 469: (6, 6, True, 0), 500: (4, 42, True, 7),
     519: (5, 13, True, 2), 537: (4, 7, True, 1),
 }
+# Covered messages are set aside (#3202). These chats were refused to the end before; the numbers are what they reach now.
+FREED = {60: (0, 72, False, 0), 211: (0, 73, False, 1), 714: (0, 42, False, 2), 1281: (0, 60, False, 0)}
 
 
 def _message(row):
@@ -64,7 +66,7 @@ def _turn(rng, chat):
     return out
 
 
-@pytest.mark.parametrize("seed", BEFORE)
+@pytest.mark.parametrize("seed", [*BEFORE, *FREED])
 def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkeypatch):
     monkeypatch.setattr(message_patterns, "_regex_engine", _TimeoutRegex)
     rng = random.Random(seed)
@@ -105,7 +107,7 @@ def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkey
         sent = Counter(row for row in chat["sent"] if not (ignores and row[1] == "thanks"))
         stored = Counter(_message(row) for row in _rows(engine))
         assert not sent - stored
-        wasted_before, covered_before, refused_before, copies_before = BEFORE[seed]
+        wasted_before, covered_before, refused_before, copies_before = {**BEFORE, **FREED}[seed]
         assert sum((stored - sent).values()) <= copies_before
         assert wasted < wasted_before or wasted == wasted_before == 0
         assert len(covered) >= covered_before and refused <= refused_before

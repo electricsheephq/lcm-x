@@ -344,17 +344,20 @@ class HostUidShadowMixin:
             return source
 
     def _host_uid_resolve(self, messages, identities=None, *, excluded=(), prefix_only=False, fetched=None,
-                          bound_uids=None, held=None, avoid=(), reowned=(), defer_tool_segments=False):
+                          bound_uids=None, held=None, avoid=(), reowned=(), defer_tool_segments=False,
+                          covered_aside=False):
         """Resolve durable occurrences and optionally report placeholder versions superseded by their source.
 
         The receipt replay and the session-id window's UID prefix and post-cursor resolves pass validated
         ``reowned`` IDs. Those rows must still belong to this session's lineage.
         Receipt replay defers the tool segment check until it combines UID and stamp matches.
         """
-        if not self._uid_recognition_enabled():
+        if not (host_message_uid_mode() != "off" and self._uid_recognition_allowed()
+                if covered_aside else self._uid_recognition_enabled()):
             return {}
         uids = [m.get("message_uid") for m in messages]
         wanted = {uid for uid in uids if _valid_uid(uid)}
+        counts = Counter(uid for uid in uids if _valid_uid(uid)) if covered_aside else {}
         if not wanted or prefix_only and not _valid_uid(uids[0]) or (lineage := self._host_uid_lineage_key()[0]) is None:
             return {}
         try:
@@ -381,6 +384,8 @@ class HostUidShadowMixin:
                             break
                         continue
                     candidates = [(sid, kind) for sid, kind in bindings.get(uid, ()) if sid in owned and sid not in claimed]
+                    if covered_aside and counts[uid] != 1:
+                        continue
                     hit = next((sid for sid, kind in candidates
                                 if kind == "canonical" and sid not in avoid
                                 and self._uid_placeholder_source(message, owned[sid])), None)
@@ -393,6 +398,13 @@ class HostUidShadowMixin:
                         hit = next((sid for sid, kind in candidates if kind == "canonical" and sid in avoid
                                     and self._uid_placeholder_source(message, owned[sid])), None)
                     if hit is not None:
+                        if covered_aside and len(candidates) > 1:
+                            pruned = self._uid_placeholder_source(message, owned[hit])
+                            if any(sid != hit and (
+                                    kind == "canonical" and self._uid_placeholder_source(message, owned[sid])
+                                    if pruned else self._host_uid_bytes_match([sid], identity, owned, lossless=True))
+                                   for sid, kind in candidates):
+                                continue
                         resolved[idx] = owned[hit]
                         claimed.add(hit)
                         continue

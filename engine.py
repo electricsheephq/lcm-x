@@ -194,7 +194,7 @@ from .compaction import (
 from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
-from .compress_run import CompressRun
+from .compress_run import SENT_LEAF_PROMPT, CompressRun
 from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
@@ -3821,7 +3821,10 @@ class LCMEngine(
                 batch = sorted(batch, key=lambda m: order[id(m)])
             if stamps:
                 budget["stamps"] = [stamps.get(id(message)) for message in batch]
-            return self._serialize_messages_with_clip(batch, **budget)
+            text, clipped = self._serialize_messages_with_clip(batch, **budget)
+            if (sent := SENT_LEAF_PROMPT.get()) is not None:
+                sent[:] = [str(text)]
+            return text, clipped
 
         cache = self._active_leaf_budget_cache() if stamps else None
         cost = (stamped_leaf_cost(self._config, stamps, reserve_user_tag=True,
@@ -13693,10 +13696,13 @@ class LCMEngine(
                 budget_head_ids=budget_head_ids,
                 discard_leading_assistant_witnesses=leading_msg is None and not result,
             )
-        carried_tail, tail_selected = self._emit_summary_carrier(
-            summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
-            source_id if tail_selected and tail_selected[0] is unwrapped else None,
-        )
+        # Keep survivor fields when a leaf advances past already-covered rows.
+        aside = getattr(getattr(self._thread_context, "foreground_budget", None), "committed_aside", None)
+        if aside is None:
+            carried_tail, tail_selected = self._emit_summary_carrier(
+                summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
+                source_id if tail_selected and tail_selected[0] is unwrapped else None,
+            )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
                                          proactive_msg, generated_context_row, tail_selected)
         if omitted:
@@ -13741,6 +13747,7 @@ class LCMEngine(
         if stub_replay is None:
             result = self._sanitize_active_context_messages(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
+                **({"merge_adjacent_assistants": False} if aside else {}),
             )
         if leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
