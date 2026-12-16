@@ -1,12 +1,6 @@
-"""Hermes v1.0.x host rewrites against LCM-X output (floor report B4 items 1 and 13; test-only probes).
-
-B4.1: the host's reply anchor restores every visible row of the latest reply, including a text row that carries
-tool calls, plus its tool group. LCM-X's #1162 E logic and its test copy model only the last visible row.
-B4.13: the host's pre-call repair drops stray tool results and prunes unanswered tool calls before it merges
-consecutive user rows. A drop LCM-X did not foresee can merge a person's row into a row it stamped model-only.
-
-Host code runs in a subprocess of the real Hermes (``LCM_REAL_HERMES_SRC``), as the #1201 probes do. Each check
-prints one JSON record line (``B4.1 ...`` / ``B4.13 ...``) so ``-rA`` keeps the evidence on a green run."""
+"""Hermes v1.0.x host rewrites against LCM-X output (floor report B4.1 multi-row reply anchor, B4.13 repair drops
+that make a person's row adjacent to a model-only row). Host code runs in a real-Hermes subprocess, as the #1201
+probes do; each check prints one JSON record line so ``-rA`` keeps the evidence on a green run."""
 
 from __future__ import annotations
 
@@ -25,12 +19,9 @@ pytestmark = pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reaso
 
 _ANCHOR_PROBE = _HOST_IMPORTS + """
 import logging
-logs = []
-handler = logging.Handler()
+logs, handler, anchor_log = [], logging.Handler(), logging.getLogger("agent.conversation_compression_reply_anchor")
 handler.emit = lambda record: logs.append(record.getMessage())
-anchor_log = logging.getLogger("agent.conversation_compression_reply_anchor")
-anchor_log.addHandler(handler)
-anchor_log.setLevel(logging.INFO)
+anchor_log.addHandler(handler), anchor_log.setLevel(logging.INFO)
 from agent.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
 results = []
 for original, compressed in json.load(sys.stdin):
@@ -139,8 +130,8 @@ def _asst(*calls, content=""):
     return {"role": "assistant", "content": content, **({"tool_calls": list(calls)} if calls else {})}
 
 
-def _tool(call_id, content="result"):
-    return {"role": "tool", "tool_call_id": call_id, "content": content}
+def _tool(call_id):
+    return {"role": "tool", "tool_call_id": call_id, "content": "result"}
 
 
 # Rows placed between a generated user row LCM-X stamps model-only and a person's row.
