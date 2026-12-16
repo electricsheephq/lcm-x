@@ -235,3 +235,80 @@ def test_the_visible_copy_stays_when_only_the_hidden_copy_is_covered(tmp_path, m
         assert len(summaries) == 1 and "continue" not in summaries[0]
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
+def test_second_choice_refuses_an_unplaced_occurrence_with_a_stored_host_id(tmp_path, summaries, cold):
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        texts = ("go on", "covered long " * 300, "question three " * 40, "answer four " * 30,
+                 "continue", "answer six " * 30, "continue", "answer eight " * 200, "tail question", "tail reply")
+        stored = [_user(text, n) for n, text in enumerate(texts, 1)]
+        for row in stored[1::2]:
+            row["role"] = "assistant"
+        view, stored_ids = _staged_view(engine, stored, 5, [n - 1 for n in (1, 7, 2, 3, 4, 6, 5, 8, 9, 10)])
+        if cold:
+            engine.shutdown()
+            engine = _open_aside(tmp_path)
+        before = _rows(engine)
+        already = set(stored_ids[:5])
+        assert set(_covered(engine)) == already
+        # The retry gives no result and the pass ends as on main: no summary, nothing newly covered.
+        # Main's own ending may merge two adjacent assistant messages, so the list is compared by text.
+        result = engine.compress(view, current_tokens=count_messages_tokens(view))
+        assert engine._last_compression_status != "compacted"
+        shown = "\n".join(str(row.get("content")) for row in result)
+        assert all(text.strip() in shown for text in texts), "a message's text left the list"
+        assert set(_covered(engine)) == already and not summaries
+        assert _rows(engine) == before
+    finally:
+        engine.shutdown()
+
+
+def test_second_choice_checks_timestamps_when_host_ids_are_off(tmp_path, monkeypatch, summaries):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        texts = ("continue", "old covered " * 90, "old second " * 480, "covered neighbour",
+                 "first new " * 25, "second new " * 25, "continue", "reply eight " * 25, "continue", "recent reply")
+        stored = [_user(text, n, uid=n > 4) for n, text in enumerate(texts, 1)]
+        for row in stored[1::2]:
+            row["role"] = "assistant"
+        view, stored_ids = _staged_view(engine, stored, 4, [n - 1 for n in (2, 3, 5, 6, 9, 8, 7, 10)])
+        ids = dict(zip((row["timestamp"] for row in stored), stored_ids))
+        before = _rows(engine)
+        already = set(stored_ids[:4])
+        assert set(_covered(engine)) == already
+        sent = deepcopy(view)
+        result, _ = _assert_pass(engine, monkeypatch, view, ids, already)
+        assert result == view == sent
+        assert set(_covered(engine)) == already and not summaries
+        assert _rows(engine) == before
+    finally:
+        engine.shutdown()
+
+
+def test_second_choice_can_compact_before_a_misplaced_occurrence(tmp_path, monkeypatch, summaries):
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        texts = ("continue", "covered long 1 " * 300, "continue", "answer 3 " * 30,
+                 "continue", "answer 5 " * 200, "continue", "answer 7 " * 40,
+                 "continue", "answer 9 " * 30, "question 10 " * 3, "answer 11 " * 200)
+        stored = [_user(text, n, uid=n in {2, 5, 6, 7, 9, 12}) for n, text in enumerate(texts, 1)]
+        for row in stored[1::2]:
+            row["role"] = "assistant"
+        view, stored_ids = _staged_view(engine, stored, 4, (1, 4, 2, 3, 8, 9, 10, 11))
+        ids = dict(zip((row["timestamp"] for row in stored), stored_ids))
+        before = _rows(engine)
+        already = set(stored_ids[:4])
+        assert set(_covered(engine)) == already
+        result, _ = _assert_pass(engine, monkeypatch, view, ids, already)
+        assert engine.last_compression_status == "compacted"
+        assert result[-4:] == view[-4:]
+        assert set(_covered(engine)) - already == {ids[1005.0]}
+        assert len(summaries) == 1 and _rows(engine) == before
+    finally:
+        engine.shutdown()

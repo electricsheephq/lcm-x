@@ -5870,22 +5870,26 @@ class CompactionMixin:
                 return None
             if pos >= second.aside_prefix and (placed.get(key, 0) > frontier or ids):
                 read_new = True
-        if not read_new or not self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)[2]:
+        if not read_new:
+            return None
+        (_, _, consumed_rows, _, _), _, proven = self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)
+        if not proven:
             return None
         # Text and order can give a message the placement of an equal occurrence.
         uid_sources = {id(rows[i]): stored["store_id"] for i, stored in resolved.items()}
-        for row in second.selected_raw_chunk:
-            if (sid := placed.get(id(row), 0)) <= frontier:
-                continue
-            if uid_sources.get(id(row), sid) != sid:
-                # The host ID can still name the original of a stored replay copy.
-                try:
-                    if not self._aside_stored_copy(row, sid):
-                        return None
-                except sqlite3.Error:
+        for row in consumed_rows:
+            key = id(row)
+            sid = placed.get(key, 0)
+            uid_sid = uid_sources.get(key)
+            if sid <= frontier:
+                if uid_sid is not None and uid_sid > frontier:
                     return None
+                continue
             try:
-                if self._aside_claim_row(row, {sid}) is None:
+                # The host ID can still name the original of a stored replay copy.
+                if uid_sid is not None and uid_sid != sid and not self._aside_stored_copy(row, sid):
+                    return None
+                if self._aside_claim_row(row, {sid}, check_timestamp_with_uid=uid_sid is None) is None:
                     return None
             except sqlite3.Error:
                 return None  # A check that cannot be made ends the retry.

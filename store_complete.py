@@ -357,12 +357,14 @@ class StoreCompleteMixin:
             break
         return heads, owners, displaced
 
-    def _aside_claim_row(self, message, possible):
+    def _aside_claim_row(self, message, possible, *, check_timestamp_with_uid=False):
         """One independently identified row, with no contradictory host stamp."""
         if not possible or len(possible) != 1:
             return None
         sid = next(iter(possible))
-        if not message.get("message_uid") and (stamp := _normalize_observed_at(message.get("timestamp"))) is not None:
+        if (check_timestamp_with_uid or not message.get("message_uid")) and (
+            stamp := _normalize_observed_at(message.get("timestamp"))
+        ) is not None:
             rows = self._store.find_rows_by_observed_at(
                 self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
             )
