@@ -1350,14 +1350,15 @@ because the codex app-server compacts its own thread without a pre-compaction
 boundary (`agent/conversation_compression_checkpoint.py`, called from
 `agent/agent_init.py`). Disable the setting or use another API mode.
 
-### The `codex_app_server` API mode is not supported
+### The Codex app-server runtime is not supported
 
 Known limitation ([#3653](https://github.com/electricsheephq/lcm-x/issues/3653)):
-LCM-X does not support Hermes' `codex_app_server` API mode. In that mode
-Hermes runs each turn in a Codex app-server subprocess. No compaction
-reaches LCM-X, its recall tools are not offered to the model, and a
-session's turns are stored late or not at all. Use another API mode with
-LCM-X.
+LCM-X does not support Hermes' opt-in Codex app-server runtime, the setting
+`model.openai_runtime: codex_app_server`. With it on, Hermes runs each turn
+in a Codex app-server subprocess. No compaction reaches LCM-X, its recall
+tools are not offered to the model, and a session's turns are stored late
+or not at all. Codex and GPT models work with LCM-X in Hermes' default
+runtime: unset that setting, or set it to `auto`.
 
 ### Preset inspection and dry-run suggestions
 
