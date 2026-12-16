@@ -220,10 +220,10 @@ def test_noted_row_through_compaction_is_stored_once(tmp_path: Path, monkeypatch
         mine = [str(r["content"])[:40] for r in rows if r["role"] == "user" and str(r["content"]).endswith(TEXT)]
         counts[label] = {"rows": len(rows), "person": len(mine), "heads": mine}
 
-    with engine_context(tmp_path, window=128000, session_id="S", conversation_id="conv") as engine:
-        engine._config.fresh_tail_count = 4
+    with engine_context(tmp_path, window=128000, session_id="S", conversation_id="conv", fresh_tail_count=4,
+                        leaf_chunk_tokens=400, context_threshold=0.001) as engine:
         view = list(engine.compress([*deepcopy(history), row("user", live_content, 100., "u1")], force=True))
-        counts["status"] = engine._last_compression_status
+        counts["status"] = [engine._last_compression_status, engine._last_compression_noop_reason]
         counts["last_row_noted"] = view[-1].get("content") == live_content
         person(engine, "after_compress")
         view[-1]["content"] = saved_content  # the finalizer's in-place override
@@ -233,5 +233,5 @@ def test_noted_row_through_compaction_is_stored_once(tmp_path: Path, monkeypatch
         engine.ingest([*view, row("user", "next request", 110., "u2")])
         person(engine, "after_next_turn")
     print("ROWS-A-E2E " + shape + " " + json.dumps(counts, sort_keys=True))
-    assert counts["status"] == "compacted", counts
+    assert counts["status"][0] == "compacted", counts
     assert [counts[k]["person"] for k in ("after_compress", "after_turn_end", "after_next_turn")] == [1, 1, 1], counts
