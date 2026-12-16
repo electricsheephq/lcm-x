@@ -1360,7 +1360,8 @@ app-server subprocess. No compaction reaches LCM-X, its recall tools are
 not offered to the model, and a session's turns are stored late or not at
 all. Codex and GPT models work with LCM-X in Hermes' default runtime: unset
 `model.openai_runtime` or set it to `auto`, and set `model.api_mode` to
-another mode or unset it.
+another mode or unset it. The change takes effect in the next session, so
+start a new one.
 
 ### Preset inspection and dry-run suggestions
 
