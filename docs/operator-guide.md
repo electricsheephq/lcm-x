@@ -623,11 +623,11 @@ renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
 `LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses
 it stopped, and move every file whose name starts with the store's file name
 (its `-wal`, `-shm` and `.records` files among them), giving each the new name
-with the same ending (`a.db-wal` becomes `lcm.db-wal`). Saved tool results stay in
-the `lcm-large-outputs` folder of the profile that opens the store, so a store moved
-into another profile's folder needs the old folder's results copied across too, as
+with the same ending (`a.db-wal` becomes `lcm.db-wal`), as
 [While Hermes runs, leave the store's files alone](#while-hermes-runs-leave-the-stores-files-alone)
-describes.
+describes. Saved tool results stay in the opening profile's `lcm-large-outputs` folder,
+or in the folder that `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH` names, so a store moved
+into another profile's folder needs its results copied to where the new profile looks.
 
 Malformed boolean, integer, or float values in the uniform `LCM_*` field loader
 keep the default and appear in `config_source_warnings` in `lcm_status` JSON,
