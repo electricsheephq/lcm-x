@@ -98,7 +98,9 @@ because a summary must be shorter than its source. The turn stops reading at
 the first preview that does not fit, so it can omit a smaller, older one. It
 leaves the placeholder in place when the file is missing or invalid, and for a
 saved list or object. The turn can tell from the ends of a saved file that it
-holds a list or object and skip reading the whole file. The worker reads a
+holds a list or object and skip reading the whole file. A saved list or
+object that does not decode back to its saved form then gets no excerpt in
+the turn, while the worker still shows one. The worker reads a
 large raw text from its file and keeps the placeholder when the file is missing.
 A turn shows a user's large text as
 its placeholder until the engine restarts, so the worker can read more of it
