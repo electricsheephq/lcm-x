@@ -88,7 +88,7 @@ def test_no_compaction_recorded(engine, sweep):
     engine._last_threshold_full_sweep = sweep
     engine.last_prompt_tokens = 0
     result = command.handle_lcm_command("map", engine)
-    assert "no compaction recorded since start" in result
+    assert "no threshold sweep recorded since start" in result
     assert "Prompt" in result
     rows = _rows(_output(engine))
     assert {row_id for row_id, row in rows.items() if row["status"] == "n/a"} == {
@@ -108,7 +108,7 @@ def test_next_request_prompt_unobserved(engine, provider_field, is_pending, expe
     sweep.update(provider_field)
     engine._pending_after_pass_prompt = (sweep if is_pending else {}, 233_000, 165_000)
     output = _output(engine)
-    assert output["last_compaction"]["provider_prompt_tokens_next_request"] == expected
+    assert output["last_threshold_sweep"]["provider_prompt_tokens_next_request"] == expected
     assert _rows(output)["real_prompt_above_depth_target"]["status"] == "n/a"
     assert expected in command.handle_lcm_command("map", engine)
 
@@ -131,7 +131,7 @@ def test_partial_publication_failure_record_renders(engine):
     result = command.handle_lcm_command("map", engine)
     assert "publication_lock" in result
     assert "1.2 seconds" in result
-    assert "Returned list: not measured" in result
+    assert "Sweep output (before the final fit): not measured" in result
     assert _rows(_output(engine))["summary_prefix_at_cap"]["status"] == "n/a"
 
 
@@ -170,8 +170,8 @@ def test_json_is_sorted_and_reports_only_map_facts(engine):
         "context_length": 400_000, "threshold_tokens": 240_000,
         "last_prompt_tokens": 237_774, "headroom_to_trigger": 2226,
     }
-    assert output["last_compaction"]["other_message_tokens"] == 5000
-    assert output["last_compaction"]["whole_prompt_tokens_after"] == 233_000
+    assert "other_message_tokens" not in output["last_threshold_sweep"]
+    assert output["last_threshold_sweep"]["whole_prompt_tokens_after"] == 233_000
     assert "233,000" in text and "estimate" in text
     assert "150,000 host" in text and "peak host remainder" in text
 
@@ -185,7 +185,7 @@ def test_malformed_fields_are_unknown(engine):
     )
     output = _output(engine)
     assert output["prompt"]["headroom_to_trigger"] == "unknown"
-    compaction = output["last_compaction"]
+    compaction = output["last_threshold_sweep"]
     assert compaction["duration_seconds"] == compaction["stop_reason"] == "unknown"
     assert compaction["provider_prompt_tokens_next_request"] == "unknown"
     rows = _rows(output)
@@ -206,12 +206,11 @@ def test_unfinished_record_does_not_show_the_start_figure_as_the_returned_list(e
     }
     text = command.handle_lcm_command("map", engine)
     assert "Prompt at start: 237,774 (Hermes' count when it gave one, else tiktoken)" in text
-    assert "Returned list: not measured" in text
-    assert "Other messages: not measured" in text
+    assert "Sweep output (before the final fit): not measured" in text
     assert "237,774 tiktoken" not in text
     output = _output(engine)
-    assert output["last_compaction"]["tokens_after"] == "not measured"
-    assert output["units"]["last_compaction"]["tokens_before"] == "host when given, else tiktoken"
+    assert output["last_threshold_sweep"]["tokens_after"] == "not measured"
+    assert output["units"]["last_threshold_sweep"]["tokens_before"] == "host when given, else tiktoken"
 
 
 def test_running_record_leaves_the_depth_flag_unread(engine):
@@ -233,11 +232,6 @@ def test_equal_boundaries_warn(engine):
     rows = _rows(_output(engine))
     assert (rows["headroom_to_trigger"]["status"], rows["headroom_to_trigger"]["number"]) == ("warn", 0)
     assert (rows["depth_target_reachable"]["status"], rows["depth_target_reachable"]["number"]) == ("warn", 230_000)
-
-
-def test_negative_other_messages_is_unknown(engine):
-    engine._last_threshold_full_sweep.update(tokens_after=70_000)
-    assert _output(engine)["last_compaction"]["other_message_tokens"] == "unknown"
 
 
 def test_json_with_extra_argument_is_help_with_the_store_suffix(engine):
@@ -265,4 +259,20 @@ def test_private_text_in_fields_the_map_reads_never_shows(engine, monkeypatch):
     raw_json = command.handle_lcm_command("map json", engine)
     assert sentinel not in text and sentinel not in raw_json
     assert "Stop reason: text not shown" in text
-    assert json.loads(raw_json)["last_compaction"]["stop_reason_hidden"] is True
+    assert json.loads(raw_json)["last_threshold_sweep"]["stop_reason_hidden"] is True
+
+
+def test_no_depth_result_reads_unknown_not_no(engine):
+    engine._last_threshold_full_sweep.update(depth_target_met=None)
+    row = _rows(_output(engine))["depth_target_unreached"]
+    assert row["status"] == "n/a"
+    assert "met at stop: unknown" in row["detail"]
+
+
+def test_a_sweep_from_before_a_rebind_is_marked(engine):
+    engine.compression_count = 0
+    text = command.handle_lcm_command("map", engine)
+    assert "may belong to an earlier session on this engine" in text
+    assert "earlier session" in _output(engine)["sweep_note"]
+    engine.compression_count = 2
+    assert _output(engine)["sweep_note"] is None

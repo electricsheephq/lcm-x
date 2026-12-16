@@ -73,14 +73,12 @@ def _collect_compaction(engine: Any) -> dict[str, Any] | None:
     # carries post_drain_condensation_skipped. Running, no-op and early-error records carry the start figure
     # forward, and that is Hermes' own count when Hermes gave one, so the map says "not measured" instead.
     measured = "post_drain_condensation_skipped" in sweep
-    other = _difference(record.get("tokens_after"), record.get("summary_prefix_tokens_after")) if measured else None
     record.update(
         status=_code(sweep.get("status")),
         stop_reason=_code(raw_reason),
         stop_reason_hidden=bool(isinstance(raw_reason, str) and raw_reason and _code(raw_reason) is None),
         duration_ms=duration,
         duration_seconds=round(duration / 1000, 1) if duration is not None else None,
-        other_message_tokens=(other if other is None or other >= 0 else None) if measured else _NOT_MEASURED,
         budget_exhausted=budget if type(budget) is bool else None,
     )
     if not measured:
@@ -141,7 +139,8 @@ def _scorecard(facts: MapFacts) -> list[dict]:
     return [
         _row("depth_target_unreached", not met if has_depth_flag else None,
              target if has_depth_flag else None,
-             f"Depth target met at stop: {'yes' if met else 'no'}; stop reason: {reason or 'unknown'}.", "host"),
+             f"Depth target met at stop: {'unknown' if met is None else 'yes' if met else 'no'}; "
+             f"stop reason: {reason or 'unknown'}.", "host"),
         _row("real_prompt_above_depth_target", provider > target if target and provider is not None else None,
              provider, "Next real host prompt compared with the depth target.", "host"),
         _row("summary_prefix_at_cap", reason == "summary_prefix_target_reached" if prefix_target and reason else None,
@@ -165,6 +164,15 @@ def _display(value: Any, unit: str = "") -> str:
     return str(_known(value))
 
 
+def _sweep_note(facts: MapFacts) -> str | None:
+    if facts.last_compaction is None:
+        return "no threshold sweep recorded since start"
+    # A rebind resets the session's compaction count but keeps the engine's last sweep record.
+    if facts.compression_count == 0:
+        return "no compaction in this session yet; this sweep may belong to an earlier session on this engine"
+    return None
+
+
 def render_map(facts: MapFacts) -> str:
     """Render a prompt snapshot, last compaction and health scorecard."""
     prompt = facts.prompt
@@ -175,12 +183,15 @@ def render_map(facts: MapFacts) -> str:
         ("Last real prompt", "last_prompt_tokens"), ("Headroom to trigger", "headroom_to_trigger"),
     ):
         lines.append(f"{label}: {_display(prompt.get(key), 'host')}")
-    lines.extend(["", "Last compaction", f"Compression count: {_display(facts.compression_count)}"])
+    lines.extend(["", "Last threshold sweep", f"Compactions in this session: {_display(facts.compression_count)}"])
     sweep = facts.last_compaction
     if sweep is None:
-        lines.append("no compaction recorded since start")
+        lines.append("no threshold sweep recorded since start")
     else:
         duration = sweep.get("duration_seconds")
+        note = _sweep_note(facts)
+        if note:
+            lines.append(f"Note: {note}")
         lines.extend([
             f"Status: {_known(sweep.get('status'))}",
             f"Stop reason: {'text not shown' if sweep.get('stop_reason_hidden') else _known(sweep.get('stop_reason'))}",
@@ -189,11 +200,10 @@ def render_map(facts: MapFacts) -> str:
             f"Duration: {f'{duration:.1f} seconds' if duration is not None else 'unknown'}",
             f"Budget exhausted: {_known(sweep.get('budget_exhausted'))}",
             f"Prompt at start: {_display(sweep.get('tokens_before'))} (Hermes' count when it gave one, else {counter})",
-            f"Returned list: {_display(sweep.get('tokens_after'), counter)}",
+            f"Sweep output (before the final fit): {_display(sweep.get('tokens_after'), counter)}",
             f"Summary prefix: {_display(sweep.get('summary_prefix_tokens_after'), counter)} "
             f"(before {_display(sweep.get('summary_prefix_tokens_before'), counter)}, "
             f"target {_display(sweep.get('summary_prefix_target_tokens'), counter)})",
-            f"Other messages: {_display(sweep.get('other_message_tokens'), counter)}",
         ])
         if "depth_target_tokens" in sweep:
             lines.extend([
@@ -217,7 +227,7 @@ def render_map_json(facts: MapFacts) -> str:
     """Render the same snapshot with stable keys for comparison."""
     sweep = facts.last_compaction
     counter = facts.token_counter.get("counter") or "unknown"
-    compaction_units = dict.fromkeys((*_MESSAGE_COUNTS, "other_message_tokens"), counter)
+    compaction_units = dict.fromkeys(_MESSAGE_COUNTS, counter)
     compaction_units.update(tokens_before=f"host when given, else {counter}")
     if sweep is not None and "depth_target_tokens" in sweep:
         compaction_units.update(dict.fromkeys(
@@ -227,11 +237,11 @@ def render_map_json(facts: MapFacts) -> str:
     return json.dumps({
         "prompt": {key: _known(value) for key, value in facts.prompt.items()},
         "compression_count": _known(facts.compression_count),
-        "last_compaction": {key: _known(value) for key, value in sweep.items()} if sweep is not None else None,
-        "compaction_note": "no compaction recorded since start" if sweep is None else None,
+        "last_threshold_sweep": {key: _known(value) for key, value in sweep.items()} if sweep is not None else None,
+        "sweep_note": _sweep_note(facts),
         "token_counter": {key: _known(value) for key, value in facts.token_counter.items()},
         "scorecard": _scorecard(facts),
-        "units": {"prompt": "host", "last_compaction": compaction_units if sweep is not None else {}},
+        "units": {"prompt": "host", "last_threshold_sweep": compaction_units if sweep is not None else {}},
     }, sort_keys=True)
 
 
