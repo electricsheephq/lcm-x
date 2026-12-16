@@ -5803,7 +5803,7 @@ class CompactionMixin:
         if coverage is None:
             leaf.missing_raw_lineage = True
             return None
-        covered, heads, groups, owners, displaced = coverage
+        covered, heads, groups, owners, displaced, resolved = coverage
         kept_heads = heads if any(heads.values()) and all(not sid or sid > frontier for sid in heads.values()) else {}
         first_new = next((i for i in range(max(kept_heads, default=first - 1) + 1, tail)
                           if i not in covered and placed.get(id(rows[i]), 0) > frontier), tail)
@@ -5872,6 +5872,23 @@ class CompactionMixin:
                 read_new = True
         if not read_new or not self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)[2]:
             return None
+        # Text and order can give a message the placement of an equal occurrence.
+        uid_sources = {id(rows[i]): stored["store_id"] for i, stored in resolved.items()}
+        for row in second.selected_raw_chunk:
+            if (sid := placed.get(id(row), 0)) <= frontier:
+                continue
+            if uid_sources.get(id(row), sid) != sid:
+                # The host ID can still name the original of a stored replay copy.
+                try:
+                    if not self._aside_stored_copy(row, sid):
+                        return None
+                except sqlite3.Error:
+                    return None
+            try:
+                if self._aside_claim_row(row, {sid}) is None:
+                    return None
+            except sqlite3.Error:
+                return None  # A check that cannot be made ends the retry.
         state.focus_topic = retry.focus_topic
         return second, set().union(*(covered[i] for i in drop))
 

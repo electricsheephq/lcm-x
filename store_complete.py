@@ -244,7 +244,7 @@ class StoreCompleteMixin:
     def _rows_covered_by_summaries(self, messages, leaves, *, aside):
         """Prove covered occurrences in whole tool groups, outside anchors and the fresh tail.
 
-        Return the covered rows and the proven summary head run for the aside retry.
+        Return coverage, summary head and group proofs, and resolved host rows for the aside retry.
         """
         resolved = self._host_uid_resolve(messages, covered_aside=True)
         frontier = self._store_complete_frontier()
@@ -284,7 +284,7 @@ class StoreCompleteMixin:
                 drop.difference_update(group)
         attached = set().union(*groups.values())
         drop.difference_update(i for i in drop.copy() if messages[i].get("role") == "tool" and i not in attached)
-        return {i: candidates[i] for i in drop}, heads, groups, owners_by_message, displaced
+        return {i: candidates[i] for i in drop}, heads, groups, owners_by_message, displaced, resolved
 
     def _aside_summary_heads(self, messages, leading, tail, folded, frontier, matched, candidates, original):
         """A generated head has no source of its own. A carrier still needs its user's source."""
@@ -369,6 +369,15 @@ class StoreCompleteMixin:
             if rows and not any(row["store_id"] == sid for row in rows):
                 return None
         return sid
+
+    def _aside_stored_copy(self, message, sid):
+        """Whether stored row ``sid`` is a copy of this message: its own stamp, role and content."""
+        stamp = _normalize_observed_at(message.get("timestamp"))
+        if stamp is None:
+            return False
+        stored = self._store.get(sid)
+        return bool(stored and stored.get("observed_at") == stamp and stored.get("role") == message.get("role")
+                    and stored.get("content") == normalize_content_value(message.get("content")))
 
     def _ordered_aside_sources(self, messages, resolved, leading, tail):
         """All in-order matches between neighbours with a proven position."""

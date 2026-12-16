@@ -7,8 +7,10 @@ import pytest
 
 from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants.test_covered_messages_aside import (
+    _call,
     _emitted_carrier,
     _open_aside,
+    _result,
     _staged_view,
     _user,
 )
@@ -17,7 +19,7 @@ from tests.test_issue_581_582_store_complete_survival import _covered, _rows
 from tests.test_issue_581_582_store_complete_survival import summaries as summaries
 
 
-def _chat(engine, order, *, uid=True, short=False, tail_holder=False):
+def _chat(engine, order, *, uid=True, short=False, tail_holder=False, head_source=7):
     texts = (
         "continue", "old covered " * 90, "old second " * 480, "covered neighbour",
         "first new " * 25, "second new " * 25, "continue", "reply eight " * (220 if short else 25),
@@ -29,7 +31,8 @@ def _chat(engine, order, *, uid=True, short=False, tail_holder=False):
     for row in stored[1::2]:
         row["role"] = "assistant"
     view, ids = _staged_view(engine, stored, 4, [n - 1 for n in order])
-    _emitted_carrier(engine, view, stored[0]["content"], ids[6])
+    if head_source is not None:
+        _emitted_carrier(engine, view, stored[0]["content"], ids[head_source - 1])
     return view, dict(zip((row["timestamp"] for row in stored), ids))
 
 
@@ -97,6 +100,35 @@ def test_a_current_store_consumes_the_double_claim_through_the_host_message(tmp_
         engine.shutdown()
 
 
+def test_second_choice_covers_a_stored_copy_of_the_host_message(tmp_path, monkeypatch, summaries):
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        original = {**_call(1), "timestamp": 1001.0}
+        copy = {**original}
+        copy.pop("message_uid")
+        stored = [
+            _user("old covered " * 480, 0), original, {**_result(2, "old output"), "timestamp": 1002.0},
+            _user("new source " * 30, 3), copy, {**_result(5, "new output " * 60), "timestamp": 1005.0},
+            _user("newest question", 6), {**_user("recent reply", 7), "role": "assistant"},
+        ]
+        shown = (0, 3, 4, 5, 6, 7)
+        view, ids = _staged_view(engine, stored, 3, shown)
+        view[3]["message_uid"] = original["message_uid"]
+        before = _rows(engine)
+        already = set(_covered(engine))
+        assert already == set(ids[:3])
+        assert engine._host_uid_resolve(view, covered_aside=True)[3]["store_id"] == ids[1]
+        visible_ids = {stored[i]["timestamp"]: ids[i] for i in shown}
+        result, _ = _assert_pass(engine, monkeypatch, view, visible_ids, already)
+        assert engine.last_compression_status == "compacted"
+        assert set(_covered(engine)) - already == set(ids[3:6])
+        assert len(summaries) == 1 and result[-2:] == view[-2:]
+        assert _rows(engine) == before
+    finally:
+        engine.shutdown()
+
+
 @pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
 @pytest.mark.parametrize("short", [False, True], ids=["full-choice", "before-row-eight"])
 @pytest.mark.parametrize("uid", [True, False], ids=["host-ids", "timestamps"])
@@ -114,6 +146,33 @@ def test_a_reordered_holder_never_claims_an_equal_occurrence(tmp_path, monkeypat
         already = set(_covered(engine))
         result, _ = _assert_pass(engine, monkeypatch, view, ids, already, head=view[0])
         assert result == view
+        assert set(_covered(engine)) == already and not summaries
+        assert _rows(engine) == before
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("head_source", [None, 1], ids=["plain-head", "row-one-carrier"])
+@pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
+@pytest.mark.parametrize("short", [False, True], ids=["full-choice", "before-row-eight"])
+@pytest.mark.parametrize("uid", [True, False], ids=["host-ids", "timestamps"])
+def test_second_choice_refuses_a_reordered_occurrence(tmp_path, monkeypatch, summaries, uid, cold, short, head_source):
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        view, ids = _chat(engine, [2, 3, 5, 6, 9, 8, 7, 10], uid=uid, short=short, head_source=head_source)
+        if cold:
+            if head_source is not None:
+                _persist_head(engine, view)
+            engine.shutdown()
+            engine = _open_aside(tmp_path)
+            if head_source is not None:
+                assert engine._active_emission_proof()["emissions"][0]["retained_source"]["store_id"] == ids[1001.0]
+        before = _rows(engine)
+        already = set(_covered(engine))
+        sent = deepcopy(view)
+        result, _ = _assert_pass(engine, monkeypatch, view, ids, already)
+        assert result == view == sent
         assert set(_covered(engine)) == already and not summaries
         assert _rows(engine) == before
     finally:
