@@ -11,8 +11,7 @@ from hermes_lcm.engine import LCMEngine
 
 
 FIELDS = (
-    "raw_context_length", "context_length", "effective_context_length_cap",
-    "effective_context_length_reason", "_context_length_source",
+    "raw_context_length", "context_length", "_context_length_source",
     "context_threshold", "_context_threshold_source", "_context_threshold_autoraised",
     "threshold_percent", "threshold_tokens",
 )
@@ -57,9 +56,6 @@ def expected(engine, raw, model, provider, absolute):
     ratio = float(config.context_threshold)
     source = config.config_sources.get("context_threshold", "manual_or_default")
     notice = None
-    cap = 272_000 if provider.strip().lower() == "openai-codex" and "gpt-5." in model else None
-    effective = min(window, cap) if cap else window
-    capped = cap if cap and window > cap else None
     if "glm-5.2-1M" in model:
         ratio, source = 0.25, "model_thresholds:glm-5.2-1M"
     elif "glm-5.2" in model:
@@ -71,9 +67,9 @@ def expected(engine, raw, model, provider, absolute):
     if source.startswith("model_thresholds:") or source == "codex_gpt55_autoraise":
         notice = {"from": float(config.context_threshold), "to": ratio}
     caps = [c for c in (config.max_assembly_tokens,
-                       effective - config.reserve_tokens_floor
-                       if effective > 0 and config.reserve_tokens_floor > 0 else 0) if c > 0]
-    tokens = int(effective * ratio)
+                       window - config.reserve_tokens_floor
+                       if window > 0 and config.reserve_tokens_floor > 0 else 0) if c > 0]
+    tokens = int(window * ratio)
     if caps:
         tokens = min(tokens, min(caps)) if tokens > 0 else min(caps)
     try:
@@ -82,8 +78,7 @@ def expected(engine, raw, model, provider, absolute):
         absolute = 0
     disable = window > 0 and absolute > 0
     tokens = absolute if disable else tokens if window else 0
-    return dict(zip(FIELDS, (window, effective, capped,
-                            "codex_oauth_context_cap" if capped else "", "contract",
+    return dict(zip(FIELDS, (window, window, "contract",
                             ratio, source, notice, ratio, tokens))), disable
 
 
@@ -118,7 +113,7 @@ def test_setter_characterization(raw, absolute, monkeypatch, caplog):
                 assert {f: getattr(engine, f) for f in FIELDS} == values
                 names = list(FIELDS)
                 if int(raw) <= 0:
-                    names.insert(5, names.pop())
+                    names.insert(3, names.pop())
                     wanted_logs = [("hermes_lcm.engine", "DEBUG",
                                     f"LCM cleared non-positive contract context_length: {raw!r}")]
                 else:
@@ -142,7 +137,7 @@ def test_absolute_override_is_live_and_autoraise_mutation_sticks(monkeypatch):
     assert (engine.context_threshold, engine.threshold_tokens) == (0.85, 130_000)
     monkeypatch.delenv("LCM_ABSOLUTE_THRESHOLD_TOKENS")
     assert engine._set_context_length(400_000, source="contract")
-    assert (engine.context_threshold, engine.threshold_tokens) == (0.35, 95_200)
+    assert (engine.context_threshold, engine.threshold_tokens) == (0.35, 140_000)
     assert engine._config.codex_gpt55_autoraise_enabled is False
 
 
@@ -166,7 +161,7 @@ def test_warning_and_env_read_keep_their_place_in_attribute_writes(monkeypatch):
             super().__setattr__(name, value)
     engine._config = Config(**vars(engine._config))
     assert engine._set_context_length(400_000, source="contract")
-    assert [event[0] for event in engine.events] == ["write"] * 9 + [
+    assert [event[0] for event in engine.events] == ["write"] * 7 + [
         "warning", "write", "env", "write", "config",
     ]
     engine.events.clear()

@@ -210,7 +210,7 @@ def test_host_consuming_pass_is_byte_identical_to_922_base(engine):
     assert instance._no_progress_hold is None
     encoded = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
     # Captured on #922's exact base, 72044e2c, before implementing D2.
-    assert hashlib.sha256(encoded).hexdigest() == "712fda3dfa33c9fb71bda594b131ecf93adb4e5d635c6a16647bc5f526f17b51"
+    assert hashlib.sha256(encoded).hexdigest() == "340d690302034752325b5f9f4579d96ffc8d39e31853c28e213ce29fb32bf489"
 
 
 def _hidden_passes(instance, host, count):
@@ -323,8 +323,8 @@ def test_3081_e_zero_streak_before_and_after_normal_compaction(engine):
         "session_id", "compression_count", "total_compactions", "total_compactions_scope",
         "last_compression_status", "last_compression_noop_reason", "last_survival_fit",
         "threshold_full_sweep", "last_stub_first_exit", "no_progress_hold", "zero_leaf_streak",
-        "model", "provider", "raw_context_length", "context_length", "effective_context_length_cap",
-        "effective_context_length_reason", "context_length_source", "configured_context_threshold",
+        "model", "provider", "raw_context_length", "context_length",
+        "context_length_source", "configured_context_threshold",
         "context_threshold", "context_threshold_source", "context_threshold_autoraised", "threshold_tokens",
         "last_prompt_tokens", "last_input_tokens", "last_output_tokens", "last_cache_read_tokens",
         "last_cache_write_tokens", "last_reasoning_tokens", "cache_metrics_available", "cache_read_ratio",

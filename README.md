@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/c215bf7f-e8c8-428f-9510-ba1da3571f53
 [![CI](https://github.com/electricsheephq/lcm-x/actions/workflows/ci.yml/badge.svg)](https://github.com/electricsheephq/lcm-x/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/electricsheephq/lcm-x)](https://github.com/electricsheephq/lcm-x/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Hermes >= 0.21.3](https://img.shields.io/badge/Hermes-%3E%3D0.21.3-blue)](plugin.yaml)
+[![Hermes >= 1.0.3](https://img.shields.io/badge/Hermes-%3E%3D1.0.3-blue)](plugin.yaml)
 
 ## Install
 
@@ -201,7 +201,8 @@ The latest stable release is the one marked **Latest** on the
 [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (plugin
 `hermes-lcm-x`, engine `lcm-x`). Its notes say what changed, what is still open and how
 to go back. See [project status](docs/project-status.md) for how releases are made and qualified.
-It requires Hermes 0.21.3 or newer (#1080). It carries
+From LCM-X v0.33.0, LCM-X requires Hermes 1.0.3 or newer (#3586); v0.32.x supports older Hermes, so on an older
+Hermes stay on LCM-X v0.32.x. The latest release carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
 is an independent flag that transforms only the provider-bound copy — see
@@ -264,7 +265,8 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 ### Prerequisites
 
-- Hermes Agent 0.21.3 or later (`requires_hermes` in `plugin.yaml`; LCM-X needs the plugin `register_hook` API)
+- Hermes Agent 1.0.3 or later (`requires_hermes` in `plugin.yaml`); on an older Hermes, stay on LCM-X v0.32.x
+- Not supported: Hermes' opt-in Codex app-server runtime (`model.openai_runtime: codex_app_server`, or `model.api_mode: codex_app_server`). Codex and GPT models work with LCM-X in Hermes' default runtime: unset `model.openai_runtime` or set it to `auto`, set `model.api_mode` to another mode or unset it, then start a new session ([#3653](https://github.com/electricsheephq/lcm-x/issues/3653))
 - Python 3.11+
 - No required third-party runtime dependencies
 
@@ -404,10 +406,10 @@ best-effort git identity:
 `plugin_git_commit`, `plugin_git_branch`, and `plugin_git_dirty`.
 
 If startup logs say LCM tools are available through `context-engine schemas` or
-mention the `Path B fallback`, that is expected on older Hermes hosts such as
-Hermes Agent v0.16. The 13 default `lcm_*` tools and any flag-enabled tools
-remain available through the context-engine path; standalone plugin-registry registration is not required
-there.
+mention the `Path B fallback`, that is expected: it is the normal path on every
+supported Hermes (1.0.3 and later), none of which advertises the registry route.
+The 13 default `lcm_*` tools and any flag-enabled tools are served through the
+context-engine path; standalone plugin-registry registration is not required.
 
 ### Update it
 
@@ -547,13 +549,15 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). The install scanner's verdict is
-`caution`, not `safe`. Its medium-or-higher findings in plugin code are the
-committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
-`proc_access` (high) in `cpu_capacity.py`, the CPU detector's read-only `/proc`
-discovery, and `python_subprocess` (medium) in `inactive_record.py` and
-`runtime_identity.py`. `docs/operations/catalog-payload.md` explains them, and
-the real-host cell fails when a medium-or-higher occurrence is added or removed.
+set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3 and the pinned upstream
+main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
+plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
+`python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.
+Hermes 1.0.3 and later treat the CPU detector's read-only `/proc/self/cgroup` and
+`/proc/self/mountinfo` reads in `cpu_capacity.py` as benign; older hosts reported
+them as `proc_access` (high), which made the verdict `caution`.
+`docs/operations/catalog-payload.md` explains them, and the real-host cell fails
+when a medium-or-higher occurrence is added or removed.
 Planted-secret fixtures build their PEM markers by string concatenation, so test
 data is not read as a real key.
 
@@ -712,7 +716,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | Variable | Default | Use |
 |----------|---------|-----|
 | `LCM_CONTEXT_THRESHOLD` | `0.75` | Fraction of the context window that triggers LCM compaction; the survival fit (`LCM_SURVIVAL_FIT`) protects against overflow, so the trigger does not need to be low for safety |
-| `LCM_TURN_START_DEFER_CEILING` | `0` | Opt-in share of the model window below which automatic compaction waits during a tool turn. Requires host response stop reasons. Use `0` to disable or a finite ratio greater than zero and below `1 - LCM_SURVIVAL_RESERVE`. |
+| `LCM_TURN_START_DEFER_CEILING` | `0` | Opt-in share of the model window below which automatic compaction waits during a tool turn. The Hermes `post_api_request` hook arms the tool-turn phase when its `finish_reason` is `tool_use` or `tool_calls`. Use `0` to disable or a finite ratio greater than zero and below `1 - LCM_SURVIVAL_RESERVE`. |
 | `LCM_ABSOLUTE_THRESHOLD_TOKENS` | `0` | If `> 0`, force compaction at this absolute prompt-token count instead of `context_length × LCM_CONTEXT_THRESHOLD`. Cross-model context-health setpoint (common coding default: `130000`) so large windows do not delay compaction and degrade recall. Also settable as `lcm.context_threshold_tokens` in config.yaml; the environment variable wins when it holds an integer (`0` turns the YAML value off); an empty or non-integer value falls back to the YAML key. |
 | `LCM_MODEL_THRESHOLDS` | empty | Per-model threshold overrides. Format: `"glm-5.2:0.70,glm-5.2-1M:0.25"`. Keys matched as substrings (longest wins). Also settable as `lcm.model_thresholds` in config.yaml. |
 | `LCM_FRESH_TAIL_COUNT` | `24` | Recent messages protected from compaction |
@@ -737,6 +741,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_FOREGROUND_HARD_SECONDS` | `120` | Sweep hard bound, counted from `compress()` entry: no summariser call starts unless it is expected to end, with a finalize reserve, by then, and none gets a timeout past it (`0` or invalid = `120`) |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
+| `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
 | `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
 | `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
@@ -748,6 +753,11 @@ that would begin inside an assistant tool-call/result group is moved back to tha
 assistant even when doing so exceeds a configured bound.
 
 ### Filtering and storage settings
+
+Keep one store per Hermes profile at `<home>/lcm.db`. LCM-X refuses a
+database stamped for another profile when opened outside that default path.
+Check inherited `LCM_DATABASE_PATH` values on gateways serving multiple
+profiles, and set `LCM_ALLOW_SHARED_DATABASE=true` only for deliberate sharing.
 
 Recall experiments can opt into a different recency floor or stemmed full-text
 grep through `config.yaml` (the corresponding environment variables take precedence):
@@ -810,12 +820,24 @@ describes index fallback and timestamp handling.
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
 | `LCM_SHUTDOWN_COMPACTION_WAIT_S` | `10.0` | Seconds shutdown waits for active compaction after taking the lifecycle lease; on timeout connections stay open for a later shutdown retry. New compactions return the host messages unchanged once shutdown starts. Finite nonnegative float, capped at `86400`; invalid values use the default. |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | 1 = today's prompts; 2 = the frontier prompt with the focus directives in the policy and a 3× output ceiling; 3 = opt-in, version 1 plus three rules that keep each name with its value when summaries are merged into a condensed node |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | `1` uses the original prompts. `2` uses six headings, focus directives in the policy, and a 3× output ceiling. `3` keeps names paired with values in condensed summaries. `4` records rules and requests as dated events. `5` adds sender-origin guidance with stamps, terse wording and a rule's stated or implied end. The date audit reads only `YYYY-MM-DD` dates in a reply. Its unsourced-date count excludes today and dates within one day of the node's time window. With `4` or `5`, temporal rollups use the merge contract and level-3 repair uses version `1` prompts. Versions `4` and `5` warn when input stamps are off because the summariser is missing the current date. |
+| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add stored message times and IDs to leaf input and the current date and time to leaf and merge prompt policy. Each provider call marks real leaf labels with a fresh code. LCM-X also quotes body lines that match a label pattern. A merged message shows all source IDs joined by `+` and the earliest usable time. If the earliest and latest usable times are at least one minute apart, the stamp shows both. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Also `lcm.summary_sender_platforms` in config.yaml. The environment takes precedence. Enter comma-separated platform names, lowercased on load. In version `5` with stamps on, sender tags appear only when LCM-X finds sender evidence for the conversation. A tag is `USER(SENDER RECORDED)` when every covered user row has a sender from a listed platform, and `USER(NO SENDER)` otherwise. Empty or invalid values warn and keep the default. Including `*` allows every platform. A recorded sender identifies the account the host named, and establishing who typed the line requires separate evidence. |
+| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and condensed summaries with the time and ID ranges of their stored source messages. Existing summaries retain their text until level-3 repair recomputes the line of a node it repairs. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date: `(#12 on 12-04)`. It needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_NATIVE_RECOVERY` | `false` | removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads) |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns it in the top-level `survival_fit` field, or null when no fit is recorded |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
+
+For agents that read untrusted content, consider keeping prompt version `5` off.
+Version `5` lowers the chance that a summary reports text from tools, files or other agents as a
+person's instruction. It can still happen. Quoting label-like text and adding a per-call code to
+real labels are safeguards. A replay found no measured gain from the code over the version `5` rules
+alone. If the stamped text cannot be coded, the summariser gets the labels without the code.
+A leaf stored whole has no per-call code.
 
 Explicit `openai-codex/<model>` overrides select the registered Hermes Codex
 provider rather than sending the entire string to the auxiliary task's default
@@ -923,8 +945,9 @@ with LCM, trust live LCM status after a normal message has initialized the
 session.
 
 For the 2026-08-31 gpt-5.4 Codex-auth retirement, migrate to `gpt-5.6-sol`
-(quality) or `gpt-5.6-luna` (cost); `codex_gpt_long_context` remains correct for
-their 272K effective window.
+(quality) or `gpt-5.6-luna` (cost); `codex_gpt_long_context` still applies.
+LCM-X budgets against the window Hermes reports for the route (shown as
+`context_length` in `/lcm status`); 272K is the window the preset was measured at.
 
 ### Tuning for large context windows
 
@@ -952,7 +975,7 @@ Examples, as math rather than universal recommendations:
 | `1000000` | `400000` | `0.40` |
 | `1000000` | `600000` | `0.60` |
 
-With a host that passes response stop reasons, this profile example defers
+This profile example defers
 eligible mid-turn passes from 500,000 up to 700,000 prompt tokens on a
 1M-token window. At 700,000, on forced overflow, or at the next turn start,
 the normal gates decide whether to compact.
@@ -970,7 +993,7 @@ ceiling above an absolute or lowered trigger warns as unanchored. Global and
 per-model ratio triggers below the effective ceiling are quiet while they
 retain their window-derived value. Both warnings show the effective ceiling and
 trigger in tokens and name the cap when it limits deferral. The first deferral
-in an episode logs at INFO and subsequent deferrals log at DEBUG. With the
+in an episode logs at INFO and subsequent deferrals log at DEBUG. An episode runs from its first deferral until a foreground gate check that does not defer, the turn's final response, the turn end, a foreground pass or a session reset. With the
 ceiling enabled, `/lcm status` shows the configured share and its token value
 alongside `turn_start_deferred_checks`, the number of gate checks deferred
 since the last session bind or reset (a side-channel session's bind resets it

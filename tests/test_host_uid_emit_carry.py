@@ -322,7 +322,7 @@ def test_site17_misaligned_cache_is_not_synced(build):
     assert engine._cached_active_replay_messages(host) == cached  # Historical zip behavior, no sync/count.
 
 
-@pytest.mark.parametrize("failure", ["missing-module", "missing-attribute", "exception", "absent", "present"])
+@pytest.mark.parametrize("failure", ["missing-module", "exception", "present"])
 def test_capability_probe_cached_and_fail_closed(failure, monkeypatch):
     module = importlib.import_module("hermes_lcm.host_uid_emit")
     monkeypatch.setattr(module, "_host_uid_capability", None)
@@ -334,9 +334,7 @@ def test_capability_probe_cached_and_fail_closed(failure, monkeypatch):
             raise ImportError("not installed")
         if failure == "exception":
             raise RuntimeError("broken module")
-        if failure == "missing-attribute":
-            return SimpleNamespace()
-        return SimpleNamespace(PERSISTENCE_ONLY_MESSAGE_FIELDS={"message_uid"} if failure == "present" else set())
+        return SimpleNamespace()  # the module alone answers; every supported host lists message_uid (#3586)
 
     monkeypatch.setattr(module, "import_module", probe)
     assert module.host_uid_capable() is (failure == "present")

@@ -61,9 +61,10 @@ def test_missing_register_hook_leaves_private_host_hooks_unchanged(tmp_path, mon
     try:
         module.register(ctx)
         assert manager._hooks == before
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING
-                    and "the per-turn ingest hook is not registered" in r.getMessage()]
-        assert len(warnings) == 1  # visible, not debug-only (#1081 review)
+        # Every supported host (>=1.0.3) has register_hook (#3586); a context without it is logged, never patched around.
+        # DEBUG on purpose: #1081's visible WARNING was for hosts below the floor, which no longer load.
+        missing = [r for r in caplog.records if "LCM could not register post_llm_call hook" in r.getMessage()]
+        assert len(missing) == 1 and missing[0].levelno == logging.DEBUG
     finally:
         if ctx.offered is not None:
             ctx.offered.shutdown()

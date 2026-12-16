@@ -42,6 +42,7 @@ from .message_analysis import _tool_call_id
 from .head_copy import is_known_head_copy
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _has_lossy_redacted_identity
 from .store import _MESSAGE_SELECT_COLUMNS
+from .summary_stamps import stamped_leaf_transcript_cap
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -629,6 +630,25 @@ class StoreCompleteMixin:
         def ids_of(message, ids) -> list:
             return list(ids) + ([full_map[id(message)]] if id(message) in full_map else [])
 
+        stamped = getattr(self._config, "summary_input_stamps", False) and self._stamp_budget_enabled()
+        cost = None
+        if stamped and prepared_end is None:
+            direct = {id(message): full_map.get(id(message)) for message in chunk}
+            direct.update((id(message), sid) for sid, message in text.items())
+            cost = self._stamped_budget_cost(direct, claims)
+            if cost is None:
+                stamped = False
+                budget = max(budget, int(self._config.leaf_chunk_tokens))
+
+        def lifted_budget():
+            cap = self._context_aware_leaf_cap()
+            if cap is not None and stamped:
+                cache = self._active_leaf_budget_cache()
+                cap = stamped_leaf_transcript_cap(
+                    self._config, cap, focus_topic=cache.focus_topic if cache is not None else None,
+                )
+            return cap or max(budget, 1) * _SCAN_EXTEND
+
         def position(message, ids=None) -> int:
             return max(ids_of(message, claims.get(id(message), ()) if ids is None else ids), default=0)
 
@@ -669,6 +689,7 @@ class StoreCompleteMixin:
         out, used, excluded, dependent, index = [], 0, [], False, 0
         group: list = []  # the open tool group: [call ids, its index in out, used before it, answered ids]
         has_shown = False
+        stamp_charges = [] if cost is not None and hidden_budget is not None else None
         larger_from = None  # index of the first row that only fit under the larger limit
 
         def take(message, ids, *, shown_row=False) -> bool:  # cut at a group boundary after the first source
@@ -677,7 +698,7 @@ class StoreCompleteMixin:
             if charged is None:
                 remainder = self._generated_context_carrier_remainder(message) if recognize else None
                 charged = message if remainder is None else {**message, "content": remainder}
-            tokens = count_message_tokens(charged)
+            tokens = count_message_tokens(charged) if cost is None else cost(message, charged)
             # #3081: a leaf may be larger as long as it holds only rows that the host no longer shows
             limit = budget if hidden_budget is None or shown_row or has_shown else max(budget, hidden_budget)
             answers = message.get("role") == "tool" and group and \
@@ -708,6 +729,8 @@ class StoreCompleteMixin:
             if answers:
                 group[3].add(str(message.get("tool_call_id") or "").strip())
             out.append((message, ids))
+            if stamp_charges is not None:
+                stamp_charges.append(tokens)
             has_shown = has_shown or shown_row
             admitted.update(ids_of(message, ids))
             used += tokens
@@ -874,7 +897,7 @@ class StoreCompleteMixin:
             restore = hole is not None and before_pending is not None and not (
                 cut == 0 and allow_retained_escape and self._retained_escape_enabled and (
                     (self._store_complete_blocked and not escape_retained)
-                    or (lift_allowed and (self._context_aware_leaf_cap() or max(budget, 1) * _SCAN_EXTEND) > budget)))
+                    or (lift_allowed and lifted_budget() > budget)))
             if hole is None or restore:
                 if restore:
                     # The walk prefix lost a lower store ID carried by a later walk row.
@@ -919,7 +942,7 @@ class StoreCompleteMixin:
                                               hidden_budget=hidden_budget)
         if not out and allow_retained_escape and self._retained_escape_enabled:
             blocked_row = self._store_complete_blocked
-            lifted = self._context_aware_leaf_cap() or max(budget, 1) * _SCAN_EXTEND
+            lifted = lifted_budget()
             if (blocked_row and not escape_retained) or (not blocked_row and lift_allowed and
                     self._store_complete_empty_reason == "leaf input cannot form a contiguous stored prefix"
                     and lifted > budget):
@@ -989,6 +1012,9 @@ class StoreCompleteMixin:
                     f"leaf input has no stored source rows (input_rows_without_source={len(out)})")
             return []  # nothing to cover: at most a host summary of rows already at or below the frontier
         self._store_complete_larger = larger_from is not None and larger_from < len(out)
+        if self._store_complete_larger and stamp_charges is not None:
+            # A late contiguity or tool-group cut may have removed charges.
+            self._store_complete_larger_stamp_charge = sum(stamp_charges[:len(out)])
         emitted = sum(1 for message, _ids in out if id(message) in in_chunk)
         self._store_complete_escaped = [(sid, m.get("role"), escaped[sid])
                                         for m, ids in out for sid in ids if sid in escaped]

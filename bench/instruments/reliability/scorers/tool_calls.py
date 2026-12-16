@@ -46,10 +46,10 @@ def completed(a: dict) -> bool:
     return bool(a["ended"]) and not end.get("failed") and end.get("kind") != "cancel"
 
 
-# Hosts without agent/turn_preflight.py's re-anchor after a post-tool compaction (0.21.5 adds it): upstream v2026.9.14
-# (0.21.3) and v2026.9.21 (0.21.4). Only there does bind() license a dangling-tail notice.
-HOSTS_WITHOUT_POST_TOOL_REANCHOR = frozenset({"345cd2b057a452236de401d3534b8502a7465e8d",
-                                              "d337b736aa1e8ebecfab043842d13e4a2d2f48a3"})
+# Hosts without agent/turn_preflight.py's re-anchor after a post-tool compaction (0.21.5 adds it): upstream v2026.9.21
+# (0.21.4). Only there does bind() license a dangling-tail notice. The 0.21.3 floor pin left the set with the Hermes
+# 1.0.3 floor (#3586); both pinned hosts re-anchor.
+HOSTS_WITHOUT_POST_TOOL_REANCHOR = frozenset({"d337b736aa1e8ebecfab043842d13e4a2d2f48a3"})
 
 
 def _dispatches(a, gaps, failures):
@@ -78,9 +78,9 @@ def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices:
     """Per completed attempt: gaps (dispatch never happened -> UNSUPPORTED), failures (wrong/failed/incomplete/unseen
     result, unplanned dispatch -> FAIL) and the expected keys. Calls of unfinished attempts may be stored at most once.
 
-    ``wire_notices``: floor-0.21.3 (345cd2b0) does not re-anchor the turn after a post-tool compaction, so its request
-    copy replaces this turn's live results with its own dangling-tail notice (agent/replay_cleanup.py) while the host
-    persists the dispatched result. Only for a completed dispatch with a ``result_sha256`` that the probe saw so
+    ``wire_notices``: a host without the post-tool re-anchor (0.21.3, 0.21.4) does not re-anchor the turn after a
+    post-tool compaction, so its request copy replaces this turn's live results with its own dangling-tail notice
+    (agent/replay_cleanup.py) while the host persists the dispatched result. Only for a completed dispatch with a ``result_sha256`` that the probe saw so
     flagged (``host_wire_notice``) is the expected key the dispatch's result, and only with ``license_wire_notices``
     (a host in HOSTS_WITHOUT_POST_TOOL_REANCHOR); each such call is recorded. The licence does not depend on the
     result's semantic validity (``ok``, #1098): a failed result is its own failure above."""

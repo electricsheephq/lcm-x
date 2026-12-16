@@ -1,1 +1,0 @@
-- Fix: With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` (off by default), a `lcm_retrieve` search through `lcm_recent` returned no sources once the day's summary was ready. Such a search now answers with the single summaries, as it does while no day, week or month summary exists. They can be opened with `lcm_expand`. Direct `lcm_recent` calls are unchanged (#3544).

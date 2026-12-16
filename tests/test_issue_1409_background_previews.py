@@ -448,17 +448,19 @@ def test_ordinary_chunk_keeps_every_whole_saved_preview(engine):
 def test_many_large_results_cap_whole_previews_newest_first(engine, monkeypatch):
     rows, preview = _one_stored_chunk(engine, many_large=True)
     tool_ids = [row["tool_call_id"] for row in rows if row["role"] == "tool"]
-    count = 3_000 // tokens.count_tokens(preview)
+    # The worker fixture patches message sizing, while preview clipping keeps its own counter.
+    count_preview_tokens = summary_input_clip.count_tokens
+    count = 3_000 // count_preview_tokens(preview)
     assert 0 < count < len(tool_ids)
     serialized, clipped = _serialize(engine, rows, saved=True)
     assert not clipped  # a preview without room leaves its placeholder, which still names the file
     monkeypatch.setattr(engine_module, "externalized_preview", lambda _: "")
     without, _ = _serialize(engine, rows, saved=True)
     preview_parts = [part for part in serialized.split("\n\n") if "\n[preview:" in part]
-    assert sum(tokens.count_tokens(part[part.index("\n[preview:"):]) for part in preview_parts) <= 3_000
+    assert sum(count_preview_tokens(part[part.index("\n[preview:"):]) for part in preview_parts) <= 3_000
     assert serialized.replace(preview, "") == without
     assert [part.split("]: ", 1)[0] for part in preview_parts] == [f"[TOOL RESULT {i}" for i in tool_ids[-count:]]
-    assert tokens.count_tokens(serialized) <= tokens.count_tokens(without) + 3_100
+    assert count_preview_tokens(serialized) <= count_preview_tokens(without) + 3_100
 
 
 def test_long_message_clips_other_texts_the_same_with_saved_previews(engine, monkeypatch):

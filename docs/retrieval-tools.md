@@ -503,24 +503,36 @@ then returns a hit, `lcm_recall` runs the full-text arm once more under the
 remaining request deadline (#265). The usual causes are an embedding provider
 that cannot be resolved, and reference-strict summaries that have no surviving
 source messages and yield only drill-down leads. Any other run whose semantic
-arms return nothing qualifies too. The re-run replaces the capped reason. On
-success it reports full-text coverage `ok`. On failure it reports
-`full-text arm unavailable`, plus `timeout` when the failure was timeout-shaped
-(the request deadline expired, or the worker pool was saturated).
-`provenance.fts_rerun: true` marks a response where the re-run happened; the
-key is absent otherwise.
+arms return nothing qualifies too. A successful re-run replaces the capped
+reason with full-text coverage `ok`. A deadline expiry replaces the capped
+reason with `full-text arm unavailable` and sets `timeout`. Other failures
+also report `full-text arm unavailable`.
+
+When all full-text workers are busy, a first attempt or summaries-only fallback
+reports `full-text arm skipped: workers busy`. A busy re-run keeps the capped
+reason and adds `full-text rerun skipped: workers busy`. In either case,
+full-text coverage is `none`, semantic hits are retained, and worker
+saturation does not set the request's `timeout` flag.
+
+`provenance.fts_rerun: true` marks a response where a re-run was attempted;
+when it could not run, the degraded reasons record the failure. The key is absent
+otherwise.
 
 When the agent invokes `lcm_recall` through the plugin's tool dispatch (the
 native tool or the registered tool), it logs one `LCM recall timing:` line at
-INFO without query text, IDs, or retrieved content. A recall the plugin runs
-internally writes no such line, and neither does the read-only MCP reader. The
-response includes `provenance.elapsed_ms` only for a request timeout (also one
-reached while a vector arm hydrates its hits), a full-text time cap, or a
-vector scan deadline, including a scan stopped by `recall_scan_budget_s`. A
-vector row cap alone leaves the field absent. So does a deadline confined to
-answer-ready hydration, reranking, or reads for snippet windows, adjacent
-replies, later statements, duplicate and copy-family markers, event times, or
-extra entries.
+INFO without query text, IDs, or retrieved content. The `fts_runs` field covers
+recall's own full-text arm, excluding the opt-in later-statements search.
+It lists comma-separated outcomes in order: `ok` (returned without error),
+`capped` (sub-deadline expired), `expired` (another timeout), `busy` (all
+workers occupied), `error` (another failure), or `none` if the arm did not run.
+A recall the plugin runs internally writes no such line, and neither does the
+read-only MCP reader. The response includes `provenance.elapsed_ms` only for
+a request timeout (including one while a vector arm hydrates its hits), a
+full-text time cap, or a vector scan deadline, including a scan stopped by
+`recall_scan_budget_s`. A vector row cap alone leaves the field absent. So does
+a deadline confined to answer-ready hydration, reranking, or reads for snippet
+windows, adjacent replies, later statements, duplicate and copy-family
+markers, event times, or extra entries.
 A hydration read interrupted after its scan completed also leaves it absent.
 A deadline reached while session delivery reads its rows is a request timeout
 and adds the block. The integer milliseconds cover `total`, `scope` (session

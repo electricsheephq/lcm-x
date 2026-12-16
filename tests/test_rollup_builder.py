@@ -317,6 +317,24 @@ def test_builder_failure_is_marked_failed_and_does_not_raise(rollup_parts):
     assert "summarizer unavailable" in failed["error"]
 
 
+@pytest.mark.parametrize("coverage_on", [False, True])
+@pytest.mark.parametrize("remainder", ["", "\n \t\n", "\nRollup text."])
+def test_rollup_requires_text_after_stripping_coverage(rollup_parts, coverage_on, remainder):
+    store, dag, config = rollup_parts
+    config.summary_coverage_line = coverage_on
+    scope = "coverage-rollup"
+    day = date(2026, 7, 15)
+    _add_node(dag, scope, day, "source summary")
+    output = "Covers: time unknown (#12 to #15)." + remainder
+    result = build_day(store, dag, config, scope, day, summarizer=lambda _text, **_kwargs: (output, 1))
+    if coverage_on and not remainder.strip():
+        assert result is None
+        assert store.get_rollup("day", day.isoformat(), scope)["status"] == "failed"
+    else:
+        assert result["status"] == "ready"
+        assert result["summary"] == (remainder[1:] if coverage_on else output)
+
+
 def test_empty_builds_have_zero_store_side_effects(rollup_parts):
     store, dag, config = rollup_parts
 
@@ -2024,7 +2042,7 @@ def test_stale_day_reuses_published_text_without_a_provider_attempt(
     real_publish = store.mark_ready
     published = []
 
-    def read_sources(*args):
+    def read_sources(*args, **kwargs):
         if concurrent_publish:
             other = RollupStore(dag.db_path)
             try:
@@ -2034,7 +2052,7 @@ def test_stale_day_reuses_published_text_without_a_provider_attempt(
                 )
             finally:
                 other.close()
-        return real_sources(*args)
+        return real_sources(*args, **kwargs)
 
     def publish(*args):
         result = real_publish(*args)

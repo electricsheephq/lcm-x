@@ -1,0 +1,1 @@
+- Fix: Recall keeps semantic hits when the full-text worker pool is busy and reports the outcome of each full-text attempt in its timing log.

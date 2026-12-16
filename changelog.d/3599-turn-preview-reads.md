@@ -1,0 +1,1 @@
+- Fix: When a turn reads saved tool results for summary previews, it releases each decoded list or object as soon as it has checked for a preview. This reduces peak memory while preserving the summary input (#3599).

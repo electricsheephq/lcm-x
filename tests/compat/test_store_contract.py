@@ -37,8 +37,14 @@ def surface(directory):
         signatures = {}
         for method in CALLABLES:
             signature = inspect.signature(method)
+            parameters = signature.parameters.values()
+            if method is store.MessageStore:
+                # Only the Hermes engine supplies its internal bind callback.
+                guard = signature.parameters["store_guard"]
+                assert guard.kind is inspect.Parameter.KEYWORD_ONLY and guard.default is None
+                parameters = (parameter for parameter in parameters if parameter is not guard)
             signatures[method.__module__.removeprefix("hermes_lcm.") + "." + method.__qualname__] = str(signature.replace(
-                parameters=[p.replace(annotation=inspect.Parameter.empty) for p in signature.parameters.values()],
+                parameters=[p.replace(annotation=inspect.Parameter.empty) for p in parameters],
                 return_annotation=inspect.Signature.empty))
         return {"tables": tables, "callables": dict(sorted(signatures.items())), "SCHEMA_VERSION": db_bootstrap.SCHEMA_VERSION}
     finally:

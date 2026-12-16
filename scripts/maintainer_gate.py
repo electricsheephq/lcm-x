@@ -59,7 +59,8 @@ TURN_PATH_FILES = {
     "host_rewrite.py", "host_uid.py", "host_uid_emit.py", "identity_anchor.py", "ingest_protection.py",
     "leaf_prep.py", "lifecycle_state.py", "message_analysis.py", "message_content.py", "placeholder_ledger.py",
     "prefix_matching.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
-    "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "summary_prefix.py", "survival_codec.py",
+    "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "summary_prefix.py",
+    "summary_stamps.py", "survival_codec.py",
     "survival_fit.py", "tokens.py", "tool_pairs.py",
     "config.py",  # Defaults and loaders set fresh-tail cuts, filters and summary requests.
     "db_bootstrap.py",  # Conversation-range selection shapes compaction inputs and ownership.
@@ -76,6 +77,7 @@ TURN_PATH_FILES = {
     "session_patterns.py",  # Session matches choose LCM management versus host fallback.
     "sqlite_util.py",  # Owns the transaction/retry that commits a leaf and its frontier.
     "store.py",  # Ingest protection and row normalization decide what a turn stores.
+    "store_owner.py",  # The profile guard decides whether a turn can bind the store.
     "stuck_window.py",  # A user-armed reset changes leaf selection for one pass.
     "tool_registry.py",  # Selects model-facing schemas exposed on the default turn.
     "reset_state.py",  # resets the ingest cursor and compaction progress on rotation

@@ -85,7 +85,8 @@ def test_newest_non_tool_row_that_fits_is_chosen_over_older_head(engine):
 
     final = _recover(engine, tail)
 
-    assert final == [{"role": "user", "content": OBJECTIVE}, tail[2]]
+    # #3586: the generated objective row carries the model-only mark.
+    assert final == [{"role": "user", "content": OBJECTIVE, "display_metadata": {"model_only": True}}, tail[2]]
     assert_provider_shape(final)
     assert engine._last_compression_status == "overflow_recovery"
     assert engine._ingest_cursor == len(final)
