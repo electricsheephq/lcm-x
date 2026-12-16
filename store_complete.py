@@ -244,7 +244,7 @@ class StoreCompleteMixin:
     def _rows_covered_by_summaries(self, messages, leaves, *, aside):
         """Prove covered occurrences in whole tool groups, outside anchors and the fresh tail.
 
-        Return coverage, summary head and group proofs, and resolved host rows for the aside retry.
+        Return coverage, summary head and group proofs, resolved host rows, and the retry boundary.
         """
         resolved = self._host_uid_resolve(messages, covered_aside=True)
         frontier = self._store_complete_frontier()
@@ -252,8 +252,10 @@ class StoreCompleteMixin:
         keep = {(self._load_retained_user_anchor_row() or {}).get("store_id"), folded[1]["store_id"] if folded else None}
         leading, tail, original = aside
         candidates = {i: {row["store_id"]} for i, row in resolved.items() if leading <= i < tail}
+        ordered = {}
         if self._uid_recognition_allowed():
-            candidates.update(self._ordered_aside_sources(messages, resolved, leading, tail))
+            ordered = self._ordered_aside_sources(messages, resolved, leading, tail)
+            candidates.update((i, ids) for i, ids in ordered.items() if i not in resolved)
         eligible = {i: ids for i, ids in candidates.items() if max(ids) <= frontier and not ids & keep}
         head_proof = self._aside_summary_heads(messages, leading, tail, folded, frontier, candidates, eligible, original)
         if head_proof is None:
@@ -263,6 +265,15 @@ class StoreCompleteMixin:
         ids = set().union(*candidates.values())
         covered = self._aside_summary_coverage(leaves, ids)
         drop = {i for i, possible in candidates.items() if possible <= covered}
+        for i in sorted(drop & ordered.keys()):
+            if candidates[i] is not ordered[i]:
+                continue  # A resolved ID or a summary carrier's recorded source supplied this proof.
+            if own_rows := self._aside_own_rows(messages[i]):
+                candidates[i] = candidates[i] & own_rows
+                if not candidates[i]:
+                    tail = i
+                    drop = {j for j in drop if j < tail}
+                    break
         owners, groups = {}, {}
         for i, message in enumerate(messages):
             role = message.get("role")
@@ -284,7 +295,7 @@ class StoreCompleteMixin:
                 drop.difference_update(group)
         attached = set().union(*groups.values())
         drop.difference_update(i for i in drop.copy() if messages[i].get("role") == "tool" and i not in attached)
-        return {i: candidates[i] for i in drop}, heads, groups, owners_by_message, displaced, resolved
+        return {i: candidates[i] for i in drop}, heads, groups, owners_by_message, displaced, resolved, tail
 
     def _aside_summary_heads(self, messages, leading, tail, folded, frontier, matched, candidates, original):
         """A generated head has no source of its own. A carrier still needs its user's source."""
@@ -357,18 +368,26 @@ class StoreCompleteMixin:
             break
         return heads, owners, displaced
 
-    def _aside_claim_row(self, message, possible, *, check_timestamp_with_uid=False):
+    def _aside_own_rows(self, message, uid_sid: int | None = None) -> set[int]:
+        """Rows named by a resolved host ID or by a known session timestamp. An empty set means neither did."""
+        if uid_sid is not None:
+            return {uid_sid}
+        stamp = _normalize_observed_at(message.get("timestamp"))
+        if stamp is None:
+            return set()
+        rows = self._store.find_rows_by_observed_at(
+            self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
+        )
+        return {row["store_id"] for row in rows}
+
+    def _aside_claim_row(self, message, possible):
         """One independently identified row, with no contradictory host stamp."""
         if not possible or len(possible) != 1:
             return None
         sid = next(iter(possible))
-        if (check_timestamp_with_uid or not message.get("message_uid")) and (
-            stamp := _normalize_observed_at(message.get("timestamp"))
-        ) is not None:
-            rows = self._store.find_rows_by_observed_at(
-                self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
-            )
-            if rows and not any(row["store_id"] == sid for row in rows):
+        if not message.get("message_uid"):
+            own_rows = self._aside_own_rows(message)
+            if own_rows and sid not in own_rows:
                 return None
         return sid
 

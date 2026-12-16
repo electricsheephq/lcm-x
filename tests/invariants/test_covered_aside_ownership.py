@@ -259,7 +259,9 @@ def test_second_choice_refuses_an_unplaced_occurrence_with_a_stored_host_id(tmp_
         result = engine.compress(view, current_tokens=count_messages_tokens(view))
         assert engine._last_compression_status != "compacted"
         shown = "\n".join(str(row.get("content")) for row in result)
-        assert all(text.strip() in shown for text in texts), "a message's text left the list"
+        assert all(shown.count(text) >= count for text, count in Counter(text.strip() for text in texts).items()), (
+            "a message's text left the list"
+        )
         assert set(_covered(engine)) == already and not summaries
         assert _rows(engine) == before
     finally:
@@ -310,5 +312,98 @@ def test_second_choice_can_compact_before_a_misplaced_occurrence(tmp_path, monke
         assert result[-4:] == view[-4:]
         assert set(_covered(engine)) - already == {ids[1005.0]}
         assert len(summaries) == 1 and _rows(engine) == before
+    finally:
+        engine.shutdown()
+
+
+def _assert_retry_stops_before(engine, monkeypatch, view, ids, contradicted_stamp):
+    retry = engine._retry_covered_leaf
+    retry_touched = set()
+
+    def observe(state, leaf, action, dependents, step_done):
+        choice = retry(state, leaf, action, dependents, step_done)
+        if choice is not None:
+            second, _ = choice
+            (_, _, consumed, _, _), _, _ = engine._proven_leaf_consumption(second, second.summary_input_chunk, dependents)
+            retry_touched.update(row.get("timestamp") for row in [*state.budget.aside_rows, *consumed])
+        return choice
+
+    monkeypatch.setattr(engine, "_retry_covered_leaf", observe)
+    result = engine.compress(view, current_tokens=count_messages_tokens(view))
+    covered = set(_covered(engine))
+    visible = {row.get("timestamp") for row in result}
+    texts = Counter(row["content"].strip() for row in view if row.get("timestamp") in ids)
+    shown = "\n".join(row["content"] for row in result)
+    for row in view:
+        stamp = row.get("timestamp")
+        if stamp not in ids or stamp in visible or ids[stamp] in covered:
+            continue
+        # Sanitization can join adjacent same-role rows and keep only the first timestamp.
+        text = row["content"].strip()
+        assert shown.count(text) >= texts[text], f"occurrence {stamp} left without coverage of row {ids[stamp]}"
+
+    contradicted = next(i for i, row in enumerate(view) if row.get("timestamp") == contradicted_stamp)
+    assert not retry_touched.intersection(row.get("timestamp") for row in view[contradicted:])
+
+
+@pytest.mark.parametrize("mode", [None, "shadow"], ids=["default", "shadow"])
+@pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
+def test_second_choice_keeps_an_unplaced_occurrence_with_its_own_timestamp(
+    tmp_path, monkeypatch, summaries, mode, cold,
+):
+    if mode is not None:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        texts = ("go on", "covered long " * 300, "question three " * 40, "answer four " * 30,
+                 "continue", "answer six " * 30, "continue", "answer eight " * 200, "tail question", "tail reply")
+        stored = [_user(text, n, uid=n <= 5) for n, text in enumerate(texts, 1)]
+        for row in stored[1::2]:
+            row["role"] = "assistant"
+        view, stored_ids = _staged_view(engine, stored, 5, [n - 1 for n in (1, 7, 2, 3, 4, 6, 5, 8, 9, 10)])
+        if cold:
+            engine.shutdown()
+            engine = _open_aside(tmp_path)
+        ids = dict(zip((row["timestamp"] for row in stored), stored_ids))
+        _assert_retry_stops_before(engine, monkeypatch, view, ids, stored[6]["timestamp"])
+    finally:
+        engine.shutdown()
+
+
+def test_order_proof_cannot_set_aside_an_occurrence_against_its_timestamp(tmp_path, monkeypatch, summaries):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        texts = ("continue", "answer 1 " * 30, "covered long 2 " * 300, "answer 3 " * 30,
+                 "continue", "done", "question 6 " * 40, "done", "continue", "done",
+                 "continue", "answer 11 " * 30, "continue")
+        stored = [_user(text, n, uid=n in {4, 6, 7, 8}) for n, text in enumerate(texts, 1)]
+        for row in stored[1::2]:
+            row["role"] = "assistant"
+        view, stored_ids = _staged_view(engine, stored, 5, [n - 1 for n in (2, 1, 3, 9, 6, 7, 10, 11, 12, 13)])
+        ids = dict(zip((row["timestamp"] for row in stored), stored_ids))
+        _assert_retry_stops_before(engine, monkeypatch, view, ids, stored[8]["timestamp"])
+    finally:
+        engine.shutdown()
+
+
+def test_second_choice_can_consume_an_unplaced_occurrence_when_its_own_row_is_a_source(tmp_path, summaries):
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open_aside(tmp_path)
+    try:
+        texts = ("continue", "covered long 1 " * 300, "question 2 " * 200, "answer 3 " * 40,
+                 "question 4 " * 40, "done", "question 6 " * 40, "answer 7 " * 200, "question 8 " * 200,
+                 "answer 9 " * 40, "question 10 " * 3, "answer 11 " * 40, "continue")
+        stored = [_user(text, n) for n, text in enumerate(texts, 1)]
+        for row in stored[1::2]:
+            row["role"] = "assistant"
+        view, stored_ids = _staged_view(engine, stored, 3, [n - 1 for n in (1, 2, 4, 6, 5, 8, 9, 10, 11, 12, 13)])
+        already = set(stored_ids[:3])
+        result = engine.compress(view, current_tokens=count_messages_tokens(view))
+        assert engine.last_compression_status == "compacted"
+        assert set(_covered(engine)) - already == set(stored_ids[3:6])
+        assert stored[4] not in result
     finally:
         engine.shutdown()

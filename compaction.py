@@ -339,6 +339,7 @@ class _LeafState:
     aside_prefix: int = 0
     aside_frontier: int = 0
     aside_heads: Dict[int, int] = field(default_factory=dict)
+    aside_uid_sources: Dict[int, int] = field(default_factory=dict)
     aside_owners: Dict[int, int] = field(default_factory=dict)
     aside_displaced: Dict[int, int] = field(default_factory=dict)
     missing_raw_lineage: bool = False
@@ -5258,7 +5259,8 @@ class CompactionMixin:
             return consumption, rematched, True
         read_claims = {id(leaf.sources.get(id(row), row)): leaf.anchor_claims.get(id(row)) for row in compacted_chunk}
         compacted, _, consumed_rows, sources, consumed = consumption
-        direct_sources = set(sources).difference(leaf.aside_heads.values())
+        source_ids = set(sources)
+        direct_sources = source_ids.difference(leaf.aside_heads.values())
         read = {id(row) for row in compacted}
         consumed_keys = {id(row) for row in consumed_rows}
         owner_by_source = {sid: key for key, sid in leaf.aside_owners.items()}
@@ -5271,7 +5273,7 @@ class CompactionMixin:
         )
         unproven = [row for row in consumed_rows if not (
             placed.get(key := id(row)) in direct_sources or leaf.aside_heads.get(key) == 0
-            or bool((ids := claims.get(key)) and ids <= set(sources)))]
+            or bool((ids := claims.get(key)) and ids <= source_ids))]
         proven = (
             ownership_proven
             and not any(sid and read_claims.get(key) != [sid] for key, sid in leaf.aside_heads.items())
@@ -5279,12 +5281,30 @@ class CompactionMixin:
             and all(id(row) in unclaimed and id(row) in read and id(row) not in placed for row in unproven)
             and self._prompt_holds_rows(leaf, unproven)
         )
-        return consumption, rematched, proven
+        if not proven:
+            return consumption, rematched, False
+        # Check the retry's source rows again when publication uses a shorter rescue chunk.
+        for row in consumed_rows:
+            key = id(row)
+            sid = placed.get(key, 0)
+            uid_sid = leaf.aside_uid_sources.get(key)
+            try:
+                if sid > leaf.aside_frontier:
+                    own_rows = self._aside_own_rows(row, uid_sid)
+                    if own_rows and sid not in own_rows and (uid_sid is None or not self._aside_stored_copy(row, sid)):
+                        return consumption, rematched, False
+                else:
+                    own_rows = self._aside_own_rows(row, uid_sid)
+                    if any(own_sid > leaf.aside_frontier and own_sid not in source_ids for own_sid in own_rows):
+                        return consumption, rematched, False
+            except sqlite3.Error:
+                return consumption, rematched, False
+        return consumption, rematched, True
 
     def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
         """Ask before a call what the publication asks after it."""
-        (_, _, _, sources, consumed), rematched, _ = self._proven_leaf_consumption(leaf, chunk, dependents)
-        return bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
+        (_, _, _, sources, consumed), rematched, proven = self._proven_leaf_consumption(leaf, chunk, dependents)
+        return proven and bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
 
     def _build_leaf_publication(
         self, state: _CompressionState, leaf: _LeafState,
@@ -5803,7 +5823,7 @@ class CompactionMixin:
         if coverage is None:
             leaf.missing_raw_lineage = True
             return None
-        covered, heads, groups, owners, displaced, resolved = coverage
+        covered, heads, groups, owners, displaced, resolved, tail = coverage
         kept_heads = heads if any(heads.values()) and all(not sid or sid > frontier for sid in heads.values()) else {}
         first_new = next((i for i in range(max(kept_heads, default=first - 1) + 1, tail)
                           if i not in covered and placed.get(id(rows[i]), 0) > frontier), tail)
@@ -5838,6 +5858,7 @@ class CompactionMixin:
         second.aside_prefix = first_new - first - count
         second.aside_frontier = frontier
         second.aside_heads = {id(rows[i]): sid for i, sid in kept_heads.items()}
+        second.aside_uid_sources = {id(rows[i]): stored["store_id"] for i, stored in resolved.items()}
         second.aside_owners = owners
         second.aside_displaced = displaced
         second.missing_raw_lineage = False
@@ -5870,29 +5891,8 @@ class CompactionMixin:
                 return None
             if pos >= second.aside_prefix and (placed.get(key, 0) > frontier or ids):
                 read_new = True
-        if not read_new:
+        if not read_new or not self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)[2]:
             return None
-        (_, _, consumed_rows, _, _), _, proven = self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)
-        if not proven:
-            return None
-        # Text and order can give a message the placement of an equal occurrence.
-        uid_sources = {id(rows[i]): stored["store_id"] for i, stored in resolved.items()}
-        for row in consumed_rows:
-            key = id(row)
-            sid = placed.get(key, 0)
-            uid_sid = uid_sources.get(key)
-            if sid <= frontier:
-                if uid_sid is not None and uid_sid > frontier:
-                    return None
-                continue
-            try:
-                # The host ID can still name the original of a stored replay copy.
-                if uid_sid is not None and uid_sid != sid and not self._aside_stored_copy(row, sid):
-                    return None
-                if self._aside_claim_row(row, {sid}, check_timestamp_with_uid=uid_sid is None) is None:
-                    return None
-            except sqlite3.Error:
-                return None  # A check that cannot be made ends the retry.
         state.focus_topic = retry.focus_topic
         return second, set().union(*(covered[i] for i in drop))
 

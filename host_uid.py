@@ -358,7 +358,12 @@ class HostUidShadowMixin:
         uids = [m.get("message_uid") for m in messages]
         wanted = {uid for uid in uids if _valid_uid(uid)}
         counts = Counter(uid for uid in uids if _valid_uid(uid)) if covered_aside else {}
-        if not wanted or prefix_only and not _valid_uid(uids[0]) or (lineage := self._host_uid_lineage_key()[0]) is None:
+        if not wanted or prefix_only and not _valid_uid(uids[0]):
+            return {}
+        lineage, lineage_error = self._host_uid_lineage_key()
+        if covered_aside and lineage_error == "read_error":
+            raise sqlite3.OperationalError("could not read host UID lineage for covered aside")
+        if lineage is None:
             return {}
         try:
             bindings = self._store.host_uid_bindings_for(lineage, wanted)
@@ -422,7 +427,9 @@ class HostUidShadowMixin:
                 for idx in resolved.keys() & placeholder_versions.keys():
                     held.update(placeholder_versions[idx])
             return resolved
-        except Exception:
+        except Exception as exc:
+            if covered_aside and isinstance(exc, sqlite3.Error):
+                raise
             logger.debug("LCM host UID recognition unavailable", exc_info=True)
             return {}
 
