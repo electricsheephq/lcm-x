@@ -175,7 +175,7 @@ def test_b4_13_sanitized_rows_leave_host_nothing_to_drop(tmp_path, shape):
 
 @pytest.mark.parametrize("shape", ["unanswered-call", "no-id-call", "call-id-only"])
 def test_b4_13_end_to_end_person_row_after_host_repair(tmp_path, shape):
-    engine, host = _engine(tmp_path, fresh_tail_count=3), _Host()
+    engine, host = _engine(tmp_path, fresh_tail_count=len(_SHAPES[shape]()) + 1), _Host()  # middle first
     try:
         middle = [host._stamp(row) for row in _SHAPES[shape]()]
         view = [m for i in range(1, 4) for m in (host.user(f"[T{i}] ask"), host.reply(f"reply to T{i}"))]
