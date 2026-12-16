@@ -145,7 +145,7 @@ companion failure preserves successful core installation and full-text recall;
 for a non-Git archive, replace the retry's SHA placeholder with the core's published
 full commit SHA. Context-engine selection remains manual.
 A profile-shaped `HERMES_HOME=<root>/profiles/<name>` selects that profile; a conflicting `HERMES_PROFILE` is refused before links.
-The installer never links the companion or runs pip. Both qualified host
+The installer never links the companion or runs pip. The qualified host
 pins require a repository subdirectory identifier rather than a local directory;
 `--ref` pins it to the installer's checkout commit. Native-route core users run
 the same companion command with their core's full source SHA. For a catalog payload,

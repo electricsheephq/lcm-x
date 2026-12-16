@@ -9,8 +9,9 @@ P8_CONTROLS = {"p8-control/archived": "FAIL", "p8-control/other-active": "FAIL",
                "p8-control/random-snapshot": "FAIL", "p8-control/none": "PASS"}
 # In-process, both pinned hosts showed the full pattern: the reliability run of #3597 at f3dccaffb scored archived,
 # other-active and random-snapshot FAIL with B9 and none PASS on upstream-v1.0.3 and upstream-main (60f02fd5).
-# upstream-v1.0.5 and the 1eb1c8f2 main pin are required too and have not run the controls yet. On acp-process every
-# pinned host is viewer-only, so the controls are UNSUPPORTED there and requiring them would gate (ci.gate reads an
+# upstream-v1.0.5 and the 1eb1c8f2 main pin are listed but have not run the controls yet; ci.gate checks only
+# hosts with rows, so v1.0.5 gates only once the nightly runs it. On acp-process every pinned host is viewer-only,
+# so the controls are UNSUPPORTED there and requiring them would gate (ci.gate reads an
 # empty entry as "not required"). Before #3586 only upstream-uid (2667c960) was required, on both transports (#866).
 P8_MUST_SUPPORT = {None: ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-main"), "acp-process": ()}
 
