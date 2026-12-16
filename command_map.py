@@ -69,10 +69,12 @@ def _collect_compaction(engine: Any) -> dict[str, Any] | None:
     duration = _measure(sweep.get("duration_ms"))
     budget = sweep.get("budget_exhausted")
     raw_reason = sweep.get("stop_reason")
-    # Only a finished sweep record counts its own output with LCM-X's counter (before the final fit): compaction.py's
-    # finished record alone carries post_drain_condensation_skipped. Running, no-op and early-error records carry the
-    # start figure forward, and that is Hermes' own count when Hermes gave one, so the map says "not measured" instead.
-    measured = "post_drain_condensation_skipped" in sweep
+    # compaction.py's finished sweep record alone carries post_drain_condensation_skipped; it counts its own output
+    # (before the final fit) and re-reads the summary prefix with LCM-X's counter. Both stub-first exits count their
+    # returned list, but only one re-reads the prefix. Running, no-op and early-error records carry the start figures
+    # forward (Hermes' own count when Hermes gave one), so the map says "not measured" for what a record did not count.
+    finished = "post_drain_condensation_skipped" in sweep
+    measured = finished or raw_reason == "stub_first_exit"
     record.update(
         status=_code(sweep.get("status")),
         stop_reason=_code(raw_reason),
@@ -83,6 +85,8 @@ def _collect_compaction(engine: Any) -> dict[str, Any] | None:
     )
     if not measured:
         record["tokens_after"] = _NOT_MEASURED
+    if not finished:
+        record["summary_prefix_tokens_after"] = _NOT_MEASURED
     met = sweep.get("depth_target_met")
     optional_fields = (*_DEPTH_FIELDS, "depth_target_met", "depth_token_scale", "provider_prompt_tokens_next_request")
     if any(key in sweep for key in optional_fields):
@@ -130,6 +134,7 @@ def _scorecard(facts: MapFacts) -> list[dict]:
     reason = sweep.get("stop_reason")
     provider = _measure(sweep.get("provider_prompt_tokens_next_request"))
     prefix_target = sweep.get("summary_prefix_target_tokens")
+    prefix_after = _measure(sweep.get("summary_prefix_tokens_after"))
     headroom = facts.prompt.get("headroom_to_trigger") if facts.prompt.get("last_prompt_tokens") else None
     counter = facts.token_counter.get("counter")
     fixed_load = sweep.get("fixed_load_tokens")
@@ -143,14 +148,21 @@ def _scorecard(facts: MapFacts) -> list[dict]:
              f"stop reason: {reason or 'unknown'}.", "host"),
         _row("real_prompt_above_depth_target", provider > target if target and provider is not None else None,
              provider, "Next real host prompt compared with the depth target.", "host"),
-        _row("summary_prefix_at_cap", reason == "summary_prefix_target_reached" if prefix_target and reason else None,
-             prefix_target, "Summary prefix target for the last compaction.", counter or "unknown"),
+        # Condensation reports summary_prefix_target_reached even when the prefix was already under its target, and a
+        # budget stop can leave it above, so the row compares the recorded prefix after the sweep with the target.
+        _row("summary_prefix_at_cap",
+             prefix_after >= prefix_target if prefix_target and prefix_after is not None else None, prefix_after,
+             f"Summary prefix after the last sweep: {_display(sweep.get('summary_prefix_tokens_after'))}; "
+             f"at its start: {_display(sweep.get('summary_prefix_tokens_before'))}; target: {_display(prefix_target)}. "
+             "Warns when the prefix is at or above its target after the sweep.", counter or "unknown"),
         _row("headroom_to_trigger", headroom <= 0 if headroom is not None else None,
              headroom, "Trigger minus the last real host prompt.", "host"),
         _row("depth_target_reachable", mixed_load >= target if target and mixed_load is not None else None,
              mixed_load, "Prefix target plus peak host remainder (mixed units).", f"{counter or 'unknown'} + host"),
-        _row("token_counter", char_estimate if counter else None, 4 if char_estimate else None,
-             "Figures are characters / 4." if char_estimate else f"Counter: {counter or 'unknown'}."),
+        _row("token_counter", char_estimate if counter else None, None,
+             "Figures are a character-count estimate: about 4 characters per token for plain text, fewer for long "
+             "hex strings and for text that is at least a fifth non-ASCII." if char_estimate
+             else f"Counter: {counter or 'unknown'}."),
     ]
 
 

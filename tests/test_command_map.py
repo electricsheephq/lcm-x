@@ -67,7 +67,9 @@ def test_depth_target_and_prefix_warnings(engine):
     assert "summary_prefix_target_reached" in rows["depth_target_unreached"]["detail"]
     assert rows["real_prompt_above_depth_target"]["status"] == "warn"
     assert rows["real_prompt_above_depth_target"]["number"] == 237_774
-    assert rows["summary_prefix_at_cap"]["status"] == "warn"
+    # The prefix ended under its target (78,000 of 80,000), whatever the stop reason says.
+    assert rows["summary_prefix_at_cap"]["status"] == "pass"
+    assert rows["summary_prefix_at_cap"]["number"] == 78_000
     assert rows["headroom_to_trigger"]["status"] == "pass"
     assert rows["headroom_to_trigger"]["number"] == 2226
 
@@ -119,7 +121,8 @@ def test_char_estimate_counter_is_reported_as_warning(engine, monkeypatch):
     })
     row = _rows(_output(engine))["token_counter"]
     assert row["status"] == "warn"
-    assert "characters / 4" in row["detail"]
+    assert "character-count estimate" in row["detail"]
+    assert row["number"] is None
     assert "83,000 char_estimate" in command.handle_lcm_command("map", engine)
 
 
@@ -181,7 +184,7 @@ def test_malformed_fields_are_unknown(engine):
     del engine.threshold_tokens
     engine._last_threshold_full_sweep.update(
         stop_reason="/fake/path", duration_ms=float("inf"), depth_target_met="false",
-        provider_prompt_tokens_next_request="237774", fixed_load_tokens=[],
+        provider_prompt_tokens_next_request="237774", fixed_load_tokens=[], summary_prefix_tokens_after="78000",
     )
     output = _output(engine)
     assert output["prompt"]["headroom_to_trigger"] == "unknown"
@@ -208,8 +211,11 @@ def test_unfinished_record_does_not_show_the_start_figure_as_the_returned_list(e
     assert "Prompt at start: 237,774 (Hermes' count when it gave one, else tiktoken)" in text
     assert "Sweep output (before the final fit): not measured" in text
     assert "237,774 tiktoken" not in text
+    assert "Summary prefix: not measured" in text
     output = _output(engine)
     assert output["last_threshold_sweep"]["tokens_after"] == "not measured"
+    assert output["last_threshold_sweep"]["summary_prefix_tokens_after"] == "not measured"
+    assert _rows(output)["summary_prefix_at_cap"]["status"] == "n/a"
     assert output["units"]["last_threshold_sweep"]["tokens_before"] == "host when given, else tiktoken"
 
 
@@ -277,3 +283,36 @@ def test_the_sweep_scope_is_stated_whatever_the_session_count(engine):
         assert "earlier session" in _output(engine)["sweep_note"]
     engine._last_threshold_full_sweep = {}
     assert _output(engine)["sweep_note"] == "no threshold sweep recorded since start"
+
+
+def test_prefix_row_follows_the_recorded_sizes_not_the_stop_reason(engine):
+    # Condensation reports summary_prefix_target_reached when the prefix was already under its target, and a budget
+    # stop can leave the prefix above it, so the row reads the recorded sizes.
+    sweep = engine._last_threshold_full_sweep
+    sweep.update(status="partial", stop_reason="time_budget_exhausted", summary_prefix_tokens_after=91_000)
+    row = _rows(_output(engine))["summary_prefix_at_cap"]
+    assert row["status"] == "warn"
+    assert row["number"] == 91_000
+    assert "at its start: 72,000" in row["detail"]
+    sweep.update(status="completed", stop_reason="summary_prefix_target_reached",
+                 summary_prefix_tokens_before=12_000, summary_prefix_tokens_after=12_000)
+    assert _rows(_output(engine))["summary_prefix_at_cap"]["status"] == "pass"
+    sweep.update(summary_prefix_tokens_after=80_000)
+    assert _rows(_output(engine))["summary_prefix_at_cap"]["status"] == "warn"
+
+
+def test_a_stub_first_exit_shows_its_counted_list(engine):
+    # Both stub-first exits count their returned list with LCM-X's counter but carry no post-drain flag; only one of
+    # them re-reads the summary prefix, so the prefix after the exit stays "not measured".
+    engine._last_threshold_full_sweep = {
+        "status": "partial", "stop_reason": "stub_first_exit", "total_passes": 0, "leaf_passes": 0,
+        "condensation_passes": 0, "duration_ms": 40, "tokens_before": 237_774, "tokens_after": 120_000,
+        "summary_prefix_tokens_before": 78_000, "summary_prefix_tokens_after": 78_000,
+        "summary_prefix_target_tokens": 80_000,
+    }
+    text = command.handle_lcm_command("map", engine)
+    assert "Sweep output (before the final fit): 120,000 tiktoken" in text
+    assert "Summary prefix: not measured" in text
+    output = _output(engine)
+    assert output["last_threshold_sweep"]["tokens_after"] == 120_000
+    assert _rows(output)["summary_prefix_at_cap"]["status"] == "n/a"
