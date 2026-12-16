@@ -107,6 +107,7 @@ def test_gateway_lcm_command_on_own_store_reports_normal_status(tmp_path):
 
 def test_gateway_lcm_command_on_refused_store_records_answer(tmp_path):
     observed = _probe(tmp_path, "work")
-    for command in ("status", "doctor"):
-        assert observed[command]["handled"] is True
-        assert observed[command]["text"]
+    assert not observed["resolved"]  # the refused clone never registers for the chat's session
+    assert _REFUSED in observed["status"]["text"] and observed["status"]["handled"] is True
+    # Recorded, not pinned: write-path doctor answers through command_auth, not the store guard.
+    assert observed["doctor"]["handled"] is True and observed["doctor"]["text"]
