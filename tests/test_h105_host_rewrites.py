@@ -12,7 +12,7 @@ import pytest
 
 import hermes_lcm.engine as lcm_engine
 from hermes_lcm.tokens import count_messages_tokens
-from tests.test_issue_1162_keep_reply import PAD, _engine, _Host, _host_keep_last_reply, _host_text
+from tests.test_issue_1162_keep_reply import PAD, _engine, _frontier, _Host, _host_keep_last_reply, _host_text
 from tests.test_issue_1201_summary_model_only import _HOST_IMPORTS, _run_probe
 
 pytestmark = pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
@@ -76,16 +76,16 @@ def _is_tool(row) -> bool:
 
 @pytest.mark.parametrize("uid", [True, False], ids=["uid", "no-uid"])
 def test_b4_1_multi_row_reply_anchor(tmp_path, uid):
-    cap = 500  # binding: uncapped, the same fresh tail keeps U, A1 and the tool row (813 tokens)
-    engine, host = _engine(tmp_path, fresh_tail_count=4, max_assembly_tokens=cap), _Host(uid)
+    cap = 500  # A1 and the tool row are folded into a leaf (fresh tail 1); the host's restore crosses the cap
+    engine, host = _engine(tmp_path, fresh_tail_count=1, max_assembly_tokens=cap), _Host(uid)
     try:
         view = _multi_row_reply(host)
         engine.ingest(view)
         engine.note_turn_complete()
         out = list(engine.compress(view, current_tokens=count_messages_tokens(view)))
-        assert not any(_is_a1(m) or _is_tool(m) for m in out), "precondition: LCM-X must fold A1 and the tool row"
-        assert any(_host_text(m).startswith("A2 final answer") for m in out)
-        before = (_count(engine, _is_a1), _count(engine, _is_tool))
+        assert not any(_is_a1(m) or _is_tool(m) for m in out) and _host_text(out[-1])[:2] == "A2", "precondition"
+        before, folded = (_count(engine, _is_a1), _count(engine, _is_tool)), _count(engine, lambda r: (
+            _is_a1(r) or _is_tool(r)) and int(r["store_id"]) <= _frontier(engine))
         [probe] = _run_probe(_ANCHOR_PROBE, [[view, out]], tmp_path)
         restored, inserted = probe["compressed"], probe["inserted"] or []
         # (d) the #1162 test copy on the same input
@@ -100,13 +100,13 @@ def test_b4_1_multi_row_reply_anchor(tmp_path, uid):
                 host_logs=probe["logs"], roles_out="".join(m["role"][0] for m in out),
                 roles_restored="".join(m["role"][0] for m in restored),
                 b_tokens=dict(cap=cap, lcmx_out=count_messages_tokens(out), restored=count_messages_tokens(restored)),
-                c_stored_a1_tool_before=before, c_stored_a1_tool_after=after,
+                c_stored_a1_tool_before=before, c_stored_a1_tool_after=after, folded_under_frontier=folded,
                 c_reconciliation=engine._last_ingest_reconciliation,
                 d_copy_inserted=None if copy_inserted is None else _host_text(copy_inserted)[:20],
                 d_host_inserted=[m["role"] for m in inserted])
     finally:
         engine.shutdown()
-    assert before == (1, 1)
+    assert before == (1, 1) and folded == 2, (before, folded)
     assert after == (1, 1), f"A1/tool stored rows before {before}, after next ingest {after}"
 
 
@@ -173,7 +173,7 @@ def test_b4_13_sanitized_rows_leave_host_nothing_to_drop(tmp_path, shape):
     assert probe["stray"] == probe["pruned"] == 0, f"{shape}: the host still drops rows LCM-X kept"
 
 
-@pytest.mark.parametrize("shape", ["unanswered-call", "no-id-call", "call-id-only"])
+@pytest.mark.parametrize("shape", ["unanswered-call", "empty-assistant", "no-id-call", "call-id-only"])
 def test_b4_13_end_to_end_person_row_after_host_repair(tmp_path, shape):
     engine, host = _engine(tmp_path, fresh_tail_count=len(_SHAPES[shape]()) + 1), _Host()  # middle first
     try:
