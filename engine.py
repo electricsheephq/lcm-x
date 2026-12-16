@@ -1483,7 +1483,6 @@ class LCMEngine(
         self._compression_boundary_active_placeholder_digest_ordinals: dict[str, set[int]] = {}
         self._compression_boundary_stored_placeholder_digest_counts: dict[str, int] = {}
         self._thread_context = threading.local()
-        self._legacy_coverage_cache: dict[tuple[int, str], tuple[dict[str, str] | None, bool]] = {}
         self._auxiliary_session_ids: set[str] = set()
         self._auxiliary_lineage_session_ids: set[str] = set()
         self._auxiliary_last_prompt_tokens: dict[str, int] = {}
@@ -8250,7 +8249,7 @@ class LCMEngine(
         against its DAG node; None when the content does not start with one."""
         return self._verified_lcm_summary_prefix(content)[0]
 
-    def _verified_lcm_summary_prefix(self, content: str) -> tuple[Optional[int], list[int]]:
+    def _verified_lcm_summary_prefix(self, content: str, trial_lines=None) -> tuple[Optional[int], list[int]]:
         """(end offset, node ids) of the verified leading LCM summary parts, else (None, [])."""
         if not content.startswith("[") or "[Expand for details:" not in content:
             return None, []
@@ -8259,39 +8258,31 @@ class LCMEngine(
         if dag is None or not session_id:
             return None, []
         return self._verify_summary_prefix(
-            content, self._summary_prefix_getter(content), lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
+            content, self._summary_prefix_getter(content, trial_lines), lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
         )
 
-    def _summary_prefix_getter(self, content):
+    def _summary_prefix_getter(self, content, trial_lines=None):
         get_node = self._dag.get_node
         if "\nCovers: " not in content:
             return get_node
-        return lambda node_id: self._load_legacy_coverage_line(get_node(node_id))
+        return lambda node_id: self._load_legacy_coverage_line(get_node(node_id), trial_lines)
 
-    def _cached_legacy_coverage_entry(self, node, key):
-        cache = self._legacy_coverage_cache
-        if (cached := cache.get(key)) is not None:
-            return cached
-        conn = self._store.connection
-        entry = read_legacy_coverage_entry(conn, node)
-        if entry is not None:
-            return cache.setdefault(key, (entry, not conn.in_transaction))
-
-    def _load_legacy_coverage_line(self, node):
+    def _load_legacy_coverage_line(self, node, trial_lines=None):
         if node is not None:
             try:
-                key = (node.node_id, legacy_summary_digest(node))
-                entry, _ = self._cached_legacy_coverage_entry(node, key) or (None, False)
+                entry = read_legacy_coverage_entry(self._store.connection, node)
+                node.legacy_coverage_line = entry["line"] if entry else (
+                    trial_lines.get((node.node_id, node.summary)) if trial_lines else None
+                )
             except (sqlite3.Error, ValueError, TypeError):
-                entry = None
-            node.legacy_coverage_line = entry["line"] if entry else None
+                node.legacy_coverage_line = None
         return node
 
     @staticmethod
     def _verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
         return verify_summary_prefix(content, get_node, owns_session, header_re)
 
-    def _generated_context_carrier_remainder(self, msg: Dict[str, Any]) -> Optional[str]:
+    def _generated_context_carrier_remainder(self, msg: Dict[str, Any], *, trial_lines=None) -> Optional[str]:
         """Return the real row glued behind a verified LCM summary prefix, else None.
 
         Hosts that repair role alternation merge LCM's user-role summary with the
@@ -8304,7 +8295,7 @@ class LCMEngine(
         content = msg.get("content")
         if not isinstance(content, str):
             return None
-        pos = self._verified_lcm_summary_prefix_end(content)
+        pos = self._verified_lcm_summary_prefix(content, trial_lines)[0]
         if pos is None:
             return None
         for separator in ("\n\n---\n\n", "\n\n"):
@@ -12458,58 +12449,63 @@ class LCMEngine(
 
     def _rendered_summary_frontier_tokens(self, nodes: Optional[List[SummaryNode]] = None) -> int:
         """#977: the frontier as assembly renders it (headers, expand hints, separators, message framing)."""
-        parts = [self._render_summary_part(node) for node in (self._summary_frontier_nodes() if nodes is None else nodes)]
+        rendered = {}
+        parts = []
+        for node in self._summary_frontier_nodes() if nodes is None else nodes:
+            if node.node_id not in rendered:
+                rendered[node.node_id] = self._render_summary_part(node)
+            parts.append(rendered[node.node_id])
         return count_message_tokens({"role": "user", "content": "\n\n---\n\n".join(parts)}) if parts else 0
 
-    def _render_summary_part(self, node, *, persist=False):
+    def _render_summary_part(self, node, *, persist=False, trial_lines=None):
         if getattr(self._config, "summary_coverage_line_legacy", False):
-            node.legacy_coverage_line = self._legacy_summary_coverage(node, persist=persist)
-        elif getattr(node, "legacy_coverage_line", None):
+            if line := self._legacy_summary_coverage(node, persist=persist, trial_lines=trial_lines):
+                rendered = copy.copy(node)
+                rendered.legacy_coverage_line = line
+                return _summary_part_text(rendered)
+        if getattr(node, "legacy_coverage_line", None):
             return _summary_part_text(node, include_legacy=False)
         return _summary_part_text(node)
 
-    def _legacy_summary_coverage(self, node, *, persist):
+    def _legacy_summary_coverage(self, node, *, persist, trial_lines):
         if (not node.source_ids or (node.summary.startswith("Covers: ")
                                    and strip_leading_coverage_lines(node.summary) != node.summary)):
             return None
         store = self._store
         zone = self._config.summary_time_zone
         budget = getattr(self._thread_context, "foreground_budget", None)
-        failures = vars(budget).setdefault("legacy_coverage_failures", set()) if budget is not None else set()
-        if node.node_id in failures:
-            return None
         try:
-            key = (node.node_id, legacy_summary_digest(node))
-            cached = self._cached_legacy_coverage_entry(node, key)
-            if cached is None:
-                line = self._derive_legacy_coverage_line(node, zone, budget)
-                derived = {"line": line, "zone": zone, "summary_sha256": key[1]} if line else None
-                cached = self._legacy_coverage_cache.setdefault(key, (derived, False))
-            entry, durable = cached
-            if entry is not None and persist and not durable:
+            conn = store.connection
+            if entry := read_legacy_coverage_entry(conn, node):
+                return entry["line"]
+            line = self._derive_legacy_coverage_line(node, zone, budget)
+            if line and persist:
                 if not store._write_lock.acquire(blocking=False):
-                    failures.add(node.node_id)
                     return None
                 try:
-                    conn = store.connection
                     with _temporary_sqlite_busy_timeout([conn], 0), store.atomic(immediate=True):
                         # A concurrent deletion or summary rewrite must not leave an orphan entry.
                         if conn.execute(
-                            "SELECT 1 FROM summary_nodes WHERE node_id = ? AND summary = ?",
+                            "SELECT 1 FROM summary_nodes AS n WHERE n.node_id = ? AND n.summary = ? "
+                            "AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'capture:forgotten:' || n.session_id)",
                             (node.node_id, node.summary),
                         ).fetchone() is None:
                             return None
                         saved = read_legacy_coverage_entry(conn, node)
-                        if saved is None:
-                            store.write_metadata_json([legacy_coverage_key(node.node_id)], json.dumps(entry))
-                        else:
-                            entry = saved
-                    self._legacy_coverage_cache[key] = (entry, not conn.in_transaction)
+                        if saved is not None:
+                            return saved["line"]
+                        entry = {"line": line, "zone": zone, "summary_sha256": legacy_summary_digest(node)}
+                        store.write_metadata_json([legacy_coverage_key(node.node_id)], json.dumps(entry))
                 finally:
                     store._write_lock.release()
-            return entry["line"] if entry is not None else None
+            elif trial_lines is not None:
+                # A second writer may have stored its line during the source lookup.
+                if entry := read_legacy_coverage_entry(conn, node):
+                    return entry["line"]
+                if line:
+                    trial_lines[node.node_id, node.summary] = line
+            return line or None
         except (sqlite3.Error, TimeoutError, ValueError, TypeError) as exc:
-            failures.add(node.node_id)
             warn_summary_annotation("legacy coverage line", exc)
             return None
 
@@ -13667,6 +13663,7 @@ class LCMEngine(
 
         # Collect DAG summaries — highest depth first for context hierarchy
         summary_parts: list[str] = []
+        trial_lines = None if persist else {}
         last_role = result[-1].get("role", "system") if result else "system"
         if retained_user_msg is not None:
             summary_role = "assistant"
@@ -13716,7 +13713,7 @@ class LCMEngine(
                     if node.node_id in omitted:
                         continue
                     part_keys.append((group, node.node_id))
-                    summary_parts.append(self._render_summary_part(node, persist=persist))
+                    summary_parts.append(self._render_summary_part(node, persist=persist, trial_lines=trial_lines))
 
         retained_generated_context_parts: list[str] = []
         summary_message: Optional[Dict[str, Any]] = None
@@ -13802,7 +13799,7 @@ class LCMEngine(
             )
         carried_tail, tail_selected = self._emit_summary_carrier(
             summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
-            source_id if tail_selected and tail_selected[0] is unwrapped else None,
+            source_id if tail_selected and tail_selected[0] is unwrapped else None, trial_lines=trial_lines,
         )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
                                          proactive_msg, generated_context_row, tail_selected)
@@ -14093,6 +14090,7 @@ class LCMEngine(
 
     def _emit_summary_carrier(
         self, summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail, source_id=None,
+        *, trial_lines=None,
     ) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         # Fresh tail. A user-role summary directly ahead of a historical user
         # row is emitted as the carrier a host's alternation repair would build
@@ -14117,7 +14115,8 @@ class LCMEngine(
                 "role": "user",
                 "content": f"{summary_message['content']}\n\n{tail_selected[0]['content']}",
             }
-            if self._generated_context_carrier_remainder(carrier) == tail_selected[0]["content"]:
+            trial_verification = {"trial_lines": trial_lines} if trial_lines else {}
+            if self._generated_context_carrier_remainder(carrier, **trial_verification) == tail_selected[0]["content"]:
                 source_ids = ([source_id] if source_id and self._bound_user_text(source_id) == tail_selected[0]["content"]
                               else self._get_store_ids_for_messages([tail_selected[0]]))
                 result[-1], carried_tail = carrier, tail_selected[0]

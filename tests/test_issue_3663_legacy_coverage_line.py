@@ -8,6 +8,7 @@ from copy import deepcopy
 import pytest
 
 from hermes_lcm import summary_prefix, summary_stamps
+from hermes_lcm.claude_code_store import FORGOTTEN_PREFIX, OWNER_KEY, ensure_capture_events
 from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.head_copy import _verify_marked_head_copy
@@ -150,7 +151,7 @@ def test_current_setting_alone_would_fail_held_replay(tmp_path, monkeypatch, ena
 
         # Simulate a verifier that accepts only the currently configured form.
         # Force the load even on the bare prefix so it can fail the switch-on arm.
-        monkeypatch.setattr(engine, "_summary_prefix_getter", lambda _: lambda nid: (
+        monkeypatch.setattr(engine, "_summary_prefix_getter", lambda _content, _trial_lines: lambda nid: (
             summary_prefix.load_legacy_coverage_line(engine._store.connection, engine._dag.get_node(nid))
         ))
         monkeypatch.setattr(summary_prefix, "summary_part_renderings",
@@ -207,6 +208,15 @@ def test_trial_assembly_verifies_its_uncached_carrier_without_writing(tmp_path):
         assert _entry(engine, node_id) is not None
 
 
+def test_trial_prefix_does_not_verify_in_a_later_call(tmp_path):
+    with _open(tmp_path) as engine:
+        node_id = _node(engine, [_append(engine, "Covered", EPOCH)])
+        trial = engine._assemble_context(SYSTEM, [], persist=False)
+        dated = next(row["content"] for row in trial if "\nCovers: " in row["content"])
+        assert _entry(engine, node_id) is None
+        assert engine._verified_lcm_summary_prefix(dated) == (None, [])
+
+
 def test_frontier_token_counts_only_lookup_each_span_once(tmp_path, monkeypatch):
     with _open(tmp_path) as engine:
         dated = _node(engine, [_append(engine, "Covered", EPOCH)])
@@ -219,14 +229,15 @@ def test_frontier_token_counts_only_lookup_each_span_once(tmp_path, monkeypatch)
             return lookup(conn, source_ids, *args, **kwargs)
 
         monkeypatch.setattr(summary_stamps, "with_coverage_line", count)
-        first = engine._rendered_summary_frontier_tokens()
+        nodes = [engine._dag.get_node(node_id) for node_id in (dated, missing, dated, missing)]
+        first = engine._rendered_summary_frontier_tokens(nodes)
         assert len(calls) == 2 and [999] in calls
         assert _entry(engine, dated) is _entry(engine, missing) is None
-        assert engine._rendered_summary_frontier_tokens() == first
-        assert len(calls) == 2
+        assert engine._rendered_summary_frontier_tokens(nodes) == first
+        assert len(calls) == 4
 
 
-@pytest.mark.parametrize("path", ["messages", "doctor", "dag", "below-depth"])
+@pytest.mark.parametrize("path", ["doctor", "dag", "below-depth"])
 def test_delete_removes_only_the_target_nodes_coverage_entries(tmp_path, path):
     with _open(tmp_path) as engine:
         source = _append(engine, "Covered", EPOCH, session="OLD")
@@ -237,9 +248,7 @@ def test_delete_removes_only_the_target_nodes_coverage_entries(tmp_path, path):
             engine._render_summary_part(engine._dag.get_node(node_id), persist=True)
             assert _entry(engine, node_id) is not None
 
-        if path == "messages":
-            assert engine._store.delete_session_messages("OLD") == 1
-        elif path == "doctor":
+        if path == "doctor":
             assert _delete_clean_candidates_atomically(engine, {"OLD"})["nodes_deleted"] == 2
         elif path == "dag":
             assert engine._dag.delete_session_nodes("OLD") == 2
@@ -249,6 +258,109 @@ def test_delete_removes_only_the_target_nodes_coverage_entries(tmp_path, path):
         assert _entry(engine, leaf) is None
         assert (_entry(engine, parent) is not None) is (path == "below-depth")
         assert _entry(engine, kept) is not None
+
+
+@pytest.mark.parametrize("path", ["forget", "delete"])
+def test_other_engine_cannot_resurrect_a_trial_line_after_session_removal(tmp_path, path):
+    with _open(tmp_path) as warm, _open(tmp_path) as other:
+        session = "S" if path == "forget" else "OLD"
+        node_id = _node(warm, [_append(warm, "Covered", EPOCH, session=session)], session=session)
+        node = warm._dag.get_node(node_id)
+        bare = _summary_part_text(node)
+        assert "\nCovers: " in warm._render_summary_part(node)
+        if path == "forget":
+            other._store.write_metadata_json([OWNER_KEY], "true")
+            ensure_capture_events(other._store)
+            assert other._store.delete_session_messages(session) == 1
+            assert other._store.read_metadata_json(FORGOTTEN_PREFIX + session)
+        else:
+            assert _delete_clean_candidates_atomically(other, {session})["nodes_deleted"] == 1
+            assert other._dag.get_node(node_id) is None
+        assert not other._store.get_session_messages(session)
+        rendered = warm._render_summary_part(node, persist=True)
+        assert _entry(other, node_id) is None
+        assert rendered == bare
+        assert warm._assemble_context(SYSTEM, []) == other._assemble_context(SYSTEM, [])
+        assert warm._rendered_summary_frontier_tokens([node]) == count_message_tokens(
+            {"role": "user", "content": bare}
+        )
+
+
+def test_persistent_render_checks_forgotten_marker_after_deriving_line(tmp_path, monkeypatch):
+    with _open(tmp_path) as warm, _open(tmp_path) as other:
+        node_id = _node(warm, [_append(warm, "Covered", EPOCH)])
+        node = warm._dag.get_node(node_id)
+        derive = warm._derive_legacy_coverage_line
+
+        def forget_after_lookup(*args):
+            line = derive(*args)
+            assert line
+            other._store.write_metadata_json([FORGOTTEN_PREFIX + "S"], '{"at":1}')
+            return line
+
+        monkeypatch.setattr(warm, "_derive_legacy_coverage_line", forget_after_lookup)
+        assert warm._render_summary_part(node, persist=True) == _summary_part_text(node, include_legacy=False)
+        assert _entry(other, node_id) is None
+
+
+def test_warm_and_fresh_engines_agree_after_other_engine_deletes_the_entry(tmp_path):
+    with _open(tmp_path) as warm, _open(tmp_path) as other:
+        node_id = _node(warm, [_append(warm, "Covered", EPOCH)])
+        held = _head(warm, warm._assemble_context(SYSTEM, []))
+        assert "\nCovers: " in held and _entry(warm, node_id) is not None
+        assert other._store.delete_session_messages("S") == 1
+        conn = other._store.connection
+        conn.execute("DELETE FROM metadata WHERE key=?", (f"legacy_coverage_line:{node_id}",))
+        conn.commit()
+        with _open(tmp_path) as fresh:
+            assert fresh._verified_lcm_summary_prefix(held) == (None, [])
+            assert warm._verified_lcm_summary_prefix(held) == fresh._verified_lcm_summary_prefix(held)
+            assert warm._assemble_context(SYSTEM, []) == fresh._assemble_context(SYSTEM, [])
+            assert _entry(fresh, node_id) is None
+
+
+@pytest.mark.parametrize("path", ["different-zone", "switch-off", "late-source", "late-source-overflow"])
+def test_other_engines_stored_line_verifies_and_prevents_duplicate_summary(tmp_path, path):
+    with _open(tmp_path) as warm, _open(tmp_path, zone="Asia/Kolkata") as other:
+        late_source = path.startswith("late-source")
+        source_id = 1 if late_source else _append(warm, "Covered", EPOCH)
+        node_id = _node(warm, [source_id])
+        initial = warm._rendered_summary_frontier_tokens()
+        bare = _summary_part_text(warm._dag.get_node(node_id))
+        if late_source:
+            assert initial == count_message_tokens({"role": "user", "content": bare})
+            assert _append(other, "Covered", EPOCH) == source_id
+        else:
+            assert initial > count_message_tokens({"role": "user", "content": bare})
+        assert _entry(other, node_id) is None
+        held = _head(other, other._assemble_context(SYSTEM, []))
+        assert "12:35+05:30" in held
+        if path == "switch-off":
+            warm._config.summary_coverage_line_legacy = False
+        carrier = {"role": "user", "content": held + "\n\nCurrent request."}
+        assemble = (warm._assemble_overflow_recovery_context if path.endswith("overflow")
+                    else warm._assemble_context)
+        out = assemble(SYSTEM, [carrier])
+        contents = "\n".join(row["content"] for row in out)
+        assert contents.count(f"node {node_id})]") == 1
+        assert contents.count("Current request.") == 1
+        assert (bare if path == "switch-off" else held) in contents
+        assert warm._verified_lcm_summary_prefix(held) == (len(held), [node_id])
+
+
+def test_messages_only_delete_preserves_held_prefix_across_restart(tmp_path):
+    with _open(tmp_path) as engine:
+        node_id = _node(engine, [_append(engine, "Covered", EPOCH)])
+        held = _head(engine, engine._assemble_context(SYSTEM, []))
+        entry = _entry(engine, node_id)
+        assert entry and "\nCovers: " in held
+        assert engine._store.delete_session_messages("S") == 1
+    with _open(tmp_path) as fresh:
+        assert fresh._dag.get_node(node_id) is not None
+        assert not _rows(fresh)
+        assert _entry(fresh, node_id) == entry
+        assert fresh._verified_lcm_summary_prefix(held) == (len(held), [node_id])
+        assert _head(fresh, fresh._assemble_context(SYSTEM, [])) == held
 
 
 def test_disabled_bare_reconciliation_and_compaction_skip_coverage_reads(tmp_path, monkeypatch, summaries):  # noqa: F811
@@ -406,9 +518,9 @@ def test_three_merge_levels_timing(tmp_path, monkeypatch, capsys):
         render = engine._render_summary_part
         elapsed = []
 
-        def time_render(node, *, persist):
+        def time_render(node, *, persist, trial_lines):
             start = time.perf_counter()
-            text = render(node, persist=persist)
+            text = render(node, persist=persist, trial_lines=trial_lines)
             if node.node_id == children[0]:
                 elapsed.append((time.perf_counter() - start) * 1000)
             return text
@@ -417,7 +529,7 @@ def test_three_merge_levels_timing(tmp_path, monkeypatch, capsys):
         first = engine._assemble_context(SYSTEM, [])
         second = engine._assemble_context(SYSTEM, [])
         with capsys.disabled():
-            print(f"\n5,000 source rows, three merge levels: first {elapsed[0]:.2f} ms, cached {elapsed[1]:.2f} ms")
+            print(f"\n5,000 source rows, three merge levels: first {elapsed[0]:.2f} ms, stored {elapsed[1]:.2f} ms")
         assert first == second
         assert "\nCovers: " in _head(engine, first)
         assert _entry(engine, children[0])["line"].endswith(f"(#{ids[0]} to #{ids[-1]}).")

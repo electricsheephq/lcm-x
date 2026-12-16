@@ -650,8 +650,12 @@ def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, 
     _SESSION_PURGES[name] = purge  # keyed by name: a reloaded module replaces its purge
 
 
-def run_session_purges(conn: sqlite3.Connection, sessions_sql: str, args: tuple = ()) -> None:
-    for purge in tuple(_SESSION_PURGES.values()):
+def run_session_purges(
+    conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False,
+) -> None:
+    for name, purge in tuple(_SESSION_PURGES.items()):
+        if preserve_summary_nodes and name == "legacy_coverage_line":
+            continue
         purge(conn, sessions_sql, args)
 
 
@@ -1498,7 +1502,7 @@ class MessageStore:
             delete_message_copy_marks(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_chunk_inflight(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_session_lineage(self._conn, "SELECT ?", (session_id,))
-            run_session_purges(self._conn, "SELECT ?", (session_id,))
+            run_session_purges(self._conn, "SELECT ?", (session_id,), preserve_summary_nodes=True)
             cur = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
