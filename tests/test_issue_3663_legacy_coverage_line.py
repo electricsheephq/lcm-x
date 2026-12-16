@@ -8,6 +8,7 @@ from copy import deepcopy
 import pytest
 
 from hermes_lcm import summary_prefix, summary_stamps
+from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.head_copy import _verify_marked_head_copy
 from hermes_lcm.summary_prefix import _short_summary_part_text, _summary_part_text
@@ -34,15 +35,15 @@ def _open(home, *, enabled=True, zone="UTC", **settings):
         engine.shutdown()
 
 
-def _node(engine, ids, *, body=BODY, depth=0):
+def _node(engine, ids, *, body=BODY, depth=0, session="S"):
     return engine._dag.add_node(SummaryNode(
-        session_id="S", depth=depth, summary=body, token_count=12,
+        session_id=session, depth=depth, summary=body, token_count=12,
         source_type="nodes" if depth else "messages", source_ids=list(ids), expand_hint="turns",
     ))
 
 
-def _append(engine, content, timestamp=None, role="user"):
-    return engine._store.append("S", {"role": role, "content": content, "timestamp": timestamp}, conversation_id="conv")
+def _append(engine, content, timestamp=None, role="user", *, session="S"):
+    return engine._store.append(session, {"role": role, "content": content, "timestamp": timestamp}, conversation_id="conv")
 
 
 def _entry(engine, node_id):
@@ -158,18 +159,134 @@ def test_current_setting_alone_would_fail_held_replay(tmp_path, monkeypatch, ena
         assert engine._verified_lcm_summary_prefix(emission) == (len(emission), [node_id])
 
 
-def test_new_zone_replaces_entry_and_old_head_is_not_a_carrier(tmp_path):
+def test_overflow_recovery_keeps_structured_user_content_with_legacy_line_off(tmp_path, monkeypatch):
+    pin_char_counter(monkeypatch)
+    with _open(tmp_path, enabled=False, max_assembly_tokens=150) as engine:
+        body = "Covers: 2026-11-24 07:05Z to 2026-11-24 07:05Z (#1 to #1).\n" + "Earlier turns. " * 60
+        node_id = _node(engine, [_append(engine, "Covered", EPOCH)], body=body)
+        held = {"role": "assistant", "content": _summary_part_text(engine._dag.get_node(node_id))}
+        user = {"role": "user", "content": [{"type": "text", "text": "Current request."}]}
+        assert engine.compress([held, deepcopy(user)], force=True) == [user]
+        assert engine.last_compression_status == "overflow_recovery"
+
+
+def test_zone_change_keeps_held_carrier_and_dates_new_nodes_in_new_zone(tmp_path):
     with _open(tmp_path) as engine:
         node_id = _node(engine, [_append(engine, "Covered", EPOCH)])
         old = _head(engine, engine._assemble_context(SYSTEM, []))
         assert "07:05Z" in old
-        assert engine._verified_lcm_summary_prefix(old) == (len(old), [node_id])
+        entry = _entry(engine, node_id)
+        carrier = {"role": "user", "content": old + "\n\nCurrent request."}
+        assert engine._generated_context_carrier_remainder(carrier) == "Current request."
         engine._config.summary_time_zone = "Asia/Kolkata"
-        new = _head(engine, engine._assemble_context(SYSTEM, []))
-        assert ("12:35+05:30" in new and _entry(engine, node_id)["zone"] == "Asia/Kolkata")
-        assert engine._verified_lcm_summary_prefix(new) == (len(new), [node_id])
-        assert engine._verified_lcm_summary_prefix(old) == (None, [])
-        assert engine._generated_context_carrier_remainder({"role": "user", "content": old + "\n\nCurrent"}) is None
+        new_id = _node(engine, [_append(engine, "Newly covered", EPOCH)])
+        engine._assemble_context(SYSTEM, [carrier])
+        out = engine._assemble_context(SYSTEM, [carrier])
+        contents = "\n".join(row["content"] for row in out)
+        assert contents.count(f"node {node_id})]") == contents.count(f"node {new_id})]") == 1
+        assert contents.count("Current request.") == 1
+        assert _entry(engine, node_id) == entry
+        assert old in contents
+        assert engine._verified_lcm_summary_prefix(old) == (len(old), [node_id])
+        assert engine._generated_context_carrier_remainder(carrier) == "Current request."
+        assert "12:35+05:30" in _entry(engine, new_id)["line"]
+        assert _entry(engine, new_id)["zone"] == "Asia/Kolkata"
+
+
+def test_trial_assembly_verifies_its_uncached_carrier_without_writing(tmp_path):
+    with _open(tmp_path) as engine:
+        node_id = _node(engine, [_append(engine, "Covered", EPOCH)])
+        tail = [{"role": role, "content": text} for role, text in
+                [("user", "First request"), ("assistant", "Reply"), ("user", "Next request")]]
+        trial = engine._assemble_context(None, deepcopy(tail), persist=False)
+        assert _entry(engine, node_id) is None
+        committed = engine._assemble_context(None, deepcopy(tail))
+        assert trial == committed
+        assert len(trial) == 3 and "\nCovers: " in trial[0]["content"]
+        assert engine._generated_context_carrier_remainder(trial[0]) == "First request"
+        assert _entry(engine, node_id) is not None
+
+
+def test_frontier_token_counts_only_lookup_each_span_once(tmp_path, monkeypatch):
+    with _open(tmp_path) as engine:
+        dated = _node(engine, [_append(engine, "Covered", EPOCH)])
+        missing = _node(engine, [999])
+        calls = []
+        lookup = summary_stamps.with_coverage_line
+
+        def count(conn, source_ids, *args, **kwargs):
+            calls.append(source_ids)
+            return lookup(conn, source_ids, *args, **kwargs)
+
+        monkeypatch.setattr(summary_stamps, "with_coverage_line", count)
+        first = engine._rendered_summary_frontier_tokens()
+        assert len(calls) == 2 and [999] in calls
+        assert _entry(engine, dated) is _entry(engine, missing) is None
+        assert engine._rendered_summary_frontier_tokens() == first
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize("path", ["messages", "doctor", "dag", "below-depth"])
+def test_delete_removes_only_the_target_nodes_coverage_entries(tmp_path, path):
+    with _open(tmp_path) as engine:
+        source = _append(engine, "Covered", EPOCH, session="OLD")
+        leaf = _node(engine, [source], session="OLD")
+        parent = _node(engine, [leaf], session="OLD", depth=1)
+        kept = _node(engine, [_append(engine, "Kept", EPOCH)])
+        for node_id in (leaf, parent, kept):
+            engine._render_summary_part(engine._dag.get_node(node_id), persist=True)
+            assert _entry(engine, node_id) is not None
+
+        if path == "messages":
+            assert engine._store.delete_session_messages("OLD") == 1
+        elif path == "doctor":
+            assert _delete_clean_candidates_atomically(engine, {"OLD"})["nodes_deleted"] == 2
+        elif path == "dag":
+            assert engine._dag.delete_session_nodes("OLD") == 2
+        else:
+            assert engine._dag.delete_below_depth("OLD", 1) == 1
+
+        assert _entry(engine, leaf) is None
+        assert (_entry(engine, parent) is not None) is (path == "below-depth")
+        assert _entry(engine, kept) is not None
+
+
+def test_disabled_bare_reconciliation_and_compaction_skip_coverage_reads(tmp_path, monkeypatch, summaries):  # noqa: F811
+    pin_char_counter(monkeypatch)
+    with _open(tmp_path, enabled=False) as engine:
+        first = _compress(engine, [SYSTEM, *_turns(0, 7)])
+        assert "\nCovers: " not in _head(engine, first)
+        statements = []
+        engine._store.connection.set_trace_callback(statements.append)
+        try:
+            replay = first + _turns(7, 12)
+            engine.ingest(deepcopy(replay))
+            second = _compress(engine, replay)
+            assert "\nCovers: " not in _head(engine, second)
+        finally:
+            engine._store.connection.set_trace_callback(None)
+        assert any("SELECT" in sql and "messages" in sql for sql in statements)
+        assert not [sql for sql in statements if "SELECT" in sql and "legacy_coverage_line:" in sql]
+
+
+def test_failed_span_lookup_retries_next_pass_and_both_forms_verify(tmp_path, monkeypatch):
+    with _open(tmp_path) as engine:
+        node_id = _node(engine, [_append(engine, "Covered", EPOCH)])
+        tail = [{"role": "user", "content": "Current request."}]
+        rows = _rows(engine)
+        with monkeypatch.context() as failed:
+            failed.setattr(summary_stamps, "_COVERAGE_ROWS_BY_ID", "SELECT * FROM missing_source_table")
+            first = engine._assemble_context(SYSTEM, deepcopy(tail))
+        bare = _head(engine, first)
+        assert "\nCovers: " not in bare and _entry(engine, node_id) is None
+
+        second = engine._assemble_context(SYSTEM, deepcopy(tail))
+        dated = _head(engine, second)
+        assert "\nCovers: " in dated
+        assert second == [{**row, "content": dated} if row["content"] == bare else row for row in first]
+        assert engine._verified_lcm_summary_prefix(bare) == (len(bare), [node_id])
+        assert engine._verified_lcm_summary_prefix(dated) == (len(dated), [node_id])
+        assert _rows(engine) == rows
 
 
 def test_deadline_leaves_no_entry(tmp_path, monkeypatch):

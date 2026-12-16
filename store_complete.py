@@ -129,7 +129,9 @@ class StoreCompleteMixin:
                     if provisional:
                         batch = sorted(batch + [self._store._row_to_dict(row) for row in provisional],
                                        key=lambda row: row["store_id"])[:limit]
-                visible = [row for row in batch if not is_known_head_copy(self._store.connection, row)]
+                visible = [row for row in batch if not is_known_head_copy(
+                    self._store.connection, row, load_coverage=self._load_legacy_coverage_line,
+                )]
                 page.extend(visible)
                 covered = self._store_complete_node_covered([int(row["store_id"]) for row in batch])
                 if len(batch) < limit or any(

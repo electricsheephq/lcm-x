@@ -85,7 +85,7 @@ from .reconcile import (
 from .sanitize import _clean_active_assistant_message, _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
 from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, load_legacy_coverage_line, summary_part_renderings
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, summary_part_renderings
 from .summary_stamps import (
     DateAudit,
     SenderOrigins,
@@ -4533,7 +4533,7 @@ class CompactionMixin:
         legacy_coverage = any("\nCovers: " in span for span in spans)
         for node in self._summary_frontier_nodes():
             if legacy_coverage:
-                load_legacy_coverage_line(self._store.connection, node)
+                self._load_legacy_coverage_line(node)
             if not any(separator + part + separator in span
                        for part in summary_part_renderings(node) for span in spans):
                 return False

@@ -170,6 +170,22 @@ def built(world, **kwargs):
     return copy / pointer['folder'], pointer
 
 
+def test_legacy_coverage_metadata_follows_node_ownership(world):
+    _, copy, _ = world
+    source_db = copy / 'gen-1/lcm.db'
+    keys = {}
+    with closing(sqlite3.connect(source_db)) as conn, conn:
+        for node_id, session_id in conn.execute('SELECT node_id, session_id FROM summary_nodes'):
+            key = f'legacy_coverage_line:{node_id}'
+            value = json.dumps({'line': f'Covers: time unknown (#{node_id} to #{node_id}).',
+                                'summary_sha256': hashlib.sha256(key.encode()).hexdigest(), 'zone': 'UTC'})
+            conn.execute('INSERT INTO metadata VALUES (?, ?)', (key, value))
+            if session_id == V:
+                keys[key] = value
+    view, _ = built(world)
+    assert dict(sql(view / 'lcm.db', "SELECT key,value FROM metadata WHERE key GLOB 'legacy_coverage_line:*'")) == keys
+
+
 def test_a1_residue(world):
     home, copy, ids = world
     before = rows(copy / 'gen-1/lcm.db')

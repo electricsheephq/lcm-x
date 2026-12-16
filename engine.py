@@ -237,7 +237,7 @@ from .store import MessageStore, _normalize_conversation_id_value, _normalize_ob
 from .store_owner import StoreGuard, StoreOwnerRefused, opener_profile
 from .summary_prefix import (
     _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, legacy_coverage_key, legacy_summary_digest,
-    load_legacy_coverage_line, read_legacy_coverage_entry, verify_summary_prefix,
+    read_legacy_coverage_entry, verify_summary_prefix,
 )
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
@@ -1483,6 +1483,7 @@ class LCMEngine(
         self._compression_boundary_active_placeholder_digest_ordinals: dict[str, set[int]] = {}
         self._compression_boundary_stored_placeholder_digest_counts: dict[str, int] = {}
         self._thread_context = threading.local()
+        self._legacy_coverage_cache: dict[tuple[int, str], tuple[dict[str, str] | None, bool]] = {}
         self._auxiliary_session_ids: set[str] = set()
         self._auxiliary_lineage_session_ids: set[str] = set()
         self._auxiliary_last_prompt_tokens: dict[str, int] = {}
@@ -8265,7 +8266,26 @@ class LCMEngine(
         get_node = self._dag.get_node
         if "\nCovers: " not in content:
             return get_node
-        return lambda node_id: load_legacy_coverage_line(self._store.connection, get_node(node_id))
+        return lambda node_id: self._load_legacy_coverage_line(get_node(node_id))
+
+    def _cached_legacy_coverage_entry(self, node, key):
+        cache = self._legacy_coverage_cache
+        if (cached := cache.get(key)) is not None:
+            return cached
+        conn = self._store.connection
+        entry = read_legacy_coverage_entry(conn, node)
+        if entry is not None:
+            return cache.setdefault(key, (entry, not conn.in_transaction))
+
+    def _load_legacy_coverage_line(self, node):
+        if node is not None:
+            try:
+                key = (node.node_id, legacy_summary_digest(node))
+                entry, _ = self._cached_legacy_coverage_entry(node, key) or (None, False)
+            except (sqlite3.Error, ValueError, TypeError):
+                entry = None
+            node.legacy_coverage_line = entry["line"] if entry else None
+        return node
 
     @staticmethod
     def _verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
@@ -12459,40 +12479,57 @@ class LCMEngine(
         if node.node_id in failures:
             return None
         try:
-            entry = read_legacy_coverage_entry(store.connection, node)
-            if entry is not None and entry["zone"] == zone:
-                return entry["line"]
-            deadline = time.monotonic() + 0.1  # Optional annotation gets a short budget even outside compress.
-            if budget is not None:
-                deadline = min(deadline, budget.step_deadline)
-            if time.monotonic() >= deadline:
-                raise TimeoutError("summary coverage lookup expired")
-            if str(store.db_path) == ":memory:":
-                line = legacy_coverage_line(store.connection, node, zone, deadline=deadline)
-            else:
-                uri = Path(store.db_path).resolve().as_uri() + "?mode=ro"
-                with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - time.monotonic()))) as conn:
-                    conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-                    line = legacy_coverage_line(conn, node, zone, deadline=deadline)
-            if time.monotonic() >= deadline:
-                raise TimeoutError("summary coverage lookup expired")
-            if line and persist:
-                conn = store.connection
+            key = (node.node_id, legacy_summary_digest(node))
+            cached = self._cached_legacy_coverage_entry(node, key)
+            if cached is None:
+                line = self._derive_legacy_coverage_line(node, zone, budget)
+                derived = {"line": line, "zone": zone, "summary_sha256": key[1]} if line else None
+                cached = self._legacy_coverage_cache.setdefault(key, (derived, False))
+            entry, durable = cached
+            if entry is not None and persist and not durable:
                 if not store._write_lock.acquire(blocking=False):
                     failures.add(node.node_id)
                     return None
                 try:
-                    with _temporary_sqlite_busy_timeout([conn], 0), store.atomic():
-                        store.write_metadata_json([legacy_coverage_key(node.node_id)], json.dumps({
-                            "line": line, "zone": zone, "summary_sha256": legacy_summary_digest(node),
-                        }))
+                    conn = store.connection
+                    with _temporary_sqlite_busy_timeout([conn], 0), store.atomic(immediate=True):
+                        # A concurrent deletion or summary rewrite must not leave an orphan entry.
+                        if conn.execute(
+                            "SELECT 1 FROM summary_nodes WHERE node_id = ? AND summary = ?",
+                            (node.node_id, node.summary),
+                        ).fetchone() is None:
+                            return None
+                        saved = read_legacy_coverage_entry(conn, node)
+                        if saved is None:
+                            store.write_metadata_json([legacy_coverage_key(node.node_id)], json.dumps(entry))
+                        else:
+                            entry = saved
+                    self._legacy_coverage_cache[key] = (entry, not conn.in_transaction)
                 finally:
                     store._write_lock.release()
-            return line or None
+            return entry["line"] if entry is not None else None
         except (sqlite3.Error, TimeoutError, ValueError, TypeError) as exc:
             failures.add(node.node_id)
             warn_summary_annotation("legacy coverage line", exc)
             return None
+
+    def _derive_legacy_coverage_line(self, node, zone, budget):
+        db_path = self._store.db_path
+        deadline = time.monotonic() + 0.1  # Optional annotation gets a short budget even outside compress.
+        if budget is not None:
+            deadline = min(deadline, budget.step_deadline)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("summary coverage lookup expired")
+        if str(db_path) == ":memory:":
+            line = legacy_coverage_line(self._store.connection, node, zone, deadline=deadline)
+        else:
+            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - time.monotonic()))) as conn:
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                line = legacy_coverage_line(conn, node, zone, deadline=deadline)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("summary coverage lookup expired")
+        return line
 
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
         return self._select_sweep_condensation_group(self._summary_frontier_nodes())
@@ -13097,7 +13134,7 @@ class LCMEngine(
                 kept.append(row)
                 continue
             connection = getattr(self._store, "connection", None)
-            parts = known_head_copy_parts(connection, stored)
+            parts = known_head_copy_parts(connection, stored, load_coverage=self._load_legacy_coverage_line)
             if parts is None:
                 kept.append(row)
                 continue
@@ -13321,7 +13358,7 @@ class LCMEngine(
     def _render_existing_summary_part(self, node_id):
         node = self._dag.get_node(node_id)
         if getattr(self._config, "summary_coverage_line_legacy", False):
-            load_legacy_coverage_line(self._store.connection, node)
+            self._load_legacy_coverage_line(node)
         return _summary_part_text(node)
 
     @staticmethod
@@ -14603,6 +14640,8 @@ class LCMEngine(
     def _matches_overflow_summary_head(self, held, rendered):
         if held == rendered:
             return True
+        if not isinstance(held, str) or not isinstance(rendered, str):
+            return False
         if "\nCovers: " not in held and "\nCovers: " not in rendered:
             return False
         held_end, held_ids = self._verified_lcm_summary_prefix(held)

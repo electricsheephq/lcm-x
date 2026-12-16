@@ -29,6 +29,7 @@ from .db_bootstrap import (
     owned_conversation_clause,
     select_conversation_range,
     ExternalContentFtsSpec,
+    LEGACY_COVERAGE_LINE_PREFIX,
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
@@ -652,6 +653,19 @@ def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, 
 def run_session_purges(conn: sqlite3.Connection, sessions_sql: str, args: tuple = ()) -> None:
     for purge in tuple(_SESSION_PURGES.values()):
         purge(conn, sessions_sql, args)
+
+
+def _purge_legacy_coverage(conn, sessions_sql, args):
+    schema = "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('metadata', 'summary_nodes')"
+    if len(conn.execute(schema).fetchall()) == 2:
+        conn.execute(
+            "DELETE FROM metadata WHERE key IN ("
+            f"SELECT ? || node_id FROM summary_nodes WHERE session_id IN ({sessions_sql}))",
+            (LEGACY_COVERAGE_LINE_PREFIX, *args),
+        )
+
+
+register_session_purge("legacy_coverage_line", _purge_legacy_coverage)
 
 
 def _database_identity(path: Path, store: object) -> str:

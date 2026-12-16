@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 
-from .db_bootstrap import conversation_owns_stored_id, rotation_predecessor_session_ids
+from .db_bootstrap import LEGACY_COVERAGE_LINE_PREFIX, conversation_owns_stored_id, rotation_predecessor_session_ids
 
 
 _SUMMARY_DEPTH_LABELS = {0: "Recent", 1: "Session Arc", 2: "Durable"}
@@ -15,7 +15,7 @@ _LCM_SUMMARY_PART_HEADER_RE = re.compile(
 
 
 def legacy_coverage_key(node_id):
-    return f"legacy_coverage_line:{node_id}"
+    return f"{LEGACY_COVERAGE_LINE_PREFIX}{node_id}"
 
 
 def legacy_summary_digest(node):
