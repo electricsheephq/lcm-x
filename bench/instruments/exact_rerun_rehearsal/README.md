@@ -1,7 +1,7 @@
 # Exact-search rerun rehearsal
 
 Measure what `recall_exact_rerun_enabled` changes on one LCM-X store using the
-predeclared reading rule. The runner calls the host's `lcm_recall` dispatch
+reading rule in [RULE.md](RULE.md), fixed before any real store was read. The runner calls the host's `lcm_recall` dispatch
 with shipped time limits and changes only the rerun switch between arms. The
 offline query embedder uses a stored vector from the matching provider,
 model and dimension. A generated run exercises the instrument. A decision about
@@ -10,8 +10,8 @@ the default requires a large real-store copy and belongs to the release manager.
 ## Run on a standalone store copy
 
 From the repository root, set `STORE` to a closed, standalone SQLite snapshot,
-`SCRATCH` to an isolated scratch directory and `RULE` to the fixed
-`RULE-exact-rerun-rehearsal-20261217.md`. Make an empty directory at
+`SCRATCH` to an isolated scratch directory and `RULE` to
+`bench/instruments/exact_rerun_rehearsal/RULE.md` (the script checks its hash). Make an empty directory at
 `$SCRATCH/home`. Choose a fresh name for `$SCRATCH/run`. The two queries below must show
 `ready` and an active profile with usable vectors.
 
