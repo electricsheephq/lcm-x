@@ -156,6 +156,7 @@ from .rollup_builder import (
     mark_stale_for_published_summary,
     run_rollup_maintenance,
 )
+from .rollup_periods import RollupCalendar
 from .assertion_extraction import ModelAssertionExtractor
 from .assertion_store import AssertionStore, SourceSnapshot
 from .entity_store import EntityStore
@@ -4169,7 +4170,7 @@ class LCMEngine(
     def _invalidate_rollups_for_published_node(self, node: "SummaryNode") -> None:
         """Drain invalidations and request a maintenance pass for published leaves.
 
-        A new leaf invalidates every UTC day its coverage spans and also
+        A new leaf invalidates every calendar day its coverage spans and also
         triggers incremental embedding (#1014). Merges preserve the
         published coverage and create no invalidation.
         """
@@ -4184,6 +4185,7 @@ class LCMEngine(
             node.latest_at,
             node.created_at,
             earliest_at=node.earliest_at,
+            calendar=RollupCalendar.from_config(self._config),
         )
         if node.depth == 0 and scope:
             scopes = getattr(self._rollup_compaction, "scopes", None)
@@ -7281,8 +7283,9 @@ class LCMEngine(
         if getattr(getattr(self, "_config", None), "recall_delivery_unit", "hits") == "session":
             from .recall_session import session_schema
             schemas = [session_schema(s) for s in schemas]
-        from .schemas import recall_guidance_schemas
+        from .schemas import local_day_schemas, recall_guidance_schemas
         schemas = recall_guidance_schemas(schemas, getattr(getattr(self, "_config", None), "recall_guidance", "v1"))
+        schemas = local_day_schemas(schemas, RollupCalendar.from_config(getattr(self, "_config", None)))
         if disabled:
             return [s for s in schemas if s.get("name") not in disabled]
         return schemas

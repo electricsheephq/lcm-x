@@ -7,10 +7,11 @@ import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from heapq import heappush, heappushpop
 from typing import Sequence
 
+from .rollup_periods import UTC_CALENDAR
 from .store import _EVENT_TIME_LATE_TOLERANCE_S, _message_event_time_trusted_sql
 
 
@@ -146,8 +147,8 @@ def _leaf_messages(conn, nodes, start, end, *, timestamps=None):
     return found, in_day
 
 
-def first_level_day_sources(conn, scope, start, end, *, cap, work=None):
-    """Return rendered leaves for a UTC day, or None for unresolved lineage."""
+def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar=UTC_CALENDAR):
+    """Return rendered leaves for a calendar day, or None for unresolved lineage."""
     columns = (
         "node_id, session_id, summary, COALESCE(earliest_at, latest_at, created_at), "
         "COALESCE(latest_at, earliest_at, created_at), source_type, source_ids, depth"
@@ -173,7 +174,7 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None):
     sources = []
 
     def utc_range(times):
-        low, high = (datetime.fromtimestamp(t, timezone.utc).isoformat() for t in (min(times), max(times)))
+        low, high = (datetime.fromtimestamp(t, calendar.zone).isoformat() for t in (min(times), max(times)))
         return f"{low} to {high}"
 
     for node in sorted(nodes.values(), key=lambda n: (n.latest_at or 0, n.node_id), reverse=True):
@@ -189,7 +190,8 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None):
                 if None not in times:
                     part = [timestamps[mid] for mid in in_day.intersection(ids)]
                     if part:
-                        header = f"UTC messages on this day: {utc_range(part)} ({len(part)}); whole UTC range: {utc_range(times)}"
+                        zone = calendar.name
+                        header = f"{zone} messages on this day: {utc_range(part)} ({len(part)}); whole {zone} range: {utc_range(times)}"
                         sources.append((node.node_id, header, node.content))
                     continue
         # A readable parent contributes no gap of its own. Check each broken node's span.
@@ -392,13 +394,17 @@ def has_event_time_index(conn):
 
 
 def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, check_deadline,
-                         mixed_starts=()):
-    """Read trusted observations for all candidate UTC days in one seek per session."""
-    starts = {int(start // 86_400): (start, end) for start, end in intervals}
+                         mixed_starts=(), calendar=UTC_CALENDAR):
+    """Read trusted observations for all candidate calendar days in one seek per session."""
+    def day_key(stamp):
+        return calendar.day(stamp) if calendar.enabled else int(stamp // 86_400)
+
+    # A date the zone skipped has an empty interval and would share its key with the next date.
+    starts = {day_key(start): (start, end) for start, end in intervals if start < end}
     lo, hi = intervals[-1][0], intervals[0][1]
     bound = max(_EXACT_MESSAGES_PER_SESSION + 1, sample)
     replay_filter, replay_params = "", ()
-    if mixed_starts:
+    if mixed_starts and not calendar.enabled:
         mixed_days = sorted(int(start // 86_400) for start in mixed_starts)
         placeholders = ",".join("?" for _ in mixed_days)
         observed_day = "CAST(observed_at / 86400 AS INTEGER)"
@@ -423,9 +429,14 @@ def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, 
             while rows := cursor.fetchmany(256):
                 check_deadline()
                 for store_id, timestamp, observed_at in rows:
-                    interval = starts.get(int(observed_at // 86_400))
+                    interval = starts.get(day_key(observed_at))
                     if interval is None or not interval[0] <= observed_at < interval[1]:
                         continue
+                    if calendar.enabled and interval[0] in mixed_starts:
+                        # The UTC path filters replays in SQL above; local days end at local midnight.
+                        _, end = calendar.bounds("day", calendar.day(observed_at))
+                        if timestamp < end.timestamp() + _EVENT_TIME_LATE_TOLERANCE_S:
+                            continue
                     bucket = grouped.setdefault(interval[0], {}).setdefault(session, [])
                     if len(bucket) < bound:
                         bucket.append((store_id, timestamp))
@@ -436,14 +447,14 @@ def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, 
 
 
 def mixed_day_replays(conn, sessions, start, end, covered, *, sample, conversation_id,
-                      check_deadline, observed_rows=None) -> DayCoverage:
+                      check_deadline, observed_rows=None, calendar=UTC_CALENDAR) -> DayCoverage:
     """Add trusted replays to an already-answered day."""
     remaining = _remaining_event_messages.get()
     bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
     if observed_rows is None:
         try:
             observed_rows = _indexed_replays(
-                conn, sessions, start, end, max(bound + 1, sample), conversation_id, check_deadline,
+                conn, sessions, start, end, max(bound + 1, sample), conversation_id, check_deadline, calendar,
             )
         except sqlite3.OperationalError as exc:
             if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
@@ -452,11 +463,13 @@ def mixed_day_replays(conn, sessions, start, end, covered, *, sample, conversati
     return _finish_event_coverage(sessions, covered, sample, observed_rows, remaining, check_deadline)
 
 
-def _indexed_replays(conn, sessions, start, end, limit, conversation_id, check_deadline):
+def _indexed_replays(conn, sessions, start, end, limit, conversation_id, check_deadline, calendar=UTC_CALENDAR):
     placeholders = ",".join("?" for _ in sessions)
-    # Leave ordinary midnight crossings on the write day. Use the UTC day
+    # Leave ordinary midnight crossings on the write day. Use the calendar day
     # boundary even when the requested observation interval is shorter.
     cutoff = (start // 86_400 + 1) * 86_400 + _EVENT_TIME_LATE_TOLERANCE_S
+    if calendar.enabled:
+        cutoff = calendar.bounds("day", calendar.day(start))[1].timestamp() + _EVENT_TIME_LATE_TOLERANCE_S
     cursor = conn.execute(
         f"""
         SELECT session_id, store_id, timestamp

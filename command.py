@@ -86,6 +86,7 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
+from .rollup_periods import RollupCalendar
 from .rollup_store import RollupStore
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
@@ -1980,8 +1981,15 @@ def _rollups_status_text(engine) -> str:
         "LCM temporal rollups",
         f"enabled: {_fmt_bool(status['enabled'])}",
         f"scope: {status['scope'] or '(unbound)'}",
-        "period | ready | stale | building | failed",
     ]
+    if "time_zone" in status:
+        lines.append(f"time_zone: {status['time_zone']}")
+    if "time_zone_configured" in status:
+        lines.append(
+            f"note: these rollups are days of {status['time_zone']}; the configured zone is "
+            f"{status['time_zone_configured']}; the next maintenance pass rebuilds them"
+        )
+    lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
         counts = status["counts"][kind]
         lines.append(
@@ -2059,13 +2067,14 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
         return _help_text("`/lcm rollups rebuild` period must be one of: day, week, month, all.")
+    calendar = RollupCalendar.from_config(engine._config)
     if len(tokens) == 2:
         try:
             target_date = date.fromisoformat(tokens[1])
         except ValueError:
-            return _help_text("`/lcm rollups rebuild` date must be a valid YYYY-MM-DD UTC date.")
+            return _help_text(f"`/lcm rollups rebuild` date must be a valid YYYY-MM-DD {calendar.name} date.")
     else:
-        target_date = datetime.now(timezone.utc).date()
+        target_date = calendar.day(datetime.now(timezone.utc))
 
     scope = engine.current_session_id
     targets = _rollup_period_targets(kind, target_date)
@@ -2081,9 +2090,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     store = None
     outcomes: list[_RollupRebuildResult] = []
     try:
-        store = RollupStore(engine._dag.db_path)
+        store = RollupStore(engine._dag.db_path, calendar)
         if store.connection is None:  # pragma: no cover - RollupStore initialization contract
             raise RuntimeError("temporal rollup store is unavailable")
+        # Seed only after the store is on this calendar.
+        store.reconcile_calendar()
         # Durably seed a stale row for EVERY requested target BEFORE applying the
         # per-pass build budget, so targets beyond the budget remain durably
         # 'stale' (not absent) and are built by later maintenance (maintainer #391
@@ -2164,7 +2175,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         f"status: {top_status}",
         f"scope: {scope}",
         f"requested: {kind}",
-        f"date_utc: {target_date.isoformat()}",
+        *([f"date: {target_date.isoformat()}", f"time_zone: {calendar.name}"] if calendar.enabled
+          else [f"date_utc: {target_date.isoformat()}"]),
         f"build_limit: {limit}",
         "outcomes:",
     ]

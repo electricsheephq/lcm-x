@@ -1272,6 +1272,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool),
     _EnvFieldSpec("rollup_paged_read_enabled", "LCM_ROLLUP_PAGED_READ_ENABLED", bool),
     _EnvFieldSpec("rollup_from_first_level", "LCM_ROLLUP_FROM_FIRST_LEVEL", bool),
+    _EnvFieldSpec("local_days", "LCM_LOCAL_DAYS", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1803,6 +1804,7 @@ class LCMConfig:
     rollup_lookback_days: int = 90
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
     rollup_from_first_level: bool = False
+    local_days: bool = False
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
