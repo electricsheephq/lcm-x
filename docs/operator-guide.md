@@ -839,11 +839,12 @@ hides the derived line in newly assembled prompts. A derived line keeps the time
 in: after a change to `LCM_SUMMARY_TIME_ZONE` only lines derived later use the new zone. A line is
 derived again only when the stored summary text changes.
 
-Before you go back to a release without this setting, turn it off and let each chat compact once
-more. An older release does not recognize a summary that is still shown with a derived line, and
-stores the messages around it a second time, once per chat; no message is lost. The same happens
-after you restore a database backup that is older than the derived line while Hermes still holds
-the newer prompt.
+An older release does not recognize a summary that is still shown with a derived line. It stores the
+messages around that summary a second time; no message is lost. Before you go back to a release
+without this setting, turn it off and let each chat compact once more. That normally removes the
+derived lines from the prompt. A summary that LCM-X restores from a stored copy can keep its line,
+and such a chat can still store those messages twice. The same can happen after you restore a
+database backup that is older than the derived line while Hermes still holds the newer prompt.
 
 `LCM_SUMMARY_CITATION_DATES=true` writes the day beside a cited message number, for example
 `(#12 on 12-04)` or `(#12, #15 on 12-04 to 12-05)`. It applies to new summaries that cover more than one
