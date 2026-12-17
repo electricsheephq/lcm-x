@@ -114,7 +114,8 @@ def test_a_chunk_of_covered_messages_alone_does_not_stop_the_chat(tmp_path, line
         calls, stored = len(summaries), len(_rows(engine))
         view, step = _pass(engine, view, lines)
         assert step["reason"] == ""
-        assert len(summaries) == calls + 1 and _sources(engine)[-1:] != [[]]
+        # #3202: main's own call on its first choice comes first; the repair's call follows it.
+        assert len(summaries) == calls + 2 and _sources(engine)[-1:] != [[]]
         assert engine._store.connection.execute(
             "SELECT count(*) FROM metadata WHERE key LIKE 'stuck_window_candidate:%'").fetchone()[0] == 0
         assert len(_rows(engine)) == stored

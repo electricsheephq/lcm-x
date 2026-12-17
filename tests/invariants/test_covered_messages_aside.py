@@ -203,7 +203,7 @@ def test_order_distinguishes_equal_text_and_cold_replay_appends_one(tmp_path, su
         assert [row for row in result if row["content"] == repeated] == [stored[4]]
         assert result[-2:] == stored[-2:]
         assert "newest question" not in result[0]["content"]
-        assert all("continue" not in prompt for prompt in summaries)
+        assert "continue" not in summaries[-1]  # #3202: main's own call on its first choice comes first
         assert [r.message for r in caplog.records if "covered messages set aside" in r.message] == [
             f"LCM covered messages set aside: {2 if old_visible else 1} left"]
     finally:
@@ -290,7 +290,8 @@ def test_prepared_input_without_a_new_source_does_not_spend_a_call(tmp_path, mon
 
         monkeypatch.setattr(engine, "_identity_anchor_summary_input", shorten)
         result = engine.compress(view, current_tokens=count_messages_tokens(view))
-        assert len(summaries) == 1 and "new source" in summaries[0] and "old covered" not in summaries[0], caplog.text
+        # #3202: main's own call on its first choice comes first; the repair's follows it.
+        assert len(summaries) == 2 and "new source" in summaries[-1] and "old covered" not in summaries[-1], caplog.text
         assert _covered(engine) == ids[:6]
         assert result[-2:] == view[-2:]
     finally:
@@ -714,10 +715,12 @@ def test_new_text_that_the_host_puts_behind_our_summary_is_not_taken_for_an_old_
         engine.shutdown()
 
 
-def test_a_row_of_another_conversation_does_not_keep_the_pass_on_its_first_choice(tmp_path, summaries):
-    _state_db(tmp_path, [("S", None, None)])
-    engine = _open_aside(tmp_path)
-    try:
+def test_a_row_of_another_conversation_does_not_keep_the_pass_on_its_first_choice(tmp_path, monkeypatch, summaries):
+    """#3202: main's own publication of its first choice meets the other conversation's row and the pass ends there,
+    before the repair's place, so the pass ends as main's (a known limit of the repair after main's course)."""
+    def run(path):
+        _state_db(path, [("S", None, None)])
+        engine = _open_aside(path)
         texts = ["covered first " * 90, "covered second " * 480, "continue", "covered neighbour", "continue",
                  "new source " * 95]
         view, ids = _staged_view(engine, [*(_user(text, n, uid=False) for n, text in enumerate(texts)), *_tail(uid=False)],
@@ -725,7 +728,6 @@ def test_a_row_of_another_conversation_does_not_keep_the_pass_on_its_first_choic
         engine._store.connection.execute("UPDATE messages SET conversation_id = 'other' WHERE store_id = ?", (ids[4],))
         engine._store.connection.commit()
         _emitted_carrier(engine, view, "continue", ids[2])
-        engine.compress(view, current_tokens=count_messages_tokens(view))
-        assert _covered(engine) == [*ids[:4], ids[5]] and len(summaries) == 1
-    finally:
-        engine.shutdown()
+        return engine, engine.compress(view, current_tokens=count_messages_tokens(view))
+
+    _ends_as_main(tmp_path, monkeypatch, run, summaries)

@@ -68,6 +68,7 @@ from .escalation import (
     UnattributedRescueRefused,
     _add_stamp_codes,
     _build_l1_prompt,
+    _summary_call,
     _summary_model_chain,
     closed_summary_route_status,
     larger_input_paused_until,
@@ -3813,8 +3814,9 @@ class LCMEngine(
     def _retry_summary_breaker(self, budget):
         """#3202: the covered-messages attempt's call runs on copies of the summary circuit, the spend guard and the route
         estimates; the yielded function gives a stored leaf's writes to the engine's own. Once the call is made, the
-        copied circuit stops every further route: an attempt makes one call."""
-        shared, events = self._summary_circuit_breaker, []
+        attempt's own marker stops every further call: an attempt makes one call. The marker and the rest are set right
+        before the provider is called, also when main's call has already taken the pass's spend-guard slot."""
+        shared, events, rests = self._summary_circuit_breaker, [], dict(getattr(self, "_covered_aside_brake", {}))
         with shared._lock:
             private = copy.copy(shared)
             private._failures, private._rejections = dict(shared._failures), dict(shared._rejections)
@@ -3834,21 +3836,26 @@ class LCMEngine(
                 return got
             setattr(on, name, record)
 
-        def allows(model, **kwargs):
-            if any(to is guard for to, *_ in events):
+        def admit():
+            budget.covered_aside_called = True
+            self._rest_covered_aside(self._hold_conversation_key())
+        def allows(model, **kwargs):  # once its call is made, no further route, level or rescue
+            if getattr(budget, "covered_aside_called", False):
                 raise SweepBudgetExhausted("the covered-messages attempt made its call", reason="covered_aside_call")
             return type(private).allows(private, model, **kwargs)
-        private.allows, budget.estimates = allows, copy.deepcopy(estimates)
+        private.allows, budget.estimates, _summary_call.covered_aside_admit = allows, copy.deepcopy(estimates), admit
         self._thread_context.summary_breaker, self._thread_context.summary_spend_guard = private, spend
 
         def replay(copied=budget.estimates):
             for to, name, args, kwargs in events:
                 getattr(to, name)(*args, **kwargs)
+            self._covered_aside_brake = rests  # the rest is taken back with a stored leaf
             vars(estimates).update(vars(copied))
         try:
             yield replay
         finally:
             del self._thread_context.summary_breaker, self._thread_context.summary_spend_guard
+            vars(_summary_call).pop("covered_aside_admit", None)
             budget.estimates = estimates
 
     def _take_leaf_summary_model(self) -> str:

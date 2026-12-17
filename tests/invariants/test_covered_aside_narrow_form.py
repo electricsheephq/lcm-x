@@ -216,7 +216,7 @@ def test_a_retry_without_a_result_leaves_the_pass_and_the_next_two_as_main(tmp_p
         return engine, (trail, len(prompts))
 
     outcomes = _ends_as_main(tmp_path, monkeypatch, run)
-    assert entered and not any(entered)  # the retry was tried and gave no result
+    assert not entered  # #3202: main compacts this chat first, so the repair after main's course is not tried
     assert outcomes[1]["result"][0][0][1] == "compacted"  # main compacts this chat
 
 
@@ -256,7 +256,10 @@ _ACCEPTED = {"_identity_anchor_text_memo", "_hidden_backlog_unknown_warned", "_o
              "_contiguity_hole_logged", "_unattributed_leaf_warned"}
 # The pass's budget is compared on its own. The pre-leaf phase's SQL trace (#1127) times every statement and is
 # taken off the connections and locks when a call starts.
-_ACCEPTED |= {f"_foreground_budget.{field}" for field in ("pre_leaf", "estimates", "slot_taken")}
+_ACCEPTED |= {f"_foreground_budget.{field}" for field in ("pre_leaf", "estimates", "slot_taken", "covered_aside_called")}
+# #3202: not saved, as the attempt runs after main's own course and nothing reads them after it: the summary call's
+# per-call flags, the pass's spend slot and catch-up state, and its selection cache.
+_ACCEPTED |= {"_last_leaf_level_3_verbatim", "_last_leaf_content_filter_error"}
 _TRACED = {"_conn", "_write_lock", "_db_lock", "_lock"}
 # The call that was made (its spend and route estimates), and the retry's own rest.
 _CALL_ACCOUNTING = {"_summary_spend_guard._calls", "_foreground_estimates.calls", "_covered_aside_brake"} | {
@@ -421,8 +424,9 @@ def test_a_retry_that_prepares_and_gives_no_result_puts_the_shared_state_back(tm
         # A call that was made ends the pre-leaf phase's SQL trace (#1127), which feeds one warning line only, and
         # stays in the route estimates and the spend slot.
         budget_changed = _changed(before[1], after[1])
-        assert budget_changed <= {"pre_leaf"} | ({"estimates", "slot_taken"} if called else set()), budget_changed
-        assert before[2:7] == after[2:7]  # selection cache, occurrence registry, larger-input pauses, lineage, focus
+        assert budget_changed <= {"pre_leaf", "catchup_open", "catchup_ended", "slot_taken"} | (
+                {"estimates", "covered_aside_called"} if called else set()), budget_changed
+        assert before[3:7] == after[3:7]  # occurrence registry, larger-input pauses, lineage, focus
 
 
 def _rv_make(seed):
@@ -565,7 +569,8 @@ def test_a_failed_retry_call_leaves_later_admission_as_main(tmp_path, monkeypatc
 
 def test_a_failed_retry_call_rests_the_retry(tmp_path, monkeypatch, clock):
     """After a retry whose call failed, the retry is not tried in this conversation until its rest (the longer of the
-    circuit's cooldown and the spend guard's window) has passed; main's own passes go on meanwhile."""
+    circuit's cooldown and the spend guard's window) has passed; main's own passes go on meanwhile. #3202: the rest
+    starts right before the call, so it is counted from the call's start."""
     calls = []
     _hanging_retry(monkeypatch, clock, calls)
     engine = _open_one_route(tmp_path)
@@ -574,15 +579,15 @@ def test_a_failed_retry_call_rests_the_retry(tmp_path, monkeypatch, clock):
         _fresh_pass(engine, view)
         assert clock.tries == 1 and calls == [("retry", "m1")]
         engine.note_turn_complete()
-        clock.offset += max(engine._summary_circuit_breaker.cooldown_seconds,
-                            engine._summary_spend_guard.window_seconds) - 10
-        view = _fresh_pass(engine, view)
+        until = engine._covered_aside_brake[engine._hold_conversation_key()]
+        clock.offset += until - time.monotonic() - 10
+        _fresh_pass(engine, view)  # the same list each time: main refuses its first choice again
         assert clock.tries == 1 and ("retry", "m1") not in calls[1:]  # within the cooldown: no retry, no retry call
         engine.note_turn_complete()
         clock.offset += 11
-        clock.answers = True
-        _fresh_pass(engine, view)
-        assert clock.tries == 2  # after it, the retry is tried again
+        # After it the gate lets the attempt in again. (Here main itself stores from pass 1 on: its own refusal record
+        # opens the stuck-window reset, which the attempt does not enter, so no second call is made.)
+        assert not engine._covered_aside_rests()
     finally:
         engine.shutdown()
 
@@ -628,7 +633,7 @@ def test_a_healthy_pass_pays_neither_the_gate_nor_the_save(tmp_path, monkeypatch
         view, ids = _seed(engine)
         view = [view[0], *view[2:]]  # the covered message is not shown: the first choice is new rows
         engine.compress(view, current_tokens=count_messages_tokens(view))
-        assert entered and not paid and _covered(engine) == ids[:6]
+        assert not entered and not paid and _covered(engine) == ids[:6]  # #3202: main stores; the repair is not tried
     finally:
         engine.shutdown()
 

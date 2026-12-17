@@ -60,6 +60,7 @@ def _assert_pass(engine, monkeypatch, view, ids, initially_covered, *, head=None
 
     def capture_read(*args, **kwargs):
         answer = summarize(*args, **kwargs)
+        read.clear()  # #3202: the last call's rows; main's own call on its first choice can come first
         read.update(row.get("timestamp") for row in answer[0])
         return answer
 
@@ -93,7 +94,8 @@ def test_a_current_store_consumes_the_double_claim_through_the_host_message(tmp_
         already = set(_covered(engine))
         result, read = _assert_pass(engine, monkeypatch, view, ids, already, head=view[0])
         assert set(_covered(engine)) - already == {ids[stamp] for stamp in (1005.0, 1006.0, 1007.0, 1008.0)}, caplog.text
-        assert len(summaries) == 1 and summaries[0].count("continue") == 1
+        # #3202: main's own call on its first choice comes first; the repair's call follows it.
+        assert len(summaries) == 2 and summaries[-1].count("continue") == 1
         assert 1007.0 in read and None not in read
         assert view[0] not in result and view[5] not in result and result[-2:] == view[-2:]
         assert _rows(engine) == before
@@ -226,9 +228,9 @@ def test_the_ordered_control_compacts_with_or_without_stamps(tmp_path, monkeypat
         view, ids = _chat(engine, [2, 3, 5, 6, 7, 8, 9, 10])
         already = set(_covered(engine))
         result, _ = _assert_pass(engine, monkeypatch, view, ids, already, head=view[0])
-        assert result[-2:] == view[-2:] and len(summaries) == 1, caplog.text
+        assert result[-2:] == view[-2:] and len(summaries) == 2, caplog.text  # #3202: main's own call first
         assert set(_covered(engine)) - already == {ids[stamp] for stamp in (1005.0, 1006.0, 1007.0, 1008.0)}
-        assert ("#7" in summaries[0]) is stamps_on
+        assert ("#7" in summaries[-1]) is stamps_on
     finally:
         engine.shutdown()
 

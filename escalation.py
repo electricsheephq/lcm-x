@@ -1379,6 +1379,8 @@ def _invoke_summary_llm_routes(
         if catchup_refusal:
             catchup_deadline = min(budget.step_deadline - budget.leaf_reserve, time.monotonic() + call_timeout)
             budget.catchup_call_deadline = catchup_deadline
+        if (admit := getattr(_summary_call, "covered_aside_admit", None)) is not None:  # #3202: right before the call
+            admit()
         previous_prep = getattr(_summary_call, "prep", False)
         _summary_call.prep = wrap is not None
         try:
