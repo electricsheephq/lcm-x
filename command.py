@@ -86,8 +86,9 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import RollupCalendar
+from .rollup_periods import RollupCalendar, stored_rollup_zone
 from .rollup_store import RollupStore
+from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
@@ -506,6 +507,13 @@ def _fmt_size(num_bytes: int) -> str:
         unit += 1
     precision = 0 if value >= 100 else 1 if value >= 10 else 2
     return f"{value:.{precision}f} {units[unit]}"
+
+
+def _lcm_help_text(_tokens, engine) -> str:
+    calendar = RollupCalendar.from_config(getattr(engine, "_config", None))
+    if not calendar.enabled:
+        return _help_text()
+    return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
 
 
 def _help_text(error: str | None = None) -> str:
@@ -2139,8 +2147,12 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
             )
-            row = store.get_rollup(period_kind, period_key, scope)
-            outcome, detail = _classify_rollup_build_outcome(result, row)
+            # Read the row with the zone note: a row of another zone is never reported ready.
+            with store._write_lock, _sqlite_savepoint(store.connection):
+                row = store.get_rollup(period_kind, period_key, scope)
+                moved = (stored_rollup_zone(store.connection) or "UTC") != calendar.name
+            outcome, detail = ((_RollupBuildOutcome.SUPERSEDED, "time_zone") if moved
+                               else _classify_rollup_build_outcome(result, row))
             outcomes.append(
                 _RollupRebuildResult(
                     period_kind,

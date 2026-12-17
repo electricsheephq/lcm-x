@@ -45,7 +45,7 @@ ROUTES = (
     Route(("preset",), "_preset_text", "tail"),
     Route(("embed", "warmup"), "_embedding_warmup_text"),
     Route(("embed", "backfill"), "_embedding_backfill_text", "tail"),
-    Route(("help",), "_help_text", "ignore"),
+    Route(("help",), "_lcm_help_text", "tail"),
 )
 
 FALLBACK_HELP = {

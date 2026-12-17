@@ -90,6 +90,7 @@ class RollupStore:
     def __init__(self, db_path: str | Path, calendar: RollupCalendar = UTC_CALENDAR):
         self.db_path = Path(db_path)
         self.calendar = calendar
+        self.zone_moved = False
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
@@ -172,6 +173,7 @@ class RollupStore:
             old = noted or "UTC"
             if old != self.calendar.name:
                 self._reset_calendar_rows(RollupCalendar(old))
+                self.zone_moved = True
             self._conn.execute(
                 "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
                 (ROLLUP_ZONE_KEY, self.calendar.name),
@@ -194,9 +196,9 @@ class RollupStore:
             # Note each owner that only the session's rollups carry.
             conn.execute("""
                 INSERT OR IGNORE INTO lcm_rollup_state(period_kind, scope, access_scope)
-                SELECT DISTINCT 'owner:' || r.access_scope, r.scope, r.access_scope
-                FROM lcm_rollups r WHERE r.access_scope IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM messages m
+                SELECT 'owner:' || r.access_scope, r.scope, r.access_scope
+                FROM (SELECT DISTINCT scope, access_scope FROM lcm_rollups WHERE access_scope IS NOT NULL) r
+                WHERE NOT EXISTS (SELECT 1 FROM messages m
                     WHERE m.session_id = r.scope AND m.access_scope = r.access_scope)
                 AND NOT EXISTS (SELECT 1 FROM summary_nodes n
                     WHERE n.session_id = r.scope AND n.access_scope = r.access_scope)
@@ -207,6 +209,13 @@ class RollupStore:
             UPDATE lcm_rollups SET status='stale', generation=generation+1, lease_expires_at=NULL,
                 lease_nonce='', source_fingerprint=NULL, error=NULL, failed_at=NULL, built_at=NULL
         """)
+        # A half-drained invalidation resumes at a date of the old zone; start it again.
+        conn.execute("UPDATE lcm_rollup_invalidations SET next_day=NULL WHERE next_day IS NOT NULL")
+        try:
+            previous.zone
+        except (KeyError, ValueError):
+            # A zone this machine does not know cannot map its days; drains and maintenance seed them again.
+            return
         owners = ", access_scope" if stamped else ""
         insert = ("INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status"
                   f"{owners}) VALUES (?, ?, ?, 'stale'{', ?' if stamped else ''})")
@@ -229,8 +238,6 @@ class RollupStore:
                         for kind, period_start in zip(("day", "week", "month"), self._period_starts_for_day(current))
                     ))
                 current += timedelta(days=1)
-        # A half-drained invalidation keeps its resume date: the kept keys and
-        # the dates seeded above cover every new date before it.
 
     @property
     def connection(self) -> sqlite3.Connection | None:
@@ -726,7 +733,9 @@ class RollupStore:
             return 0
         requested = set(targets)
         affected = 0
-        with self._write_transaction():
+        with self._zone_checked_write() as matches:
+            if not matches:
+                return 0
             for period_kind, period_start, scope in rows:
                 cur = self._conn.execute(
                     """
@@ -1015,7 +1024,7 @@ class RollupStore:
 
 def _purge_owner_notes(conn, sessions_sql, args):
     """A removed session takes the owner notes of a time zone change with it."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollup_state'").fetchone():
+    if stored_rollup_zone(conn) is not None:  # Owner notes come only with a change of zone.
         conn.execute(
             f"DELETE FROM lcm_rollup_state WHERE period_kind GLOB 'owner:*' AND scope IN ({sessions_sql})", args,
         )

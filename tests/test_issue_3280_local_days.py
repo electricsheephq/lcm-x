@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import command, day_sources, inspect_tools, recent, rollup_builder, rollup_store, store as message_store
+from hermes_lcm import command, command_router, day_sources, inspect_tools, recent, rollup_builder, rollup_store, store as message_store
 from hermes_lcm.access_policy.resolution import OwnerLookupError, _session_owner_for_engine
 from hermes_lcm.command import _rollups_rebuild_text, _rollups_status_text
 from hermes_lcm.config import LCMConfig
@@ -758,12 +758,16 @@ def test_a_half_drained_span_finds_its_rows_in_the_new_zone(h, first_level):
     first = date(2026, 5, 20)
     h.leaf(_ts(first, 0), "Start.")
     h.settle()
-    # One summary over ten days. Three are drained, so the rest have no rows yet.
-    stamps = [_ts(first + timedelta(days=n), 1) for n in range(10)]
+    # One summary over ten days with no content on Kiritimati's 22 May. Three
+    # are drained, so the rest have no rows yet.
+    stamps = [_ts(first + timedelta(days=n), 1) for n in range(10) if n != 2]
     h.leaf(stamps[0], "Long account.", stamps=tuple(stamps[1:]))
     kiritimati = RollupStore(h.path, RollupCalendar("Pacific/Kiritimati", True))
     assert kiritimati.drain_invalidations(day_budget=3) == 3
     kiritimati.close()
+    # The empty day's row goes, as its no-source build removes it. Its time is Pago Pago's 21 and 22 May.
+    with h.store.connection:
+        h.store.connection.execute("DELETE FROM lcm_rollups WHERE period_kind='day' AND period_start='2026-05-22'")
     h.local("Pacific/Pago_Pago")
     pago = RollupCalendar("Pacific/Pago_Pago", True)
     span = {("day", pago.day(stamp).isoformat()) for stamp in stamps}
@@ -774,3 +778,178 @@ def test_a_half_drained_span_finds_its_rows_in_the_new_zone(h, first_level):
     assert span <= {(kind, start) for kind, start, _ in h.statuses()}
     h.settle()
     assert span <= _ready(h)
+
+
+# Second round: races with a second zone, skipped dates, the operator and cost.
+
+def _note(h):
+    return stored_rollup_zone(h.store.connection)
+
+
+def _settled_in(h, zone, first_level=False):
+    h.config.rollup_from_first_level = first_level
+    _content(h, [date(2026, 5, 25) + timedelta(days=n) for n in range(7)])
+    h.local(zone)
+    h.settle()
+
+
+def _other(h, zone):
+    config = LCMConfig(**{**h.config.__dict__, "summary_time_zone": zone})
+    return config, RollupStore(h.path, RollupCalendar.from_config(config))
+
+
+def test_a_follow_up_never_moves_the_zone(h):
+    _settled_in(h, BKK)
+    _, tokyo = _other(h, TYO)
+    tokyo.reconcile_calendar()
+    tokyo.close()
+    requests, before = [], len(h.calls)
+    h.run(after_compaction=True, continuation=True, on_catchup_remaining=lambda: requests.append(1))
+    assert _note(h) == TYO and requests == [] and len(h.calls) == before
+    # A fresh trigger may move it back.
+    h.run(after_compaction=True, on_catchup_remaining=lambda: requests.append(1))
+    assert _note(h) == BKK and requests == [1]
+
+
+@pytest.mark.parametrize("first_level", [False, True], ids=["default", "first_level"])
+def test_a_week_never_reads_days_of_another_zone(h, first_level):
+    # 16:00 UTC on 24 May is in Tokyo's week of 25 May, not in Bangkok's.
+    h.leaf(datetime(2026, 5, 24, 16, tzinfo=timezone.utc).timestamp(), "Edge entry.")
+    _settled_in(h, BKK, first_level)
+    config, tokyo = _other(h, TYO)
+    local = RollupStore(h.path, RollupCalendar(BKK, True))
+    claim = local.upsert_building
+
+    def claim_then_tokyo_moves(*args, **kwargs):
+        token = claim(*args, **kwargs)
+        tokyo.reconcile_calendar()
+        for n in range(7):
+            build_day(tokyo, h.dag, config, SCOPE, date(2026, 5, 25) + timedelta(days=n))
+        return token
+
+    local.upsert_building = claim_then_tokyo_moves
+    h.calls.clear()
+    build_week(local, h.dag, h.config, SCOPE, "2026-05-25")
+    week_requests = [text for text, _ in h.calls if BKK in text]
+    assert not any(TYO in text or "Edge entry" in text for text in week_requests)
+    local.close()
+    tokyo.close()
+
+
+def test_the_operator_never_reports_a_day_of_another_zone_ready(h):
+    _settled_in(h, BKK)
+    config, tokyo = _other(h, TYO)
+    model = h.model
+
+    def tokyo_publishes_meanwhile(text, **kwargs):
+        rollup_builder.summarize_with_escalation = model
+        tokyo.reconcile_calendar()
+        build_day(tokyo, h.dag, config, SCOPE, "2026-05-26")
+        return model(text, **kwargs)
+
+    h.patch.setattr(rollup_builder, "summarize_with_escalation", tokyo_publishes_meanwhile)
+    text = _rollups_rebuild_text(["day", "2026-05-26"], h.engine())
+    assert "day 2026-05-26: ready" not in text and "time_zone" in text
+    tokyo.close()
+
+
+def test_the_operator_seed_never_stales_another_zones_rows(h):
+    _settled_in(h, BKK)
+    local = RollupStore(h.path, RollupCalendar(BKK, True))
+    config, tokyo = _other(h, TYO)
+    tokyo.reconcile_calendar()
+    build_day(tokyo, h.dag, config, SCOPE, "2026-05-26")
+    ready = h.statuses()
+    assert local.upsert_stale_many([("day", "2026-05-26", SCOPE)]) == 0
+    assert h.statuses() == ready
+    local.close()
+    tokyo.close()
+
+
+def test_a_change_of_zone_that_uses_up_the_budget_asks_for_one_follow_up(h, monkeypatch):
+    _settled_in(h, "UTC")
+    h.local(BKK)
+    reconcile = RollupStore.reconcile_calendar
+
+    def slow(store):
+        h.elapsed += 3600
+        return reconcile(store)
+
+    monkeypatch.setattr(RollupStore, "reconcile_calendar", slow)
+    requests = []
+    assert h.run(on_catchup_remaining=lambda: requests.append(1)) == 0
+    assert _note(h) == BKK and requests == [1]
+
+
+def test_a_noted_zone_this_machine_does_not_know_still_moves(h):
+    _settled_in(h, TYO)
+    with h.store.connection:
+        h.store.connection.execute("UPDATE metadata SET value='America/Not_Here' WHERE key='rollup_time_zone'")
+    h.local(BKK)
+    h.settle()
+    assert _note(h) == BKK and h.served(["date:2026-05-27"]) == [BKK]
+
+
+def test_the_owner_note_query_reads_each_owner_once(h):
+    with h.dag.connection:
+        h.dag.connection.executemany(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', 'x', ?)",
+            [(SCOPE, _ts(date(2026, 1, 1)) + n) for n in range(400)])
+    resolve, local = _owned_store(h, "owner-a")
+    with h.store.connection:
+        h.store.connection.execute("UPDATE messages SET access_scope='owner-b'")
+        h.store.connection.executemany(
+            "INSERT INTO lcm_rollups(period_kind, period_start, scope, status, access_scope) "
+            "VALUES ('week', ?, ?, 'stale', 'owner-a')",
+            [((date(2020, 1, 6) + timedelta(weeks=n)).isoformat(), SCOPE) for n in range(400)])
+    steps = []
+    local.connection.set_progress_handler(lambda: steps.append(1), 1000)
+    assert local.reconcile_calendar()
+    local.connection.set_progress_handler(None, 0)
+    # One look at the session's messages, not one per rollup row.
+    assert len(steps) < 100, len(steps)
+    local.close()
+
+
+def test_a_store_without_a_note_runs_no_owner_purge(h):
+    statements = []
+    h.store.connection.set_trace_callback(statements.append)
+    with h.store.connection:
+        message_store.run_session_purges(h.store.connection, "SELECT ?", (SCOPE,))
+    h.store.connection.set_trace_callback(None)
+    assert not [sql for sql in statements if "lcm_rollup_state" in sql]
+
+
+def test_help_names_the_configured_day(h):
+    engine = h.engine()
+    assert "a bounded UTC target set" in command_router.route("help", [], engine, vars(command))
+    h.local(BKK)
+    assert f"a bounded {BKK} target set" in command_router.route("help", [], engine, vars(command))
+
+
+def test_a_skipped_date_with_a_missing_source_leaves_no_day_waiting(h):
+    h.config.rollup_from_first_level = True
+    h.local("Pacific/Apia")
+    h.clock.current = datetime(2012, 1, 9, tzinfo=timezone.utc)
+    stamps = (datetime(2011, 12, 29, 23, tzinfo=timezone(timedelta(hours=-10))).timestamp(),
+              datetime(2011, 12, 31, 1, tzinfo=timezone(timedelta(hours=14))).timestamp())
+    h.leaf(stamps[0], "Over the jump.", stamps=stamps[1:])
+    with h.dag.connection:
+        h.dag.connection.execute("DELETE FROM messages WHERE timestamp=?", (stamps[1],))
+    text = _rollups_rebuild_text(["week", "2011-12-26"], h.engine())
+    assert "2011-12-30" not in text, text
+
+
+def test_a_replay_after_a_skipped_date_is_read_once(h):
+    h.local("Pacific/Apia")
+    h.clock.current = datetime(2012, 1, 4, tzinfo=timezone.utc)
+    calendar = RollupCalendar("Pacific/Apia", enabled=True)
+    observed = calendar.bounds("day", date(2011, 12, 31))[0].timestamp() + 3600
+    with h.dag.connection:
+        h.dag.connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp, observed_at, conversation_id) "
+            "VALUES (?, 'user', 'Late.', ?, ?, '')", (SCOPE, observed + 2 * 86_400, observed))
+    week = h.recent("7d")
+    # Read on its stored day and once on its observed day; the skipped date stays empty.
+    assert [section["period"] for section in week["sections"]] == ["date:2012-01-02", "date:2011-12-31"]
+    assert any(empty["start"] <= "2011-12-30" <= empty["end"] for empty in week["empty_ranges"])

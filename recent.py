@@ -798,7 +798,8 @@ def _mark_guard_uncertain(days):
 
 
 def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC_CALENDAR):
-    days = [day for day in days if day.has_content or day.raw.proof == "exact"]
+    # A date the zone skipped has no length; its start is the next day's start.
+    days = [day for day in days if day.start < day.end and (day.has_content or day.raw.proof == "exact")]
     if not days:
         return
     next_day = 0

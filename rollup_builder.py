@@ -19,7 +19,9 @@ from .day_sources import day_coverage, day_sources, first_level_day_sources
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
-from .rollup_periods import UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage
+from .rollup_periods import (
+    UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage, stored_rollup_zone,
+)
 from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
@@ -535,6 +537,8 @@ def _read_first(dag, read):
 
 def _first_day_sources(connection, scope, day, cap, *, calendar, work=None):
     start, end = _day_window(calendar, _as_date(day))
+    if start == end:
+        return []  # A date the zone skipped has no sources.
     return first_level_day_sources(connection, scope, start, end, cap=cap, work=work, calendar=calendar)
 
 
@@ -705,18 +709,22 @@ def _daily_statuses(
     connection = store.connection
     if connection is None:
         return {}
-    rows = connection.execute(
-        """
-        SELECT period_start, status, source_fingerprint, summary, token_count, rollup_id
-        FROM lcm_rollups
-        WHERE period_kind = 'day'
-          AND period_start >= ?
-          AND period_start <= ?
-          AND scope = ?
-        ORDER BY period_start
-        """,
-        (start.isoformat(), end.isoformat(), scope),
-    ).fetchall()
+    # The note and the days come from one snapshot: days of another zone are never read.
+    with store._write_lock, _sqlite_savepoint(connection):
+        if (stored_rollup_zone(connection) or "UTC") != store.calendar.name:
+            return {}
+        rows = connection.execute(
+            """
+            SELECT period_start, status, source_fingerprint, summary, token_count, rollup_id
+            FROM lcm_rollups
+            WHERE period_kind = 'day'
+              AND period_start >= ?
+              AND period_start <= ?
+              AND scope = ?
+            ORDER BY period_start
+            """,
+            (start.isoformat(), end.isoformat(), scope),
+        ).fetchall()
     return {
         str(row["period_start"]): {
             "status": str(row["status"]),
@@ -904,6 +912,9 @@ def _defer_for_pending_days(
 
 
 def _first_aggregate_input(connection, kind, start, end, scope, cap, calendar):
+    # The note and the children come from one snapshot: days of another zone never reach a request.
+    if (stored_rollup_zone(connection) or "UTC") != calendar.name:
+        return ([], "", ""), ["time zone moved"], [], False
     rows = {
         (row[0], row[1]): row[2:] for row in connection.execute(
             "SELECT period_kind, period_start, status, source_fingerprint, summary, rollup_id "
@@ -1388,7 +1399,12 @@ def run_rollup_maintenance(
         # The one place a pass turns the configuration into its calendar.
         calendar = RollupCalendar.from_config(config)
         store = RollupStore(dag.db_path, calendar)
+        if continuation and not seed and not store._calendar_settled(stored_rollup_zone(store.connection)):
+            # Another zone has the store. Only a fresh trigger moves it back.
+            return 0
         noted = store.reconcile_calendar()
+        # A change of zone that used up the budget leaves a follow-up to build.
+        rebuilding = store.zone_moved
         if time_budget_reached():
             return 0
         store.drain_invalidations(event_limit=256, day_budget=256)
