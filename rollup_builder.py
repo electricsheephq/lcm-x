@@ -21,7 +21,7 @@ from .escalation import (
 )
 from .rollup_periods import CoverageNode, canonical_frontier, load_source_lineage
 from .rollup_store import (
-    CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore,
+    CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
 from .sqlite_util import _sqlite_savepoint
 from .summary_stamps import strip_leading_coverage_lines
@@ -549,6 +549,12 @@ def _first_day_input(connection, scope, day, cap):
     return sorted(node for node, _, _ in sources), fingerprint, text
 
 
+def _rollup_retry_policy(config):
+    return _stable_hash([_summary_controls(config), config.rollup_daily_target_tokens,
+                         config.rollup_daily_max_tokens, config.rollup_aggregate_max_tokens,
+                         config.rollup_paged_read_enabled]) if config.rollup_from_first_level else ""
+
+
 def build_day(
     store: RollupStore,
     dag: SummaryDAG,
@@ -576,6 +582,7 @@ def build_day(
         # blocker: capture-token-first).
         token = store.upsert_building(
             "day", day.isoformat(), scope, attempt_cutoff=attempt_cutoff, catchup=catchup,
+            retry_policy=_rollup_retry_policy(config),
         )
         if token is None:
             return None
@@ -624,6 +631,8 @@ def build_day(
             store, token, source_ids, fingerprint, max_tokens=max_tokens, **publication,
         ):
             return store.get_rollup("day", day.isoformat(), scope, **page)
+        if token.retry:
+            token.retry.fingerprint = fingerprint
         summary, token_count = _summarize_capped(
             text,
             target_tokens=target_tokens,
@@ -963,6 +972,7 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
         store, token, source_ids, fingerprint, max_tokens=max_tokens, validate=validate,
     )):
         try:
+            token.retry.fingerprint = fingerprint
             summary, count = _summarize_capped(
                 text, target_tokens=max_tokens, max_tokens=max_tokens, config=config,
                 summarizer=summarizer, circuit_breaker=circuit_breaker, spend_guard=spend_guard,
@@ -1002,6 +1012,7 @@ def _build_aggregate(
         # just-rebuilt daily (maintainer #388 blocker: capture-token-first).
         token = store.upsert_building(
             period_kind, start.isoformat(), scope, attempt_cutoff=attempt_cutoff, catchup=catchup,
+            retry_policy=_rollup_retry_policy(config),
         )
         if token is None:
             return None
@@ -1229,6 +1240,65 @@ def _day_due(connection, scope: str, end: datetime, now: datetime) -> bool:
     return coverage.proof == "exact" and not coverage.uncovered
 
 
+def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, within_budget):
+    policy = _rollup_retry_policy(config)
+    for retry in (False, True):
+        for kind in ("day", "week", "month"):
+            lower, upper = ("", now.date().isoformat())
+            if per_turn and kind != "day":
+                if coverage is None:
+                    continue
+                lower, upper = coverage
+            while within_budget():
+                rows = dag.connection.execute(
+                    """SELECT period_start, error FROM lcm_rollups
+                       WHERE scope=? AND period_kind=? AND period_start>=? AND period_start<?
+                         AND status IN ('stale', 'failed')
+                         AND COALESCE(error, '') NOT LIKE 'rollup-wait ' || generation || ' ' || ? || char(10) || '%'
+                         AND (COALESCE(error, '') GLOB 'rollup-retry *') = ?
+                       ORDER BY period_start DESC LIMIT ?""",
+                    (scope, kind, lower, upper, policy, retry, window),
+                ).fetchall()
+                if not rows:
+                    break
+                for start, error in rows:
+                    if not within_budget():
+                        return
+                    if retry and _first_retry_waits(dag, kind, start, scope, cap, error, now):
+                        continue
+                    yield kind, start, False
+                    if retry:
+                        return
+                upper = rows[-1][0]
+
+
+def _first_retry_waits(dag, kind, start, scope, cap, error, now):
+    _, due, fingerprint = read_rollup_retry(error)
+    if now.isoformat() >= due:
+        return False
+    try:
+        with dag._db_lock, _sqlite_savepoint(dag.connection):
+            if kind == "day":
+                inputs = _first_day_input(dag.connection, scope, start, cap)
+            else:
+                day, end = _period_window(kind, start)
+                inputs, _, _ = _first_aggregate_input(dag.connection, kind, day, end, scope, cap)
+    except Exception:
+        return True
+    return (inputs[1] if inputs else "") == fingerprint
+
+
+def rollup_retry_status(engine):
+    if not getattr(engine._config, "rollup_from_first_level", False):
+        return ""
+    row = engine._dag.connection.execute(
+        "SELECT substr(error, instr(error, char(10)) + 1, 801) FROM lcm_rollups "
+        "WHERE scope=? AND error GLOB 'rollup-retry *' ORDER BY rollup_id DESC LIMIT 1",
+        (engine.current_session_id,),
+    ).fetchone()
+    return row[0] if row else ""
+
+
 def run_rollup_maintenance(
     dag: SummaryDAG,
     config: LCMConfig,
@@ -1327,7 +1397,7 @@ def run_rollup_maintenance(
         candidates_per_query = max(_MAINTENANCE_CANDIDATE_WINDOW, limit + 2)
         bounds = (today, attempt_cutoff, candidates_per_query)
         rows = []
-        for query, params in (
+        for query, params in () if first else (
             (_PENDING_ROLLUPS_SQL, (scope, *bounds)),
             (_PENDING_AGGREGATES_SQL, (scope, *bounds)),
             (_FAILED_ROLLUPS_SQL, (scope, retry_before, *bounds)),
@@ -1339,7 +1409,7 @@ def run_rollup_maintenance(
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
         catchup_remaining = set()
-        if after_compaction or turn_key is not None:
+        if not first and (after_compaction or turn_key is not None):
             # Check one extra row per query for work beyond this pass's candidate
             # window. Determine eligibility before building so a slow summary
             # cannot leave us doing coverage reads after the deadline.
@@ -1357,11 +1427,11 @@ def run_rollup_maintenance(
                     catchup_remaining.add((kind, start))
                     if index < candidates_per_query:
                         rows.append((kind, start, True))
-        if turn_key is not None and coverage is not None:
+        if not first and turn_key is not None and coverage is not None:
             if time_budget_reached():
                 return 0
             aggregates = connection.execute(
-                _FIRST_AGGREGATE_CANDIDATES_SQL if first else _COVERED_AGGREGATES_SQL,
+                _COVERED_AGGREGATES_SQL,
                 dict(scope=scope, lower=coverage[0], upper=coverage[1], cutoff=attempt_cutoff,
                      retry_before=retry_before, catchup=CATCHUP_FINGERPRINT_GLOB, limit=candidates_per_query),
             ).fetchall()
@@ -1370,8 +1440,9 @@ def run_rollup_maintenance(
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
         if first:
-            rows.sort(key=lambda row: (("month", "week", "day").index(row[0]), _nearest_rollup_first(row)),
-                      reverse=True)
+            rows = _first_candidates(dag, config, scope, now, cap, candidates_per_query,
+                                     turn_key is not None, coverage, within_budget)
+            attempt_cutoff = now.isoformat()
         elif turn_key is None:
             rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
         else:
@@ -1435,7 +1506,7 @@ def run_rollup_maintenance(
 
         for kind, start, catchup in rows:
             # A post-compaction pass can be the only pass covering a new leaf.
-            follow_up_needed = kind == "day" or bool(catchup_remaining)
+            follow_up_needed = first or kind == "day" or bool(catchup_remaining)
             if builds_started >= limit:
                 if made_progress and follow_up_needed:
                     request_follow_up()
@@ -1612,9 +1683,6 @@ _AGGREGATE_ORDER_SQL = """
     ORDER BY a.last_day DESC, a.period_kind DESC
     LIMIT :limit
 """
-# The first-level builder checks message membership and the actual children.
-# A stale or legacy day row alone cannot decide readiness for this format.
-_FIRST_AGGREGATE_CANDIDATES_SQL = _AGGREGATE_CANDIDATES_SQL + _AGGREGATE_ORDER_SQL
 _COVERED_AGGREGATES_SQL = _AGGREGATE_CANDIDATES_SQL + """
         AND EXISTS (
             SELECT 1 FROM lcm_rollups d

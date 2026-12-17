@@ -351,8 +351,11 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
             """,
             (_tools._OPERATOR_TEXT_FIELD_MAX_CHARS + 1, scope),
         ).fetchone()
-        if error_row:
-            last_error, was_truncated = _bounded_operator_field(error_row[0])
+        from .rollup_builder import rollup_retry_status
+
+        error = rollup_retry_status(engine) or (error_row[0] if error_row else "")
+        if error:
+            last_error, was_truncated = _bounded_operator_field(error)
             payload["last_error"] = last_error
             if was_truncated:
                 payload.setdefault("truncated_fields", []).append("last_error")

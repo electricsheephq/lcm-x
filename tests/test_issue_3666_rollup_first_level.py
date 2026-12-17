@@ -579,3 +579,171 @@ def test_aggregate_work_limit_counts_lineage_across_days(parts, monkeypatch):
     row = _row(parts, "week", MONDAY)
     assert row["status"] == "failed" and "bounded work limit (2)" in row["error"]
     assert model.requests == []
+
+
+def _retry_clock(parts, monkeypatch, model, hours=168):
+    _, dag, config, clock = parts
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    started = clock.current
+    for tick in range(hours * 6):
+        clock.current = started + timedelta(minutes=10 * tick)
+        run_rollup_maintenance(dag, config, SCOPE, after_compaction=True)
+
+
+@pytest.mark.parametrize("kind", ["level3", "copied", "provider", "exception", "size", "changed"])
+def test_retry_failure_over_seven_days(parts, monkeypatch, kind):
+    store, dag, config, clock = parts
+    config.summary_model = "stub"
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    calls, attempts, reads = [], [], []
+    original = rollup_builder._first_day_input
+    escalation_stub = escalation.summarize_with_escalation
+
+    def select(*args, **kwargs):
+        reads.append(clock.current)
+        return original(*args, **kwargs)
+
+    def provider(*args, **kwargs):
+        calls.append(clock.current)
+        escalation._summary_call.error = RuntimeError(
+            "maximum context length exceeded" if kind == "size" else "provider unavailable"
+        )
+        return None
+
+    def summarize(text, **kwargs):
+        attempts.append(clock.current)
+        if kind in {"size", "provider"}:
+            return escalation_stub(text, **kwargs)
+        calls.append(clock.current)
+        if kind == "exception":
+            raise ValueError("build failed")
+        if kind == "changed":
+            with dag.connection:
+                dag.connection.execute("UPDATE messages SET timestamp = ?", (_ts(MONDAY, 17),))
+            return "Dated account.", 1
+        return (text, 1) if kind == "copied" else ("Last-resort output.", 3)
+
+    monkeypatch.setattr(rollup_builder, "_first_day_input", select)
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", provider)
+    if kind == "changed":
+        # The input changes at publication, then returns to the same fingerprint
+        # before the next maintenance pass.
+        mark_ready = RollupStore.mark_ready
+
+        def publish(self, *args, **kwargs):
+            result = mark_ready(self, *args, **kwargs)
+            with dag.connection:
+                dag.connection.execute("UPDATE messages SET timestamp = ?", (_ts(MONDAY),))
+            return result
+
+        monkeypatch.setattr(RollupStore, "mark_ready", publish)
+    started = clock.current
+    _retry_clock(parts, monkeypatch, summarize)
+    offsets = [(when - started).total_seconds() / 3600 for when in attempts]
+    print(f"{kind}: {len(attempts)} attempts, {len(calls)} calls, {len(reads)} reads")
+    if kind == "size":
+        assert (offsets, len(calls), len(reads)) == ([0], 2, 1)
+        assert _row(parts, "day", MONDAY)["source_fingerprint"].startswith("parked:")
+    else:
+        assert offsets == [0, 1, 3, 7, 15, 31, 55, 79, 103, 127, 151]
+        assert len(calls) == (22 if kind == "provider" else 11)
+        assert "next attempt" in _row(parts, "day", MONDAY)["error"]
+
+
+def test_fresh_week_takes_priority_over_two_failed_days(parts, monkeypatch):
+    store, dag, config, clock = parts
+    days = [MONDAY, MONDAY + timedelta(days=7), MONDAY + timedelta(days=14)]
+    for index, day in enumerate(days):
+        _node(dag, f"Source {index}", [_ts(day)])
+    _build(parts, build_day, days[0], Model())
+    _build(parts, build_week, days[0], Model())
+    store.seed_missing([("week", days[0].isoformat(), SCOPE)])
+    with store.connection:
+        store.connection.execute("UPDATE lcm_rollups SET status='stale' WHERE period_kind='week'")
+    week = days[0]
+    # Keep the week out of the first pass, which establishes the failed history.
+    with store.connection:
+        store.connection.execute("UPDATE lcm_rollups SET status='ready' WHERE period_kind='week'")
+    model = Model(lambda text, _: ("Dated week.", 1) if "[Day " in text else ("Failed.", 3))
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 2
+    with store.connection:
+        store.connection.execute(
+            "UPDATE lcm_rollups SET status='stale', built_at=NULL, source_fingerprint=NULL "
+            "WHERE period_kind='week' AND period_start=?", (week.isoformat(),)
+        )
+    clock.current += timedelta(hours=1, minutes=10)
+    model.requests.clear()
+    run_rollup_maintenance(dag, config, SCOPE)
+    print(f"first free pass: {len(model.requests)} calls, week {_row(parts, 'week', week)['status']}")
+    assert _row(parts, "week", week)["status"] == "ready"
+    assert len(model.requests) == 2 and model.requests[0].startswith("[Day ")
+
+
+def test_provider_recovers_after_three_days(parts, monkeypatch):
+    store, dag, config, clock = parts
+    days = [MONDAY + timedelta(days=7 * index) for index in range(3)]
+    for day in days:
+        _node(dag, f"Source for {day}", [_ts(day)])
+    started = clock.current
+    recovered = started + timedelta(days=3)
+    calls, success = [], []
+
+    def model(text, **kwargs):
+        calls.append(clock.current)
+        if clock.current < recovered:
+            return "Unavailable.", 3
+        success.append(clock.current)
+        return "Dated account.", 1
+
+    _retry_clock(parts, monkeypatch, model, hours=96)
+    failures = sum(when < recovered for when in calls)
+    print(f"outage: {failures} failed calls, {len(success)} healthy calls")
+    assert failures <= 21
+    assert all(_row(parts, "day", day)["status"] == "ready" for day in days)
+    assert all(_row(parts, "week", day)["status"] == "ready" for day in days)
+    assert _row(parts, "month", MONTH)["status"] == "ready"
+    assert max(success) < recovered + timedelta(hours=24)
+
+
+def test_changed_input_and_operator_rebuild_reset_retry(parts, monkeypatch):
+    store, dag, config, clock = parts
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    model = Model(lambda text, _: ("Unavailable.", 3))
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    run_rollup_maintenance(dag, config, SCOPE)
+    clock.current += timedelta(hours=1)
+    run_rollup_maintenance(dag, config, SCOPE)
+    clock.current += timedelta(minutes=10)
+    with dag.connection:
+        dag.connection.execute("UPDATE messages SET timestamp = ?", (_ts(MONDAY, 17),))
+    model.answer = "Dated account."
+    run_rollup_maintenance(dag, config, SCOPE)
+    assert _row(parts, "day", MONDAY)["status"] == "ready"
+    assert len(model.requests) >= 3 and "T17:00:00+00:00" in model.requests[2]
+
+
+def test_full_candidate_window_and_quiet_pass(parts, monkeypatch):
+    store, dag, config, clock = parts
+    _node(dag, "Older, complete day.", [_ts(MONDAY)])
+    _build(parts, build_day, MONDAY, Model())
+    clock.current += timedelta(days=710)
+    for offset in range(100):
+        day = MONDAY + timedelta(weeks=offset + 1)
+        _node(dag, "Unresolved.", [_ts(day)], depth=1, children=(999999,))
+        store.mark_stale_for_day(day, SCOPE)
+    model = Model()
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    run_rollup_maintenance(dag, config, SCOPE)
+    ready = _row(parts, "week", MONDAY)["status"]
+    statements = []
+    dag.connection.set_trace_callback(statements.append)
+    clock.current += timedelta(hours=2)
+    try:
+        quiet_calls = run_rollup_maintenance(dag, config, SCOPE)
+    finally:
+        dag.connection.set_trace_callback(None)
+    membership_reads = sum("FROM summary_nodes" in sql for sql in statements)
+    print(f"window: week {ready}, quiet calls {quiet_calls}, quiet source reads {membership_reads}")
+    assert ready == "ready"
+    assert quiet_calls == 0 and membership_reads == 0

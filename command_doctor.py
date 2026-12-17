@@ -927,5 +927,9 @@ def _doctor_text(engine: Any) -> str:
     note = ("\nconfig_note: config.yaml lcm.embeddings_enabled is ignored; use LCM_EMBEDDINGS_ENABLED=true/false"
             if "embeddings_enabled" in getattr(engine._config, "ignored_config_yaml_lcm_keys", []) else "")
     text = render_doctor(collect_doctor(engine)) + note
+    from .rollup_builder import rollup_retry_status
+
+    if retry := rollup_retry_status(engine):
+        text += f"\nrollup_retry: {retry}"
     return text + "".join(f"\n{line}" for line in status_lines(engine)) + "".join(
         f"\nembedding_prefix_{key}: {value}" for key, value in prefix.get("embedding_prefix", {}).items())

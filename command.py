@@ -2095,7 +2095,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             [
                 (period_kind, period_start.isoformat(), scope)
                 for period_kind, period_start in targets
-            ]
+            ],
+            reset_retry=engine._config.rollup_from_first_level,
         )
 
         builders = {
