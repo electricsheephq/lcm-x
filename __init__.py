@@ -603,7 +603,6 @@ def register(ctx):
     from .engine_registry import (
         ActiveEngineUseStatus,
         EngineUnloadGroup,
-        _CURRENT_UNLOAD_GROUP,
         _normalize_home_path,
         bind_engine_manager_registry,
         manager_engine_registry,
@@ -808,7 +807,11 @@ def register(ctx):
                                 and "error" not in outcome)
 
                 child_group = EngineUnloadGroup.for_engine(child_engine)
-                tok = _CURRENT_UNLOAD_GROUP.set(child_group) if child_group is not None else None
+                tok = (
+                    aux_session._LIVE_CHILD_OWNER_CONTEXT.set(child_group)
+                    if child_group is not None
+                    else None
+                )
                 try:
                     aux_session.run_live_child_store(
                         session_id,
@@ -817,7 +820,7 @@ def register(ctx):
                     )
                 finally:
                     if tok is not None:
-                        _CURRENT_UNLOAD_GROUP.reset(tok)
+                        aux_session._LIVE_CHILD_OWNER_CONTEXT.reset(tok)
             except Exception as exc:
                 logger.debug("LCM live delegated-child store error: %s", exc)
             return None

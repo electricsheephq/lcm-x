@@ -24,6 +24,7 @@ import time
 import weakref
 from pathlib import Path
 from collections import Counter
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from .message_content import canonical_value
@@ -850,6 +851,7 @@ _LIVE_DELEGATE_CHILD_ENGINES: dict[str, tuple] = {}
 _LIVE_CHILD_MOVED_WARNED: set[str] = set()
 _LIVE_CHILD_STORES_IN_FLIGHT: set[str] = set()
 _LIVE_CHILD_OWNERS: dict[str, object] = {}
+_LIVE_CHILD_OWNER_CONTEXT: ContextVar[object | None] = ContextVar("lcm_live_child_owner", default=None)
 _LIVE_CHILD_PENDING: dict[str, Any] = {}  # the newest store handed over while one was in flight, per child
 _LIVE_CHILD_HANDED_ROWS: dict[str, int] = {}  # rows in the newest list handed over, per child with a store in flight
 _LIVE_CHILD_STORED_ROWS: dict[str, int] = {}  # rows in the newest list whose store succeeded, per such child
@@ -906,9 +908,7 @@ def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
     per child runs at a time: a list handed over meanwhile replaces any older pending one and runs right after it
     (each list holds every earlier row, and the store appends only what is not stored yet).
     """
-    from .engine_registry import EngineUnloadGroup
-
-    owner = EngineUnloadGroup.current()
+    owner = _LIVE_CHILD_OWNER_CONTEXT.get()
     with _LIVE_CHILD_LOCK:
         _LIVE_CHILD_HANDED_ROWS[session_id] = rows
         if owner is not None:

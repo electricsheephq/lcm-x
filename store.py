@@ -3961,7 +3961,7 @@ class MessageStore:
                 self._conn = None
                 carried = getattr(self, "_carried_relation_connections", None)
                 if carried is not None:
-                    carried.clear()
+                    carried.discard(conn)
 
     def close(self) -> None:
         self._close_connection()

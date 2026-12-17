@@ -1084,6 +1084,12 @@ def _lazy_storage_property(name: str) -> property:
     return property(get, set_)
 
 
+def _engine_storage_lease(engine: Any):
+    """Return ``engine._storage_lease()`` or a no-op context for bare test stubs."""
+    lease_fn = getattr(engine, "_storage_lease", None)
+    return lease_fn() if callable(lease_fn) else contextlib.nullcontext()
+
+
 class _EvidenceFaultRetry(Exception):
     """#1815: a classification-evidence fault on the first attempt; roll back and classify again once."""
 
@@ -3310,7 +3316,7 @@ class LCMEngine(
         next ingest for the same binding handles it under the store write lock. A new compaction
         applies it before advancing the call number for its own ingest. A refusal without a matching
         snapshot skips the restore."""
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 self._record_rejected_compaction_impl()
             except _UnloadedDatabaseMissingError:
@@ -3812,7 +3818,7 @@ class LCMEngine(
 
     def on_turn_complete(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         """Persist stopped turns on the already-bound engine (#1623)."""
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             self._on_turn_complete_impl(messages, usage=usage, **meta)
 
     def _on_turn_complete_impl(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
@@ -3984,7 +3990,7 @@ class LCMEngine(
 
     @wraps(CompactionMixin.compress)
     def compress(self, messages, *args, **kwargs):
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 return self._compress_entry(messages, *args, **kwargs)
             except _UnloadedDatabaseMissingError:
@@ -4052,7 +4058,7 @@ class LCMEngine(
         compression runs later the same turn, already-ingested messages
         are skipped (no duplicates).
         """
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 if not host_pairs:
                     messages, host_view = self._canonical_host_view(messages)
@@ -5925,7 +5931,7 @@ class LCMEngine(
         new id here. The handle is kept only for read-only recovery (#2624).
         Detachment is unsupported: Hermes must keep review-fork compression off.
         """
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 self._bind_session_state_impl(session_db=session_db, session_id=session_id, persistence=persistence)
             except _UnloadedDatabaseMissingError:
@@ -6055,7 +6061,7 @@ class LCMEngine(
         return ""
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 with self._exclusive_lifecycle("rebind"):
                     if self._stable_use_closed:
@@ -6458,7 +6464,7 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 if self._config.background_leaf_prep_enabled:
                     leaf_prep._LEAF_PREP.mark_turn(session_id)
@@ -7345,7 +7351,7 @@ class LCMEngine(
             raise
 
     def on_session_reset(self) -> None:
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 sender_capture.retire(self)
                 with self._exclusive_lifecycle("reset"):
@@ -7512,7 +7518,7 @@ class LCMEngine(
         by spanning the same current + last-finalized sessions its leaf fallback
         uses (see ``_recent_ready_rollups``), so no window content is dropped.
         """
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 if not old_session_id or not new_session_id or old_session_id == new_session_id:
                     return 0
@@ -7544,7 +7550,7 @@ class LCMEngine(
         3. bind the engine to the new session
         4. optionally move retained summaries into the new session
         """
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             try:
                 return self._rollover_session_impl(
                     old_session_id,
@@ -7716,7 +7722,7 @@ class LCMEngine(
         ``lcm_status`` and other tools. When a side-channel session is bound,
         the bound session details are still exposed separately for diagnostics.
         """
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             return self._get_runtime_identity_impl()
 
     def _get_runtime_identity_impl(self) -> Dict[str, Any]:
@@ -7772,7 +7778,7 @@ class LCMEngine(
         return identity
 
     def get_status(self) -> Dict[str, Any]:
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             return self._get_status_impl()
 
     def _get_status_impl(self) -> Dict[str, Any]:
@@ -15235,7 +15241,7 @@ class LCMEngine(
           ``current_session_id`` did not match this engine's session, so
           ``advance_frontier`` did not persist the change.
         """
-        with self._storage_lease():
+        with _engine_storage_lease(self):
             return self._rotate_active_session_impl(apply=apply)
 
     def _rotate_active_session_impl(self, *, apply: bool = False) -> dict[str, Any]:

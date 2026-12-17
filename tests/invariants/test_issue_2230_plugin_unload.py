@@ -184,9 +184,10 @@ def test_rejected_unload_callback_keeps_legacy_registration(unload_lab, caplog):
 def test_deadline_worker_and_vector_store_ignore_mock_unload_group(unload_lab):
     fake_engine = SimpleNamespace(_unload_group=SimpleNamespace(closing=object()))
     assert EngineUnloadGroup.for_engine(fake_engine) is None
-    result = tools._run_within_deadline(
-        lambda: "ok", remaining_s=2.0, name="mock-group-check", engine=fake_engine,
-    )
+    with tools._deadline_worker_context(engine=fake_engine):
+        result = tools._run_within_deadline(
+            lambda: "ok", remaining_s=2.0, name="mock-group-check",
+        )
     assert result == "ok"
 
     engine, _ = unload_lab.register(supports_unload=False)
@@ -314,8 +315,8 @@ def test_unload_drains_timed_out_sqlite_worker(unload_lab):
             conn.close()
             closed.set()
 
-    with pytest.raises(TimeoutError):
-        tools._run_within_deadline(slow_read, remaining_s=0.05, name="test-unload-read", engine=prototype)
+    with pytest.raises(TimeoutError), tools._deadline_worker_context(engine=prototype):
+        tools._run_within_deadline(slow_read, remaining_s=0.05, name="test-unload-read")
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         assert opened.wait(5)
@@ -334,14 +335,14 @@ def test_timed_out_unload_releases_storage_when_active_tool_exits(unload_lab, mo
     engine.on_session_start("busy-tool", platform="cli")
     engine.ingest([{"role": "user", "content": "searchable term"}])
     entered, release = threading.Event(), threading.Event()
-    orig_htc = engine._handle_tool_call
+    orig_status = tools.lcm_status
 
     def held_tool(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return orig_htc(*args, **kwargs)
+        return orig_status(*args, **kwargs)
 
-    monkeypatch.setattr(engine, "_handle_tool_call", held_tool)
+    monkeypatch.setattr(tools, "lcm_status", held_tool)
     with ThreadPoolExecutor(max_workers=1) as pool:
         tool_fut = pool.submit(engine.handle_tool_call, "lcm_status", {})
         try:
@@ -365,14 +366,14 @@ def test_tool_and_session_end_run_concurrently_before_and_after_unload(unload_la
 
     # Before unload: tool and on_session_end are not serialized.
     entered, release = threading.Event(), threading.Event()
-    orig_htc = engine._handle_tool_call
+    orig_status = tools.lcm_status
 
     def held_tool(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return orig_htc(*args, **kwargs)
+        return orig_status(*args, **kwargs)
 
-    monkeypatch.setattr(engine, "_handle_tool_call", held_tool)
+    monkeypatch.setattr(tools, "lcm_status", held_tool)
     with ThreadPoolExecutor(max_workers=2) as pool:
         tool_fut = pool.submit(engine.handle_tool_call, "lcm_status", {})
         try:
@@ -388,12 +389,13 @@ def test_tool_and_session_end_run_concurrently_before_and_after_unload(unload_la
     ctx.unload_callbacks[0]()
     assert engine.__dict__["_store"]._conn is None
     barrier = threading.Barrier(2)
+    orig_grep = tools.lcm_grep
 
     def synced_tool(*args, **kwargs):
         barrier.wait(5)
-        return orig_htc(*args, **kwargs)
+        return orig_grep(*args, **kwargs)
 
-    monkeypatch.setattr(engine, "_handle_tool_call", synced_tool)
+    monkeypatch.setattr(tools, "lcm_grep", synced_tool)
     tail = base + [{"role": "user", "content": "tail q"}, {"role": "assistant", "content": "tail a"}]
 
     def run_end():
@@ -666,8 +668,10 @@ def test_deleted_preexisting_vs_brand_new_and_reload_after_wipe(unload_lab):
     stale = proto1.clone_for_agent()
     ctx1.unload_callbacks[0]()
     db.unlink()
+    stale.on_session_start("stale", platform="cli")
+    assert not db.exists()
     with pytest.raises(sqlite3.OperationalError):
-        stale.on_session_start("stale", platform="cli")
+        stale._ensure_storage()
     assert not db.exists()
 
     # 2. Reload after wipe -> new registration's clone creates a fresh DB cleanly.
