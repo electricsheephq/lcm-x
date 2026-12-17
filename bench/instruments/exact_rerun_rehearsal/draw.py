@@ -243,5 +243,5 @@ def draw_queries(conn, excluded=None):
         public.append({"index": index, "set": group, "hash": digest(key, query.encode(), "sha256").hex(),
                        "kind": kind, "band": band_of(len(ids)), "target_count": len(ids),
                        "occurrences": sum(aliases.values())})
-        private.append({"index": index, "query": query, "aliases": list(aliases), "targets": ids})
+        private.append({"index": index, "query": query, "targets": ids})
     return public, private, key.hex()

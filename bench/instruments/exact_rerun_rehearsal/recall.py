@@ -17,18 +17,9 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.ingest_policy import embedding_privacy_revision, embedding_provider_requires_privacy
 from hermes_lcm.vector_store import VectorStore
 
-from .read import ARMS, BUSY, MODES, ROUNDS, SEMANTIC_BUSY
+from .read import ARMS, CODES, COVERAGE, MODES, REASONS, ROUNDS, SEMANTIC_BUSY
 from .safety import RehearsalError
 
-COVERAGE = {"ok", "full", "full_approx", "bounded", "none", "disabled"}
-CODES = {"ok", "capped", "expired", "busy", "error"}
-REASONS = BUSY | {
-    "full-text arm capped to preserve semantic recall budget", "full-text rerun expired",
-    "full-text arm unavailable", "session exclusion scope resolution timed out",
-    "embedding provider is not configured", "chunk embedding provider is not configured",
-    "semantic retrieval is disabled", "summary vectors are unavailable", "chunk vectors are unavailable",
-    "cpu_limited",
-}
 captured = ContextVar("rehearsal_timing", default=None)
 
 

@@ -3,9 +3,12 @@
 import json
 import math
 import random
+import re
 from collections import Counter
 from hashlib import sha256
 from statistics import mean, median
+
+from .safety import RehearsalError
 
 RULE_HASH = "b6d30e375f4e500dc764587d412ac599d9cf5ed142148f4858701c29a7533f83"
 ARMS = ("off", "on")
@@ -16,6 +19,78 @@ BUSY = {SEMANTIC_BUSY, "full-text arm skipped: workers busy", "full-text rerun s
 QUOTAS = {"identifier": 50, "quoted": 25}
 BANDS = ("1", "2–5", "6–50", ">50")
 SEED = 20261217
+COVERAGE = {"ok", "full", "full_approx", "bounded", "none", "disabled"}
+CODES = {"ok", "capped", "expired", "busy", "error"}
+REASONS = BUSY | {
+    "full-text arm capped to preserve semantic recall budget", "full-text rerun expired",
+    "full-text arm unavailable", "session exclusion scope resolution timed out",
+    "embedding provider is not configured", "chunk embedding provider is not configured",
+    "semantic retrieval is disabled", "summary vectors are unavailable", "chunk vectors are unavailable",
+    "cpu_limited",
+}
+
+
+def number(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def keyed_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+INDEX = [{"index": int, "set": ("R", "D"), "hash": keyed_hash, "kind": tuple(QUOTAS),
+          "band": ("0", *BANDS), "target_count": int, "occurrences": int}]
+META = {"recall_limit": number, "test_run": bool, "unresolved_tools": int}
+CALL = {
+    "index": int, "arm": ARMS, "round": int, "seconds": number, "cut": bool,
+    "fts_runs": [CODES], "coverage": {f"{arm}?": COVERAGE | {"other"} for arm in ("fts", "summary", "chunk")},
+    "timeout": bool, "reasons": [REASONS | {"other"}], "target_ranks": [int], "hits": int,
+}
+CALLS = {"serial": [{**CALL, "busy_attempt?": CALL}], "four": [CALL]}
+CALIBRATION = {"selected_scale": lambda value: value is None or type(value) is int,
+               "attempts": [{"dense_rows": int, "bytes": int, "probes": [CALL]}]}
+
+
+def validate(value, schema, filename, field="root"):
+    """Check public records recursively. A '?' marks a field the producer may omit."""
+    if isinstance(schema, dict) and isinstance(value, dict):
+        fields = {key.removesuffix("?"): rule for key, rule in schema.items()}
+        required = {key for key in schema if not key.endswith("?")}
+        if not required <= value.keys() <= fields.keys():
+            raise RehearsalError(f"{filename} field {field} has unexpected or missing keys")
+        for key, rule in fields.items():
+            if key in value:
+                validate(value[key], rule, filename, f"{field}.{key}")
+        return
+    if isinstance(schema, list) and isinstance(value, list):
+        for item in value:
+            validate(item, schema[0], filename, f"{field}[]")
+        return
+    if isinstance(schema, (tuple, set)):
+        valid = isinstance(value, str) and value in schema
+    elif isinstance(schema, type):
+        valid = type(value) is schema
+    else:
+        valid = callable(schema) and schema(value)
+    if not valid:
+        raise RehearsalError(f"{filename} field {field} is outside the allowlist")
+
+
+def load_public(path, schema, *, lines=False):
+    def unique_keys(pairs):
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            raise ValueError("duplicate keys")
+        return row
+
+    try:
+        with path.open(encoding="utf-8") as stream:
+            value = ([json.loads(line, object_pairs_hook=unique_keys) for line in stream] if lines
+                     else json.load(stream, object_pairs_hook=unique_keys))
+    except (ValueError, RecursionError):
+        raise RehearsalError(f"{path.name} field JSON is invalid or has duplicate keys") from None
+    validate(value, schema, path.name)
+    return value
 
 
 def rule_hash(path):
@@ -32,10 +107,9 @@ def paired_interval(differences):
 
 
 def rows_from(directory):
-    index = json.loads((directory / "index.json").read_text())
-    meta = json.loads((directory / "meta.json").read_text())
-    records = {mode: [json.loads(line) for line in (directory / f"{mode}.jsonl").read_text().splitlines()]
-               for mode in MODES}
+    index = load_public(directory / "index.json", INDEX)
+    meta = load_public(directory / "meta.json", META)
+    records = {mode: load_public(directory / f"{mode}.jsonl", CALLS[mode], lines=True) for mode in MODES}
     return index, records, meta
 
 

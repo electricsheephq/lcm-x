@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import read
-from .safety import COPY, PRIVATE, RehearsalError, SocketGuard, backup, leak_check, private_file, source_digest, source_store
+from .safety import COPY, PRIVATE, RehearsalError, SocketGuard, backup, private_file, source_digest, source_store
 
 
 def encode(value):
@@ -25,13 +25,12 @@ def draw(source, out):
     with source_store(source) as (conn, file):
         excluded, unresolved_tools = unnamed_tool_exclusions(conn)
         index, queries, key = draw_queries(conn, excluded)
-        index_text = encode(index)
         digest = source_digest(file)
-        leak_check(conn, [alias for row in queries for alias in row["aliases"]], [index_text], [row["hash"] for row in index])
+    read.validate(index, read.INDEX, "index.json")
     with private_file(out / PRIVATE) as stream:
         stream.write(encode({"source_sha256": digest, "queries": queries, "hash_key": key,
                              "unresolved_tools": unresolved_tools}))
-    (out / "index.json").write_text(index_text, encoding="utf-8")
+    (out / "index.json").write_text(encode(index), encoding="utf-8")
 
 
 def require_ready_index(conn):
@@ -44,10 +43,9 @@ def rehearse(source, out, home, guard, digest, test_limit=None):
     from hermes_lcm.dag import SummaryDAG
     from hermes_lcm.store import MessageStore
 
-    from .recall import ARMS, REASONS, active_stubs, exercise, host_engine, observe
+    from .recall import active_stubs, exercise, host_engine, observe
 
-    index_text = (out / "index.json").read_text(encoding="utf-8")
-    index = json.loads(index_text)
+    index = read.load_public(out / "index.json", read.INDEX)
     private = json.loads((out / PRIVATE).read_text(encoding="utf-8"))
     if "unresolved_tools" not in private:
         raise RehearsalError("draw predates tool result checks; draw again in a fresh run folder")
@@ -69,46 +67,43 @@ def rehearse(source, out, home, guard, digest, test_limit=None):
             config.recall_query_timeout_s = test_limit
         config.database_path = str(db)
         engines = {arm: host_engine(store, dag, replace(config, recall_exact_rerun_enabled=arm == "on"), home)
-                   for arm in ARMS}
+                   for arm in read.ARMS}
         with observe(stubs):
             records = dict(exercise(engines, queries, guard))
         guard.check()
         meta = {"recall_limit": config.recall_query_timeout_s, "test_run": test_limit is not None,
                 "unresolved_tools": private["unresolved_tools"]}
-        report = read.render(index, records, digest=digest, **meta)
+        read.validate(meta, read.META, "meta.json")
+        if records.keys() != read.CALLS.keys():
+            raise RehearsalError("call files field mode is outside the allowlist")
+        for mode, schema in read.CALLS.items():
+            read.validate(records[mode], schema, f"{mode}.jsonl")
         outputs = {
             "meta.json": encode(meta),
             **{f"{mode}.jsonl": "".join(map(encode, rows)) for mode, rows in records.items()},
-            "table.txt": report,
+            "table.txt": read.render(index, records, digest=digest, **meta),
             "DONE": "",
         }
-        # Check against the original stored text, including any messages the
-        # product's copy-open migrations might represent differently.
-        with source_store(source) as (original, file):
+        with source_store(source) as (_, file):
             if source_digest(file) != private["source_sha256"]:
                 raise RehearsalError("source changed during the rehearsal")
-            fixed = {digest, *REASONS, *map(json.dumps, REASONS), *(row["hash"] for row in index)}
-            fixed.update(("Cut without targets (indices)", "Time, cut queries (p95)",
-                          "Time, other queries (median)", "<max(5%, 50 ms) difference"))
-            leak_check(original, [alias for row in queries for alias in row["aliases"]], [index_text, *outputs.values()], fixed)
     guard.check()
     for name, value in outputs.items():
-        with (out / name).open("x", encoding="utf-8") as stream:
+        with (out / name).open("x", encoding="utf-8", newline="") as stream:
             stream.write(value)
 
 
 def generate(args, home, guard):
     from .calibrate import calibration
-    from .fixture import HEAVY, build
-    from .recall import REASONS
+    from .fixture import build
 
     attempts = []
     probe = calibration(home, guard, attempts, args.test_limit) if args.calibrate else None
     scale = build(args.store, str(home), args.rows, args.repeats, probe)
     if probe:
-        report = encode({"selected_scale": scale, "attempts": attempts})
-        with closing(sqlite3.connect(args.store.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            leak_check(conn, HEAVY, [report], set(map(json.dumps, REASONS)) | REASONS)
+        calibration_data = {"selected_scale": scale, "attempts": attempts}
+        read.validate(calibration_data, read.CALIBRATION, "calibration.json")
+        report = encode(calibration_data)
         with args.store.with_suffix(".calibration.json").open("x", encoding="utf-8") as stream:
             stream.write(report)
         if scale is None:
@@ -152,11 +147,9 @@ def main():
             if not (args.out / "DONE").is_file():
                 raise RehearsalError("run has no completion marker")
             index, records, meta = read.rows_from(args.out)
-            if not isinstance(meta.get("test_run"), bool) or "unresolved_tools" not in meta:
-                raise RehearsalError("run predates the required report metadata; draw and run again")
             report = read.render(index, records, digest=read.rule_hash(args.rule), **meta)
-            if report != (args.out / "table.txt").read_text(encoding="utf-8"):
-                raise RehearsalError("computed table differs from the leak-checked table")
+            if report.encode("utf-8") != (args.out / "table.txt").read_bytes():
+                raise RehearsalError("table.txt contents differ from the rendered table")
             print(report, end="")
             return 0
         home = isolated_home()

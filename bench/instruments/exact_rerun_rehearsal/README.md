@@ -28,8 +28,8 @@ and journal sidecars. It checks the source fingerprint and makes its own SQLite
 backup. Product writers and migrations can touch that private backup.
 `private-queries.json` contains queries, target IDs and the hash key, and
 `private-store.sqlite3` contains stored content. Keep the run directory private.
-The public index, call files and rendered table pass a leak check before
-publication. The reader opens the public files and recomputes the audited table.
+The public JSON allows only declared fields, typed numbers, booleans and nulls, fixed strings, and 64-digit hexadecimal keyed query hashes.
+The reader checks those files and accepts the table only when it matches the rendered bytes exactly.
 
 R groups equivalent word searches and counts past occurrences. D draws up to
 50 identifiers and 25 quoted phrases per band with seed 20261217. Targets

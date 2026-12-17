@@ -14,9 +14,7 @@ from threading import BoundedSemaphore
 import pytest
 
 from bench.instruments.exact_rerun_rehearsal import read, run
-from bench.instruments.exact_rerun_rehearsal.safety import (
-    RehearsalError, backup, leak_check, source_digest, source_store,
-)
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, backup, source_digest, source_store
 from bench.instruments.history_card.run import load_cells
 
 
@@ -101,7 +99,8 @@ def records():
         modes[mode] = [
             {"index": i, "arm": arm, "round": n, "cut": i < 30 and arm == "off",
              "target_ranks": [1] if arm == "on" and i < 30 else [],
-             "seconds": 1.0, "timeout": False, "reasons": []}
+             "seconds": 1.0, "timeout": False, "reasons": [],
+             "fts_runs": ["ok"], "coverage": {"fts": "ok"}, "hits": 1}
             for i in range(len(index)) for arm in read.ARMS for n in read.ROUNDS
         ]
     return index, modes
@@ -228,38 +227,84 @@ else:
     subprocess.run([sys.executable, "-B", "-c", test], check=True, timeout=3)
 
 
-def test_leak_check_refuses_query_and_middle_of_message():
-    with closing(sqlite3.connect(":memory:")) as conn:
-        conn.execute("CREATE TABLE messages(content TEXT)")
-        conn.execute("INSERT INTO messages VALUES (?)", ("prefix a planted distinctive string suffix",))
-        leak_check(conn, ["a_query_42"], ['{"kind":"identifier"}'])
-        with pytest.raises(RehearsalError, match="query leak"):
-            leak_check(conn, ["a_query_42"], ['{"value":"a_query_42"}'])
-        with pytest.raises(RehearsalError, match="stored-message leak"):
-            leak_check(conn, [], ["new planted distinctive string end"])
+@pytest.mark.parametrize("filename, field, value", [
+    ("index.json", "unknown", 1),
+    ("index.json", "private_query_42", 1),
+    ("index.json", "hash", "private_query_42"),
+    ("meta.json", "unresolved_tools", "1"),
+    ("serial.jsonl", "coverage", {"fts": "auroral aaa headland"}),
+    ("serial.jsonl", "reasons", ["full-text arm unavailable: private_query_42"]),
+    ("serial.jsonl", "reasons", ["new reason"]),
+    ("serial.jsonl", "busy_attempt", {"error": str(RuntimeError("synthetic exception details"))}),
+    ("serial.jsonl", "hits", True),
+])
+def test_reader_rejects_unlisted_public_data(tmp_path, monkeypatch, capsys, filename, field, value):
+    index = [{"index": 1, "set": "R", "hash": "a" * 64, "kind": "identifier",
+              "band": "0", "target_count": 0, "occurrences": 1}]
+    meta = {"recall_limit": 8.0, "test_run": False, "unresolved_tools": 1}
+    modes = {mode: [
+        {"index": 1, "arm": arm, "round": n, "seconds": 0.25, "cut": False,
+         "fts_runs": ["ok"], "coverage": {"fts": "ok"}, "timeout": False,
+         "reasons": [], "target_ranks": [], "hits": 0}
+        for arm in read.ARMS for n in read.ROUNDS
+    ] for mode in read.MODES}
+    table = read.render(index, modes, **meta)
+    row = {"index.json": index[0], "meta.json": meta, "serial.jsonl": modes["serial"][0]}[filename]
+    row[field] = value
+    (tmp_path / "index.json").write_text(run.encode(index))
+    (tmp_path / "meta.json").write_text(run.encode(meta))
+    for mode, rows in modes.items():
+        (tmp_path / f"{mode}.jsonl").write_text("".join(map(run.encode, rows)))
+    (tmp_path / "table.txt").write_text(table)
+    (tmp_path / "DONE").touch()
+    rule = Path(read.__file__).with_name("RULE.md")
+    monkeypatch.setattr(sys, "argv", ["rehearsal", "read", "--out", str(tmp_path), "--rule", str(rule)])
+    assert run.main() == 1
+    captured = capsys.readouterr()
+    location = {
+        "unknown": "keys", "private_query_42": "keys", "coverage": "coverage.fts",
+        "busy_attempt": "busy_attempt",
+    }.get(field, field)
+    assert filename in captured.err and location in captured.err
+    assert captured.out == ""
+    for text in ("private_query_42", "auroral aaa headland", "new reason", "synthetic exception details"):
+        assert text not in captured.err
 
 
-def test_query_leak_check_distinguishes_fixed_output_from_values():
-    digest = "d" * 64
-    reason = "full-text arm capped to preserve semantic recall budget"
-    label = "Cut without targets (indices)"
-    table = f"Rule SHA-256 {digest}\n| {label} | 0 | — | — | — |\n"
-    index = run.encode([{"index": 1, "kind": "identifier", "hash": digest}])
-    record = run.encode({"index": 1, "busy_attempt": {"reasons": [reason]}})
-    fixed = [digest, reason, json.dumps(reason), label]
-    with closing(sqlite3.connect(":memory:")) as conn:
-        conn.execute("CREATE TABLE messages(content TEXT)")
-        leak_check(conn, ["index", '"kind"', "indices", "dddd", "semantic"], [index, record, table], fixed)
-        for query, output in (
-            ("index", run.encode({"busy_attempt": {"coverage": {"summary": "index"}}})),
-            ('"kind"', run.encode({"value": '"kind"'})),
-            (reason, run.encode({"value": reason})),
-            (f"secret {reason}", run.encode({"reasons": [f"secret {reason}"]})),
-            ("indices", f"{table}| Help | indices |\n"),
-            (f"secret {label}", f"{table}| Help | secret {label} |\n"),
-        ):
-            with pytest.raises(RehearsalError, match="query leak"):
-                leak_check(conn, [query], [output], fixed)
+@pytest.mark.parametrize("query", ["0.25", "8.0", '"index"'])
+def test_past_query_can_match_fixed_public_output(tiny, tmp_path, monkeypatch, query):
+    from bench.instruments.exact_rerun_rehearsal import draw, recall
+    from hermes_lcm.store import MessageStore
+
+    home, source = tiny
+    db = tmp_path / "past.sqlite3"
+    with source_store(source) as (_, file):
+        digest = source_digest(file)
+    backup(source, db, digest)
+    with closing(MessageStore(db, hermes_home=str(home))) as store:
+        store.append("synthetic", {"role": "assistant", "tool_calls": [{
+            "id": "past", "type": "function",
+            "function": {"name": "lcm_recall", "arguments": json.dumps({"query": query})},
+        }]})
+    draw_queries = draw.draw_queries
+
+    def select(conn, excluded):
+        index, private, key = draw_queries(conn, excluded)
+        i = next(i for i, row in enumerate(private) if query == row["query"])
+        return [index[i]], [private[i]], key
+
+    def exercise(_engines, queries, _guard):
+        _, modes = records()
+        return [(mode, [dict(row, index=queries[0]["index"], seconds=0.25) for row in rows[:6]])
+                for mode, rows in modes.items()]
+
+    monkeypatch.setattr(draw, "draw_queries", select)
+    monkeypatch.setattr(recall, "exercise", exercise)
+    out = tmp_path / "past"
+    run.draw(db, out)
+    guard = type("Guard", (), {"check": lambda _: None})()
+    run.rehearse(db, out, home, guard, read.RULE_HASH)
+    assert (out / "DONE").is_file()
 
 
 def test_rule_hash_accepts_crlf(tmp_path):
@@ -306,8 +351,9 @@ conn.close()
             assert writer.wait(timeout=3) == 0
 
 
-def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatch):
-    from bench.instruments.exact_rerun_rehearsal import draw
+@pytest.mark.parametrize("invalid", [False, True])
+def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatch, invalid):
+    from bench.instruments.exact_rerun_rehearsal import draw, recall
 
     class Offline:
         def check(self):
@@ -324,6 +370,22 @@ def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatc
     out = tmp_path / "run"
     run.draw(source, out)
     assert os.stat(out / run.PRIVATE).st_mode & 0o777 == 0o600
+    if invalid:
+        exercise = recall.exercise
+        private_text = str(RuntimeError("synthetic exception details"))
+
+        def inject_exception(*args):
+            for mode, rows in exercise(*args):
+                rows[0]["reasons"] = [private_text]
+                yield mode, rows
+
+        monkeypatch.setattr(recall, "exercise", inject_exception)
+        with pytest.raises(RehearsalError, match=r"serial\.jsonl field .*reasons") as error:
+            run.rehearse(source, out, home, Offline(), read.RULE_HASH)
+        assert private_text not in str(error.value)
+        assert all(not (out / name).exists() for name in ("meta.json", "serial.jsonl", "four.jsonl", "table.txt", "DONE"))
+        assert before == sha256(source.read_bytes()).hexdigest()
+        return
     run.rehearse(source, out, home, Offline(), read.RULE_HASH)
     assert before == sha256(source.read_bytes()).hexdigest()
     assert (out / "DONE").is_file()
@@ -437,18 +499,6 @@ def test_search_equivalence_and_keyed_index(tiny):
         )
 
 
-def test_known_fixed_reason_is_exempt_and_unknown_text_is_scanned():
-    from bench.instruments.exact_rerun_rehearsal.safety import leak_scan
-
-    reason = "full-text arm capped to preserve semantic recall budget"
-    # Keep adjacent JSON quote delimiters in the known value.
-    rendered = json.dumps(reason)
-    leak_scan([f'{{"degraded_reason":{rendered}}}'], [], [f'{{"reasons":[{rendered}]}}'], [rendered])
-    unknown = "sixteen letters and many more"
-    with pytest.raises(RehearsalError, match="stored-message leak"):
-        leak_scan([unknown], [], [f'{rendered} "{unknown}"'], [rendered])
-
-
 def test_nonready_index_stops_before_open(tiny, tmp_path):
     home, source = tiny
     db = tmp_path / "nonready.sqlite3"
@@ -496,6 +546,8 @@ def test_lowered_limit_run_and_read_label_ready_as_test(tiny, tmp_path, monkeypa
         row["hash"] = sha256(str(i).encode()).hexdigest()
     for mode, rows in modes.items():
         modes[mode] = [dict(row, seconds=0.1) for row in rows if row["index"] < len(index)]
+    first = modes["serial"][0]
+    first["busy_attempt"] = dict(first, reasons=[read.SEMANTIC_BUSY])
     monkeypatch.setattr(draw, "draw_queries", lambda _conn, _excluded: (index, [], ""))
     monkeypatch.setattr(recall, "exercise", lambda *_args: modes.items())
     guard = type("Guard", (), {"check": lambda _: None})()
@@ -510,13 +562,20 @@ def test_lowered_limit_run_and_read_label_ready_as_test(tiny, tmp_path, monkeypa
     assert table.startswith("TEST Exact-search rerun rehearsal\n")
     assert table.endswith("\nTEST READY\n")
 
+    for changed in (table.replace("READY", "MISS").encode(), table.encode().replace(b"\n", b"\r\n")):
+        (out / "table.txt").write_bytes(changed)
+        assert run.main() == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "table.txt" in captured.err
+
     # Older lowered-limit runs carried only the limit and printed plain READY.
     (out / "meta.json").write_text(json.dumps({"recall_limit": 0.35}))
     (out / "table.txt").write_text(table.replace("TEST ", ""))
     assert run.main() != 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "run predates the required report metadata" in captured.err
+    assert "meta.json field root has unexpected or missing keys" in captured.err
 
 
 def test_exercise_drains_blocks_discards_warmup_and_retries_busy(monkeypatch):
@@ -573,4 +632,4 @@ def test_draw_canonicalizes_a_surrogate_in_a_past_query(tmp_path):
         store._conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (json.dumps(calls), assistant))
         index, private, _ = draw_queries(store._conn)
         assert index[0]["set"] == "R"
-        assert private[0] == {"index": 1, "query": query, "aliases": [query], "targets": [target]}
+        assert private[0] == {"index": 1, "query": query, "targets": [target]}
