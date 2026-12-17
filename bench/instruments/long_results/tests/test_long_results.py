@@ -211,7 +211,7 @@ def test_pause_resume_forecast_and_hour(drawn, monkeypatch):
         assert stat.S_IMODE((out / COPY).stat().st_mode) == 0o600
 
 
-def test_prior_and_missing_summary_and_manual_marks(drawn):
+def test_prior_and_manual_marks(drawn):
     out, directory, entries = drawn
     with source_store(out / COPY) as (conn, _):
         conn.row_factory = sqlite3.Row
@@ -222,35 +222,37 @@ def test_prior_and_missing_summary_and_manual_marks(drawn):
             if i == 1:
                 _, words = cases.evidence(row, call_id)
                 assert words == fixture.passage(i)
-                assert cases.prior_facts([(row["session_id"], row["store_id"], call_id,
+                assert cases.prior_facts([(row["session_id"], row["store_id"],
                                            run.whole_words(run.normalized(fixture.passage(i))))],
-                                         run.normalized) == {row["store_id"]}
+                                         run.normalized, run.call_arguments) == {row["store_id"]}
             assert i != 5
         with run.answer_log(out) as (file, _):
             for entry in entries:
                 _, _, function, _, _ = cases.case(entry)
                 i = json.loads(function["arguments"])["example"]
-                run.append(file, {"id": entry["id"], "answer": "fact", "passage": fixture.passage(i)})
+                answer = {"answer": "unknown"} if i == 1 else {"answer": "fact", "passage": fixture.passage(i)}
+                run.append(file, {"id": entry["id"], **answer})
         assert "judgments pending" in run.check(cases, entries, out)
-        provisional = load(out / "findings.json")["cases"]
+        provisional = [row for row in load(out / "findings.json")["cases"] if row["answer"] == "fact"]
         assert any(row["S"] == "pending" for row in provisional)
         assert all(row["S"] != "absent" for row in provisional)
-        assert [row["B"] for row in provisional].count("prior") == 1
-        assert [row["B"] for row in provisional].count("pending") == 1
-        ui, shown = terminal("says it", "says it wrongly", "does not say it", ":stop")
+        assert any(row["B"] == "pending" and row["B_code_match"] for row in provisional)
+        assert any(row["S"] == "pending" and row["S_code_match"] for row in provisional)
+        ui, shown = terminal("says it", "says it wrongly", "says it", "says it wrongly", ":stop")
         run.check(cases, entries, out, ui)
         assert "Marked passage" in shown.getvalue()
-        next_ui, _ = terminal(*(["does not say it"] * 60))
+        next_ui, _ = terminal(*(["does not say it"] * 120))
         assert run.check(cases, entries, out, next_ui).endswith("0 judgments pending")
         findings = load(out / "findings.json")["cases"]
-        assert {"says it", "says it wrongly", "does not say it"} <= {row["S"] for row in findings}
+        assert {"says it", "says it wrongly", "does not say it"} <= {row.get("S") for row in findings}
         assert fixture.CANARY not in (out / "findings.json").read_text()
 
 
 def series(held, *, n=50, e=0, long=0, a=0, absent=0):
     return {"rule": read.RULE_HASH, "seconds": 0.0, "cases": [
-        {"id": i, "answer": "fact", "S": "absent" if i < absent else "literal" if i < held else "does not say it",
-         "B": "literal" if i < min(absent, held) else "absent",
+        {"id": i, "answer": "fact", "S": "absent" if i < absent else "says it" if i < held else "does not say it",
+         "B": "says it" if i < min(absent, held) else "absent",
+         "S_code_match": absent <= i < held, "B_code_match": False,
          "token_estimates": {"A": 10, "E": 10, "L": 20},
          "excerpt": dict.fromkeys(read.EXCERPTS, False) | {"A": i < a, "E": i < e, "L": i < long}}
         for i in range(n)
@@ -427,8 +429,8 @@ def test_s_checks_each_result_leaf_independently(tmp_path):
         cases = records.Cases(conn, [result], tmp_path)
         leaves, _ = cases.evidence(cases.results[result][0], call)
     assert leaves == ("first leaf", "second leaf has decisive value")
-    assert run.judgment(leaves, "decisive value") == "literal"
-    assert run.judgment(leaves, "first leaf second leaf") == "pending"
+    assert run.judge_evidence(leaves, run.whole_words("decisive value"))[0]
+    assert not run.judge_evidence(leaves, run.whole_words("first leaf second leaf"))[0]
 
 
 def test_passage_minimum_repeats_and_whole_words():
@@ -436,9 +438,10 @@ def test_passage_minimum_repeats_and_whole_words():
     ui, shown = terminal("7", "", "repeated phrase", "", "42 status", "", "y")
     assert run.mark(full, ui) == {"answer": "fact", "passage": "42 status"}
     assert shown.getvalue().count("Try a longer passage") == 2
-    assert run.judgment(("142 status",), "42 status") == "pending"
-    assert run.judgment(("42 statushint",), "42 status") == "pending"
-    assert run.judgment(("42 status!",), "42 status") == "literal"
+    pattern = run.whole_words("42 status")
+    assert not run.judge_evidence(("142 status",), pattern)[0]
+    assert not run.judge_evidence(("42 statushint",), pattern)[0]
+    assert run.judge_evidence(("42 status!",), pattern)[0]
     assert run.valid_passage("answer yes " * 3, "answer yes")
     assert not run.valid_passage("142 status", "42 status")
     assert not run.valid_passage("ßßßß", "ßßßß")
@@ -452,7 +455,7 @@ def test_multiline_echo_and_correction(drawn):
         cases = records.Cases(conn, [e["id"] for e in entries], directory)
         example = json.loads(cases.case(entries[1])[2]["arguments"])["example"]
         first, second = fixture.passage(example).split(" is ")
-        ui, _ = terminal(":unknown", fixture.CANARY, "", "y")
+        ui, _ = terminal(":unknown", "is " + second, "", "y")
         run.view(cases, entries, out, ui)
         judge, _ = terminal("says it", "says it")
         run.check(cases, entries, out, judge)
@@ -627,7 +630,7 @@ def test_check_revalidates_saved_passage(tmp_path, passage):
         def evidence(self, row, call_id):
             return (), ""
 
-        def prior_facts(self, candidates, normalize_text):
+        def prior_facts(self, candidates, normalize_text, call_arguments):
             return set()
 
     with run.answer_log(tmp_path) as (file, _):
@@ -639,10 +642,10 @@ def test_check_revalidates_saved_passage(tmp_path, passage):
 
 def test_amended_rule_and_operator_instructions():
     rule = run.RULE.read_text()
-    assert "## Amendment 1" in rule and "## Amendment 2" in rule
+    assert all(f"## Amendment {n}" in rule for n in (1, 2, 3))
     assert read.rule_hash(run.RULE) == read.RULE_HASH
     doc = run.RULE.with_name("README.md").read_text()
-    for phrase in (":correct", "empty line", "Claude Code forks", "estimate"):
+    for phrase in (":correct", "empty line", "Claude Code forks", "estimate", "short judgment for each code match"):
         assert phrase in " ".join(doc.split())
 
 
@@ -656,7 +659,10 @@ def test_amended_rule_and_operator_instructions():
 def test_view_requires_news(tmp_path, arguments, user_text, reason):
     class Case:
         def case(self, entry):
-            return {}, 1, {"name": "grep", "arguments": arguments}, user_text, "4411: OOM killer invoked"
+            return {"session_id": "s"}, 1, {"name": "grep", "arguments": arguments}, user_text, "4411: OOM killer invoked"
+
+        def prior_facts(self, candidates, normalize_text, call_arguments):
+            return set()
 
     entry = {"id": 1, "chars": 24, "bytes": 24}
     ui, shown = terminal("OOM killer", "invoked", "", "4411: OOM killer invoked", "", "y")
@@ -678,7 +684,7 @@ def test_check_refuses_an_old_mark_that_is_not_news(tmp_path):
         def evidence(self, row, call_id):
             return ["OOM killer invoked"], ""
 
-        def prior_facts(self, candidates, normalize_text):
+        def prior_facts(self, candidates, normalize_text, call_arguments):
             return set()
 
     with run.answer_log(tmp_path) as (file, _):
@@ -688,12 +694,94 @@ def test_check_refuses_an_old_mark_that_is_not_news(tmp_path):
     assert not (tmp_path / "findings.json").exists()
 
 
+@pytest.mark.parametrize("earlier", ["request", "arguments", "between call and result", "structured message"])
+def test_refuse_passage_from_earlier_in_session(tmp_path, earlier):
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.externalize import maybe_externalize_tool_output
+
+    passage = "OOM killer invoked"
+    full = "4411: OOM killer invoked for pid 812"
+    directory = tmp_path / "payloads"
+    config = LCMConfig(large_output_externalization_path=str(directory))
+    with closing(evidence_store()) as conn:
+        evidence_row(conn, "user", f"Check for '{passage}' lines" if earlier == "request" else "Check for OOM")
+        count_call = evidence_row(conn, "assistant", calls=["count"])
+        if earlier == "arguments":
+            tools = [{"id": "count", "function": {"name": "terminal", "arguments": json.dumps(
+                {"command": "grep -c 'ＯＯＭ\u00a0killer\ninvoked' syslog"},
+            )}}]
+            conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (json.dumps(tools), count_call))
+        evidence_row(conn, "tool", "1", call="count")
+        if earlier == "structured message":
+            evidence_row(conn, "assistant", json.dumps([{"type": "text", "text": "OOM killer\ninvoked"}]))
+        evidence_row(conn, "user", "OK, show me the context")
+        evidence_row(conn, "assistant", calls=["context"])
+        if earlier == "between call and result":
+            evidence_row(conn, "assistant", passage, conversation="other")
+        saved = maybe_externalize_tool_output(full, config=config, tool_call_id="context",
+            session_id="s", tool_name="terminal", force=True)
+        result = evidence_row(conn, "tool", saved["placeholder"], call="context")
+        evidence_row(conn, "assistant", full)
+        conn.execute("INSERT INTO summary_nodes(depth, source_type, source_ids, summary) VALUES (0, ?, ?, ?)",
+                     ("messages", json.dumps([result]), f"User asked to check for '{passage}' lines."))
+        cases = records.Cases(conn, [result], directory)
+        entries = [{"id": result, "chars": len(full), "bytes": len(full)}]
+        with run.answer_log(tmp_path) as (file, _):
+            run.append(file, {"id": result, "answer": "fact", "passage": passage})
+        with pytest.raises(RehearsalError, match="earlier in this session"):
+            run.check(cases, entries, tmp_path)
+        assert not (tmp_path / "findings.json").exists()
+        ui, shown = terminal(":correct", passage, "", full, "", "y", ":stop")
+        run.view(cases, entries, tmp_path, ui)
+        assert f"Draft passage\n{passage}" in shown.getvalue()
+        assert "earlier in this session" in shown.getvalue()
+        with run.answer_log(tmp_path) as (_, log):
+            answers, _ = run.progress(log, entries)
+        assert answers[0]["passage"] == full
+        assert run.check(cases, entries, tmp_path).endswith("2 judgments pending")
+
+
+def test_literal_negation_needs_a_human_judgment(tmp_path):
+    passage = "OOM killer invoked for pid 812"
+    s = "z" * 400 + f".\nNo {passage} found.\n" + "z" * 400
+    b = "The kernel logged the kill of process 812."
+
+    class Case:
+        def case(self, entry):
+            return {"session_id": "s"}, 1, None, None, "4411: " + passage
+
+        def evidence(self, row, call_id):
+            return (s,), b
+
+        def prior_facts(self, candidates, normalize_text, call_arguments):
+            return set()
+
+    entries = [{"id": 2}]
+    with run.answer_log(tmp_path) as (file, _):
+        run.append(file, {"id": 2, "answer": "fact", "passage": passage})
+    assert run.check(Case(), entries, tmp_path).endswith("2 judgments pending")
+    ui, shown = terminal("says it wrongly", "says it")
+    assert run.check(Case(), entries, tmp_path, ui).endswith("0 judgments pending")
+    assert f"No ⟦{passage}⟧ found." in shown.getvalue()
+    assert "z" * 300 not in shown.getvalue()
+    assert b in shown.getvalue()
+    assert run.check(Case(), entries, tmp_path).endswith("0 judgments pending")
+    finding = load(tmp_path / "findings.json")["cases"][0]
+    assert finding["S"] == "says it wrongly" and finding["S_code_match"] is True
+    assert finding["B"] == "says it" and finding["B_code_match"] is False
+    with run.answer_log(tmp_path) as (_, log):
+        assert [(row["arm"], row["code_match"]) for row in log[1:]] == [("S", True), ("B", False)]
+    report = read.read_report(tmp_path, [2])
+    assert "| S (code find confirmed) | 0/1" in report
+    assert "| B (person found) | 1/1" in report
+
+
 def test_repeat_refusal_reports_exact_count_and_unknown_cases(tmp_path):
     class Case:
         def case(self, entry):
             return {}, 1, None, None, "Status: connection refused\n" * 7
 
-        def prior_facts(self, candidates, normalize_text):
+        def prior_facts(self, candidates, normalize_text, call_arguments):
             return set()
 
     entries = [{"id": i, "chars": 189, "bytes": 189} for i in range(1, 4)]
@@ -718,15 +806,27 @@ def test_repeat_refusal_reports_exact_count_and_unknown_cases(tmp_path):
 ])
 def test_shared_passage_comparison(text, passage):
     assert run.valid_passage(text, passage)
-    assert run.judgment([text], run.normalized(passage)) == "literal"
+    matched, evidence = run.judge_evidence((text,), run.whole_words(run.normalized(passage)))
+    left = evidence.index("⟦")
+    right = evidence.index("⟧")
+    assert matched and run.normalized(evidence[left + 1:right]) == run.normalized(passage)
     assert run.grades(text, run.normalized(passage))[0]["12000 head"]
 
 
-def test_search_uses_the_passage_match_boundaries():
+def test_search_matches_parts_of_words():
     places = []
-    run.search(["value_x 42", "Value\u00a042", "Ｖａｌｕｅ 42"], "value", places.append)
-    assert places[0] == "2 matching places"
-    assert [place.split(":")[0] for place in places[1:]] == ["Line 2", "Line 3"]
+    run.search(["killer invoked", "Killer\u00a0invoked", "Ｋｉｌｌｅｒ invoked"], "invok", places.append)
+    assert places[0] == "3 matching places"
+    assert [place.split(":")[0] for place in places[1:]] == ["Line 1", "Line 2", "Line 3"]
+
+
+def test_append_without_a_draft():
+    ui, shown = terminal(":append", ":no-fact")
+    assert run.mark("Status: 503 Service", ui) == {"answer": "no fact"}
+    prompt, message, *_ = shown.getvalue().splitlines()[1:]
+    assert ":append" in prompt
+    assert "no draft" in message.lower()
+    assert "Next line" not in shown.getvalue()
 
 
 def test_continuation_prompt_and_draft_edit():

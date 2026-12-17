@@ -26,7 +26,7 @@ from . import read
 RULE = Path(__file__).with_name("RULE.md")
 HOUR = 3600
 ANSWERS = "private-answers.jsonl"
-JUDGMENTS = read.MARKS[1:4]
+PRIOR_PASSAGE = "That passage already appears earlier in this session. Mark what the result adds."
 FULLWIDTH_ASCII = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
 # Han and kana can begin or end a match without a space between words.
 CJK = r"\u3005\u303b\u3041-\u309f\u30a1-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af"
@@ -112,7 +112,7 @@ def whole_words(passage):
     right = rf"(?!{NON_CJK_WORD})" if re.match(NON_CJK_WORD, passage[-1]) else ""
     words = r"\s+".join(map(re.escape, passage.split(" ")))
     # A passage can recur at overlapping word positions.
-    return re.compile(f"(?={left}{words}{right})")
+    return re.compile(f"(?={left}({words}){right})")
 
 
 def argument_texts(value):
@@ -127,6 +127,16 @@ def argument_texts(value):
         yield value if isinstance(value, str) else json.dumps(value)
 
 
+def call_arguments(function):
+    arguments = function.get("arguments") if isinstance(function, dict) else None
+    while isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            break
+    return argument_texts(arguments)
+
+
 def passage_problem(full, answer, function=None, request=None):
     if len(" ".join(normalize("NFC", answer).split())) < 8 or len(answer) > 200:
         return "Passage must be present in 8–200 characters. Try a longer passage or shorten it.", False
@@ -136,13 +146,7 @@ def passage_problem(full, answer, function=None, request=None):
         return "Passage must be present as whole words in the result. Check the wording.", False
     if count > 3:
         return f"The result has {count} matches. Try a longer passage or :unknown.", True
-    arguments = function.get("arguments") if isinstance(function, dict) else None
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            pass
-    if any(pattern.search(normalized(text)) for text in argument_texts(arguments)):
+    if any(pattern.search(normalized(text)) for text in call_arguments(function)):
         return "That passage already appears in the call arguments. Mark what the result adds.", False
     if request and pattern.search(normalized(request)):
         return "That passage already appears in the request. Mark what the result adds.", False
@@ -198,7 +202,8 @@ def private_terminal(stack, source, destination):
 
 def search(lines, needle, show):
     text = "\n".join(map(normalized, lines))
-    pattern = whole_words(normalized(needle))
+    words = r"\s+".join(map(re.escape, normalized(needle).split(" ")))
+    pattern = re.compile(f"(?={words})")
     matches, total = [], 0
     for total, match in enumerate(pattern.finditer(text), 1):
         if total <= 20:
@@ -209,14 +214,14 @@ def search(lines, needle, show):
         show(f"Line {line}: {text[max(0, offset - 120):offset + 200]}")
 
 
-def mark(full, terminal, *, function=None, request=None, can_correct=False):
+def mark(full, terminal, *, function=None, request=None, can_correct=False, was_known=None):
     lines = full.replace("\r\n", "\n").split("\n")
     terminal.show("\n".join(line[-320:] for line in lines[-6:]))
     draft, repeated = "", False
     while True:
         correction = ", :correct" if can_correct else ""
         answer = terminal.ask("Decisive passage (8–200 chars, end with an empty line), "
-                              f":find WORD, :all, :no-fact, :unknown{correction}, or :stop")
+                              f":find WORD, :all, :append, :no-fact, :unknown{correction}, or :stop")
         if answer in (None, ":stop"):
             return None
         if not answer.strip() and not draft:
@@ -229,13 +234,15 @@ def mark(full, terminal, *, function=None, request=None, can_correct=False):
             return {"answer": "unknown", "repeated": True} if repeated else {"answer": "unknown"}
         if answer == ":all":
             terminal.show(full)
+        elif answer == ":append" and not draft:
+            terminal.show("No draft yet. Type a passage before using :append.")
         elif answer.startswith(":find ") and answer[6:].strip():
             search(lines, answer[6:].strip(), terminal.show)
         else:
             if answer in {":find", ":correct"}:
                 continue
             if answer.strip():
-                answer = draft if answer == ":append" and draft else answer[:201]
+                answer = draft if answer == ":append" else answer[:201]
                 while True:
                     line = terminal.ask("Next line (empty line ends the passage)")
                     if line in (None, ":stop"):
@@ -245,6 +252,8 @@ def mark(full, terminal, *, function=None, request=None, can_correct=False):
                     answer = (answer + "\n" + line)[:201]
                 draft = answer
             problem, repeated = passage_problem(full, draft, function, request)
+            if not problem and was_known and was_known(whole_words(normalized(draft))):
+                problem = PRIOR_PASSAGE
             if problem:
                 terminal.show(problem)
                 terminal.show(f"Draft passage\n{draft}\nType a replacement or :append to add lines.")
@@ -293,7 +302,7 @@ def view(cases, entries, out, terminal, clock=time.monotonic):
                 continue
             entry = entries[index - 1]
             started = clock()
-            _, _, function, request, full = cases.case(entry)
+            row, _, function, request, full = cases.case(entry)
             terminal.show(f"Case {index}/{len(entries)} — {entry['chars']} chars, {entry['bytes']} bytes; used {spent:.1f} s")
             terminal.show(f"Request\n{request or '(no stored request)'}")
             terminal.show(f"Call\n{json.dumps(function, ensure_ascii=False)}\nResult tail")
@@ -301,9 +310,13 @@ def view(cases, entries, out, terminal, clock=time.monotonic):
                 last = done[-1]
                 terminal.show(f"Current mark: {last.get('passage', last['answer'])}")
             answer = None
+
+            def was_known(pattern):
+                return cases.prior_facts([(row["session_id"], entry["id"], pattern)], normalized, call_arguments)
+
             try:
                 answer = mark(full, terminal, function=function, request=request,
-                              can_correct=bool(done) and not correcting)
+                              can_correct=bool(done) and not correcting, was_known=was_known)
             finally:
                 elapsed = max(0, clock() - started)
                 record = {"id": entry["id"], "seconds": elapsed}
@@ -351,11 +364,21 @@ def grades(full, passage):
     return {arm: bool(pattern.search(normalized(text))) for arm, text in excerpts.items()}, estimates
 
 
-def judgment(texts, passage):
-    if not texts:
-        return "absent"
-    pattern = whole_words(passage)
-    return "literal" if any(pattern.search(normalized(text)) for text in texts) else "pending"
+def match_contexts(text, pattern):
+    shown = re.sub(r"\s+", lambda gap: "\n" if "\n" in gap[0] else " ", normalize("NFC", display_text(text)).strip())
+    folded_text = normalized(text)
+    for match in pattern.finditer(folded_text):
+        left, right = match.span(1)
+        # Use the comparison text when case folding shifts the offsets.
+        original = len(shown) == len(folded_text) and normalized(shown[left:right]) == match[1]
+        source = shown if original else folded_text
+        prefix, suffix = ("…" if left > 150 else ""), ("…" if len(source) - right > 150 else "")
+        yield prefix + source[max(0, left - 150):left] + "⟦" + source[left:right] + "⟧" + source[right:right + 150] + suffix
+
+
+def judge_evidence(texts, pattern):
+    matches = [context for text in texts for context in match_contexts(text, pattern)]
+    return bool(matches), "\n\n---\n\n".join(matches or texts)
 
 
 def check(cases, entries, out, terminal=None):
@@ -364,7 +387,7 @@ def check(cases, entries, out, terminal=None):
         saved = {}
         for row in log:
             if "arm" in row:
-                saved[row["id"], row["arm"]] = row["mark"]
+                saved[row["id"], row["arm"]] = (row["mark"], row.get("code_match", False))
             if row.get("correction"):
                 for arm in ("S", "B"):
                     saved.pop((row["id"], arm), None)
@@ -384,36 +407,42 @@ def check(cases, entries, out, terminal=None):
             passage = normalized(answer["passage"])
             s, b = cases.evidence(row, call_id)
             excerpt, tokens = grades(full, passage)
-            finding.update(excerpt=excerpt, token_estimates=tokens, S=judgment(s, passage),
-                           B=judgment((b,) if b else (), passage))
-            if b and call_id:
-                prior_candidates.append((row["session_id"], identifier, call_id, whole_words(passage)))
-            for arm, text in (("S", "\n\n--- Next covering summary ---\n\n".join(s)), ("B", b)):
-                if finding[arm] != "pending":
+            finding.update(excerpt=excerpt, token_estimates=tokens)
+            pattern = whole_words(passage)
+            prior_candidates.append((row["session_id"], identifier, pattern))
+            for arm, texts in (("S", s), ("B", (b,) if b else ())):
+                matched, evidence = judge_evidence(texts, pattern)
+                finding[f"{arm}_code_match"] = matched
+                finding[arm] = "absent"
+                if not texts:
                     continue
-                old = saved.get((identifier, arm))
-                if old in JUDGMENTS:
+                old, old_match = saved.get((identifier, arm), (None, None))
+                if old in read.JUDGMENTS and old_match is matched:
                     finding[arm] = old
                 else:
-                    review.append((finding, arm, text, answer["passage"]))
-        prior = cases.prior_facts(prior_candidates, normalized)
-        for finding in findings:
-            if finding["id"] in prior:
-                finding["B"] = "prior"
-        review = [(row, arm, text, passage) for row, arm, text, passage in review
-                  if row[arm] == "pending"]
+                    finding[arm] = "pending"
+                    review.append((finding, arm, evidence, answer["passage"], texts))
+        prior = cases.prior_facts(prior_candidates, normalized, call_arguments)
+        if prior:
+            raise RehearsalError(f"private passage no longer matches the rule (case {min(prior)}): {PRIOR_PASSAGE}")
         if terminal:
-            for finding, arm, text, passage in review:
-                terminal.show(f"Case {finding['id']} — {arm}\nMarked passage: {passage}\n{text}")
-                mark_value = terminal.ask("says it | says it wrongly | does not say it | :stop")
-                while mark_value not in (None, ":stop") and mark_value not in JUDGMENTS:
-                    mark_value = terminal.ask("Choose one of the three judgments, or :stop")
+            for finding, arm, text, passage, full_texts in review:
+                matched = finding[f"{arm}_code_match"]
+                source = "Found by code (⟦passage⟧)" if matched else "No code match"
+                terminal.show(f"Case {finding['id']} — {arm}\nMarked passage: {passage}\n{source}\n{text}")
+                prompt = "says it | says it wrongly | does not say it | :stop"
+                mark_value = terminal.ask(prompt + (" | :all" if matched else ""))
+                while mark_value not in (None, ":stop") and mark_value not in read.JUDGMENTS:
+                    if mark_value == ":all" and matched:
+                        terminal.show("\n\n---\n\n".join(full_texts))
+                    mark_value = terminal.ask(prompt + (" | :all" if matched else ""))
                 if mark_value in (None, ":stop"):
                     break
-                append(file, {"id": finding["id"], "arm": arm, "mark": mark_value})
+                append(file, {"id": finding["id"], "arm": arm, "mark": mark_value, "code_match": matched})
                 finding[arm] = mark_value
         emit(out, "findings.json", {"rule": read.RULE_HASH, "seconds": spent, "cases": findings}, read.FINDINGS)
-        return f"{len(findings)} checked; {sum(row[arm] == 'pending' for row, arm, _, _ in review)} judgments pending"
+        pending = sum(row[arm] == "pending" for row, arm, *_ in review)
+        return f"{len(findings)} checked; {pending} judgments pending"
 
 
 def main():

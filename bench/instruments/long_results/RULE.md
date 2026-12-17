@@ -47,3 +47,12 @@ The review showed that the reading could come out for a wrong reason. No limit a
 2. **A line that stands more than three times** cannot be the passage. The script says how often it stands and asks for a longer one, or for `:unknown`. How many cases end there for this reason is reported.
 
 No limit and no number of the reading changes.
+
+## Amendment 3 (2026-12-17, 23:24 UTC, after the third review, before any run on a store copy)
+
+Three reviews found ways in which a passage found by code was not the fact kept: the words of a search, a negation, a request from some turns before. So code no longer decides this alone.
+
+1. **The person confirms every find in S and B.** Where code finds the passage in a summary or in the agent's words, the person sees the sentence around it and marks: says it, says it wrongly, does not say it. Only "says it" counts. The excerpts A, E and L are cut from the result itself; there the find by code counts as before.
+2. **News means new in the session.** A passage that stood anywhere in the session before the result, in a message or in the arguments of a call, is refused.
+
+No limit and no number of the reading changes. The person's time grows by a short yes or no for each find.

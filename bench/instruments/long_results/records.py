@@ -24,7 +24,7 @@ from hermes_lcm.ingest_protection import (
     _is_unrecoverable_tool_truncation_marker,
 )
 from hermes_lcm.message_analysis import _tool_call_id
-from hermes_lcm.message_content import _extract_text_part_value
+from hermes_lcm.message_content import _extract_text_part_value, text_content_for_pattern_matching
 from hermes_lcm.reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER
 from hermes_lcm.sidecar_ingest import sidecar_session_id
 from hermes_lcm.store import hidden_copy_clause
@@ -380,19 +380,27 @@ class Cases:
             return payload["content"]
         return text
 
-    def prior_facts(self, candidates, normalized):
+    def prior_facts(self, candidates, normalized, call_arguments):
+        """Check each session's messages and decoded calls up to each result."""
         found = set()
         for session, group in groupby(sorted(candidates), key=lambda item: item[0]):
-            pending = {key: (call, passage) for _, key, call, passage in group}
+            pending = {result: pattern for _, result, pattern in group}
             before = self.conn.execute(f"""SELECT {COLUMNS} FROM messages m
                 WHERE session_id=? AND store_id<? ORDER BY store_id""",
-                (session, max(call for call, _ in pending.values())))
+                (session, max(pending)))
             for previous in before:
-                pending = {key: pair for key, pair in pending.items() if previous["store_id"] < pair[0]}
+                pending = {result: pattern for result, pattern in pending.items() if previous["store_id"] < result}
                 if not pending:
                     break
-                text = normalized(self.full_text(previous))
-                for key in [key for key, (_, pattern) in pending.items() if pattern.search(text)]:
-                    found.add(key)
-                    del pending[key]
+                text = self.full_text(previous)
+                texts = [normalized(text)]
+                if parts := structured_parts(text):
+                    texts.append(normalized(text_content_for_pattern_matching(parts) or ""))
+                for call in stored_calls(previous["tool_calls"]):
+                    if isinstance(call, dict):
+                        texts.extend(map(normalized, call_arguments(call.get("function", call))))
+                for result, pattern in pending.copy().items():
+                    if any(pattern.search(text) for text in texts):
+                        found.add(result)
+                        del pending[result]
         return found

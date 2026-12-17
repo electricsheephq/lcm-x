@@ -7,14 +7,16 @@ from math import comb, sqrt
 from bench.instruments.exact_rerun_rehearsal.read import keyed_hash, load_public, number
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-RULE_HASH = "f45a404c633f8e11fc4d74acd6d7d94a0892094b09459bb9ada4fe970a0f30f6"
+RULE_HASH = "72492a34d71fde5c9d0bb99fb5497a9d31c2bc771e4013fd9339d453cce5de47"
 EXCERPTS = ("A", "E", "L", "450+450", "800+3200", "12000 head")
-MARKS = ("literal", "says it", "says it wrongly", "does not say it", "absent", "prior", "pending")
+JUDGMENTS = ("says it", "says it wrongly", "does not say it")
+MARKS = (*JUDGMENTS, "absent", "pending")
 FACT_MARKS = ("fact", "no fact", "unknown")
-HELD = {"literal", "says it"}
+HELD = {"says it"}
 FINDINGS = {
     "rule": keyed_hash, "seconds": number,
     "cases": [{"id": int, "answer": FACT_MARKS, "repeated?": bool, "S?": MARKS, "B?": MARKS,
+               "S_code_match?": bool, "B_code_match?": bool,
                "excerpt?": {arm: bool for arm in EXCERPTS},
                "token_estimates?": {arm: int for arm in ("A", "E", "L")}}],
 }
@@ -57,7 +59,8 @@ def render(data, ids):
     if ([row["id"] for row in cases] != ids[:len(cases)]
             or data["rule"] != RULE_HASH
             or any("repeated" in row and row["answer"] != "unknown" for row in cases)
-            or any((row["answer"] == "fact") != ({"S", "B", "excerpt", "token_estimates"} <= row.keys())
+            or any((row["answer"] == "fact") != (
+                {"S", "B", "S_code_match", "B_code_match", "excerpt", "token_estimates"} <= row.keys())
                    for row in cases)):
         raise RehearsalError("findings do not match the draw or rule")
     facts = [row for row in cases if row["answer"] == "fact"]
@@ -76,6 +79,11 @@ def render(data, ids):
               "S (summary exists)": (sum(row["S"] in HELD for row in covered), len(covered)),
               "B": (sum(row["B"] in HELD for row in covered), len(covered)), "S or B": (retained, len(covered)),
               "B (no summary yet)": (sum(map(survives, uncovered)), len(uncovered))}
+    for arm, rows in (("S", covered), ("B", facts)):
+        for matched, label in ((True, "code find confirmed"), (False, "person found")):
+            shares[f"{arm} ({label})"] = (
+                sum(row[arm] in HELD and row[f"{arm}_code_match"] is matched for row in rows), len(rows),
+            )
     shares.update({arm: (sum(row["excerpt"][arm] for row in facts), n) for arm in EXCERPTS})
     lines.extend(f"| {label} | {share(*values)} |" for label, values in shares.items())
     readable = len(covered) >= 40 and all("pending" not in (row["S"], row["B"]) for row in facts)
