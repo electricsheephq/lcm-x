@@ -85,17 +85,21 @@ def _node(row: Sequence) -> DayNode:
     return DayNode(int(row[0]), str(row[1]), str(row[2] or ""), row[3], row[4], row[5], sources)
 
 
-def _candidate_rows(conn, session, start, end, limit, *, columns=_COLUMNS):
+def _candidate_rows(conn, session, start, end, limit, *, columns=_COLUMNS, first_level=False):
+    earliest = "COALESCE(earliest_at, created_at)"
+    # Keep the legacy candidates and include the known endpoint when only one is stored.
+    first_earliest = "COALESCE(earliest_at, MIN(latest_at, created_at))" if first_level else earliest
+    fallback_latest = "MAX(created_at, COALESCE(earliest_at, created_at))" if first_level else "created_at"
     rows = conn.execute(
         f"SELECT {columns} FROM summary_nodes WHERE session_id = ? AND latest_at >= ? "
-        "AND COALESCE(earliest_at, created_at) < ? "
+        f"AND {first_earliest} < ? "
         "ORDER BY latest_at DESC, node_id DESC LIMIT ?",
         (session, start, end, limit),
     ).fetchall()
     if len(rows) < limit:
         rows.extend(conn.execute(
             f"SELECT {columns} FROM summary_nodes WHERE session_id = ? AND latest_at IS NULL "
-            "AND created_at >= ? AND COALESCE(earliest_at, created_at) < ? "
+            f"AND {fallback_latest} >= ? AND {earliest} < ? "
             "ORDER BY created_at DESC, node_id DESC LIMIT ?",
             (session, start, end, limit - len(rows)),
         ))
@@ -144,14 +148,17 @@ def _leaf_messages(conn, nodes, start, end, *, timestamps=None):
 
 def first_level_day_sources(conn, scope, start, end, *, cap, work=None):
     """Return rendered leaves for a UTC day, or None for unresolved lineage."""
-    columns = _COLUMNS + ", depth"
+    columns = (
+        "node_id, session_id, summary, COALESCE(earliest_at, latest_at, created_at), "
+        "COALESCE(latest_at, earliest_at, created_at), source_type, source_ids, depth"
+    )
     depths = {}
 
     def parse(row):
         depths[row[0]] = row[7]
         return _node(row)
 
-    rows = _candidate_rows(conn, scope, start, end, cap + 1, columns=columns)
+    rows = _candidate_rows(conn, scope, start, end, cap + 1, columns=columns, first_level=True)
     nodes = {row[0]: parse(row) for row in rows}
     if len(rows) > cap or _load_descendants(conn, nodes, cap, columns=columns, parse=parse):
         raise OverflowError(f"daily sources exceed bounded work limit ({cap})")
@@ -171,22 +178,23 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None):
 
     for node in sorted(nodes.values(), key=lambda n: (n.latest_at or 0, n.node_id), reverse=True):
         ids = node.source_ids
-        if node.session_id != scope or not ids:
-            return None
         depth = depths[node.node_id]
-        if node.source_type == "nodes" and depth > 0:
-            if any(child not in depths or depths[child] >= depth for child in ids):
-                return None
-            continue
-        if depth != 0 or node.source_type != "messages":
+        if node.session_id == scope and ids:
+            if node.source_type == "nodes" and depth > 0 and all(
+                child in depths and depths[child] < depth for child in ids
+            ):
+                continue
+            if node.source_type == "messages" and depth == 0:
+                times = [timestamps.get(mid) for mid in ids]
+                if None not in times:
+                    part = [timestamps[mid] for mid in in_day.intersection(ids)]
+                    if part:
+                        header = f"UTC messages on this day: {utc_range(part)} ({len(part)}); whole UTC range: {utc_range(times)}"
+                        sources.append((node.node_id, header, node.content))
+                    continue
+        # A readable parent contributes no gap of its own. Check each broken node's span.
+        if node.overlaps(start, end):
             return None
-        times = [timestamps.get(mid) for mid in ids]
-        if None in times:
-            return None
-        part = [timestamps[mid] for mid in in_day.intersection(ids)]
-        if part:
-            header = f"UTC messages on this day: {utc_range(part)} ({len(part)}); whole UTC range: {utc_range(times)}"
-            sources.append((node.node_id, header, node.content))
     return sources
 
 

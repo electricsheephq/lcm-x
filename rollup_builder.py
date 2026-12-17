@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -45,10 +44,9 @@ _PARK_REASON = (
 _FIRST_DATE_POLICY = (
     "Write events in the past with their dates. Interpret 'today', 'now', and 'current' using each source's dates. "
     "For a source spanning multiple days, omit a claim unless dated evidence places it on the target day. "
-    "Preserve dates already stated in the source exactly as stated."
+    "Preserve dates already stated in the source exactly as stated. "
+    "Write the date (YYYY-MM-DD) instead of 'today', 'now', or 'currently'."
 )
-_RELATIVE_DATE = re.compile(r"\b(?:today|now|currently|current date)\b", re.IGNORECASE)
-_EXPLICIT_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
 _PENDING_ROLLUPS_SQL = """
     SELECT period_kind, period_start
@@ -472,12 +470,8 @@ def _summarize_capped(
         candidate = summary
         previous_tokens = summary_tokens
         attempt_outcomes = None
-    if dated:
-        if summary == text:
-            raise RollupLevel3NotStored(previous_tokens, reason="copied rollup input")
-        if any(_RELATIVE_DATE.search(line) and not _EXPLICIT_DATE.search(line)
-               for line in re.split(r"[.!?;\n]+", summary)):
-            raise RollupLevel3NotStored(previous_tokens, reason="undated relative date")
+    if dated and summary == text:
+        raise RollupLevel3NotStored(previous_tokens, reason="copied rollup input")
     return summary, summary_tokens
 
 
@@ -903,9 +897,12 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap):
 
     def ready(child):
         row = rows.get(child)
-        if row and row[0] == "ready" and (row[1] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:"):
-            return
-        blocked.append(" ".join(child))
+        label = " ".join(child)
+        if row and row[0] == "ready":
+            if (row[1] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:"):
+                return
+            label = f"old-form {label}, rebuild it"
+        blocked.append(label)
         if row is None:
             missing.append((*child, scope))
 

@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -111,7 +112,19 @@ def test_01_four_day_parent_is_never_an_input(parts):
     assert len(model.requests) == 4
 
 
-def test_02_midnight_headers_and_relative_date_refusal(parts, monkeypatch):
+def test_undated_relative_words_do_not_defer_rollups(parts):
+    _, dag, _, _ = parts
+    _node(dag, "Parser work.", [_ts(MONDAY)])
+    model = Model("The parser now handles quotes. Today we checked the behavior currently in use.")
+    for build in (build_day, build_week, build_month):
+        _build(parts, build, MONTH if build is build_month else MONDAY, model)
+    for kind, day in (("day", MONDAY), ("week", MONDAY), ("month", MONTH)):
+        row = _row(parts, kind, day)
+        assert row["status"] == "ready" and row["summary"] == model.answer
+    assert len(model.requests) == 3
+
+
+def test_02_midnight_headers_and_date_policy(parts, monkeypatch):
     _, dag, config, _ = parts
     config.summary_model = "stub"
     stamps = [_ts(FRIDAY, 23), _ts(SATURDAY, 0), _ts(SATURDAY, 1)]
@@ -123,17 +136,17 @@ def test_02_midnight_headers_and_relative_date_refusal(parts, monkeypatch):
         if len(prompts) % 2:
             escalation._summary_call.error = RuntimeError("maximum context length exceeded")
             return None
-        return "Today we shipped."
+        return "2026-11-06: Earlier decision."
 
     monkeypatch.setattr(escalation, "_call_llm_for_summary", provider)
     for day, count in [(FRIDAY, 1), (SATURDAY, 2)]:
-        assert _build(parts, build_day, day, None) is None
-        assert "undated relative date" in _row(parts, "day", day)["error"]
+        assert _build(parts, build_day, day, None)["status"] == "ready"
         for prompt in prompts[-2:]:
             assert f"[Summary node {leaf}]\nUTC messages on this day: {day}T" in prompt
             assert f"({count}); whole UTC range: {FRIDAY}T23:00:00+00:00 to {SATURDAY}T01:00:00+00:00" in prompt
             assert "unless dated evidence places it on the target day" in prompt
             assert "Preserve dates already stated in the source exactly as stated" in prompt
+            assert "Write the date (YYYY-MM-DD) instead of 'today', 'now', or 'currently'." in prompt
     assert len(prompts) == 4
 
 
@@ -192,6 +205,43 @@ def test_05_changed_day_text_propagates_once(parts, monkeypatch):
     assert model.requests[-2] == f"[Day {MONDAY} (UTC)]\nA changed daily account."
     assert model.requests[-1] == f"[Week {MONDAY} (UTC)]\nUpdated aggregate account."
     assert len(model.requests) == 5
+
+
+def test_republishing_week_alone_withdraws_its_month(parts):
+    _, dag, _, _ = parts
+    _node(dag, "Historical leaf.", [_ts(MONDAY)])
+    _build(parts, build_day, MONDAY, Model())
+    _build(parts, build_week, MONDAY, Model("Original weekly account."))
+    assert _build(parts, build_month, MONTH, Model())["status"] == "ready"
+
+    _build(parts, build_week, MONDAY, Model("Rewritten weekly account."))
+    assert _row(parts, "day", MONDAY)["status"] == "ready"
+    assert _row(parts, "month", MONTH)["status"] == "stale"
+    model = Model()
+    assert _build(parts, build_month, MONTH, model)["status"] == "ready"
+    assert model.requests == [f"[Week {MONDAY} (UTC)]\nRewritten weekly account."]
+
+
+def test_old_form_and_missing_day_have_distinct_errors(parts):
+    _, dag, config, _ = parts
+    for day in (MONDAY, FRIDAY):
+        _node(dag, "Historical leaf.", [_ts(day)])
+    config.rollup_from_first_level = False
+    assert _build(parts, build_day, MONDAY, Model())["status"] == "ready"
+    config.rollup_from_first_level = True
+    model = Model()
+    assert _build(parts, build_week, MONDAY, model) is None
+    assert _row(parts, "week", MONDAY)["error"] == f"incomplete: old-form day {MONDAY}, rebuild it, day {FRIDAY}"
+    assert model.requests == []
+
+
+def test_operator_guide_explains_rebuild_withdrawal():
+    guide = (Path(__file__).resolve().parents[1] / "docs/operator-guide.md").read_text()
+    assert (
+        "With `LCM_ROLLUP_FROM_FIRST_LEVEL` enabled, rebuilding a day withdraws the old "
+        "rows of its week and month until all their days "
+        "can be built the new way."
+    ) in " ".join(guide.split())
 
 
 def test_06_month_waits_for_parked_and_old_days_then_uses_whole_weeks(parts):
@@ -273,6 +323,23 @@ def test_07_restore_rechecks_header_before_publication(parts, monkeypatch):
     assert _row(parts, "day", MONDAY)["status"] == "stale"
     assert "input changed during build" in _row(parts, "day", MONDAY)["error"]
     assert model.requests == []
+
+
+def test_changed_timestamp_before_restore_changes_fingerprint(parts):
+    store, dag, _, clock = parts
+    _node(dag, "Timestamped material.", [_ts(MONDAY)])
+    old = _build(parts, build_day, MONDAY, Model())
+    store.mark_stale_for_day(MONDAY, SCOPE)
+    clock.current += timedelta(hours=2)
+    with dag.connection:
+        dag.connection.execute("UPDATE messages SET timestamp = ?", (_ts(MONDAY, 17),))
+
+    model = Model("Account with updated dates.")
+    row = _build(parts, build_day, MONDAY, model, attempt_cutoff=clock.current.isoformat())
+    assert row["status"] == "ready"
+    assert row["source_fingerprint"] != old["source_fingerprint"]
+    assert row["summary"] == model.answer
+    assert len(model.requests) == 1 and f"{MONDAY}T17:00:00+00:00" in model.requests[0]
 
 
 def test_07_aggregate_rechecks_actual_child_text(parts):
@@ -399,6 +466,70 @@ def test_outside_scope_child_does_not_make_an_empty_day_ready(parts):
     assert _build(parts, build_day, SATURDAY, model) is None
     assert "unresolved day" in _row(parts, "day", SATURDAY)["error"]
     assert model.requests == []
+
+
+def test_reset_orphan_does_not_block_twelve_later_days(parts):
+    store, dag, _, _ = parts
+    old_days = [MONDAY + timedelta(days=n) for n in range(4)]
+    stamps = [_ts(day) for day in old_days]
+    old_leaves = [_node(dag, "Old material.", [stamp]) for stamp in stamps]
+    mid = _node(dag, "Old first merge.", stamps, depth=1, children=old_leaves)
+    orphan = _node(dag, "Orphaned second merge.", stamps, depth=2, children=[mid])
+    assert dag.delete_below_depth(SCOPE, 2) == 5
+
+    days = [MONDAY + timedelta(days=7 + n) for n in range(12)]
+    new_stamps = [_ts(day) for day in days]
+    leaves = [_node(dag, "Later material.", [stamp]) for stamp in new_stamps]
+    mids = [
+        _node(dag, "Later first merge.", new_stamps[i:i + 4], depth=1, children=leaves[i:i + 4])
+        for i in (0, 4, 8)
+    ]
+    later = _node(dag, "Later second merge.", new_stamps, depth=2, children=mids)
+    model = Model()
+    for day in days:
+        assert _build(parts, build_day, day, model)["status"] == "ready"
+    _node(dag, "New top merge.", stamps + new_stamps, depth=3, children=[orphan, later])
+    store.upsert_stale_many([("day", day.isoformat(), SCOPE) for day in days])
+    for day, leaf in zip(days, leaves):
+        row = _build(parts, build_day, day, model)
+        assert row is not None and row["status"] == "ready" and row["source_node_ids"] == [leaf]
+    for day in old_days:
+        assert _build(parts, build_day, day, model) is None
+        assert f"unresolved day {day}" in _row(parts, "day", day)["error"]
+    assert len(model.requests) == 24
+
+
+def test_outside_scope_child_does_not_block_an_intact_day(parts):
+    _, dag, _, _ = parts
+    outside = _node(dag, "Outside session text.", [_ts(MONDAY)], scope="other-generated-scope")
+    inside = _node(dag, "In-scope evidence.", [_ts(FRIDAY)])
+    _node(dag, "Cross-scope merged text.", [_ts(MONDAY), _ts(FRIDAY)], depth=1, children=[outside, inside])
+    model = Model()
+    assert _build(parts, build_day, MONDAY, model) is None
+    assert f"unresolved day {MONDAY}" in _row(parts, "day", MONDAY)["error"]
+    row = _build(parts, build_day, FRIDAY, model)
+    assert row is not None and row["status"] == "ready" and row["source_node_ids"] == [inside]
+    assert len(model.requests) == 1 and "Outside session text." not in model.requests[0]
+
+
+@pytest.mark.parametrize("earliest, latest", [(True, False), (False, True), (False, False)])
+def test_missing_messages_use_known_span_or_creation_time(parts, earliest, latest):
+    _, dag, _, _ = parts
+    broken = _node(dag, "Missing message.", [_ts(MONDAY)])
+    day = MONDAY if earliest or latest else FRIDAY
+    other_day = FRIDAY if day == MONDAY else MONDAY
+    intact = _node(dag, "Intact evidence.", [_ts(other_day)])
+    with dag.connection:
+        dag.connection.execute("DELETE FROM messages WHERE content = 'Missing message.'")
+        dag.connection.execute(
+            "UPDATE summary_nodes SET earliest_at = ?, latest_at = ?, created_at = ? WHERE node_id = ?",
+            (_ts(MONDAY) if earliest else None, _ts(MONDAY) if latest else None, _ts(FRIDAY), broken),
+        )
+    model = Model()
+    assert _build(parts, build_day, day, model) is None
+    assert f"unresolved day {day}" in _row(parts, "day", day)["error"]
+    row = _build(parts, build_day, other_day, model)
+    assert row is not None and row["source_node_ids"] == [intact]
 
 
 def test_mode_switches_do_not_trigger_endless_builds(parts, monkeypatch):

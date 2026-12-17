@@ -1210,6 +1210,8 @@ summary model, prompt, or instructions to unchanged sources across all three
 periods, use `rollups rebuild all` for the date. `rollups rebuild day` rebuilds
 the day, and the containing week and month can restore their published text
 when their sources are unchanged and their token counts fit the current ceilings.
+With `LCM_ROLLUP_FROM_FIRST_LEVEL` enabled, rebuilding a day withdraws the old
+rows of its week and month until all their days can be built the new way.
 The command can build open periods that fit within its immediate limit. Rollup builds use
 the summary circuit breaker, fallback routes, and timeout, with a separate
 rollup spend guard.
