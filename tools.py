@@ -386,9 +386,10 @@ def _parse_search_time_bounds(
     bounds = []
     for name in ("time_from", "time_to"):
         value = args.get(name)
-        if calendar.enabled and isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value.strip()):
-            compact = value.strip()
-            return None, None, None, f"{name} must use {compact[:4]}-{compact[4:6]}-{compact[6:]} for a date"
+        if calendar.enabled and isinstance(value, str):
+            value = value.strip()
+        if calendar.enabled and isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value):
+            return None, None, None, f"{name} must use {value[:4]}-{value[4:6]}-{value[6:]} for a date"
         if calendar.enabled and isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
             try:
                 day = date.fromisoformat(value)

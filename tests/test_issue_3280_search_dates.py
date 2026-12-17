@@ -2,12 +2,12 @@
 
 import json
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import tools
+from hermes_lcm import cloud_reader, mcp_reader, tools
 from tests.test_recall_time_bounds import (
     CURRENT,
     SCORE,
@@ -131,7 +131,6 @@ def test_mixed_and_one_sided(recall_engine, tool, lower, upper, start_z, end_z):
     ("20261125", "2026-11-25"),
     ("2011-12-30", "does not exist in Pacific/Apia"),
     ("2026-02-30", "2026-02-30"),
-    (" 2026-11-25 ", "must include a timezone offset or Z"),
 ])
 def test_local_invalid_dates(recall_engine, tool, name, value, message):
     engine = recall_engine
@@ -226,3 +225,51 @@ def test_both_schema_exposures(plugin, monkeypatch, enabled):
     finally:
         if ctx.engine is not None:
             ctx.engine.shutdown()
+
+
+@pytest.mark.parametrize("tool", [tools.lcm_grep, tools.lcm_recall])
+def test_spaces_around_a_date_do_not_matter(recall_engine, tool):
+    engine = recall_engine
+    engine._config.local_days = True
+    engine._config.summary_time_zone = BANGKOK
+    plain = json.loads(_call(tool, engine, time_from=DAY, time_to=DAY))
+    assert "error" not in plain
+    assert json.loads(_call(tool, engine, time_from=f" {DAY} ", time_to=f"{DAY}\n")) == plain
+
+
+def test_a_routed_recall_keeps_the_zone(recall_engine, monkeypatch):
+    engine = recall_engine
+    engine._config.embeddings_enabled = False
+    engine._config.local_days = True
+    engine._config.summary_time_zone = BANGKOK
+    _message(engine, monkeypatch, CURRENT, "kiln calibration",
+             datetime(2026, 11, 25, 3, tzinfo=timezone.utc).timestamp())
+
+    def ask(raw):
+        request = json.loads(raw)
+        result = json.loads(tools.lcm_recall(request["params"]["arguments"], engine=engine))
+        future = cloud_reader.Future()
+        future.set_result(cloud_reader.Merger.answer(request, result))
+        return future
+
+    prefix = "a" * 32
+    merger = cloud_reader.Merger.__new__(cloud_reader.Merger)
+    merger.own, merger.enabled_tools, merger.database = "b" * 32, {"lcm_recall"}, engine._store.db_path
+    merger.replicas = {prefix: SimpleNamespace(
+        prefix=prefix, child=SimpleNamespace(ask=ask), status="ok", generation=1)}
+    monkeypatch.setattr(merger, "refresh", lambda _digest: None)
+    body, _ = cloud_reader.tool_body(merger.handle(cloud_reader.tool_request("lcm_recall", {
+        "query": "kiln", "session_id": f"{prefix}:{CURRENT}", "time_from": DAY, "time_to": DAY})))
+    assert body["hits"] and body["time_zone"] == BANGKOK
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_the_standalone_reader_names_plain_dates_only_with_local_days(enabled):
+    config = SimpleNamespace(local_days=enabled, summary_time_zone=BANGKOK)
+    tools_by_name = {tool["name"]: tool for tool in mcp_reader.tool_definitions(set(), config)}
+    for name in ("lcm_grep", "lcm_recall"):
+        for bound in ("time_from", "time_to"):
+            text = tools_by_name[name]["inputSchema"]["properties"][bound]["description"]
+            assert ("YYYY-MM-DD" in text and BANGKOK in text) is enabled
+    if not enabled:
+        assert mcp_reader.tool_definitions(set(), config) == mcp_reader.tool_definitions(set())
