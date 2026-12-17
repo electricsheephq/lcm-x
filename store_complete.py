@@ -112,6 +112,8 @@ class StoreCompleteMixin:
             for source, start, stop in carry if stop > frontier and (end is None or start < end)
         ]
         conn = self._store.connection
+        # A store reader without an engine uses head_copy's connection-backed verifier.
+        load_coverage = getattr(self, "_load_legacy_coverage_line", None)
         provisional_owners = provisional_publication_owners(conn, self._conversation_id, self._session_id)
         budget = getattr(getattr(self, "_thread_context", None), "foreground_budget", None)
         if budget is not None:
@@ -129,7 +131,9 @@ class StoreCompleteMixin:
                     if provisional:
                         batch = sorted(batch + [self._store._row_to_dict(row) for row in provisional],
                                        key=lambda row: row["store_id"])[:limit]
-                visible = [row for row in batch if not is_known_head_copy(self._store.connection, row)]
+                visible = [row for row in batch if not is_known_head_copy(
+                    conn, row, load_coverage=load_coverage,
+                )]
                 page.extend(visible)
                 covered = self._store_complete_node_covered([int(row["store_id"]) for row in batch])
                 if len(batch) < limit or any(

@@ -85,7 +85,7 @@ from .reconcile import (
 from .sanitize import _clean_active_assistant_message, _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
 from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _short_summary_part_text, _summary_part_text
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, summary_part_renderings
 from .summary_stamps import (
     DateAudit,
     SenderOrigins,
@@ -4530,12 +4530,14 @@ class CompactionMixin:
                     or entry.kind not in {"summary", "objective"}):
                 return False
             spans.append(separator + entry.generated_span + separator)
+        load_coverage = getattr(self, "_load_legacy_coverage_line", None)
+        if load_coverage is not None and not any("\nCovers: " in span for span in spans):
+            load_coverage = None
         for node in self._summary_frontier_nodes():
-            part = _summary_part_text(node)
-            if any(separator + part + separator in span for span in spans):
-                continue
-            short = _short_summary_part_text(node)
-            if short is None or not any(separator + short + separator in span for span in spans):
+            if load_coverage is not None:
+                node = load_coverage(node)
+            if not any(separator + part + separator in span
+                       for part in summary_part_renderings(node) for span in spans):
                 return False
         return True
 
