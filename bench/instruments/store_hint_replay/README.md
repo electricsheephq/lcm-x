@@ -82,3 +82,7 @@ the input, one additional full SQLite copy, and small result files. Draw and run
 each scan the input. Run also copies the database and evaluates the sensitivity
 readings. On a generated snapshot, allow up to a few minutes for the copy and replay, depending on size, matches and disk load. New output directories
 and file creation are exclusive, so retries use a fresh directory.
+
+If `run` stops with "word index is incomplete or inconsistent", rebuild the index on your own
+copy of the snapshot, never on a live store: `INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`.
+Close the copy, then start again with `draw` and a fresh output directory.
