@@ -290,6 +290,8 @@ def test_main_tool_behavior(report):
             assert local["outcome"] == "NOT_EXPRESSIBLE"
             # With local days, lcm_recent never returns another day's event.
             assert arms["S"]["outcome"] != "wrong" and not arms["S"]["raw"]["extra"], cell
+            # A day with items returns at least one item of that day.
+            assert not arms["S"]["raw"]["gold"] or arms["S"]["raw"]["returned"], cell
         else:
             assert arms["S"]["outcome"] == "NOT_BUILT"
         if cell["tool"] == "lcm_recent":
