@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -978,6 +979,66 @@ def test_full_candidate_window_and_quiet_pass(parts, monkeypatch):
     assert quiet_calls == 0 and membership_reads == 0
 
 
+@pytest.mark.parametrize("size_refusal", [False, True], ids=["copied-input", "size-refusal"])
+def test_alternating_build_policies_are_bounded(parts, monkeypatch, size_refusal):
+    _, dag, config, clock = parts
+    config.summary_model = "generated-model-a"
+    other = deepcopy(config)
+    other.summary_model = "generated-model-b"
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    calls = []
+    if size_refusal:
+        def refuse(prompt, *args, **kwargs):
+            calls.append(prompt)
+            return SummaryAttempt(
+                None, RuntimeError("maximum context length exceeded"), {}, "", SummaryTiming(0.0, None, False),
+            )
+
+        monkeypatch.setattr(escalation, "_invoke_summary_attempt", refuse)
+    else:
+        model = Model(lambda text, _: (text, 1))
+        calls = model.requests
+        monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+
+    started = clock.current
+    attempts = []
+    for step in range(2 * 24 * 6):
+        clock.current = started + timedelta(minutes=10 * step)
+        run_rollup_maintenance(dag, (config, other)[step % 2], SCOPE)
+        if _row(parts, "day", MONDAY)["built_at"] == clock.current.isoformat():
+            attempts.append(clock.current)
+
+    header = "rollup-wait " if size_refusal else "rollup-retry "
+    assert _row(parts, "day", MONDAY)["error"].startswith(header)
+    assert len(calls) == len(attempts) * (2 if size_refusal else 1)
+    counts = f"{header.strip()}: {len(attempts)} attempts, {len(calls)} calls"
+    print(counts)
+    assert 1 < len(attempts) <= 48, counts
+    assert all(b - a >= timedelta(hours=1) for a, b in zip(attempts, attempts[1:])), counts
+
+
+@pytest.mark.parametrize("elapsed_minutes", [10, 70])
+def test_model_change_is_due_after_an_hour(parts, monkeypatch, elapsed_minutes):
+    _, dag, config, clock = parts
+    config.summary_model = "old-model"
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    model = Model(lambda text, _: (text, 1))
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 1
+    clock.current += timedelta(hours=1)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 1
+
+    last_attempt = clock.current
+    clock.current += timedelta(minutes=elapsed_minutes)
+    config.summary_model = "new-model"
+    if elapsed_minutes < 60:
+        assert run_rollup_maintenance(dag, config, SCOPE) == 0
+        clock.current = last_attempt + timedelta(hours=1)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 1
+    assert _row(parts, "day", MONDAY)["error"].startswith("rollup-retry 1 ")
+    assert len(model.requests) == 3
+
+
 @pytest.mark.parametrize(("setting", "value"), [
     ("summary_model", "new-model"),
     ("summary_fallback_models", ["new-fallback"]),
@@ -991,7 +1052,7 @@ def test_changed_build_policy_resets_retry(parts, monkeypatch, setting, value):
     assert run_rollup_maintenance(dag, config, SCOPE) == 1
     clock.current += timedelta(hours=1)
     assert run_rollup_maintenance(dag, config, SCOPE) == 1
-    clock.current += timedelta(minutes=10)
+    clock.current += timedelta(hours=1)
     setattr(config, setting, value)
     assert run_rollup_maintenance(dag, config, SCOPE) == 1
     assert _row(parts, "day", MONDAY)["error"].startswith("rollup-retry 1 ")

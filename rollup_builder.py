@@ -1248,6 +1248,7 @@ def _day_due(connection, scope: str, end: datetime, now: datetime) -> bool:
 
 def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, within_budget, build_count):
     policy = _rollup_retry_policy(config)
+    cutoff = (now - _ATTEMPT_COOLDOWN).isoformat()
     for retry in (False, True):
         fresh_builds = build_count()
         for kind in ("day", "week", "month"):
@@ -1258,24 +1259,26 @@ def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, 
                 lower, upper = coverage
             while within_budget():
                 rows = dag.connection.execute(
-                    """SELECT period_start, error FROM lcm_rollups
+                    """SELECT period_start, error, COALESCE(built_at, '') FROM lcm_rollups
                        WHERE scope=? AND period_kind=? AND period_start>=? AND period_start<?
                          AND status IN ('stale', 'failed')
-                         AND COALESCE(error, '') NOT LIKE 'rollup-wait ' || generation || ' ' || ? || char(10) || '%'
+                         AND (COALESCE(error, '') NOT LIKE 'rollup-wait ' || generation || ' %'
+                              OR (COALESCE(built_at, '') <= ? AND COALESCE(error, '') NOT LIKE
+                                  'rollup-wait ' || generation || ' ' || ? || char(10) || '%'))
                          AND (COALESCE(error, '') GLOB 'rollup-retry *') = ?
                        ORDER BY period_start DESC LIMIT ?""",
-                    (scope, kind, lower, upper, policy, retry, window),
+                    (scope, kind, lower, upper, cutoff, policy, retry, window),
                 ).fetchall()
                 if not rows:
                     break
-                for start, error in rows:
+                for start, error, built_at in rows:
                     if not within_budget():
                         return
-                    if retry and error.partition("\n")[0].endswith(f"|{policy}") and _first_retry_waits(
+                    if retry and (built_at > cutoff or error.partition("\n")[0].endswith(f"|{policy}")) and _first_retry_waits(
                         dag, kind, start, scope, cap, error, now,
                     ):
                         continue
-                    yield kind, start, False
+                    yield kind, start, False, built_at
                     # In a mixed pass, limit retries that actually used a model slot.
                     if retry and fresh_builds and build_count() > fresh_builds:
                         return
@@ -1450,7 +1453,6 @@ def run_rollup_maintenance(
         if first:
             rows = _first_candidates(dag, config, scope, now, cap, candidates_per_query,
                                      turn_key is not None, coverage, within_budget, lambda: builds_started)
-            attempt_cutoff = now.isoformat()
         elif turn_key is None:
             rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
         else:
@@ -1511,7 +1513,7 @@ def run_rollup_maintenance(
                 except Exception:
                     pass
 
-        for kind, start, catchup in rows:
+        for kind, start, catchup, *observed_attempt in rows:
             # A post-compaction pass can be the only pass covering a new leaf.
             follow_up_needed = first or kind == "day" or bool(catchup_remaining)
             if builds_started >= limit:
@@ -1556,7 +1558,7 @@ def run_rollup_maintenance(
                 summarizer=summarize,
                 circuit_breaker=circuit_breaker,
                 spend_guard=build_guard,
-                attempt_cutoff=attempt_cutoff,
+                attempt_cutoff=observed_attempt[0] if observed_attempt else attempt_cutoff,
                 catchup=catchup,
             )
             # Restores advance catch-up without using a summarization slot.

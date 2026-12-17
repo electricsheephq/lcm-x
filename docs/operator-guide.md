@@ -1217,8 +1217,10 @@ messages have no first-level summary yet gets no rollup. Its week is built
 without it, as before, and is rebuilt when a summary for that day arrives.
 In this mode, maintenance tries fresh periods before retries. While inputs and
 build settings stay unchanged, the retry wait grows to 1, 2, 4, 8, 16, then 24
-hours. Some periods wait until their sources or build settings change. An
-operator rebuild resets the wait for the periods it requests.
+hours. Some periods wait until their sources or build settings change.
+After a change of build settings, maintenance retries a failed period on the
+next pass at least an hour after its last attempt started.
+An operator rebuild resets the wait for the periods it requests.
 The command can build open periods that fit within its immediate limit. Rollup builds use
 the summary circuit breaker, fallback routes, and timeout, with a separate
 rollup spend guard.
