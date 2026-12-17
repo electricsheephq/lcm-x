@@ -4,10 +4,11 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import summary_prefix, summary_stamps
+from hermes_lcm import engine as engine_module, summary_prefix, summary_stamps
 from hermes_lcm.claude_code_store import FORGOTTEN_PREFIX, OWNER_KEY, ensure_capture_events
 from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.dag import SummaryNode
@@ -21,6 +22,21 @@ from tests.test_issue_581_582_store_complete_survival import _engine, _frontier,
 SYSTEM = {"role": "system", "content": "Synthetic system prompt."}
 BODY = "Earlier turns.\nExpand for details about: turns"
 EPOCH = 1795503900  # 2026-11-24 07:05 UTC
+
+
+@pytest.fixture(autouse=True)
+def _frozen_lookup_clock(monkeypatch):
+    """The 100 ms lookup ceiling must not decide these tests on a loaded machine."""
+    derive = engine_module.LCMEngine._derive_legacy_coverage_line
+    frozen = SimpleNamespace(**{**vars(time), "monotonic": lambda: 0.0})
+
+    def derive_with_frozen_clock(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(engine_module, "time", frozen)
+            patch.setattr(summary_stamps, "time", frozen)
+            return derive(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module.LCMEngine, "_derive_legacy_coverage_line", derive_with_frozen_clock)
 
 
 @contextmanager
