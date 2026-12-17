@@ -673,7 +673,7 @@ def build_day(
             local_days=store.calendar.enabled,
         )
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
-        if not published and (publication or store.calendar.enabled):
+        if not published and (publication or store.calendar.enabled or store.noted):
             return None
         if published and not publication:
             # A (re)built daily makes any already-published week/month that
@@ -1137,7 +1137,7 @@ def _build_aggregate(
         content_days = _days_with_content(dag, scope, start, end, calendar=store.calendar, **read_options)
         if _defer_for_pending_days(store, token, scope, content_days, _daily_statuses(store, start, end, scope)):
             return None
-        if not store.mark_ready(token, summary, token_count, source_ids, fingerprint) and store.calendar.enabled:
+        if not store.mark_ready(token, summary, token_count, source_ids, fingerprint) and (store.calendar.enabled or store.noted):
             return None
         return store.get_rollup(period_kind, start.isoformat(), scope, **page)
     except RollupContextLengthRefused:
@@ -1440,7 +1440,7 @@ def run_rollup_maintenance(
             def day_candidate(day):
                 try:
                     return _read_first(dag, lambda conn: _first_day_sources(conn, scope, day, cap, calendar=calendar)) != []
-                except OverflowError:  # Give the bounded builder a row to record the failure.
+                except (OverflowError, ValueError):  # Give the bounded builder a row to record the failure.
                     return True
             options["day_candidate"] = day_candidate
         _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options)

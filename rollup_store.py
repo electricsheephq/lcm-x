@@ -219,7 +219,7 @@ class RollupStore:
         try:
             previous.zone
         except (KeyError, ValueError):
-            previous = None  # A zone this machine does not know: seed the old date and its neighbours.
+            previous = None  # A zone this machine does not know: seed the old date and two on either side.
         owners = ", access_scope" if stamped else ""
         insert = ("INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status"
                   f"{owners}) VALUES (?, ?, ?, 'stale'{', ?' if stamped else ''})")
@@ -229,7 +229,7 @@ class RollupStore:
             f"SELECT period_start, scope{owners} FROM lcm_rollups WHERE period_kind='day'"
         ).fetchall():
             try:
-                old, day = date.fromisoformat(key), timedelta(days=1)
+                old, day = date.fromisoformat(key), timedelta(days=2)
                 start, end = previous.bounds("day", old) if previous else (
                     self.calendar.bounds("day", old - day)[0], self.calendar.bounds("day", old + day)[1])
             except (ValueError, OverflowError):

@@ -157,7 +157,8 @@ Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
 `month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
 interval). Calendar periods use UTC. With `LCM_LOCAL_DAYS` on they use the days of
 `LCM_SUMMARY_TIME_ZONE`, and the response names that zone in `time_zone`; `window` stays in UTC. While
-the rollups are rebuilt for a new zone, the reader answers from summaries with the reason `time_zone`.
+the rollups are rebuilt for a new zone, the reader answers from summaries: first with the reason
+`time_zone`, then with the usual ones, such as `stale`, until each period is ready.
 
 Composed responses are newest first. A newly composed section's `source` is `rollup` for a
 ready closed period or `summaries` for summary evidence. The open day and rolling

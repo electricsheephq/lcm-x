@@ -345,7 +345,7 @@ def test_zone_changes_never_serve_another_zones_text(h, first_level):
     # A to B: nothing is served until the store is moved, and the old build cannot publish.
     h.local(BKK)
     _check(h, BKK, served=False)
-    assert "time_zone" in json.dumps(h.recent("date:2026-06-01"))
+    assert h.recent("date:2026-06-01")["fallback_reason"] == "time_zone"
     assert h.seeds and all(seed for seed in h.seeds)
     h.run()
     assert stored_rollup_zone(h.store.connection) == BKK
@@ -794,7 +794,7 @@ def _settled_in(h, zone, first_level=False):
 
 
 def _other(h, zone):
-    config = LCMConfig(**{**h.config.__dict__, "summary_time_zone": zone})
+    config = LCMConfig(**{**h.config.__dict__, "summary_time_zone": zone, "local_days": True})
     return config, RollupStore(h.path, RollupCalendar.from_config(config))
 
 
@@ -1002,8 +1002,8 @@ def test_a_follow_up_never_moves_the_zone_back_in_a_nested_drain(h):
     tokyo.close()
 
 
-def _operator_while_tokyo_publishes(h, tokens, then_back=False):
-    _settled_in(h, BKK)
+def _operator_while_tokyo_publishes(h, tokens, then_back=False, zone=BKK):
+    _settled_in(h, zone)
     config, tokyo = _other(h, TYO)
     model = h.model
 
@@ -1051,5 +1051,59 @@ def test_an_unknown_previous_zone_rebuilds_a_lone_events_new_day(h, first_level)
         h.store.connection.execute(
             "INSERT OR REPLACE INTO metadata(key, value) VALUES ('rollup_time_zone', 'America/Not_Here')")
     h.local(BKK)
+    h.settle()
+    assert {("day", "2026-06-01"), ("week", "2026-06-01"), ("month", "2026-06-01")} <= _ready(h)
+
+
+# Fourth round.
+
+@pytest.mark.parametrize("period", ["date:0001-01-01", "week:0001-W01", "month:0001-01", "2d"])
+def test_a_period_before_the_supported_range_is_an_error_answer(h, period):
+    h.local(TYO)
+    if period == "2d":
+        h.clock.current = datetime(1, 1, 1, 20, tzinfo=timezone.utc)
+    response = h.recent(period)
+    assert "error" in response, response
+
+
+def test_a_utc_rebuild_never_reports_a_local_day_ready(h):
+    text = _operator_while_tokyo_publishes(h, ["day", "2026-05-26"], zone=None)
+    assert "day 2026-05-26: ready" not in text, text
+
+
+@pytest.mark.parametrize("kind, key", [("day", "2026-05-26"), ("week", "2026-05-25")])
+def test_a_rejected_publication_returns_no_row_on_a_noted_store_with_the_switch_off(h, kind, key):
+    _settled_in(h, BKK)
+    h.local(None)
+    h.settle()
+    config, tokyo = _other(h, TYO)
+    model = h.model
+
+    def tokyo_publishes(text, **kwargs):
+        rollup_builder.summarize_with_escalation = model
+        tokyo.reconcile_calendar()
+        for n in range(7):
+            build_day(tokyo, h.dag, config, SCOPE, date(2026, 5, 25) + timedelta(days=n))
+        build_week(tokyo, h.dag, config, SCOPE, "2026-05-25")
+        return model(text, **kwargs)
+
+    local = RollupStore(h.path)
+    local.upsert_stale_many([(kind, key, SCOPE)])
+    h.patch.setattr(rollup_builder, "summarize_with_escalation", tokyo_publishes)
+    assert {"day": build_day, "week": build_week}[kind](local, h.dag, h.config, SCOPE, key) is None
+    local.close()
+    tokyo.close()
+
+
+def test_an_unknown_previous_zone_two_dates_away_rebuilds_the_day(h):
+    # 10:30 UTC on 31 May is Saturday 30 May in Pago Pago and Monday 1 June in Kiritimati:
+    # two dates on, in a week and a month the dates beside 30 May do not reach.
+    h.leaf(datetime(2026, 5, 31, 10, 30, tzinfo=timezone.utc).timestamp(), "Lone entry.")
+    h.clock.current = datetime(2026, 7, 5, tzinfo=timezone.utc)
+    h.local("Pacific/Pago_Pago")
+    h.settle()
+    with h.store.connection:
+        h.store.connection.execute("UPDATE metadata SET value='America/Not_Here' WHERE key='rollup_time_zone'")
+    h.local("Pacific/Kiritimati")
     h.settle()
     assert {("day", "2026-06-01"), ("week", "2026-06-01"), ("month", "2026-06-01")} <= _ready(h)

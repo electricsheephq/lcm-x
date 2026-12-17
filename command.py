@@ -2123,13 +2123,16 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "week": rollup_builder.build_week,
             "month": rollup_builder.build_month,
         }
+        def readback(period_kind, period_key):
+            # Read the row with the zone note: a row of another zone is never reported ready.
+            with store._write_lock, _sqlite_savepoint(store.connection):
+                return (store.get_rollup(period_kind, period_key, scope),
+                        (stored_rollup_zone(store.connection) or "UTC") != calendar.name)
+
         for index, (period_kind, period_start) in enumerate(targets):
             period_key = period_start.isoformat()
             if index >= limit:
-                # Read the row with the zone note: a row of another zone is never reported ready.
-                with store._write_lock, _sqlite_savepoint(store.connection):
-                    row = store.get_rollup(period_kind, period_key, scope)
-                    moved = (stored_rollup_zone(store.connection) or "UTC") != calendar.name
+                row, moved = readback(period_kind, period_key)
                 status = "time_zone" if moved else str(row["status"]) if row else "missing"
                 outcomes.append(
                     _RollupRebuildResult(
@@ -2150,10 +2153,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
             )
-            row = store.get_rollup(period_kind, period_key, scope)
+            row, moved = readback(period_kind, period_key)
             outcome, detail = _classify_rollup_build_outcome(result, row)
-            if calendar.enabled and result is None and outcome is _RollupBuildOutcome.READY:
-                outcome = _RollupBuildOutcome.SUPERSEDED  # Ready is only a build of one's own that published.
+            # Ready is only a build of one's own that published, in the zone the store has.
+            if moved or ((calendar.enabled or store.noted) and result is None and outcome is _RollupBuildOutcome.READY):
+                outcome, detail = _RollupBuildOutcome.SUPERSEDED, "time_zone" if moved else None
             outcomes.append(
                 _RollupRebuildResult(
                     period_kind,

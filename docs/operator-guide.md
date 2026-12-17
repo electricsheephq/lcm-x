@@ -834,7 +834,10 @@ By default every day of the rollups and of `lcm_recent` runs from midnight to mi
 `LCM_LOCAL_DAYS=true` to use the days of `LCM_SUMMARY_TIME_ZONE` instead. Weeks start on the local
 Monday and months on the local first. `today` and `yesterday` follow the zone, the response of
 `lcm_recent` names it in `time_zone`, and its `window` stays in exact UTC instants. A day can last 23
-or 25 hours when the clocks change, and a date the zone skipped is an empty day for `lcm_recent`.
+or 25 hours when the clocks change, and a date the zone skipped is an empty day for `lcm_recent`. In a
+zone whose clocks went back over midnight, so that one date came in two pieces (Newfoundland until
+2011), up to an hour of the day before is counted to that date.
+
 With the setting on, `lcm_grep` and `lcm_recall` accept plain `YYYY-MM-DD` dates as search bounds.
 Use the same date for `time_from` and `time_to` to search the whole local day. The response names
 the zone in `time_zone`. Search rejects dates the zone skipped and compact date strings such as
@@ -843,9 +846,11 @@ the zone in `time_zone`. Search rejects dates the zone skipped and compact date 
 The store notes the zone its rollups were built for. When the zone or the setting changes, the next
 maintenance pass marks every rollup stale, adds the days, weeks and months the content now falls in,
 and logs one warning that names the old and the new zone. Until a period is rebuilt, `lcm_recent`
-answers from summaries with the reason `time_zone`. The rebuild costs about one model call for each
-period with content and follows the usual build limits; periods without content are removed without
-a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
+answers from summaries. Before that first pass the reason is `time_zone`. After it, a period that still
+waits shows the usual reasons, such as `stale` or `rollups_unavailable`, so a missing `time_zone`
+reason does not mean that the rebuild is done; `/lcm rollups` counts what is left. The rebuild costs
+about one model call for each period with content and follows the usual build limits; periods without
+content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
 `/lcm rollups rebuild` then takes a local date and prints the zone.
 
 One store has one zone. Two processes with different zones on the same store move it back and forth,

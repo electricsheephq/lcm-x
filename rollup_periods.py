@@ -315,8 +315,11 @@ class RollupCalendar:
 
     def bounds(self, kind: str, anchor: date) -> tuple[datetime, datetime]:
         """The UTC instants that start the period and the next one."""
-        start, end = period_bounds(kind, anchor, self.zone)
-        return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        try:
+            start, end = period_bounds(kind, anchor, self.zone)
+            return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        except OverflowError as exc:  # A local midnight of year 1 or 9999 can lie outside the UTC range.
+            raise ValueError("period is outside the supported date range") from exc
 
     def day(self, instant: datetime | float) -> date:
         """The date of an instant in this zone."""
