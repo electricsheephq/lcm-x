@@ -731,6 +731,7 @@ Useful environment variables:
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
+| `LCM_ROLLUP_FROM_FIRST_LEVEL` | `false` | Build UTC day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one UTC date. |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's UTC date. Zero or negative removes the limit. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
@@ -1209,6 +1210,17 @@ summary model, prompt, or instructions to unchanged sources across all three
 periods, use `rollups rebuild all` for the date. `rollups rebuild day` rebuilds
 the day, and the containing week and month can restore their published text
 when their sources are unchanged and their token counts fit the current ceilings.
+With `LCM_ROLLUP_FROM_FIRST_LEVEL` enabled, rebuilding a day withdraws the old
+rows of its week and month until all their days can be built the new way.
+Rebuilding a whole week also withdraws its first-level month. A day whose
+messages have no first-level summary yet gets no rollup. Its week is built
+without it, as before, and is rebuilt when a summary for that day arrives.
+In this mode, maintenance tries fresh periods before retries. While inputs and
+build settings stay unchanged, the retry wait grows to 1, 2, 4, 8, 16, then 24
+hours. Some periods wait until their sources or build settings change.
+After a change of build settings, maintenance retries a failed period on the
+next pass at least an hour after its last attempt started.
+An operator rebuild resets the wait for the periods it requests.
 The command can build open periods that fit within its immediate limit. Rollup builds use
 the summary circuit breaker, fallback routes, and timeout, with a separate
 rollup spend guard.

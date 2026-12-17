@@ -504,6 +504,7 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `bool` | `false` | — | — |
 | `LCM_RECALL_EXACT_RERUN_ENABLED` | `bool` | `false` | — | — |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `bool` | `true` | — | — |
+| `LCM_ROLLUP_FROM_FIRST_LEVEL` | `bool` | `false` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 If Ollama listens only on IPv6, override the default `http://127.0.0.1:11434` with `LCM_OLLAMA_BASE_URL=http://[::1]:11434` or use `http://localhost:11434` as its value.

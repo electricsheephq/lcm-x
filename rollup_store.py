@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple, Optional, Sequence
@@ -41,6 +42,28 @@ CATCHUP_FINGERPRINT_PREFIX = "catchup:"
 CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
 
 
+def read_rollup_retry(error):
+    header = (error or "").partition("\n")[0]
+    return header.split()[1:] if header.startswith("rollup-retry ") else ("0", "", "")
+
+
+@dataclass
+class _RetryState:
+    policy: str
+    previous_error: str | None
+    fingerprint: str = ""
+    automatic: bool = True
+
+    def encode(self, reason, generation, *, failed=False):
+        if not (failed or self.fingerprint):
+            return f"rollup-wait {generation} {self.policy}\n{reason}" if self.automatic else reason
+        count, _, previous = read_rollup_retry(self.previous_error)
+        fingerprint = f"{self.fingerprint or '-'}|{self.policy}"
+        count = min(int(count) + 1, 6) if previous == fingerprint else 1
+        due = datetime.now(timezone.utc) + timedelta(hours=min(2 ** (count - 1), 24))
+        return f"rollup-retry {count} {due.isoformat()} {fingerprint}\n{reason}; next attempt {due.isoformat()}"
+
+
 class RollupBuildToken(NamedTuple):
     """A build lease returned by :meth:`RollupStore.upsert_building`.
 
@@ -56,6 +79,7 @@ class RollupBuildToken(NamedTuple):
     summary: str | None = None
     token_count: int | None = None
     source_fingerprint: str | None = None
+    retry: _RetryState | None = None
 
 
 class RollupStore:
@@ -66,6 +90,7 @@ class RollupStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
+        self.published_parents: set[tuple[str, str]] = set()
         self._init_db()
 
     def _init_db(self) -> None:
@@ -202,6 +227,7 @@ class RollupStore:
         self, period_kind: str, period_start: str, scope: str, *,
         attempt_cutoff: str | None = None,
         catchup: bool = False,
+        retry_policy: str = "",
     ) -> RollupBuildToken | None:
         """Claim a build lease, returning the row id and its NEW generation.
 
@@ -226,6 +252,10 @@ class RollupStore:
         content as ``ready`` (maintainer #387 A2).
         """
         with self._write_transaction():
+            previous = self._conn.execute(
+                "SELECT error FROM lcm_rollups WHERE period_kind=? AND period_start=? AND scope=?",
+                (period_kind, period_start, scope),
+            ).fetchone() if retry_policy and attempt_cutoff is not None else None
             claim = self._conn.execute(
                 """
                 INSERT INTO lcm_rollups(
@@ -281,6 +311,8 @@ class RollupStore:
         return RollupBuildToken(
             rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
             row["summary"], row["token_count"], digest or None,
+            _RetryState(retry_policy, previous[0] if previous else None, automatic=attempt_cutoff is not None)
+            if retry_policy else None,
         )
 
     def mark_ready(
@@ -290,6 +322,9 @@ class RollupStore:
         token_count: int,
         source_node_ids: Sequence[int],
         fingerprint: str,
+        *,
+        validate=None,
+        parents: Sequence[tuple[str, str]] = (),
     ) -> bool:
         """Publish a completed build iff it was not superseded.
 
@@ -372,6 +407,10 @@ class RollupStore:
                 )
                 return False
 
+            if validate is not None and not validate(self._conn):
+                self.defer_incomplete(token, "incomplete: input changed during build")
+                return False
+
             # A first build has no prior lcm_rollup_sources lineage for deletion
             # invalidation to find. Validate the proposed source snapshot in the
             # publication transaction itself so a deleted source can never be
@@ -451,10 +490,24 @@ class RollupStore:
                 "INSERT INTO lcm_rollup_sources(rollup_id, node_id) VALUES(?, ?)",
                 ((int(token.rollup_id), node_id) for node_id in unique_source_ids),
             )
+            if parents:
+                self._conn.executemany(
+                    """
+                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
+                    VALUES (?, ?, ?, 'stale')
+                    ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
+                        status='stale', generation=lcm_rollups.generation + 1,
+                        lease_expires_at=NULL, lease_nonce=''
+                    """,
+                    ((kind, start, owned["scope"]) for kind, start in parents),
+                )
+                self.published_parents.update(parents)
         return True
 
     def mark_failed(self, token: RollupBuildToken, error: str) -> bool:
         """Record a build failure only while the caller owns the build lease."""
+        if token.retry:
+            error = token.retry.encode(error, token.generation, failed=True)
         with self._write_transaction():
             now = self._now()
             cur = self._conn.execute(
@@ -557,7 +610,7 @@ class RollupStore:
         return expanded
 
     def upsert_stale_many(
-        self, targets: Sequence[tuple[str, str, str]]
+        self, targets: Sequence[tuple[str, str, str]], *, reset_retry: bool = False,
     ) -> int:
         """Durably seed several ``stale`` rows in ONE transaction (all-or-nothing).
 
@@ -589,13 +642,24 @@ class RollupStore:
                         generation = lcm_rollups.generation + 1,
                         source_fingerprint = CASE WHEN ? THEN NULL
                             ELSE lcm_rollups.source_fingerprint END,
+                        error = CASE WHEN ? THEN NULL ELSE lcm_rollups.error END,
                         lease_expires_at = NULL,
                         lease_nonce = ''
                     WHERE lcm_rollups.status != 'building'
                     """,
-                    (period_kind, period_start, scope, (period_kind, period_start, scope) in requested),
+                    (period_kind, period_start, scope, (period_kind, period_start, scope) in requested,
+                     reset_retry and (period_kind, period_start, scope) in requested),
                 )
                 affected += int(cur.rowcount or 0)
+                if reset_retry and cur.rowcount and period_kind == "week":
+                    self._conn.execute(
+                        """UPDATE lcm_rollups SET status='stale', generation=generation + 1,
+                               lease_expires_at=NULL, lease_nonce=''
+                           WHERE period_kind='month' AND period_start=date(?, 'start of month') AND scope=?
+                             AND period_start=date(?, '+6 days', 'start of month')
+                             AND (source_fingerprint GLOB 'first:*' OR source_fingerprint GLOB 'catchup:first:*')""",
+                        (period_start, scope, period_start),
+                    )
         return affected
 
     def seed_missing(self, targets: Sequence[tuple[str, str, str]]) -> None:
@@ -611,7 +675,7 @@ class RollupStore:
                     targets,
                 )
 
-    def defer_incomplete(self, token: RollupBuildToken, reason: str) -> bool:
+    def defer_incomplete(self, token: RollupBuildToken, reason: str, *, wait_for_change: bool = True) -> bool:
         """Release a claimed aggregate build back to ``stale`` with a reason.
 
         Called when a claimed aggregate cannot be published because a constituent
@@ -622,6 +686,8 @@ class RollupStore:
         unchanged (a deferral is not an input change). Returns ``True`` when the
         owned ``building`` row was released, ``False`` when superseded.
         """
+        if token.retry and wait_for_change:
+            reason = token.retry.encode(reason, token.generation)
         with self._write_transaction():
             cur = self._conn.execute(
                 """
@@ -640,6 +706,9 @@ class RollupStore:
 
     def park_refused(self, token: RollupBuildToken, reason: str, park_key: str) -> bool:
         """Release an owned build and remember the input its model chain refused."""
+        if token.retry:
+            token.retry.fingerprint = ""
+            reason = token.retry.encode(reason, token.generation)
         with self._write_transaction():
             cur = self._conn.execute(
                 """

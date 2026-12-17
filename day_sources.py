@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from heapq import heappush, heappushpop
 from typing import Sequence
 
@@ -84,24 +85,28 @@ def _node(row: Sequence) -> DayNode:
     return DayNode(int(row[0]), str(row[1]), str(row[2] or ""), row[3], row[4], row[5], sources)
 
 
-def _candidate_rows(conn, session, start, end, limit):
+def _candidate_rows(conn, session, start, end, limit, *, columns=_COLUMNS, first_level=False):
+    earliest = "COALESCE(earliest_at, created_at)"
+    # Keep the legacy candidates and include the known endpoint when only one is stored.
+    first_earliest = "COALESCE(earliest_at, MIN(latest_at, created_at))" if first_level else earliest
+    fallback_latest = "MAX(created_at, COALESCE(earliest_at, created_at))" if first_level else "created_at"
     rows = conn.execute(
-        f"SELECT {_COLUMNS} FROM summary_nodes WHERE session_id = ? AND latest_at >= ? "
-        "AND COALESCE(earliest_at, created_at) < ? "
+        f"SELECT {columns} FROM summary_nodes WHERE session_id = ? AND latest_at >= ? "
+        f"AND {first_earliest} < ? "
         "ORDER BY latest_at DESC, node_id DESC LIMIT ?",
         (session, start, end, limit),
     ).fetchall()
     if len(rows) < limit:
         rows.extend(conn.execute(
-            f"SELECT {_COLUMNS} FROM summary_nodes WHERE session_id = ? AND latest_at IS NULL "
-            "AND created_at >= ? AND COALESCE(earliest_at, created_at) < ? "
+            f"SELECT {columns} FROM summary_nodes WHERE session_id = ? AND latest_at IS NULL "
+            f"AND {fallback_latest} >= ? AND {earliest} < ? "
             "ORDER BY created_at DESC, node_id DESC LIMIT ?",
             (session, start, end, limit - len(rows)),
         ))
     return rows
 
 
-def _load_descendants(conn, nodes, budget):
+def _load_descendants(conn, nodes, budget, *, columns=_COLUMNS, parse=_node):
     seen = set(nodes)
     pending = {
         child for node in nodes.values() if node.source_type == "nodes"
@@ -112,17 +117,18 @@ def _load_descendants(conn, nodes, budget):
         seen.update(batch)
         pending.difference_update(batch)
         for row in conn.execute(
-            f"SELECT {_COLUMNS} FROM summary_nodes WHERE node_id IN "
+            f"SELECT {columns} FROM summary_nodes WHERE node_id IN "
             "(SELECT value FROM json_each(?))",
             (json.dumps(batch),),
         ):
-            node = _node(row)
+            node = parse(row)
             nodes[node.node_id] = node
             if node.source_type == "nodes":
                 pending.update(set(node.source_ids or ()) - seen)
+    return bool(pending)
 
 
-def _leaf_messages(conn, nodes, start, end):
+def _leaf_messages(conn, nodes, start, end, *, timestamps=None):
     ids = {source for node in nodes if node.source_type == "messages"
            for source in node.source_ids or ()}
     found, in_day = set(), set()
@@ -131,9 +137,65 @@ def _leaf_messages(conn, nodes, start, end):
         "CROSS JOIN messages ON messages.store_id = source.value", (json.dumps(list(ids)),),
     ):
         found.add(row[0])
+        if timestamps is not None:
+            timestamps[row[0]] = row[1]
+            if row[1] is None:
+                continue
         if start <= row[1] < end:
             in_day.add(row[0])
     return found, in_day
+
+
+def first_level_day_sources(conn, scope, start, end, *, cap, work=None):
+    """Return rendered leaves for a UTC day, or None for unresolved lineage."""
+    columns = (
+        "node_id, session_id, summary, COALESCE(earliest_at, latest_at, created_at), "
+        "COALESCE(latest_at, earliest_at, created_at), source_type, source_ids, depth"
+    )
+    depths = {}
+
+    def parse(row):
+        depths[row[0]] = row[7]
+        return _node(row)
+
+    rows = _candidate_rows(conn, scope, start, end, cap + 1, columns=columns, first_level=True)
+    nodes = {row[0]: parse(row) for row in rows}
+    if len(rows) > cap or _load_descendants(conn, nodes, cap, columns=columns, parse=parse):
+        raise OverflowError(f"daily sources exceed bounded work limit ({cap})")
+    counts = {n.node_id: len(n.source_ids or ()) if n.source_type == "nodes" else 0 for n in nodes.values()}
+    if work is not None:
+        work.update(counts)
+        counts = work
+    if max(len(counts), sum(counts.values())) > cap:
+        raise OverflowError(f"daily sources exceed bounded work limit ({cap})")
+    timestamps = {}
+    _, in_day = _leaf_messages(conn, nodes.values(), start, end, timestamps=timestamps)
+    sources = []
+
+    def utc_range(times):
+        low, high = (datetime.fromtimestamp(t, timezone.utc).isoformat() for t in (min(times), max(times)))
+        return f"{low} to {high}"
+
+    for node in sorted(nodes.values(), key=lambda n: (n.latest_at or 0, n.node_id), reverse=True):
+        ids = node.source_ids
+        depth = depths[node.node_id]
+        if node.session_id == scope and ids:
+            if node.source_type == "nodes" and depth > 0 and all(
+                child in depths and depths[child] < depth for child in ids
+            ):
+                continue
+            if node.source_type == "messages" and depth == 0:
+                times = [timestamps.get(mid) for mid in ids]
+                if None not in times:
+                    part = [timestamps[mid] for mid in in_day.intersection(ids)]
+                    if part:
+                        header = f"UTC messages on this day: {utc_range(part)} ({len(part)}); whole UTC range: {utc_range(times)}"
+                        sources.append((node.node_id, header, node.content))
+                    continue
+        # A readable parent contributes no gap of its own. Check each broken node's span.
+        if node.overlaps(start, end):
+            return None
+    return sources
 
 
 def _finest_sources(nodes, roots, sessions, found, in_day, start, end, include_other_sources):

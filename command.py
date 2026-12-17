@@ -2027,7 +2027,7 @@ def _classify_rollup_build_outcome(
         return _RollupBuildOutcome.NO_SOURCE, None
 
     status = str(row.get("status") or "missing")
-    error = str(row.get("error") or "").strip() or None
+    error = rollup_builder.rollup_error_detail(str(row.get("error") or "")).strip() or None
     if status == "ready":
         return _RollupBuildOutcome.READY, None
     if status == "failed":
@@ -2095,7 +2095,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             [
                 (period_kind, period_start.isoformat(), scope)
                 for period_kind, period_start in targets
-            ]
+            ],
+            reset_retry=engine._config.rollup_from_first_level,
         )
 
         builders = {
