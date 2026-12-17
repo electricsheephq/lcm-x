@@ -43,7 +43,7 @@ bar 3 to be readable.
 
 Set `draw --marks-list PATH` before drawing to supply a text file with one literal
 prefix per line for host, agent or scheduled messages. The default `turn-marks.txt`
-contains host and system prefixes recognized in the product. Draw strips host
+contains the product's prefix for a system message. Host notes need no entry, they are cut off first. Draw strips host
 notes, matches prefixes case-insensitively after leading whitespace, and records the file's
 SHA-256 and the count per list position. The fixed seed shuffles foreground user
 rows after excluding cases, the next person message in each case's session, byte-equal
@@ -56,8 +56,8 @@ The boundary uses the immediately preceding store ID and the turn's trusted
 host time or save time. It excludes the turn row, later IDs and rows saved at or
 after the turn. For known imports, availability comes from the importer receipt
 and the displayed date from the original message time. Cases whose answers are
-LCM-X tool results, unmatched tool results, helper or side rows, or hidden
-copies leave bar 1. A recent answer stays eligible for bar 1. Replay stops if
+LCM-X tool results, unmatched tool results, rows that hold only the stub of a text
+stored outside, helper or side rows, or hidden copies leave bar 1. A recent answer stays eligible for bar 1. Replay stops if
 the word index lacks rows. Snapshot history depends on recorded import times,
 tool calls and session provenance.
 

@@ -75,11 +75,11 @@ Four clarifications. No bar and no number changes.
 3. **"The message after a case"** is the next message of a person in the same session, not the next row.
 4. **Also not a topic:** a month or weekday name that stands beside a number ("December 9th", "Mon 9"), a date with a time ("2026-12-09T10:00Z"), and a date written with 年, 月 and 日. A month name without a number stays a word.
 
-## Amendment 4 (2026-12-17, 22:10 UTC, before any run on a store copy)
+## Amendment 4 (2026-12-17, 22:10 UTC, made exact at 22:40 after two reviews, before any run on a store copy)
 
-**A message that the store keeps outside, with only a stub in its place, does not count as a message about a topic.** A long tool result is stored as a file; its row holds the tool's name, the size and a reference, not a word of the result. Such a row would count for the words of the stub.
+**A message that the store keeps outside, with only a stub in its place, does not count as a message about a topic.** A long tool result is stored as a file; its row holds the size, a reference and mostly the tool's name. Some stubs carry a short excerpt of the text. The row would count for the words of the stub or for a few words out of many.
 
-- As the answer of a case it is listed by reason ("stored outside") and leaves bar 1: the word index cannot reach that text, and no rule of this test can change it.
-- A person's message that is itself stored outside is not judged, with the same reason.
-
-How many rows this concerns is reported. No bar and no number changes.
+- It concerns every stub the product writes or once wrote: tool results, long messages, media, replaced base64 text and quarantined answers, as plain text or inside a list of parts. A message that says anything beside the stub is a message.
+- As the answer of a case such a row is listed by reason ("stored outside") and leaves bar 1. A person's message that is itself stored outside is not judged, with the same reason.
+- A row with two reasons is listed under the first of: LCM-X's own or unmatched tool result, stored outside, helper or side session, hidden copy.
+- The number of such rows in the store is reported. No bar and no number changes.

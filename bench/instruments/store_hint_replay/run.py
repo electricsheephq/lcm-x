@@ -150,7 +150,7 @@ def draw(source, cases_path, out, guard, *, marks_path=DEFAULT_MARKS):
         index.sort(key=lambda item: item["turn"])
         digest = source_digest(file)
     meta = dict(sha256=digest, marks_sha256=sha256(mark_bytes).hexdigest(), excluded=dict(excluded),
-                mark_counts=mark_counts)
+                mark_counts=mark_counts, stored_outside=scope.stored_outside)
     read.validate(meta, read.SOURCE, "source.json")
     read.validate(index, read.INDEX, "turns.json")
     guard.check()
@@ -328,7 +328,8 @@ def main():
             else:
                 marks = read.load_marks(args.marks, spoken) if args.marks else None
                 meta = read.load_public(args.out / "source.json", read.SOURCE)
-                print(read.render(index, rows, marks, excluded=meta["excluded"], mark_counts=meta["mark_counts"]),
+                print(read.render(index, rows, marks, excluded=meta["excluded"], mark_counts=meta["mark_counts"],
+                                  stored_outside=meta["stored_outside"]),
                       end="")
             return 0
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):

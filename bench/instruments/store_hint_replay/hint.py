@@ -11,7 +11,6 @@ from heapq import merge
 from itertools import islice
 
 from hermes_lcm.aux_session import _DELEGATE_SOURCE
-from hermes_lcm.externalize import _is_standalone_externalized_placeholder
 from hermes_lcm.extraction import strip_injected_context_blocks
 from hermes_lcm.head_copy import known_head_copy_ids
 from hermes_lcm.message_analysis import _tool_call_id
@@ -34,6 +33,9 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 from .rules import JUDGED, RULES
 
 TIME_LIMIT = 0.5
+# Every stub the product writes or once wrote; a second stub or any other text beside it does not match.
+STUB_OPENER = r"\[(?:GC'd e|E)xternalized (?:tool output|payload|LCM ingest payload):"
+STUB = re.compile(STUB_OPENER + rf"(?:(?!{STUB_OPENER}).)*;\s*ref=[^;\]]*\]", re.DOTALL)
 MAX_ROWS = max(rule.ceiling for rule in RULES.values()) + 1
 HOST_TIME = "m.observed_at"
 TOKEN = re.compile(r'[^\W_]+')
@@ -132,11 +134,9 @@ def availability(conn, *, summary=False):
 
 
 def stored_outside(conn):
-    """Rows that hold only the stub of a text kept in a file: none of its words are in the index."""
-    for row, content in conn.execute(
-        "SELECT store_id, content FROM messages WHERE length(content) < 1000 AND instr(content, 'xternalized ')"
-    ):
-        if _is_standalone_externalized_placeholder(content):
+    """Rows that hold nothing but the stub of a text kept in a file."""
+    for row, content in conn.execute("SELECT store_id, content FROM messages WHERE instr(content, 'xternalized ')"):
+        if STUB.fullmatch((stored_text_content_for_pattern_matching(content) or "").strip()):
             yield row, "stored outside"
 
 
@@ -195,7 +195,9 @@ class StoreScope:
         self.foreground_sql = self.foreground(conn)
         self.person = "(m.role='user') AND " + self.foreground_sql
         self.head = known_head_copy_ids(conn)
-        self.tool_exclusions = dict(stored_outside(conn)) | dict(tool_exclusions(conn))
+        outside = dict(stored_outside(conn))
+        self.stored_outside = len(outside)
+        self.tool_exclusions = outside | dict(tool_exclusions(conn))
         where = [self.foreground_sql, f"{self.saved} < :at"]
         for table, rows in (("hint_heads", self.head), ("hint_excluded", self.tool_exclusions)):
             if rows:

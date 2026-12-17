@@ -501,12 +501,46 @@ STUB = ("[Externalized tool output: tool=quartz; tool_call_id=c; chars=20000; by
         'read it with lcm_expand(externalized_ref="a.json"); ref=a.json]')
 
 
+def stubs():
+    yield STUB
+    yield "  " * 600 + STUB
+    yield STUB.replace("tool_call_id=c", "tool_call_id=a call").replace("ref=a.json]", "ref=a b.json]")
+    yield "[Externalized tool output: tool_call_id=quartz; chars=1; bytes=1; ref=a.json]"
+    yield "[GC'd externalized tool output: tool_call_id=quartz; chars=1; ref=a.json]"
+    yield "[GC'd externalized payload: kind=quartz; role=user; chars=1; ref=a.json]"
+    yield f'[Externalized payload: kind=raw_payload; role=user; chars=1; bytes=1; preview="{"quartz " * 200}"; ref=a.json]'
+    yield "[Externalized LCM ingest payload: kind=quartz; field=content; chars=1; bytes=1; ref=a.json]"
+    yield ("[Externalized LCM ingest payload: assistant output quarantined; kind=quartz; reason=r; field=content; "
+           "chars=1; bytes=1; ref=a.json]")
+    from hermes_lcm.message_content import normalize_content_value
+
+    yield normalize_content_value([{"type": "text", "text": STUB}])
+
+
+def test_rows_with_only_a_stub_are_counted(tmp_path, store):
+    with sqlite3.connect(store) as conn:
+        conn.execute("UPDATE messages SET content=? WHERE store_id IN (2, 3)", (STUB,))
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+    cases = tmp_path / "cases.tsv"
+    cases.write_text("6\t1\n")
+    run.draw(store, cases, tmp_path / "out", SocketGuard())
+    assert json.loads((tmp_path / "out" / "source.json").read_text())["stored_outside"] == 2
+    entries, data = scoring_input()
+    assert "Rows of the store that hold only a stub: 2" in read.render(entries, data, stored_outside=2)
+
+
+def test_head_copy_is_not_a_message(db, monkeypatch):
+    rows = [add(db, "quartz") for _ in range(3)]
+    monkeypatch.setattr("bench.instruments.store_hint_replay.hint.known_head_copy_ids", lambda _: {rows[0]})
+    assert hits(db, "quartz") == ("done", ())
+
+
 def test_stub_of_a_text_stored_outside_is_not_a_message(db):
     add(db, "quartz")
     add(db, "quartz")
     add(db, "", role="assistant", calls='[{"id": "c", "function": {"name": "fixture_tool"}}]')
-    add(db, STUB, role="tool", call="c", tool="fixture_tool")
-    add(db, STUB.replace("tool output: tool=", "payload: kind=raw_payload; preview="))
+    for stub in stubs():
+        add(db, stub, role="tool", call="c", tool="fixture_tool")
     assert hits(db, "quartz") == ("done", ())
     db.execute("DROP TABLE messages_fts")
     add(db, f"quartz, quoted: {STUB}")

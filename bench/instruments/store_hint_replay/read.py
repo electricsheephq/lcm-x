@@ -9,7 +9,7 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .rules import JUDGED, PROMPT, RULES
 
-RULE_HASH = "16617a0086d867566e5d87c41fd2a61ab88d28d304b0d0443a4ef7f62084bc16"
+RULE_HASH = "c711508dff5459a04c5ac6e07f4431e3d42f024eb83f5a8f7f07a05e91dc2d5d"
 ARMS = (*RULES, *PROMPT)
 STATES = ("done", "unknown", "empty", "boundary")
 MARKS = ("useful", "noise")
@@ -19,7 +19,7 @@ EXCLUSIONS = ("boundary", "empty", "marked", "case successor", "case copy", "hea
               "stored outside")
 CASE_EXCLUSIONS = ("LCM tool", "helper or side", "hidden copy", "unmatched tool", "stored outside")
 SOURCE = {"sha256": keyed_hash, "marks_sha256": keyed_hash, "excluded": dict.fromkeys(EXCLUSIONS, int),
-          "mark_counts": [int]}
+          "mark_counts": [int], "stored_outside": int}
 INDEX = [{"turn": int, "answer": lambda value: value is None or type(value) is int,
           "boundary": lambda value: value is None or type(value) is int,
           "at": lambda value: value is None or number(value),
@@ -119,7 +119,7 @@ def verdict(bars):
     return f"MISSED ({missed})" if missed else "PASS"
 
 
-def render(index, rows, marks=None, *, excluded=None, mark_counts=()):
+def render(index, rows, marks=None, *, excluded=None, mark_counts=(), stored_outside=None):
     excluded = dict.fromkeys(EXCLUSIONS, 0) | (excluded or {})
     omitted_cases = dict.fromkeys(CASE_EXCLUSIONS, 0)
     cases, ordinary, timed = [], [], []
@@ -152,6 +152,8 @@ def render(index, rows, marks=None, *, excluded=None, mark_counts=()):
                  for name, result in results.items())
     lines += ["", "Left out of the draw or all bars: " + ", ".join(f"{key}: {value}" for key, value in excluded.items()),
               "Cases left out of bar 1: " + ", ".join(f"{key}: {value}" for key, value in omitted_cases.items())]
+    if stored_outside is not None:
+        lines.append(f"Rows of the store that hold only a stub: {stored_outside}")
     if mark_counts:
         lines.append("Marked prefixes by list position: " +
                      ", ".join(f"{i}: {count}" for i, count in enumerate(mark_counts, 1)))
