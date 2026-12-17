@@ -7,7 +7,7 @@ from math import comb, sqrt
 from bench.instruments.exact_rerun_rehearsal.read import keyed_hash, load_public, number
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-RULE_HASH = "72492a34d71fde5c9d0bb99fb5497a9d31c2bc771e4013fd9339d453cce5de47"
+RULE_HASH = "d9a808c9cddd168698e417f6a79077157d93cae7e6323abbfeb4ae5512574c96"
 EXCERPTS = ("A", "E", "L", "450+450", "800+3200", "12000 head")
 JUDGMENTS = ("says it", "says it wrongly", "does not say it")
 MARKS = (*JUDGMENTS, "absent", "pending")

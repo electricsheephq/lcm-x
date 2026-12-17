@@ -3,7 +3,7 @@
 
 **D2. 60 cases are drawn** with a fixed seed: results over 12,000 characters whose file is there and which are not "may be structured", at most 6 from one session, without LCM-X's own tools, helper sessions and hidden copies. The person works through them in order, for at most one hour. The first five are timed and shown as a forecast.
 
-**"May be structured"** (added 22:15 UTC, after a probe, before any data): the copy cannot always tell a structured result from a text that looks the same. A result counts as "may be structured" if its file carries the mark, or if its text is a JSON list of objects that all have a `type`, the form in which hosts store blocks. Every other text, other JSON included, is text. The inventory gives both numbers.
+**"May be structured"** (added 21:58 UTC, after a probe, before any data): the copy cannot always tell a structured result from a text that looks the same. A result counts as "may be structured" if its file carries the mark, or if its text is a JSON list of objects that all have a `type`, the form in which hosts store blocks. Every other text, other JSON included, is text. The inventory gives both numbers.
 
 **D3. One fact for each case, marked before anything else is shown.** The view shows the person's request, the call with its arguments, the size, the last lines, and the full result to search in. The person copies the shortest passage that holds the decisive fact (at most 200 characters), or marks "no fact that matters" or "cannot say".
 
@@ -31,7 +31,7 @@ All shares with their 95% interval (Wilson). Cases without a summary yet are cou
 **What follows:** "often lost" and a better excerpt: I propose that excerpt for the summary writer's input, with its cost in tokens. Everything else: the numbers are reported and nothing is proposed. This test says nothing about the text of the stub; that has 512 characters and would need its own.
 With fewer than 40 cases with a fact: NOT READABLE.
 
-## Amendment 1 (2026-12-17, 22:55 UTC, after the script's review, before any run on a store copy)
+## Amendment 1 (2026-12-17, 22:38 UTC, after the script's review, before any run on a store copy)
 
 The review showed that the reading could come out for a wrong reason. No limit and no number of the reading changes.
 
@@ -41,7 +41,7 @@ The review showed that the reading could come out for a wrong reason. No limit a
 4. **A passage can have several lines.** The person ends it with an empty line, sees it again and confirms it. The last case can be corrected.
 5. **S is every stored first-level summary that covers the result itself,** not only its call. One that holds the fact is enough.
 
-## Amendment 2 (2026-12-17, 23:25 UTC, after the second review, before any run on a store copy)
+## Amendment 2 (2026-12-17, 23:08 UTC, after the second review, before any run on a store copy)
 
 1. **The passage must be news.** A passage that also stands in the arguments of the call or in the person's request is refused: "I searched for X" would otherwise count as if the result had survived. The person marks what only the result says, for example the place or the number beside X.
 2. **A line that stands more than three times** cannot be the passage. The script says how often it stands and asks for a longer one, or for `:unknown`. How many cases end there for this reason is reported.
