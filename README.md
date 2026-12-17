@@ -549,8 +549,8 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3 and the pinned upstream
-main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
+set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3, Hermes 1.0.5 and the
+pinned upstream main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
 plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
 `python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.
 Hermes 1.0.3 and later treat the CPU detector's read-only `/proc/self/cgroup` and
@@ -824,6 +824,7 @@ describes index fallback and timestamp handling.
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add stored message times and IDs to leaf input and the current date and time to leaf and merge prompt policy. Each provider call marks real leaf labels with a fresh code. LCM-X also quotes body lines that match a label pattern. A merged message shows all source IDs joined by `+` and the earliest usable time. If the earliest and latest usable times are at least one minute apart, the stamp shows both. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Also `lcm.summary_sender_platforms` in config.yaml. The environment takes precedence. Enter comma-separated platform names, lowercased on load. In version `5` with stamps on, sender tags appear only when LCM-X finds sender evidence for the conversation. A tag is `USER(SENDER RECORDED)` when every covered user row has a sender from a listed platform, and `USER(NO SENDER)` otherwise. Empty or invalid values warn and keep the default. Including `*` allows every platform. A recorded sender identifies the account the host named, and establishing who typed the line requires separate evidence. |
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and condensed summaries with the time and ID ranges of their stored source messages. Existing summaries retain their text until level-3 repair recomputes the line of a node it repairs. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_COVERAGE_LINE_LEGACY` | `false` | Show a `Covers:` line in the prompt for a summary that lacks one. The range comes from the summary's stored source messages in `LCM_SUMMARY_TIME_ZONE`. Environment only. |
 | `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date: `(#12 on 12-04)`. It needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_NATIVE_RECOVERY` | `false` | removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads) |

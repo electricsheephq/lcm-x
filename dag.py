@@ -64,7 +64,7 @@ from .store import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _run_sqlite_write_with_snapshot_retry
-from .summary_prefix import summary_coverage_end
+from .summary_prefix import legacy_coverage_key, summary_coverage_end
 
 
 logger = logging.getLogger(__name__)
@@ -518,6 +518,11 @@ class SummaryDAG:
         node_ids = [int(row[0]) for row in rows]
         if node_ids:
             id_placeholders = ",".join("?" for _ in node_ids)
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
+                conn.execute(
+                    f"DELETE FROM metadata WHERE key IN ({id_placeholders})",
+                    [legacy_coverage_key(node_id) for node_id in node_ids],
+                )
             conn.execute(
                 f"DELETE FROM summary_nodes WHERE node_id IN ({id_placeholders})",
                 node_ids,

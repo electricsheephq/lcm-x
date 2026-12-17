@@ -80,7 +80,7 @@ does not expose this source SHA.
 The scanner remains enabled. The committed medium-or-higher baseline in
 `tests/fixtures/catalog-scanner-findings.json` is `python_subprocess` (medium) in
 `inactive_record.py` and `runtime_identity.py`, one occurrence each, as the scanner
-of the two pinned hosts (Hermes 1.0.3 and the pinned upstream main, plugin-guard-v17)
+of the pinned hosts (Hermes 1.0.3, Hermes 1.0.5 and the pinned upstream main, plugin-guard-v17)
 reports it. Added or removed medium-or-higher occurrences fail the real-host cell;
 critical findings fail. Hermes 1.0.3 and later treat a read-only `/proc/self/cgroup`
 or `/proc/self/mountinfo` read as benign (`hermes_cli/plugins_install_scan_context.py`
@@ -93,7 +93,7 @@ rule flags (high in a docstring); later payloads reword it.
 
 The real-host cell uses isolated local Git transport and the ordinary catalog,
 scanner, checkout, revision metadata and engine loader. It proves those mechanics
-on the two pinned hosts; it does not prove network distribution or publication.
+on the pinned hosts; it does not prove network distribution or publication.
 Adding tools can require explicit catalog repin consent. The 0.28.1-to-candidate
 unattended repin must raise `RepinConsentRequired` and preserve the installed
 revision. A successful reviewed catalog install does not prove a consent-free

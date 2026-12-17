@@ -28,6 +28,7 @@ from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
     _doctor_text as _doctor_text,
 )
+from .command_map import _map_text as _map_text, _map_json_text as _map_json_text
 from .command_router import FALLBACK_HELP, route
 from .command_status import (
     _status_text as _status_text,
@@ -515,6 +516,7 @@ def _help_text(error: str | None = None) -> str:
         "LCM command help",
         "- /lcm or /lcm status: show current LCM runtime/session status",
         "- /lcm doctor: run read-only LCM health checks",
+        "- /lcm map: read-only map of the prompt and the last threshold sweep, with a health scorecard (/lcm map json for JSON)",
         "- /lcm doctor clean: best-effort scan of obvious junk/noise session candidates without deleting anything",
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",
@@ -6438,7 +6440,7 @@ def handle_lcm_command(
     try:
         if not session_engine_resolved:
             result = handle_lcm_command(raw_args, engine)
-            if decision is Decision.ALLOW_WITH_STORE:
+            if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
                 return result + f"\nstore: {engine._store.db_path}"
             return result
         if not tokens:

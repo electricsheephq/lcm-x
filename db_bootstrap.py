@@ -37,6 +37,7 @@ from .schema_families import SchemaFinding
 logger = logging.getLogger(__name__)
 _wal_reset_warned = False  # no lock: a rare duplicate warning beats a lock a forked child could inherit held
 _stores_on_host_list: set[tuple[int, str]] = set()  # no lock either: an entry made twice does no harm
+LEGACY_COVERAGE_LINE_PREFIX = "legacy_coverage_line:"
 SQLITE_WAL_RESET_ACTION = (
     "Upgrade to a Python whose SQLite is 3.51.3 or newer "
     "(or 3.50.7+ on the 3.50 branch, 3.44.6+ on the 3.44 branch)."

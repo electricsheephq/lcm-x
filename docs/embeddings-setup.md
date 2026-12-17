@@ -145,7 +145,7 @@ companion failure preserves successful core installation and full-text recall;
 for a non-Git archive, replace the retry's SHA placeholder with the core's published
 full commit SHA. Context-engine selection remains manual.
 A profile-shaped `HERMES_HOME=<root>/profiles/<name>` selects that profile; a conflicting `HERMES_PROFILE` is refused before links.
-The installer never links the companion or runs pip. Both qualified host
+The installer never links the companion or runs pip. The qualified host
 pins require a repository subdirectory identifier rather than a local directory;
 `--ref` pins it to the installer's checkout commit. Native-route core users run
 the same companion command with their core's full source SHA. For a catalog payload,
@@ -162,9 +162,9 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-Both qualified host pins, Hermes v1.0.3 and the pinned upstream main, have the
-shared plugin manager, so the questions and the printed command above apply to
-both. An older Hermes with the legacy dependency installer (for LCM-X v0.32.x,
+The qualified host pins, Hermes v1.0.3, Hermes v1.0.5 and the pinned upstream
+main, all have the shared plugin manager, so the questions and the printed
+command above apply to each. An older Hermes with the legacy dependency installer (for LCM-X v0.32.x,
 the last release line that supports it) asks no separate dependency-consent
 question on enable, and its first session may need a restart before fastembed
 becomes available. Restart Hermes after enable, then run `/lcm doctor` to check

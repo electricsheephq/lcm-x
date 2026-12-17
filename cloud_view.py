@@ -38,7 +38,8 @@ for _index in ('messages_fts', 'messages_fts_stem', 'nodes_fts'):
 METADATA = {**dict.fromkeys(('capture:forgotten:', 'capture:compact:', 'capture:fork:',
                             'capture:local_gc:', 'rotation_predecessor_session:',
                             'r3a_event_refresh:'), 'session'),
-            **dict.fromkeys(('capture:cursor:', 'capture:pending:', 'capture:ended:'), 'lineage')}
+            **dict.fromkeys(('capture:cursor:', 'capture:pending:', 'capture:ended:'), 'lineage'),
+            'legacy_coverage_line:': 'node'}
 LINEAGES = ('claude-code:',)
 # Copy markers of removed rows and, while something is being forgotten, markers whose own row is gone (an older
 # release deleted it without its marker), which would still carry a forgotten text's hash. The orphan term is
@@ -120,7 +121,8 @@ def plan(conn, removed, row_ids):
                   'session_lineage': 'child_session_id IN R OR parent_session_id IN R',
                   'lcm_lifecycle_state': 'current_session_id IN R OR last_finalized_session_id IN R',
                   'message_relations': 'store_id IN M OR related_store_id IN M',
-                  'metadata': "metadata_hit(key) OR (key LIKE 'rotation_predecessor_session:%' AND value IN R)",
+                  'metadata': ("metadata_hit(key) OR (key LIKE 'rotation_predecessor_session:%' AND value IN R) "
+                               "OR key IN (SELECT 'legacy_coverage_line:' || id FROM N)"),
                   'host_uid_bindings': 'store_id IN M OR lineage_hit(lineage_key)',
                   'occurrence_bindings': 'store_id IN M OR lineage_hit(lineage)',
                   'stamp_observations': 'occ_id IN O OR lineage_hit(lineage)',
@@ -165,7 +167,7 @@ def connect(database, removed, readonly=True):
     conn.create_function('lineage_hit', 1, lambda v: lineage(v) in removed)
     def metadata_hit(key):
         for prefix, kind in METADATA.items():
-            if key.startswith(prefix):
+            if kind != 'node' and key.startswith(prefix):
                 value = key[len(prefix):]
                 return (lineage(value) if kind == 'lineage' else value) in removed
         return False

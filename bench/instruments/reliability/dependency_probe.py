@@ -10,8 +10,9 @@ import json
 from pathlib import Path
 import sys
 
-# Approved linux-x64 archive digests per pinned host commit (hosts.ci.json), read 2026-12-14 (#3586). Each equals the
-# host's pm/lock.json entry and the publisher's own checksum text; both pins lock the same two archives:
+# Approved linux-x64 archive digests per pinned host commit (hosts.ci.json), read 2026-12-14 (#3586) and for the
+# v1.0.5 and 1eb1c8f2 pins 2026-12-16. Each equals the host's pm/lock.json entry and the publisher's own checksum
+# text; all three pins lock the same two archives:
 # - python cpython-3.14.9+20261021-x86_64-unknown-linux-gnu-install_only.tar.gz, dfa4c5a4..., matches
 #   https://github.com/astral-sh/python-build-standalone/releases/download/20261021/SHA256SUMS
 # - uv uv-x86_64-unknown-linux-gnu.tar.gz (0.13.5), f68d291c..., matches
@@ -20,7 +21,8 @@ _LOCK_20261021 = {"python": "dfa4c5a40c47f338f41658017be550c72247c391e6bfb1fa4da
                   "uv": "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"}
 APPROVED_ARCHIVES = {
     "0d1146454c1f98757ec420f14ab480c29dc8367e": _LOCK_20261021,  # upstream-v1.0.3
-    "60f02fd5d097727771f516774922ee6f319ee02f": _LOCK_20261021,  # upstream-main
+    "e84079c39520fd83a678a41cbeaab2c01dc4c114": _LOCK_20261021,  # upstream-v1.0.5
+    "1eb1c8f2a3cec6c36792f89a80dffb2ffc00492e": _LOCK_20261021,  # upstream-main
 }
 
 
