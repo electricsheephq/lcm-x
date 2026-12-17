@@ -8,6 +8,7 @@ import sys
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from threading import BoundedSemaphore
 
 import pytest
@@ -238,6 +239,40 @@ def test_leak_check_refuses_query_and_middle_of_message():
             leak_check(conn, [], ["new planted distinctive string end"])
 
 
+def test_query_leak_check_distinguishes_fixed_output_from_values():
+    digest = "d" * 64
+    reason = "full-text arm capped to preserve semantic recall budget"
+    label = "Cut without targets (indices)"
+    table = f"Rule SHA-256 {digest}\n| {label} | 0 | — | — | — |\n"
+    index = run.encode([{"index": 1, "kind": "identifier", "hash": digest}])
+    record = run.encode({"index": 1, "busy_attempt": {"reasons": [reason]}})
+    fixed = [digest, reason, json.dumps(reason), label]
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE messages(content TEXT)")
+        leak_check(conn, ["index", '"kind"', "indices", "dddd", "semantic"], [index, record, table], fixed)
+        for query, output in (
+            ("index", run.encode({"busy_attempt": {"coverage": {"summary": "index"}}})),
+            ('"kind"', run.encode({"value": '"kind"'})),
+            (reason, run.encode({"value": reason})),
+            (f"secret {reason}", run.encode({"reasons": [f"secret {reason}"]})),
+            ("indices", f"{table}| Help | indices |\n"),
+            (f"secret {label}", f"{table}| Help | secret {label} |\n"),
+        ):
+            with pytest.raises(RehearsalError, match="query leak"):
+                leak_check(conn, [query], [output], fixed)
+
+
+def test_rule_hash_accepts_crlf(tmp_path):
+    source = Path(read.__file__).with_name("RULE.md")
+    rule = tmp_path / source.name
+    rule.write_bytes(source.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    assert read.rule_hash(rule) == read.RULE_HASH
+    with rule.open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(ValueError, match="rule hash mismatch"):
+        read.rule_hash(rule)
+
+
 def test_live_profile_refused(tmp_path):
     profile = tmp_path / "custom"
     profile.mkdir()
@@ -343,6 +378,28 @@ def test_unresolved_tool_is_excluded_but_resolved_external_tool_is_a_target(tmp_
         target = store.append("synthetic", result)
         store.append("another-session", result)
         assert literal_targets(store._conn, [query]) == {query: [target]}
+
+
+@pytest.mark.parametrize("calls, unresolved", [("not json", True), ("null", True), ('["text"]', True), ("[]", False)])
+def test_reused_call_id_after_damaged_assistant_row(tmp_path, calls, unresolved):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import literal_targets, unnamed_tool_exclusions
+    from hermes_lcm.store import MessageStore
+
+    query = "legacy_42"
+    tool_calls = [{"id": "reused", "function": {"name": "external_search", "arguments": "{}"}}]
+    result = {"role": "tool", "tool_call_id": "reused", "content": query}
+    with closing(MessageStore(tmp_path / "reused.sqlite3", hermes_home=str(tmp_path))) as store:
+        store.append("synthetic", {"role": "assistant", "tool_calls": tool_calls})
+        before = store.append("synthetic", result)
+        intervening = store.append("synthetic", {"role": "assistant", "content": "intervening row"})
+        after = store.append("synthetic", result)
+        store.append("synthetic", {"role": "assistant", "tool_calls": tool_calls})
+        resolved_again = store.append("synthetic", result)
+        store._conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (calls, intervening))
+        assert unnamed_tool_exclusions(store._conn) == ({after} if unresolved else set(), int(unresolved))
+        targets = [before, resolved_again] if unresolved else [before, after, resolved_again]
+        assert literal_targets(store._conn, [query]) == {query: targets}
 
 
 def test_target_matches_all_quoted_phrases_case_insensitively(tmp_path):
@@ -500,3 +557,20 @@ def test_draw_skips_damaged_tool_calls(tmp_path, damaged):
         store._conn.commit()
         index, _, _ = draw_queries(store._conn)
         assert sum(row["occurrences"] for row in index if row["set"] == "R") == 1
+
+
+def test_draw_canonicalizes_a_surrogate_in_a_past_query(tmp_path):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import draw_queries
+    from hermes_lcm.store import MessageStore
+
+    with closing(MessageStore(tmp_path / "surrogate.sqlite3", hermes_home=str(tmp_path))) as store:
+        old_query = '"surrogate \ud800 needle"'
+        query = '"surrogate \ufffd needle"'
+        target = store.append("synthetic", {"role": "user", "content": query})
+        assistant = store.append("synthetic", {"role": "assistant", "content": "older tool call"})
+        calls = [{"function": {"name": "lcm_recall", "arguments": json.dumps({"query": old_query})}}]
+        store._conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (json.dumps(calls), assistant))
+        index, private, _ = draw_queries(store._conn)
+        assert index[0]["set"] == "R"
+        assert private[0] == {"index": 1, "query": query, "aliases": [query], "targets": [target]}

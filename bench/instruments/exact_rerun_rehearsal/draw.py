@@ -12,6 +12,7 @@ from itertools import groupby
 from secrets import token_bytes
 
 from hermes_lcm.message_analysis import _tool_call_id
+from hermes_lcm.message_content import canonical_value
 from hermes_lcm.search_query import (
     _ASCII_CASE_FOLD, build_recall_or_query, contains_emoji, extract_quoted_phrases, extract_search_terms,
     is_identifier_shaped_query, limit_like_terms, requires_like_fallback, sanitize_fts5_query, sanitize_like_query,
@@ -65,8 +66,8 @@ def historical(conn):
                 except json.JSONDecodeError:
                     continue
             query = args.get("query") if isinstance(args, dict) else None
-            if isinstance(query, str) and (kind := kind_of(query.strip())):
-                yield query.strip(), kind
+            if isinstance(query, str) and (kind := kind_of(query := canonical_value(query).strip())):
+                yield query, kind
 
 
 def unnamed_tool_exclusions(conn):
@@ -81,7 +82,10 @@ def unnamed_tool_exclusions(conn):
         latest = {}
         for _, store_id, role, call_id, calls_json in session:
             if role == "assistant":
-                for call in stored_calls(calls_json):
+                calls = stored_calls(calls_json)
+                if isinstance(calls, tuple) or not all(map(_tool_call_id, calls)):
+                    latest.clear()
+                for call in calls:
                     if key := _tool_call_id(call):
                         function = call.get("function", call)
                         latest[key] = function.get("name") if isinstance(function, dict) else None

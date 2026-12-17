@@ -19,7 +19,7 @@ SEED = 20261217
 
 
 def rule_hash(path):
-    value = sha256(path.read_bytes()).hexdigest()
+    value = sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     if value != RULE_HASH:
         raise ValueError("rule hash mismatch")
     return value

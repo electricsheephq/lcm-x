@@ -106,14 +106,38 @@ def leak_check(conn, queries, outputs, fixed=()):
     )), queries, outputs, fixed)
 
 
+def query_values(value, fixed, field=None):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from query_values(item, fixed, key)
+    elif isinstance(value, list):
+        for item in value:
+            yield from query_values(item, fixed, field)
+    elif not (field == "hash" and value in fixed or field == "reasons" and json.dumps(value) in fixed):
+        yield value if isinstance(value, str) else json.dumps(value)
+
+
+def query_fields(output, fixed):
+    if output.lstrip().startswith(("{", "[")):
+        for line in output.split("\n"):
+            if line.strip():
+                yield from query_values(json.loads(line), fixed)
+    else:
+        labels = (r"Reading \| Off \| On \| Bar \| Result|Reach [RD]|D short bands|Cut without targets \(indices\)|"
+                  r"Enough data|Help|Harm|Time, (?:cut queries \(p95\)|other queries \(median\))|Four at once")
+        table = re.sub(rf"(?m)^\| (?:{labels}) \|", "|", output)
+        yield re.sub(r"(?m)^Rule SHA-256 ([0-9a-f]{64})$", lambda hit: "" if hit[1] in fixed else hit[0], table)
+
+
 def leak_scan(messages, queries, outputs, fixed=()):
     """Index public windows, then scan stored messages once."""
     windows = set()
     fixed_words = re.compile("|".join(map(re.escape, sorted(set(fixed), key=lambda word: (-len(word), word)))))
     for output in outputs:
+        fields = tuple(query_fields(output, fixed)) if queries else ()
         for query in queries:
-            escaped = (json.dumps(query, ensure_ascii=ascii_only)[1:-1] for ascii_only in (True, False))
-            if query in output or any(value in output for value in escaped):
+            escaped = tuple(json.dumps(query, ensure_ascii=ascii_only)[1:-1] for ascii_only in (True, False))
+            if any(query in field or any(value in field for value in escaped) for field in fields):
                 raise RehearsalError("output failed query leak check")
         exempt = (i for hit in fixed_words.finditer(output) for i in range(hit.start(), hit.end() - 19))
         skip = next(exempt, -1)
