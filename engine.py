@@ -2083,7 +2083,6 @@ class LCMEngine(
                 self._warn_storage_refusal(self._storage_owner)
                 raise
             except sqlite3.OperationalError as exc:
-                self._detach_storage()
                 if require_existing and not self._db_path.is_file():
                     raise _UnloadedDatabaseMissingError(str(exc)) from exc
                 if not self._storage_open_warning_logged:
@@ -2091,7 +2090,6 @@ class LCMEngine(
                     logger.warning("LCM storage open failed on first use; will retry: %s", exc)
                 raise
             except Exception as exc:
-                self._detach_storage()
                 if not self._storage_open_warning_logged:
                     self._storage_open_warning_logged = True
                     logger.warning("LCM storage open failed on first use; will retry: %s", exc)

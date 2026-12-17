@@ -827,11 +827,11 @@ def test_failed_reopen_closes_conn_and_enforces_schema_version(unload_lab):
     ctx.unload_callbacks[0]()
     db = unload_lab.home / "lcm.db"
     with closing(sqlite3.connect(db)) as conn:
-        conn.execute("PRAGMA user_version = 99999")
+        conn.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', '99999')")
         conn.commit()
     for _ in range(4):
         with engine._storage_lease():
-            with pytest.raises(Exception):
+            with pytest.raises(db_bootstrap.SchemaVersionTooNewError):
                 _ = engine._store
         assert engine.__dict__["_store"]._conn is None
         assert engine.__dict__["_dag"]._conn is None
