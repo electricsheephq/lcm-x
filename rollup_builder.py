@@ -511,7 +511,7 @@ def _restore_unchanged_rollup(
     *,
     max_tokens: int,
     **publication,
-) -> bool:
+) -> bool | None:
     if (
         token.summary is None
         or token.source_fingerprint != fingerprint
@@ -520,8 +520,10 @@ def _restore_unchanged_rollup(
     ):
         return False
     # A rejected publication on a superseded lease needs no provider call.
-    store.mark_ready(token, token.summary, token.token_count, source_ids, fingerprint, **publication)
-    return True
+    if token.retry:
+        token.retry.fingerprint = fingerprint
+    published = store.mark_ready(token, token.summary, token.token_count, source_ids, fingerprint, **publication)
+    return True if published or not publication else None
 
 
 def _read_first(dag, read):
@@ -629,10 +631,10 @@ def build_day(
         if attempt_cutoff is not None and token.source_fingerprint == park_key:
             store.park_refused(token, _PARK_REASON, park_key)
             return None
-        if attempt_cutoff is not None and _restore_unchanged_rollup(
+        if attempt_cutoff is not None and (restored := _restore_unchanged_rollup(
             store, token, source_ids, fingerprint, max_tokens=max_tokens, **publication,
-        ):
-            return store.get_rollup("day", day.isoformat(), scope, **page)
+        )) is not False:
+            return store.get_rollup("day", day.isoformat(), scope, **page) if restored else None
         if token.retry:
             token.retry.fingerprint = fingerprint
         summary, token_count = _summarize_capped(
@@ -645,6 +647,8 @@ def build_day(
             spend_guard=spend_guard,
         )
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
+        if not published and publication:
+            return None
         if published and not publication:
             # A (re)built daily makes any already-published week/month that
             # covered the previous daily outdated: stale them so they rebuild
@@ -971,9 +975,9 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
     def validate(connection):
         return read(connection) == snapshot
     parents = [("month", start.replace(day=1).isoformat())] if kind == "week" and start.month == end.month else []
-    if not (attempt_cutoff is not None and _restore_unchanged_rollup(
+    if not (attempt_cutoff is not None and (restored := _restore_unchanged_rollup(
         store, token, source_ids, fingerprint, max_tokens=max_tokens, validate=validate, parents=parents,
-    )):
+    )) is not False):
         try:
             token.retry.fingerprint = fingerprint
             summary, count = _summarize_capped(
@@ -983,8 +987,8 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
         except RollupContextLengthRefused:
             _park_context_length_refusal(store, token, kind, start, park_key)
             return None
-        store.mark_ready(token, summary, count, source_ids, fingerprint, validate=validate, parents=parents)
-    return store.get_rollup(kind, start.isoformat(), scope, **page)
+        restored = store.mark_ready(token, summary, count, source_ids, fingerprint, validate=validate, parents=parents)
+    return store.get_rollup(kind, start.isoformat(), scope, **page) if restored else None
 
 
 def _build_aggregate(
@@ -1267,7 +1271,9 @@ def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, 
                 for start, error in rows:
                     if not within_budget():
                         return
-                    if retry and _first_retry_waits(dag, kind, start, scope, cap, error, now):
+                    if retry and error.partition("\n")[0].endswith(f"|{policy}") and _first_retry_waits(
+                        dag, kind, start, scope, cap, error, now,
+                    ):
                         continue
                     yield kind, start, False
                     # In a mixed pass, limit retries that actually used a model slot.
@@ -1289,28 +1295,15 @@ def _first_retry_waits(dag, kind, start, scope, cap, error, now):
                 inputs, *_ = _first_aggregate_input(dag.connection, kind, day, end, scope, cap)
     except Exception:
         return True
-    return (inputs[1] if inputs else "") == fingerprint
+    return (inputs[1] if inputs else "") == fingerprint.partition("|")[0]
 
 
-ROLLUP_ERROR_HEADER_MAX_CHARS = 160
+ROLLUP_ERROR_HEADER_MAX_CHARS = 192
 
 
 def rollup_error_detail(error: str) -> str:
     header, separator, detail = error.partition("\n")
     return detail if separator and header.startswith(("rollup-retry ", "rollup-wait ")) else error
-
-
-def rollup_retry_status(engine):
-    from .tools import _OPERATOR_TEXT_FIELD_MAX_CHARS
-
-    if not getattr(engine._config, "rollup_from_first_level", False):
-        return ""
-    row = engine._dag.connection.execute(
-        "SELECT substr(error, 1, ?) FROM lcm_rollups "
-        "WHERE scope=? AND error GLOB 'rollup-retry *' ORDER BY rollup_id DESC LIMIT 1",
-        (_OPERATOR_TEXT_FIELD_MAX_CHARS + 1 + ROLLUP_ERROR_HEADER_MAX_CHARS, engine.current_session_id),
-    ).fetchone()
-    return rollup_error_detail(row[0]) if row else ""
 
 
 def run_rollup_maintenance(
@@ -1422,7 +1415,7 @@ def run_rollup_maintenance(
             if time_budget_reached():
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
-        catchup_remaining = set()
+        catchup_remaining = store.published_parents if first else set()
         if not first and (after_compaction or turn_key is not None):
             # Check one extra row per query for work beyond this pass's candidate
             # window. Determine eligibility before building so a slow summary
@@ -1545,6 +1538,8 @@ def run_rollup_maintenance(
                 break
             if catchup:
                 catchup_remaining.remove((kind, start))
+            if first:
+                catchup_remaining.discard((kind, start))
             summarization_started = False
             level = passes = requests = input_tokens_est = output_tokens_est = 0
             build_started_at = None
@@ -1590,7 +1585,7 @@ def run_rollup_maintenance(
                         usage.append(fields)
                 except Exception:
                     pass
-        if made_progress and catchup_remaining:
+        if made_progress and any(not first or _period_end(kind, start) <= now for kind, start in catchup_remaining):
             request_follow_up()
         return builds_started
     except Exception:

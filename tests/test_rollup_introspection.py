@@ -21,10 +21,12 @@ from hermes_lcm.tokens import count_tokens
 
 
 @pytest.fixture
-def engine(tmp_path):
+def engine(tmp_path, request):
+    rollups_enabled, first_level = getattr(request, "param", (True, False))
     config = LCMConfig(
         database_path=str(tmp_path / "rollup-introspection.db"),
-        temporal_rollups_enabled=True,
+        temporal_rollups_enabled=rollups_enabled,
+        rollup_from_first_level=first_level,
         rollup_builds_per_pass=2,
     )
     instance = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
@@ -67,6 +69,30 @@ def test_lcm_inspect_rollup_block_is_zeroed_when_feature_is_off(engine):
     block = json.loads(lcm_tools.lcm_inspect({}, engine=engine))["temporal_rollups"]
 
     _assert_zero_shape(block, enabled=False)
+
+
+@pytest.mark.parametrize("engine", [(False, True)], indirect=True)
+def test_doctor_and_inspect_on_fresh_store_without_rollups(engine):
+    assert engine._dag.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='lcm_rollups'"
+    ).fetchone() is None
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    _assert_zero_shape(inspect["temporal_rollups"], enabled=False)
+    assert "LCM doctor" in handle_lcm_command("doctor", engine)
+
+
+def test_rollup_status_prefers_newer_unresolved_error(engine):
+    engine._config.rollup_from_first_level = True
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        retry = store.upsert_building("day", "2026-07-14", engine.current_session_id, retry_policy="generated")
+        store.mark_failed(retry, "Provider unavailable.")
+        unresolved = store.upsert_building("day", "2026-07-15", engine.current_session_id)
+        store.defer_incomplete(unresolved, "incomplete: unresolved day 2026-07-15")
+
+    expected = "incomplete: unresolved day 2026-07-15"
+    assert f"last_error: {expected}" in handle_lcm_command("rollups", engine)
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    assert inspect["temporal_rollups"]["last_error"] == expected
 
 
 def test_lcm_inspect_reports_counts_stale_age_and_last_error(engine):
@@ -398,8 +424,7 @@ def test_rollup_operator_surfaces_strip_internal_headers(engine, first_level, he
     inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
     doctor = handle_lcm_command("doctor", engine)
     assert header not in doctor
-    if first_level and header.startswith("rollup-retry "):
-        assert "Provider unavailable." in doctor
+    assert "rollup_retry:" not in doctor
     assert "last_error: Provider unavailable." in slash
     assert inspect["temporal_rollups"]["last_error"] == "Provider unavailable."
 
@@ -419,7 +444,7 @@ def test_rollup_operator_surfaces_mark_truncated_retry_reason(engine):
     assert "truncated_fields: last_error" in slash.splitlines()
     assert inspect["temporal_rollups"]["last_error"] == expected
     assert inspect["temporal_rollups"]["truncated_fields"] == ["last_error"]
-    assert f"rollup_retry: {expected}" in doctor.splitlines()
+    assert "rollup_retry:" not in doctor
 
 
 def test_operator_rebuild_reports_copied_input_as_deferred(engine, monkeypatch):

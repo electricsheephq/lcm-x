@@ -976,3 +976,161 @@ def test_full_candidate_window_and_quiet_pass(parts, monkeypatch):
     print(f"window: week {ready}, quiet calls {quiet_calls}, quiet source reads {membership_reads}")
     assert ready == "ready"
     assert quiet_calls == 0 and membership_reads == 0
+
+
+@pytest.mark.parametrize(("setting", "value"), [
+    ("summary_model", "new-model"),
+    ("summary_fallback_models", ["new-fallback"]),
+    ("rollup_daily_max_tokens", 4_000),
+])
+def test_changed_build_policy_resets_retry(parts, monkeypatch, setting, value):
+    _, dag, config, clock = parts
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    model = Model(lambda text, _: ("Unavailable.", 3))
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 1
+    clock.current += timedelta(hours=1)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 1
+    clock.current += timedelta(minutes=10)
+    setattr(config, setting, value)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 1
+    assert _row(parts, "day", MONDAY)["error"].startswith("rollup-retry 1 ")
+
+
+@pytest.mark.parametrize(("kind", "builder"), [("day", build_day), ("week", build_week)])
+def test_rejected_restore_is_timed_and_returns_no_row(parts, monkeypatch, kind, builder):
+    store, dag, _, clock = parts
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    assert _build(parts, build_day, MONDAY, Model())["status"] == "ready"
+    assert _build(parts, builder, MONDAY, Model())["status"] == "ready"
+    with store.connection:
+        store.connection.execute("UPDATE lcm_rollups SET status='stale' WHERE period_kind=?", (kind,))
+    publish = RollupStore.mark_ready
+
+    def change_during_restore(self, *args, **kwargs):
+        with dag.connection:
+            if kind == "day":
+                dag.connection.execute("UPDATE messages SET timestamp=?", (_ts(MONDAY, 17),))
+            else:
+                dag.connection.execute("UPDATE lcm_rollups SET summary='Changed daily account.' WHERE period_kind='day'")
+        return publish(self, *args, **kwargs)
+
+    monkeypatch.setattr(RollupStore, "mark_ready", change_during_restore)
+    model = Model()
+    result = _build(parts, builder, MONDAY, model, attempt_cutoff=clock.current.isoformat())
+    row = _row(parts, kind, MONDAY)
+    assert row["error"].startswith("rollup-retry 1 ")
+    assert result is None
+    assert model.requests == []
+
+
+@pytest.mark.parametrize("kind", ["day", "week"])
+def test_rejected_publication_is_not_reported_built(parts, monkeypatch, kind):
+    _, dag, config, _ = parts
+    config.rollup_builds_per_pass = 1
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    if kind == "week":
+        assert _build(parts, build_day, MONDAY, Model())["status"] == "ready"
+
+    def change_input(text, _):
+        with dag.connection:
+            if kind == "day":
+                dag.connection.execute("UPDATE messages SET timestamp=?", (_ts(MONDAY, 17),))
+            else:
+                dag.connection.execute("UPDATE lcm_rollups SET summary='Changed daily account.' WHERE period_kind='day'")
+        return "Dated account.", 1
+
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", Model(change_input))
+    usage = []
+    assert run_rollup_maintenance(dag, config, SCOPE, usage=usage) == 1
+    assert _row(parts, kind, MONDAY)["status"] == "stale"
+    assert [(row["kind"], row["built"]) for row in usage] == [(kind, "no")]
+
+
+def test_rebuild_withdraws_month_before_attempting_whole_week(parts, monkeypatch):
+    _, dag, config, clock = parts
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    for fn, day in ((build_day, MONDAY), (build_week, MONDAY), (build_month, MONTH)):
+        assert _build(parts, fn, day, Model())["status"] == "ready"
+
+    def fail_week(text, _):
+        assert text.startswith("[Day ")
+        return "Unavailable.", 3
+
+    model = Model(fail_week)
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    monkeypatch.setattr(recent, "datetime", clock)
+    config.temporal_rollups_enabled = True
+    engine = SimpleNamespace(
+        _dag=dag, _config=config, current_session_id=SCOPE, _summary_circuit_breaker=None,
+        _rollup_spend_guard=None, try_acquire_rollup_operator_lease=lambda scope: scope,
+        release_rollup_operator_lease=lambda _: None,
+    )
+    month_id = _row(parts, "month", MONTH)["rollup_id"]
+
+    def served_rollup_ids():
+        payload = json.loads(recent.lcm_recent({"period": "month:2026-11"}, engine=engine))
+        return {section["rollup_id"] for section in payload["sections"] if "rollup_id" in section}
+
+    assert month_id in served_rollup_ids()
+    _rollups_rebuild_text(["week", MONDAY.isoformat()], engine)
+    assert len(model.requests) == 1
+    assert _row(parts, "week", MONDAY)["status"] != "ready"
+    assert _row(parts, "month", MONTH)["status"] == "stale"
+    assert month_id not in served_rollup_ids()
+
+
+@pytest.mark.parametrize("retry_kind", ["day", "week"])
+def test_retry_publication_requests_one_follow_up(parts, monkeypatch, retry_kind):
+    _, dag, config, clock = parts
+    _node(dag, "Generated source.", [_ts(MONDAY)])
+    if retry_kind == "week":
+        assert _build(parts, build_day, MONDAY, Model())["status"] == "ready"
+
+    model = Model(lambda text, _: ("Unavailable.", 3))
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 1
+    clock.current += timedelta(hours=1)
+    model.answer = "Dated account."
+    passes = [False]
+    for continuation in passes:
+        assert len(passes) <= 2
+        run_rollup_maintenance(
+            dag, config, SCOPE, after_compaction=True, continuation=continuation,
+            on_catchup_remaining=lambda: passes.append(True),
+        )
+    assert passes == [False, True]
+    assert _row(parts, "week", MONDAY)["status"] == "ready"
+    assert _row(parts, "month", MONTH)["status"] == "ready"
+
+
+def test_late_summary_adds_previously_uncovered_day_to_week(parts, monkeypatch):
+    _, dag, config, clock = parts
+    _node(dag, "Monday source.", [_ts(MONDAY)])
+    stamp = _ts(FRIDAY)
+    with dag.connection:
+        message = dag.connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (SCOPE, "Friday note.", stamp),
+        ).lastrowid
+    model = Model()
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    for _ in range(3):
+        run_rollup_maintenance(dag, config, SCOPE)
+    assert _row(parts, "day", FRIDAY) is None
+    week = _row(parts, "week", MONDAY)
+    assert week["status"] == "ready"
+
+    dag.add_node(SummaryNode(
+        session_id=SCOPE, depth=0, summary="Friday source.", token_count=4,
+        source_token_count=4, source_ids=[message], source_type="messages",
+        created_at=stamp, earliest_at=stamp, latest_at=stamp,
+    ))
+    clock.current += timedelta(hours=1)
+    model.requests.clear()
+    for _ in range(3):
+        run_rollup_maintenance(dag, config, SCOPE)
+    assert _row(parts, "day", FRIDAY)["status"] == "ready"
+    rebuilt = _row(parts, "week", MONDAY)
+    assert rebuilt["status"] == "ready" and rebuilt["source_fingerprint"] != week["source_fingerprint"]
+    assert any("[Day 2026-11-06 (UTC)]" in text for text in model.requests)

@@ -52,12 +52,13 @@ class _RetryState:
     policy: str
     previous_error: str | None
     fingerprint: str = ""
+    automatic: bool = True
 
     def encode(self, reason, generation, *, failed=False):
         if not (failed or self.fingerprint):
-            return f"rollup-wait {generation} {self.policy}\n{reason}" if self.policy else reason
+            return f"rollup-wait {generation} {self.policy}\n{reason}" if self.automatic else reason
         count, _, previous = read_rollup_retry(self.previous_error)
-        fingerprint = self.fingerprint or "-"
+        fingerprint = f"{self.fingerprint or '-'}|{self.policy}"
         count = min(int(count) + 1, 6) if previous == fingerprint else 1
         due = datetime.now(timezone.utc) + timedelta(hours=min(2 ** (count - 1), 24))
         return f"rollup-retry {count} {due.isoformat()} {fingerprint}\n{reason}; next attempt {due.isoformat()}"
@@ -89,6 +90,7 @@ class RollupStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
+        self.published_parents: set[tuple[str, str]] = set()
         self._init_db()
 
     def _init_db(self) -> None:
@@ -309,7 +311,7 @@ class RollupStore:
         return RollupBuildToken(
             rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
             row["summary"], row["token_count"], digest or None,
-            _RetryState(retry_policy if attempt_cutoff is not None else "", previous[0] if previous else None)
+            _RetryState(retry_policy, previous[0] if previous else None, automatic=attempt_cutoff is not None)
             if retry_policy else None,
         )
 
@@ -499,6 +501,7 @@ class RollupStore:
                     """,
                     ((kind, start, owned["scope"]) for kind, start in parents),
                 )
+                self.published_parents.update(parents)
         return True
 
     def mark_failed(self, token: RollupBuildToken, error: str) -> bool:
@@ -648,6 +651,15 @@ class RollupStore:
                      reset_retry and (period_kind, period_start, scope) in requested),
                 )
                 affected += int(cur.rowcount or 0)
+                if reset_retry and cur.rowcount and period_kind == "week":
+                    self._conn.execute(
+                        """UPDATE lcm_rollups SET status='stale', generation=generation + 1,
+                               lease_expires_at=NULL, lease_nonce=''
+                           WHERE period_kind='month' AND period_start=date(?, 'start of month') AND scope=?
+                             AND period_start=date(?, '+6 days', 'start of month')
+                             AND (source_fingerprint GLOB 'first:*' OR source_fingerprint GLOB 'catchup:first:*')""",
+                        (period_start, scope, period_start),
+                    )
         return affected
 
     def seed_missing(self, targets: Sequence[tuple[str, str, str]]) -> None:
