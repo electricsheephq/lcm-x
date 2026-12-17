@@ -726,10 +726,357 @@ def test_profile_scoped_hook_ignores_foreign_home_and_mismatched_manager(unload_
 
 
 def test_existing_sqlite_target_handles_windows_unc_paths(monkeypatch):
-    """Windows UNC paths must not build invalid ``file://host/share?mode=rw`` SQLite URIs."""
+    """Windows UNC paths rewrite ``file://host/share`` to atomic empty-authority ``file:////host/share?mode=rw``."""
     monkeypatch.setattr(Path, "is_file", lambda _self: True)
     monkeypatch.setattr(Path, "resolve", lambda self: self)
     monkeypatch.setattr(Path, "as_uri", lambda _self: "file://fileserver/share/lcm.db")
     target, use_uri = db_bootstrap.existing_sqlite_target(r"\\fileserver\share\lcm.db")
-    assert use_uri is False
-    assert target == r"\\fileserver\share\lcm.db"
+    assert use_uri is True
+    assert target == "file:////fileserver/share/lcm.db?mode=rw"
+
+
+def test_update_from_response_persists_telemetry_and_closes_reopen_race(unload_lab):
+    """Unloaded clones persist compaction telemetry via update_from_response and never leak on unleased reopen."""
+    engine, ctx = unload_lab.register()
+    engine.on_session_start("ufr", platform="cli")
+    engine.ingest([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}])
+    engine.update_from_response({"prompt_tokens": 111})
+    ctx.unload_callbacks[0]()
+    assert engine.__dict__["_store"]._conn is None
+
+    engine.update_from_response({"prompt_tokens": 222})
+    assert engine.__dict__["_store"]._conn is None
+    with engine._storage_lease():
+        tel = engine._store.read_compaction_telemetry("ufr")
+    assert tel and tel.get("last_observed_prompt_tokens") == 222
+    assert not engine._has_open_physical_connections()
+
+    # Unleased reopen racing last lease exit must still close handles cleanly.
+    store = engine.__dict__["_store"]
+    orig_reopen = store._reopen_connection
+    entered, proceed = threading.Event(), threading.Event()
+    lease_entered, lease_release = threading.Event(), threading.Event()
+
+    def slow_reopen(**kwargs):
+        entered.set()
+        assert proceed.wait(5)
+        return orig_reopen(**kwargs)
+
+    # Deterministic barrier check: unleased reopen racing last lease exit closes handles cleanly.
+    store._reopen_connection = slow_reopen
+    try:
+        def hold_lease():
+            with engine._storage_lease():
+                lease_entered.set()
+                assert lease_release.wait(5)
+
+        def unleased_touch():
+            assert lease_entered.wait(5)
+            _ = engine._store
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_hold = pool.submit(hold_lease)
+            f_touch = pool.submit(unleased_touch)
+            assert entered.wait(5)
+            lease_release.set()
+            time.sleep(0.05)
+            proceed.set()
+            f_touch.result(timeout=5)
+            f_hold.result(timeout=5)
+    finally:
+        store._reopen_connection = orig_reopen
+    assert not engine._has_open_physical_connections()
+    (unload_lab.home / "lcm.db").unlink()
+
+
+def test_concurrent_ingest_and_shutdown_do_not_deadlock(unload_lab, monkeypatch):
+    """Shutdown waits for active storage leases before taking _storage_lock, avoiding ABBA deadlock with ingest."""
+    engine, ctx = unload_lab.register()
+    engine.on_session_start("dl", platform="cli")
+    engine.ingest([{"role": "user", "content": "init"}])
+    ctx.unload_callbacks[0]()
+    entered, proceed = threading.Event(), threading.Event()
+    orig_prep = engine._prepare_ingest_ledger
+
+    def paused_prep(*args, **kwargs):
+        entered.set()
+        assert proceed.wait(5)
+        return orig_prep(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_prepare_ingest_ledger", paused_prep)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ing = pool.submit(
+            engine.ingest,
+            [{"role": "user", "content": "init"}, {"role": "assistant", "content": "r1"}],
+        )
+        assert entered.wait(5)
+        f_shut = pool.submit(engine.shutdown)
+        time.sleep(0.05)
+        proceed.set()
+        f_ing.result(timeout=5)
+        f_shut.result(timeout=5)
+    assert engine._stable_use_closed and not engine._has_open_physical_connections()
+    (unload_lab.home / "lcm.db").unlink()
+
+
+def test_failed_reopen_closes_conn_and_enforces_schema_version(unload_lab):
+    """Failed _reopen_connection closes & clears _conn so refused schema versions cannot leak or bypass guards."""
+    engine, ctx = unload_lab.register()
+    engine.on_session_start("sv", platform="cli")
+    engine.ingest([{"role": "user", "content": "ok"}])
+    ctx.unload_callbacks[0]()
+    db = unload_lab.home / "lcm.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA user_version = 99999")
+        conn.commit()
+    for _ in range(4):
+        with engine._storage_lease():
+            with pytest.raises(Exception):
+                _ = engine._store
+        assert engine.__dict__["_store"]._conn is None
+        assert engine.__dict__["_dag"]._conn is None
+        assert engine.__dict__["_lifecycle"]._conn is None
+    db.unlink()
+
+
+def test_multiple_detached_pending_tails_sharing_store_flush_after_unload(unload_lab, tmp_path, monkeypatch):
+    """All detached pending tails sharing one unloaded store reopen and flush cleanly."""
+    from hermes_lcm import engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "_SESSION_END_BUSY_TIMEOUT_MS", 50)
+    engine, ctx = unload_lab.register()
+    engine.on_session_start("t1", platform="cli")
+    engine.ingest([{"role": "user", "content": "m1"}])
+    db_a = unload_lab.home / "lcm.db"
+    home_b = tmp_path / "profiles" / "second"
+    blocker = sqlite3.connect(db_a, isolation_level=None)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        engine.on_session_end("t1", [{"role": "user", "content": "m1"}, {"role": "assistant", "content": "tail1"}])
+        engine.on_session_end(
+            "t1",
+            [{"role": "user", "content": "m1"}, {"role": "assistant", "content": "tail1"}, {"role": "user", "content": "tail2"}],
+        )
+        assert len(engine._pending_session_tails) >= 2
+        old_store = engine._pending_session_tails[0]["store"]
+        assert all(t["store"] is old_store for t in engine._pending_session_tails)
+        engine._rebind_storage_for_home(str(home_b))
+        monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+        ctx.unload_callbacks[0]()
+        assert old_store._conn is None and getattr(old_store, "_released_by_unload", False) is True
+    finally:
+        try:
+            blocker.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        blocker.close()
+    engine.shutdown()
+    contents = {row[3] for row in _read_rows(db_a)}
+    assert {"m1", "tail1", "tail2"}.issubset(contents)
+    db_a.unlink()
+    (home_b / "lcm.db").unlink()
+
+
+def test_reopen_enforces_store_guard_and_fixed_relative_identity(unload_lab, tmp_path, monkeypatch):
+    """Reopen re-checks StoreGuard ownership and stays bound to original open-time identity across chdir."""
+    from hermes_lcm.store_owner import StoreOwnerRefused
+
+    shared_db = tmp_path / "shared-guarded.db"
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(shared_db))
+    monkeypatch.setenv("LCM_ALLOW_SHARED_DATABASE", "false")
+    e1, c1 = unload_lab.register()
+    e1.on_session_start("s1", platform="cli")
+    e1.ingest([{"role": "user", "content": "before"}])
+    c1.unload_callbacks[0]()
+    with closing(sqlite3.connect(shared_db)) as conn:
+        conn.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('profile:owner', 'foreign-profile')")
+        conn.commit()
+    with e1._storage_lease():
+        with pytest.raises(StoreOwnerRefused):
+            _ = e1._store
+    assert not e1._has_open_physical_connections()
+    shared_db.unlink()
+
+    dir_a = tmp_path / "cwd_a"
+    dir_b = tmp_path / "cwd_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    monkeypatch.chdir(dir_a)
+    monkeypatch.setenv("LCM_DATABASE_PATH", "rel.db")
+    monkeypatch.setenv("LCM_ALLOW_SHARED_DATABASE", "true")
+    e2, c2 = unload_lab.register()
+    e2.on_session_start("rel", platform="cli")
+    e2.ingest([{"role": "user", "content": "in_a_1"}])
+    c2.unload_callbacks[0]()
+    monkeypatch.chdir(dir_b)
+    sqlite3.connect(dir_b / "rel.db").close()
+    e2.ingest([{"role": "user", "content": "in_a_1"}, {"role": "assistant", "content": "in_a_2"}])
+    assert not e2._has_open_physical_connections()
+    assert [r[3] for r in _read_rows(dir_a / "rel.db")] == ["in_a_1", "in_a_2"]
+    with closing(sqlite3.connect(dir_b / "rel.db")) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
+    (dir_a / "rel.db").unlink()
+    (dir_b / "rel.db").unlink()
+
+
+def test_group_closing_blocks_rebind_and_clamps_overflow_deadline(unload_lab, tmp_path, monkeypatch):
+    """group.closing blocks foreign-profile rebind immediately, and huge timeout values clamp without OverflowError."""
+    from hermes_lcm.engine_registry import _unload_deadline_seconds
+
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "1e200")
+    assert _unload_deadline_seconds() == 86400.0
+    monkeypatch.delenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", raising=False)
+
+    engine, _ = unload_lab.register()
+    engine._unload_group.closing.set()
+    with pytest.raises(RuntimeError, match="unloaded"):
+        engine._rebind_storage_for_home(str(tmp_path / "other-profile"))
+
+
+def test_scheduler_exits_after_busy_stop_if_idle_and_unload_drains_late_workers(unload_lab):
+    """stop_if_idle arms worker exit even while busy, and unload waits for active leases before draining bg workers."""
+    from hermes_lcm import maintenance_scheduler as ms
+
+    sched = ms._ROLLUP_MAINTENANCE_SCHEDULER
+    started, release = threading.Event(), threading.Event()
+    sched.schedule((str(unload_lab.home / "sched.db"), "s"), lambda: (started.set(), release.wait(5)), owner=object())
+    assert started.wait(5)
+    assert sched.stop_if_idle(timeout=0.05) is False
+    release.set()
+    deadline = time.monotonic() + 3.0
+    while sched._worker is not None and sched._worker.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sched._worker is None or not sched._worker.is_alive()
+
+    engine, ctx = unload_lab.register()
+    engine.on_session_start("phase", platform="cli")
+    engine.ingest([{"role": "user", "content": "hi"}])
+    in_lease, allow_spawn, worker_done = threading.Event(), threading.Event(), threading.Event()
+
+    def active_op():
+        with engine._storage_lease():
+            in_lease.set()
+            assert allow_spawn.wait(5)
+            engine._assertion_extraction_idle.clear()
+
+            def bg_worker():
+                with closing(sqlite3.connect(unload_lab.home / "lcm.db")) as conn:
+                    time.sleep(0.08)
+                    conn.execute("SELECT 1").fetchone()
+                engine._assertion_extraction_idle.set()
+                worker_done.set()
+
+            threading.Thread(target=bg_worker, daemon=True).start()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_op = pool.submit(active_op)
+        assert in_lease.wait(5)
+        f_unload = pool.submit(ctx.unload_callbacks[0])
+        time.sleep(0.03)
+        allow_spawn.set()
+        f_op.result(timeout=5)
+        f_unload.result(timeout=5)
+    assert worker_done.is_set()
+    (unload_lab.home / "lcm.db").unlink()
+
+
+def test_post_unload_recall_hybrid_grep_and_sender_provenance_across_reload(unload_lab):
+    """Retained clones keep lcm_recall, hybrid grep, and Telegram sender provenance across unload and fresh import."""
+    proto1, ctx1 = unload_lab.register()
+    clone = proto1.clone_for_agent()
+    clone.on_session_start("tg1", platform="telegram")
+    msg1 = {"role": "user", "content": "xylophone nebula telemetry"}
+    ctx1.hooks["pre_llm_call"](
+        session_id="tg1", conversation_id="tg1", turn_id="turn-1",
+        conversation_history=[msg1], sender_id="abc", platform="telegram",
+    )
+    ctx1.unload_callbacks[0]()
+    clone.ingest([msg1])
+
+    recall = json.loads(clone.handle_tool_call("lcm_recall", {"query": "xylophone"}))
+    assert recall["total_results"] >= 1
+    hybrid = json.loads(clone.handle_tool_call("lcm_grep", {"query": "xylophone", "mode": "hybrid"}))
+    assert "error" not in hybrid and hybrid.get("results")
+    assert not clone._has_open_physical_connections()
+
+    pkg2 = unload_lab.fresh_pkg("r2_sender")
+    _, ctx2 = unload_lab.register(pkg=pkg2, manager=ctx1._manager)
+    msg2 = {"role": "user", "content": "follow-up after fresh import"}
+    ctx2.hooks["pre_llm_call"](
+        session_id="tg1", conversation_id="tg1", turn_id="turn-2",
+        conversation_history=[msg1, msg2], sender_id="xyz", platform="telegram",
+    )
+    clone.ingest([msg1, msg2])
+    ctx2.unload_callbacks[0]()
+    db = unload_lab.home / "lcm.db"
+    with closing(sqlite3.connect(db)) as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
+        sender_col = next(c for c in cols if "sender" in c)
+        senders = [r[0] for r in conn.execute(f"SELECT {sender_col} FROM messages ORDER BY store_id").fetchall()]
+    assert senders == ["telegram:abc", "telegram:xyz"]
+    db.unlink()
+
+
+def test_atomic_first_open_owner_scoped_leaf_prep_and_deleted_db_status_rotate(unload_lab, monkeypatch):
+    """Atomic first-open never recreates deleted DB; leaf_prep unload is owner-scoped; backup_dir/status/rotate behave cleanly."""
+    import contextvars
+    from hermes_lcm import leaf_prep
+
+    # 1. backup_dir & rotate_backup_path on unused unloaded engine do not open/create DB.
+    e_lazy, c_lazy = unload_lab.register()
+    c_lazy.unload_callbacks[0]()
+    _ = e_lazy.backup_dir()
+    _ = e_lazy.rotate_backup_path()
+    db = unload_lab.home / "lcm.db"
+    assert not db.exists() and not e_lazy._has_open_physical_connections()
+
+    # 2. Atomic lazy first-open when file disappears between check and sqlite3.connect.
+    unload_lab.home.mkdir(parents=True, exist_ok=True)
+    sqlite3.connect(db).close()
+    e_atom, c_atom = unload_lab.register()
+    c_atom.unload_callbacks[0]()
+    orig_bind = e_atom._bind_storage
+
+    def deleting_bind(path, home=""):
+        db.unlink()
+        return orig_bind(path, home)
+
+    monkeypatch.setattr(e_atom, "_bind_storage", deleting_bind)
+    with e_atom._storage_lease():
+        with pytest.raises(sqlite3.OperationalError):
+            _ = e_atom._store
+    assert not db.exists()
+
+    # 3. Owner-scoped leaf_prep discard leaves sibling registration's queued job intact.
+    ea, ca = unload_lab.register()
+    eb, cb = unload_lab.register()
+    lp = leaf_prep._LEAF_PREP
+    with lp._condition:
+        gen = lp._generations.get(str(db), 0)
+        lp._jobs[(str(db), "ca")] = leaf_prep._Job(
+            str(db), str(unload_lab.home), "sa", "ca", 0, gen, ea._config, "fp",
+            100, 100, 1000, 50, None, None, None, contextvars.copy_context(), owner=ea._unload_group,
+        )
+        lp._jobs[(str(db), "cb")] = leaf_prep._Job(
+            str(db), str(unload_lab.home), "sb", "cb", 0, gen, eb._config, "fp",
+            100, 100, 1000, 50, None, None, None, contextvars.copy_context(), owner=eb._unload_group,
+        )
+    ca.unload_callbacks[0]()
+    with lp._condition:
+        assert (str(db), "ca") not in lp._jobs
+        assert (str(db), "cb") in lp._jobs
+        assert lp._generations.get(str(db), 0) == gen
+        lp._jobs.pop((str(db), "cb"), None)
+    cb.unload_callbacks[0]()
+
+    # 4. get_status() and rotate_active_session() handle deleted DB cleanly after unload.
+    e_del, c_del = unload_lab.register()
+    e_del.on_session_start("gone", platform="cli")
+    e_del.ingest([{"role": "user", "content": "gone"}])
+    c_del.unload_callbacks[0]()
+    db.unlink()
+    st = e_del.get_status()
+    assert st.get("database_missing") is True
+    rot = e_del.rotate_active_session(apply=False)
+    assert rot.get("ok") is False and rot.get("reason") == "database_missing"
+    assert not db.exists()
