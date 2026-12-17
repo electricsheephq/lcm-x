@@ -204,7 +204,8 @@ def search_key(tokenizer, query, kind):
         tokenizer.execute("DELETE FROM words")
         tokenizer.execute("INSERT INTO words VALUES (?)", (term,))
         tokens.add(tuple(t for (t,) in tokenizer.execute("SELECT term FROM terms ORDER BY offset")))
-    return "fts", frozenset(tokens)
+    # Only an identifier falls back to an OR search after a clean phrase miss.
+    return "fts", kind, frozenset(tokens)
 
 
 def draw_queries(conn, excluded=None):
@@ -234,12 +235,12 @@ def draw_queries(conn, excluded=None):
                     if not remaining:
                         break
 
-    targets = literal_targets(conn, {q for _, _, aliases in entries.values() for q in aliases}, excluded)
+    targets = literal_targets(conn, {next(iter(aliases)) for _, _, aliases in entries.values()}, excluded)
     key = token_bytes(32)
     public, private = [], []
     for index, (group, kind, aliases) in enumerate(entries.values(), 1):
         query = next(iter(aliases))
-        ids = sorted({target for alias in aliases for target in targets[alias]})
+        ids = sorted(targets[query])  # of the spelling that is run
         public.append({"index": index, "set": group, "hash": digest(key, query.encode(), "sha256").hex(),
                        "kind": kind, "band": band_of(len(ids)), "target_count": len(ids),
                        "occurrences": sum(aliases.values())})

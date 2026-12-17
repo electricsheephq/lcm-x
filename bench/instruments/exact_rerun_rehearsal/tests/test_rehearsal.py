@@ -633,3 +633,33 @@ def test_draw_canonicalizes_a_surrogate_in_a_past_query(tmp_path):
         index, private, _ = draw_queries(store._conn)
         assert index[0]["set"] == "R"
         assert private[0] == {"index": 1, "query": query, "targets": [target]}
+
+
+def test_targets_belong_to_the_spelling_that_is_run(tmp_path):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import draw_queries
+    from hermes_lcm.store import MessageStore
+
+    with closing(MessageStore(tmp_path / "spelling.sqlite3", hermes_home=str(tmp_path))) as store:
+        store.append("synthetic", {"role": "user", "content": "one running dog here"})
+        store.append_batch("synthetic", [{"role": "assistant", "content": "", "tool_calls": [{
+            "id": f"call-{n}", "type": "function",
+            "function": {"name": "lcm_recall", "arguments": json.dumps({"query": query})},
+        }]} for n, query in enumerate(('"running dogs"', '"running dog"'))], source="chat")
+        index, private, _ = draw_queries(store._conn)
+        rows = [(row["occurrences"], row["target_count"]) for row in index if row["set"] == "R"]
+        assert rows == [(2, 0)] and private[0]["query"] == '"running dogs"'
+
+
+def test_an_identifier_and_its_words_in_quotes_are_two_queries(tmp_path):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import draw_queries
+    from hermes_lcm.store import MessageStore
+
+    with closing(MessageStore(tmp_path / "kinds.sqlite3", hermes_home=str(tmp_path))) as store:
+        store.append_batch("synthetic", [{"role": "assistant", "content": "", "tool_calls": [{
+            "id": f"call-{n}", "type": "function",
+            "function": {"name": "lcm_recall", "arguments": json.dumps({"query": query})},
+        }]} for n, query in enumerate(("inventory_2041_x9", '"inventory 2041 x9"'))], source="chat")
+        index, _, _ = draw_queries(store._conn)
+        assert sorted(row["kind"] for row in index if row["set"] == "R") == ["identifier", "quoted"]
