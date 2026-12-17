@@ -337,6 +337,7 @@ jobs:
           - bench/instruments/exact_rerun_rehearsal/tests
           - bench/instruments/gate_kit/tests
           - bench/instruments/history_card/tests
+          - bench/instruments/long_results/tests
           - bench/instruments/quick_card/tests
           - bench/instruments/reliability
           - bench/instruments/rollup_turn_cell/tests

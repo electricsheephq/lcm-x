@@ -1,0 +1,32 @@
+## Decisions
+**D1. Inventory of the copy, by code:** tool results by form (in full, each kind of stub, the host's own note, "may be structured"), sizes, missing or mismatched files, and how many results were opened with `lcm_expand` at least once (by exact reference, with a successful answer). No count of repeated calls: the stored rows do not show when a stub replaced the result.
+
+**D2. 60 cases are drawn** with a fixed seed: results over 12,000 characters whose file is there and which are not "may be structured", at most 6 from one session, without LCM-X's own tools, helper sessions and hidden copies. The person works through them in order, for at most one hour. The first five are timed and shown as a forecast.
+
+**"May be structured"** (added 22:15 UTC, after a probe, before any data): the copy cannot always tell a structured result from a text that looks the same. A result counts as "may be structured" if its file carries the mark, or if its text is a JSON list of objects that all have a `type`, the form in which hosts store blocks. Every other text, other JSON included, is text. The inventory gives both numbers.
+
+**D3. One fact for each case, marked before anything else is shown.** The view shows the person's request, the call with its arguments, the size, the last lines, and the full result to search in. The person copies the shortest passage that holds the decisive fact (at most 200 characters), or marks "no fact that matters" or "cannot say".
+
+**D4. Where the fact still stands.** Code looks for the passage, with spaces and letter case evened out:
+
+| Text | What it is |
+|---|---|
+| **S** | The stored summary that covers the call, if there is one |
+| **B** | The agent's own words after this result and before the next tool result or message. Not counted if the fact already stood in the session before the call |
+| **A** | Today's excerpt, 600 + 300 characters, by the product's function. It is what the writer could see, not proof that it did |
+| **E** | Same length, other split: 200 + 700 |
+| **L** | Longer: 400 + 1,600 |
+| Side readings | 450 + 450; 800 + 3,200; 12,000 from the start |
+
+S and B can say the same thing in other words. Where code does not find the passage there, the person sees that text and marks: says it, says it wrongly, does not say it.
+
+**D5. Private:** the view, the passages and the texts stay on the machine, mode 600. Only ids, marks, counts and lengths leave; the output check of the exact-search rehearsal is used.
+
+## How it is read, fixed before any data
+All shares with their 95% interval (Wilson). Cases without a summary yet are counted apart.
+1. **Survives:** S or B holds the fact, and the interval's lower end is at least 65% (40 of 50 does that). Then no work on stubs or excerpts.
+2. **Often lost:** the upper end is at most 75% (31 of 50 does that). Anything between reads **OPEN**.
+3. **A better excerpt:** E against A, and L against A, counted case by case, among ALL cases with a fact. Better if at least 10 points more and the exact paired test gives p below 0.025 for each of the two. Beside it: how many of the gains are cases that neither S nor B holds.
+
+**What follows:** "often lost" and a better excerpt: I propose that excerpt for the summary writer's input, with its cost in tokens. Everything else: the numbers are reported and nothing is proposed. This test says nothing about the text of the stub; that has 512 characters and would need its own.
+With fewer than 40 cases with a fact: NOT READABLE.
