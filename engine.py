@@ -3796,34 +3796,60 @@ class LCMEngine(
         return _leaf_target_tokens_for(self._config, source_tokens)
 
     def _covered_aside_rests(self) -> bool:
-        """#3202: whether a failed summary call keeps the covered-messages retry out of this conversation for now."""
-        return getattr(self, "_covered_aside_brake", {}).get(self._hold_conversation_key(), 0.0) > time.monotonic()
+        """#3202: whether the covered-messages retry stays out of this conversation now: it rests, or the last call is main's."""
+        return (getattr(self, "_covered_aside_brake", {}).get(self._hold_conversation_key(), 0.0) > time.monotonic()
+                or self._summary_spend_guard.remaining() <= 1)
 
-    def _rest_covered_aside(self, seconds) -> None:
-        """Keep the covered-messages retry out of this conversation for the circuit's cooldown; a restart forgets it."""
-        self._covered_aside_brake = {**getattr(self, "_covered_aside_brake", {}),
-                                     self._hold_conversation_key(): time.monotonic() + max(0, int(seconds or 0))}
+    def _rest_covered_aside(self, key) -> None:
+        """Rest the retry in conversation ``key`` for ten minutes, or for the circuit's cooldown or the spend window when
+        that is longer. A failed attempt makes one uncounted call, so at most 6 an hour per conversation and engine,
+        whatever is configured; more only with another engine or process on it, a restart or a new conversation key."""
+        now = time.monotonic()
+        rest = max(600.0, self._summary_circuit_breaker.cooldown_seconds or 0, self._summary_spend_guard.window_seconds)
+        self._covered_aside_brake = {**{k: until for k, until in getattr(self, "_covered_aside_brake", {}).items()
+                                        if until > now}, key: now + rest}
 
-    def _retry_summary_breaker(self):
-        """#3202: a copy of the summary circuit for the covered-messages retry's call, and the function that gives its
-        events to the engine's circuit once the retry's leaf is stored. A failed retry call changes no later admission."""
+    @contextlib.contextmanager
+    def _retry_summary_breaker(self, budget):
+        """#3202: the covered-messages attempt's call runs on copies of the summary circuit, the spend guard and the route
+        estimates; the yielded function gives a stored leaf's writes to the engine's own. Once the call is made, the
+        copied circuit stops every further route: an attempt makes one call."""
         shared, events = self._summary_circuit_breaker, []
         with shared._lock:
             private = copy.copy(shared)
             private._failures, private._rejections = dict(shared._failures), dict(shared._rejections)
             private._open_until, private._config_episodes = dict(shared._open_until), set(shared._config_episodes)
             private._route_state = copy.deepcopy(shared._route_state)
+        guard, estimates = self._summary_spend_guard, budget.estimates
+        with guard._lock:
+            spend = copy.copy(guard)
+            spend._calls, spend._lock = list(guard._calls), threading.Lock()
         for name in ("note_route", "record_success", "release_hang", "record_hang", "record_config_error",
-                     "record_failure", "record_rejection"):
-            def record(*args, _name=name, **kwargs):
-                events.append((_name, args, kwargs))
-                return getattr(type(private), _name)(private, *args, **kwargs)
-            setattr(private, name, record)
+                     "record_failure", "record_rejection", "try_record_call"):
+            on, to = (spend, guard) if name == "try_record_call" else (private, shared)
+            def record(*args, _name=name, _on=on, _to=to, **kwargs):
+                kwargs.update({"now": time.monotonic()} if _on is spend else {})  # the slot's time, for the replay
+                if (got := getattr(type(_on), _name)(_on, *args, **kwargs)) is not False:
+                    events.append((_to, "record_call" if _on is spend else _name, args, kwargs))
+                return got
+            setattr(on, name, record)
 
-        def replay():
-            for name, args, kwargs in events:
-                getattr(shared, name)(*args, **kwargs)
-        return private, replay
+        def allows(model, **kwargs):
+            if any(to is guard for to, *_ in events):
+                raise SweepBudgetExhausted("the covered-messages attempt made its call", reason="covered_aside_call")
+            return type(private).allows(private, model, **kwargs)
+        private.allows, budget.estimates = allows, copy.deepcopy(estimates)
+        self._thread_context.summary_breaker, self._thread_context.summary_spend_guard = private, spend
+
+        def replay(copied=budget.estimates):
+            for to, name, args, kwargs in events:
+                getattr(to, name)(*args, **kwargs)
+            vars(estimates).update(vars(copied))
+        try:
+            yield replay
+        finally:
+            del self._thread_context.summary_breaker, self._thread_context.summary_spend_guard
+            budget.estimates = estimates
 
     def _take_leaf_summary_model(self) -> str:
         """Return and clear the model that produced the last leaf summary (#441)."""
@@ -3866,10 +3892,11 @@ class LCMEngine(
                 initial_chunk,
                 config=self._config,
                 focus_topic=focus_topic,
-                # #3202: the covered-messages retry's call uses its own copy of the circuit
+                # #3202: the covered-messages retry's call uses its own copies of the circuit and the spend guard
                 circuit_breaker=getattr(vars(self).get("_thread_context"), "summary_breaker", None)
                 or self._summary_circuit_breaker,
-                spend_guard=self._summary_spend_guard,
+                spend_guard=getattr(vars(self).get("_thread_context"), "summary_spend_guard", None)
+                or self._summary_spend_guard,
                 serialize=serialize,
                 leaf_target_tokens=self._leaf_target_tokens,
                 next_rescue_chunk=self._next_leaf_rescue_chunk,

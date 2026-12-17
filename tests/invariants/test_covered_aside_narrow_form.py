@@ -563,9 +563,9 @@ def test_a_failed_retry_call_leaves_later_admission_as_main(tmp_path, monkeypatc
     assert outcomes[1]["result"][1] is True and outcomes[1]["result"][3] == "compacted"
 
 
-def test_a_failed_retry_call_rests_the_retry_for_the_circuit_cooldown(tmp_path, monkeypatch, clock):
-    """After a retry whose call failed, the retry is not tried in this conversation until the circuit's cooldown has
-    passed; main's own passes go on meanwhile."""
+def test_a_failed_retry_call_rests_the_retry(tmp_path, monkeypatch, clock):
+    """After a retry whose call failed, the retry is not tried in this conversation until its rest (the longer of the
+    circuit's cooldown and the spend guard's window) has passed; main's own passes go on meanwhile."""
     calls = []
     _hanging_retry(monkeypatch, clock, calls)
     engine = _open_one_route(tmp_path)
@@ -574,7 +574,8 @@ def test_a_failed_retry_call_rests_the_retry_for_the_circuit_cooldown(tmp_path, 
         _fresh_pass(engine, view)
         assert clock.tries == 1 and calls == [("retry", "m1")]
         engine.note_turn_complete()
-        clock.offset += engine._summary_circuit_breaker.cooldown_seconds - 10
+        clock.offset += max(engine._summary_circuit_breaker.cooldown_seconds,
+                            engine._summary_spend_guard.window_seconds) - 10
         view = _fresh_pass(engine, view)
         assert clock.tries == 1 and ("retry", "m1") not in calls[1:]  # within the cooldown: no retry, no retry call
         engine.note_turn_complete()
