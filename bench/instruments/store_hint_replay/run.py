@@ -159,13 +159,19 @@ def draw(source, cases_path, out, guard, *, marks_path=DEFAULT_MARKS):
     save(out / "turns.json", encode(index))
 
 
-def check_index(conn):
+def check_index(conn, *, compare_content=False):
     from .hint import table_exists
 
     if not table_exists(conn, "messages_fts_docsize") or conn.execute(
         "SELECT (SELECT count(*) FROM messages_fts_docsize) < (SELECT count(*) FROM messages)",
     ).fetchone()[0]:
         raise RehearsalError("NOT READABLE (word index is incomplete)")
+    if compare_content:
+        try:
+            # FTS5 rank=1 also checks the postings against the external content.
+            conn.execute("INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)")
+        except sqlite3.Error:
+            raise RehearsalError("NOT READABLE (word index is incomplete or inconsistent)") from None
 
 
 def replay_connection(copied):
@@ -272,11 +278,13 @@ def replay(source, out, guard):
     index = read.load_public(out / "turns.json", read.INDEX)
     copied = out / COPY
     backup(source, copied, digest)
+    # FTS5 exposes integrity-check as a write command. Close without committing it.
+    with closing(sqlite3.connect(copied.as_uri() + "?mode=rw", uri=True, timeout=0)) as conn:
+        check_index(conn, compare_content=True)
     with (
         replay_connection(copied) as conn,
         closing(sqlite3.connect(":memory:")) as scratch,
     ):
-        check_index(conn)
         scratch.execute("CREATE VIRTUAL TABLE prompt USING fts5(content)")
         scope = StoreScope(conn)
         scope.prepare_notes(conn)
@@ -303,6 +311,7 @@ def main():
         if name == "build":
             cli.add_argument("--rows", required=True, type=int)
             cli.add_argument("--host-notes", choices=("start", "end"))
+            cli.add_argument("--structured", action="store_true", help="store every third row as text parts")
         if name == "draw":
             cli.add_argument("--cases", required=True, type=Path)
             cli.add_argument("--marks-list", default=DEFAULT_MARKS, type=Path)
@@ -338,7 +347,7 @@ def main():
 
                 if args.rows < 1:
                     raise RehearsalError("build size must be positive")
-                build(args.store, args.rows, host_notes=args.host_notes)
+                build(args.store, args.rows, host_notes=args.host_notes, structured=args.structured)
             else:
                 from bench.instruments.history_card.run import load_cells
 

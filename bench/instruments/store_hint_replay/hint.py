@@ -35,7 +35,7 @@ from .rules import JUDGED, RULES
 TIME_LIMIT = 0.5
 # Every stub the product writes or once wrote; a second stub or any other text beside it does not match.
 STUB_OPENER = r"\[(?:GC'd e|E)xternalized (?:tool output|payload|LCM ingest payload):"
-STUB = re.compile(STUB_OPENER + rf"(?:(?!{STUB_OPENER}).)*;\s*ref=[^;\]]*\]", re.DOTALL)
+STUB = re.compile(STUB_OPENER + rf"(?:(?!{STUB_OPENER}).)*?;\s*ref=[^;\]]*\]", re.DOTALL)
 MAX_ROWS = max(rule.ceiling for rule in RULES.values()) + 1
 HOST_TIME = "m.observed_at"
 TOKEN = re.compile(r'[^\W_]+')
@@ -136,7 +136,8 @@ def availability(conn, *, summary=False):
 def stored_outside(conn):
     """Rows that hold nothing but the stub of a text kept in a file."""
     for row, content in conn.execute("SELECT store_id, content FROM messages WHERE instr(content, 'xternalized ')"):
-        if STUB.fullmatch((stored_text_content_for_pattern_matching(content) or "").strip()):
+        text = clean(content).strip()
+        if (match := STUB.match(text)) and match.end() == len(text):
             yield row, "stored outside"
 
 
@@ -227,15 +228,15 @@ class StoreScope:
 
     @scope_preparation()
     def prepare_notes(self, conn):
-        """Use a separate in-memory FTS overlay for rows changed by note stripping."""
+        """Index visible text in memory wherever decoding or note removal changes a row."""
         found = False
         for row, raw in conn.execute(
             "SELECT store_id, content FROM messages "
-            "WHERE instr(content, '<') OR instr(lower(content), 'untrusted context (metadata,')"
+            "WHERE substr(content, 1, 1) IN ('[', '{') "
+            "OR instr(content, '<') OR instr(lower(content), 'untrusted context (metadata,')"
         ):
-            content = stored_text_content_for_pattern_matching(raw) or ""
-            cleaned = strip_injected_context_blocks(content)
-            if cleaned == content:
+            cleaned = clean(raw)
+            if cleaned == raw:
                 continue
             if not found:
                 reset_id_table(conn, "hint_cleaned_ids")
@@ -289,10 +290,10 @@ def count_readings(text, boundary, conn, time_limit=TIME_LIMIT, *, scope=None, a
 
     def matching_rows(expression, literal):
         try:
-            def cursor(table, extra="", content="m.content"):
+            def cursor(table, extra=""):
                 return conn.execute(
                     f"SELECT m.store_id, m.timestamp, {scope.observed}, "
-                    f"{content if literal else 'NULL'} FROM {table} f JOIN messages m ON m.store_id=f.rowid "
+                    f"{'m.content' if literal else 'NULL'} FROM {table} f JOIN messages m ON m.store_id=f.rowid "
                     f"WHERE {table} MATCH :expression AND f.rowid <= :row AND {scope.where} {extra} "
                     "ORDER BY f.rowid DESC" + ("" if literal else " LIMIT :limit"),
                     dict(expression=expression, row=boundary.store_id, at=boundary.at, limit=MAX_ROWS),
@@ -302,7 +303,7 @@ def count_readings(text, boundary, conn, time_limit=TIME_LIMIT, *, scope=None, a
                 extra = "AND f.rowid NOT IN (SELECT store_id FROM temp.hint_cleaned_ids)" if scope.cleaned else ""
                 rows = cursors.enter_context(closing(cursor("messages_fts", extra)))
                 if scope.cleaned:
-                    overlay = cursors.enter_context(closing(cursor("hint_cleaned", content="f.content")))
+                    overlay = cursors.enter_context(closing(cursor("hint_cleaned")))
                     rows = merge(rows, overlay, key=lambda row: row[0], reverse=True)
                 for row, saved, observed, content in rows:
                     if expired():
@@ -351,6 +352,9 @@ def count_readings(text, boundary, conn, time_limit=TIME_LIMIT, *, scope=None, a
             prefix.extend(islice(rows, max(0, length - len(prefix))))
             hits = prefix[:length]
             if hits and hits[-1] is None:
+                # The next group has a fresh deadline and must start this lookup again.
+                del checked[key]
+                rows.close()
                 raise Deadline
             if len(hits) > rule.ceiling:
                 common.add(key)

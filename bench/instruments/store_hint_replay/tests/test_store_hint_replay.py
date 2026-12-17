@@ -379,14 +379,18 @@ def test_union_sheet_counts_marks_separately_and_both_rules_can_miss(tmp_path):
     assert read.render(entries, data, marks).splitlines()[-1] == "MISSED (strict (3), wide (1))"
 
 
+def isolated_cli_env(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    return {**os.environ, "HOME": str(home), "HERMES_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
+
+
 def test_safe_cli_roundtrip(tmp_path, store):
     canary = "fixturecase"
     cases = tmp_path / "cases.tsv"
     cases.write_text("turn\tanswer\n" + "".join(f"{turn}\t1\n" for turn in range(6, 21)))
     out = tmp_path / "out"
-    home = tmp_path / "home"
-    home.mkdir()
-    env = {**os.environ, "HOME": str(home), "HERMES_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = isolated_cli_env(tmp_path)
     before = sha256(store.read_bytes()).digest()
 
     def cli(command, *args):
@@ -428,7 +432,7 @@ raise SystemExit(run.main())
 """
     result = subprocess.run(
         [sys.executable, "-c", harness, "draw", "--store", str(store), "--cases", str(cases),
-         "--out", str(tmp_path / "out")], capture_output=True, text=True,
+         "--out", str(tmp_path / "out")], env=isolated_cli_env(tmp_path), capture_output=True, text=True,
     )
     assert result.returncode
     assert "socket attempt blocked" in result.stderr
@@ -482,6 +486,22 @@ def test_stored_note_cleaning_keeps_real_phrase_and_word_pairs(db):
     assert [(t.kind, t.count) for t in topics] == [("quoted", 5)]
 
 
+def test_structured_history_matches_visible_text(db):
+    from hermes_lcm.message_content import normalize_content_value
+
+    raw = normalize_content_value([{"type": "text", "text": "quartz"}, {"type": "text", "text": "garden bench"}])
+    for _ in range(5):
+        add(db, raw)
+    index(db)
+    scope = StoreScope(db)
+    boundary = Boundary(5, EPOCH + 2 * DAY)
+    state, topics = count_topics('"quartz garden" "quartz type" text type quartz', boundary, db, scope=scope)
+    assert state == "done"
+    assert {topic.expression: topic.ids for topic in topics} == {
+        '"quartz garden"': (5, 4, 3, 2, 1), '"quartz"': (5, 4, 3, 2, 1),
+    }
+
+
 @pytest.mark.parametrize("spelling", ["Dec-9", "v0.31.2rc1", "v2", "rc2", "3pm", "12th"])
 def test_amendment_two_non_topics(spelling):
     assert terms(f'{spelling} "{spelling}" order_42', exclude_numbers=True) == [
@@ -529,6 +549,38 @@ def test_rows_with_only_a_stub_are_counted(tmp_path, store):
     assert "Rows of the store that hold only a stub: 2" in read.render(entries, data, stored_outside=2)
 
 
+def test_prose_after_the_first_stub_trailer_counts(db):
+    row = add(db, f"{STUB} The quartz message continues; ref=other.json]")
+    for _ in range(4):
+        add(db, "quartz")
+    state, (topic,) = hits(db, "quartz")
+    assert state == "done"
+    assert row in topic.ids
+
+
+def test_stubs_surrounded_by_host_notes_are_still_excluded(db):
+    from hermes_lcm.message_content import normalize_content_value
+
+    note = "<active_memory>host note</active_memory>"
+    plain = add(db, f"{note}\n{STUB}\n{note}")
+    structured = add(db, normalize_content_value([{"type": "text", "text": f"{STUB}\n{note}"}]))
+    real = add(db, f"{note}\n{STUB}\nMore quartz prose")
+    scope = StoreScope(db)
+    assert scope.tool_exclusions == {plain: "stored outside", structured: "stored outside"}
+    assert scope.case_exclusion(db, real, EPOCH + DAY) is None
+
+
+def test_case_exclusion_reason_order(db):
+    session = "lcm-sidecar:fixture"
+    tool = add(db, STUB, role="tool", tool="lcm_recall", session=session)
+    outside = add(db, STUB, session=session)
+    helper = add(db, "quartz", session=session)
+    scope = StoreScope(db)
+    assert [scope.case_exclusion(db, row, EPOCH + DAY) for row in (tool, outside, helper)] == [
+        "LCM tool", "stored outside", "helper or side",
+    ]
+
+
 def test_head_copy_is_not_a_message(db, monkeypatch):
     rows = [add(db, "quartz") for _ in range(3)]
     monkeypatch.setattr("bench.instruments.store_hint_replay.hint.known_head_copy_ids", lambda _: {rows[0]})
@@ -570,6 +622,28 @@ def test_index_with_missing_rows_stops_replay(tmp_path, store):
     run.draw(store, cases, out, SocketGuard())
     with pytest.raises(RehearsalError, match="word index is incomplete"):
         run.replay(store, out, SocketGuard())
+    assert not (out / "DONE").exists()
+
+
+def test_stale_index_with_equal_row_counts_is_not_readable(tmp_path, store):
+    cases = tmp_path / "cases.tsv"
+    cases.write_text("6\t1\n")
+    with closing(sqlite3.connect(store)) as conn, conn:
+        conn.execute("UPDATE messages SET content='replacement' WHERE store_id=1")
+        for table in ("messages", "messages_fts_docsize"):
+            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone() == (500,)
+        assert conn.execute("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'replacement'").fetchone() is None
+    out = tmp_path / "out"
+    run.draw(store, cases, out, SocketGuard())
+    before = sha256(store.read_bytes()).digest()
+    result = subprocess.run(
+        [sys.executable, "-m", "bench.instruments.store_hint_replay.run", "run", "--store", str(store), "--out", str(out)],
+        env=isolated_cli_env(tmp_path), capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert result.stdout == "NOT READABLE\n"
+    assert result.stderr == "store hint replay failed: NOT READABLE (word index is incomplete or inconsistent)\n"
+    assert sha256(store.read_bytes()).digest() == before
     assert not (out / "DONE").exists()
 
 
@@ -854,12 +928,58 @@ def test_interrupt_after_matches_discards_whole_turn(db, monkeypatch):
     assert {name: result[:2] for name, result in readings.items()} == dict.fromkeys(read.JUDGED, ("unknown", ()))
 
 
+def test_next_reading_retries_interrupted_lookup_and_reuses_finished_one(db, monkeypatch):
+    from bench.instruments.store_hint_replay import hint
+
+    for offset in range(5):
+        add(db, "quartz", saved=EPOCH + offset)
+        add(db, "copper", saved=EPOCH + offset + 100)
+    index(db)
+    best_row_time = hint.best_row_time
+    looked_up = []
+
+    def interrupt_once(saved, observed):
+        looked_up.append(saved)
+        if saved == EPOCH + 102 and looked_up.count(saved) == 1:
+            error = sqlite3.OperationalError("interrupted")
+            error.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+            raise error
+        return best_row_time(saved, observed)
+
+    monkeypatch.setattr(hint, "best_row_time", interrupt_once)
+    readings = count_readings("quartz copper", Boundary(10, EPOCH + 2 * DAY), db, arms=("strict", "original"))
+    assert readings["strict"][:2] == ("unknown", ())
+    state, topics, _ = readings["original"]
+    assert state == "done"
+    assert {topic.expression: topic.count for topic in topics} == {'"quartz"': 5, '"copper"': 5}
+    assert looked_up.count(EPOCH) == 1
+    assert looked_up.count(EPOCH + 102) == 2
+
+
 def test_one_timeout_turn_misses_bar_two_at_the_silence_limit():
     entries, data = scoring_input()
     marks = {(turn, rule): "useful" for turn, rules in read.speaking_turns(entries, data).items() for rule in rules}
     assert "| 2 | 20/200 | PASS | 20/200 | PASS |" in read.render(entries, data, marks)
     data[50]["strict"].update(state="unknown", ms=0)
     assert "| 2 | 20 spoke + 1 time limit / 200 | MISSED | 20/200 | PASS |" in read.render(entries, data, marks)
+
+
+def test_planted_fixture_match_on_tool_row_counts(tmp_path):
+    store = tmp_path / "probe.sqlite3"
+    build(store, 1500)
+    with closing(sqlite3.connect(store)) as conn:
+        # Turn 414 has five clustered sources, including row 387 (normally a tool result).
+        role, tool, content = conn.execute(
+            "SELECT role, tool_name, content FROM messages WHERE store_id=387",
+        ).fetchone()
+        assert "ordinaryfixture414" in content
+        assert (role, tool) == ("assistant", None)
+        saved, observed = conn.execute("SELECT timestamp, observed_at FROM messages WHERE store_id=414").fetchone()
+        scope = StoreScope(conn)
+        boundary = scope.boundary(conn, 414, saved, observed)
+        state, (topic,) = count_topics("ordinaryfixture414", boundary, conn, scope=scope)
+        assert state == "done"
+        assert topic.ids == (389, 388, 387, 386, 385)
 
 
 @pytest.mark.parametrize("position", ["start", "end"])

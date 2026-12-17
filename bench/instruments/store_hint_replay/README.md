@@ -57,8 +57,8 @@ host time or save time. It excludes the turn row, later IDs and rows saved at or
 after the turn. For known imports, availability comes from the importer receipt
 and the displayed date from the original message time. Cases whose answers are
 LCM-X tool results, unmatched tool results, rows that hold only the stub of a text
-stored outside, helper or side rows, or hidden copies leave bar 1. A recent answer stays eligible for bar 1. Replay stops if
-the word index lacks rows. Snapshot history depends on recorded import times,
+stored outside, helper or side rows, or hidden copies leave bar 1. A recent answer stays eligible for bar 1. Replay checks the private copy's
+word index against its stored messages before counting. Snapshot history depends on recorded import times,
 tool calls and session provenance.
 
 Ties keep candidate order. Pair distance uses the content words in the message.
@@ -76,7 +76,8 @@ readings are outside that measurement.
 Use `build --rows 600000 --store "$work/generated.sqlite3"` to generate a scale
 fixture with both clustered and scattered matches. The 15 generated case turns
 are IDs 6 through 20 with answer ID 1. Add `--host-notes start` or `--host-notes end`
-to insert a host note in every third foreground user message. Budget for
+to insert a host note in every third foreground user message. Add `--structured`
+to store every third message as JSON text parts. Budget for
 the input, one additional full SQLite copy, and small result files. Draw and run
 each scan the input. Run also copies the database and evaluates the sensitivity
 readings. On a generated snapshot, allow up to a few minutes for the copy and replay, depending on size, matches and disk load. New output directories

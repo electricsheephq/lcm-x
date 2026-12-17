@@ -1,5 +1,6 @@
 """Generate a deterministic, skewed snapshot with the replay's store layout."""
 
+import json
 import random
 import sqlite3
 from contextlib import closing
@@ -39,7 +40,7 @@ def index(conn):
     """)
 
 
-def build(path, size, *, host_notes=None):
+def build(path, size, *, host_notes=None, structured=False):
     randomizer = random.Random(SEED)
     common = "office system project working hello moving time files plan account discussion release".split()
     rare = [f"entry{n:05d}" for n in range(32_768)]
@@ -85,9 +86,15 @@ def build(path, size, *, host_notes=None):
                         if target <= size and probe(target) and (target // 23) % 3 == kind:
                             words.append(f"ordinaryfixture{target}")
                             session, tool = f"session-{row % ZONES}", None
+                            if role == "tool":
+                                role = "assistant"
             content = " ".join(words)
             if host_notes and role == "user" and session.startswith("session-") and next(people) % 3 == 0:
                 content = f"{HOST_NOTE}\n{content}" if host_notes == "start" else f"{content}\n{HOST_NOTE}"
+            if structured and row % 3 == 0:
+                first, _, rest = content.partition(" ")
+                content = json.dumps([{"type": "text", "text": part} for part in (first, rest) if part],
+                                     sort_keys=True)
             yield (row, session, role, content, tool,
                    saved - 50_000 if row % 97 == 0 else saved,
                    None if row % 97 == 0 else saved - 1, len(words) * 2)
