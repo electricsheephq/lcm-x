@@ -36,16 +36,19 @@ def rows_from(directory):
     meta = json.loads((directory / "meta.json").read_text())
     records = {mode: [json.loads(line) for line in (directory / f"{mode}.jsonl").read_text().splitlines()]
                for mode in MODES}
-    return index, records, meta["recall_limit"]
+    return index, records, meta
 
 
-def render(index, records, limit, digest=RULE_HASH):
-    lines = [f"Rule SHA-256 {digest}", "", "| Reading | Off | On | Bar | Result |", "|---|---:|---:|---|---|"]
+def render(index, records, recall_limit, digest=RULE_HASH, *, test_run=False, unresolved_tools=0):
+    prefix = "TEST " if test_run else ""
+    heading = [f"{prefix}Exact-search rerun rehearsal", f"Rule SHA-256 {digest}",
+               f"Unnamed, unmatched tool results: {unresolved_tools}", ""]
+    lines = [*heading, "| Reading | Off | On | Bar | Result |", "|---|---:|---:|---|---|"]
     ids = {row["index"] for row in index}
     expected = {(i, arm, n) for i in ids for arm in ARMS for n in ROUNDS}
     paired = {mode: {(r["index"], r["arm"], r["round"]): r for r in records[mode]} for mode in MODES}
     if not ids or any(set(paired[mode]) != expected or len(records[mode]) != len(expected) for mode in MODES):
-        return f"Rule SHA-256 {digest}\n\nNOT READABLE (missing, duplicate or unexpected calls)\n"
+        return "\n".join([*heading, f"{prefix}NOT READABLE (missing, duplicate or unexpected calls)", ""])
 
     serial = paired["serial"]
     counts = {i: sum(serial[i, "off", n]["cut"] for n in ROUNDS) for i in ids}
@@ -101,9 +104,9 @@ def render(index, records, limit, digest=RULE_HASH):
 
     if cut:
         off, on = (p95(seconds(cut, arm)) for arm in ARMS)
-        bar("Time, cut queries (p95)", f"{off:.4f} s", f"{on:.4f} s", f"<{limit:g} s on", on < limit)
+        bar("Time, cut queries (p95)", f"{off:.4f} s", f"{on:.4f} s", f"<{recall_limit:g} s on", on < recall_limit)
     else:
-        bar("Time, cut queries (p95)", "—", "—", f"<{limit:g} s on", None)
+        bar("Time, cut queries (p95)", "—", "—", f"<{recall_limit:g} s on", None)
     if other:
         off, on = (median(seconds(other, arm)) for arm in ARMS)
         bar("Time, other queries (median)", f"{off:.6f} s", f"{on:.6f} s",
@@ -122,4 +125,4 @@ def render(index, records, limit, digest=RULE_HASH):
         verdict = f"STAYS OPT-IN ({', '.join(failures)})"
     else:
         verdict = "READY"
-    return "\n".join([*lines, "", verdict, ""])
+    return "\n".join([*lines, "", prefix + verdict, ""])

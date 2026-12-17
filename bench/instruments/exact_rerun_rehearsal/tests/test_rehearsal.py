@@ -23,12 +23,15 @@ from bench.instruments.history_card.run import load_cells
 def tiny(tmp_path_factory):
     load_cells()
     from bench.instruments.exact_rerun_rehearsal.fixture import build
+    from hermes_lcm.store import MessageStore
 
     directory = tmp_path_factory.mktemp("rehearsal")
     home = directory / "isolated"
     home.mkdir()
     source = directory / "fixture.sqlite3"
     build(source, str(home), rows=2, repeats=1)
+    with closing(MessageStore(source, hermes_home=str(home))) as store:
+        store.append("synthetic", {"role": "tool", "content": "Unmatched test tool output", "tool_call_id": "unmatched"})
     return home, source
 
 
@@ -147,6 +150,8 @@ def test_cohort_uses_two_off_rounds_and_only_targets():
     index[29]["target_count"] = 0
     for row in modes["serial"]:
         i, arm, n = row["index"], row["arm"], row["round"]
+        if i == 29:
+            row["target_ranks"] = []
         if i == 28 and n == 3:
             row["cut"] = False
         if i == 30:
@@ -156,7 +161,7 @@ def test_cohort_uses_two_off_rounds_and_only_targets():
     report = read.render(index, modes, 8)
     assert "| Enough data | 29 |" in report
     assert "| Cut without targets (indices) | 1 (29) |" in report
-    assert "| Help | 0.0% | 100.0%;" in report
+    assert "| Help | 0.0% | 100.0%; 95% CI [+100.0%, +100.0%]" in report
 
 
 def test_single_harm_round_and_equal_nonzero_concurrency():
@@ -190,6 +195,14 @@ def test_fifty_ms_noise_floor():
     for row in modes["serial"]:
         if row["index"] >= 30:
             row["seconds"] = 0.02 if row["arm"] == "on" else 0.001
+    assert read.render(index, modes, 8).endswith("READY\n")
+
+
+def test_five_percent_is_larger_than_fifty_ms():
+    index, modes = records()
+    for row in modes["serial"]:
+        if row["index"] >= 30:
+            row["seconds"] = 2.075 if row["arm"] == "on" else 2.0
     assert read.render(index, modes, 8).endswith("READY\n")
 
 
@@ -272,7 +285,7 @@ def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatc
     assert len(index) == len(private)
     assert all(row["target_count"] >= 1 for row in index)
     assert all(row["kind"] in {"identifier", "quoted"} for row in index)
-    monkeypatch.setattr(draw, "draw_queries", lambda _conn: (index[:1], private[:1], key))
+    monkeypatch.setattr(draw, "draw_queries", lambda _conn, _excluded: (index[:1], private[:1], key))
     out = tmp_path / "run"
     run.draw(source, out)
     assert os.stat(out / run.PRIVATE).st_mode & 0o777 == 0o600
@@ -284,23 +297,28 @@ def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatc
         assert len(rows) == 6
         assert [row["arm"] for row in rows] == ["off", "on", "on", "off", "off", "on"]
         assert all(row["target_ranks"] for row in rows)
-    assert "NOT READABLE" in (out / "table.txt").read_text()
+    table = (out / "table.txt").read_text()
+    assert "NOT READABLE" in table
+    assert "Unnamed, unmatched tool results: 1" in table
 
 
-def test_target_excludes_past_recall_echo(tmp_path):
+@pytest.mark.parametrize("name_key", ["tool_name", "name", None])
+def test_target_excludes_past_recall_echo(tmp_path, name_key):
     load_cells()
     from bench.instruments.exact_rerun_rehearsal.draw import draw_queries, literal_targets
     from hermes_lcm.store import MessageStore
 
     with closing(MessageStore(tmp_path / "echo.sqlite3", hermes_home=str(tmp_path))) as store:
         query = "missing_42"
+        result = {"role": "tool", "content": json.dumps({"query": query, "hits": []}), "tool_call_id": "echo"}
+        if name_key:
+            result[name_key] = "lcm_recall"
         store.append_batch("synthetic", [
             {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "echo", "type": "function",
                 "function": {"name": "lcm_recall", "arguments": json.dumps({"query": query})},
             }]},
-            {"role": "tool", "content": json.dumps({"query": query, "hits": []}),
-             "tool_call_id": "echo", "tool_name": "lcm_recall"},
+            result,
         ], source="chat")
         assert literal_targets(store._conn, [query]) == {query: []}
         store.append("synthetic", {"role": "assistant", "content": "", "tool_calls": [{
@@ -309,6 +327,22 @@ def test_target_excludes_past_recall_echo(tmp_path):
         }]})
         index, _, _ = draw_queries(store._conn)
         assert [(row["occurrences"], row["target_count"]) for row in index if row["set"] == "R"] == [(2, 0)]
+
+
+def test_unresolved_tool_is_excluded_but_resolved_external_tool_is_a_target(tmp_path):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import literal_targets
+    from hermes_lcm.store import MessageStore
+
+    query = "external_42"
+    result = {"role": "tool", "tool_call_id": "reused", "content": query}
+    with closing(MessageStore(tmp_path / "external.sqlite3", hermes_home=str(tmp_path))) as store:
+        store.append("synthetic", {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "reused", "type": "function", "function": {"name": "external_search", "arguments": "{}"}},
+        ]})
+        target = store.append("synthetic", result)
+        store.append("another-session", result)
+        assert literal_targets(store._conn, [query]) == {query: [target]}
 
 
 def test_target_matches_all_quoted_phrases_case_insensitively(tmp_path):
@@ -370,6 +404,62 @@ def test_nonready_index_stops_before_open(tiny, tmp_path):
     with pytest.raises(RehearsalError, match="NOT READABLE.*sqlite3.*fts_stem_state"):
         run.rehearse(db, out, home, None, read.RULE_HASH)
     assert not (out / "DONE").exists()
+
+
+def test_index_rechecked_after_open(tiny, tmp_path, monkeypatch):
+    from bench.instruments.exact_rerun_rehearsal import recall
+
+    home, source = tiny
+    db = tmp_path / "missing-trigger.sqlite3"
+    state_sql = "SELECT value FROM metadata WHERE key='fts_stem_state'"
+    with source_store(source) as (conn, _), closing(sqlite3.connect(db)) as copied:
+        conn.backup(copied)
+        copied.execute("DROP TRIGGER msg_fts_stem_insert")
+        assert copied.execute(state_sql).fetchone() == ("ready",)
+    out = tmp_path / "run"
+    run.draw(db, out)
+
+    def reached_setup(conn):
+        assert conn.execute(state_sql).fetchone() == ("backfilling",)
+        pytest.fail("recall setup reached with a backfilling index")
+
+    monkeypatch.setattr(recall, "active_stubs", reached_setup)
+    with pytest.raises(RehearsalError, match="NOT READABLE.*sqlite3.*fts_stem_state"):
+        run.rehearse(db, out, home, None, read.RULE_HASH)
+    assert not (out / "DONE").exists()
+
+
+def test_lowered_limit_run_and_read_label_ready_as_test(tiny, tmp_path, monkeypatch, capsys):
+    from bench.instruments.exact_rerun_rehearsal import draw, recall
+
+    home, source = tiny
+    index, modes = records()
+    index = index[:31]
+    for i, row in enumerate(index):
+        row["hash"] = sha256(str(i).encode()).hexdigest()
+    for mode, rows in modes.items():
+        modes[mode] = [dict(row, seconds=0.1) for row in rows if row["index"] < len(index)]
+    monkeypatch.setattr(draw, "draw_queries", lambda _conn, _excluded: (index, [], ""))
+    monkeypatch.setattr(recall, "exercise", lambda *_args: modes.items())
+    guard = type("Guard", (), {"check": lambda _: None})()
+    out = tmp_path / "run"
+    run.draw(source, out)
+    run.rehearse(source, out, home, guard, read.RULE_HASH, test_limit=0.35)
+    monkeypatch.setattr(read, "rule_hash", lambda _path: read.RULE_HASH)
+    monkeypatch.setattr(sys, "argv", ["rehearsal", "read", "--out", str(out), "--rule", "unused"])
+    assert run.main() == 0
+    table = (out / "table.txt").read_text()
+    assert capsys.readouterr().out == table
+    assert table.startswith("TEST Exact-search rerun rehearsal\n")
+    assert table.endswith("\nTEST READY\n")
+
+    # Older lowered-limit runs carried only the limit and printed plain READY.
+    (out / "meta.json").write_text(json.dumps({"recall_limit": 0.35}))
+    (out / "table.txt").write_text(table.replace("TEST ", ""))
+    assert run.main() != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "run predates the required report metadata" in captured.err
 
 
 def test_exercise_drains_blocks_discards_warmup_and_retries_busy(monkeypatch):

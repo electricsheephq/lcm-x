@@ -19,17 +19,25 @@ def encode(value):
 
 
 def draw(source, out):
-    from .draw import draw_queries
+    from .draw import draw_queries, unnamed_tool_exclusions
 
     out.mkdir(mode=0o700)
     with source_store(source) as (conn, file):
-        index, queries, key = draw_queries(conn)
+        excluded, unresolved_tools = unnamed_tool_exclusions(conn)
+        index, queries, key = draw_queries(conn, excluded)
         index_text = encode(index)
         digest = source_digest(file)
         leak_check(conn, [alias for row in queries for alias in row["aliases"]], [index_text], [row["hash"] for row in index])
     with private_file(out / PRIVATE) as stream:
-        stream.write(encode({"source_sha256": digest, "queries": queries, "hash_key": key}))
+        stream.write(encode({"source_sha256": digest, "queries": queries, "hash_key": key,
+                             "unresolved_tools": unresolved_tools}))
     (out / "index.json").write_text(index_text, encoding="utf-8")
+
+
+def require_ready_index(conn):
+    state_sql = "SELECT value FROM metadata WHERE key='fts_stem_state'"
+    if conn.execute(state_sql).fetchone() != ("ready",):
+        raise RehearsalError(f'NOT READABLE (word index) — sqlite3 -readonly {COPY} "{state_sql}" in the run folder')
 
 
 def rehearse(source, out, home, guard, digest, test_limit=None):
@@ -41,17 +49,18 @@ def rehearse(source, out, home, guard, digest, test_limit=None):
     index_text = (out / "index.json").read_text(encoding="utf-8")
     index = json.loads(index_text)
     private = json.loads((out / PRIVATE).read_text(encoding="utf-8"))
+    if "unresolved_tools" not in private:
+        raise RehearsalError("draw predates tool result checks; draw again in a fresh run folder")
     queries = [dict(row, targets=set(row["targets"])) for row in private["queries"]]
     db = out / COPY
     backup(source, db, private["source_sha256"])
-    state_sql = "SELECT value FROM metadata WHERE key='fts_stem_state'"
     with closing(sqlite3.connect(db)) as copied:
-        if copied.execute(state_sql).fetchone() != ("ready",):
-            raise RehearsalError(f'NOT READABLE (word index) — sqlite3 -readonly {COPY} "{state_sql}" in the run folder')
+        require_ready_index(copied)
     with (
         closing(MessageStore(db, hermes_home=str(home))) as store,
         closing(SummaryDAG(db)) as dag,
     ):
+        require_ready_index(store._conn)
         config, stubs = active_stubs(store._conn)
         if test_limit is not None:
             from .fixture import PROVIDER
@@ -64,9 +73,11 @@ def rehearse(source, out, home, guard, digest, test_limit=None):
         with observe(stubs):
             records = dict(exercise(engines, queries, guard))
         guard.check()
-        report = read.render(index, records, config.recall_query_timeout_s, digest)
+        meta = {"recall_limit": config.recall_query_timeout_s, "test_run": test_limit is not None,
+                "unresolved_tools": private["unresolved_tools"]}
+        report = read.render(index, records, digest=digest, **meta)
         outputs = {
-            "meta.json": encode({"recall_limit": config.recall_query_timeout_s}),
+            "meta.json": encode(meta),
             **{f"{mode}.jsonl": "".join(map(encode, rows)) for mode, rows in records.items()},
             "table.txt": report,
             "DONE": "",
@@ -140,7 +151,10 @@ def main():
         if args.command == "read":
             if not (args.out / "DONE").is_file():
                 raise RehearsalError("run has no completion marker")
-            report = read.render(*read.rows_from(args.out), read.rule_hash(args.rule))
+            index, records, meta = read.rows_from(args.out)
+            if not isinstance(meta.get("test_run"), bool) or "unresolved_tools" not in meta:
+                raise RehearsalError("run predates the required report metadata; draw and run again")
+            report = read.render(index, records, digest=read.rule_hash(args.rule), **meta)
             if report != (args.out / "table.txt").read_text(encoding="utf-8"):
                 raise RehearsalError("computed table differs from the leak-checked table")
             print(report, end="")

@@ -34,7 +34,8 @@ publication. The reader opens the public files and recomputes the audited table.
 R groups equivalent word searches and counts past occurrences. D draws up to
 50 identifiers and 25 quoted phrases per band with seed 20261217. Targets
 match case-insensitively, require every quoted phrase and exclude LCM-X tool
-results. Reach counts an off-arm
+results. The report counts unnamed tool results whose call could not identify
+them, and those rows are also excluded. Reach counts an off-arm
 cut in any round. The serial comparison uses queries cut off in at least two
 rounds, and Help bootstraps whole paired queries across their three observations.
 The other-query median uses the remaining serial queries. The four-call pass
@@ -63,3 +64,5 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 The fixture uses the product message, summary and vector writers. Calibration
 grows the dense rows under a 300 MB page cap until a cut is followed by a
 successful rerun. Use `--test-limit SECONDS` on build and run for generated tests.
+Lowered-limit reports mark the title and verdict with `TEST`. Redraw and rerun
+older artifacts that lack the tool-result count or run mode.

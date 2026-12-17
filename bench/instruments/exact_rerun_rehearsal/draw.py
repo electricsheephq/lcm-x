@@ -8,8 +8,10 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from functools import lru_cache
 from hmac import digest
+from itertools import groupby
 from secrets import token_bytes
 
+from hermes_lcm.message_analysis import _tool_call_id
 from hermes_lcm.search_query import (
     _ASCII_CASE_FOLD, build_recall_or_query, contains_emoji, extract_quoted_phrases, extract_search_terms,
     is_identifier_shaped_query, limit_like_terms, requires_like_fallback, sanitize_fts5_query, sanitize_like_query,
@@ -19,6 +21,7 @@ from hermes_lcm.tool_registry import TOOL_REGISTRY
 from .read import QUOTAS, SEED
 IDENTIFIERS = re.compile(r"\w+(?:[.-]\w+)*")
 PHRASE_WORDS = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
+LCM_TOOLS = tuple(spec.name for spec in TOOL_REGISTRY)
 
 
 def kind_of(query):
@@ -57,13 +60,37 @@ def historical(conn):
                 yield query.strip(), kind
 
 
-def messages(conn):
-    names = tuple(spec.name for spec in TOOL_REGISTRY)
-    marks = ",".join("?" for _ in names)
-    return conn.execute(
-        f"SELECT store_id, content FROM messages WHERE content IS NOT NULL "
-        f"AND NOT (role='tool' AND COALESCE(tool_name, '') IN ({marks})) ORDER BY store_id", names,
+def unnamed_tool_exclusions(conn):
+    rows = conn.execute(
+        "SELECT session_id, store_id, role, tool_call_id, tool_calls FROM messages "
+        "WHERE (role='assistant' AND tool_calls IS NOT NULL) "
+        "OR (role='tool' AND COALESCE(tool_name, '')='') ORDER BY session_id, store_id"
     )
+    excluded = set()
+    unresolved = 0
+    for _, session in groupby(rows, lambda row: row[0]):
+        latest = {}
+        for _, store_id, role, call_id, calls_json in session:
+            if role == "assistant":
+                for call in json.loads(calls_json) or ():
+                    if key := _tool_call_id(call):
+                        function = call.get("function", call)
+                        latest[key] = function.get("name") if isinstance(function, dict) else None
+                continue
+            name = latest.get((call_id or "").strip())
+            if not name or name in LCM_TOOLS:
+                excluded.add(store_id)
+                unresolved += not name
+    return excluded, unresolved
+
+
+def messages(conn, excluded):
+    marks = ",".join("?" for _ in LCM_TOOLS)
+    rows = conn.execute(
+        f"SELECT store_id, content FROM messages WHERE content IS NOT NULL "
+        f"AND NOT (role='tool' AND COALESCE(tool_name, '') IN ({marks})) ORDER BY store_id", LCM_TOOLS,
+    )
+    return ((store_id, text) for store_id, text in rows if store_id not in excluded)
 
 
 @lru_cache(maxsize=256)
@@ -112,7 +139,9 @@ def matcher(needles):
     return matched
 
 
-def literal_targets(conn, queries):
+def literal_targets(conn, queries, excluded=None):
+    if excluded is None:
+        excluded, _ = unnamed_tool_exclusions(conn)
     phrases = {query: set(part.casefold() for part in (extract_quoted_phrases(query) or [query]))
                for query in queries}
     match = matcher(set().union(*phrases.values()))
@@ -120,7 +149,7 @@ def literal_targets(conn, queries):
     for query, parts in phrases.items():
         by_phrase[min(parts)].append(query)
     ids = {query: [] for query in phrases}
-    for store_id, text in messages(conn):
+    for store_id, text in messages(conn, excluded):
         found = match(text)
         for part in found:
             for query in by_phrase.get(part, ()):
@@ -165,9 +194,11 @@ def search_key(tokenizer, query, kind):
     return "fts", frozenset(tokens)
 
 
-def draw_queries(conn):
+def draw_queries(conn, excluded=None):
+    if excluded is None:
+        excluded, _ = unnamed_tool_exclusions(conn)
     randomizer = random.Random(SEED)
-    counts, retained = candidate_counts(lambda: messages(conn), randomizer)
+    counts, retained = candidate_counts(lambda: messages(conn, excluded), randomizer)
     pools = defaultdict(list)
     for query in sorted(retained):
         if count := counts[literal(query)]:
@@ -190,7 +221,7 @@ def draw_queries(conn):
                     if not remaining:
                         break
 
-    targets = literal_targets(conn, {q for _, _, aliases in entries.values() for q in aliases})
+    targets = literal_targets(conn, {q for _, _, aliases in entries.values() for q in aliases}, excluded)
     key = token_bytes(32)
     public, private = [], []
     for index, (group, kind, aliases) in enumerate(entries.values(), 1):
