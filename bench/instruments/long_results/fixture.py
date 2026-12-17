@@ -47,7 +47,9 @@ def build(root, home, *, rows=0):
     with closing(MessageStore(db, ingest_protection_config=config, hermes_home=str(home))) as store, closing(SummaryDAG(db)) as dag:
         def add(i, sid, content, *, name="terminal", form="", source="chat", before=None):
             cid = f"synthetic-{i}"
-            store.append(sid, {"role": "user", "content": before or f"Find the decisive value for example {i}."}, source=source)
+            if before:
+                store.append(sid, {"role": "user", "content": before}, source=source)
+            store.append(sid, {"role": "user", "content": f"Find the decisive value for example {i}."}, source=source)
             args = {"example": i, "shape": SHAPES[i % 6]}
             call = store.append(sid, {"role": "assistant", "tool_calls": [
                 {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}},

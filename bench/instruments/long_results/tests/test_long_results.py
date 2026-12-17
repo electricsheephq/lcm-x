@@ -638,8 +638,142 @@ def test_check_revalidates_saved_passage(tmp_path, passage):
 
 
 def test_amended_rule_and_operator_instructions():
-    assert "## Amendment 1" in run.RULE.read_text()
+    rule = run.RULE.read_text()
+    assert "## Amendment 1" in rule and "## Amendment 2" in rule
     assert read.rule_hash(run.RULE) == read.RULE_HASH
     doc = run.RULE.with_name("README.md").read_text()
     for phrase in (":correct", "empty line", "Claude Code forks", "estimate"):
         assert phrase in " ".join(doc.split())
+
+
+@pytest.mark.parametrize(("arguments", "user_text", "reason"), [
+    (json.dumps({"patterns": [{"text": "ＯＯＭ\u00a0killer\ninvoked"}]}), "Look at syslog", "call arguments"),
+    ({"patterns": ["OOM killer\r\ninvoked"]}, "Look at syslog", "call arguments"),
+    (json.dumps("OOM killer invoked"), "Look at syslog", "call arguments"),
+    ("grep OOM killer invoked", "Look at syslog", "call arguments"),
+    ('{"query":"preOOM killer invoked_more"}', "Find OOM\u3000killer invoked in syslog", "request"),
+])
+def test_view_requires_news(tmp_path, arguments, user_text, reason):
+    class Case:
+        def case(self, entry):
+            return {}, 1, {"name": "grep", "arguments": arguments}, user_text, "4411: OOM killer invoked"
+
+    entry = {"id": 1, "chars": 24, "bytes": 24}
+    ui, shown = terminal("OOM killer", "invoked", "", "4411: OOM killer invoked", "", "y")
+    run.view(Case(), [entry], tmp_path, ui)
+    with run.answer_log(tmp_path) as (_, log):
+        answers, _ = run.progress(log, [entry])
+    assert [row["passage"] for row in answers] == ["4411: OOM killer invoked"]
+    output = shown.getvalue()
+    assert user_text.translate({0x3000: " "}) in output
+    assert f"already appears in the {reason}" in output
+    assert "OOM killer\ninvoked" in output
+
+
+def test_check_refuses_an_old_mark_that_is_not_news(tmp_path):
+    class Case:
+        def case(self, entry):
+            return {}, 1, {"arguments": '{"query":"OOM killer invoked"}'}, None, "4411: OOM killer invoked"
+
+        def evidence(self, row, call_id):
+            return ["OOM killer invoked"], ""
+
+        def prior_facts(self, candidates, normalize_text):
+            return set()
+
+    with run.answer_log(tmp_path) as (file, _):
+        run.append(file, {"id": 1, "answer": "fact", "passage": "OOM killer invoked"})
+    with pytest.raises(RehearsalError, match="call arguments"):
+        run.check(Case(), [{"id": 1}], tmp_path)
+    assert not (tmp_path / "findings.json").exists()
+
+
+def test_repeat_refusal_reports_exact_count_and_unknown_cases(tmp_path):
+    class Case:
+        def case(self, entry):
+            return {}, 1, None, None, "Status: connection refused\n" * 7
+
+        def prior_facts(self, candidates, normalize_text):
+            return set()
+
+    entries = [{"id": i, "chars": 189, "bytes": 189} for i in range(1, 4)]
+    ui, shown = terminal("connection refused", "", ":unknown", ":unknown",
+                         "connection refused", "", "Status: connection refused\nStatus:", "", "bad value", "",
+                         ":unknown")
+    run.view(Case(), entries, tmp_path, ui)
+    assert "7 matches" in shown.getvalue()
+    assert "longer passage or :unknown" in shown.getvalue()
+    run.check(Case(), entries, tmp_path)
+    report = read.read_report(tmp_path, [1, 2, 3])
+    assert "| Cannot say (passage repeated) | 1/3" in report
+
+
+@pytest.mark.parametrize(("text", "passage"), [
+    ("Total price\u00a0129 EUR", "Total price 129 EUR"),
+    ("Total price\u3000129 EUR", "Total price 129 EUR"),
+    ("Status: 503 Service\r\nUnavailable now", "503 Service\nUnavailable now"),
+    ("Ｗｉｄｅ form ＩＤ １２３４５", "Wide form ID 12345"),
+    ("重大なエラーが発生しました：ディスク容量不足", "エラーが発生しました"),
+    ("构建失败原因是内存不足导致进程被终止", "内存不足导致进程被终止"),
+])
+def test_shared_passage_comparison(text, passage):
+    assert run.valid_passage(text, passage)
+    assert run.judgment([text], run.normalized(passage)) == "literal"
+    assert run.grades(text, run.normalized(passage))[0]["12000 head"]
+
+
+def test_search_uses_the_passage_match_boundaries():
+    places = []
+    run.search(["value_x 42", "Value\u00a042", "Ｖａｌｕｅ 42"], "value", places.append)
+    assert places[0] == "2 matching places"
+    assert [place.split(":")[0] for place in places[1:]] == ["Line 2", "Line 3"]
+
+
+def test_continuation_prompt_and_draft_edit():
+    ui, shown = terminal("Status: 503 Service", "", "n", ":append", "Unavailable now", "", "y")
+    assert run.mark("Status: 503 Service\nUnavailable now", ui) == {
+        "answer": "fact", "passage": "Status: 503 Service\nUnavailable now",
+    }
+    assert "end with an empty line" in shown.getvalue()
+    assert "Draft passage\nStatus: 503 Service" in shown.getvalue()
+    assert "Next line (empty line ends the passage)" in shown.getvalue()
+
+
+def test_correction_does_not_inflate_resumed_forecast(tmp_path):
+    class Case:
+        def case(self, entry):
+            return {}, 1, None, None, "Result"
+
+    entries = [{"id": i, "chars": 6, "bytes": 6} for i in (1, 2)]
+    ui, _ = terminal(":unknown", ":stop")
+    run.view(Case(), entries, tmp_path, ui, clock=iter((0, 3, 3, 3)).__next__)
+    ui, shown = terminal(":correct", ":no-fact", ":unknown", ":stop")
+    run.view(Case(), entries, tmp_path, ui, clock=iter((0, 0, 0, 9, 9, 12)).__next__)
+    assert "forecast 6.0 s for 2 cases" in shown.getvalue()
+    assert "2/2 marked; used 15.0 s" in shown.getvalue()
+
+
+def test_b_ignores_hidden_assistant_copy_after_result(tmp_path):
+    from hermes_lcm.store import ensure_message_copy_table
+
+    with closing(evidence_store()) as conn:
+        original = evidence_row(conn, "assistant", "Copied words")
+        call = evidence_row(conn, "assistant", calls=["id"])
+        result = evidence_row(conn, "tool", call="id")
+        copy = evidence_row(conn, "assistant", "Copied words")
+        evidence_row(conn, "assistant", "New answer")
+        ensure_message_copy_table(conn)
+        conn.execute("INSERT INTO lcm_message_copy VALUES (?, 'hash', 'key', ?, 1)", (copy, original))
+        cases = records.Cases(conn, [result], tmp_path)
+        assert cases.evidence(cases.results[result][0], call)[1] == "New answer"
+
+
+def test_result_leaves_ignore_deeper_nodes_with_message_sources(tmp_path):
+    with closing(evidence_store()) as conn:
+        call = evidence_row(conn, "assistant", calls=["id"])
+        result = evidence_row(conn, "tool", call="id")
+        for depth, summary in ((0, "Covering leaf"), (1, "Must not count")):
+            conn.execute("INSERT INTO summary_nodes(depth, source_type, source_ids, summary) VALUES (?, ?, ?, ?)",
+                         (depth, "messages", json.dumps([result]), summary))
+        cases = records.Cases(conn, [result], tmp_path)
+        assert cases.evidence(cases.results[result][0], call)[0] == ("Covering leaf",)

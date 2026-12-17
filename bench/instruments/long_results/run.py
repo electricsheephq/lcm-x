@@ -11,7 +11,6 @@ import stat
 import sys
 import time
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
-from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unicodedata import normalize
@@ -28,6 +27,10 @@ RULE = Path(__file__).with_name("RULE.md")
 HOUR = 3600
 ANSWERS = "private-answers.jsonl"
 JUDGMENTS = read.MARKS[1:4]
+FULLWIDTH_ASCII = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
+# Han and kana can begin or end a match without a space between words.
+CJK = r"\u3005\u303b\u3041-\u309f\u30a1-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af"
+NON_CJK_WORD = rf"[^\W{CJK}]"
 
 
 def size_or_unknown(value):
@@ -96,26 +99,58 @@ def draw(source, directory, out, records):
 
 
 def display_text(text):
-    return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in text)
+    return "".join(c if c.isprintable() or c in "\n\t" else " " if c.isspace() else ascii(c)[1:-1]
+                   for c in text.replace("\r\n", "\n"))
 
 
 def normalized(text):
-    return " ".join(normalize("NFC", display_text(text).casefold()).split())
+    return " ".join(normalize("NFC", display_text(text).translate(FULLWIDTH_ASCII).casefold()).split())
 
 
 def whole_words(passage):
-    left = r"(?<!\w)" if re.match(r"\w", passage[0]) else ""
-    right = r"(?!\w)" if re.match(r"\w", passage[-1]) else ""
+    left = rf"(?<!{NON_CJK_WORD})" if re.match(NON_CJK_WORD, passage[0]) else ""
+    right = rf"(?!{NON_CJK_WORD})" if re.match(NON_CJK_WORD, passage[-1]) else ""
+    words = r"\s+".join(map(re.escape, passage.split(" ")))
     # A passage can recur at overlapping word positions.
-    return re.compile(f"(?={left}{re.escape(passage)}{right})")
+    return re.compile(f"(?={left}{words}{right})")
+
+
+def argument_texts(value):
+    if isinstance(value, dict):
+        yield from value
+        for item in value.values():
+            yield from argument_texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from argument_texts(item)
+    elif value is not None:
+        yield value if isinstance(value, str) else json.dumps(value)
+
+
+def passage_problem(full, answer, function=None, request=None):
+    if len(" ".join(normalize("NFC", answer).split())) < 8 or len(answer) > 200:
+        return "Passage must be present in 8–200 characters. Try a longer passage or shorten it.", False
+    pattern = whole_words(normalized(answer))
+    count = sum(1 for _ in pattern.finditer(normalized(full)))
+    if not count:
+        return "Passage must be present as whole words in the result. Check the wording.", False
+    if count > 3:
+        return f"The result has {count} matches. Try a longer passage or :unknown.", True
+    arguments = function.get("arguments") if isinstance(function, dict) else None
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            pass
+    if any(pattern.search(normalized(text)) for text in argument_texts(arguments)):
+        return "That passage already appears in the call arguments. Mark what the result adds.", False
+    if request and pattern.search(normalized(request)):
+        return "That passage already appears in the request. Mark what the result adds.", False
+    return "", False
 
 
 def valid_passage(full, answer):
-    if len(" ".join(normalize("NFC", answer).split())) < 8 or len(answer) > 200:
-        return False
-    passage = normalized(answer)
-    hits = whole_words(passage).finditer(normalized(full))
-    return 1 <= sum(1 for _ in islice(hits, 4)) <= 3
+    return not passage_problem(full, answer)[0]
 
 
 @contextmanager
@@ -162,8 +197,8 @@ def private_terminal(stack, source, destination):
 
 
 def search(lines, needle, show):
-    text = normalize("NFC", display_text("\n".join(lines)))
-    pattern = re.compile(r"\s+".join(map(re.escape, normalize("NFC", needle).split())), re.IGNORECASE)
+    text = "\n".join(map(normalized, lines))
+    pattern = whole_words(normalized(needle))
     matches, total = [], 0
     for total, match in enumerate(pattern.finditer(text), 1):
         if total <= 20:
@@ -171,27 +206,27 @@ def search(lines, needle, show):
     show(f"{total} matching places" + ("; showing first 20" if total > 20 else ""))
     for offset in matches:
         line = text.count("\n", 0, offset) + 1
-        column = offset - text.rfind("\n", 0, offset)
-        show(f"{line}:{column}  {text[max(0, offset - 120):offset + 200]}")
+        show(f"Line {line}: {text[max(0, offset - 120):offset + 200]}")
 
 
-def mark(full, terminal, *, can_correct=False):
-    lines = full.split("\n")
+def mark(full, terminal, *, function=None, request=None, can_correct=False):
+    lines = full.replace("\r\n", "\n").split("\n")
     terminal.show("\n".join(line[-320:] for line in lines[-6:]))
+    draft, repeated = "", False
     while True:
         correction = ", :correct" if can_correct else ""
         answer = terminal.ask("Decisive passage (8–200 chars, end with an empty line), "
                               f":find WORD, :all, :no-fact, :unknown{correction}, or :stop")
         if answer in (None, ":stop"):
             return None
-        if not answer.strip():
+        if not answer.strip() and not draft:
             continue
         if answer == ":correct" and can_correct:
             return {"correct": True}
         if answer == ":no-fact":
             return {"answer": "no fact"}
         if answer == ":unknown":
-            return {"answer": "unknown"}
+            return {"answer": "unknown", "repeated": True} if repeated else {"answer": "unknown"}
         if answer == ":all":
             terminal.show(full)
         elif answer.startswith(":find ") and answer[6:].strip():
@@ -199,23 +234,28 @@ def mark(full, terminal, *, can_correct=False):
         else:
             if answer in {":find", ":correct"}:
                 continue
-            while True:
-                line = terminal.ask("")
-                if line in (None, ":stop"):
-                    return None
-                if not line:
-                    break
-                answer = (answer + "\n" + line)[:201]
-            if not valid_passage(full, answer):
-                terminal.show("Passage must be present as whole words, with 8–200 characters and "
-                              "at most three matches. Try a longer passage if it is short or repeated.")
+            if answer.strip():
+                answer = draft if answer == ":append" and draft else answer[:201]
+                while True:
+                    line = terminal.ask("Next line (empty line ends the passage)")
+                    if line in (None, ":stop"):
+                        return None
+                    if not line:
+                        break
+                    answer = (answer + "\n" + line)[:201]
+                draft = answer
+            problem, repeated = passage_problem(full, draft, function, request)
+            if problem:
+                terminal.show(problem)
+                terminal.show(f"Draft passage\n{draft}\nType a replacement or :append to add lines.")
                 continue
-            terminal.show(f"Confirm passage\n{answer}")
+            terminal.show(f"Confirm passage\n{draft}")
             confirmation = terminal.ask("Keep this passage? [y/N], or :stop")
             if confirmation in (None, ":stop"):
                 return None
             if confirmation.strip().lower() in {"y", "yes"}:
-                return {"answer": "fact", "passage": answer}
+                return {"answer": "fact", "passage": draft}
+            terminal.show(f"Draft passage\n{draft}\nType a replacement, :append to add lines, or Enter to confirm again.")
 
 
 def progress(log, entries):
@@ -226,7 +266,7 @@ def progress(log, entries):
         if row.get("correction"):
             if not answers or row["id"] != answers[-1]["id"]:
                 raise RehearsalError("private correction does not match the last marked case")
-            answers[-1] = {**row, "seconds": answers[-1].get("seconds", 0) + row.get("seconds", 0)}
+            answers[-1] = {**row, "seconds": answers[-1].get("seconds", 0)}
         else:
             index = len(answers)
             if index >= len(entries) or row["id"] != entries[index]["id"]:
@@ -262,7 +302,8 @@ def view(cases, entries, out, terminal, clock=time.monotonic):
                 terminal.show(f"Current mark: {last.get('passage', last['answer'])}")
             answer = None
             try:
-                answer = mark(full, terminal, can_correct=bool(done) and not correcting)
+                answer = mark(full, terminal, function=function, request=request,
+                              can_correct=bool(done) and not correcting)
             finally:
                 elapsed = max(0, clock() - started)
                 record = {"id": entry["id"], "seconds": elapsed}
@@ -282,8 +323,7 @@ def view(cases, entries, out, terminal, clock=time.monotonic):
                 correcting = True
                 continue
             if correcting:
-                record["seconds"] += done[-1].get("seconds", 0)
-                done[-1] = record
+                done[-1] = {**record, "seconds": done[-1].get("seconds", 0)}
                 correcting = False
             else:
                 done.append(record)
@@ -334,10 +374,13 @@ def check(cases, entries, out, terminal=None):
             finding = {"id": identifier, "answer": answer["answer"]}
             findings.append(finding)
             if answer["answer"] != "fact":
+                if answer["answer"] == "unknown" and answer.get("repeated") is True:
+                    finding["repeated"] = True
                 continue
-            row, call_id, _, _, full = cases.case(entry)
-            if not valid_passage(full, answer["passage"]):
-                raise RehearsalError("private passage no longer matches the full result")
+            row, call_id, function, request, full = cases.case(entry)
+            problem, _ = passage_problem(full, answer["passage"], function, request)
+            if problem:
+                raise RehearsalError(f"private passage no longer matches the rule: {problem}")
             passage = normalized(answer["passage"])
             s, b = cases.evidence(row, call_id)
             excerpt, tokens = grades(full, passage)

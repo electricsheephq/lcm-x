@@ -40,3 +40,10 @@ The review showed that the reading could come out for a wrong reason. No limit a
 3. **The passage must point to one fact.** It has at least 8 characters, and it stands at most three times in the full result; otherwise the script asks for a longer one ("7 failed", not "7"). In a text it counts only as whole words.
 4. **A passage can have several lines.** The person ends it with an empty line, sees it again and confirms it. The last case can be corrected.
 5. **S is every stored first-level summary that covers the result itself,** not only its call. One that holds the fact is enough.
+
+## Amendment 2 (2026-12-17, 23:25 UTC, after the second review, before any run on a store copy)
+
+1. **The passage must be news.** A passage that also stands in the arguments of the call or in the person's request is refused: "I searched for X" would otherwise count as if the result had survived. The person marks what only the result says, for example the place or the number beside X.
+2. **A line that stands more than three times** cannot be the passage. The script says how often it stands and asks for a longer one, or for `:unknown`. How many cases end there for this reason is reported.
+
+No limit and no number of the reading changes.

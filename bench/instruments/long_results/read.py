@@ -7,14 +7,14 @@ from math import comb, sqrt
 from bench.instruments.exact_rerun_rehearsal.read import keyed_hash, load_public, number
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-RULE_HASH = "8f89e308d2d5071d26a266eb4cf65e7f39a091ceda7d3b24130955488f68bd63"
+RULE_HASH = "f45a404c633f8e11fc4d74acd6d7d94a0892094b09459bb9ada4fe970a0f30f6"
 EXCERPTS = ("A", "E", "L", "450+450", "800+3200", "12000 head")
 MARKS = ("literal", "says it", "says it wrongly", "does not say it", "absent", "prior", "pending")
 FACT_MARKS = ("fact", "no fact", "unknown")
 HELD = {"literal", "says it"}
 FINDINGS = {
     "rule": keyed_hash, "seconds": number,
-    "cases": [{"id": int, "answer": FACT_MARKS, "S?": MARKS, "B?": MARKS,
+    "cases": [{"id": int, "answer": FACT_MARKS, "repeated?": bool, "S?": MARKS, "B?": MARKS,
                "excerpt?": {arm: bool for arm in EXCERPTS},
                "token_estimates?": {arm: int for arm in ("A", "E", "L")}}],
 }
@@ -56,6 +56,7 @@ def render(data, ids):
     cases = data["cases"]
     if ([row["id"] for row in cases] != ids[:len(cases)]
             or data["rule"] != RULE_HASH
+            or any("repeated" in row and row["answer"] != "unknown" for row in cases)
             or any((row["answer"] == "fact") != ({"S", "B", "excerpt", "token_estimates"} <= row.keys())
                    for row in cases)):
         raise RehearsalError("findings do not match the draw or rule")
@@ -70,6 +71,7 @@ def render(data, ids):
              "|---|---|"]
     shares = {"Marked": (answered, len(ids)), "Decisive fact": (n, answered),
               "No fact": (counts["no fact"], answered), "Cannot say": (counts["unknown"], answered),
+              "Cannot say (passage repeated)": (sum(row.get("repeated", False) for row in cases), answered),
               "No summary yet": (len(uncovered), n),
               "S (summary exists)": (sum(row["S"] in HELD for row in covered), len(covered)),
               "B": (sum(row["B"] in HELD for row in covered), len(covered)), "S or B": (retained, len(covered)),

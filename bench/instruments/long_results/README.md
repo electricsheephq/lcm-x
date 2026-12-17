@@ -30,8 +30,12 @@ helpers and are left out of the draw.
 A person familiar with the work marks the decisive passage. In `view`, use
 `:find WORDS` to see the total and the first 20 matches, including matches
 across line breaks. Use `:all` for the whole result. Paste 8–200 characters
-that occur at most three times as whole words. End the passage with an empty
-line and confirm the text shown. Use `:correct` to amend the last mark,
+that occur at most three times as whole words and add something beyond the
+displayed request and the call arguments. End the passage with an empty line
+and confirm the text shown. Enter `n` to keep the draft available for editing.
+Type a replacement or use `:append` to add lines. If the passage repeats,
+use the match count to choose a longer passage, or enter `:unknown` to count
+the case in the report's repeated-passage row. Use `:correct` to amend the last mark,
 `:no-fact` or `:unknown` to skip, and `:stop` to pause. Rerun `view` to resume.
 The hour limits starts of new cases.
 
