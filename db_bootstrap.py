@@ -465,6 +465,29 @@ def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     return conn
 
 
+def existing_sqlite_target(path: str | Path) -> tuple[str, bool]:
+    """Return ``(connect_target, use_uri)`` for opening an existing SQLite file without creating it.
+
+    Uses an atomic ``?mode=rw`` URI when the path has an empty URI authority
+    (all POSIX paths and local Windows drive paths). Falls back to the plain
+    path after verifying ``is_file()`` for Windows UNC paths (``\\\\host\\share\\...``),
+    where SQLite rejects a non-empty URI authority with ``invalid uri authority``.
+    """
+    raw = str(path)
+    if raw == ":memory:":
+        return raw, False
+    candidate = Path(path)
+    if not candidate.is_file():
+        raise sqlite3.OperationalError(f"unable to open database file: {raw}")
+    try:
+        uri = candidate.resolve().as_uri()
+    except ValueError:
+        return raw, False
+    if uri.startswith("file:///"):
+        return f"{uri}?mode=rw", True
+    return raw, False
+
+
 def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> None:
     """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a private connection holds the write lock.
 
@@ -478,9 +501,12 @@ def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PA
     path = getattr(conn, "_lcm_path", "")
     if conn.in_transaction or not path:
         return
-    # mode=rw: a store that was moved away is not created again.
-    uri, options = f"{Path(path).as_uri()}?mode=rw", {"uri": True, "timeout": wait, "isolation_level": None}
-    with closing(sqlite3.connect(uri, **options)) as holder, closing(sqlite3.connect(uri, **options)) as checkpointer:
+    # Existing-file open: a store that was moved away is not created again, and UNC paths stay valid.
+    target, use_uri = existing_sqlite_target(path)
+    options = {"timeout": wait, "isolation_level": None}
+    if use_uri:
+        options["uri"] = True
+    with closing(sqlite3.connect(target, **options)) as holder, closing(sqlite3.connect(target, **options)) as checkpointer:
         holder.execute("PRAGMA wal_autocheckpoint=0")
         holder.execute("BEGIN IMMEDIATE")
         try:
@@ -3867,6 +3893,35 @@ def join_background_stem_backfills(timeout: float | None = None) -> None:
         threads = list(_stem_threads.values())
     for thread in threads:
         thread.join(timeout)
+
+
+def join_background_db_workers_for_paths(db_paths: Iterable[str | Path], timeout: float) -> bool:
+    """Join active FTS integrity scans and stem backfills for ``db_paths`` within one shared timeout."""
+    targets: set[str] = set()
+    for raw in db_paths:
+        if not raw or str(raw) == ":memory:":
+            continue
+        targets.add(str(raw))
+        try:
+            targets.add(str(Path(raw).resolve()))
+        except OSError:
+            pass
+    if not targets:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    threads: list[threading.Thread] = []
+    with _integrity_scan_lock:
+        for (scan_path, _table), thread in _integrity_scan_threads.items():
+            if scan_path in targets and thread.is_alive():
+                threads.append(thread)
+    with _stem_lock:
+        for stem_path, thread in _stem_threads.items():
+            if stem_path in targets and thread.is_alive():
+                threads.append(thread)
+    for thread in threads:
+        remaining = max(0.0, deadline - time.monotonic())
+        thread.join(remaining)
+    return all(not thread.is_alive() for thread in threads)
 
 
 def stem_index_status(conn: sqlite3.Connection | None) -> str:

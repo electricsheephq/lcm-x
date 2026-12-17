@@ -177,7 +177,8 @@ def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, wi
 class UnendedCatchupMixin:
     def _enqueue_unended_catchup(self, session_id, kwargs):
         try:
-            if (not self._config.host_row_recovery_enabled or kwargs.get('boundary_reason')
+            if (getattr(self, '_unloaded_from_plugin', False)
+                    or not self._config.host_row_recovery_enabled or kwargs.get('boundary_reason')
                     or not self._session_id or not self._conversation_id or self._session_id != session_id
                     or self._session_ignored or self._session_stateless or self.side_channel_active
                     or self._thread_context_stateless() or self._thread_context_has_auxiliary_session(self._session_id)
@@ -195,7 +196,11 @@ class UnendedCatchupMixin:
                 args = (type(self), config, home, db_path, str(self._state_db_path()), session_id,
                         self._session_platform, self.context_length, self._host_session_db, self._entity_profile_key(db_path), now)
                 scheduler_key = tuple('unended-catchup:' + hashlib.sha256(k.encode()).hexdigest()[:16] for k in key)
-                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(scheduler_key, lambda: _catch_up(*args, marker_home=marker_home)):
+                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(
+                    scheduler_key,
+                    lambda: _catch_up(*args, marker_home=marker_home),
+                    owner=getattr(self, '_host_recovery_owner', None),
+                ):
                     _SEEN[key] = now
         except Exception:
             logger.debug('LCM unended catch-up enqueue unavailable')

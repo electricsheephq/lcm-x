@@ -2029,6 +2029,8 @@ def _run_within_deadline(
     remaining_s: float,
     name: str,
     worker_slots: threading.BoundedSemaphore | None = None,
+    engine: Any = None,
+    on_unload=None,
 ):
     """Run ``fn`` in a bounded daemon worker, raising if the deadline lapses.
 
@@ -2036,13 +2038,17 @@ def _run_within_deadline(
     deadline. On timeout the worker is abandoned but keeps its slot until it
     finishes, so stuck workers cannot accumulate without bound.
     """
+    from .engine_registry import EngineUnloadGroup
+
     remaining_s = float(remaining_s)
     if remaining_s <= 0:
         raise TimeoutError("semantic latency budget exhausted")
+    owner = EngineUnloadGroup.current(engine)
     slots = _lcm_semantic_worker_slots if worker_slots is None else worker_slots
     if not slots.acquire(blocking=False):
         raise _WorkerCapacityError(f"{name} worker capacity is exhausted")
     outcome: list[tuple[bool, Any]] = []
+    worker_holder: list[threading.Thread] = []
 
     def invoke() -> None:
         try:
@@ -2050,14 +2056,28 @@ def _run_within_deadline(
         except BaseException as exc:  # noqa: BLE001 - forwarded to caller
             outcome.append((False, exc))
         finally:
+            if owner is not None and worker_holder:
+                owner.finish_worker(worker_holder[0])
             slots.release()
 
     worker = threading.Thread(target=profile_bound(invoke), name=name, daemon=True)
+    worker_holder.append(worker)
+    started_worker = False
     try:
-        worker.start()
-    except BaseException:
-        slots.release()
-        raise
+        if owner is not None:
+            started = (
+                owner.start_worker(worker)
+                if on_unload is None
+                else owner.start_worker(worker, cancel=on_unload)
+            )
+            if not started:
+                raise _WorkerCapacityError(f"{name} skipped because LCM is unloading")
+        else:
+            worker.start()
+        started_worker = True
+    finally:
+        if not started_worker:
+            slots.release()
     worker.join(remaining_s)
     if worker.is_alive():
         raise TimeoutError(f"{name} exceeded the semantic latency budget")
@@ -2081,6 +2101,19 @@ def _lcm_grep_full_text_with_deadline(
             str(args.get("mode") or "semantic").lower(), "full_text"
         )
 
+    cancel_event = threading.Event()
+    conns_lock = threading.Lock()
+    active_conns: list[sqlite3.Connection] = []
+
+    def cancel_full_text() -> None:
+        cancel_event.set()
+        with conns_lock:
+            for conn in active_conns:
+                try:
+                    conn.interrupt()
+                except sqlite3.ProgrammingError:
+                    pass
+
     def invoke() -> dict[str, Any]:
         message_conn: sqlite3.Connection | None = None
         dag_conn: sqlite3.Connection | None = None
@@ -2089,6 +2122,8 @@ def _lcm_grep_full_text_with_deadline(
         watchdog: threading.Thread | None = None
 
         def require_remaining(stage: str) -> float:
+            if cancel_event.is_set():
+                raise TimeoutError(f"lcm full-text cancelled during unload before {stage}")
             stage_remaining = deadline - time.monotonic()
             if stage_remaining <= 0:
                 raise TimeoutError(f"lcm full-text deadline exhausted before {stage}")
@@ -2121,6 +2156,8 @@ def _lcm_grep_full_text_with_deadline(
                 uri=True,
                 timeout=max(0.001, require_remaining("message connection")),
             )
+            with conns_lock:
+                active_conns.append(message_conn)
             require_remaining("message connection")
             require_remaining("DAG connection")
             dag_conn = sqlite3.connect(
@@ -2128,6 +2165,8 @@ def _lcm_grep_full_text_with_deadline(
                 uri=True,
                 timeout=max(0.001, require_remaining("DAG connection")),
             )
+            with conns_lock:
+                active_conns.append(dag_conn)
             require_remaining("DAG connection")
             for conn in (message_conn, dag_conn):
                 require_remaining("connection setup")
@@ -2159,6 +2198,8 @@ def _lcm_grep_full_text_with_deadline(
             return payload
         finally:
             stop.set()
+            with conns_lock:
+                active_conns.clear()
             with close_lock:
                 if message_conn is not None:
                     message_conn.close()
@@ -2173,6 +2214,8 @@ def _lcm_grep_full_text_with_deadline(
             remaining_s=remaining,
             name="lcm-full-text",
             worker_slots=_lcm_full_text_worker_slots,
+            engine=engine,
+            on_unload=cancel_full_text,
         )
     except (_WorkerCapacityError, TimeoutError) as exc:
         payload = _lcm_grep_deadline_error(
@@ -2289,7 +2332,7 @@ def _lcm_grep_embed_query(
         return provider.embed_query(outbound_query)
 
     vector = _run_within_deadline(
-        invoke, remaining_s=remaining_s, name="lcm-query-embed"
+        invoke, remaining_s=remaining_s, name="lcm-query-embed", engine=engine,
     )
     return [float(value) for value in vector]
 
@@ -2566,6 +2609,7 @@ def _lcm_grep_semantic(
             lambda: _lcm_grep_resolve_provider(engine, deadline=deadline),
             remaining_s=deadline - time.monotonic(),
             name="lcm-provider-resolution",
+            engine=engine,
         )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}")
@@ -2620,6 +2664,7 @@ def _lcm_grep_semantic(
             _run_knn,
             remaining_s=deadline - time.monotonic(),
             name="lcm-knn",
+            engine=engine,
         )
         coverage = knn_results.coverage
         ranked_rows = list(knn_results)
@@ -2659,6 +2704,7 @@ def _lcm_grep_semantic(
             ),
             remaining_s=deadline - time.monotonic(),
             name="lcm-result-hydration",
+            engine=engine,
         )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}")
@@ -4344,6 +4390,7 @@ def _lcm_recall_summary_arm(
         ),
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-summary-knn",
+        engine=engine,
     )
     if timing is not None:
         timing.completed_vector_scans.add("summary")
@@ -4361,6 +4408,7 @@ def _lcm_recall_summary_arm(
         ),
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-summary-hydrate",
+        engine=engine,
     )
     current = engine.current_session_id
     bounded = time_from is not None or time_to is not None
@@ -4431,6 +4479,7 @@ def _lcm_recall_chunk_arm(
         ),
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-chunk-knn",
+        engine=engine,
     )
     if timing is not None:
         timing.completed_vector_scans.add("chunk")
@@ -4449,6 +4498,7 @@ def _lcm_recall_chunk_arm(
         ),
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-chunk-hydrate",
+        engine=engine,
     )
     current = engine.current_session_id
     hits: list[dict[str, Any]] = []
@@ -5541,6 +5591,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     ),
                     remaining_s=deadline - time.monotonic(),
                     name="lcm-provider-resolution",
+                    engine=engine,
                 )
                 if provider is None:
                     degraded_reasons.append("embedding provider is not configured")
@@ -5589,6 +5640,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         ),
                         remaining_s=deadline - time.monotonic(),
                         name="lcm-chunk-provider-resolution",
+                        engine=engine,
                     )
                     if chunk_provider is None:
                         degraded_reasons.append(

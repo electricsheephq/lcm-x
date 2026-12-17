@@ -55,6 +55,7 @@ class _RollupMaintenanceScheduler:
         self._handoff_jobs: dict[tuple[str, str], dict[object, Callable[[], None]]] = {}
         self._retired_active_keys: dict[object, set[tuple[str, str]]] = {}
         self._worker: threading.Thread | None = None
+        self._stop_worker_when_idle = False
         self._closed = False
         self._closed_logged = False
 
@@ -148,6 +149,7 @@ class _RollupMaintenanceScheduler:
                     _record(key[0], "queue_capacity_exhausted", "ready and deferred capacities exhausted")
                 self._not_before.pop(key, None)
                 return False
+            self._stop_worker_when_idle = False
             if self._worker is None or not self._worker.is_alive():
                 if self is _EMBEDDING_MAINTENANCE_SCHEDULER and not _EMBEDDING_EXIT_QUIESCE_REGISTERED:
                     atexit.register(_quiesce_embedding_maintenance)
@@ -332,8 +334,31 @@ class _RollupMaintenanceScheduler:
             logger.warning("LCM could not quiesce %s maintenance", self._kind, exc_info=True)
             return False
 
+    def stop_if_idle(self, timeout: float = 0.0) -> bool:
+        """Let an idle daemon worker exit so evicted module copies do not leak threads."""
+        with self._condition:
+            if (
+                self._jobs
+                or self._deferred_jobs
+                or self._active_keys
+                or self._follow_up_key is not None
+            ):
+                return False
+            worker = self._worker
+            if worker is None or not worker.is_alive():
+                self._worker = None
+                self._stop_worker_when_idle = False
+                return True
+            self._stop_worker_when_idle = True
+            self._condition.notify_all()
+        if worker is not threading.current_thread():
+            worker.join(max(0.0, float(timeout)))
+        return not worker.is_alive()
+
     def _run(self) -> None:
         while True:
+            key = None
+            job = None
             with self._condition:
                 while not self._jobs:
                     # Retirement may empty the ready queue while retained work survives.
@@ -342,7 +367,10 @@ class _RollupMaintenanceScheduler:
                         self._jobs.append((deferred_key, self._deferred_jobs.pop(deferred_key)))
                         self._queued_keys.add(deferred_key)
                         break
-                    if self._closed:
+                    if self._closed or self._stop_worker_when_idle:
+                        if self._worker is threading.current_thread():
+                            self._worker = None
+                        self._stop_worker_when_idle = False
                         return
                     self._condition.wait()
                 while self._jobs and all(self._not_before.get(k, 0) > time.monotonic() for k, _ in self._jobs):
@@ -391,6 +419,9 @@ class _RollupMaintenanceScheduler:
                     self._release_key_owners_if_idle_locked(key)
                     self._condition.notify_all()
                     break
+            # Drop the finished job closure before waiting so an idle worker never pins an engine.
+            key = None
+            job = None
 
 
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
@@ -416,16 +447,51 @@ def _quiesce_embedding_maintenance() -> bool:
 _SESSION_END_SHUTDOWN_TIMEOUT_MS = 5000
 # Strong references keep an ended engine's only pending copy alive until drained.
 _PENDING_TAIL_ENGINES: set[Any] = set()
+_EXIT_TAIL_FLUSH_REGISTERED = False
+_EXIT_HOOK_LOCK = threading.Lock()
+
+
+def _ensure_pending_tail_exit_hook() -> None:
+    global _EXIT_TAIL_FLUSH_REGISTERED
+    with _EXIT_HOOK_LOCK:
+        if not _EXIT_TAIL_FLUSH_REGISTERED:
+            atexit.register(_flush_pending_tails_at_exit)
+            _EXIT_TAIL_FLUSH_REGISTERED = True
+
+
+def _unregister_exit_hooks_if_idle() -> None:
+    """Release module-level atexit hooks once no live registration or pending work remains."""
+    global _EXIT_TAIL_FLUSH_REGISTERED, _EMBEDDING_EXIT_QUIESCE_REGISTERED
+    with _EXIT_HOOK_LOCK:
+        if _EXIT_TAIL_FLUSH_REGISTERED and not _PENDING_TAIL_ENGINES:
+            atexit.unregister(_flush_pending_tails_at_exit)
+            _EXIT_TAIL_FLUSH_REGISTERED = False
+        if _EMBEDDING_EXIT_QUIESCE_REGISTERED and not _PENDING_TAIL_ENGINES:
+            with _EMBEDDING_MAINTENANCE_SCHEDULER._condition:
+                idle = not (
+                    _EMBEDDING_MAINTENANCE_SCHEDULER._jobs
+                    or _EMBEDDING_MAINTENANCE_SCHEDULER._deferred_jobs
+                    or _EMBEDDING_MAINTENANCE_SCHEDULER._active_keys
+                    or _EMBEDDING_MAINTENANCE_SCHEDULER._follow_up_key is not None
+                )
+            if idle:
+                atexit.unregister(_quiesce_embedding_maintenance)
+                _EMBEDDING_EXIT_QUIESCE_REGISTERED = False
 
 
 def _flush_pending_tails_at_exit() -> None:
+    from contextlib import nullcontext
+
     deadline = time.monotonic() + _SESSION_END_SHUTDOWN_TIMEOUT_MS / 1000
     for engine in tuple(_PENDING_TAIL_ENGINES):
-        with engine._exclusive_lifecycle("exit flush", deadline=deadline) as acquired:
-            if acquired:
-                engine._retry_pending_session_tails(deadline=deadline, exiting=True)
-            else:
-                engine._warn_unflushed_session_tails("lifecycle lock", deadline=deadline)
+        lease_fn = getattr(engine, "_storage_lease", None)
+        lease = lease_fn() if callable(lease_fn) else nullcontext()
+        with lease:
+            with engine._exclusive_lifecycle("exit flush", deadline=deadline) as acquired:
+                if acquired:
+                    engine._retry_pending_session_tails(deadline=deadline, exiting=True)
+                else:
+                    engine._warn_unflushed_session_tails("lifecycle lock", deadline=deadline)
 
 
-atexit.register(_flush_pending_tails_at_exit)
+_ensure_pending_tail_exit_hook()

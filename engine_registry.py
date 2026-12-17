@@ -11,18 +11,205 @@ methods on ``LCMEngine`` mutate the same shared objects by reference.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+import logging
 import threading
+import time
 import weakref
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Callable
 
 from .plugin_identity import is_lcm_engine_name
+
+logger = logging.getLogger(__name__)
 
 _ACTIVE_ENGINE_REGISTRY_LOCK = threading.RLock()
 _ACTIVE_ENGINE_COLD_START_LOCK = threading.RLock()
 _ACTIVE_ENGINES_BY_SESSION_ID = weakref.WeakValueDictionary()
 _ACTIVE_ENGINES_BY_CONVERSATION_ID = weakref.WeakValueDictionary()
+_LIVE_UNLOAD_GROUPS_LOCK = threading.Lock()
+_LIVE_UNLOAD_GROUPS: set["EngineUnloadGroup"] = set()
+_CURRENT_UNLOAD_GROUP: ContextVar["EngineUnloadGroup | None"] = ContextVar(
+    "lcm_current_unload_group", default=None,
+)
+
+
+def _unload_deadline_seconds() -> float:
+    from .config import lcm_env_get
+
+    raw = lcm_env_get("LCM_SHUTDOWN_COMPACTION_WAIT_S", "")
+    if raw:
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    return 5.0
+
+
+class EngineUnloadGroup:
+    """Own one plugin registration's engines, workers, and shared-deadline unload."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.closing = threading.Event()
+        self.unloaded = threading.Event()
+        self._engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._workers: dict[threading.Thread, Callable[[], None] | None] = {}
+        self._unload_started = False
+        with _LIVE_UNLOAD_GROUPS_LOCK:
+            _LIVE_UNLOAD_GROUPS.add(self)
+
+    @classmethod
+    def for_engine(cls, engine: Any) -> "EngineUnloadGroup | None":
+        group = getattr(engine, "_unload_group", None) if engine is not None else None
+        return group if isinstance(group, cls) else None
+
+    @classmethod
+    def current(cls, engine: Any = None) -> "EngineUnloadGroup | None":
+        group = cls.for_engine(engine)
+        if group is not None:
+            return group
+        active = _CURRENT_UNLOAD_GROUP.get()
+        return active if isinstance(active, cls) else None
+
+    def register_engine(self, engine: Any) -> bool:
+        with self._lock:
+            if self.closing.is_set():
+                return False
+            self._engines.add(engine)
+            engine._unload_group = self
+            return True
+
+    def start_worker(
+        self,
+        worker: threading.Thread,
+        *,
+        cancel: Callable[[], None] | None = None,
+    ) -> bool:
+        with self._lock:
+            if self.closing.is_set():
+                return False
+            self._workers[worker] = cancel
+        try:
+            worker.start()
+        except BaseException:
+            with self._lock:
+                self._workers.pop(worker, None)
+            raise
+        return True
+
+    def finish_worker(self, worker: threading.Thread) -> None:
+        with self._lock:
+            self._workers.pop(worker, None)
+
+    def unload(self) -> None:
+        """Release this registration's workers and physical handles within one shared deadline."""
+        with self._lock:
+            if self._unload_started:
+                already_done = self.unloaded.is_set()
+                wait_event = self.unloaded
+            else:
+                self._unload_started = True
+                self.closing.set()
+                already_done = False
+                wait_event = None
+                engines = list(self._engines)
+                workers = list(self._workers.items())
+        if wait_event is not None:
+            if not already_done:
+                wait_event.wait(timeout=_unload_deadline_seconds())
+            return
+
+        with _LIVE_UNLOAD_GROUPS_LOCK:
+            _LIVE_UNLOAD_GROUPS.discard(self)
+
+        deadline = time.monotonic() + _unload_deadline_seconds()
+
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        try:
+            opened_paths: set[str] = set()
+            for engine in engines:
+                begin = getattr(engine, "_begin_plugin_unload", None)
+                if callable(begin):
+                    try:
+                        opened_path = begin()
+                        if opened_path:
+                            opened_paths.add(opened_path)
+                    except Exception:
+                        logger.debug("LCM begin plugin unload failed", exc_info=True)
+
+            # Cancel and drain active deadline workers registered under this group.
+            for worker, cancel in workers:
+                if callable(cancel):
+                    try:
+                        cancel()
+                    except Exception:
+                        pass
+            for worker, _cancel in workers:
+                if worker.is_alive() and worker is not threading.current_thread():
+                    worker.join(remaining())
+
+            # Drain registration-owned live delegated-child stores.
+            from . import aux_session, db_bootstrap, leaf_prep, maintenance_scheduler, retrieval_core
+
+            aux_session.drain_live_child_stores_for_owner(self, remaining())
+
+            # Retire per-engine rollup & embedding maintenance, and drain already-accepted host recovery.
+            for engine in engines:
+                emb_owner = getattr(engine, "_embedding_maintenance_owner", None)
+                if emb_owner is not None:
+                    maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
+                        emb_owner, timeout=remaining(),
+                    )
+                rollup_owner = getattr(engine, "_rollup_maintenance_owner", None)
+                if rollup_owner is not None:
+                    maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.retire_owner(
+                        rollup_owner, timeout=remaining(),
+                    )
+                recovery_owner = getattr(engine, "_host_recovery_owner", None)
+                if recovery_owner is not None:
+                    maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(
+                        recovery_owner, timeout=remaining(),
+                    )
+                assertion_idle = getattr(engine, "_assertion_extraction_idle", None)
+                if assertion_idle is not None and not assertion_idle.is_set():
+                    assertion_idle.wait(remaining())
+
+            if opened_paths:
+                leaf_prep.wait_idle_for_paths(opened_paths, remaining())
+                db_bootstrap.join_background_db_workers_for_paths(opened_paths, remaining())
+
+            retrieval_core.retire_vector_stores_for_owner(self, timeout=remaining())
+
+            # Release physical SQLite handles on every owned engine without shutting down its logical state.
+            for engine in engines:
+                release = getattr(engine, "_unload_release_connections", None)
+                if callable(release):
+                    try:
+                        release(deadline=deadline)
+                    except Exception:
+                        logger.warning("LCM plugin unload handle release failed", exc_info=True)
+
+            # When no live registration remains in this module, stop idle daemon threads and atexit hooks.
+            with _LIVE_UNLOAD_GROUPS_LOCK:
+                module_idle = not _LIVE_UNLOAD_GROUPS
+            if module_idle:
+                stop_wait = min(0.25, max(0.05, remaining()))
+                for scheduler in (
+                    maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER,
+                    maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER,
+                    maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER,
+                ):
+                    scheduler.stop_if_idle(timeout=stop_wait)
+                leaf_prep.stop_if_idle(timeout=stop_wait)
+                maintenance_scheduler._unregister_exit_hooks_if_idle()
+        finally:
+            self.unloaded.set()
 
 
 class ActiveEngineUseStatus(str, Enum):

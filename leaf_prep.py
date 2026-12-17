@@ -439,6 +439,8 @@ class _LeafPrep:
         self._generations: Dict[str, int] = {}
         self._worker: Optional[threading.Thread] = None
         self._running = False
+        self._active_db_path: Optional[str] = None
+        self._stop_worker_when_idle = False
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
@@ -496,6 +498,7 @@ class _LeafPrep:
                 self.counters["jobs_superseded"] += 1
             self._jobs[job.key] = job
             self.counters["jobs_enqueued"] += 1
+            self._stop_worker_when_idle = False
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(
                     target=self._run, name="lcm-leaf-prep", daemon=True
@@ -699,15 +702,54 @@ class _LeafPrep:
                 lambda: not self._jobs and not self._running, timeout
             )
 
+    def wait_idle_for_paths(self, db_paths, timeout: float) -> bool:
+        """True once no job for any path in ``db_paths`` is queued or running."""
+        targets = {str(p) for p in db_paths if p and str(p) != ":memory:"}
+        if not targets:
+            return True
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: (
+                    self._active_db_path not in targets
+                    and not any(key[0] in targets for key in self._jobs)
+                ),
+                max(0.0, float(timeout)),
+            )
+
+    def stop_if_idle(self, timeout: float = 0.0) -> bool:
+        """Let an idle daemon worker exit so evicted module copies do not leak threads."""
+        with self._condition:
+            if self._jobs or self._running:
+                return False
+            worker = self._worker
+            if worker is None or not worker.is_alive():
+                self._worker = None
+                self._stop_worker_when_idle = False
+                return True
+            self._stop_worker_when_idle = True
+            self._condition.notify_all()
+        if worker is not threading.current_thread():
+            worker.join(max(0.0, float(timeout)))
+        return not worker.is_alive()
+
     def _run(self) -> None:
         while True:
+            _key = None
+            job = None
             with self._condition:
                 self._running = False
+                self._active_db_path = None
                 self._condition.notify_all()
                 while not self._jobs:
+                    if self._stop_worker_when_idle:
+                        if self._worker is threading.current_thread():
+                            self._worker = None
+                        self._stop_worker_when_idle = False
+                        return
                     self._condition.wait()
                 _key, job = self._jobs.popitem(last=False)
                 self._running = True
+                self._active_db_path = job.db_path
             try:
                 job.context.run(
                     self._prepare, job
@@ -719,6 +761,8 @@ class _LeafPrep:
                     job.conversation_id,
                     exc_info=True,
                 )
+            _key = None
+            job = None
 
     def _current(self, job: _Job, conn: sqlite3.Connection) -> bool:
         """The job's binding and frontier still hold, and no shutdown/rebind intervened."""
@@ -1507,6 +1551,14 @@ def enqueue_after_turn(engine, history) -> bool:
 
 def discard(db_path) -> None:
     _LEAF_PREP.discard(str(db_path))
+
+
+def wait_idle_for_paths(db_paths, timeout: float) -> bool:
+    return _LEAF_PREP.wait_idle_for_paths(db_paths, timeout)
+
+
+def stop_if_idle(timeout: float = 0.0) -> bool:
+    return _LEAF_PREP.stop_if_idle(timeout)
 
 
 def ready_chain(db_path, conversation_id: str, frontier: int) -> List[PreparedLeaf]:

@@ -45,18 +45,29 @@ if TYPE_CHECKING:
 # so a pooled store observes cross-process writes and never serves stale vectors.
 _POOL_MAX_PATHS = 2
 _pool_lock = threading.Lock()
+_pool_cond = threading.Condition(_pool_lock)
 # Entries track reservations under _pool_lock, including callers awaiting "lock".
-_vector_store_pool: "OrderedDict[tuple[str, int], dict[str, Any]]" = OrderedDict()
+# Keyed by (owner_id_or_None, db_path, scan_rows) so unloading one registration
+# closes only its own pooled vector stores and never another registration's.
+_vector_store_pool: "OrderedDict[tuple[int | None, str, int], dict[str, Any]]" = OrderedDict()
+_retired_vector_entries: set[int] = set()
+_retired_vector_map: dict[int, dict[str, Any]] = {}
 
 
 def _retire_vector_store(entry: dict[str, Any]) -> None:
     """Called under _pool_lock; the last borrower closes a retired entry."""
     entry["retired"] = True
     if entry["users"] == 0:
+        _retired_vector_entries.discard(id(entry))
+        _retired_vector_map.pop(id(entry), None)
         try:
             entry["store"].close()
         except Exception:  # pragma: no cover - defensive
             pass
+        _pool_cond.notify_all()
+    else:
+        _retired_vector_entries.add(id(entry))
+        _retired_vector_map[id(entry)] = entry
 
 
 @contextmanager
@@ -80,6 +91,26 @@ def _reset_vector_store_pool() -> None:
             _retire_vector_store(entry)
 
 
+def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bool:
+    """Close pooled VectorStores owned by ``owner`` and wait up to ``timeout`` for active borrowers."""
+    owner_key = id(owner)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _pool_lock:
+        matching_keys = [key for key in _vector_store_pool if key[0] == owner_key]
+        for key in matching_keys:
+            entry = _vector_store_pool.pop(key)
+            _retire_vector_store(entry)
+        while any(
+            entry.get("owner_key") == owner_key and entry["users"] > 0
+            for entry in _retired_vector_map.values()
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _pool_cond.wait(remaining)
+        return True
+
+
 def _acquire_vector_store(
     engine: "LCMEngine", *, vector_store_cls: Any, scan_rows: int | None
 ) -> tuple[Any, Any, bool]:
@@ -88,30 +119,47 @@ def _acquire_vector_store(
     Only the genuine pooling-capable store (``_supports_pooling``) is pooled so
     its matrix caches survive across calls; injected test doubles are constructed
     transiently and the caller closes them. The pool is an LRU bounded to
-    ``_POOL_MAX_PATHS`` (db_path, scan_rows) keys. Evicted stores close once all
+    ``_POOL_MAX_PATHS`` keys. Evicted stores close once all
     reservations are released. The returned guard MUST be entered once around
     the query: it holds the per-store lock and releases the reservation on exit.
     Reservations protect callers even before they enter the guard.
     """
+    from .engine_registry import EngineUnloadGroup
+
     resolved_scan = int(scan_rows) if scan_rows is not None else -1
-    key = (str(engine._store.db_path), resolved_scan)
+    owner = EngineUnloadGroup.for_engine(engine)
+    owner_key = id(owner) if owner is not None else None
+    ephemeral = bool(getattr(engine, "_ephemeral_connections", False)) or (
+        owner is not None and owner.closing.is_set()
+    )
+    key = (owner_key, str(engine._store.db_path), resolved_scan)
     event_time_dates = engine._config.event_time_dates
     with _pool_lock:
-        entry = _vector_store_pool.get(key)
-        if entry is not None and entry["event_time_dates"] == event_time_dates:
-            _vector_store_pool.move_to_end(key)
-            entry["users"] += 1
-            return entry["store"], _vector_store_lease(entry), False
+        if not ephemeral:
+            entry = _vector_store_pool.get(key)
+            if entry is not None and entry["event_time_dates"] == event_time_dates:
+                _vector_store_pool.move_to_end(key)
+                entry["users"] += 1
+                return entry["store"], _vector_store_lease(entry), False
         store = vector_store_cls(
             engine._store.db_path, config=engine._config, bounded_scan_rows=scan_rows
         )
-        if not getattr(vector_store_cls, "_supports_pooling", False):
+        if ephemeral or not getattr(vector_store_cls, "_supports_pooling", False):
             return store, None, True  # transient: caller closes it
+        if owner is not None and owner.closing.is_set():
+            return store, None, True
+        entry = _vector_store_pool.get(key)
         if entry is not None:
             _vector_store_pool.pop(key)
             _retire_vector_store(entry)
-        entry = {"store": store, "lock": threading.RLock(), "users": 1, "retired": False,
-                 "event_time_dates": event_time_dates}
+        entry = {
+            "store": store,
+            "lock": threading.RLock(),
+            "users": 1,
+            "retired": False,
+            "event_time_dates": event_time_dates,
+            "owner_key": owner_key,
+        }
         _vector_store_pool[key] = entry
         while len(_vector_store_pool) > _POOL_MAX_PATHS:
             _, evicted = _vector_store_pool.popitem(last=False)

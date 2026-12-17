@@ -318,7 +318,8 @@ def _recover(engine_cls, config, home, db_path, state_path, conv, bound, platfor
 class HostRowRecoveryMixin:
     def _enqueue_host_row_recovery(self, session_id, kwargs):
         try:
-            if (not self._config.host_row_recovery_enabled or kwargs.get("boundary_reason")
+            if (getattr(self, "_unloaded_from_plugin", False)
+                    or not self._config.host_row_recovery_enabled or kwargs.get("boundary_reason")
                     or not self._session_id or not self._conversation_id
                     or self._session_id != session_id
                     or self._session_ignored or self._session_stateless or self.side_channel_active
@@ -340,7 +341,11 @@ class HostRowRecoveryMixin:
                     "host-row-recovery-db:" + hashlib.sha256(key[0].encode()).hexdigest()[:16],
                     "host-row-recovery:" + hashlib.sha256(repr(key[1:]).encode()).hexdigest()[:16],
                 )
-                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(scheduler_key, lambda: _recover(*args)):
+                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(
+                    scheduler_key,
+                    lambda: _recover(*args),
+                    owner=getattr(self, "_host_recovery_owner", None),
+                ):
                     _SEEN.add(key)
         except Exception:
             logger.debug("LCM host-row recovery enqueue unavailable")
