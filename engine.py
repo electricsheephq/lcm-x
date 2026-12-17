@@ -3794,6 +3794,37 @@ class LCMEngine(
     def _leaf_target_tokens(self, source_tokens: int) -> int:
         """Leaf summary target (#614); defaults give a fixed 2,000-token target: min(2000, max(2000, 20%))."""
         return _leaf_target_tokens_for(self._config, source_tokens)
+
+    def _covered_aside_rests(self) -> bool:
+        """#3202: whether a failed summary call keeps the covered-messages retry out of this conversation for now."""
+        return getattr(self, "_covered_aside_brake", {}).get(self._hold_conversation_key(), 0.0) > time.monotonic()
+
+    def _rest_covered_aside(self, seconds) -> None:
+        """Keep the covered-messages retry out of this conversation for the circuit's cooldown; a restart forgets it."""
+        self._covered_aside_brake = {**getattr(self, "_covered_aside_brake", {}),
+                                     self._hold_conversation_key(): time.monotonic() + max(0, int(seconds or 0))}
+
+    def _retry_summary_breaker(self):
+        """#3202: a copy of the summary circuit for the covered-messages retry's call, and the function that gives its
+        events to the engine's circuit once the retry's leaf is stored. A failed retry call changes no later admission."""
+        shared, events = self._summary_circuit_breaker, []
+        with shared._lock:
+            private = copy.copy(shared)
+            private._failures, private._rejections = dict(shared._failures), dict(shared._rejections)
+            private._open_until, private._config_episodes = dict(shared._open_until), set(shared._config_episodes)
+            private._route_state = copy.deepcopy(shared._route_state)
+        for name in ("note_route", "record_success", "release_hang", "record_hang", "record_config_error",
+                     "record_failure", "record_rejection"):
+            def record(*args, _name=name, **kwargs):
+                events.append((_name, args, kwargs))
+                return getattr(type(private), _name)(private, *args, **kwargs)
+            setattr(private, name, record)
+
+        def replay():
+            for name, args, kwargs in events:
+                getattr(shared, name)(*args, **kwargs)
+        return private, replay
+
     def _take_leaf_summary_model(self) -> str:
         """Return and clear the model that produced the last leaf summary (#441)."""
         model = getattr(self, "_last_leaf_summary_model", "")
@@ -3835,7 +3866,9 @@ class LCMEngine(
                 initial_chunk,
                 config=self._config,
                 focus_topic=focus_topic,
-                circuit_breaker=self._summary_circuit_breaker,
+                # #3202: the covered-messages retry's call uses its own copy of the circuit
+                circuit_breaker=getattr(vars(self).get("_thread_context"), "summary_breaker", None)
+                or self._summary_circuit_breaker,
                 spend_guard=self._summary_spend_guard,
                 serialize=serialize,
                 leaf_target_tokens=self._leaf_target_tokens,
@@ -9657,6 +9690,11 @@ class LCMEngine(
             pending.discard(target)
         elif new_state == "refused":
             pending.add(target)
+
+    def _refusal_waits_to_be_written(self) -> bool:
+        """#3202: a refusal of this conversation's output waits in memory because its write failed (read only)."""
+        return any((handle.session_id, handle.conversation_key) == (self._session_id, self._hold_conversation_key())
+                   for handle, _salt in tuple(self._pending_refused_emissions))
 
     def _retry_refused_emissions(self, skip=None):
         pending = self._pending_refused_emissions
