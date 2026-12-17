@@ -19,6 +19,7 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -3237,13 +3238,14 @@ class VectorStore:
             (_CHUNK_TASK,),
         ).fetchone()
 
-    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
+    def close(self) -> None:
         if getattr(self, "_borrowed_view", False):
             # The deadline loader owns its connection; the pooled store owns
             # the shared caches, including any fills made through this view.
             return
         conn = getattr(self, "_conn", None)
         if conn is not None:
+            checkpoint_wait = _VECTOR_CLOSE_CHECKPOINT_WAIT.get()
             if checkpoint_wait is None or checkpoint_wait > 0:
                 try:
                     if checkpoint_wait is None:
@@ -3260,11 +3262,26 @@ class VectorStore:
             self._binary_matrix_cache.clear()
             self._chunk_binary_matrix_cache.clear()
 
-    def close(self) -> None:
-        self._close_connection()
-
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:
             self.close()
         except Exception:
             pass
+
+
+_VECTOR_CLOSE_CHECKPOINT_WAIT: ContextVar[float | None] = ContextVar(
+    "lcm_vector_close_checkpoint_wait", default=None,
+)
+
+
+@contextmanager
+def _bounded_vector_close(checkpoint_wait: float | None):
+    """Bound ``VectorStore.close()`` checkpoint wait without changing the store's public method surface."""
+    if checkpoint_wait is None:
+        yield
+        return
+    token = _VECTOR_CLOSE_CHECKPOINT_WAIT.set(max(0.0, float(checkpoint_wait)))
+    try:
+        yield
+    finally:
+        _VECTOR_CLOSE_CHECKPOINT_WAIT.reset(token)

@@ -52,12 +52,21 @@ class EntityStore:
         else:
             target_path.parent.mkdir(parents=True, exist_ok=True)
             database, use_uri = str(target_path), False
+        opened: list[sqlite3.Connection] = []
+
+        def _close_on_setup_error(_exc: Exception) -> None:
+            if opened:
+                try:
+                    opened[-1].close()
+                except Exception:
+                    pass
+
         return open_connection(ConnectionPolicy(
             database=database, connect_kwargs=(("uri", use_uri), ("timeout", 5.0),
                 ("check_same_thread", False), ("isolation_level", None)),
             before_row_factory=(("PRAGMA query_only=ON", "PRAGMA busy_timeout=30000") if self.read_only
                                 else (refuse_schema_version_too_new, configure_connection)),
-            row_factory=sqlite3.Row, on_open=None, on_setup_error=None))
+            row_factory=sqlite3.Row, on_open=opened.append, on_setup_error=_close_on_setup_error))
 
     def __init__(self, db_path, *, profile_key, read_only=False, id_factory=None, now=None):
         self.db_path, self.read_only = Path(db_path), read_only

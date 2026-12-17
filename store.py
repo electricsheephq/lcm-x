@@ -3925,48 +3925,52 @@ class MessageStore:
     # -- Lifecycle ----------------------------------------------------------
 
     def _reopen_connection(self, *, require_existing: bool = True) -> None:
-        """Reopen the underlying SQLite handle in place while keeping this store's identity and state."""
-        with self._write_lock:
-            if self._conn is not None:
-                return
-            try:
-                self._open_store_connection(require_existing=require_existing)
-                has_messages = self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
-                ).fetchone()
-                if has_messages is None:
-                    self._init_schema()
-                if getattr(self, "_held_locks_enabled", False):
-                    self.hold_locks()
-                self.__dict__.pop("_released_by_unload", None)
-            except BaseException:
-                self._close_connection(checkpoint_wait=0.0)
-                raise
+        """Reopen the underlying SQLite handle in place while keeping this store's identity and state.
+
+        Callers hold ``LCMEngine._storage_lock`` (never ``_write_lock`` inside
+        ``_storage_lock``, preserving the codebase's ``_write_lock -> _storage_lock`` order).
+        """
+        if self._conn is not None:
+            return
+        was_released = bool(getattr(self, "_released_by_unload", False))
+        try:
+            self._open_store_connection(require_existing=require_existing)
+            has_messages = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+            ).fetchone()
+            if has_messages is None:
+                self._init_schema()
+            if getattr(self, "_held_locks_enabled", False):
+                self.hold_locks()
+            self.__dict__.pop("_released_by_unload", None)
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            if was_released:
+                self._released_by_unload = True
+            raise
 
     def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
-        lock = getattr(self, "_write_lock", None)
-        with (lock if lock is not None else nullcontext()):
-            self.__dict__.pop("_released_by_unload", None)
-            conn = getattr(self, "_conn", None)
-            if conn:
-                # Graceful shutdown hygiene: checkpoint committed WAL frames before
-                # releasing the connection.  This does not run on crash/kill, and
-                # PASSIVE can leave frames behind when another reader is active.
-                if checkpoint_wait is None or checkpoint_wait > 0:
-                    try:
-                        if checkpoint_wait is None:
-                            held_checkpoint(conn)
-                        else:
-                            held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
-                    except sqlite3.Error:
-                        pass  # best-effort only; don't let this mask the real close()
-                if self._file_locks:
-                    release_store_locks(self._file_locks)
-                conn.close()
-                self._conn = None
-                carried = getattr(self, "_carried_relation_connections", None)
-                if carried is not None:
-                    carried.discard(conn)
+        self.__dict__.pop("_released_by_unload", None)
+        conn = getattr(self, "_conn", None)
+        if conn:
+            # Graceful shutdown hygiene: checkpoint committed WAL frames before
+            # releasing the connection.  This does not run on crash/kill, and
+            # PASSIVE can leave frames behind when another reader is active.
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass  # best-effort only; don't let this mask the real close()
+            if self._file_locks:
+                release_store_locks(self._file_locks)
+            conn.close()
+            self._conn = None
+            carried = getattr(self, "_carried_relation_connections", None)
+            if carried is not None:
+                carried.discard(conn)
 
     def close(self) -> None:
         self._close_connection()

@@ -467,6 +467,9 @@ def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
 
 
 _REQUIRE_EXISTING_DB: ContextVar[bool] = ContextVar("lcm_require_existing_db", default=False)
+_SUPPRESS_BACKGROUND_DB_WORKERS: ContextVar[bool] = ContextVar(
+    "lcm_suppress_background_db_workers", default=False,
+)
 
 
 def require_existing_db() -> bool:
@@ -482,6 +485,16 @@ def existing_db_only():
         yield
     finally:
         _REQUIRE_EXISTING_DB.reset(token)
+
+
+@contextmanager
+def suppress_background_db_workers():
+    """Skip spawning detached FTS integrity/stem daemon threads during unloaded ephemeral opens."""
+    token = _SUPPRESS_BACKGROUND_DB_WORKERS.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_BACKGROUND_DB_WORKERS.reset(token)
 
 
 def existing_sqlite_target(path: str | Path) -> tuple[str, bool]:
@@ -3523,6 +3536,8 @@ def _dispatch_background_integrity_scan(
     Returns ``False`` to fall back to the synchronous check (e.g. an in-memory or
     anonymous DB that cannot be reopened from another thread).
     """
+    if _SUPPRESS_BACKGROUND_DB_WORKERS.get():
+        return True
     db_path = _database_path_for_connection(conn)
     if not db_path or db_path == ":memory:":
         return False
@@ -3886,6 +3901,8 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
 
 
 def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    if _SUPPRESS_BACKGROUND_DB_WORKERS.get():
+        return
     db_path = _database_path_for_connection(conn)
     if not db_path or db_path == ":memory:":
         return

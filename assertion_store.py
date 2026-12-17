@@ -257,13 +257,22 @@ class AssertionStore:
             if use_uri:
                 connect_kwargs = (*connect_kwargs, ("uri", True))
             setup = (refuse_schema_version_too_new, configure_connection)
+        opened: list[sqlite3.Connection] = []
+
+        def _close_on_setup_error(_exc: Exception) -> None:
+            if opened:
+                try:
+                    opened[-1].close()
+                except Exception:
+                    pass
+
         return open_connection(ConnectionPolicy(
             database=database,
             connect_kwargs=connect_kwargs,
             before_row_factory=setup,
             row_factory=sqlite3.Row,
-            on_open=None,
-            on_setup_error=None,
+            on_open=opened.append,
+            on_setup_error=_close_on_setup_error,
         ))
 
     def _init_db(self) -> None:

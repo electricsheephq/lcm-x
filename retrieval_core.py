@@ -55,20 +55,36 @@ _owned_vector_store_pool: "OrderedDict[tuple[int, str, int], dict[str, Any]]" = 
 _retired_vector_map: dict[int, dict[str, Any]] = {}
 
 
+def _store_resolved_db_path(store: Any) -> Path:
+    """Return the fixed open-time database path for ``store`` so ``os.chdir`` cannot redirect reads."""
+    raw = getattr(store, "db_path", "")
+    if str(raw) == ":memory:":
+        return Path(":memory:")
+    db_identity = getattr(store, "db_identity", None)
+    if db_identity and not str(db_identity).startswith(":memory:"):
+        return Path(db_identity)
+    try:
+        return Path(raw).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return Path(raw)
+
+
 def _close_retired_vector_store(entry: dict[str, Any], *, checkpoint_wait: float | None = None) -> None:
     """Close a retired VectorStore outside ``_pool_lock`` and signal completion."""
+    from .vector_store import _bounded_vector_close
+
     store = entry["store"]
     try:
-        close_bounded = getattr(store, "_close_connection", None)
-        if callable(close_bounded):
-            close_bounded(checkpoint_wait=checkpoint_wait)
-        else:
+        with _bounded_vector_close(checkpoint_wait):
             store.close()
     except Exception:  # pragma: no cover - defensive
         pass
-    closed_event = entry.get("closed_event")
-    if closed_event is not None:
-        closed_event.set()
+    finally:
+        with _pool_lock:
+            _retired_vector_map.pop(id(entry), None)
+        closed_event = entry.get("closed_event")
+        if closed_event is not None:
+            closed_event.set()
 
 
 def _retire_vector_store(entry: dict[str, Any], *, close_deadline: float | None = None) -> dict[str, Any] | None:
@@ -81,10 +97,10 @@ def _retire_vector_store(entry: dict[str, Any], *, close_deadline: float | None 
             if existing_deadline is None
             else min(existing_deadline, close_deadline)
         )
-    if entry["users"] == 0:
-        _retired_vector_map.pop(id(entry), None)
-        return entry
     _retired_vector_map[id(entry)] = entry
+    if entry["users"] == 0 and not entry.get("closing_started"):
+        entry["closing_started"] = True
+        return entry
     return None
 
 
@@ -125,11 +141,14 @@ def _reset_vector_store_pool() -> None:
 
 
 def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bool:
-    """Close pooled VectorStores owned by ``owner`` and wait up to ``timeout`` for active borrowers."""
+    """Close pooled VectorStores owned by ``owner`` and wait up to ``timeout`` for active/mid-close entries."""
     owner_key = id(owner)
     deadline = time.monotonic() + max(0.0, float(timeout))
     to_close: list[dict[str, Any]] = []
-    with _pool_lock:
+    acquired = _pool_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+    if not acquired:
+        return False
+    try:
         matching_keys = [
             key for key in _owned_vector_store_pool
             if key[0] == owner_key
@@ -139,9 +158,10 @@ def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bo
             ready = _retire_vector_store(entry, close_deadline=deadline)
             if ready is not None:
                 to_close.append(ready)
+        closing_ids = {id(entry) for entry in to_close}
         wait_events = []
         for entry in _retired_vector_map.values():
-            if entry.get("owner_key") == owner_key and entry["users"] > 0:
+            if entry.get("owner_key") == owner_key and id(entry) not in closing_ids:
                 existing_deadline = entry.get("close_deadline")
                 entry["close_deadline"] = (
                     deadline
@@ -150,6 +170,8 @@ def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bo
                 )
                 if entry.get("closed_event") is not None:
                     wait_events.append(entry["closed_event"])
+    finally:
+        _pool_lock.release()
     for entry in to_close:
         _close_retired_vector_store(entry, checkpoint_wait=max(0.0, deadline - time.monotonic()))
     for event in wait_events:
@@ -182,67 +204,91 @@ def _acquire_vector_store(
     ephemeral = bool(getattr(engine, "_ephemeral_connections", False)) or (
         owner is not None and owner.closing.is_set()
     )
+    resolved_db_path = _store_resolved_db_path(engine._store)
     pool: Any = _owned_vector_store_pool if owner_key is not None else _vector_store_pool
     key: Any = (
-        (owner_key, str(engine._store.db_path), resolved_scan)
+        (owner_key, str(resolved_db_path), resolved_scan)
         if owner_key is not None
-        else (str(engine._store.db_path), resolved_scan)
+        else (str(resolved_db_path), resolved_scan)
     )
     event_time_dates = engine._config.event_time_dates
-    to_close: list[dict[str, Any]] = []
-    with _pool_lock:
-        if not ephemeral:
+    if not ephemeral:
+        with _pool_lock:
             entry = pool.get(key)
             if entry is not None and entry["event_time_dates"] == event_time_dates:
                 pool.move_to_end(key)
                 entry["users"] += 1
                 return entry["store"], _vector_store_lease(entry), False
-        store = vector_store_cls(
-            engine._store.db_path, config=engine._config, bounded_scan_rows=scan_rows
-        )
-        if ephemeral or not getattr(vector_store_cls, "_supports_pooling", False):
-            return store, None, True  # transient: caller closes it
+
+    # Construct outside _pool_lock so SQLite contention during open/init never blocks unload retirement.
+    store = vector_store_cls(
+        resolved_db_path, config=engine._config, bounded_scan_rows=scan_rows
+    )
+    if (
+        ephemeral
+        or not getattr(vector_store_cls, "_supports_pooling", False)
+        or (owner is not None and owner.closing.is_set())
+    ):
+        return store, None, True  # transient: caller closes it
+
+    to_close: list[dict[str, Any]] = []
+    redundant_store: Any = None
+    with _pool_lock:
         if owner is not None and owner.closing.is_set():
             return store, None, True
         entry = pool.get(key)
-        if entry is not None:
-            pool.pop(key)
-            ready = _retire_vector_store(entry)
-            if ready is not None:
-                to_close.append(ready)
-        entry = {
-            "store": store,
-            "lock": threading.RLock(),
-            "users": 1,
-            "retired": False,
-            "event_time_dates": event_time_dates,
-            "owner_key": owner_key,
-            "closed_event": threading.Event(),
-        }
-        pool[key] = entry
-        if owner_key is None:
-            while len(_vector_store_pool) > _POOL_MAX_PATHS:
-                _, evicted = _vector_store_pool.popitem(last=False)
-                ready = _retire_vector_store(evicted)
-                if ready is not None:
-                    to_close.append(ready)
+        if entry is not None and entry["event_time_dates"] == event_time_dates:
+            pool.move_to_end(key)
+            entry["users"] += 1
+            winning_store = entry["store"]
+            lease = _vector_store_lease(entry)
+            redundant_store = store
         else:
-            owner_keys = [k for k in _owned_vector_store_pool if k[0] == owner_key]
-            while len(owner_keys) > _POOL_MAX_PATHS:
-                evict_key = owner_keys.pop(0)
-                evicted = _owned_vector_store_pool.pop(evict_key)
-                ready = _retire_vector_store(evicted)
+            if entry is not None:
+                pool.pop(key)
+                ready = _retire_vector_store(entry)
                 if ready is not None:
                     to_close.append(ready)
-            while len(_owned_vector_store_pool) > max(_POOL_MAX_PATHS * 4, 16):
-                _, evicted = _owned_vector_store_pool.popitem(last=False)
-                ready = _retire_vector_store(evicted)
-                if ready is not None:
-                    to_close.append(ready)
-        lease = _vector_store_lease(entry)
+            entry = {
+                "store": store,
+                "lock": threading.RLock(),
+                "users": 1,
+                "retired": False,
+                "closing_started": False,
+                "event_time_dates": event_time_dates,
+                "owner_key": owner_key,
+                "closed_event": threading.Event(),
+            }
+            pool[key] = entry
+            if owner_key is None:
+                while len(_vector_store_pool) > _POOL_MAX_PATHS:
+                    _, evicted = _vector_store_pool.popitem(last=False)
+                    ready = _retire_vector_store(evicted)
+                    if ready is not None:
+                        to_close.append(ready)
+            else:
+                owner_keys = [k for k in _owned_vector_store_pool if k[0] == owner_key]
+                while len(owner_keys) > _POOL_MAX_PATHS:
+                    evict_key = owner_keys.pop(0)
+                    evicted = _owned_vector_store_pool.pop(evict_key)
+                    ready = _retire_vector_store(evicted)
+                    if ready is not None:
+                        to_close.append(ready)
+                while len(_owned_vector_store_pool) > max(_POOL_MAX_PATHS * 4, 16):
+                    _, evicted = _owned_vector_store_pool.popitem(last=False)
+                    ready = _retire_vector_store(evicted)
+                    if ready is not None:
+                        to_close.append(ready)
+            winning_store = store
+            lease = _vector_store_lease(entry)
+    if redundant_store is not None:
+        try:
+            redundant_store.close()
+        except Exception:
+            pass
     for retired in to_close:
         _close_retired_vector_store(retired)
-    return store, lease, False
+    return winning_store, lease, False
 
 
 def _run_pooled_knn(
@@ -507,7 +553,7 @@ def hydrate_chunk_hits(
 
     try:
         require_remaining("database path resolution")
-        db_path = Path(engine._store.db_path).resolve()
+        db_path = _store_resolved_db_path(engine._store)
         uri = f"{db_path.as_uri()}?mode=ro"
         require_remaining("database connection")
         conn = sqlite3.connect(
@@ -613,7 +659,7 @@ def hydrate_semantic_nodes(
 
     try:
         require_remaining("database path resolution")
-        db_path = Path(engine._store.db_path).resolve()
+        db_path = _store_resolved_db_path(engine._store)
         require_remaining("database path resolution")
         uri = f"{db_path.as_uri()}?mode=ro"
         require_remaining("database URI construction")
@@ -850,7 +896,7 @@ def duplicate_identity_rows(
         return {}
     conn = None
     try:
-        uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
+        uri = f"{_store_resolved_db_path(engine._store).as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")

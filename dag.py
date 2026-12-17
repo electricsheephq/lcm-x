@@ -11,7 +11,6 @@ Depth semantics:
   D3+ — further condensation (weeks/months)
 """
 
-from contextlib import nullcontext
 import json
 import logging
 import sqlite3
@@ -1251,35 +1250,32 @@ class SummaryDAG:
         )
 
     def _reopen_connection(self, *, require_existing: bool = True) -> None:
-        with self._db_lock:
-            if self._conn is not None:
-                return
-            try:
-                self._open_dag_connection(require_existing=require_existing)
-                has_nodes = self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'summary_nodes'"
-                ).fetchone()
-                if has_nodes is None:
-                    self._init_schema()
-            except BaseException:
-                self._close_connection(checkpoint_wait=0.0)
-                raise
+        if self._conn is not None:
+            return
+        try:
+            self._open_dag_connection(require_existing=require_existing)
+            has_nodes = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'summary_nodes'"
+            ).fetchone()
+            if has_nodes is None:
+                self._init_schema()
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            raise
 
     def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
-        lock = getattr(self, "_db_lock", None)
-        with (lock if lock is not None else nullcontext()):
-            conn = getattr(self, "_conn", None)
-            if conn:
-                if checkpoint_wait is None or checkpoint_wait > 0:
-                    try:
-                        if checkpoint_wait is None:
-                            held_checkpoint(conn)
-                        else:
-                            held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
-                    except sqlite3.Error:
-                        pass
-                conn.close()
-                self._conn = None
+        conn = getattr(self, "_conn", None)
+        if conn:
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass
+            conn.close()
+            self._conn = None
 
     def close(self) -> None:
         self._close_connection()

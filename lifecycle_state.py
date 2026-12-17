@@ -10,7 +10,6 @@ This is the smallest viable substrate for cross-turn/session lifecycle state:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 import functools
 import json
 import sqlite3
@@ -233,36 +232,33 @@ class LifecycleStateStore:
         self._conn.commit()
 
     def _reopen_connection(self, *, require_existing: bool = True) -> None:
-        with self._lock:
-            if self._conn is not None:
-                return
-            try:
-                self._open_lifecycle_connection(require_existing=require_existing)
-                has_table = self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_lifecycle_state'"
-                ).fetchone()
-                if has_table is None:
-                    run_versioned_migrations(self._conn)
-                    self._conn.commit()
-            except BaseException:
-                self._close_connection(checkpoint_wait=0.0)
-                raise
+        if self._conn is not None:
+            return
+        try:
+            self._open_lifecycle_connection(require_existing=require_existing)
+            has_table = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_lifecycle_state'"
+            ).fetchone()
+            if has_table is None:
+                run_versioned_migrations(self._conn)
+                self._conn.commit()
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            raise
 
     def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
-        lock = getattr(self, "_lock", None)
-        with (lock if lock is not None else nullcontext()):
-            conn = getattr(self, "_conn", None)
-            if conn is not None:
-                if checkpoint_wait is None or checkpoint_wait > 0:
-                    try:
-                        if checkpoint_wait is None:
-                            held_checkpoint(conn)
-                        else:
-                            held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
-                    except sqlite3.Error:
-                        pass
-                conn.close()
-                self._conn = None
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass
+            conn.close()
+            self._conn = None
 
     def close(self) -> None:
         self._close_connection()
