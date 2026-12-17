@@ -1212,6 +1212,11 @@ the day, and the containing week and month can restore their published text
 when their sources are unchanged and their token counts fit the current ceilings.
 With `LCM_ROLLUP_FROM_FIRST_LEVEL` enabled, rebuilding a day withdraws the old
 rows of its week and month until all their days can be built the new way.
+In this mode, maintenance tries fresh periods before retries. While inputs stay
+unchanged, the retry wait grows to 1, 2, 4, 8, 16, then 24 hours. Some periods
+wait until their sources or build settings change. An operator rebuild resets
+the wait for the periods it requests. `/lcm doctor` shows the latest retry
+reason under `rollup_retry:` when one is recorded.
 The command can build open periods that fit within its immediate limit. Rollup builds use
 the summary circuit breaker, fallback routes, and timeout, with a separate
 rollup spend guard.

@@ -1301,14 +1301,16 @@ def rollup_error_detail(error: str) -> str:
 
 
 def rollup_retry_status(engine):
+    from .tools import _OPERATOR_TEXT_FIELD_MAX_CHARS
+
     if not getattr(engine._config, "rollup_from_first_level", False):
         return ""
     row = engine._dag.connection.execute(
         "SELECT substr(error, 1, ?) FROM lcm_rollups "
         "WHERE scope=? AND error GLOB 'rollup-retry *' ORDER BY rollup_id DESC LIMIT 1",
-        (801 + ROLLUP_ERROR_HEADER_MAX_CHARS, engine.current_session_id),
+        (_OPERATOR_TEXT_FIELD_MAX_CHARS + 1 + ROLLUP_ERROR_HEADER_MAX_CHARS, engine.current_session_id),
     ).fetchone()
-    return rollup_error_detail(row[0])[:801] if row else ""
+    return rollup_error_detail(row[0]) if row else ""
 
 
 def run_rollup_maintenance(

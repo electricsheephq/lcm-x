@@ -404,6 +404,24 @@ def test_rollup_operator_surfaces_strip_internal_headers(engine, first_level, he
     assert inspect["temporal_rollups"]["last_error"] == "Provider unavailable."
 
 
+def test_rollup_operator_surfaces_mark_truncated_retry_reason(engine):
+    engine._config.rollup_from_first_level = True
+    limit = lcm_tools._OPERATOR_TEXT_FIELD_MAX_CHARS
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        token = store.upsert_building("day", "2026-07-15", engine.current_session_id, retry_policy="generated")
+        assert store.mark_failed(token, "x" * (limit + 500))
+
+    expected = "x" * (limit - 3) + "..."
+    slash = handle_lcm_command("rollups", engine)
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    doctor = handle_lcm_command("doctor", engine)
+    assert f"last_error: {expected}" in slash.splitlines()
+    assert "truncated_fields: last_error" in slash.splitlines()
+    assert inspect["temporal_rollups"]["last_error"] == expected
+    assert inspect["temporal_rollups"]["truncated_fields"] == ["last_error"]
+    assert f"rollup_retry: {expected}" in doctor.splitlines()
+
+
 def test_operator_rebuild_reports_copied_input_as_deferred(engine, monkeypatch):
     engine._config.rollup_from_first_level = True
     scope = engine.current_session_id

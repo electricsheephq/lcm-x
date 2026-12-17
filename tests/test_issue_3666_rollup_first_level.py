@@ -2,17 +2,22 @@
 
 import hashlib
 import json
+import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from hermes_lcm import escalation, recent, rollup_builder, rollup_store
+from hermes_lcm import db_bootstrap, escalation, recent, rollup_builder, rollup_store, tokens
+from hermes_lcm.command import _rollups_rebuild_text
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.rollup_builder import build_day, build_month, build_week, run_rollup_maintenance
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
+from hermes_lcm.summary_attempt import SummaryAttempt, SummaryTiming
 from hermes_lcm.tokens import count_tokens
 
 SCOPE = "generated-scope"
@@ -22,6 +27,7 @@ FRIDAY = date(2026, 11, 6)
 SATURDAY = date(2026, 11, 7)
 SUNDAY = date(2026, 11, 8)
 LAST = date(2026, 11, 30)
+MONTH_RUN_START = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -90,6 +96,151 @@ class Model:
         if callable(self.answer):
             return self.answer(text, kwargs)
         return self.answer, 1
+
+
+@pytest.fixture
+def fixed_bootstrap_time(monkeypatch):
+    # This fixture runs before parts opens the store and stamps the FTS health keys.
+    clock = Mock(wraps=db_bootstrap.time)
+    clock.time.return_value = MONTH_RUN_START.timestamp()
+    monkeypatch.setattr(db_bootstrap, "time", clock)
+
+
+@pytest.mark.usefixtures("fixed_bootstrap_time")
+def test_off_equals_main_over_a_month(parts, monkeypatch):
+    store, dag, config, clock = parts
+    # Main has no such setting and ignores this attribute.
+    config.rollup_from_first_level = False
+    config.summary_model = "generated-model"
+    config.rollup_builds_per_pass = 8
+    config.rollup_daily_target_tokens = config.rollup_daily_max_tokens = 64
+    clock.current = MONTH_RUN_START
+    monkeypatch.setattr(recent, "datetime", clock)
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+    # Pin the built-in estimator so an optional tokenizer cannot affect the snapshot.
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+    monkeypatch.setattr(tokens, "_encoder_generation", -1)
+
+    requests = []
+
+    def model(prompt, max_tokens, **options):
+        requests.append(dict(prompt=prompt, max_tokens=max_tokens, **options))
+        if "Build raises." in prompt:
+            raise RuntimeError("generated build failure")
+        reply, error = f"Generated account {len(requests)}.", None
+        if "Unusable reply." in prompt:
+            reply = None
+        if "Size refusal." in prompt:
+            reply, error = None, RuntimeError("maximum context length exceeded")
+        return SummaryAttempt(reply, error, {}, "", SummaryTiming(0.0, None, False))
+
+    monkeypatch.setattr(escalation, "_invoke_summary_attempt", model)
+
+    def maintain(scope=SCOPE, *, seed=()):
+        for _ in range(12):
+            if not run_rollup_maintenance(dag, config, scope, seed=seed):
+                return
+            seed = ()
+        pytest.fail("generated rollup maintenance did not settle")
+
+    # Start with November and the first three days of December. Saturday is empty.
+    days = [MONTH + timedelta(days=offset) for offset in range(33)]
+    leaves = {
+        day: _node(dag, f"Notebook entry for {day} records the parser and fixture work.", [_ts(day)])
+        for day in days if day != SATURDAY
+    }
+    merged_days = days[1:5]
+    _node(dag, "Merged accounts of parser work over four days.", [_ts(day) for day in merged_days],
+          depth=1, children=[leaves[day] for day in merged_days])
+    _node(dag, "Midnight handover on the parser work.", [_ts(SUNDAY, 23), _ts(SUNDAY + timedelta(days=1), 0)])
+    maintain(seed=tuple(("day", day.isoformat()) for day in days))
+
+    # Publish a late summary for a day that already has rollups.
+    clock.current += timedelta(hours=2)
+    late_day = date(2026, 11, 12)
+    _node(dag, "Late appendix to the notebook.", [_ts(late_day, 20)])
+    maintain()
+
+    # Exercise session-reset retention for just one part of the store.
+    reset_scope = "generated-reset"
+    reset_days = days[23:25]
+    stamps = [_ts(day) for day in reset_days]
+    children = [_node(dag, "Notes before reset.", [stamp], scope=reset_scope) for stamp in stamps]
+    _node(dag, "Retained notes from before reset.", stamps, scope=reset_scope, depth=1, children=children)
+    maintain(reset_scope)
+    clock.current += timedelta(hours=2)
+    assert dag.delete_below_depth(reset_scope, 1) == 2
+    maintain(reset_scope)
+
+    engine = SimpleNamespace(
+        _dag=dag, _config=config, current_session_id=SCOPE, _summary_circuit_breaker=None,
+        _rollup_spend_guard=None, try_acquire_rollup_operator_lease=lambda scope: scope,
+        release_rollup_operator_lease=lambda _: None,
+    )
+    rebuild = _rollups_rebuild_text(["all", late_day.isoformat()], engine)
+
+    # These are outside November so the reader also has a completed month to return.
+    for day, source in zip(
+        (date(2026, 12, n) for n in (4, 5, 6)),
+        ("Unusable reply. " * 24, "Build raises.", "Size refusal. " * 24),
+        strict=True,
+    ):
+        _node(dag, source, [_ts(day)])
+    maintain()
+
+    responses = {
+        period: recent.lcm_recent({"period": period}, engine=engine)
+        for period in (f"date:{late_day}", "week:2026-W46", "month:2026-11")
+    }
+    data = {}
+    for table, order in (
+        ("lcm_rollups", "rollup_id"),
+        ("lcm_rollup_sources", "rollup_id, node_id"),
+        ("lcm_rollup_state", "period_kind, scope"),
+    ):
+        data[table] = [dict(row) for row in store.connection.execute(f"SELECT * FROM {table} ORDER BY {order}")]
+    for row in data["lcm_rollups"]:
+        del row["lease_nonce"]
+    data.update(
+        metadata=dict(store.connection.execute("SELECT key, value FROM metadata ORDER BY key")),
+        requests=requests, recent=responses, rebuild=rebuild,
+    )
+    # From main 60074119f. Dump both trees with MAIN_COPY and BRANCH_TREE set to their roots:
+    # for tree in "$MAIN_COPY" "$BRANCH_TREE"; do LCMX_DUMP_3666=1 PYTHONPATH="$tree" python -P -m pytest -qs "$tree/tests/test_issue_3666_rollup_first_level.py::test_off_equals_main_over_a_month"; done
+    if os.getenv("LCMX_DUMP_3666"):
+        print("\n3666 SNAPSHOT\n" + json.dumps(data, sort_keys=True, indent=2) + "\nEND 3666 SNAPSHOT", flush=True)
+
+    assert data["metadata"] == {
+        "fts_integrity_checked_at:messages_fts": "1796644800.0",
+        "fts_integrity_checked_at:nodes_fts": "1796644800.0",
+        "fts_stem_state": "ready",
+        "schema_version": "5",
+    }
+    rollups = {(row["scope"], row["period_kind"], row["period_start"]): row for row in data["lcm_rollups"]}
+    assert (SCOPE, "day", SATURDAY.isoformat()) not in rollups
+    assert rollups[SCOPE, "month", MONTH.isoformat()]["summary"] == "Generated account 49."
+    assert [
+        (row["status"], row["error"])
+        for day in ("2026-12-04", "2026-12-05", "2026-12-06")
+        for row in (rollups[SCOPE, "day", day],)
+    ] == [
+        ("stale", "incomplete: summary at level 3; not stored"),
+        ("failed", "RuntimeError: generated build failure"),
+        ("stale", "incomplete: input does not fit the summary model's context window; parked until its sources change"),
+    ]
+    digests = {
+        name: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        for name, value in data.items() if name != "metadata"
+    }
+    assert digests == {
+        "lcm_rollups": "04b9e15080cd063d351732d50bf8930f9f6f8e44668dc0526ddd5132918201a4",
+        "lcm_rollup_sources": "33a8bfa5c4f461e646de64d3f751676200820e6eb84c62d79a8856e793c758e1",
+        "lcm_rollup_state": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "requests": "2235d2cd347fe4550f9427c8f02e4b25ddee8d5d56dbdf56f8bcbe7ec8c1e7d6",
+        "recent": "33179d113a8f81c6b653d699ab99f5dff59c895ea017e1d453a5ce1e5f003191",
+        "rebuild": "c364546af99916cb1f1f784d507634ca7d92084238671ed3a52fa6149dd89cd6",
+    }
 
 
 def test_01_four_day_parent_is_never_an_input(parts):
