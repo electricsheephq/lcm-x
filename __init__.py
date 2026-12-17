@@ -792,8 +792,10 @@ def register(ctx):
     if getattr(engine._config, "recall_delivery_unit", "hits") == "session":
         from .recall_session import session_schema
         _TOOLS = [(name, session_schema(schema), emoji) for name, schema, emoji in _TOOLS]
-    from .schemas import recall_guidance_schemas
+    from .rollup_periods import RollupCalendar
+    from .schemas import local_day_schemas, recall_guidance_schemas
     selected = recall_guidance_schemas([s for _, s, _ in _TOOLS], getattr(engine._config, "recall_guidance", "v1"))
+    selected = local_day_schemas(selected, RollupCalendar.from_config(engine._config))
     _TOOLS = [(name, schema, emoji) for (name, _, emoji), schema in zip(_TOOLS, selected)]
     # Share the loaded-config filter with the native context-engine path:
     # explicitly disabled and flag-dormant tools cost no schema tokens.

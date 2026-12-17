@@ -108,10 +108,14 @@ def fixed_bootstrap_time(monkeypatch):
 
 
 @pytest.mark.usefixtures("fixed_bootstrap_time")
-def test_off_equals_main_over_a_month(parts, monkeypatch):
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo"])
+def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
     store, dag, config, clock = parts
     # Main has no such setting and ignores this attribute.
     config.rollup_from_first_level = False
+    # The display zone alone must leave every day, row and request as main has them (#3280).
+    # Main gives these digests for both zones.
+    config.summary_time_zone = zone
     config.summary_model = "generated-model"
     config.rollup_builds_per_pass = 8
     config.rollup_daily_target_tokens = config.rollup_daily_max_tokens = 64

@@ -1,0 +1,1 @@
+- New: Opt-in `LCM_LOCAL_DAYS` makes the rollups and `lcm_recent` use the days, weeks and months of `LCM_SUMMARY_TIME_ZONE`; a change of zone rebuilds the rollups, and `lcm_recent` answers from summaries until then.

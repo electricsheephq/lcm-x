@@ -723,7 +723,7 @@ Useful environment variables:
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_COVERAGE_LINE_LEGACY` | `false` | Show a `Covers:` line in the assembled prompt for summaries that lack one, using their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. With `LCM_LOCAL_DAYS` on, it also sets the days of the rollups and `lcm_recent`, and a change rebuilds the rollups. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `true` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Set to `false` to use the 4,096-row work limit. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
@@ -732,6 +732,7 @@ Useful environment variables:
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | `false` | Build UTC day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one UTC date. |
+| `LCM_LOCAL_DAYS` | `false` | Use the days of `LCM_SUMMARY_TIME_ZONE` for rollups and `lcm_recent`. See [Local days](#local-days). |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's UTC date. Zero or negative removes the limit. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
@@ -826,6 +827,32 @@ precedence. Enter a comma-separated list. Names are lowercased on load. Other ta
 includes a tagged user line. A recorded sender identifies the account the host named, and establishing
 who typed the line requires separate evidence.
 Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display times in that zone. The default is UTC.
+
+### Local days
+
+By default every day of the rollups and of `lcm_recent` runs from midnight to midnight UTC. Set
+`LCM_LOCAL_DAYS=true` to use the days of `LCM_SUMMARY_TIME_ZONE` instead. Weeks start on the local
+Monday and months on the local first. `today` and `yesterday` follow the zone, the response of
+`lcm_recent` names it in `time_zone`, and its `window` stays in exact UTC instants. A day can last 23
+or 25 hours when the clocks change, and a date the zone skipped is an empty day. In a zone whose clocks
+went back over midnight, so that one date came in two pieces (Newfoundland until 2011), up to an hour
+of the day before is counted to that date. The setting does not change search bounds in `lcm_grep` or
+`lcm_recall`.
+
+The store notes the zone its rollups were built for. When the zone or the setting changes, the next
+maintenance pass marks every rollup stale, adds the days, weeks and months the content now falls in,
+and logs one warning that names the old and the new zone. Until a period is rebuilt, `lcm_recent`
+answers from summaries with the reason `time_zone`. The rebuild costs about one model call for each
+period with content and follows the usual build limits; periods without content are removed without
+a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
+`/lcm rollups rebuild` then takes a local date and prints the zone.
+
+One store has one zone. Two processes with different zones on the same store move it back and forth,
+and each move rebuilds the rollups. Turning the setting off is a change to UTC and works the same way.
+
+Before you go back to a release without this setting, turn it off, let one maintenance pass run and
+check that `/lcm rollups` shows `time_zone: UTC`. An older release does not read the note and
+would serve rollups of local days as UTC days.
 
 `LCM_SUMMARY_COVERAGE_LINE=true` adds a line to new leaf and condensed nodes. A condensed node derives the
 range from its children's stored messages. Enabling the setting leaves existing summaries as written until

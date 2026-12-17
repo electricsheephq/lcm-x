@@ -328,6 +328,46 @@ def _reference_truncated(response, tool, limit):
             or bool(response.get("has_more") or response.get("truncated") or response.get("response_cap_truncated")))
 
 
+def _rollup_sources(engine, level):
+    sources = {}
+    if level == "compacted":
+        for rollup_id, node_id in engine._dag.connection.execute(
+            "SELECT rollup_id, node_id FROM lcm_rollup_sources",
+        ):
+            sources.setdefault(rollup_id, []).append(node_id)
+    return sources
+
+
+def _local_recent(engine, fixture, level, rollups_off, patch, limit):
+    """Arm S: lcm_recent with LCM_LOCAL_DAYS on in the fixture's zone, after its rollups are rebuilt."""
+    responses, references = {}, {}
+    with patch.context() as setting:
+        setting.setattr(engine._config, "local_days", True)
+        setting.setattr(engine._config, "summary_time_zone", fixture["zone"])
+        previous = None
+        for _ in range(50):
+            engine._schedule_rollup_maintenance(engine.current_session_id)
+            if not engine.drain_rollup_maintenance(10):
+                raise RuntimeError("Boundary cell local-day maintenance did not drain")
+            state = engine._dag.connection.execute(
+                "SELECT period_kind, period_start, status FROM lcm_rollups ORDER BY 1, 2").fetchall()
+            if state == previous:
+                break
+            previous = state
+        sources = _rollup_sources(engine, level)
+        for rollups in (True, False):
+            setting.setattr(engine._config, "temporal_rollups_enabled", rollups or rollups_off)
+            responses[rollups] = {
+                day: _call(engine, "lcm_recent", {"period": f"date:{day}", "limit": 25}) for day in fixture["days"]
+            }
+            full = [_call(engine, "lcm_recent", {"period": f"date:{day}", "limit": limit}) for day in fixture["days"]]
+            references[rollups] = (
+                {key for response in full for _, keys in _summary_hits(response, "lcm_recent", sources) for key in keys},
+                limit, any(_reference_truncated(response, "lcm_recent", limit) for response in full),
+            )
+    return responses, references, sources
+
+
 def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
     from hermes_lcm import tools
 
@@ -336,12 +376,7 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
         "lcm_recall": tools._LCM_RECALL_LIMIT_CAP,
         "lcm_recent": tools._LCM_RECENT_HARD_LIMIT_CAP,
     }
-    rollup_sources = {}
-    if level == "compacted":
-        for rollup_id, node_id in engine._dag.connection.execute(
-            "SELECT rollup_id, node_id FROM lcm_rollup_sources",
-        ):
-            rollup_sources.setdefault(rollup_id, []).append(node_id)
+    rollup_sources = _rollup_sources(engine, level)
     variants = [("lcm_grep", None), ("lcm_recall", None), ("lcm_recent", True), ("lcm_recent", False)]
     recent_responses = {}
     references = {}
@@ -360,6 +395,9 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
                          for _, keys in _summary_hits(response, tool, rollup_sources) for key in keys}
         truncated = any(_reference_truncated(response, tool, limit) for response in responses)
         references[tool, rollups] = reference_ids, limit, truncated
+    # Read the UTC arms first: turning local days on moves the store's rollups to the fixture's zone.
+    local_responses, local_references, local_sources = _local_recent(
+        engine, fixture, level, rollups_off, patch, reference_limits["lcm_recent"])
     for day in fixture["days"]:
         gold = {event["id"] for event in fixture["events"] if event["day"] == day}
         traps = {event["id"] for event in fixture["events"]} - gold
@@ -367,13 +405,19 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
         windows = {"U": tuple(value.replace("+00:00", "Z") for value in day_bounds(day, "Etc/UTC")), "L": local}
         for tool, rollups in variants:
             arms = {}
-            reference_ids, limit, truncated = references[tool, rollups]
-            for arm, bounds in windows.items():
+            for arm, bounds in (*windows.items(), ("S", local)):
+                reference_ids, limit, truncated = references[tool, rollups]
+                sources = rollup_sources
+                if arm == "S" and tool != "lcm_recent":
+                    continue
                 if tool == "lcm_recent":
                     if arm == "L":
                         arms[arm] = {"outcome": "NOT_EXPRESSIBLE"}
                         continue
                     response = recent_responses[rollups][day]
+                    if arm == "S":
+                        response = local_responses[rollups][day]
+                        (reference_ids, limit, truncated), sources = local_references[rollups], local_sources
                 else:
                     args = dict(SEARCH_ARGS[tool], time_from=bounds[0], time_to=bounds[1])
                     response = _call(engine, tool, args)
@@ -385,15 +429,19 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
                 raw = score_raw(response, tool, rows, gold, traps, day_has_rows=has_rows)
                 score = {"outcome": raw["outcome"], "raw": raw, "bounds": bounds}
                 if level == "compacted":
-                    scored = score_summaries(response, tool, summaries, _timestamps(local), rollup_sources,
+                    scored = score_summaries(response, tool, summaries, _timestamps(local), sources,
                                              reference_ids=reference_ids, reference_truncated=truncated)
                     scored["carried"] = sorted(set(scored["carried"]) - set(raw["returned"]))
                     score.update(summaries=scored, outcome=combine_outcomes(raw["outcome"], scored))
                 if tool == "lcm_recent":
                     score.update(served=response.get("mode", "summaries_and_messages"), reasons=_recent_reasons(response),
                                  coverage=response.get("coverage"))
+                if arm == "S":
+                    # Arm S has its own reference set, read with local days on.
+                    score["reference_truncated"] = truncated
                 arms[arm] = score
-            arms["S"] = {"outcome": "NOT_BUILT"}
+            arms.setdefault("S", {"outcome": "NOT_BUILT"})
+            reference_ids, limit, truncated = references[tool, rollups]
             yield dict(store=fixture["store"], shape=fixture["shape"], level=level,
                        day=day, tool=tool, rollups=rollups, reference_ids=sorted(reference_ids),
                        reference_limit=limit, reference_truncated=truncated, arms=arms)
@@ -468,9 +516,15 @@ def _replay_result(cells, shape):
     return result
 
 
+def _recent_replay(cells, shape):
+    """Arm S outcomes of lcm_recent on the replay stores. They are reported; no rule scores them."""
+    return dict(Counter(cell["arms"]["S"]["outcome"] for cell in cells
+                        if cell["shape"] == shape and cell["tool"] == "lcm_recent"))
+
+
 def _check_local_day_fields(field_names):
     for name in field_names:
-        # display-only: summary stamps, coverage line and date audit; no day boundary reads it; RM 2026-12-09
+        # The display zone alone leaves day boundaries at UTC. LCM_LOCAL_DAYS opts in.
         if name == "summary_time_zone":
             continue
         if re.search(r"(?:^|_)(?:time_?zone|tz)(?:_|$)", name):
@@ -536,7 +590,8 @@ def _offline_report(scratch, seed):
                     cells.extend(_arms(engine, fixture, level, rows, summaries, rollups_off, patch))
     result = pass_rule(cells)
     return dict(result, seed=seed, summary_settings=summary_settings, builds=builds, cells=cells,
-                replay={shape: _replay_result(cells, shape) for shape in ("timed", "untimed")})
+                replay={shape: _replay_result(cells, shape) for shape in ("timed", "untimed")},
+                recent_replay={shape: _recent_replay(cells, shape) for shape in ("timed", "untimed")})
 
 
 def _counts(cells):
@@ -596,10 +651,11 @@ def _markdown(report):
             store = " ".join(filter(None, (cell["store"], cell["shape"])))
             lines.append(f"- {store} {cell['day']} {_tool_label(cell)} {cell['arm']}")
         lines.append("")
-    lines += ["Replay raw lcm_recent uses event time to place rows in the asked UTC day.", ""]
+    lines += ["Replay raw lcm_recent uses event time to place rows in the asked day.", ""]
     for shape, result in report["replay"].items():
         issue = " (issue #1978)" if shape == "untimed" else ""
         lines.append(f"- Replay {shape}: **{result['verdict']}**{issue}")
+        lines.append(f"- Replay {shape}, lcm_recent with local days (reported, not scored): {report['recent_replay'][shape]}")
     for level, title, score_key in (("raw", "Raw rows", "raw"), ("compacted", "Compacted summaries", "summaries")):
         cells = [cell for cell in report["cells"] if cell["level"] == level]
         content = sum(sum(role["rows"] for role in build["roles"].values())
@@ -648,6 +704,8 @@ def main(argv=None):
             print(f"{level} {tool}: {counts}")
     for shape, replay in report["replay"].items():
         print(f"Replay {shape}: {replay['verdict']}")
+    for shape, outcomes in report["recent_replay"].items():
+        print(f"Replay {shape} lcm_recent S: {outcomes}")
     return 0
 
 

@@ -124,6 +124,15 @@ class UntouchedEngine:
         raise AssertionError(f"unexpected engine read: {name}")
 
 
+class ConfigOnlyEngine:
+    # Help reads the configuration alone, to name the configured day (#3280).
+    def __getattribute__(self, name):
+        if name == "_config":
+            from hermes_lcm.config import LCMConfig
+            return LCMConfig()
+        raise AssertionError(f"unexpected engine read: {name}")
+
+
 @pytest.fixture
 def recordings(monkeypatch):
     calls = []
@@ -167,7 +176,7 @@ def test_public_handler_exact_help(recordings, raw, error, padded):
     if padded:
         raw = " \t" + "  ".join(raw.split()) + "\n "
     expected = HELP if error is None else error + "\n\n" + HELP
-    assert command.handle_lcm_command(raw, UntouchedEngine()) == expected
+    assert command.handle_lcm_command(raw, ConfigOnlyEngine()) == expected
     assert recordings == [("_help_text", () if error is None else (error,))]
 
 

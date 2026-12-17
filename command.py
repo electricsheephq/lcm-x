@@ -86,7 +86,9 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
+from .rollup_periods import RollupCalendar, stored_rollup_zone
 from .rollup_store import RollupStore
+from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
@@ -505,6 +507,13 @@ def _fmt_size(num_bytes: int) -> str:
         unit += 1
     precision = 0 if value >= 100 else 1 if value >= 10 else 2
     return f"{value:.{precision}f} {units[unit]}"
+
+
+def _lcm_help_text(_tokens, engine) -> str:
+    calendar = RollupCalendar.from_config(getattr(engine, "_config", None))
+    if not calendar.enabled:
+        return _help_text()
+    return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
 
 
 def _help_text(error: str | None = None) -> str:
@@ -1980,8 +1989,15 @@ def _rollups_status_text(engine) -> str:
         "LCM temporal rollups",
         f"enabled: {_fmt_bool(status['enabled'])}",
         f"scope: {status['scope'] or '(unbound)'}",
-        "period | ready | stale | building | failed",
     ]
+    if "time_zone" in status:
+        lines.append(f"time_zone: {status['time_zone']}")
+    if "time_zone_configured" in status:
+        lines.append(
+            f"note: these rollups are days of {status['time_zone']}; the configured zone is "
+            f"{status['time_zone_configured']}; the next maintenance pass rebuilds them"
+        )
+    lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
         counts = status["counts"][kind]
         lines.append(
@@ -2059,13 +2075,14 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
         return _help_text("`/lcm rollups rebuild` period must be one of: day, week, month, all.")
+    calendar = RollupCalendar.from_config(engine._config)
     if len(tokens) == 2:
         try:
             target_date = date.fromisoformat(tokens[1])
         except ValueError:
-            return _help_text("`/lcm rollups rebuild` date must be a valid YYYY-MM-DD UTC date.")
+            return _help_text(f"`/lcm rollups rebuild` date must be a valid YYYY-MM-DD {calendar.name} date.")
     else:
-        target_date = datetime.now(timezone.utc).date()
+        target_date = calendar.day(datetime.now(timezone.utc))
 
     scope = engine.current_session_id
     targets = _rollup_period_targets(kind, target_date)
@@ -2081,9 +2098,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     store = None
     outcomes: list[_RollupRebuildResult] = []
     try:
-        store = RollupStore(engine._dag.db_path)
+        store = RollupStore(engine._dag.db_path, calendar)
         if store.connection is None:  # pragma: no cover - RollupStore initialization contract
             raise RuntimeError("temporal rollup store is unavailable")
+        # Seed only after the store is on this calendar.
+        store.reconcile_calendar()
         # Durably seed a stale row for EVERY requested target BEFORE applying the
         # per-pass build budget, so targets beyond the budget remain durably
         # 'stale' (not absent) and are built by later maintenance (maintainer #391
@@ -2104,11 +2123,17 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "week": rollup_builder.build_week,
             "month": rollup_builder.build_month,
         }
+        def readback(period_kind, period_key):
+            # Read the row with the zone note: a row of another zone is never reported ready.
+            with store._write_lock, _sqlite_savepoint(store.connection):
+                return (store.get_rollup(period_kind, period_key, scope),
+                        (stored_rollup_zone(store.connection) or "UTC") != calendar.name)
+
         for index, (period_kind, period_start) in enumerate(targets):
             period_key = period_start.isoformat()
             if index >= limit:
-                row = store.get_rollup(period_kind, period_key, scope)
-                status = str(row["status"]) if row else "missing"
+                row, moved = readback(period_kind, period_key)
+                status = "time_zone" if moved else str(row["status"]) if row else "missing"
                 outcomes.append(
                     _RollupRebuildResult(
                         period_kind,
@@ -2128,8 +2153,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
             )
-            row = store.get_rollup(period_kind, period_key, scope)
+            row, moved = readback(period_kind, period_key)
             outcome, detail = _classify_rollup_build_outcome(result, row)
+            # Ready is only a build of one's own that published, in the zone the store has.
+            if moved or ((calendar.enabled or store.noted) and result is None and outcome is _RollupBuildOutcome.READY):
+                outcome, detail = _RollupBuildOutcome.SUPERSEDED, "time_zone" if moved else None
             outcomes.append(
                 _RollupRebuildResult(
                     period_kind,
@@ -2164,7 +2192,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         f"status: {top_status}",
         f"scope: {scope}",
         f"requested: {kind}",
-        f"date_utc: {target_date.isoformat()}",
+        *([f"date: {target_date.isoformat()}", f"time_zone: {calendar.name}"] if calendar.enabled
+          else [f"date_utc: {target_date.isoformat()}"]),
         f"build_limit: {limit}",
         "outcomes:",
     ]

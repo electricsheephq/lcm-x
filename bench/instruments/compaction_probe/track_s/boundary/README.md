@@ -18,11 +18,14 @@ are overwritten on each run. `--seed` selects the deployment IDs.
 | --- | --- | --- |
 | U | UTC date | `lcm_recent`, `lcm_grep`, `lcm_recall` |
 | L | Local date as inclusive zoned bounds | `lcm_grep`, `lcm_recall` |
-| S | User time-zone setting, tracked in issue #3280 | Pending |
+| S | `LCM_LOCAL_DAYS` on, in the fixture's zone (issue #3280) | `lcm_recent` |
 
 The cell guards against time-zone configuration fields that would require
-an arm S design decision. It exempts only `summary_time_zone` because that
-setting formats summary stamps, the coverage line and the date audit. Setting
+an arm S design decision. It exempts only `summary_time_zone`: alone it
+formats summary stamps, the coverage line and the date audit, and only
+`LCM_LOCAL_DAYS` makes it set day boundaries. Arm S reads `lcm_recent` after
+the U reads, with `LCM_LOCAL_DAYS` on and the rollups rebuilt in the fixture's
+zone. Its replay cells are reported and not scored. Setting
 `LCM_SUMMARY_TIME_ZONE`, `LCM_SUMMARY_INPUT_STAMPS` or
 `LCM_SUMMARY_COVERAGE_LINE` can change a normal run. The JSON and Markdown
 reports record the three values passed to the engines.
@@ -39,8 +42,7 @@ vary even between identical runs, including before the summary zone existed.
 With stamps and the coverage line enabled, a zone with an offset makes stored
 summaries a few characters longer. This changes how near-identical summaries
 rank in the capped reference lists and adds a merge in one synthetic store, so
-the tests omit individual arm outcomes in that comparison. Arm S is still
-unbuilt pending a design decision.
+the tests omit individual arm outcomes in that comparison.
 
 The recent tool is also run with rollups off. The report records whether a
 ready rollup or fallback served each answer, along with any reported fallback
