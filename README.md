@@ -549,8 +549,8 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3 and the pinned upstream
-main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
+set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3, Hermes 1.0.5 and the
+pinned upstream main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
 plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
 `python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.
 Hermes 1.0.3 and later treat the CPU detector's read-only `/proc/self/cgroup` and

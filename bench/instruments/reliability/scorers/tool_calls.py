@@ -48,7 +48,7 @@ def completed(a: dict) -> bool:
 
 # Hosts without agent/turn_preflight.py's re-anchor after a post-tool compaction (0.21.5 adds it): upstream v2026.9.21
 # (0.21.4). Only there does bind() license a dangling-tail notice. The 0.21.3 floor pin left the set with the Hermes
-# 1.0.3 floor (#3586); both pinned hosts re-anchor.
+# 1.0.3 floor (#3586); every pinned host re-anchors.
 HOSTS_WITHOUT_POST_TOOL_REANCHOR = frozenset({"d337b736aa1e8ebecfab043842d13e4a2d2f48a3"})
 
 
