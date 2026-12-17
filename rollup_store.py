@@ -290,6 +290,9 @@ class RollupStore:
         token_count: int,
         source_node_ids: Sequence[int],
         fingerprint: str,
+        *,
+        validate=None,
+        parents: Sequence[tuple[str, str]] = (),
     ) -> bool:
         """Publish a completed build iff it was not superseded.
 
@@ -372,6 +375,10 @@ class RollupStore:
                 )
                 return False
 
+            if validate is not None and not validate(self._conn):
+                self.defer_incomplete(token, "incomplete: input changed during build")
+                return False
+
             # A first build has no prior lcm_rollup_sources lineage for deletion
             # invalidation to find. Validate the proposed source snapshot in the
             # publication transaction itself so a deleted source can never be
@@ -451,6 +458,17 @@ class RollupStore:
                 "INSERT INTO lcm_rollup_sources(rollup_id, node_id) VALUES(?, ?)",
                 ((int(token.rollup_id), node_id) for node_id in unique_source_ids),
             )
+            if parents:
+                self._conn.executemany(
+                    """
+                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
+                    VALUES (?, ?, ?, 'stale')
+                    ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
+                        status='stale', generation=lcm_rollups.generation + 1,
+                        lease_expires_at=NULL, lease_nonce=''
+                    """,
+                    ((kind, start, owned["scope"]) for kind, start in parents),
+                )
         return True
 
     def mark_failed(self, token: RollupBuildToken, error: str) -> bool:

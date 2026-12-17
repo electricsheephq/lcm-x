@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Callable, Sequence
 from . import escalation
 from .config import LCMConfig
 from .dag import SummaryDAG
-from .day_sources import day_coverage, day_sources
+from .day_sources import day_coverage, day_sources, first_level_day_sources
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
@@ -41,6 +42,13 @@ _ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"
 _PARK_REASON = (
     "incomplete: input does not fit the summary model's context window; parked until its sources change"
 )
+_FIRST_DATE_POLICY = (
+    "Write events in the past with their dates. Interpret 'today', 'now', and 'current' using each source's dates. "
+    "For a source spanning multiple days, omit a claim unless dated evidence places it on the target day. "
+    "Preserve dates already stated in the source exactly as stated."
+)
+_RELATIVE_DATE = re.compile(r"\b(?:today|now|currently|current date)\b", re.IGNORECASE)
+_EXPLICIT_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
 _PENDING_ROLLUPS_SQL = """
     SELECT period_kind, period_start
@@ -419,6 +427,7 @@ def _summarize_capped(
     candidate = text
     previous_tokens = count_tokens(candidate)
     attempt_outcomes: list | None = []
+    dated = config.rollup_from_first_level
 
     while True:
         summary, level = summarizer(
@@ -431,12 +440,13 @@ def _summarize_capped(
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
             context_length_rescue=attempt_outcomes is not None,
             attempt_outcomes=attempt_outcomes,
+            **({"policy_context": _FIRST_DATE_POLICY} if dated else {}),
             **_summary_controls(config),
         )
         if isinstance(spend_guard, _ContinuationSpendGuard) and spend_guard.refused:
             raise RollupLevel3NotStored(max(1, previous_tokens), reason="continuation spend reserve reached")
         summary = str(summary)
-        if level == 3 and summary != text:  # #669: a verbatim level 3 (#652) is still stored
+        if level == 3 and (summary != text or dated):
             if attempt_outcomes and all(
                 kind == escalation.SummaryOutcomeKind.CONTEXT_LENGTH.name for _, _, kind in attempt_outcomes
             ):
@@ -446,20 +456,29 @@ def _summarize_capped(
                 }
                 if chain_keys == {key for level, key, _ in attempt_outcomes if level == 1} == {key for level, key, _ in attempt_outcomes if level == 2}:
                     raise RollupContextLengthRefused(max(1, previous_tokens))
-            raise RollupLevel3NotStored(max(1, previous_tokens))
+            reason = "copied rollup input" if summary == text else "summary at level 3"
+            raise RollupLevel3NotStored(max(1, previous_tokens), reason=reason)
         if getattr(config, "summary_coverage_line", False):
             summary = strip_leading_coverage_lines(summary)
             if not summary.strip():
                 raise ValueError("empty rollup summary")
         summary_tokens = count_tokens(summary)
         if summary_tokens <= hard_max:
-            return summary, summary_tokens
+            break
         if summary_tokens >= previous_tokens:
-            truncated = _deterministic_truncate(summary, hard_max)
-            return truncated, count_tokens(truncated)
+            summary = _deterministic_truncate(summary, hard_max)
+            summary_tokens = count_tokens(summary)
+            break
         candidate = summary
         previous_tokens = summary_tokens
         attempt_outcomes = None
+    if dated:
+        if summary == text:
+            raise RollupLevel3NotStored(previous_tokens, reason="copied rollup input")
+        if any(_RELATIVE_DATE.search(line) and not _EXPLICIT_DATE.search(line)
+               for line in re.split(r"[.!?;\n]+", summary)):
+            raise RollupLevel3NotStored(previous_tokens, reason="undated relative date")
+    return summary, summary_tokens
 
 
 def _mark_failed(
@@ -497,6 +516,7 @@ def _restore_unchanged_rollup(
     fingerprint: str,
     *,
     max_tokens: int,
+    **publication,
 ) -> bool:
     if (
         token.summary is None
@@ -506,8 +526,33 @@ def _restore_unchanged_rollup(
     ):
         return False
     # A rejected publication on a superseded lease needs no provider call.
-    store.mark_ready(token, token.summary, token.token_count, source_ids, fingerprint)
+    store.mark_ready(token, token.summary, token.token_count, source_ids, fingerprint, **publication)
     return True
+
+
+def _read_first(dag, read):
+    with dag._db_lock, _sqlite_savepoint(dag.connection):
+        return read(dag.connection)
+
+
+def _first_day_sources(connection, scope, day, cap, *, work=None):
+    end = _period_end("day", day)
+    return first_level_day_sources(
+        connection, scope, (end - timedelta(days=1)).timestamp(), end.timestamp(), cap=cap, work=work,
+    )
+
+
+def _first_day_input(connection, scope, day, cap):
+    sources = _first_day_sources(connection, scope, day, cap)
+    if sources is None:
+        return None
+    if not sources:
+        return [], "", ""
+    text = "\n\n".join(f"[Summary node {node}]\n{header}\n{body}" for node, header, body in sources)
+    fingerprint = "first:" + _stable_hash([
+        [node, header, hashlib.sha256(body.encode("utf-8")).hexdigest()] for node, header, body in sources
+    ])
+    return sorted(node for node, _, _ in sources), fingerprint, text
 
 
 def build_day(
@@ -542,21 +587,37 @@ def build_day(
             return None
         page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
         read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
-        sources = _daily_sources(dag, scope, day, **read_options)
-        if not sources:
+        publication = {}
+        if config.rollup_from_first_level:
+            cap = read_options.get("total_limit", _FRONTIER_WORK_LIMIT)
+            def read(connection):
+                return _first_day_input(connection, scope, day, cap)
+            inputs = _read_first(dag, read)
+            if inputs is None:
+                store.defer_incomplete(token, f"incomplete: unresolved day {day}")
+                return None
+            source_ids, fingerprint, text = inputs
+            publication = {"validate": lambda connection: read(connection) == inputs}
+        else:
+            sources = _daily_sources(dag, scope, day, **read_options)
+            source_ids = sorted(int(source["node_id"]) for source in sources)
+            fingerprint = _stable_hash(
+                [
+                    [int(source["node_id"]), hashlib.sha256(str(source["summary"]).encode("utf-8")).hexdigest()]
+                    for source in sorted(sources, key=lambda source: int(source["node_id"]))
+                ]
+            )
+            text = "\n\n".join(
+                f"[Summary node {source['node_id']}]\n{source['summary']}"
+                for source in sources
+            )
+        if not source_ids:
             # A stale day with no summary node to build from must resolve, not
             # linger stale forever consuming a per-pass build slot (maintainer
             # #388 blocker: no-source jobs).
             store.resolve_no_source(token)
             return None
 
-        source_ids = sorted(int(source["node_id"]) for source in sources)
-        fingerprint = _stable_hash(
-            [
-                [int(source["node_id"]), hashlib.sha256(str(source["summary"]).encode("utf-8")).hexdigest()]
-                for source in sorted(sources, key=lambda source: int(source["node_id"]))
-            ]
-        )
         target_tokens = config.rollup_daily_target_tokens
         max_tokens = config.rollup_daily_max_tokens
         park_key = _rollup_park_key(
@@ -566,13 +627,9 @@ def build_day(
             store.park_refused(token, _PARK_REASON, park_key)
             return None
         if attempt_cutoff is not None and _restore_unchanged_rollup(
-            store, token, source_ids, fingerprint, max_tokens=max_tokens,
+            store, token, source_ids, fingerprint, max_tokens=max_tokens, **publication,
         ):
             return store.get_rollup("day", day.isoformat(), scope, **page)
-        text = "\n\n".join(
-            f"[Summary node {source['node_id']}]\n{source['summary']}"
-            for source in sources
-        )
         summary, token_count = _summarize_capped(
             text,
             target_tokens=target_tokens,
@@ -582,8 +639,11 @@ def build_day(
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
         )
-        published = store.mark_ready(token, summary, token_count, source_ids, fingerprint)
-        if published:
+        if publication:
+            _, week, month = store._period_starts_for_day(day)
+            publication["parents"] = [("week", week), ("month", month)]
+        published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
+        if published and not publication:
             # A (re)built daily makes any already-published week/month that
             # covered the previous daily outdated: stale them so they rebuild
             # from the new daily (maintainer #388 blocker 5 — aggregate rebuild).
@@ -830,6 +890,94 @@ def _defer_for_pending_days(
     return True
 
 
+def _first_aggregate_input(connection, kind, start, end, scope, cap):
+    rows = {
+        (row[0], row[1]): row[2:] for row in connection.execute(
+            "SELECT period_kind, period_start, status, source_fingerprint, summary, rollup_id "
+            "FROM lcm_rollups WHERE scope = ? AND period_kind IN ('day', 'week') "
+            "AND period_start BETWEEN ? AND ?",
+            (scope, start.isoformat(), end.isoformat()),
+        )
+    }
+    required, blocked, missing, work = set(), [], [], {}
+
+    def ready(child):
+        row = rows.get(child)
+        if row and row[0] == "ready" and (row[1] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:"):
+            return
+        blocked.append(" ".join(child))
+        if row is None:
+            missing.append((*child, scope))
+
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        selected = _first_day_sources(connection, scope, day, cap, work=work)
+        if selected is None:
+            blocked.append(f"unresolved day {day}")
+        if selected == []:
+            continue
+        daily = ("day", day.isoformat())
+        if selected is not None:
+            ready(daily)
+        monday, sunday = _period_window("week", day)
+        whole_week = kind == "month" and start <= monday and sunday <= end
+        required.add(("week", monday.isoformat()) if whole_week else daily)
+    for child in sorted(required):
+        if child[0] == "week":
+            ready(child)
+    if blocked or not required:
+        return ([], "", ""), blocked, missing
+
+    children = [(kind, key, rows[kind, key][2]) for kind, key in sorted(required, key=lambda child: child[1])]
+    ids = [rows[child][3] for child in required]
+    source_ids = [row[0] for row in connection.execute(
+        "SELECT DISTINCT node_id FROM lcm_rollup_sources WHERE rollup_id IN "
+        "(SELECT value FROM json_each(?)) ORDER BY node_id LIMIT ?", (json.dumps(ids), cap + 1),
+    )]
+    if len(source_ids) > cap:
+        raise RollupWorkLimitExceeded(f"aggregate source union exceeds bounded work limit ({cap})")
+    text = "\n\n".join(f"[{kind.title()} {key} (UTC)]\n{body}" for kind, key, body in children)
+    return (source_ids, "first:" + _stable_hash(children), text), blocked, missing
+
+
+def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
+                           summarizer, circuit_breaker, spend_guard, attempt_cutoff, page, cap):
+    def read(connection):
+        return _first_aggregate_input(connection, kind, start, end, scope, cap)
+
+    snapshot = _read_first(dag, read)
+    (source_ids, fingerprint, text), blocked, missing = snapshot
+    if blocked:
+        now = datetime.now(timezone.utc)
+        store.seed_missing([target for target in missing if _period_end(*target[:2]) <= now])
+        store.defer_incomplete(token, "incomplete: " + ", ".join(blocked))
+        return None
+    if not text:
+        store.resolve_no_source(token)
+        return None
+    max_tokens = config.rollup_aggregate_max_tokens
+    park_key = _rollup_park_key(fingerprint, config, target_tokens=max_tokens, max_tokens=max_tokens)
+    if attempt_cutoff is not None and token.source_fingerprint == park_key:
+        store.park_refused(token, _PARK_REASON, park_key)
+        return None
+    def validate(connection):
+        return read(connection) == snapshot
+    if not (attempt_cutoff is not None and _restore_unchanged_rollup(
+        store, token, source_ids, fingerprint, max_tokens=max_tokens, validate=validate,
+    )):
+        try:
+            summary, count = _summarize_capped(
+                text, target_tokens=max_tokens, max_tokens=max_tokens, config=config,
+                summarizer=summarizer, circuit_breaker=circuit_breaker, spend_guard=spend_guard,
+            )
+        except RollupContextLengthRefused:
+            _park_context_length_refusal(store, token, kind, start, park_key)
+            return None
+        parents = [("month", start.replace(day=1).isoformat())] if kind == "week" and start.month == end.month else []
+        store.mark_ready(token, summary, count, source_ids, fingerprint, validate=validate, parents=parents)
+    return store.get_rollup(kind, start.isoformat(), scope, **page)
+
+
 def _build_aggregate(
     period_kind: str,
     store: RollupStore,
@@ -860,6 +1008,13 @@ def _build_aggregate(
         )
         if token is None:
             return None
+        if config.rollup_from_first_level:
+            page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
+            cap = _FRONTIER_TOTAL_LIMIT if page else _FRONTIER_WORK_LIMIT
+            return _build_first_aggregate(
+                store, dag, config, token, period_kind, start, end, scope,
+                summarizer, circuit_breaker, spend_guard, attempt_cutoff, page, cap,
+            )
         statuses = _daily_statuses(store, start, end, scope)
 
         # Completeness gate (maintainer #388 blocker 5): only publish a ready
@@ -1044,13 +1199,13 @@ def _rollup_route_available(config: LCMConfig, circuit_breaker: object | None) -
     )
 
 
-def _seed_closed_periods(connection, store, scope, seed, now, within_budget) -> None:
+def _seed_closed_periods(connection, store, scope, seed, now, within_budget, *, day_candidate=None) -> None:
     targets = []
     for kind, period_start in sorted(seed, key=lambda period: period[1], reverse=True):
         if not within_budget():
             break
         try:
-            start, _ = _period_window(kind, period_start)
+            start, last = _period_window(kind, period_start)
             end = _period_end(kind, start)
         except (ValueError, OverflowError):
             continue
@@ -1058,7 +1213,11 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget) -> 
         if end > now or store.get_rollup(kind, start_key, scope) is not None:
             continue
         start_ts = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc).timestamp()
-        if day_sources(connection, (scope,), start_ts, end.timestamp(), cap=_FRONTIER_WORK_LIMIT).nodes:
+        if day_candidate is not None:
+            has_content = any(day_candidate(start + timedelta(days=n)) for n in range((last - start).days + 1))
+        else:
+            has_content = day_sources(connection, (scope,), start_ts, end.timestamp(), cap=_FRONTIER_WORK_LIMIT).nodes
+        if has_content:
             targets.append((kind, start_key, scope))
     store.seed_missing(targets)
 
@@ -1141,7 +1300,17 @@ def run_rollup_maintenance(
         if time_budget_reached():
             return 0
         now = datetime.now(timezone.utc)
-        _seed_closed_periods(connection, store, scope, seed, now, within_budget)
+        first = config.rollup_from_first_level
+        options = {}
+        if first:
+            cap = _FRONTIER_TOTAL_LIMIT if config.rollup_paged_read_enabled else _FRONTIER_WORK_LIMIT
+            def day_candidate(day):
+                try:
+                    return _read_first(dag, lambda conn: _first_day_sources(conn, scope, day, cap)) != []
+                except OverflowError:  # Give the bounded builder a row to record the failure.
+                    return True
+            options["day_candidate"] = day_candidate
+        _seed_closed_periods(connection, store, scope, seed, now, within_budget, **options)
         coverage = None
         if turn_key is not None and within_budget():
             lookback = getattr(config, "rollup_lookback_days", 90)
@@ -1149,7 +1318,7 @@ def run_rollup_maintenance(
                 lookback = 90
             try:
                 coverage = _discover_closed_periods(
-                    connection, store, turn_key, now.date(), lookback, within_budget,
+                    connection, store, turn_key, now.date(), lookback, within_budget, **options,
                 )
             except Exception:
                 logger.debug("LCM rollup discovery failed", exc_info=True)
@@ -1195,7 +1364,7 @@ def run_rollup_maintenance(
             if time_budget_reached():
                 return 0
             aggregates = connection.execute(
-                _COVERED_AGGREGATES_SQL,
+                _FIRST_AGGREGATE_CANDIDATES_SQL if first else _COVERED_AGGREGATES_SQL,
                 dict(scope=scope, lower=coverage[0], upper=coverage[1], cutoff=attempt_cutoff,
                      retry_before=retry_before, catchup=CATCHUP_FINGERPRINT_GLOB, limit=candidates_per_query),
             ).fetchall()
@@ -1203,7 +1372,10 @@ def run_rollup_maintenance(
             catchup_remaining.update((kind, start) for kind, start, early in aggregates if early)
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
-        if turn_key is None:
+        if first:
+            rows.sort(key=lambda row: (("month", "week", "day").index(row[0]), _nearest_rollup_first(row)),
+                      reverse=True)
+        elif turn_key is None:
             rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
         else:
             rows.sort(key=_nearest_rollup_first, reverse=True)
@@ -1391,7 +1563,7 @@ _AGGREGATE_LAST_DAY_SQL = """
     END
 """
 
-_MISSING_AGGREGATES_SQL = f"""
+_MISSING_AGGREGATES_QUERY = f"""
     WITH periods AS (
         SELECT DISTINCT k.kind AS period_kind,
             CASE k.kind
@@ -1402,6 +1574,7 @@ _MISSING_AGGREGATES_SQL = f"""
         CROSS JOIN (SELECT 'week' AS kind UNION ALL SELECT 'month') k
         WHERE d.period_kind = 'day' AND d.scope = :scope
             AND d.period_start BETWEEN :lower AND :upper
+            {{day_filter}}
     ), spans AS (
         SELECT *, {_AGGREGATE_LAST_DAY_SQL} AS last_day FROM periods
     )
@@ -1415,8 +1588,13 @@ _MISSING_AGGREGATES_SQL = f"""
     ORDER BY p.last_day DESC, p.period_kind DESC
     LIMIT :limit
 """
+_MISSING_AGGREGATES_SQL = _MISSING_AGGREGATES_QUERY.format(day_filter="")
+_FIRST_MISSING_AGGREGATES_SQL = _MISSING_AGGREGATES_QUERY.format(day_filter=(
+    "AND d.status = 'ready' AND (d.source_fingerprint GLOB 'first:*' "
+    "OR d.source_fingerprint GLOB 'catchup:first:*')"
+))
 
-_COVERED_AGGREGATES_SQL = f"""
+_AGGREGATE_CANDIDATES_SQL = f"""
     WITH spans AS (
         SELECT period_kind, period_start, scope, built_at, {_AGGREGATE_LAST_DAY_SQL} AS last_day
         FROM lcm_rollups
@@ -1432,6 +1610,15 @@ _COVERED_AGGREGATES_SQL = f"""
     SELECT a.period_kind, a.period_start, COALESCE(a.built_at > :cutoff, 0)
     FROM spans a
     WHERE a.last_day <= :upper
+"""
+_AGGREGATE_ORDER_SQL = """
+    ORDER BY a.last_day DESC, a.period_kind DESC
+    LIMIT :limit
+"""
+# The first-level builder checks message membership and the actual children.
+# A stale or legacy day row alone cannot decide readiness for this format.
+_FIRST_AGGREGATE_CANDIDATES_SQL = _AGGREGATE_CANDIDATES_SQL + _AGGREGATE_ORDER_SQL
+_COVERED_AGGREGATES_SQL = _AGGREGATE_CANDIDATES_SQL + """
         AND EXISTS (
             SELECT 1 FROM lcm_rollups d
             WHERE d.scope = a.scope AND d.period_kind = 'day'
@@ -1442,12 +1629,11 @@ _COVERED_AGGREGATES_SQL = f"""
             WHERE d.scope = a.scope AND d.period_kind = 'day'
                 AND d.period_start BETWEEN a.period_start AND a.last_day AND d.status <> 'ready'
         )
-    ORDER BY a.last_day DESC, a.period_kind DESC
-    LIMIT :limit
-"""
+""" + _AGGREGATE_ORDER_SQL
 
 
-def _discover_closed_periods(connection, store, key, today, lookback, within_budget) -> tuple[str, str] | None:
+def _discover_closed_periods(connection, store, key, today, lookback, within_budget,
+                             *, day_candidate=None) -> tuple[str, str] | None:
     scope = key[1]
     yesterday = today - _ONE_DAY
     edge = date.fromordinal(max(1, today.toordinal() - lookback)) if lookback > 0 else date.min
@@ -1487,7 +1673,7 @@ def _discover_closed_periods(connection, store, key, today, lookback, within_bud
             start = day.isoformat()
             if start not in existing:
                 end = _period_end("day", day)
-                if day_sources(
+                if day_candidate(day) if day_candidate is not None else day_sources(
                     connection, (scope,), (end - _ONE_DAY).timestamp(), end.timestamp(), cap=_FRONTIER_WORK_LIMIT,
                 ).nodes:
                     targets.append(("day", start, scope))
@@ -1501,7 +1687,7 @@ def _discover_closed_periods(connection, store, key, today, lookback, within_bud
     bounds = max(edge, lower).isoformat(), min(yesterday, upper).isoformat()
     if len(targets) < _DISCOVERY_ROWS and within_budget():
         missing = connection.execute(
-            _MISSING_AGGREGATES_SQL,
+            _FIRST_MISSING_AGGREGATES_SQL if day_candidate is not None else _MISSING_AGGREGATES_SQL,
             dict(scope=scope, lower=bounds[0], upper=bounds[1], limit=_DISCOVERY_ROWS - len(targets)),
         ).fetchall()
         if within_budget():

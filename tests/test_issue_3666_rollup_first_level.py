@@ -1,0 +1,450 @@
+"""Generated-store proofs for opt-in UTC rollup inputs (#3666)."""
+
+import hashlib
+import json
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from hermes_lcm import escalation, recent, rollup_builder, rollup_store
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.rollup_builder import build_day, build_month, build_week, run_rollup_maintenance
+from hermes_lcm.rollup_store import RollupStore
+from hermes_lcm.store import MessageStore
+from hermes_lcm.tokens import count_tokens
+
+SCOPE = "generated-scope"
+MONTH = date(2026, 11, 1)
+MONDAY = date(2026, 11, 2)
+FRIDAY = date(2026, 11, 6)
+SATURDAY = date(2026, 11, 7)
+SUNDAY = date(2026, 11, 8)
+LAST = date(2026, 11, 30)
+
+
+@pytest.fixture
+def parts(tmp_path, monkeypatch):
+    class Clock(datetime):
+        current = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(rollup_builder, "datetime", Clock)
+    monkeypatch.setattr(rollup_store, "datetime", Clock)
+    path = tmp_path / "rollups.db"
+    messages = MessageStore(path)
+    dag = SummaryDAG(path)
+    store = RollupStore(path)
+    config = LCMConfig(database_path=str(path), summary_prompt_version=1)
+    # Also runs against the pinned base, where setting this attribute has no effect.
+    config.rollup_from_first_level = True
+    try:
+        yield store, dag, config, Clock
+    finally:
+        store.close()
+        dag.close()
+        messages.close()
+
+
+def _ts(day, hour=12):
+    return datetime.combine(day, datetime.min.time(), timezone.utc).timestamp() + 3600 * hour
+
+
+def _node(dag, text, stamps, *, scope=SCOPE, depth=0, children=()):
+    ids = list(children)
+    if not depth:
+        with dag.connection:
+            ids = [
+                dag.connection.execute(
+                    "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                    (scope, text, stamp),
+                ).lastrowid for stamp in stamps
+            ]
+    return dag.add_node(SummaryNode(
+        session_id=scope, summary=text, source_ids=ids, source_type="nodes" if depth else "messages",
+        depth=depth, token_count=12, source_token_count=24, created_at=max(stamps),
+        earliest_at=min(stamps), latest_at=max(stamps),
+    ))
+
+
+def _row(parts, kind, day):
+    return parts[0].get_rollup(kind, day.isoformat(), SCOPE)
+
+
+def _build(parts, fn, day, model, **kwargs):
+    store, dag, config, _ = parts
+    return fn(store, dag, config, SCOPE, day, summarizer=model, **kwargs)
+
+
+class Model:
+    def __init__(self, answer="Dated account."):
+        self.answer = answer
+        self.requests = []
+
+    def __call__(self, text, **kwargs):
+        self.requests.append(text)
+        if callable(self.answer):
+            return self.answer(text, kwargs)
+        return self.answer, 1
+
+
+def test_01_four_day_parent_is_never_an_input(parts):
+    _, dag, _, _ = parts
+    days = [MONDAY + timedelta(days=n) for n in range(4)]
+    stamps = [_ts(day) for day in days]
+    ids = [_node(dag, f"Leaf account {n}.", [stamp]) for n, stamp in enumerate(stamps)]
+    _node(dag, "Merged account.", stamps, depth=1, children=ids)
+    model = Model()
+    for day, leaf in zip(days, ids):
+        row = _build(parts, build_day, day, model)
+        assert row["source_node_ids"] == [leaf]
+        assert "Merged account" not in model.requests[-1]
+        assert row["source_fingerprint"].startswith("first:")
+    with dag.connection:
+        dag.connection.execute("DELETE FROM summary_nodes WHERE node_id = ?", (ids[0],))
+    for day in days:
+        assert _build(parts, build_day, day, model) is None
+        assert f"unresolved day {day}" in _row(parts, "day", day)["error"]
+    assert len(model.requests) == 4
+
+
+def test_02_midnight_headers_and_relative_date_refusal(parts, monkeypatch):
+    _, dag, config, _ = parts
+    config.summary_model = "stub"
+    stamps = [_ts(FRIDAY, 23), _ts(SATURDAY, 0), _ts(SATURDAY, 1)]
+    leaf = _node(dag, "2026-11-06: Earlier decision. Today we shipped.", stamps)
+    prompts = []
+
+    def provider(prompt, *args, **kwargs):
+        prompts.append(prompt)
+        if len(prompts) % 2:
+            escalation._summary_call.error = RuntimeError("maximum context length exceeded")
+            return None
+        return "Today we shipped."
+
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", provider)
+    for day, count in [(FRIDAY, 1), (SATURDAY, 2)]:
+        assert _build(parts, build_day, day, None) is None
+        assert "undated relative date" in _row(parts, "day", day)["error"]
+        for prompt in prompts[-2:]:
+            assert f"[Summary node {leaf}]\nUTC messages on this day: {day}T" in prompt
+            assert f"({count}); whole UTC range: {FRIDAY}T23:00:00+00:00 to {SATURDAY}T01:00:00+00:00" in prompt
+            assert "unless dated evidence places it on the target day" in prompt
+            assert "Preserve dates already stated in the source exactly as stated" in prompt
+    assert len(prompts) == 4
+
+
+def test_03_verbatim_level_three_is_deferred(parts):
+    _, dag, _, _ = parts
+    _node(dag, "A short source.", [_ts(MONDAY)])
+    model = Model(lambda text, _: (text, 3))
+    assert _build(parts, build_day, MONDAY, model) is None
+    row = _row(parts, "day", MONDAY)
+    assert row["summary"] is None and "copied rollup input" in row["error"]
+    assert len(model.requests) == 1
+
+
+def test_04_empty_saturday_converges(parts, monkeypatch):
+    _, dag, config, clock = parts
+    clock.current = datetime(2026, 11, 16, tzinfo=timezone.utc)
+    stamps = [_ts(FRIDAY), _ts(SUNDAY)]
+    leaf = _node(dag, "Two dated events.", stamps)
+    _node(dag, "Merged weekend.", stamps, depth=1, children=[leaf])
+    model = Model()
+    seeds = []
+    seed_missing = RollupStore.seed_missing
+
+    def record_seeds(store, targets):
+        seeds.extend(targets)
+        seed_missing(store, targets)
+
+    monkeypatch.setattr(RollupStore, "seed_missing", record_seeds)
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    counts = [
+        run_rollup_maintenance(dag, config, SCOPE, seed=(("day", SATURDAY.isoformat()),))
+        for _ in range(10)
+    ]
+    assert counts == [2, 1] + [0] * 8
+    assert ("day", SATURDAY.isoformat(), SCOPE) not in seeds
+    assert _row(parts, "day", SATURDAY) is None
+    row = _row(parts, "week", MONDAY)
+    assert row["source_node_ids"] == [leaf]
+    assert model.requests[-1] == f"[Day {FRIDAY} (UTC)]\nDated account.\n\n[Day {SUNDAY} (UTC)]\nDated account."
+    assert len(model.requests) == 3
+
+
+def test_05_changed_day_text_propagates_once(parts, monkeypatch):
+    _, dag, config, clock = parts
+    leaf = _node(dag, "Historical leaf.", [_ts(MONDAY)])
+    model = Model()
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    assert [run_rollup_maintenance(dag, config, SCOPE) for _ in range(3)] == [2, 1, 0]
+    old = _row(parts, "day", MONDAY)
+    rewritten = _build(parts, build_day, MONDAY, Model("A changed daily account."))
+    assert rewritten["source_node_ids"] == [leaf]
+    assert rewritten["source_fingerprint"] == old["source_fingerprint"]
+    clock.current += timedelta(hours=2)
+    model.answer = "Updated aggregate account."
+    assert [run_rollup_maintenance(dag, config, SCOPE) for _ in range(10)] == [2] + [0] * 9
+    assert model.requests[-2] == f"[Day {MONDAY} (UTC)]\nA changed daily account."
+    assert model.requests[-1] == f"[Week {MONDAY} (UTC)]\nUpdated aggregate account."
+    assert len(model.requests) == 5
+
+
+def test_06_month_waits_for_parked_and_old_days_then_uses_whole_weeks(parts):
+    store, dag, config, _ = parts
+    model = Model()
+    days = [MONTH, MONDAY, FRIDAY, LAST]
+    ids = [_node(dag, f"Source {day}.", [_ts(day)]) for day in days]
+    assert [_build(parts, build_day, day, model) is not None for day in (MONTH, LAST)] == [True, True]
+    store.park_refused(store.upsert_building("day", MONDAY.isoformat(), SCOPE), "parked", "parked:digest")
+    config.rollup_from_first_level = False
+    _build(parts, build_day, FRIDAY, model)
+    config.rollup_from_first_level = True
+    with store.connection:
+        store.connection.execute("DELETE FROM lcm_rollups WHERE period_kind = 'week' AND period_start = ?",
+                                 (MONDAY.isoformat(),))
+    assert _build(parts, build_month, MONTH, model) is None
+    blocked = _row(parts, "month", MONTH)
+    assert str(MONDAY) in blocked["error"] and str(FRIDAY) in blocked["error"]
+    assert _row(parts, "week", MONDAY)["status"] == "stale"
+    for day in (MONDAY, FRIDAY):
+        _build(parts, build_day, day, model)
+    _build(parts, build_week, MONDAY, Model("Weekly account."))
+    row = _build(parts, build_month, MONTH, model)
+    assert row["source_node_ids"] == ids
+    assert model.requests[-1].split("\n\n") == [
+        f"[Day {MONTH} (UTC)]\nDated account.",
+        f"[Week {MONDAY} (UTC)]\nWeekly account.",
+        f"[Day {LAST} (UTC)]\nDated account.",
+    ]
+    _build(parts, build_week, LAST, model)
+    assert _row(parts, "month", MONTH)["status"] == "ready"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_07_changed_timestamp_or_interrupted_publication(parts, monkeypatch, interrupt):
+    store, dag, _, clock = parts
+    _node(dag, "Timestamped material.", [_ts(MONDAY)])
+
+    def move_time(text, kwargs):
+        with dag.connection:
+            dag.connection.execute("UPDATE messages SET timestamp = ?", (_ts(MONDAY, 17),))
+        return "Dated account.", 1
+
+    if interrupt:
+        def stop(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "mark_ready", stop)
+            with pytest.raises(KeyboardInterrupt):
+                _build(parts, build_day, MONDAY, Model(move_time))
+        assert _row(parts, "day", MONDAY)["status"] == "building"
+        clock.current += timedelta(hours=1)
+        assert store.reclaim_stale_building() == 1
+    else:
+        _build(parts, build_day, MONDAY, Model(move_time))
+    assert _row(parts, "day", MONDAY)["status"] == "stale"
+    next_model = Model()
+    assert _build(parts, build_day, MONDAY, next_model)["status"] == "ready"
+    assert f"{MONDAY}T17:00:00+00:00" in next_model.requests[0]
+
+
+def test_07_restore_rechecks_header_before_publication(parts, monkeypatch):
+    store, dag, _, clock = parts
+    _node(dag, "Timestamped material.", [_ts(MONDAY)])
+    _build(parts, build_day, MONDAY, Model())
+    store.mark_stale_for_day(MONDAY, SCOPE)
+    clock.current += timedelta(hours=2)
+    publish = store.mark_ready
+
+    def move_time_then_publish(*args, **kwargs):
+        with dag.connection:
+            dag.connection.execute("UPDATE messages SET timestamp = ?", (_ts(MONDAY, 17),))
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(store, "mark_ready", move_time_then_publish)
+    model = Model()
+    _build(parts, build_day, MONDAY, model, attempt_cutoff=clock.current.isoformat())
+    assert _row(parts, "day", MONDAY)["status"] == "stale"
+    assert "input changed during build" in _row(parts, "day", MONDAY)["error"]
+    assert model.requests == []
+
+
+def test_07_aggregate_rechecks_actual_child_text(parts):
+    store, dag, _, _ = parts
+    _node(dag, "Dated source.", [_ts(MONDAY)])
+    _build(parts, build_day, MONDAY, Model())
+
+    def change_daily_text(text, kwargs):
+        with store.connection:
+            store.connection.execute("UPDATE lcm_rollups SET summary = 'New text.' WHERE period_kind = 'day'")
+        return "Dated aggregate.", 1
+
+    _build(parts, build_week, MONDAY, Model(change_daily_text))
+    assert _row(parts, "week", MONDAY)["status"] == "stale"
+    assert "input changed during build" in _row(parts, "week", MONDAY)["error"]
+
+
+def test_08_size_refusal_parks_day_and_month_and_allows_recovery(parts, monkeypatch):
+    store, dag, config, _ = parts
+    config.summary_model = "stub"
+    config.rollup_daily_max_tokens = 20
+    config.rollup_aggregate_max_tokens = 30
+    source = "Many details of the historical plan and its milestones. " * 120
+    _node(dag, source, [_ts(MONTH)])
+    calls = []
+
+    def provider(prompt, *args, **kwargs):
+        calls.append(prompt)
+        escalation._summary_call.error = RuntimeError("maximum context length exceeded")
+        return None
+
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", provider)
+    assert _build(parts, build_day, MONTH, None) is None
+    assert _row(parts, "day", MONTH)["source_fingerprint"].startswith("parked:")
+    assert len(calls) == 2
+    _build(parts, build_day, MONTH, Model())
+    with store.connection:
+        store.connection.execute(
+            "UPDATE lcm_rollups SET summary = ? WHERE period_kind = 'day'", (source,),
+        )
+    assert _build(parts, build_month, MONTH, None) is None
+    assert _row(parts, "month", MONTH)["source_fingerprint"].startswith("parked:")
+    assert len(calls) == 4 and f"[Day {MONTH} (UTC)]" in calls[-1]
+    assert _build(parts, build_month, MONTH, Model())["status"] == "ready"
+
+
+def test_08_november_request_is_bounded_by_six_children(parts, monkeypatch):
+    _, dag, config, _ = parts
+    week_starts = [MONDAY + timedelta(weeks=n) for n in range(4)]
+    daily = "day " * (config.rollup_daily_max_tokens - 1)
+    weekly = "arc " * (config.rollup_aggregate_max_tokens - 1)
+    for day in [MONTH, *week_starts, LAST]:
+        _node(dag, "Short raw leaf summary.", [_ts(day)])
+        _build(parts, build_day, day, Model(daily if day in (MONTH, LAST) else "Dated daily."))
+        if day in week_starts:
+            _build(parts, build_week, day, Model(weekly))
+
+    refusals = []
+
+    def refuse(prompt, *args, **kwargs):
+        refusals.append(prompt)
+        escalation._summary_call.error = RuntimeError("maximum context length exceeded")
+        return None
+
+    config.summary_model = "stub"
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", refuse)
+    assert _build(parts, build_month, MONTH, None) is None
+    assert _row(parts, "month", MONTH)["source_fingerprint"].startswith("parked:")
+    assert len(refusals) == 2
+    model = Model()
+    assert _build(parts, build_month, MONTH, model)["status"] == "ready"
+    [request] = model.requests
+    blocks = request.split("\n\n")
+    assert [block.splitlines()[0] for block in blocks] == [
+        f"[Day {MONTH} (UTC)]", *[f"[Week {start} (UTC)]" for start in week_starts],
+        f"[Day {LAST} (UTC)]",
+    ]
+    assert "Short raw leaf summary" not in request
+    payload_cap = 2 * config.rollup_daily_max_tokens + 4 * config.rollup_aggregate_max_tokens
+    assert sum(count_tokens(block.split("\n", 1)[1]) for block in blocks) <= payload_cap == 110_000
+
+
+def test_09_off_preserves_frontier_prompt_fingerprint_and_reader(parts):
+    store, dag, config, _ = parts
+    config.rollup_from_first_level = False
+    stamps = [_ts(FRIDAY), _ts(SUNDAY)]
+    leaf = _node(dag, "Leaf summary.", stamps)
+    body = "Canonical merged summary."
+    merged = _node(dag, body, stamps, depth=1, children=[leaf])
+    model = Model("Legacy daily text.")
+    row = _build(parts, build_day, SATURDAY, model)
+    assert model.requests == [f"[Summary node {merged}]\n{body}"]
+    expected = json.dumps([[merged, hashlib.sha256(body.encode()).hexdigest()]], separators=(",", ":"))
+    assert row["source_fingerprint"] == hashlib.sha256(expected.encode()).hexdigest()
+    assert row["source_node_ids"] == [merged] and row["status"] == "ready"
+    start = datetime.fromtimestamp(_ts(SATURDAY, 0), timezone.utc)
+    saved, reason, lead = recent._rollup_for_interval(
+        store.connection, SCOPE, "day", start, start + timedelta(days=1), [],
+    )
+    assert reason is None and lead == merged and saved["summary"] == "Legacy daily text."
+
+
+def test_reset_leaves_an_unresolved_day(parts):
+    _, dag, _, _ = parts
+    stamps = [_ts(FRIDAY), _ts(SUNDAY)]
+    leaf = _node(dag, "Leaf summary.", stamps)
+    mid = _node(dag, "First merge.", stamps, depth=1, children=[leaf])
+    _node(dag, "Surviving merge.", stamps, depth=2, children=[mid])
+    assert dag.delete_below_depth(SCOPE, 2) == 2
+    model = Model()
+    assert _build(parts, build_day, SATURDAY, model) is None
+    assert "unresolved day" in _row(parts, "day", SATURDAY)["error"]
+    assert _build(parts, build_week, MONDAY, model) is None
+    assert str(SATURDAY) in _row(parts, "week", MONDAY)["error"]
+    assert model.requests == []
+
+
+def test_outside_scope_child_does_not_make_an_empty_day_ready(parts):
+    _, dag, _, _ = parts
+    stamps = [_ts(FRIDAY), _ts(SUNDAY)]
+    leaf = _node(dag, "Outside session text.", stamps, scope="other-generated-scope")
+    _node(dag, "Cross-scope merged text.", stamps, depth=1, children=[leaf])
+    model = Model()
+    assert _build(parts, build_day, SATURDAY, model) is None
+    assert "unresolved day" in _row(parts, "day", SATURDAY)["error"]
+    assert model.requests == []
+
+
+def test_mode_switches_do_not_trigger_endless_builds(parts, monkeypatch):
+    store, dag, config, clock = parts
+    _node(dag, "Historical leaf.", [_ts(MONDAY)])
+    model = Model()
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    for phase, enabled in enumerate((True, False, True)):
+        config.rollup_from_first_level = enabled
+        if phase:
+            assert run_rollup_maintenance(dag, config, SCOPE) == 0
+            store.mark_stale_for_day(MONDAY, SCOPE)
+            clock.current += timedelta(hours=2)
+        assert [run_rollup_maintenance(dag, config, SCOPE) for _ in range(10)] == [2, 1] + [0] * 8
+        row = _row(parts, "day", MONDAY)
+        assert row["source_fingerprint"].startswith("first:") == enabled
+    store.mark_stale_for_day(MONDAY, SCOPE)
+    clock.current += timedelta(hours=2)
+    assert [run_rollup_maintenance(dag, config, SCOPE) for _ in range(10)] == [0] * 10
+    assert len(model.requests) == 9
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_work_limit_never_publishes_partial_selection(parts, monkeypatch, paged):
+    _, dag, config, _ = parts
+    config.rollup_paged_read_enabled = paged
+    monkeypatch.setattr(rollup_builder, "_FRONTIER_TOTAL_LIMIT" if paged else "_FRONTIER_WORK_LIMIT", 2)
+    for n in range(3):
+        _node(dag, f"Leaf {n}.", [_ts(MONDAY), _ts(FRIDAY)])
+    model = Model()
+    assert _build(parts, build_day, MONDAY, model) is None
+    assert "daily sources exceed bounded work limit (2)" in _row(parts, "day", MONDAY)["error"]
+    assert model.requests == []
+
+
+def test_aggregate_work_limit_counts_lineage_across_days(parts, monkeypatch):
+    _, dag, config, _ = parts
+    config.rollup_paged_read_enabled = False
+    monkeypatch.setattr(rollup_builder, "_FRONTIER_WORK_LIMIT", 2)
+    for day in (MONDAY, FRIDAY):
+        stamps = [_ts(day)]
+        leaf = _node(dag, "First-level evidence.", stamps)
+        _node(dag, "Merged evidence.", stamps, depth=1, children=[leaf])
+        assert _build(parts, build_day, day, Model())["status"] == "ready"
+    model = Model()
+    assert _build(parts, build_week, MONDAY, model) is None
+    row = _row(parts, "week", MONDAY)
+    assert row["status"] == "failed" and "bounded work limit (2)" in row["error"]
+    assert model.requests == []

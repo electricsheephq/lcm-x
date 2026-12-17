@@ -1,0 +1,1 @@
+- New: Opt-in `LCM_ROLLUP_FROM_FIRST_LEVEL` builds UTC day rollups from dated first-level summaries, weeks from their days, and months from whole weeks and edge days.
