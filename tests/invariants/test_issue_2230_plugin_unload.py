@@ -1080,3 +1080,445 @@ def test_atomic_first_open_owner_scoped_leaf_prep_and_deleted_db_status_rotate(u
     rot = e_del.rotate_active_session(apply=False)
     assert rot.get("ok") is False and rot.get("reason") == "database_missing"
     assert not db.exists()
+
+
+def test_round3_shutdown_lock_order_with_session_methods_and_deadline_worker(unload_lab, monkeypatch):
+    """Shutdown never deadlocks against concurrent session lifecycle methods or deadline workers."""
+    # 1. _run_stably + shutdown + concurrent on_session_start/end/reset.
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "3.0")
+    e1, c1 = unload_lab.register()
+    e1.on_session_start("s1", platform="cli")
+    e1.ingest([{"role": "user", "content": "hello lock order"}])
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_stably():
+        e1._run_stably(lambda _eng: (entered.set(), release.wait(2.0)))
+
+    def safe_call(fn):
+        try:
+            fn()
+        except RuntimeError:
+            pass
+
+    t_hold = threading.Thread(target=hold_stably)
+    t_hold.start()
+    assert entered.wait(2.0)
+    t_shut = threading.Thread(target=e1.shutdown)
+    t_shut.start()
+    time.sleep(0.04)
+    t_start = threading.Thread(target=lambda: safe_call(lambda: e1.on_session_start("s2", platform="cli")))
+    t_end = threading.Thread(target=lambda: safe_call(lambda: e1.on_session_end("s1", [{"role": "user", "content": "bye"}])))
+    t_reset = threading.Thread(target=lambda: safe_call(e1.on_session_reset))
+    t_start.start()
+    t_end.start()
+    t_reset.start()
+    time.sleep(0.04)
+    release.set()
+    t0 = time.monotonic()
+    for th in (t_hold, t_shut, t_start, t_end, t_reset):
+        th.join(2.5)
+        assert not th.is_alive()
+    assert time.monotonic() - t0 < 1.5
+    assert e1._stable_use_closed
+    c1.unload_callbacks[0]()
+    (unload_lab.home / "lcm.db").unlink()
+
+    # 2. Deadline worker holding transferred lease ref re-entering _storage_lease during shutdown.
+    e2, c2 = unload_lab.register()
+    e2.on_session_start("s2", platform="cli")
+    e2.ingest([{"role": "user", "content": "deadline worker test"}])
+    in_worker = threading.Event()
+    proceed = threading.Event()
+    worker_out: list[str] = []
+
+    def outer():
+        with e2._storage_lease():
+            with tools._deadline_worker_context(engine=e2):
+                def inner():
+                    in_worker.set()
+                    proceed.wait(2.0)
+                    with e2._storage_lease():
+                        return "nested-ok"
+                worker_out.append(tools._run_within_deadline(inner, remaining_s=3.0, name="r3-nested"))
+
+    t_outer = threading.Thread(target=outer)
+    t_outer.start()
+    assert in_worker.wait(2.0)
+    t_shut2 = threading.Thread(target=e2.shutdown)
+    t_shut2.start()
+    time.sleep(0.04)
+    proceed.set()
+    t0 = time.monotonic()
+    t_outer.join(2.5)
+    t_shut2.join(2.5)
+    assert not t_outer.is_alive() and not t_shut2.is_alive()
+    assert worker_out == ["nested-ok"]
+    assert time.monotonic() - t0 < 1.5
+    assert e2._stable_use_closed
+    c2.unload_callbacks[0]()
+    (unload_lab.home / "lcm.db").unlink()
+
+
+def test_round3_failed_tail_reopen_preserves_unload_flag_and_pre_rebind_workers_joined(
+    unload_lab, tmp_path, monkeypatch,
+):
+    """Failed _reopen_connection preserves _released_by_unload and unload joins pre-rebind DB workers."""
+    from hermes_lcm import store as store_mod
+
+    h_a = tmp_path / "r3_tail_a"
+    h_b = tmp_path / "r3_tail_b"
+    h_a.mkdir()
+    h_b.mkdir()
+    from hermes_lcm.config import LCMConfig
+
+    group = EngineUnloadGroup()
+    engine = LCMEngine(config=LCMConfig(), hermes_home=str(h_a))
+    group.register_engine(engine)
+    engine.on_session_start("s3", platform="cli")
+    engine.ingest([{"role": "user", "content": "m1"}])
+    blocker = sqlite3.connect(str(h_a / "lcm.db"), timeout=0.05)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        engine.on_session_end("s3", [{"role": "user", "content": "m1"}, {"role": "assistant", "content": "tail1"}])
+        assert engine._pending_session_tails
+        old_store = engine._pending_session_tails[0]["store"]
+        engine.on_session_start("s3b", platform="cli", hermes_home=str(h_b))
+        group.unload()
+        assert old_store._conn is None and getattr(old_store, "_released_by_unload", False)
+        orig_open = store_mod.open_connection
+        monkeypatch.setattr(
+            store_mod,
+            "open_connection",
+            lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("transient busy")),
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            old_store._reopen_connection()
+        assert getattr(old_store, "_released_by_unload", False) is True
+        monkeypatch.setattr(store_mod, "open_connection", orig_open)
+    finally:
+        blocker.rollback()
+        blocker.close()
+    engine._retry_pending_session_tails(exiting=False)
+    assert not engine._pending_session_tails
+    assert old_store._conn is None
+    assert [r[3] for r in _read_rows(h_a / "lcm.db")] == ["m1", "tail1"]
+    (h_a / "lcm.db").unlink()
+    (h_b / "lcm.db").unlink()
+
+
+def test_round3_no_abba_deadlock_between_write_lock_and_storage_lock(unload_lab, tmp_path):
+    """Store close/reopen remain lock-free so _write_lock and _storage_lock never ABBA-deadlock."""
+    from hermes_lcm.config import LCMConfig
+
+    # Before unload: _write_lock -> _storage_lock vs _storage_lock -> _close_connection.
+    h1 = tmp_path / "abba1"
+    h1.mkdir()
+    e1 = LCMEngine(config=LCMConfig(), hermes_home=str(h1))
+    e1.on_session_start("s1", platform="cli")
+    e1.ingest([{"role": "user", "content": "init"}])
+    b1 = threading.Barrier(2, timeout=2.0)
+
+    def t1_write():
+        with e1._store._write_lock:
+            b1.wait()
+            with e1._storage_lock:
+                pass
+
+    def t1_close():
+        with e1._storage_lock:
+            b1.wait()
+            e1._store._close_connection(checkpoint_wait=0.05)
+
+    th1a, th1b = threading.Thread(target=t1_write), threading.Thread(target=t1_close)
+    th1a.start()
+    th1b.start()
+    th1a.join(2.5)
+    th1b.join(2.5)
+    assert not th1a.is_alive() and not th1b.is_alive()
+    e1.shutdown()
+    db_bootstrap.join_background_db_workers_for_paths([h1 / "lcm.db"], 2.0)
+    (h1 / "lcm.db").unlink()
+
+    # After unload: _write_lock -> _storage_lock vs _storage_lock -> _reopen_if_leased_locked.
+    h2 = tmp_path / "abba2"
+    h2.mkdir()
+    db2 = h2 / "shared.db"
+    g2 = EngineUnloadGroup()
+    e2 = LCMEngine(config=LCMConfig(database_path=str(db2), allow_shared_database=True), hermes_home=str(h2))
+    g2.register_engine(e2)
+    e2.on_session_start("s2", platform="cli")
+    e2.ingest([{"role": "user", "content": "init2"}])
+    g2.unload()
+    b2 = threading.Barrier(2, timeout=2.0)
+
+    def t2_rebind():
+        with e2._store._write_lock:
+            b2.wait()
+            with e2._storage_lock:
+                pass
+
+    def t2_reopen():
+        with e2._storage_lease():
+            with e2._storage_lock:
+                b2.wait()
+                e2._reopen_if_leased_locked()
+
+    th2a, th2b = threading.Thread(target=t2_rebind), threading.Thread(target=t2_reopen)
+    th2a.start()
+    th2b.start()
+    th2a.join(2.5)
+    th2b.join(2.5)
+    assert not th2a.is_alive() and not th2b.is_alive()
+    db2.unlink()
+
+
+def test_round3_retrieval_fixed_db_identity_across_chdir_and_manager_isolation(
+    unload_lab, tmp_path, monkeypatch,
+):
+    """Retrieval stays bound to fixed db_identity across chdir(), and manager registries stay isolated."""
+    from hermes_lcm import engine_registry
+    from hermes_lcm.config import LCMConfig
+
+    d_a = tmp_path / "chdir_a"
+    d_b = tmp_path / "chdir_b"
+    d_a.mkdir()
+    d_b.mkdir()
+    monkeypatch.chdir(d_a)
+    g_a = EngineUnloadGroup()
+    e_a = LCMEngine(config=LCMConfig(database_path="rel.db"), hermes_home=str(d_a))
+    g_a.register_engine(e_a)
+    e_a.on_session_start("s6", platform="cli")
+    e_a.ingest([{"role": "user", "content": "ALPHA_MARKER SECRET_TOKEN_R3"}])
+
+    monkeypatch.chdir(d_b)
+    e_b = LCMEngine(config=LCMConfig(database_path="rel.db"), hermes_home=str(d_b))
+    e_b.on_session_start("s6", platform="cli")
+    e_b.ingest([{"role": "user", "content": "FOREIGN_MARKER SECRET_TOKEN_R3"}])
+    e_b.shutdown()
+    g_a.unload()
+
+    ft = tools._lcm_grep_full_text_with_deadline(
+        {"query": "SECRET_TOKEN_R3", "scope": "all", "mode": "full_text"},
+        engine=e_a,
+        deadline=time.monotonic() + 3.0,
+    )
+    hyb = tools.lcm_grep({"query": "SECRET_TOKEN_R3", "scope": "all", "mode": "hybrid"}, engine=e_a)
+    rec = tools.lcm_recall({"query": "SECRET_TOKEN_R3", "scope": "all"}, engine=e_a)
+    for out in (json.dumps(ft), hyb, rec):
+        assert "ALPHA_MARKER" in out and "FOREIGN_MARKER" not in out
+    db_bootstrap.join_background_db_workers_for_paths([d_a / "rel.db", d_b / "rel.db"], 2.0)
+    (d_a / "rel.db").unlink()
+    (d_b / "rel.db").unlink()
+
+    # Manager-scoped registry isolation: Manager B must not fall through to Manager A's engine.
+    reg_a = engine_registry._ManagerEngineRegistry()
+    reg_b = engine_registry._ManagerEngineRegistry()
+    h_m = tmp_path / "mgr_iso"
+    h_m.mkdir()
+    g_m = EngineUnloadGroup()
+    e_m = LCMEngine(config=LCMConfig(database_path=str(h_m / "a.db")), hermes_home=str(h_m))
+    g_m.register_engine(e_m)
+    engine_registry.bind_engine_manager_registry(e_m, reg_a)
+    e_m.on_session_start("shared_sess", platform="cli")
+    assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_a) is e_m
+    assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_b) is None
+    assert engine_registry.has_resident_lcm_engine(registry=reg_a)
+    assert not engine_registry.has_resident_lcm_engine(registry=reg_b)
+    assert "shared_sess" in engine_registry.live_bound_session_ids(registry=reg_a)
+    assert "shared_sess" not in engine_registry.live_bound_session_ids(registry=reg_b)
+    g_m.unload()
+    e_m.shutdown()
+    (h_m / "a.db").unlink()
+
+
+def test_round3_optional_store_cleanup_vector_mid_close_and_tail_release(
+    unload_lab, tmp_path, monkeypatch,
+):
+    """Optional stores close failed setup handles, vector retirement waits mid-close, and tails release cleanly."""
+    from hermes_lcm import assertion_store, entity_store, retrieval_core
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.store import MessageStore
+
+    # 1. VectorStore keeps its exact close() surface without adding _close_connection.
+    assert not hasattr(VectorStore, "_close_connection")
+
+    # 2. AssertionStore & EntityStore close opened handle when setup raises inside open_connection.
+    db_ae = tmp_path / "ae.db"
+    MessageStore(db_ae).close()
+    ast_store = assertion_store.AssertionStore(db_ae)
+    ast_store.close()
+    monkeypatch.setattr(
+        assertion_store,
+        "configure_connection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    with pytest.raises(RuntimeError):
+        ast_store._reopen_connection()
+    assert ast_store._conn is None
+
+    ent_store = entity_store.EntityStore(db_ae, profile_key="r3")
+    ent_store.close()
+    monkeypatch.setattr(
+        entity_store,
+        "configure_connection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    with pytest.raises(RuntimeError):
+        ent_store._reopen_connection()
+    assert ent_store._conn is None
+    db_bootstrap.join_background_db_workers_for_paths([db_ae], 2.0)
+    db_ae.unlink()
+
+    # 3. retire_vector_stores_for_owner waits until a concurrent mid-close finishes.
+    h_v = tmp_path / "vec_wait"
+    h_v.mkdir()
+    e_v = LCMEngine(config=LCMConfig(), hermes_home=str(h_v))
+    g_v = EngineUnloadGroup()
+    g_v.register_engine(e_v)
+    e_v.on_session_start("sv", platform="cli")
+    e_v.ingest([{"role": "user", "content": "vec"}])
+    _vs, lease, transient = _acquire_vector_store(e_v, vector_store_cls=VectorStore, scan_rows=None)
+    assert not transient and lease is not None
+    with lease:
+        pass
+    in_close = threading.Event()
+    allow_close = threading.Event()
+    orig_vs_close = VectorStore.close
+
+    def slow_close(self_vs):
+        in_close.set()
+        allow_close.wait(2.0)
+        return orig_vs_close(self_vs)
+
+    monkeypatch.setattr(VectorStore, "close", slow_close)
+    t_ret1 = threading.Thread(target=lambda: retrieval_core.retire_vector_stores_for_owner(g_v, timeout=3.0))
+    t_ret1.start()
+    assert in_close.wait(2.0)
+    ret2_done = threading.Event()
+    t_ret2 = threading.Thread(
+        target=lambda: (retrieval_core.retire_vector_stores_for_owner(g_v, timeout=3.0), ret2_done.set()),
+    )
+    t_ret2.start()
+    time.sleep(0.08)
+    assert not ret2_done.is_set()
+    allow_close.set()
+    t_ret1.join(2.5)
+    t_ret2.join(2.5)
+    assert ret2_done.is_set()
+    monkeypatch.setattr(VectorStore, "close", orig_vs_close)
+    g_v.unload()
+    (h_v / "lcm.db").unlink()
+
+    # 4. Failed profile rebind leaving _storage_ready=False still releases detached tail on unload.
+    h_t1 = tmp_path / "tail_fail_rebind"
+    h_t1.mkdir()
+    g_t1 = EngineUnloadGroup()
+    e_t1 = LCMEngine(config=LCMConfig(), hermes_home=str(h_t1))
+    g_t1.register_engine(e_t1)
+    e_t1.on_session_start("st1", platform="cli")
+    e_t1.ingest([{"role": "user", "content": "u1"}])
+    blk1 = sqlite3.connect(str(h_t1 / "lcm.db"), timeout=0.05)
+    blk1.execute("BEGIN IMMEDIATE")
+    try:
+        e_t1.on_session_end("st1", [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}])
+        assert e_t1._pending_session_tails
+        monkeypatch.setattr(
+            e_t1,
+            "_bind_storage",
+            lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("bad target")),
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            e_t1.on_session_start("st1b", platform="cli", hermes_home=str(tmp_path / "bad_rebind"))
+        assert not e_t1._storage_ready
+        g_t1.unload()
+        assert all(t["store"]._conn is None for t in e_t1._pending_session_tails)
+    finally:
+        blk1.rollback()
+        blk1.close()
+    with e_t1._storage_lease():
+        e_t1._retry_pending_session_tails(exiting=False)
+    assert not e_t1._pending_session_tails
+    (h_t1 / "lcm.db").unlink()
+
+    # 5. Shutdown under write contention still closes remaining open detached tail stores.
+    h_t2 = tmp_path / "tail_shutdown_lock"
+    h_t2.mkdir()
+    e_t2 = LCMEngine(config=LCMConfig(), hermes_home=str(h_t2))
+    e_t2.on_session_start("st2", platform="cli")
+    e_t2.ingest([{"role": "user", "content": "u2"}])
+    blk2 = sqlite3.connect(str(h_t2 / "lcm.db"), timeout=0.05)
+    blk2.execute("BEGIN IMMEDIATE")
+    try:
+        e_t2.on_session_end("st2", [{"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}])
+        e_t2.shutdown()
+    finally:
+        blk2.rollback()
+        blk2.close()
+    db_bootstrap.join_background_db_workers_for_paths([h_t2 / "lcm.db"], 2.0)
+    (h_t2 / "lcm.db").unlink()
+
+
+def test_round3_late_worker_fences_and_exit_hook_unregistration(unload_lab, tmp_path, monkeypatch):
+    """Closing owners reject late leaf_prep/scheduler jobs, suppress post-unload DB workers, and unregister exit hooks."""
+    import contextvars
+    from hermes_lcm import engine_registry, leaf_prep, maintenance_scheduler
+    from hermes_lcm.config import LCMConfig
+
+    # 1. leaf_prep and maintenance_scheduler reject work for closing owners/gates.
+    g_closed = EngineUnloadGroup()
+    g_closed.unload()
+    enq_called: list[int] = []
+    job = leaf_prep._Job(
+        str(tmp_path / "lp.db"), str(tmp_path), "s11", "c11", 1, 0, LCMConfig(), "fp",
+        100, 1000, 10000, 1000, None, None, None, contextvars.copy_context(), owner=g_closed,
+    )
+    assert not leaf_prep._LEAF_PREP.enqueue(job)
+    assert not maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.schedule(
+        "owner-closed", lambda: enq_called.append(1), gate=g_closed.closing,
+    )
+    assert not enq_called
+
+    # 2. Post-unload first storage open suppresses background DB workers.
+    h_sup = tmp_path / "post_unload_sup"
+    h_sup.mkdir()
+    e_sup = LCMEngine(config=LCMConfig(), hermes_home=str(h_sup))
+    g_sup = EngineUnloadGroup()
+    g_sup.register_engine(e_sup)
+    g_sup.unload()
+    seen_suppressed: list[bool] = []
+    orig_bind = e_sup._bind_storage
+
+    def spy_bind(db_path, home=""):
+        seen_suppressed.append(db_bootstrap._SUPPRESS_BACKGROUND_DB_WORKERS.get())
+        return orig_bind(db_path, home)
+
+    monkeypatch.setattr(e_sup, "_bind_storage", spy_bind)
+    with e_sup._storage_lease():
+        e_sup._ensure_storage()
+    assert seen_suppressed == [True]
+    (h_sup / "lcm.db").unlink()
+
+    # 3. Late pending-tail flush after unload unregisters atexit hook when idle.
+    h_hook = tmp_path / "late_hook"
+    h_hook.mkdir()
+    g_hook = EngineUnloadGroup()
+    e_hook = LCMEngine(config=LCMConfig(), hermes_home=str(h_hook))
+    g_hook.register_engine(e_hook)
+    e_hook.on_session_start("s13", platform="cli")
+    e_hook.ingest([{"role": "user", "content": "u13"}])
+    blk = sqlite3.connect(str(h_hook / "lcm.db"), timeout=0.05)
+    blk.execute("BEGIN IMMEDIATE")
+    try:
+        e_hook.on_session_end("s13", [{"role": "user", "content": "u13"}, {"role": "assistant", "content": "a13"}])
+        assert maintenance_scheduler._EXIT_TAIL_FLUSH_REGISTERED
+        g_hook.unload()
+    finally:
+        blk.rollback()
+        blk.close()
+    with e_hook._storage_lease():
+        e_hook._retry_pending_session_tails(exiting=False)
+    assert not e_hook._pending_session_tails
+    assert engine_registry.no_live_unload_groups()
+    assert not maintenance_scheduler._EXIT_TAIL_FLUSH_REGISTERED
+    (h_hook / "lcm.db").unlink()
