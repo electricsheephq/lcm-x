@@ -8,7 +8,7 @@ ordinary message retrieval.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date
 import hashlib
@@ -24,6 +24,7 @@ import uuid
 from .sqlite_session import ConnectionPolicy, open_connection
 from .db_bootstrap import (
     configure_connection,
+    existing_sqlite_target,
     held_checkpoint,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
@@ -534,34 +535,49 @@ def _verify_query_view_schema(conn: sqlite3.Connection) -> list[str]:
 class QueryViewStore:
     """Versioned, exact-provenance materialized evidence views."""
 
-    def __init__(self, db_path: str | Path):
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def _open_query_view_connection(self, *, require_existing: bool = False) -> None:
+        if require_existing:
+            database, use_uri = existing_sqlite_target(self.db_path)
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            database, use_uri = str(self.db_path), False
+        connect_kwargs: tuple[tuple[str, object], ...] = (("timeout", 5.0), ("check_same_thread", False))
+        if use_uri:
+            connect_kwargs = (*connect_kwargs, ("uri", True))
         open_connection(ConnectionPolicy(
-            database=str(self.db_path),
-            connect_kwargs=(("timeout", 5.0), ("check_same_thread", False)),
+            database=database,
+            connect_kwargs=connect_kwargs,
             before_row_factory=(refuse_schema_version_too_new, configure_connection),
             row_factory=sqlite3.Row,
             on_open=self._adopt_connection,
             on_setup_error=self._close_failed_init,
         ))
+
+    def _init_schema(self) -> None:
+        run_versioned_migrations(self._conn)
+        _ensure_query_view_schema(self._conn)
+        missing = _verify_query_view_schema(self._conn)
+        if missing:
+            raise RuntimeError(
+                "query-view schema incomplete after ensure: " + ", ".join(missing)
+            )
+        mark_migration_step_complete(self._conn, QUERY_VIEW_MIGRATION_STEP)
+        self._conn.commit()
+
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+        self._write_lock = threading.RLock()
+        self._open_query_view_connection(require_existing=False)
         try:
-            run_versioned_migrations(self._conn)
-            _ensure_query_view_schema(self._conn)
-            missing = _verify_query_view_schema(self._conn)
-            if missing:
-                raise RuntimeError(
-                    "query-view schema incomplete after ensure: " + ", ".join(missing)
-                )
-            mark_migration_step_complete(self._conn, QUERY_VIEW_MIGRATION_STEP)
-            self._conn.commit()
+            self._init_schema()
         except Exception as exc:
             self._close_failed_init(exc)
             raise
 
     def _adopt_connection(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
-        self._write_lock = threading.RLock()
+        if not hasattr(self, "_write_lock"):
+            self._write_lock = threading.RLock()
 
     def _close_failed_init(self, exc: Exception) -> None:
         self._conn.close()
@@ -1266,14 +1282,34 @@ class QueryViewStore:
     def connection(self) -> sqlite3.Connection | None:
         return getattr(self, "_conn", None)
 
-    def close(self) -> None:
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
         with self._write_lock:
+            if self._conn is not None:
+                return
+            self._open_query_view_connection(require_existing=require_existing)
+            try:
+                has_table = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_query_views'"
+                ).fetchone()
+                if has_table is None:
+                    self._init_schema()
+            except Exception:
+                self.close(checkpoint_wait=0.0)
+                raise
+
+    def close(self, *, checkpoint_wait: float | None = None) -> None:
+        lock = getattr(self, "_write_lock", None)
+        with (lock if lock is not None else nullcontext()):
             conn = getattr(self, "_conn", None)
             if conn is not None:
-                try:
-                    held_checkpoint(conn)
-                except sqlite3.Error:
-                    pass
+                if checkpoint_wait is None or checkpoint_wait > 0:
+                    try:
+                        if checkpoint_wait is None:
+                            held_checkpoint(conn)
+                        else:
+                            held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                    except sqlite3.Error:
+                        pass
                 conn.close()
                 self._conn = None
 
