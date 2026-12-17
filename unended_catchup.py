@@ -196,11 +196,20 @@ class UnendedCatchupMixin:
                 args = (type(self), config, home, db_path, str(self._state_db_path()), session_id,
                         self._session_platform, self.context_length, self._host_session_db, self._entity_profile_key(db_path), now)
                 scheduler_key = tuple('unended-catchup:' + hashlib.sha256(k.encode()).hexdigest()[:16] for k in key)
-                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(
-                    scheduler_key,
-                    lambda: _catch_up(*args, marker_home=marker_home),
-                    owner=getattr(self, '_host_recovery_owner', None),
-                ):
+                group = getattr(self, '_unload_group', None)
+                if group is not None and hasattr(group, 'schedule_host_recovery'):
+                    scheduled = group.schedule_host_recovery(
+                        _HOST_ROW_RECOVERY_SCHEDULER,
+                        scheduler_key,
+                        lambda: _catch_up(*args, marker_home=marker_home),
+                    )
+                else:
+                    scheduled = _HOST_ROW_RECOVERY_SCHEDULER.schedule(
+                        scheduler_key,
+                        lambda: _catch_up(*args, marker_home=marker_home),
+                        owner=getattr(self, '_host_recovery_owner', None),
+                    )
+                if scheduled:
                     _SEEN[key] = now
         except Exception:
             logger.debug('LCM unended catch-up enqueue unavailable')

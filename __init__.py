@@ -167,7 +167,14 @@ def _session_context_value(name: str) -> str:
         return ""
 
 
-def _command_engine_for_current_session(engine, resolve_active_lcm_engine, *, with_resolution=False):
+def _command_engine_for_current_session(
+    engine,
+    resolve_active_lcm_engine,
+    *,
+    with_resolution=False,
+    registry=None,
+    hermes_home: str = "",
+):
     """Resolve the runtime serving the current plugin-command invocation.
 
     Gateway hosts bind task-local session/lane metadata before dispatching a
@@ -178,10 +185,11 @@ def _command_engine_for_current_session(engine, resolve_active_lcm_engine, *, wi
     session_id = _session_context_value("HERMES_SESSION_ID")
     conversation_id = _session_context_value("HERMES_SESSION_KEY")
     if session_id or conversation_id:
-        active_engine = resolve_active_lcm_engine(
-            session_id=session_id,
-            conversation_id=conversation_id,
-        )
+        resolve_kwargs = {"session_id": session_id, "conversation_id": conversation_id}
+        if registry is not None or hermes_home:
+            resolve_kwargs["registry"] = registry
+            resolve_kwargs["hermes_home"] = hermes_home
+        active_engine = resolve_active_lcm_engine(**resolve_kwargs)
         if active_engine is not None:
             return (active_engine, True, True) if with_resolution else active_engine
     return (engine, False, bool(session_id or conversation_id)) if with_resolution else engine
@@ -197,20 +205,39 @@ def _command_engine_profile(engine) -> str:
         return ""
 
 
-def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine):
+def _make_command_handler(
+    handle_lcm_command,
+    engine,
+    resolve_active_lcm_engine,
+    *,
+    registry=None,
+    scope_home=None,
+):
     def _handler(raw_args: str):
+        hermes_home = ""
+        if callable(scope_home):
+            ok, scoped = scope_home()
+            if ok:
+                hermes_home = scoped
         active_engine, resolved, context_present = _command_engine_for_current_session(
-            engine, resolve_active_lcm_engine, with_resolution=True,
+            engine,
+            resolve_active_lcm_engine,
+            with_resolution=True,
+            registry=registry,
+            hermes_home=hermes_home,
         )
+        lease_fn = getattr(active_engine, "_storage_lease", None)
+        lease = lease_fn() if callable(lease_fn) else nullcontext()
         try:
-            return handle_lcm_command(
-                raw_args, active_engine,
-                session_engine_resolved=resolved, session_context_present=context_present,
-                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-                engine_profile=_command_engine_profile(active_engine),
-                context_session_id=_session_context_value("HERMES_SESSION_ID"),
-                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
-            )
+            with lease:
+                return handle_lcm_command(
+                    raw_args, active_engine,
+                    session_engine_resolved=resolved, session_context_present=context_present,
+                    session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
+                    engine_profile=_command_engine_profile(active_engine),
+                    context_session_id=_session_context_value("HERMES_SESSION_ID"),
+                    context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+                )
         except sqlite3.DatabaseError as exc:
             from .diagnostics import damaged_store_answer
 
@@ -575,6 +602,9 @@ def register(ctx):
     from .engine import LCMEngine
     from .engine_registry import (
         ActiveEngineUseStatus,
+        EngineUnloadGroup,
+        _normalize_home_path,
+        manager_engine_registry,
         resolve_active_lcm_engine,
         use_active_lcm_engine,
         use_cold_lcm_engine,
@@ -618,6 +648,20 @@ def register(ctx):
         hermes_home = lcm_env_get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 
     engine = LCMEngine(config=config, hermes_home=hermes_home)
+    manager_registry = manager_engine_registry(ctx)
+    engine._manager_registry = manager_registry
+    unload_group = EngineUnloadGroup()
+    unload_group.register_engine(engine)
+    registered_home = _normalize_home_path(hermes_home)
+
+    def _hook_profile_scope() -> tuple[bool, str]:
+        manager_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
+        if manager_home is None or str(manager_home).strip() == "":
+            return True, ""
+        if _normalize_home_path(manager_home) != registered_home:
+            return False, ""
+        return True, registered_home
+
     if _env_flag_enabled("LCM_RECORDER_ENABLED", default=False):  # #2243: off imports and installs nothing
         from . import recorder
         recorder.install(ctx, engine)
@@ -631,6 +675,22 @@ def register(ctx):
     # Register as the context engine (replaces ContextCompressor)
     ctx.register_context_engine(engine)
     active = _engine_took_slot(ctx, engine, hermes_home)
+
+    # Register the plugin unload hook when the host supports it (#2230).
+    # Unload releases physical SQLite handles and background workers owned by
+    # this registration while keeping surviving agent clones' logical state intact.
+    register_unload = getattr(ctx, "on_unload", None)
+    if callable(register_unload):
+        try:
+            register_unload(unload_group.unload)
+        except Exception as exc:
+            logger.warning(
+                "LCM could not register plugin unload callback; keeping legacy registration: %s",
+                exc,
+            )
+            unload_group.detach()
+    else:
+        unload_group.detach()
 
     # Ship the same recall contract through both Hermes plugin skill
     # registration (explicit qualified loads) and the installer's ordinary
@@ -655,10 +715,17 @@ def register(ctx):
     if active:
         def _lcm_prompt_section(info):
             try:
+                ok, scope_home = _hook_profile_scope()
+                if not ok:
+                    return ""
                 session_id = str(info.get("session_id") or "")
                 if not session_id:
                     return ""
-                resolved = engine_registry.resolve_active_lcm_engine(session_id=session_id)
+                resolved = engine_registry.resolve_active_lcm_engine(
+                    session_id=session_id,
+                    registry=manager_registry,
+                    hermes_home=scope_home,
+                )
                 if resolved is None or resolved._session_id_bypasses_lcm(
                     session_id, platform=resolved._lcm_session_last_platform.get(session_id, ""),
                 ):
@@ -736,7 +803,12 @@ def register(ctx):
                     return bool(result.used and isinstance(result.value, int) and outcome.get("linked")
                                 and "error" not in outcome)
 
-                aux_session.run_live_child_store(session_id, store, rows=len(history))
+                aux_session.run_live_child_store(
+                    session_id,
+                    store,
+                    rows=len(history),
+                    owner=EngineUnloadGroup.for_engine(child_engine),
+                )
             except Exception as exc:
                 logger.debug("LCM live delegated-child store error: %s", exc)
             return None
@@ -764,10 +836,15 @@ def register(ctx):
                     create_pending(active_engine, payload)
                     return _pre_llm_context(active_engine, payload)
 
+                ok, scope_home = _hook_profile_scope()
+                if not ok:
+                    return None
                 result = use_active_lcm_engine(
                     prepare,
                     session_id=session_id,
                     conversation_id=conversation_id,
+                    registry=manager_registry,
+                    hermes_home=scope_home,
                 )
                 if not result.used:
                     return None
@@ -848,6 +925,8 @@ def register(ctx):
                 handle_lcm_command,
                 engine,
                 resolve_active_lcm_engine,
+                registry=manager_registry,
+                scope_home=_hook_profile_scope,
             ),
             description="LCM status and diagnostics",
         )
@@ -953,6 +1032,7 @@ def register(ctx):
                 _ingest_and_note(active_engine)
 
             try:
+                ok, scope_home = _hook_profile_scope()
                 if host_engine is not None:
                     result = use_lcm_engine(
                         host_engine,
@@ -960,19 +1040,26 @@ def register(ctx):
                         timeout=None,
                     )
                 else:
+                    if not ok:
+                        return
                     result = use_active_lcm_engine(
                         _ingest_and_note,
                         session_id=session_id,
                         conversation_id=conversation_id,
                         timeout=None,
+                        registry=manager_registry,
+                        hermes_home=scope_home,
                     )
                     if (
                         result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT
+                        and not unload_group.closing.is_set()
                     ):
                         result = use_cold_lcm_engine(
                             engine,
                             _bind_and_ingest,
                             timeout=None,
+                            registry=manager_registry,
+                            hermes_home=scope_home,
                         )
                         if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
                             # No engine of the child's own: store its rows without binding one.
@@ -1004,12 +1091,17 @@ def register(ctx):
             # Hermes reports the normalized finish reason only through this hook; its usage never carries one.
             def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
                 if active and session_id and turn_id:
+                    ok, scope_home = _hook_profile_scope()
+                    if not ok:
+                        return
                     use_active_lcm_engine(
                         lambda active_engine: active_engine._note_turn_start_defer_response(
                             finish_reason, turn_id=turn_id,
                         ),
                         session_id=session_id,
                         timeout=0,
+                        registry=manager_registry,
+                        hermes_home=scope_home,
                     )
 
             try:

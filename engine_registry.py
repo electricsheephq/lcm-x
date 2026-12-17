@@ -13,6 +13,9 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import logging
+import os
+from pathlib import Path
+import sqlite3
 import threading
 import time
 import weakref
@@ -28,11 +31,88 @@ _ACTIVE_ENGINE_REGISTRY_LOCK = threading.RLock()
 _ACTIVE_ENGINE_COLD_START_LOCK = threading.RLock()
 _ACTIVE_ENGINES_BY_SESSION_ID = weakref.WeakValueDictionary()
 _ACTIVE_ENGINES_BY_CONVERSATION_ID = weakref.WeakValueDictionary()
+_ACTIVE_ENGINES_BY_HOME_SESSION_ID = weakref.WeakValueDictionary()
+_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID = weakref.WeakValueDictionary()
 _LIVE_UNLOAD_GROUPS_LOCK = threading.Lock()
 _LIVE_UNLOAD_GROUPS: set["EngineUnloadGroup"] = set()
 _CURRENT_UNLOAD_GROUP: ContextVar["EngineUnloadGroup | None"] = ContextVar(
     "lcm_current_unload_group", default=None,
 )
+_PLUGIN_ROOT_KEY = str(Path(__file__).resolve().parent)
+
+
+def _normalize_home_path(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    try:
+        return str(Path(expanded).resolve())
+    except OSError:
+        return os.path.abspath(expanded)
+
+
+def _engine_home_key(engine: Any) -> str:
+    return _normalize_home_path(getattr(engine, "_hermes_home", ""))
+
+
+class _ManagerEngineRegistry:
+    """Cross-generation weak engine registry scoped to one host PluginManager."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.cold_start_lock = threading.RLock()
+        self.by_session: "weakref.WeakValueDictionary[str, Any]" = weakref.WeakValueDictionary()
+        self.by_conversation: "weakref.WeakValueDictionary[str, Any]" = weakref.WeakValueDictionary()
+        self.by_home_session: "weakref.WeakValueDictionary[tuple[str, str], Any]" = weakref.WeakValueDictionary()
+        self.by_home_conversation: "weakref.WeakValueDictionary[tuple[str, str], Any]" = weakref.WeakValueDictionary()
+        self.pending_tail_engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def _manager_registry_store() -> tuple[threading.Lock, "weakref.WeakKeyDictionary[Any, dict[str, _ManagerEngineRegistry]]"]:
+    lock = getattr(sqlite3, "_lcm_x_manager_registries_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        sqlite3._lcm_x_manager_registries_lock = lock
+    with lock:
+        store = getattr(sqlite3, "_lcm_x_manager_registries", None)
+        if store is None:
+            store = weakref.WeakKeyDictionary()
+            sqlite3._lcm_x_manager_registries = store
+    return lock, store
+
+
+def manager_engine_registry(ctx: Any) -> _ManagerEngineRegistry | None:
+    """Return the cross-generation registry for ``ctx._manager``, or ``None`` if absent.
+
+    Real Hermes ``PluginManager`` instances are weak-referenceable, so their
+    registry lives in a ``WeakKeyDictionary`` without adding any attributes to
+    the host object. Non-weakref test doubles (such as ``SimpleNamespace``)
+    fall back to a private per-plugin-root mapping on the mock object.
+    """
+    manager = getattr(ctx, "_manager", None) if ctx is not None else None
+    if manager is None:
+        return None
+    lock, store = _manager_registry_store()
+    with lock:
+        try:
+            by_root = store.get(manager)
+            if by_root is None:
+                by_root = {}
+                store[manager] = by_root
+        except TypeError:
+            by_root = getattr(manager, "_lcm_x_engine_registries", None)
+            if not isinstance(by_root, dict):
+                by_root = {}
+                try:
+                    setattr(manager, "_lcm_x_engine_registries", by_root)
+                except Exception:
+                    return None
+        registry = by_root.get(_PLUGIN_ROOT_KEY)
+        if registry is None:
+            registry = _ManagerEngineRegistry()
+            by_root[_PLUGIN_ROOT_KEY] = registry
+        return registry
 
 
 def _unload_deadline_seconds() -> float:
@@ -105,6 +185,24 @@ class EngineUnloadGroup:
         with self._lock:
             self._workers.pop(worker, None)
 
+    def schedule_host_recovery(self, scheduler: Any, key: tuple[str, str], job: Callable[[], None]) -> bool:
+        """Atomically enqueue host-row recovery owned by this group unless unload has started."""
+        with self._lock:
+            if self.closing.is_set():
+                return False
+            return bool(scheduler.schedule(key, job, owner=self))
+
+    def detach(self) -> None:
+        """Disassociate tracked engines when a host lacks or rejects ``ctx.on_unload``."""
+        with self._lock:
+            engines = list(self._engines)
+            self._engines.clear()
+        with _LIVE_UNLOAD_GROUPS_LOCK:
+            _LIVE_UNLOAD_GROUPS.discard(self)
+        for engine in engines:
+            if getattr(engine, "_unload_group", None) is self:
+                engine._unload_group = None
+
     def unload(self) -> None:
         """Release this registration's workers and physical handles within one shared deadline."""
         with self._lock:
@@ -159,7 +257,10 @@ class EngineUnloadGroup:
 
             aux_session.drain_live_child_stores_for_owner(self, remaining())
 
-            # Retire per-engine rollup & embedding maintenance, and drain already-accepted host recovery.
+            # Drain already-accepted host-row recovery / unended catch-up jobs owned by this registration.
+            maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(self, timeout=remaining())
+
+            # Retire per-engine rollup & embedding maintenance, and drain any standalone host recovery.
             for engine in engines:
                 emb_owner = getattr(engine, "_embedding_maintenance_owner", None)
                 if emb_owner is not None:
@@ -292,23 +393,197 @@ def _engine_matches_foreground_binding(
     )
 
 
+def _engine_matches_home(engine: Any, home_key: str) -> bool:
+    if not home_key:
+        return True
+    return _engine_home_key(engine) == home_key
+
+
+def _remove_entries_from_maps(
+    engine: Any,
+    *,
+    by_session: "weakref.WeakValueDictionary",
+    by_conversation: "weakref.WeakValueDictionary",
+    by_home_session: "weakref.WeakValueDictionary",
+    by_home_conversation: "weakref.WeakValueDictionary",
+    keep_session_id: str = "",
+    keep_conversation_id: str = "",
+    keep_home_key: str = "",
+) -> None:
+    for registered_session_id, registered_engine in list(by_session.items()):
+        if registered_engine is engine and registered_session_id != keep_session_id:
+            by_session.pop(registered_session_id, None)
+    for registered_conversation_id, registered_engine in list(by_conversation.items()):
+        if registered_engine is engine and registered_conversation_id != keep_conversation_id:
+            by_conversation.pop(registered_conversation_id, None)
+    keep_home_session = (keep_home_key, keep_session_id) if (keep_home_key and keep_session_id) else None
+    for key, registered_engine in list(by_home_session.items()):
+        if registered_engine is engine and key != keep_home_session:
+            by_home_session.pop(key, None)
+    keep_home_conv = (keep_home_key, keep_conversation_id) if (keep_home_key and keep_conversation_id) else None
+    for key, registered_engine in list(by_home_conversation.items()):
+        if registered_engine is engine and key != keep_home_conv:
+            by_home_conversation.pop(key, None)
+
+
 def _remove_registry_entries_for_engine(
     engine: Any,
     *,
     keep_session_id: str = "",
     keep_conversation_id: str = "",
 ) -> None:
-    for registered_session_id, registered_engine in list(_ACTIVE_ENGINES_BY_SESSION_ID.items()):
-        if registered_engine is engine and registered_session_id != keep_session_id:
-            _ACTIVE_ENGINES_BY_SESSION_ID.pop(registered_session_id, None)
-    for registered_conversation_id, registered_engine in list(
-        _ACTIVE_ENGINES_BY_CONVERSATION_ID.items()
-    ):
-        if registered_engine is engine and registered_conversation_id != keep_conversation_id:
-            _ACTIVE_ENGINES_BY_CONVERSATION_ID.pop(registered_conversation_id, None)
+    home_key = _engine_home_key(engine)
+    _remove_entries_from_maps(
+        engine,
+        by_session=_ACTIVE_ENGINES_BY_SESSION_ID,
+        by_conversation=_ACTIVE_ENGINES_BY_CONVERSATION_ID,
+        by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
+        by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
+        keep_session_id=keep_session_id,
+        keep_conversation_id=keep_conversation_id,
+        keep_home_key=home_key,
+    )
 
 
-def resolve_active_lcm_engine(session_id: str = "", conversation_id: str = "") -> Any:
+def register_engine_binding(engine: Any, session_id: str, conversation_id: str) -> None:
+    """Register ``engine`` in the module registry and its cross-generation manager registry."""
+    home_key = _engine_home_key(engine)
+    mgr = getattr(engine, "_manager_registry", None)
+    if mgr is not None:
+        with mgr.cold_start_lock, mgr.lock, _ACTIVE_ENGINE_COLD_START_LOCK, _ACTIVE_ENGINE_REGISTRY_LOCK:
+            _remove_entries_from_maps(
+                engine,
+                by_session=mgr.by_session,
+                by_conversation=mgr.by_conversation,
+                by_home_session=mgr.by_home_session,
+                by_home_conversation=mgr.by_home_conversation,
+                keep_session_id=session_id,
+                keep_conversation_id=conversation_id,
+                keep_home_key=home_key,
+            )
+            mgr.by_session[session_id] = engine
+            if conversation_id:
+                mgr.by_conversation[conversation_id] = engine
+            if home_key:
+                mgr.by_home_session[(home_key, session_id)] = engine
+                if conversation_id:
+                    mgr.by_home_conversation[(home_key, conversation_id)] = engine
+            _remove_registry_entries_for_engine(
+                engine,
+                keep_session_id=session_id,
+                keep_conversation_id=conversation_id,
+            )
+            _ACTIVE_ENGINES_BY_SESSION_ID[session_id] = engine
+            if conversation_id:
+                _ACTIVE_ENGINES_BY_CONVERSATION_ID[conversation_id] = engine
+            if home_key:
+                _ACTIVE_ENGINES_BY_HOME_SESSION_ID[(home_key, session_id)] = engine
+                if conversation_id:
+                    _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID[(home_key, conversation_id)] = engine
+        return
+    with _ACTIVE_ENGINE_COLD_START_LOCK, _ACTIVE_ENGINE_REGISTRY_LOCK:
+        _remove_registry_entries_for_engine(
+            engine,
+            keep_session_id=session_id,
+            keep_conversation_id=conversation_id,
+        )
+        _ACTIVE_ENGINES_BY_SESSION_ID[session_id] = engine
+        if conversation_id:
+            _ACTIVE_ENGINES_BY_CONVERSATION_ID[conversation_id] = engine
+        if home_key:
+            _ACTIVE_ENGINES_BY_HOME_SESSION_ID[(home_key, session_id)] = engine
+            if conversation_id:
+                _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID[(home_key, conversation_id)] = engine
+
+
+def unregister_engine_binding(engine: Any) -> None:
+    """Remove ``engine`` from the module registry and its cross-generation manager registry."""
+    mgr = getattr(engine, "_manager_registry", None)
+    if mgr is not None:
+        with mgr.lock, _ACTIVE_ENGINE_REGISTRY_LOCK:
+            _remove_entries_from_maps(
+                engine,
+                by_session=mgr.by_session,
+                by_conversation=mgr.by_conversation,
+                by_home_session=mgr.by_home_session,
+                by_home_conversation=mgr.by_home_conversation,
+            )
+            _remove_registry_entries_for_engine(engine)
+        return
+    with _ACTIVE_ENGINE_REGISTRY_LOCK:
+        _remove_registry_entries_for_engine(engine)
+
+
+def _resolve_in_maps(
+    session_id: str,
+    conversation_id: str,
+    home_key: str,
+    *,
+    by_session: "weakref.WeakValueDictionary",
+    by_conversation: "weakref.WeakValueDictionary",
+    by_home_session: "weakref.WeakValueDictionary",
+    by_home_conversation: "weakref.WeakValueDictionary",
+) -> Any:
+    if home_key:
+        if session_id:
+            engine = by_home_session.get((home_key, session_id))
+            if _engine_matches_session_binding(engine, session_id) and _engine_matches_home(engine, home_key):
+                return engine
+            if engine is not None:
+                by_home_session.pop((home_key, session_id), None)
+        if conversation_id:
+            engine = by_home_conversation.get((home_key, conversation_id))
+            conversation_matches = (
+                _engine_matches_conversation_binding(engine, conversation_id)
+                and _engine_matches_home(engine, home_key)
+            )
+            session_matches = not session_id or _engine_matches_session_binding(engine, session_id)
+            if conversation_matches and session_matches:
+                return engine
+            if engine is not None and not conversation_matches:
+                by_home_conversation.pop((home_key, conversation_id), None)
+    if session_id:
+        engine = by_session.get(session_id)
+        if _engine_matches_session_binding(engine, session_id):
+            if _engine_matches_home(engine, home_key):
+                return engine
+        elif engine is not None:
+            by_session.pop(session_id, None)
+    if conversation_id:
+        engine = by_conversation.get(conversation_id)
+        conversation_matches = _engine_matches_conversation_binding(engine, conversation_id)
+        session_matches = not session_id or _engine_matches_session_binding(engine, session_id)
+        if conversation_matches and session_matches:
+            if _engine_matches_home(engine, home_key):
+                return engine
+        elif engine is not None and not conversation_matches:
+            by_conversation.pop(conversation_id, None)
+    seen: set[int] = set()
+    candidates = (
+        list(by_home_session.values())
+        + list(by_home_conversation.values())
+        + list(by_session.values())
+        + list(by_conversation.values())
+    )
+    for engine in candidates:
+        engine_id = id(engine)
+        if engine_id in seen:
+            continue
+        seen.add(engine_id)
+        if not _engine_matches_home(engine, home_key):
+            continue
+        if _engine_matches_foreground_binding(engine, session_id, conversation_id):
+            return engine
+    return None
+
+
+def resolve_active_lcm_engine(
+    session_id: str = "",
+    conversation_id: str = "",
+    *,
+    registry: _ManagerEngineRegistry | None = None,
+    hermes_home: str = "",
+) -> Any:
     """Return a point-in-time LCM runtime clone bound to a session/lane.
 
     Hermes passes ``post_llm_call`` hooks session/lane ids, not the active
@@ -321,60 +596,81 @@ def resolve_active_lcm_engine(session_id: str = "", conversation_id: str = "") -
     """
     session_id = str(session_id or "")
     conversation_id = str(conversation_id or "")
-    with _ACTIVE_ENGINE_REGISTRY_LOCK:
-        if session_id:
-            engine = _ACTIVE_ENGINES_BY_SESSION_ID.get(session_id)
-            if _engine_matches_session_binding(engine, session_id):
-                return engine
-            if engine is not None:
-                _ACTIVE_ENGINES_BY_SESSION_ID.pop(session_id, None)
-        if conversation_id:
-            engine = _ACTIVE_ENGINES_BY_CONVERSATION_ID.get(conversation_id)
-            conversation_matches = _engine_matches_conversation_binding(
-                engine,
-                conversation_id,
-            )
-            session_matches = not session_id or _engine_matches_session_binding(
-                engine,
-                session_id,
-            )
-            if conversation_matches and session_matches:
-                return engine
-            if engine is not None and not conversation_matches:
-                _ACTIVE_ENGINES_BY_CONVERSATION_ID.pop(conversation_id, None)
-        # Direct lookups above follow the engine's actively-bound ingest lane.
-        # If that lane is a side channel, find the same engine by its stable
-        # operator-facing foreground view. Registry size is bounded by live
-        # AIAgent clones and values are weak, so this scan does not retain stale
-        # runtimes or grow with historical sessions.
-        seen: set[int] = set()
-        for engine in (
-            list(_ACTIVE_ENGINES_BY_SESSION_ID.values())
-            + list(_ACTIVE_ENGINES_BY_CONVERSATION_ID.values())
-        ):
-            engine_id = id(engine)
-            if engine_id in seen:
-                continue
-            seen.add(engine_id)
-            if _engine_matches_foreground_binding(
-                engine,
+    home_key = _normalize_home_path(hermes_home)
+    if registry is not None:
+        with registry.lock:
+            found = _resolve_in_maps(
                 session_id,
                 conversation_id,
-            ):
-                return engine
-    return None
-
-
-def has_resident_lcm_engine() -> bool:
-    """Return whether any live LCM runtime is currently registered."""
+                home_key,
+                by_session=registry.by_session,
+                by_conversation=registry.by_conversation,
+                by_home_session=registry.by_home_session,
+                by_home_conversation=registry.by_home_conversation,
+            )
+            if found is not None:
+                return found
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
-        return bool(
-            list(_ACTIVE_ENGINES_BY_SESSION_ID.values())
-            or list(_ACTIVE_ENGINES_BY_CONVERSATION_ID.values())
+        return _resolve_in_maps(
+            session_id,
+            conversation_id,
+            home_key,
+            by_session=_ACTIVE_ENGINES_BY_SESSION_ID,
+            by_conversation=_ACTIVE_ENGINES_BY_CONVERSATION_ID,
+            by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
+            by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
         )
 
 
-def live_bound_session_ids() -> set[str]:
+def _maps_have_resident(
+    home_key: str,
+    *,
+    by_session: "weakref.WeakValueDictionary",
+    by_conversation: "weakref.WeakValueDictionary",
+    by_home_session: "weakref.WeakValueDictionary",
+    by_home_conversation: "weakref.WeakValueDictionary",
+) -> bool:
+    if home_key:
+        return any(
+            _engine_matches_home(engine, home_key)
+            for engine in (
+                list(by_home_session.values())
+                + list(by_home_conversation.values())
+                + list(by_session.values())
+                + list(by_conversation.values())
+            )
+        )
+    return bool(list(by_session.values()) or list(by_conversation.values()))
+
+
+def has_resident_lcm_engine(
+    *,
+    registry: _ManagerEngineRegistry | None = None,
+    hermes_home: str = "",
+) -> bool:
+    """Return whether any live LCM runtime is currently registered."""
+    home_key = _normalize_home_path(hermes_home)
+    if registry is not None:
+        with registry.lock:
+            if _maps_have_resident(
+                home_key,
+                by_session=registry.by_session,
+                by_conversation=registry.by_conversation,
+                by_home_session=registry.by_home_session,
+                by_home_conversation=registry.by_home_conversation,
+            ):
+                return True
+    with _ACTIVE_ENGINE_REGISTRY_LOCK:
+        return _maps_have_resident(
+            home_key,
+            by_session=_ACTIVE_ENGINES_BY_SESSION_ID,
+            by_conversation=_ACTIVE_ENGINES_BY_CONVERSATION_ID,
+            by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
+            by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
+        )
+
+
+def live_bound_session_ids(*, registry: _ManagerEngineRegistry | None = None) -> set[str]:
     """Session ids the active-engine registry lists for this process (#753).
 
     Empty-lifecycle GC must not delete the row of a session another clone in
@@ -384,12 +680,68 @@ def live_bound_session_ids() -> set[str]:
     one engine per session id (the last to bind): if two engines bind the same
     id and the later one moves on, the earlier one's id is not listed.
     """
+    result: set[str] = set()
+    if registry is not None:
+        with registry.lock:
+            result.update(
+                str(session_id)
+                for session_id, engine in list(registry.by_session.items())
+                if session_id and engine is not None
+            )
+            result.update(
+                str(session_id)
+                for (_home, session_id), engine in list(registry.by_home_session.items())
+                if session_id and engine is not None
+            )
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
-        return {
+        result.update(
             str(session_id)
             for session_id, engine in list(_ACTIVE_ENGINES_BY_SESSION_ID.items())
             if session_id and engine is not None
-        }
+        )
+        result.update(
+            str(session_id)
+            for (_home, session_id), engine in list(_ACTIVE_ENGINES_BY_HOME_SESSION_ID.items())
+            if session_id and engine is not None
+        )
+    return result
+
+
+def _binding_selects_in_maps(
+    engine: Any,
+    *,
+    session_id: str,
+    conversation_id: str,
+    home_key: str,
+    by_session: "weakref.WeakValueDictionary",
+    by_conversation: "weakref.WeakValueDictionary",
+    by_home_session: "weakref.WeakValueDictionary",
+    by_home_conversation: "weakref.WeakValueDictionary",
+) -> bool:
+    if not _engine_matches_home(engine, home_key):
+        return False
+    if home_key:
+        if session_id:
+            if by_home_session.get((home_key, session_id)) is engine and _engine_matches_session_binding(
+                engine, session_id
+            ):
+                return True
+        elif conversation_id:
+            if by_home_conversation.get((home_key, conversation_id)) is engine and _engine_matches_conversation_binding(
+                engine, conversation_id
+            ):
+                return True
+    if session_id:
+        return bool(
+            by_session.get(session_id) is engine
+            and _engine_matches_session_binding(engine, session_id)
+        )
+    if conversation_id:
+        return bool(
+            by_conversation.get(conversation_id) is engine
+            and _engine_matches_conversation_binding(engine, conversation_id)
+        )
+    return False
 
 
 def _binding_still_selects(
@@ -397,20 +749,35 @@ def _binding_still_selects(
     *,
     session_id: str,
     conversation_id: str,
+    registry: _ManagerEngineRegistry | None = None,
+    hermes_home: str = "",
 ) -> bool:
     """Revalidate with the resolver's established session-first semantics."""
+    home_key = _normalize_home_path(hermes_home)
+    if registry is not None:
+        with registry.lock:
+            if _binding_selects_in_maps(
+                engine,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                home_key=home_key,
+                by_session=registry.by_session,
+                by_conversation=registry.by_conversation,
+                by_home_session=registry.by_home_session,
+                by_home_conversation=registry.by_home_conversation,
+            ):
+                return True
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
-        if session_id:
-            return bool(
-                _ACTIVE_ENGINES_BY_SESSION_ID.get(session_id) is engine
-                and _engine_matches_session_binding(engine, session_id)
-            )
-        if conversation_id:
-            return bool(
-                _ACTIVE_ENGINES_BY_CONVERSATION_ID.get(conversation_id) is engine
-                and _engine_matches_conversation_binding(engine, conversation_id)
-            )
-    return False
+        return _binding_selects_in_maps(
+            engine,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            home_key=home_key,
+            by_session=_ACTIVE_ENGINES_BY_SESSION_ID,
+            by_conversation=_ACTIVE_ENGINES_BY_CONVERSATION_ID,
+            by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
+            by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
+        )
 
 
 def use_active_lcm_engine(
@@ -419,6 +786,8 @@ def use_active_lcm_engine(
     session_id: str = "",
     conversation_id: str = "",
     timeout: float | None = 5.0,
+    registry: _ManagerEngineRegistry | None = None,
+    hermes_home: str = "",
 ) -> ActiveEngineUseResult:
     """Resolve and use one engine while its validated binding stays stable."""
     session_id = str(session_id or "")
@@ -426,6 +795,8 @@ def use_active_lcm_engine(
     engine = resolve_active_lcm_engine(
         session_id=session_id,
         conversation_id=conversation_id,
+        registry=registry,
+        hermes_home=hermes_home,
     )
     if engine is None:
         return ActiveEngineUseResult(ActiveEngineUseStatus.ENGINE_NOT_RESIDENT)
@@ -438,6 +809,8 @@ def use_active_lcm_engine(
             selected,
             session_id=session_id,
             conversation_id=conversation_id,
+            registry=registry,
+            hermes_home=hermes_home,
         ),
         timeout=timeout,
     )
@@ -463,11 +836,16 @@ def use_cold_lcm_engine(
     operation,
     *,
     timeout: float | None = 5.0,
+    registry: _ManagerEngineRegistry | None = None,
+    hermes_home: str = "",
 ) -> ActiveEngineUseResult:
     """Use an unbound prototype only while no other runtime can register."""
     def claim_and_use(selected):
-        with _ACTIVE_ENGINE_COLD_START_LOCK:
-            if has_resident_lcm_engine():
+        from contextlib import nullcontext
+
+        mgr_lock = registry.cold_start_lock if registry is not None else nullcontext()
+        with mgr_lock, _ACTIVE_ENGINE_COLD_START_LOCK:
+            if has_resident_lcm_engine(registry=registry, hermes_home=hermes_home):
                 return ActiveEngineUseResult(
                     ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
                 )

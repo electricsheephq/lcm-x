@@ -481,6 +481,29 @@ prepends the policy. The canonical file and digest source is
 
 ## Troubleshooting
 
+### Unloading LCM-X in a running Hermes process
+
+When Hermes exposes `PluginContext.on_unload`, LCM-X drains background workers
+and pooled vector stores owned by that registration and releases all physical
+SQLite handles held by the registered prototype and its per-agent clones within
+the shared `LCM_SHUTDOWN_COMPACTION_WAIT_S` budget. An idle `lcm.db` can be
+moved or removed after unload, including on Windows. If an engine operation is
+still running when the unload deadline expires, its handles are released as
+soon as the last active lease on that engine exits.
+
+Plugin unload releases physical handles rather than calling permanent
+`LCMEngine.shutdown()`: surviving cached agent clones keep their logical
+session binding, cursor, compaction refusal state, and store helper identities,
+reopen the existing database transiently under a reference-counted storage
+lease for any late host call (without recreating a deleted database or
+re-entering a different profile), and release all SQLite and vector handles
+again when idle. New cloning from the unloaded prototype is refused, and no
+new background maintenance workers are started from unloaded clones. When no
+live registration remains in a loaded module, idle maintenance worker threads
+and exit hooks are stopped so repeated fresh-import reloads do not leak
+threads or clones. If the host lacks `on_unload` or rejects registration, stop
+Hermes to release the files.
+
 ### SQLite connection and descriptor counts
 
 Storage opens lazily on first real use. Once bound, an engine holds three core
