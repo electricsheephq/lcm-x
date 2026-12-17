@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import sqlite3
 import sys
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -22,20 +23,20 @@ def draw(source, out):
 
     out.mkdir(mode=0o700)
     with source_store(source) as (conn, file):
-        index, queries = draw_queries(conn)
+        index, queries, key = draw_queries(conn)
         index_text = encode(index)
         digest = source_digest(file)
-        leak_check(conn, [row["query"] for row in queries], [index_text])
+        leak_check(conn, [alias for row in queries for alias in row["aliases"]], [index_text], [row["hash"] for row in index])
     with private_file(out / PRIVATE) as stream:
-        stream.write(encode({"source_sha256": digest, "queries": queries}))
+        stream.write(encode({"source_sha256": digest, "queries": queries, "hash_key": key}))
     (out / "index.json").write_text(index_text, encoding="utf-8")
 
 
-def rehearse(source, out, home, guard, digest):
+def rehearse(source, out, home, guard, digest, test_limit=None):
     from hermes_lcm.dag import SummaryDAG
     from hermes_lcm.store import MessageStore
 
-    from .recall import ARMS, active_stubs, exercise, host_engine, observe
+    from .recall import ARMS, REASONS, active_stubs, exercise, host_engine, observe
 
     index_text = (out / "index.json").read_text(encoding="utf-8")
     index = json.loads(index_text)
@@ -43,11 +44,20 @@ def rehearse(source, out, home, guard, digest):
     queries = [dict(row, targets=set(row["targets"])) for row in private["queries"]]
     db = out / COPY
     backup(source, db, private["source_sha256"])
+    state_sql = "SELECT value FROM metadata WHERE key='fts_stem_state'"
+    with closing(sqlite3.connect(db)) as copied:
+        if copied.execute(state_sql).fetchone() != ("ready",):
+            raise RehearsalError(f'NOT READABLE (word index) — sqlite3 -readonly {COPY} "{state_sql}" in the run folder')
     with (
         closing(MessageStore(db, hermes_home=str(home))) as store,
         closing(SummaryDAG(db)) as dag,
     ):
         config, stubs = active_stubs(store._conn)
+        if test_limit is not None:
+            from .fixture import PROVIDER
+            if config.embedding_provider != PROVIDER or not 0.001 <= test_limit < config.recall_query_timeout_s:
+                raise RehearsalError("test limit requires a generated fixture and a lower positive limit")
+            config.recall_query_timeout_s = test_limit
         config.database_path = str(db)
         engines = {arm: host_engine(store, dag, replace(config, recall_exact_rerun_enabled=arm == "on"), home)
                    for arm in ARMS}
@@ -66,7 +76,10 @@ def rehearse(source, out, home, guard, digest):
         with source_store(source) as (original, file):
             if source_digest(file) != private["source_sha256"]:
                 raise RehearsalError("source changed during the rehearsal")
-            leak_check(original, [row["query"] for row in queries], [index_text, *outputs.values()])
+            fixed = {digest, *REASONS, *map(json.dumps, REASONS), *(row["hash"] for row in index)}
+            fixed.update(("Cut without targets (indices)", "Time, cut queries (p95)",
+                          "Time, other queries (median)", "<max(5%, 50 ms) difference"))
+            leak_check(original, [alias for row in queries for alias in row["aliases"]], [index_text, *outputs.values()], fixed)
     guard.check()
     for name, value in outputs.items():
         with (out / name).open("x", encoding="utf-8") as stream:
@@ -76,18 +89,19 @@ def rehearse(source, out, home, guard, digest):
 def generate(args, home, guard):
     from .calibrate import calibration
     from .fixture import HEAVY, build
+    from .recall import REASONS
 
     attempts = []
-    probe = calibration(home, guard, attempts) if args.calibrate else None
+    probe = calibration(home, guard, attempts, args.test_limit) if args.calibrate else None
     scale = build(args.store, str(home), args.rows, args.repeats, probe)
     if probe:
         report = encode({"selected_scale": scale, "attempts": attempts})
-        with source_store(args.store) as (conn, _):
-            leak_check(conn, HEAVY, [report])
+        with closing(sqlite3.connect(args.store.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            leak_check(conn, HEAVY, [report], set(map(json.dumps, REASONS)) | REASONS)
         with args.store.with_suffix(".calibration.json").open("x", encoding="utf-8") as stream:
             stream.write(report)
         if scale is None:
-            raise RehearsalError("first search could not be cut below 8 GB")
+            raise RehearsalError("no second-try calibration succeeded below 300 MB")
         return report
     return ""
 
@@ -115,10 +129,12 @@ def main():
             command.add_argument("--out", required=True, type=Path)
         if name in {"run", "read"}:
             command.add_argument("--rule", required=True, type=Path)
+        if name in {"build", "run"}:
+            command.add_argument("--test-limit", type=float, help="lower recall limit for generated TEST runs")
         if name == "build":
             command.add_argument("--rows", type=int, default=128, help="start with this many dense rows")
             command.add_argument("--repeats", type=int, default=16, help="identifier repeats per dense row")
-            command.add_argument("--calibrate", action="store_true", help="double the rows until real FTS cuts")
+            command.add_argument("--calibrate", action="store_true", help="grow the rows until real FTS rerun delivers a target")
     args = parser.parse_args()
     try:
         if args.command == "read":
@@ -144,7 +160,7 @@ def main():
             elif args.command == "draw":
                 draw(args.store, args.out)
             else:
-                rehearse(args.store, args.out, home, guard, read.rule_hash(args.rule))
+                rehearse(args.store, args.out, home, guard, read.rule_hash(args.rule), args.test_limit)
             guard.check()
         if report:
             print(report, end="")

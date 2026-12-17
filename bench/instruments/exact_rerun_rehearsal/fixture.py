@@ -3,7 +3,6 @@
 import json
 import sqlite3
 from contextlib import closing
-from itertools import product
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
@@ -12,13 +11,16 @@ from hermes_lcm.vector_store import VectorStore
 
 PROVIDER = "rehearsal-stub"
 MODEL = "rehearsal-two"
-HEAVY = tuple(f"inv{'_' * a}2041{'_' * b}x9" for a, b in product(range(1, 5), range(1, 9)))
-MAX_BYTES = 8_000_000_000
+HEAVY = tuple(f"inventory_{2041 + i}_x9" for i in range(16))
+MAX_BYTES = 300_000_000
 SESSIONS = tuple(f"generated-session-{i:02}" for i in range(40))
 
 
 def word(number):
     return "".join(chr(97 + (number // 26**power) % 26) for power in (2, 1, 0))
+
+
+PHRASES = tuple((f"amber {word(i)} headland", f"violet {word(i)} foothill") for i in range(len(HEAVY)))
 
 
 def seed(store, dag, config):
@@ -33,15 +35,16 @@ def seed(store, dag, config):
             ]
             store.append_batch(SESSIONS[index % len(SESSIONS)], messages, source="chat")
 
-    queries = (*HEAVY, '"auroral aaa headland"', "general planning notes")
+    queries = (*HEAVY, *(f'"{p}"' for pair in PHRASES for p in pair),
+               '"auroral aaa headland"', "general planning notes")
     for i, query in enumerate(queries):
         call_id = f"synthetic-call-{i}"
-        store.append_batch(SESSIONS[i], [
+        store.append_batch(SESSIONS[i % len(SESSIONS)], [
             {"role": "assistant", "content": "", "tool_calls": [{
                 "id": call_id, "type": "function",
                 "function": {"name": "lcm_recall", "arguments": json.dumps({"query": query})},
             }]},
-            {"role": "tool", "content": "Historical lookup returned.", "tool_call_id": call_id,
+            {"role": "tool", "content": json.dumps({"query": query, "hits": []}), "tool_call_id": call_id,
              "tool_name": "lcm_recall"},
         ], source="chat")
 
@@ -67,12 +70,14 @@ def seed(store, dag, config):
 
 
 def extend(store, first, rows, repeats):
-    # All spellings contribute to the same FTS phrase's positional list.
-    text = " ".join(HEAVY * repeats)
-    batch = [{"role": "user", "content": text} for _ in range(128)]
-    for start in range(first, rows, len(batch)):
-        session = SESSIONS[(start // len(batch)) % len(SESSIONS)]
-        store.append_batch(session, batch[:min(len(batch), rows - start)], source="chat")
+    for i, query in enumerate(HEAVY):
+        factor = 1.15 ** i
+        start, end = round(first * factor), round(rows * factor)
+        if end > start:
+            dense = ". ".join((query, *PHRASES[i])) + ". "
+            batch = [{"role": "user", "content": dense * repeats}] * 128
+            for offset in range(start, end, len(batch)):
+                store.append_batch(SESSIONS[i], batch[:end - offset], source="chat")
 
 
 def build(db, home, rows, repeats, probe=None):

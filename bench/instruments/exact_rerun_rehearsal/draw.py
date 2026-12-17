@@ -3,13 +3,20 @@
 import json
 import random
 import re
+import sqlite3
 from collections import Counter, defaultdict
+from contextlib import closing
 from functools import lru_cache
-from hashlib import sha256
+from hmac import digest
+from secrets import token_bytes
 
-from hermes_lcm.search_query import extract_quoted_phrases, is_identifier_shaped_query
+from hermes_lcm.search_query import (
+    _ASCII_CASE_FOLD, build_recall_or_query, contains_emoji, extract_quoted_phrases, extract_search_terms,
+    is_identifier_shaped_query, limit_like_terms, requires_like_fallback, sanitize_fts5_query, sanitize_like_query,
+)
+from hermes_lcm.tool_registry import TOOL_REGISTRY
 
-from .read import BANDS, QUOTAS, SEED
+from .read import QUOTAS, SEED
 IDENTIFIERS = re.compile(r"\w+(?:[.-]\w+)*")
 PHRASE_WORDS = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
 
@@ -51,7 +58,12 @@ def historical(conn):
 
 
 def messages(conn):
-    return conn.execute("SELECT store_id, content FROM messages WHERE content IS NOT NULL ORDER BY store_id")
+    names = tuple(spec.name for spec in TOOL_REGISTRY)
+    marks = ",".join("?" for _ in names)
+    return conn.execute(
+        f"SELECT store_id, content FROM messages WHERE content IS NOT NULL "
+        f"AND NOT (role='tool' AND COALESCE(tool_name, '') IN ({marks})) ORDER BY store_id", names,
+    )
 
 
 @lru_cache(maxsize=256)
@@ -73,81 +85,119 @@ def literal(query):
     return query.replace('"', "")
 
 
-def literal_targets(conn, queries):
-    needles = defaultdict(list)
-    for query in queries:
-        needles[literal(query)].append(query)
+def matcher(needles):
     prefixes = defaultdict(list)
     for needle in needles:
-        prefixes[needle[:4]].append(needle)
+        prefixes[needle[:8]].append(needle)
     if not prefixes:
-        return {}
-    alternatives = "|".join(re.escape(key) for key in sorted(prefixes, key=lambda x: (-len(x), x)))
-    # Try all overlapping occurrences, including short identifier prefixes.
-    pattern = re.compile(f"(?=({alternatives}))")
+        return lambda _: ()
+    alternatives = "|".join(map(re.escape, sorted({prefix[:4] for prefix in prefixes})))
+    pattern = re.compile(alternatives)
     lengths = sorted({len(prefix) for prefix in prefixes})
 
     @lru_cache(maxsize=256)
     def matched(text):
         found = set()
-        for match in pattern.finditer(text):
+        text = text.casefold()
+        pos = 0
+        while match := pattern.search(text, pos):
             start = match.start()
             for length in lengths:
                 for needle in prefixes.get(text[start:start + length], ()):
                     if text.startswith(needle, start):
                         found.add(needle)
-            if len(found) == len(needles):
-                break
+            pos = start + 1
         return found
 
-    ids = {needle: [] for needle in needles}
+    return matched
+
+
+def literal_targets(conn, queries):
+    phrases = {query: set(part.casefold() for part in (extract_quoted_phrases(query) or [query]))
+               for query in queries}
+    match = matcher(set().union(*phrases.values()))
+    by_phrase = defaultdict(list)
+    for query, parts in phrases.items():
+        by_phrase[min(parts)].append(query)
+    ids = {query: [] for query in phrases}
     for store_id, text in messages(conn):
-        for needle in matched(text):
-            ids[needle].append(store_id)
-    return {query: ids[needle] for needle, aliases in needles.items() for query in aliases}
+        found = match(text)
+        for part in found:
+            for query in by_phrase.get(part, ()):
+                if phrases[query] <= found:
+                    ids[query].append(store_id)
+    return ids
+
+
+def candidate_counts(rows, randomizer):
+    sample = []
+    for i, (_, text) in enumerate(rows(), 1):
+        slot = i - 1 if i <= 4096 else randomizer.randrange(i)
+        if i <= 4096:
+            sample.append(text)
+        elif slot < len(sample):
+            sample[slot] = text
+    retained = set()
+    for text in dict.fromkeys(sample):
+        for choices in candidates(text.casefold()):
+            retained.update(randomizer.sample(sorted(choices), min(16, len(choices))))
+    match = matcher(map(literal, retained))
+    return Counter(needle for _, text in rows() for needle in match(text)), retained
+
+
+def search_key(tokenizer, query, kind):
+    expression = f'"{query}"' if kind == "identifier" else (
+        "" if contains_emoji(query) else build_recall_or_query(query)
+    )
+    raw = expression or query
+    safe = sanitize_fts5_query(raw, allow_operators=bool(expression))
+    if requires_like_fallback(raw, safe):
+        return "like", frozenset(term.translate(_ASCII_CASE_FOLD)
+                                 for term in limit_like_terms(extract_search_terms(sanitize_like_query(raw)))[0])
+    terms = re.findall(r'"[^"]+"|[^\s"]+', safe)
+    tokens = set()
+    for term in terms:
+        if term == "OR":
+            continue
+        tokenizer.execute("DELETE FROM words")
+        tokenizer.execute("INSERT INTO words VALUES (?)", (term,))
+        tokens.add(tuple(t for (t,) in tokenizer.execute("SELECT term FROM terms ORDER BY offset")))
+    return "fts", frozenset(tokens)
 
 
 def draw_queries(conn):
-    real = list(historical(conn))
-    counts = {kind: Counter() for kind in QUOTAS}
-    for _, text in messages(conn):
-        identifiers, phrases = candidates(text)
-        counts["identifier"].update(identifiers)
-        counts["quoted"].update(phrases)
-
     randomizer = random.Random(SEED)
+    counts, retained = candidate_counts(lambda: messages(conn), randomizer)
     pools = defaultdict(list)
-    for kind, counter in counts.items():
-        for query, count in sorted(counter.items()):
-            pools[kind, band_of(count)].append(query)
-    buckets = [(kind, band) for kind in QUOTAS for band in BANDS]
-    for key in buckets:
-        randomizer.shuffle(pools[key])
-    drawn = defaultdict(list)
-    targets = literal_targets(conn, dict(real))
-    while True:
-        picked = {}
-        for kind, band in buckets:
-            pool = pools[kind, band]
-            remaining = QUOTAS[kind] - len(drawn[kind, band])
-            for _ in range(min(remaining, len(pool))):
-                picked[pool.pop()] = kind
-        if not picked:
-            break
-        measured = literal_targets(conn, picked.keys() - targets.keys())
-        for query, kind in picked.items():
-            ids = targets[query] if query in targets else measured[query]
-            band = band_of(len(ids))
-            if band != "0" and len(drawn[kind, band]) < QUOTAS[kind]:
-                drawn[kind, band].append(query)
-                targets[query] = ids
+    for query in sorted(retained):
+        if count := counts[literal(query)]:
+            pools[kind_of(query), band_of(count)].append(query)
+    entries = {}
+    with closing(sqlite3.connect(":memory:")) as tokenizer:
+        tokenizer.execute("CREATE VIRTUAL TABLE words USING fts5(text, tokenize='porter unicode61')")
+        tokenizer.execute("CREATE VIRTUAL TABLE terms USING fts5vocab(words, instance)")
+        for query, kind in historical(conn):
+            key = search_key(tokenizer, query, kind)
+            entries.setdefault(key, ("R", kind, Counter()))[2][query] += 1
+        for (kind, _), pool in pools.items():
+            randomizer.shuffle(pool)
+            remaining = QUOTAS[kind]
+            for query in pool:
+                key = search_key(tokenizer, query, kind)
+                if key not in entries:
+                    entries[key] = ("D", kind, Counter({query: 1}))
+                    remaining -= 1
+                    if not remaining:
+                        break
 
-    entries = [("R", query, kind) for query, kind in real]
-    entries.extend(("D", query, kind) for kind, band in buckets for query in drawn[kind, band])
+    targets = literal_targets(conn, {q for _, _, aliases in entries.values() for q in aliases})
+    key = token_bytes(32)
     public, private = [], []
-    for index, (group, query, kind) in enumerate(entries, 1):
-        ids = targets[query]
-        public.append({"index": index, "set": group, "hash": sha256(query.encode()).hexdigest(),
-                       "kind": kind, "band": band_of(len(ids)), "target_count": len(ids)})
-        private.append({"index": index, "query": query, "targets": ids})
-    return public, private
+    for index, (group, kind, aliases) in enumerate(entries.values(), 1):
+        query = next(iter(aliases))
+        ids = sorted({target for alias in aliases for target in targets[alias]})
+        public.append({"index": index, "set": group, "hash": digest(key, query.encode(), "sha256").hex(),
+                       "kind": kind, "band": band_of(len(ids)), "target_count": len(ids),
+                       "occurrences": sum(aliases.values())})
+        private.append({"index": index, "query": query, "aliases": list(aliases), "targets": ids})
+    return public, private, key.hex()

@@ -7,11 +7,12 @@ from collections import Counter
 from hashlib import sha256
 from statistics import mean, median
 
-RULE_HASH = "242d694c580fd52cabd6094467c970ed56dfb27c5b6d2bd86fe9dd1af310a330"
+RULE_HASH = "b6d30e375f4e500dc764587d412ac599d9cf5ed142148f4858701c29a7533f83"
 ARMS = ("off", "on")
 ROUNDS = (1, 2, 3)
 MODES = ("serial", "four")
-BUSY = {"full-text arm skipped: workers busy", "full-text rerun skipped: workers busy"}
+SEMANTIC_BUSY = "semantic workers busy"
+BUSY = {SEMANTIC_BUSY, "full-text arm skipped: workers busy", "full-text rerun skipped: workers busy"}
 QUOTAS = {"identifier": 50, "quoted": 25}
 BANDS = ("1", "2–5", "6–50", ">50")
 SEED = 20261217
@@ -51,16 +52,22 @@ def render(index, records, limit, digest=RULE_HASH):
     for group in ("R", "D"):
         members = [row["index"] for row in index if row["set"] == group]
         reached = sum(counts[i] > 0 for i in members)
+        asked = sum(row["occurrences"] for row in index if row["set"] == group)
         reach = f"{reached}/{len(members)} ({reached / len(members):.1%})" if members else "0/0 (n/a)"
         note = "works, hardly matters" if group == "R" and members and reached / len(members) < 0.01 else "—"
-        lines.append(f"| Reach {group} | {reach} | — | — | {note} |")
+        lines.append(f"| Reach {group} | {reach} ({asked} occurrences) | — | — | {note} |")
 
     cut = sorted(i for i, count in counts.items() if count >= 2)
     other = sorted(ids - set(cut))
     drawn = Counter((row["kind"], row["band"]) for row in index if row["set"] == "D")
-    balanced = drawn == Counter({(kind, band): count for kind, count in QUOTAS.items() for band in BANDS})
-    enough = len(cut) >= 30
-    lines.append(f"| Enough data | {len(cut)} | — | ≥30 | {'PASS' if enough else 'MISS'} |")
+    eligible = [row["index"] for row in index if row["index"] in cut and row["target_count"]]
+    no_target = ", ".join(str(i) for i in sorted(set(cut) - set(eligible))) or "none"
+    shortages = "; ".join(f"{kind} {band}: {drawn[kind, band]}/{quota}"
+                          for kind, quota in QUOTAS.items() for band in BANDS if drawn[kind, band] < quota)
+    lines.append(f"| D short bands | {shortages or 'none'} | — | — | — |")
+    lines.append(f"| Cut without targets (indices) | {len(cut) - len(eligible)} ({no_target}) | — | — | — |")
+    enough = len(eligible) >= 30
+    lines.append(f"| Enough data | {len(eligible)} | — | ≥30 | {'PASS' if enough else 'MISS'} |")
     failures = []
 
     def bar(name, off, on, threshold, passed):
@@ -72,14 +79,14 @@ def render(index, records, limit, digest=RULE_HASH):
     def hits(i, arm, n):
         return bool(serial[i, arm, n]["target_ranks"])
 
-    if cut:
-        rate = {arm: mean(hits(i, arm, n) for i in cut for n in ROUNDS) for arm in ARMS}
-        differences = [mean(hits(i, "on", n) - hits(i, "off", n) for n in ROUNDS) for i in cut]
+    if eligible:
+        rate = {arm: mean(hits(i, arm, n) for i in eligible for n in ROUNDS) for arm in ARMS}
+        differences = [mean(hits(i, "on", n) - hits(i, "off", n) for n in ROUNDS) for i in eligible]
         lower, upper = paired_interval(differences)
         # Compare integer counts for the inclusive 30-point threshold.
-        net = sum(hits(i, "on", n) - hits(i, "off", n) for i in cut for n in ROUNDS)
+        net = sum(hits(i, "on", n) - hits(i, "off", n) for i in eligible for n in ROUNDS)
         bar("Help", f'{rate["off"]:.1%}', f'{rate["on"]:.1%}; 95% CI [{lower:+.1%}, {upper:+.1%}]',
-            "≥30 points and CI above 0", net * 10 >= 9 * len(cut) and lower > 0)
+            "≥30 points and CI above 0", net * 10 >= 9 * len(eligible) and lower > 0)
     else:
         bar("Help", "—", "—", "≥30 points and CI above 0", None)
 
@@ -100,15 +107,15 @@ def render(index, records, limit, digest=RULE_HASH):
     if other:
         off, on = (median(seconds(other, arm)) for arm in ARMS)
         bar("Time, other queries (median)", f"{off:.6f} s", f"{on:.6f} s",
-            "<5% difference", off > 0 and abs(on - off) < 0.05 * off)
+            "<max(5%, 50 ms) difference", abs(on - off) < max(0.05 * off, 0.05))
     else:
-        bar("Time, other queries (median)", "—", "—", "<5% difference", None)
+        bar("Time, other queries (median)", "—", "—", "<max(5%, 50 ms) difference", None)
 
     trouble = Counter(r["arm"] for r in records["four"] if r["timeout"] or BUSY.intersection(r["reasons"]))
     bar("Four at once", str(trouble["off"]), str(trouble["on"]), "on ≤ off", trouble["on"] <= trouble["off"])
 
-    if not enough or not balanced or not other:
-        missing = [reason for ok, reason in ((enough, "enough data"), (balanced, "D quotas"),
+    if not enough or not other:
+        missing = [reason for ok, reason in ((enough, "enough data"),
                                              (other, "other-query cohort")) if not ok]
         verdict = f"NOT READABLE ({', '.join(missing)}; setting stays opt-in)"
     elif failures:

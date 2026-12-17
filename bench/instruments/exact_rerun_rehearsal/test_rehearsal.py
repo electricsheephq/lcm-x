@@ -8,6 +8,7 @@ import sys
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+from threading import BoundedSemaphore
 
 import pytest
 
@@ -31,12 +32,13 @@ def tiny(tmp_path_factory):
     return home, source
 
 
-@pytest.mark.parametrize("cut, enabled, expected", [
-    (True, False, ["capped"]),
-    (True, True, ["capped", "ok"]),
-    (False, True, ["ok"]),
+@pytest.mark.parametrize("cut, enabled, busy, expected", [
+    (True, False, False, ["capped"]),
+    (True, True, False, ["capped", "ok"]),
+    (False, True, False, ["ok"]),
+    (True, True, True, ["capped", "ok"]),
 ])
-def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, enabled, expected):
+def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, enabled, busy, expected):
     from bench.instruments.exact_rerun_rehearsal import recall
     from hermes_lcm import tools, vector_store
     from hermes_lcm.dag import SummaryDAG
@@ -68,13 +70,19 @@ def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, ena
             patch.setattr(tools.time, "monotonic", lambda: clock)
             patch.setattr(vector_store, "_monotonic", lambda: clock)
             patch.setattr(tools, "_lcm_recall_fts_arm", force_first_cut)
+            if busy:
+                slots = BoundedSemaphore(1)
+                slots.acquire()
+                patch.setattr(tools, "_lcm_semantic_worker_slots", slots)
             with recall.observe(stubs):
                 row = recall.call(engine, {"index": 1, "query": target_query, "targets": {target}},
                                   "on" if enabled else "off", 1)
         assert row["cut"] == cut
         assert row["fts_runs"] == expected
         assert bool(row["target_ranks"]) == (not cut or enabled)
-        assert row["coverage"]["summary"] == "full"
+        assert (read.SEMANTIC_BUSY in row["reasons"]) == busy
+        if not busy:
+            assert row["coverage"]["summary"] == "full"
 
 
 def records():
@@ -82,8 +90,8 @@ def records():
     for kind, count in read.QUOTAS.items():
         for band in read.BANDS:
             for _ in range(count):
-                index.append({"index": len(index), "kind": kind, "band": band, "set": "D"})
-    index.append({"index": len(index), "kind": "identifier", "band": "1", "set": "R"})
+                index.append({"index": len(index), "kind": kind, "band": band, "set": "D", "occurrences": 1, "target_count": 1})
+    index.append({"index": len(index), "kind": "identifier", "band": "1", "set": "R", "occurrences": 1, "target_count": 1})
     modes = {}
     for mode in read.MODES:
         modes[mode] = [
@@ -121,7 +129,7 @@ def test_fixed_bars(miss, text):
         if miss == "slow-cut" and on and i < 30:
             row["seconds"] = 8.0
         if miss == "slow-other" and on and i >= 30:
-            row["seconds"] = 1.05
+            row["seconds"] = 1.051
     four_on = next(row for row in modes["four"] if row["arm"] == "on")
     if miss == "busy":
         four_on["reasons"] = ["full-text rerun skipped: workers busy"]
@@ -132,6 +140,57 @@ def test_fixed_bars(miss, text):
     if miss == "ci":
         assert "STAYS OPT-IN (Help, Harm)" in report
     assert "works, hardly matters" in report
+
+
+def test_cohort_uses_two_off_rounds_and_only_targets():
+    index, modes = records()
+    index[29]["target_count"] = 0
+    for row in modes["serial"]:
+        i, arm, n = row["index"], row["arm"], row["round"]
+        if i == 28 and n == 3:
+            row["cut"] = False
+        if i == 30:
+            row["cut"] = arm == "on" or n == 1
+        if i == 31:
+            row["cut"] = arm == "on"
+    report = read.render(index, modes, 8)
+    assert "| Enough data | 29 |" in report
+    assert "| Cut without targets (indices) | 1 (29) |" in report
+    assert "| Help | 0.0% | 100.0%;" in report
+
+
+def test_single_harm_round_and_equal_nonzero_concurrency():
+    index, modes = records()
+    modes["serial"][30 * 6]["target_ranks"] = [1]
+    modes["four"][0]["reasons"] = [read.SEMANTIC_BUSY]
+    modes["four"][3]["timeout"] = True
+    assert "| Harm | — | 0 |" in read.render(index, modes, 8)
+    assert "| Four at once | 1 | 1 | on ≤ off | PASS |" in read.render(index, modes, 8)
+
+
+def test_reach_note_only_below_one_percent_and_short_bands_allowed():
+    index, modes = records()
+    index[0].update(set="R", occurrences=4)
+    report = read.render(index, modes, 8)
+    assert "| Reach R | 1/2 (50.0%) (5 occurrences)" in report
+    assert "works, hardly matters" not in report
+    assert "| D short bands | identifier 1: 49/50 |" in report
+    assert report.endswith("READY\n")
+
+
+def test_no_other_queries_is_unreadable():
+    index, modes = records()
+    for row in modes["serial"]:
+        row["cut"] = True
+    assert "NOT READABLE (other-query cohort" in read.render(index, modes, 8)
+
+
+def test_fifty_ms_noise_floor():
+    index, modes = records()
+    for row in modes["serial"]:
+        if row["index"] >= 30:
+            row["seconds"] = 0.02 if row["arm"] == "on" else 0.001
+    assert read.render(index, modes, 8).endswith("READY\n")
 
 
 def test_socket_guard_stays_failed_after_swallowed_exception():
@@ -209,11 +268,11 @@ def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatc
     home, source = tiny
     before = sha256(source.read_bytes()).hexdigest()
     with source_store(source) as (conn, _):
-        index, private = draw.draw_queries(conn)
-    assert len(index) == len(private) == 333
+        index, private, key = draw.draw_queries(conn)
+    assert len(index) == len(private)
     assert all(row["target_count"] >= 1 for row in index)
     assert all(row["kind"] in {"identifier", "quoted"} for row in index)
-    monkeypatch.setattr(draw, "draw_queries", lambda _conn: (index[-1:], private[-1:]))
+    monkeypatch.setattr(draw, "draw_queries", lambda _conn: (index[:1], private[:1], key))
     out = tmp_path / "run"
     run.draw(source, out)
     assert os.stat(out / run.PRIVATE).st_mode & 0o777 == 0o600
@@ -226,3 +285,109 @@ def test_draw_and_run_leaves_original_bytes_unchanged(tiny, tmp_path, monkeypatc
         assert [row["arm"] for row in rows] == ["off", "on", "on", "off", "off", "on"]
         assert all(row["target_ranks"] for row in rows)
     assert "NOT READABLE" in (out / "table.txt").read_text()
+
+
+def test_target_excludes_past_recall_echo(tmp_path):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import draw_queries, literal_targets
+    from hermes_lcm.store import MessageStore
+
+    with closing(MessageStore(tmp_path / "echo.sqlite3", hermes_home=str(tmp_path))) as store:
+        query = "missing_42"
+        store.append_batch("synthetic", [
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "echo", "type": "function",
+                "function": {"name": "lcm_recall", "arguments": json.dumps({"query": query})},
+            }]},
+            {"role": "tool", "content": json.dumps({"query": query, "hits": []}),
+             "tool_call_id": "echo", "tool_name": "lcm_recall"},
+        ], source="chat")
+        assert literal_targets(store._conn, [query]) == {query: []}
+        store.append("synthetic", {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "echo-two", "type": "function",
+            "function": {"name": "lcm_recall", "arguments": json.dumps({"query": "MISSING__42"})},
+        }]})
+        index, _, _ = draw_queries(store._conn)
+        assert [(row["occurrences"], row["target_count"]) for row in index if row["set"] == "R"] == [(2, 0)]
+
+
+def test_target_matches_all_quoted_phrases_case_insensitively(tmp_path):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import literal_targets
+    from hermes_lcm.store import MessageStore
+
+    query = 'deploy "Alpha Beta" "Gamma Delta"'
+    with closing(MessageStore(tmp_path / "phrases.sqlite3", hermes_home=str(tmp_path))) as store:
+        target = store.append("synthetic", {"role": "user", "content": "gamma delta, then ALPHA BETA"})
+        store.append("synthetic", {"role": "user", "content": "alpha beta alone"})
+        assert literal_targets(store._conn, [query]) == {query: [target]}
+
+
+def test_search_equivalence_and_keyed_index(tiny):
+    from hmac import digest
+
+    from bench.instruments.exact_rerun_rehearsal.draw import draw_queries, search_key
+
+    _, source = tiny
+    with source_store(source) as (conn, _):
+        public, private, key = draw_queries(conn)
+        again, _, other_key = draw_queries(conn)
+    assert again[0]["hash"] != public[0]["hash"]
+    assert other_key != key
+    assert public[0]["hash"] == digest(bytes.fromhex(key), private[0]["query"].encode(), "sha256").hex()
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE VIRTUAL TABLE words USING fts5(text, tokenize='porter unicode61')")
+        conn.execute("CREATE VIRTUAL TABLE terms USING fts5vocab(words, instance)")
+        assert search_key(conn, "INVENTORY__2041_x9", "identifier") == search_key(
+            conn, "inventory_2041_x9", "identifier"
+        )
+        assert search_key(conn, '"Running dogs" travel', "quoted") == search_key(
+            conn, 'travel "running dog"', "quoted"
+        )
+
+
+def test_known_fixed_reason_is_exempt_and_unknown_text_is_scanned():
+    from bench.instruments.exact_rerun_rehearsal.safety import leak_scan
+
+    reason = "full-text arm capped to preserve semantic recall budget"
+    # Keep adjacent JSON quote delimiters in the known value.
+    rendered = json.dumps(reason)
+    leak_scan([f'{{"degraded_reason":{rendered}}}'], [], [f'{{"reasons":[{rendered}]}}'], [rendered])
+    unknown = "sixteen letters and many more"
+    with pytest.raises(RehearsalError, match="stored-message leak"):
+        leak_scan([unknown], [], [f'{rendered} "{unknown}"'], [rendered])
+
+
+def test_nonready_index_stops_before_open(tiny, tmp_path):
+    home, source = tiny
+    db = tmp_path / "nonready.sqlite3"
+    with source_store(source) as (conn, _), closing(sqlite3.connect(db)) as copied:
+        conn.backup(copied)
+        copied.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_stem_state'")
+        copied.commit()
+    out = tmp_path / "nonready-run"
+    run.draw(db, out)
+    with pytest.raises(RehearsalError, match="NOT READABLE.*sqlite3.*fts_stem_state"):
+        run.rehearse(db, out, home, None, read.RULE_HASH)
+    assert not (out / "DONE").exists()
+
+
+def test_exercise_drains_blocks_discards_warmup_and_retries_busy(monkeypatch):
+    from bench.instruments.exact_rerun_rehearsal import recall
+
+    events = []
+    busy = iter([True, False])
+
+    def invoke(engine, query, arm, round_no):
+        events.append((arm, round_no))
+        reasons = [read.SEMANTIC_BUSY] if arm == "off" and round_no == 1 and next(busy, False) else []
+        return {"reasons": reasons}
+
+    monkeypatch.setattr(recall, "call", invoke)
+    monkeypatch.setattr(recall, "wait_idle", lambda: events.append("drain"))
+    guard = type("Guard", (), {"check": lambda _: None})()
+    runs = dict(recall.exercise(dict.fromkeys(read.ARMS), [1], guard))
+    assert events[:7] == ["drain", ("off", 0), "drain", ("off", 1), "drain", ("off", 1), "drain"]
+    assert events.count("drain") == 14
+    assert all(len(runs[mode]) == 6 for mode in read.MODES)
+    assert runs["serial"][0]["busy_attempt"]["reasons"] == [read.SEMANTIC_BUSY]

@@ -9,6 +9,7 @@ import sys
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from hashlib import file_digest
+from itertools import groupby
 from pathlib import Path
 from threading import Event
 
@@ -99,29 +100,44 @@ def private_file(path):
     return os.fdopen(descriptor, "w", encoding="utf-8")
 
 
-def leak_check(conn, queries, outputs):
-    """Scan all proposed public files before writing or printing any of them."""
+def leak_check(conn, queries, outputs, fixed=()):
+    leak_scan((content for (content,) in conn.execute(
+        "SELECT content FROM messages WHERE content IS NOT NULL"
+    )), queries, outputs, fixed)
+
+
+def leak_scan(messages, queries, outputs, fixed=()):
+    """Index public windows, then scan stored messages once."""
     windows = set()
+    fixed_words = re.compile("|".join(map(re.escape, sorted(set(fixed), key=lambda word: (-len(word), word)))))
     for output in outputs:
         for query in queries:
-            # Check both literal text and its JSON encoding, including quotes.
             escaped = (json.dumps(query, ensure_ascii=ascii_only)[1:-1] for ascii_only in (True, False))
             if query in output or any(value in output for value in escaped):
                 raise RehearsalError("output failed query leak check")
-        windows.update(output[start:start + 20] for start in range(len(output) - 19))
-
-    # Group windows by their first four characters. Most message positions are
-    # ruled out with one regex scan, and the synthetic fixture repeats rows.
+        exempt = (i for hit in fixed_words.finditer(output) for i in range(hit.start(), hit.end() - 19))
+        skip = next(exempt, -1)
+        for start in range(len(output) - 19):
+            if start == skip:
+                skip = next(exempt, -1)
+            else:
+                windows.add(output[start:start + 20])
     if not windows:
         return
-    prefixes = "|".join(map(re.escape, sorted({window[:4] for window in windows})))
-    # Lookahead is required since two candidate prefixes can overlap.
-    pattern = re.compile(f"(?=(?:{prefixes}))")
+    prefixes = sorted({window[:4] for window in windows})
+    pattern = re.compile("|".join(re.escape(first) + "(?:" + "|".join(re.escape(p[1:]) for p in group) + ")"
+                                  for first, group in groupby(prefixes, key=lambda prefix: prefix[0])))
 
-    @lru_cache(maxsize=256)
+    @lru_cache(maxsize=32)
     def leaks(text):
-        return any(text[match.start():match.start() + 20] in windows for match in pattern.finditer(text))
+        pos = 0
+        while match := pattern.search(text, pos):
+            start = match.start()
+            if text[start:start + 20] in windows:
+                return True
+            pos = start + 1
+        return False
 
-    for (content,) in conn.execute("SELECT content FROM messages WHERE content IS NOT NULL"):
+    for content in messages:
         if isinstance(content, str) and leaks(content):
             raise RehearsalError("output failed stored-message leak check")

@@ -17,7 +17,7 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.ingest_policy import embedding_privacy_revision, embedding_provider_requires_privacy
 from hermes_lcm.vector_store import VectorStore
 
-from .read import ARMS, BUSY, MODES, ROUNDS
+from .read import ARMS, BUSY, MODES, ROUNDS, SEMANTIC_BUSY
 from .safety import RehearsalError
 
 COVERAGE = {"ok", "full", "full_approx", "bounded", "none", "disabled"}
@@ -152,10 +152,13 @@ def call(engine, query, arm, round_no):
     timing = timings[0]
     if not set(timing.fts_runs) <= CODES:
         raise RehearsalError("host emitted an unknown full-text timing code")
-    if timing.fts_capped and not payload.get("timeout") and not {"summary", "chunk"}.intersection(timing.arms):
+    reasons = payload.get("degraded_reason", "").split("; ")
+    busy = any(reason.endswith(" worker capacity is exhausted") for reason in reasons)
+    if timing.fts_capped and not (busy or payload.get("timeout") or {"summary", "chunk"}.intersection(timing.arms)):
         raise RehearsalError("offline stub failed to supply semantic hits for a capped recall")
     hits = payload["hits"]
-    reasons = payload.get("degraded_reason", "").split("; ")
+    if busy:
+        reasons.append(SEMANTIC_BUSY)
     return {
         "index": query["index"], "arm": arm, "round": round_no, "seconds": seconds,
         "cut": timing.fts_capped, "fts_runs": timing.fts_runs,
@@ -168,17 +171,33 @@ def call(engine, query, arm, round_no):
     }
 
 
+def wait_idle():
+    for slots in (tools._lcm_full_text_worker_slots, tools._lcm_semantic_worker_slots):
+        with slots._cond:
+            slots._cond.wait_for(lambda: slots._value == slots._initial_value)
+
+
 def exercise(engines, queries, guard):
+    wait_idle()
+    for query in queries:
+        call(engines["off"], query, "off", 0)
+        guard.check()
     with ThreadPoolExecutor(max_workers=4) as pool:
         for mode in MODES:
             records = []
             for round_no in ROUNDS:
                 arms = ARMS if round_no % 2 else ARMS[::-1]
                 for arm in arms:
+                    wait_idle()
                     engine = engines[arm]
                     if mode == "serial":
                         for query in queries:
-                            records.append(call(engine, query, arm, round_no))
+                            row = call(engine, query, arm, round_no)
+                            if SEMANTIC_BUSY in row["reasons"]:
+                                guard.check()
+                                wait_idle()
+                                row = dict(call(engine, query, arm, round_no), busy_attempt=row)
+                            records.append(row)
                             guard.check()
                     else:
                         # Submit each four-call group together. Both engines
