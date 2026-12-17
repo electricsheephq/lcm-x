@@ -5,7 +5,7 @@ import os
 import random
 import re
 import stat
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,11 +18,13 @@ from hermes_lcm.externalize import (
     is_generated_payload_ref_name,
     load_externalized_payload,
 )
+from hermes_lcm.ingest_persisted import _expected_persisted_output_chars
 from hermes_lcm.ingest_protection import (
     _is_hermes_persisted_output_marker,
     _is_unrecoverable_tool_truncation_marker,
 )
 from hermes_lcm.message_analysis import _tool_call_id
+from hermes_lcm.message_content import _extract_text_part_value
 from hermes_lcm.reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER
 from hermes_lcm.sidecar_ingest import sidecar_session_id
 from hermes_lcm.store import hidden_copy_clause
@@ -38,12 +40,15 @@ STUBS = {
     "[Externalized tool output:": "tool stub",
     "[GC'd externalized tool output:": "GC stub",
     "[Externalized payload:": "payload stub",
+    "[GC'd externalized payload:": "GC payload stub",
     "[Externalized LCM ingest payload:": "ingest stub",
 }
+EMBEDDED_STUB = re.compile(r"(?:" + "|".join(map(re.escape, STUBS)) + r").*?;\s*ref=[^;\]\s]+\]")
 FORMS = ("in full", "old tool stub", *STUBS.values(), "plain stub", "host note")
 STATUSES = ("inline", "present", "missing", "mismatched")
 REASONS = ("selected", "sample cap", "session cap", "structured", "small", "missing",
-           "mismatched", "no file", "hidden copy", "helper", "LCM tool", "unmatched call")
+           "mismatched", "no file", "hidden copy", "helper", "LCM tool", "unmatched call", "no summary",
+           "partial stub")
 COLUMNS = "m.store_id, m.session_id, m.conversation_id, m.source, m.role, m.content, m.tool_call_id, m.tool_calls, m.tool_name"
 
 
@@ -54,9 +59,14 @@ def decoded(text):
         return None
 
 
-def may_be_structured(text):
+def structured_parts(text):
     value = decoded(text) if text.lstrip().startswith("[") else None
-    return isinstance(value, list) and all(isinstance(item, dict) and "type" in item for item in value)
+    if isinstance(value, list) and all(isinstance(item, dict) and "type" in item for item in value):
+        return value
+
+
+def may_be_structured(text):
+    return structured_parts(text) is not None
 
 
 def form_of(text):
@@ -72,6 +82,24 @@ def form_of(text):
             or _is_unrecoverable_tool_truncation_marker(text)):
         return "host note"
     return "in full"
+
+
+def result_form(text):
+    parts = structured_parts(text)
+    pieces = [text] if parts is None else [
+        _extract_text_part_value(part.get("text")) or _extract_text_part_value(part.get("content")) or ""
+        for part in parts
+    ]
+    for piece in pieces:
+        form = form_of(piece)
+        if form in {"host note", "plain stub"}:
+            return form, piece, parts is not None, False
+        if match := EMBEDDED_STUB.search(piece):
+            stub = match.group()
+            return form_of(stub), stub, parts is not None, piece.strip() != stub
+        if form != "in full":
+            return form, piece, parts is not None, False
+    return "in full", text, parts is not None, False
 
 
 def safe_ref(ref):
@@ -119,42 +147,67 @@ def load_saved(directory, ref):
 def sizes(text, form):
     if form == "in full":
         return len(text), len(text.encode("utf-8"))
+    if form == "host note":
+        if match := re.search(r"\[Truncated:\s*tool response was (\d[\d,]{0,23}) chars\.", text, re.IGNORECASE):
+            return int(match[1].replace(",", "")), None
+        return _expected_persisted_output_chars(text), None
     match = re.search(r"; chars=(\d{1,15});(?: bytes=(\d{1,15});)?", text)
     return tuple(int(x) if x else None for x in match.groups()) if match else (None, None)
 
 
 def inspect_result(row, directory):
     text = row["content"] or ""
-    form = form_of(text)
-    chars, byte_count = sizes(text, form)
+    form, stub, structured, partial = result_form(text)
+    chars, byte_count = sizes(stub, form)
     ref, payload = None, None
-    status, structured = "inline", form == "in full" and may_be_structured(text)
+    status = "inline"
     if form in (*STUBS.values(), "old tool stub"):
-        ref = extract_externalized_ref(text)
+        ref = extract_externalized_ref(stub)
         if form == "ingest stub":
-            ref = text.rpartition("; ref=")[2].removesuffix("]")
+            ref = stub.strip().rpartition("; ref=")[2].removesuffix("]")
         status, payload = load_saved(directory, ref)
         if payload and isinstance(full := payload["content"], str):
             actual = len(full), len(full.encode("utf-8"))
             expected = (payload["content_chars"], payload["content_bytes"])
-            owner = payload["session_id"], payload["tool_call_id"]
-            wanted = row["session_id"], row["tool_call_id"] or ""
-            kind = {"ingest stub": "ingest_payload", "payload stub": payload["kind"]}.get(form, "tool_result")
+            same_call = payload["tool_call_id"] == (row["tool_call_id"] or "")
+            kind = payload["kind"]
+            if form == "ingest stub":
+                valid_kind = kind == "ingest_payload"
+                same_call = not payload["tool_call_id"]
+            elif form in {"payload stub", "GC payload stub"}:
+                valid_kind = kind != "tool_result"
+            else:
+                valid_kind = kind == "tool_result"
             role = payload["role"]
-            if (owner != wanted or (role != "tool" and not (kind == "ingest_payload" and not role))
-                    or payload["kind"] != kind or actual != expected
+            if (payload["session_id"] != row["session_id"] or not same_call
+                    or (role != "tool" and not (kind == "ingest_payload" and not role))
+                    or not valid_kind or actual != expected
                     or any(hint is not None and hint != value for hint, value in zip((chars, byte_count), actual))):
                 status = "mismatched"
             else:
                 chars, byte_count = actual
-                structured = payload.get("structured") is True or may_be_structured(full)
+                structured = structured or payload.get("structured") is True or may_be_structured(full)
         elif payload:
             status = "mismatched"
-    return form, chars, byte_count, ref, status, structured, payload if status == "present" else None
+    return form, chars, byte_count, ref, status, structured, payload if status == "present" and not partial else None
 
 
 def table_exists(conn, name):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+
+
+def result_leaves(conn, wanted):
+    """Index the first-level leaves for the requested result IDs in one pass."""
+    leaves = defaultdict(list)
+    if wanted and table_exists(conn, "summary_nodes"):
+        # Rollover can move a summary to another session while retaining the
+        # exact store IDs of its original message sources.
+        nodes = conn.execute("""SELECT node_id, source_ids FROM summary_nodes
+            WHERE depth=0 AND source_type='messages' ORDER BY node_id""")
+        for node, sources in nodes:
+            for result in wanted.intersection(decoded(sources) or ()):
+                leaves[result].append(node)
+    return leaves
 
 
 def matching_rows(rows):
@@ -215,8 +268,11 @@ def scan(conn, directory, *, draw=False):
         WHERE role='tool' OR (role='assistant' AND tool_calls IS NOT NULL)
         ORDER BY session_id, store_id""", args)
     totals, catalog, refs, opened = Counter(), [], set(), set()
+    long_results = set()
     for row, (_, function, _) in matching_rows(rows):
         form, chars, byte_count, ref, status, structured, payload = inspect_result(row, directory)
+        if chars is not None and chars > MIN_CHARS:
+            long_results.add(row["store_id"])
         totals[form, status, structured] += 1
         if safe_ref(ref):
             refs.add(ref)
@@ -242,6 +298,8 @@ def scan(conn, directory, *, draw=False):
             reason = "no file"
         elif structured:
             reason = "structured"
+        elif not payload:
+            reason = "partial stub"
         elif chars <= MIN_CHARS:
             reason = "small"
         elif not name:
@@ -250,14 +308,23 @@ def scan(conn, directory, *, draw=False):
             reason = "selected"
         catalog.append({"id": row["store_id"], "session": row["session_id"], "chars": chars, "bytes": byte_count,
                         "reason": reason})
-    return catalog, totals, len(refs & opened)
+    covered = result_leaves(conn, long_results)
+    if draw:
+        for row in catalog:
+            if row["reason"] == "selected" and row["id"] not in covered:
+                row["reason"] = "no summary"
+    uncovered = len(long_results) - len(covered)
+    return catalog, totals, len(refs & opened), uncovered
 
 
 class Cases:
     def __init__(self, conn, ids, directory):
         self.conn, self.directory = conn, directory
         self.results = {}
-        self.summaries = {}
+        self.summaries = None
+        self.last_result = {}
+        visible, self.visible_args = hidden_copy_clause(conn)
+        self.visible = visible or "1"
         wanted = {row["store_id"]: row for row in conn.execute(
             f"SELECT {COLUMNS} FROM messages m WHERE store_id IN (SELECT value FROM json_each(?))",
             (json.dumps(ids),),
@@ -267,8 +334,10 @@ class Cases:
         sessions = {row["session_id"] for row in wanted.values()}
         for session in sessions:
             rows = conn.execute(f"""SELECT {COLUMNS} FROM messages m
-                WHERE session_id=? ORDER BY store_id""", (session,))
+                WHERE session_id=? AND ({self.visible}) ORDER BY store_id""", (session, *self.visible_args))
             for row, call in matching_rows(rows):
+                if call[0] in self.last_result or (row["store_id"] in wanted and call[0] is not None):
+                    self.last_result[call[0]] = row["store_id"]
                 if row["store_id"] in wanted:
                     self.results[row["store_id"]] = (row, call)
 
@@ -281,27 +350,23 @@ class Cases:
 
     def evidence(self, row, call_id):
         session, convo, result_id = row["session_id"], row["conversation_id"], row["store_id"]
-        if session not in self.summaries:
-            self.summaries[session] = {}
-            if table_exists(self.conn, "summary_nodes"):
-                relevant = {call[0] for r, call in self.results.values() if r["session_id"] == session}
-                nodes = self.conn.execute("""SELECT node_id, source_ids FROM summary_nodes
-                    WHERE session_id=? AND source_type='messages' ORDER BY node_id""", (session,))
-                for node_id, sources in nodes:
-                    for key in relevant.intersection(decoded(sources) or ()):
-                        self.summaries[session].setdefault(key, node_id)
-        node_id = self.summaries[session].get(call_id)
-        summary = self.conn.execute("SELECT summary FROM summary_nodes WHERE node_id=?", (node_id,)).fetchone()[0] if node_id else None
+        if self.summaries is None:
+            self.summaries = result_leaves(self.conn, set(self.results))
+        summaries = ()
+        if nodes := self.summaries.get(result_id):
+            summaries = tuple(text for (text,) in self.conn.execute("""SELECT summary FROM summary_nodes
+                WHERE node_id IN (SELECT value FROM json_each(?)) ORDER BY node_id""", (json.dumps(nodes),)))
         after = self.conn.execute(f"""SELECT {COLUMNS} FROM messages m
-            WHERE session_id=? AND conversation_id IS ? AND store_id>? ORDER BY store_id""",
-                                  (session, convo, result_id))
+            WHERE session_id=? AND conversation_id IS ? AND store_id>?
+                AND ({self.visible}) ORDER BY store_id""",
+                                  (session, convo, self.last_result.get(call_id, result_id), *self.visible_args))
         words = []
         for later in after:
-            if later["role"] != "assistant":
+            if later["role"] in {"tool", "user"}:
                 break
-            if content := self.full_text(later):
+            if later["role"] == "assistant" and (content := self.full_text(later)).strip():
                 words.append(content)
-        return summary, "\n".join(words)
+        return summaries, "\n".join(words)
 
     def full_text(self, row):
         text = row["content"] or ""
@@ -327,7 +392,7 @@ class Cases:
                 if not pending:
                     break
                 text = normalized(self.full_text(previous))
-                for key in [key for key, (_, passage) in pending.items() if passage in text]:
+                for key in [key for key, (_, pattern) in pending.items() if pattern.search(text)]:
                     found.add(key)
                     del pending[key]
         return found

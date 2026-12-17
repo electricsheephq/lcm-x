@@ -23,12 +23,25 @@ run=(python -m bench.instruments.long_results.run)
 "${run[@]}" read --out "$out"
 ```
 
+The inventory counts long results without a first-level summary. The draw
+selects only results that such a summary covers. Claude Code forks count as
+helpers and are left out of the draw.
+
 A person familiar with the work marks the decisive passage. In `view`, use
-`:find WORD` for context around matching lines, `:all` for the whole result,
-and `:no-fact`, `:unknown` or `:stop` as prompted. Rerun `view` to resume.
-The hour limits starts of new cases. Rerun `check --judge` to resume judging
-the unresolved summary and agent text. Plain `check` computes the literal
-matches and shows the number of manual judgments pending.
+`:find WORDS` to see the total and the first 20 matches, including matches
+across line breaks. Use `:all` for the whole result. Paste 8–200 characters
+that occur at most three times as whole words. End the passage with an empty
+line and confirm the text shown. Use `:correct` to amend the last mark,
+`:no-fact` or `:unknown` to skip, and `:stop` to pause. Rerun `view` to resume.
+The hour limits starts of new cases.
+
+Run `check --judge` in a terminal to judge unresolved text. Any first-level
+summary covering the result can hold the fact. Agent text starts after the
+last result of the same answer and stops at the next answer's result or a
+person's message. Plain `check` computes literal matches and counts pending
+judgments. Rerun it after a correction. The reading needs at least 40 marked
+facts. Token costs are estimates based on excerpt length at four characters
+per token.
 
 Use a private local terminal without logging or screen sharing. Terminals show
 the original text. The database backup and answer log are private mode 600.

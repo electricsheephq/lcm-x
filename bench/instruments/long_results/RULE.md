@@ -30,3 +30,13 @@ All shares with their 95% interval (Wilson). Cases without a summary yet are cou
 
 **What follows:** "often lost" and a better excerpt: I propose that excerpt for the summary writer's input, with its cost in tokens. Everything else: the numbers are reported and nothing is proposed. This test says nothing about the text of the stub; that has 512 characters and would need its own.
 With fewer than 40 cases with a fact: NOT READABLE.
+
+## Amendment 1 (2026-12-17, 22:55 UTC, after the script's review, before any run on a store copy)
+
+The review showed that the reading could come out for a wrong reason. No limit and no number of the reading changes.
+
+1. **Only results that a stored summary covers are drawn.** A result that no summary covers yet is still whole in the prompt or waits for one; it says nothing about what survives. How many long results are not covered is reported by the inventory. If a draw finds fewer than 40, the test is NOT READABLE.
+2. **B, the agent's own words,** begin after the last result of the same answer of the agent and end before the next result of another answer or the next message of a person. An answer can call several tools at once, and the agent can speak only when all results are there.
+3. **The passage must point to one fact.** It has at least 8 characters, and it stands at most three times in the full result; otherwise the script asks for a longer one ("7 failed", not "7"). In a text it counts only as whole words.
+4. **A passage can have several lines.** The person ends it with an empty line, sees it again and confirms it. The last case can be corrected.
+5. **S is every stored first-level summary that covers the result itself,** not only its call. One that holds the fact is enough.

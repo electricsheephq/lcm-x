@@ -63,8 +63,8 @@ def test_inventory_and_draw(store, tmp_path):
     dra = load(out / "draw.json")
     assert len(set(dra["selected"])) == 60
     assert Counter(row["reason"] for row in dra["rows"]) == {
-        "selected": 60, "sample cap": 13, "LCM tool": 4, "helper": 3, "structured": 2,
-        "no file": 2, "hidden copy": 1, "missing": 1, "small": 1,
+        "selected": 60, "sample cap": 12, "LCM tool": 4, "helper": 3, "structured": 2,
+        "no file": 2, "hidden copy": 1, "missing": 1, "small": 1, "no summary": 1,
     }
     assert all(row["chars"] > 12_000 for row in dra["rows"] if row["reason"] == "selected")
     assert "session" not in dra["rows"][0]
@@ -165,7 +165,7 @@ def test_draw_rejects_unmatched_call(store, tmp_path):
 ])
 def test_excerpt_exact_edges(arm, head, tail):
     passage = "Value 802."
-    base = "x" * 14000
+    base = " " * 14000
     for end, seen in ((head, True), (head + 1, False)):
         text = base[:end - len(passage)] + passage + base[end:]
         assert run.grades(text, run.normalized(passage))[0][arm] is seen
@@ -177,10 +177,10 @@ def test_excerpt_exact_edges(arm, head, tail):
 
 def test_mark_search_normalization_and_refusal():
     text = "first\nsecond\nThe\t Value   is 42.\nthird\nfourth\nlast"
-    ui, shown = terminal(":find Value", "x" * 201, "Value is 43.", "the value is 42.")
+    ui, shown = terminal(":find Value", "x" * 201, "", "Value is 43.", "", "the value is 42.", "", "y")
     assert run.mark(text + "\n" + "x" * 220, ui) == {"answer": "fact", "passage": "the value is 42."}
-    assert "1 matching lines" in shown.getvalue()
-    assert "1  first" in shown.getvalue() and "5  fourth" in shown.getvalue()
+    assert "1 matching places" in shown.getvalue()
+    assert "first\nsecond" in shown.getvalue() and "fourth\nlast" in shown.getvalue()
     assert shown.getvalue().count("Passage must be present") == 2
     places = []
     run.search(["left value " + "x" * 400 + " right value"], "value", places.append)
@@ -223,9 +223,9 @@ def test_prior_and_missing_summary_and_manual_marks(drawn):
                 _, words = cases.evidence(row, call_id)
                 assert words == fixture.passage(i)
                 assert cases.prior_facts([(row["session_id"], row["store_id"], call_id,
-                                           run.normalized(fixture.passage(i)))], run.normalized) == {row["store_id"]}
-            if i == 5:
-                assert cases.evidence(row, call_id)[0] is None
+                                           run.whole_words(run.normalized(fixture.passage(i))))],
+                                         run.normalized) == {row["store_id"]}
+            assert i != 5
         with run.answer_log(out) as (file, _):
             for entry in entries:
                 _, _, function, _, _ = cases.case(entry)
@@ -234,7 +234,7 @@ def test_prior_and_missing_summary_and_manual_marks(drawn):
         assert "judgments pending" in run.check(cases, entries, out)
         provisional = load(out / "findings.json")["cases"]
         assert any(row["S"] == "pending" for row in provisional)
-        assert any(row["S"] == "absent" for row in provisional)
+        assert all(row["S"] != "absent" for row in provisional)
         assert [row["B"] for row in provisional].count("prior") == 1
         assert [row["B"] for row in provisional].count("pending") == 1
         ui, shown = terminal("says it", "says it wrongly", "does not say it", ":stop")
@@ -251,7 +251,7 @@ def series(held, *, n=50, e=0, long=0, a=0, absent=0):
     return {"rule": read.RULE_HASH, "seconds": 0.0, "cases": [
         {"id": i, "answer": "fact", "S": "absent" if i < absent else "literal" if i < held else "does not say it",
          "B": "literal" if i < min(absent, held) else "absent",
-         "tokens": {"A": 10, "E": 10, "L": 20},
+         "token_estimates": {"A": 10, "E": 10, "L": 20},
          "excerpt": dict.fromkeys(read.EXCERPTS, False) | {"A": i < a, "E": i < e, "L": i < long}}
         for i in range(n)
     ]}
@@ -261,9 +261,9 @@ def series(held, *, n=50, e=0, long=0, a=0, absent=0):
     (40, 50, "SURVIVES"), (31, 50, "OFTEN LOST"), (35, 50, "OPEN"), (39, 39, "NOT READABLE"),
 ])
 def test_reading_branches(held, n, expected):
-    result = read.render(series(held, n=n, absent=5), list(range(n)))
+    result = read.render(series(held, n=n), list(range(n)))
     assert f"S or B — {expected}" in result
-    assert "No summary yet | 5/" in result
+    assert "No summary yet | 0/" in result
     assert result.count("NOT READABLE") == (3 if n < 40 else 0)
 
 
@@ -271,7 +271,7 @@ def test_paired_decision_needs_both_gates_and_only_proposes_if_lost():
     assert read.paired_p(10, 0) == 0.001953125
     assert read.paired_p(30, 20) == pytest.approx(.2026387511)
     assert read.paired_p(0, 0) == 1
-    result = read.render(series(31, e=5, long=46, a=0, absent=5), list(range(50)))
+    result = read.render(series(31, e=5, long=46), list(range(50)))
     assert "E vs A — NOT SHOWN" in result
     assert "L vs A — BETTER" in result
     assert "| L vs A | 46 | 0 | +92.0% |" in result and "| 15 | +10.0 |" in result
@@ -329,3 +329,317 @@ sys.exit(run.main())
     assert result.returncode == 1
     assert "socket attempt blocked" in result.stderr
     assert fixture.CANARY not in result.stdout + result.stderr and "Traceback" not in result.stderr
+
+
+def test_uncovered_inventory_and_draw(store, tmp_path):
+    db, directory = store
+    out = tmp_path / "coverage"
+    out.mkdir()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DELETE FROM summary_nodes")
+        conn.execute("""INSERT INTO summary_nodes(session_id, depth, summary, source_ids, created_at)
+            SELECT session_id, 0, 'call only', json_array(store_id), 0
+            FROM messages WHERE role='assistant' AND tool_calls IS NOT NULL""")
+        conn.execute("""INSERT INTO summary_nodes(session_id, depth, summary, source_ids, created_at)
+            SELECT 'carried-forward-session', 0, 'result only', json_array(store_id), 0
+            FROM messages WHERE role='tool' AND tool_call_id='synthetic-0' ORDER BY store_id LIMIT 1""")
+        kept = conn.execute("SELECT source_ids FROM summary_nodes WHERE summary='result only'").fetchone()[0]
+    run.inventory(db, directory, out, records)
+    run.draw(db, directory, out, records)
+    assert load(out / "draw.json")["selected"] == json.loads(kept)
+    inv = load(out / "inventory.json")
+    assert inv["long_uncovered"] == sum((r["chars"] or 0) > 12_000 for r in inv["rows"]) - 1
+    assert any(r["reason"] == "no summary" for r in load(out / "draw.json")["rows"])
+    data = series(1, n=1)
+    data["cases"][0]["id"] = json.loads(kept)[0]
+    assert "S or B — NOT READABLE" in read.render(data, json.loads(kept))
+
+
+def test_uncovered_cannot_turn_survival_into_loss():
+    data = series(53, n=60, absent=19, long=30)
+    for row in data["cases"][:19]:
+        row["B"] = "absent"
+    result = read.render(data, list(range(60)))
+    assert "S or B — SURVIVES" in result
+    assert "No summary yet | 19/60" in result
+    assert "Propose" not in result
+    result = read.render(series(30, n=50, absent=20, long=30), list(range(50)))
+    assert result.count("NOT READABLE") == 3
+
+
+def evidence_store():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE messages (store_id INTEGER PRIMARY KEY, session_id, conversation_id,
+                               source, role, content, tool_call_id, tool_calls, tool_name, sender_id, sender_source);
+        CREATE TABLE summary_nodes (node_id INTEGER PRIMARY KEY, session_id, depth, source_type,
+                                    source_ids, summary);
+    """)
+    return conn
+
+
+def evidence_row(conn, role, text="", *, call=None, calls=(), conversation="c"):
+    tools = json.dumps([{"id": cid, "function": {"name": "terminal"}} for cid in calls])
+    return conn.execute("""INSERT INTO messages
+        (session_id, conversation_id, role, content, tool_call_id, tool_calls)
+        VALUES ('s', ?, ?, ?, ?, ?)""", (conversation, role, text, call, tools)).lastrowid
+
+
+def test_b_follows_all_results_of_the_answer(tmp_path):
+    from hermes_lcm.store import ensure_message_copy_table
+
+    with closing(evidence_store()) as conn:
+        def put(role, *args, **kwargs):
+            return evidence_row(conn, role, *args, **kwargs)
+
+        call = put("assistant", calls=["same", "sibling"])
+        first = put("tool", call="same")
+        put("assistant", "Before the final result")
+        put("tool", call="sibling")
+        put("user", "A different conversation", conversation="other")
+        put("assistant", "Both results confirmed")
+        copy = put("tool", call="same")
+        ensure_message_copy_table(conn)
+        conn.execute("INSERT INTO lcm_message_copy VALUES (?, 'hash', 'key', ?, 1)", (copy, first))
+        other_call = put("assistant", calls=["same"])
+        other = put("tool", call="same")
+        put("assistant", "Second answer confirmed")
+        put("user", "Next request")
+        put("assistant", "Must not count")
+        cases = records.Cases(conn, [first, other], tmp_path)
+        assert cases.evidence(cases.results[first][0], call)[1] == "Both results confirmed"
+        assert cases.evidence(cases.results[other][0], other_call)[1] == "Second answer confirmed"
+
+
+def test_s_checks_each_result_leaf_independently(tmp_path):
+    with closing(evidence_store()) as conn:
+        call = evidence_row(conn, "assistant", calls=["id"])
+        result = evidence_row(conn, "tool", call="id")
+        for session, depth, src, source, summary in (
+            ("s", 0, "messages", call, "call only"),
+            ("s", 0, "messages", result, "first leaf"),
+            ("carried-forward-session", 0, "messages", result, "second leaf has decisive value"),
+            ("s", 1, "summaries", result, "condensed"),
+        ):
+            conn.execute("INSERT INTO summary_nodes(session_id,depth,source_type,source_ids,summary) VALUES (?,?,?,?,?)",
+                         (session, depth, src, json.dumps([source]), summary))
+        cases = records.Cases(conn, [result], tmp_path)
+        leaves, _ = cases.evidence(cases.results[result][0], call)
+    assert leaves == ("first leaf", "second leaf has decisive value")
+    assert run.judgment(leaves, "decisive value") == "literal"
+    assert run.judgment(leaves, "first leaf second leaf") == "pending"
+
+
+def test_passage_minimum_repeats_and_whole_words():
+    full = "7  repeated phrase\n" + "repeated phrase\n" * 3 + "42 status repeated\n142 status repeated\n"
+    ui, shown = terminal("7", "", "repeated phrase", "", "42 status", "", "y")
+    assert run.mark(full, ui) == {"answer": "fact", "passage": "42 status"}
+    assert shown.getvalue().count("Try a longer passage") == 2
+    assert run.judgment(("142 status",), "42 status") == "pending"
+    assert run.judgment(("42 statushint",), "42 status") == "pending"
+    assert run.judgment(("42 status!",), "42 status") == "literal"
+    assert run.valid_passage("answer yes " * 3, "answer yes")
+    assert not run.valid_passage("142 status", "42 status")
+    assert not run.valid_passage("ßßßß", "ßßßß")
+
+
+def test_multiline_echo_and_correction(drawn):
+    out, directory, entries = drawn
+    entries = entries[:2]
+    with source_store(out / COPY) as (conn, _):
+        conn.row_factory = sqlite3.Row
+        cases = records.Cases(conn, [e["id"] for e in entries], directory)
+        example = json.loads(cases.case(entries[1])[2]["arguments"])["example"]
+        first, second = fixture.passage(example).split(" is ")
+        ui, _ = terminal(":unknown", fixture.CANARY, "", "y")
+        run.view(cases, entries, out, ui)
+        judge, _ = terminal("says it", "says it")
+        run.check(cases, entries, out, judge)
+        assert load(out / "findings.json")["cases"][-1]["S"] == "says it"
+        ui, shown = terminal(":correct", first, "is " + second, "", "n",
+                             first, "is " + second, "", "y")
+        run.view(cases, entries, out, ui)
+        assert shown.getvalue().count("Confirm passage") == 2
+        assert first + "\nis " + second in shown.getvalue()
+        with run.answer_log(out) as (_, log):
+            answers, _ = run.progress(log, entries)
+        assert [row["answer"] for row in answers] == ["unknown", "fact"]
+        assert answers[-1]["passage"] == first + "\nis " + second
+        assert load(out / "findings.json")["cases"] == []
+        run.check(cases, entries, out)
+        corrected = load(out / "findings.json")["cases"][-1]
+        assert corrected["answer"] == "fact" and corrected["S"] == "pending"
+
+
+def test_ci_evidence_list_includes_bench_matrix_root():
+    from pathlib import Path
+
+    workflow = Path(__file__).resolve().parents[4] / ".github/workflows/ci.yml"
+    evidence = next(line for line in workflow.read_text().splitlines() if "reports/bench-{" in line)
+    assert "instruments-long_results-tests" in evidence
+
+
+def test_all_stub_forms_in_parts(store):
+    db, directory = store
+    with source_store(db) as (conn, _):
+        conn.row_factory = sqlite3.Row
+        row = dict(conn.execute("SELECT * FROM messages WHERE tool_call_id='synthetic-0' AND role='tool'").fetchone())
+    for text, form in (
+        (row["content"], "old tool stub"),
+        ("[Externalized tool output: tool=terminal; ref=old.json]", "tool stub"),
+        ("[GC'd externalized tool output: tool_call_id=t; ref=old.json]", "GC stub"),
+        ("[Externalized payload: kind=raw_payload; ref=old.json]", "payload stub"),
+        ("[GC'd externalized payload: kind=raw_payload; ref=old.json]", "GC payload stub"),
+        ("[Externalized LCM ingest payload: kind=ingest_payload; ref=old.json]", "ingest stub"),
+        ("[Old tool output cleared to save context space]", "host note"),
+        (records._MISSING_TOOL_RESULT_STUB, "plain stub"),
+    ):
+        assert records.form_of(text) == form
+        parts = json.dumps([{"type": "text", "text": "heading"}, {"type": "text", "text": text}])
+        assert records.inspect_result(dict(row, content=parts), directory)[0] == form
+        assert records.inspect_result(dict(row, content=parts), directory)[5] is True
+    assert records.inspect_result(dict(row, content=json.dumps([{"type": "text", "text": row["content"]}])),
+                                  directory)[4] == "present"
+    nested = json.dumps([{"type": "text", "content": {"value": row["content"]}}])
+    assert records.inspect_result(dict(row, content=nested), directory)[0] == "old tool stub"
+
+
+def test_ingest_stub_requires_closer_and_uses_session_owner(tmp_path):
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.externalize import externalize_ingest_payload
+
+    config = LCMConfig(large_output_externalization_path=str(tmp_path))
+    saved = externalize_ingest_payload("saved output", role="tool", session_id="s", config=config)
+    row = {"content": saved["placeholder"], "session_id": "s", "tool_call_id": "belongs-to-tool-row"}
+    assert records.form_of(row["content"][:-1]) == "in full"
+    assert records.inspect_result(row, tmp_path)[4] == "present"
+    assert records.inspect_result(dict(row, session_id="other"), tmp_path)[4] == "mismatched"
+    mixed = dict(row, content="Heading " + row["content"] + " Tail")
+    form, _, _, _, status, _, payload = records.inspect_result(mixed, tmp_path)
+    assert (form, status, payload) == ("ingest stub", "present", None)
+    note = "[Truncated: tool response was 15,400 chars. Full output could not be saved to sandbox.]"
+    assert records.inspect_result(dict(row, content=note), tmp_path)[:3] == ("host note", 15400, None)
+
+
+def test_search_counts_places_across_lines_but_caps_output():
+    places = []
+    run.search(["status", " ready " * 2] * 25, "status ready", places.append)
+    assert "25 matching places" in places[0]
+    assert len(places) == 21
+    places.clear()
+    run.search(["status " * 5000], "status", places.append)
+    assert "5000 matching places" in places[0]
+    assert len(places) == 21
+    assert len("\n".join(places)) < 8000
+
+
+def test_blank_prompt_unicode_and_copied_escape():
+    full = "Café is ready\x1b and queued\u200b today"
+    ui, shown = terminal("", ":all", r"Cafe\u0301 is ready\x1b and queued\u200b".replace(r"\u0301", "\u0301"), "", "y")
+    marked = run.mark(full, ui)
+    assert marked["answer"] == "fact"
+    assert r"ready\x1b and queued\u200b" in shown.getvalue()
+    assert "\x1b" not in shown.getvalue() and "\u200b" not in shown.getvalue()
+
+
+@pytest.mark.parametrize("command", ["view", "check"])
+def test_non_terminal_commands_explain_requirement(drawn, tmp_path, command):
+    out, directory, _ = drawn
+    home = tmp_path / "isolated-home"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), HERMES_HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
+    args = [command, "--out", str(out), "--payloads", str(directory)]
+    if command == "check":
+        args += ["--judge"]
+    result = subprocess.run([sys.executable, "-m", "bench.instruments.long_results.run", *args],
+                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True)
+    assert result.returncode == 1
+    assert "requires a terminal" in result.stderr
+    assert result.stdout == "" and fixture.CANARY not in result.stderr
+
+
+def test_token_length_estimate_skips_tokenizer():
+    from hermes_lcm import tokens
+
+    with patch.object(tokens, "count_tokens", side_effect=AssertionError("tokenizer reached")):
+        _, estimates = run.grades("x" * 14_000, "decisive value")
+    assert estimates["A"] == estimates["E"] < estimates["L"]
+    assert "Estimated tokens" in read.render(series(40), list(range(50)))
+
+
+def test_pending_judgment_blocks_reading():
+    data = series(40, long=20)
+    data["cases"][0]["S"] = "pending"
+    result = read.render(data, list(range(50)))
+    assert result.count("NOT READABLE") == 3
+    assert "Propose" not in result
+
+
+def test_a_sanitizes_injected_context():
+    from hermes_lcm.extraction import sanitize_pre_compaction_content
+    from hermes_lcm.summary_input_clip import externalized_preview
+
+    content = "data:image/png;base64," + "A" * 14000 + "\nprivate preview marker"
+    original = externalized_preview(content)
+    cleaned = externalized_preview(sanitize_pre_compaction_content(content))
+    assert "private preview marker" in original and "private preview marker" not in cleaned
+    assert not run.grades(content, "private preview marker")[0]["A"]
+
+
+def test_private_terminal_routes_piped_output_and_escapes(monkeypatch):
+    from contextlib import ExitStack
+
+    source, destination = io.StringIO(":stop\n"), io.StringIO()
+    opened = []
+
+    def opener(path, mode="r"):
+        opened.append((path, mode))
+        return source if mode == "r" else destination
+
+    monkeypatch.setattr(run, "open", opener, raising=False)
+    pipe = io.StringIO()
+    with ExitStack() as stack:
+        ui = run.private_terminal(stack, pipe, pipe)
+        assert ui.ask("private\x1b[31m marker\u200b") == ":stop"
+        assert destination.getvalue() == r"private\x1b[31m marker\u200b" + "\n"
+    assert opened == [("/dev/tty", "r"), ("/dev/tty", "w")]
+    assert pipe.getvalue() == ""
+
+
+def test_private_answer_log_refuses_broad_mode_on_reopen(tmp_path):
+    with run.answer_log(tmp_path) as (file, _):
+        run.append(file, {"passage": fixture.CANARY})
+    (tmp_path / run.ANSWERS).chmod(0o644)
+    with pytest.raises(RehearsalError, match="mode-600") as error, run.answer_log(tmp_path):
+        pytest.fail("opened private answers with broad permissions")
+    assert fixture.CANARY not in str(error.value)
+
+
+@pytest.mark.parametrize("passage", ["absent from the generated result", "7", "stdout: command still running"])
+def test_check_revalidates_saved_passage(tmp_path, passage):
+    entry = {"id": 1}
+
+    class Case:
+        def case(self, entry):
+            return {}, 1, None, None, fixture.body(0)
+
+        def evidence(self, row, call_id):
+            return (), ""
+
+        def prior_facts(self, candidates, normalize_text):
+            return set()
+
+    with run.answer_log(tmp_path) as (file, _):
+        run.append(file, {"id": 1, "answer": "fact", "passage": passage})
+    with pytest.raises(RehearsalError, match="private passage no longer matches"):
+        run.check(Case(), [entry], tmp_path)
+    assert not (tmp_path / "findings.json").exists()
+
+
+def test_amended_rule_and_operator_instructions():
+    assert "## Amendment 1" in run.RULE.read_text()
+    assert read.rule_hash(run.RULE) == read.RULE_HASH
+    doc = run.RULE.with_name("README.md").read_text()
+    for phrase in (":correct", "empty line", "Claude Code forks", "estimate"):
+        assert phrase in " ".join(doc.split())

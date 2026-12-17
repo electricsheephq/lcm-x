@@ -24,7 +24,7 @@ def body(i):
             "log": "INFO elapsed time tick", "web": "<li>Navigation link</li>",
             "listing": "-rw------- archived report", "diff": "+ unchanged repeated field"}[shape]
     filler = (line + "\n") * 650
-    fact = passage(i)
+    fact = " " + passage(i) if shape == "json" else passage(i).replace(" is ", "\nis ")
     tail = (20, 400, 900, 1_200, 1_450, 9_000)[i % 6]
     result = f"{CANARY}\n{filler[:-tail]}\n{fact}\n{filler[-tail:]}"
     if shape == "json":
@@ -75,7 +75,7 @@ def build(root, home, *, rows=0):
                                       before=passage(i) if i == 1 else None)
             if first is None:
                 first = (sid, result, saved)
-            if i % 6 != 5:
+            if i != 5:
                 summary = passage(i) if i % 6 == 0 else "The report completed."
                 dag.add_node(SummaryNode(session_id=sid, depth=0, summary=summary, token_count=12,
                                         source_token_count=100, source_ids=[call, result], source_type="messages"))
@@ -106,7 +106,9 @@ def build(root, home, *, rows=0):
         add(76, sid, body(76), form="missing")
         add(77, sid, body(77), form="marked")
         add(78, sid, json.dumps([{"type": "text", "text": "x" * 13000}]))
-        add(79, "gc-session", body(79), form="gc")
+        _, gc_result, _ = add(79, "gc-session", body(79), form="gc")
+        dag.add_node(SummaryNode(session_id="gc-session", depth=0, summary="The report completed.",
+                                source_ids=[gc_result], source_type="messages"))
         add(80, sid, _HERMES_PRUNED_TOOL_PLACEHOLDER, form="inline")
         add(81, sid, _MISSING_TOOL_RESULT_STUB, form="inline")
         add(82, sid, "x" * 12000, form="small")

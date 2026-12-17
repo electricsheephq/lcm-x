@@ -11,8 +11,10 @@ import stat
 import sys
 import time
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from unicodedata import normalize
 
 from bench.instruments.exact_rerun_rehearsal.read import keyed_hash, load_public, number, validate
 from bench.instruments.exact_rerun_rehearsal.run import isolated_home
@@ -64,15 +66,17 @@ def inventory(source, directory, out, records):
     start = time.monotonic()
     with source_store(source) as (conn, _):
         conn.row_factory = sqlite3.Row
-        rows, totals, opened = records.scan(conn, directory)
+        rows, totals, opened, uncovered = records.scan(conn, directory)
     forms = [{"form": form, "file": status, "structured": structured, "count": n}
              for (form, status, structured), n in sorted(totals.items())]
     schema = {**SIZES, "form": records.FORMS, "file": records.STATUSES, "structured": bool}
-    data = {"rows": rows, "counts": forms, "opened": opened, "seconds": time.monotonic() - start}
+    data = {"rows": rows, "counts": forms, "opened": opened, "long_uncovered": uncovered,
+            "seconds": time.monotonic() - start}
     emit(out, "inventory.json", data, {"rows": [schema],
          "counts": [{"form": records.FORMS, "file": records.STATUSES, "structured": bool, "count": int}],
-         "opened": int, "seconds": number})
-    return f"{len(rows)} tool results, {opened} opened by exact reference, {data['seconds']:.3f} s"
+         "opened": int, "long_uncovered": int, "seconds": number})
+    return (f"{len(rows)} tool results, {opened} opened by exact reference, "
+            f"{uncovered} long results without a summary, {data['seconds']:.3f} s")
 
 
 def draw(source, directory, out, records):
@@ -81,7 +85,7 @@ def draw(source, directory, out, records):
     with source_store(source) as (conn, file):
         conn.row_factory = sqlite3.Row
         digest = source_digest(file)
-        rows, _, _ = records.scan(conn, directory, draw=True)
+        rows, _, _, _ = records.scan(conn, directory, draw=True)
     selected = records.sample(rows)
     backup(source, out / COPY, digest)
     for row in rows:
@@ -91,8 +95,27 @@ def draw(source, directory, out, records):
     return f"{len(selected)} selected from {len(rows)} tool results"
 
 
+def display_text(text):
+    return "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in text)
+
+
 def normalized(text):
-    return " ".join(text.casefold().split())
+    return " ".join(normalize("NFC", display_text(text).casefold()).split())
+
+
+def whole_words(passage):
+    left = r"(?<!\w)" if re.match(r"\w", passage[0]) else ""
+    right = r"(?!\w)" if re.match(r"\w", passage[-1]) else ""
+    # A passage can recur at overlapping word positions.
+    return re.compile(f"(?={left}{re.escape(passage)}{right})")
+
+
+def valid_passage(full, answer):
+    if len(" ".join(normalize("NFC", answer).split())) < 8 or len(answer) > 200:
+        return False
+    passage = normalized(answer)
+    hits = whole_words(passage).finditer(normalized(full))
+    return 1 <= sum(1 for _ in islice(hits, 4)) <= 3
 
 
 @contextmanager
@@ -121,43 +144,50 @@ class Terminal:
         self.source, self.destination = source, destination
 
     def show(self, text):
-        safe = "".join(c if c.isprintable() or c in "\n\t" else ascii(c)[1:-1] for c in text)
-        print(safe, file=self.destination, flush=True)
+        print(display_text(text), file=self.destination, flush=True)
 
     def ask(self, prompt):
         self.show(prompt)
-        return self.source.readline().rstrip("\r\n") or ":stop"
+        line = self.source.readline()
+        return line.rstrip("\r\n") if line else None
 
 
 def private_terminal(stack, source, destination):
     if source.isatty() and destination.isatty() and os.ttyname(source.fileno()) == os.ttyname(destination.fileno()):
         return Terminal(source, destination)
-    return Terminal(stack.enter_context(open("/dev/tty")), stack.enter_context(open("/dev/tty", "w")))
+    try:
+        return Terminal(stack.enter_context(open("/dev/tty")), stack.enter_context(open("/dev/tty", "w")))
+    except OSError:
+        raise RehearsalError("this command requires a terminal") from None
 
 
 def search(lines, needle, show):
-    pattern = re.compile(re.escape(needle), re.IGNORECASE)
-    matches = {i: [match.start() for match in pattern.finditer(line)]
-               for i, line in enumerate(lines) if pattern.search(line)}
-    nearby = sorted({i for hit in matches for i in range(max(0, hit - 2), min(len(lines), hit + 3))})
-    show(f"{len(matches)} matching lines")
-    for i in nearby:
-        line = lines[i]
-        if len(line) <= 320:
-            show(f"{i + 1}  {line}")
-        else:
-            for offset in matches.get(i, [0]):
-                start = max(0, offset - 120)
-                show(f"{i + 1}:{offset + 1}  {line[start:start + 320]}")
+    text = normalize("NFC", display_text("\n".join(lines)))
+    pattern = re.compile(r"\s+".join(map(re.escape, normalize("NFC", needle).split())), re.IGNORECASE)
+    matches, total = [], 0
+    for total, match in enumerate(pattern.finditer(text), 1):
+        if total <= 20:
+            matches.append(match.start())
+    show(f"{total} matching places" + ("; showing first 20" if total > 20 else ""))
+    for offset in matches:
+        line = text.count("\n", 0, offset) + 1
+        column = offset - text.rfind("\n", 0, offset)
+        show(f"{line}:{column}  {text[max(0, offset - 120):offset + 200]}")
 
 
-def mark(full, terminal):
-    lines = full.splitlines()
+def mark(full, terminal, *, can_correct=False):
+    lines = full.split("\n")
     terminal.show("\n".join(line[-320:] for line in lines[-6:]))
     while True:
-        answer = terminal.ask("Shortest decisive passage (≤200 chars), :find WORD, :all, :no-fact, :unknown, or :stop")
-        if answer == ":stop":
+        correction = ", :correct" if can_correct else ""
+        answer = terminal.ask("Decisive passage (8–200 chars, end with an empty line), "
+                              f":find WORD, :all, :no-fact, :unknown{correction}, or :stop")
+        if answer in (None, ":stop"):
             return None
+        if not answer.strip():
+            continue
+        if answer == ":correct" and can_correct:
+            return {"correct": True}
         if answer == ":no-fact":
             return {"answer": "no fact"}
         if answer == ":unknown":
@@ -166,16 +196,42 @@ def mark(full, terminal):
             terminal.show(full)
         elif answer.startswith(":find ") and answer[6:].strip():
             search(lines, answer[6:].strip(), terminal.show)
-        elif len(answer) <= 200 and normalized(answer) and normalized(answer) in normalized(full):
-            return {"answer": "fact", "passage": answer}
         else:
-            terminal.show("Passage must be present in the full result and at most 200 characters.")
+            if answer in {":find", ":correct"}:
+                continue
+            while True:
+                line = terminal.ask("")
+                if line in (None, ":stop"):
+                    return None
+                if not line:
+                    break
+                answer = (answer + "\n" + line)[:201]
+            if not valid_passage(full, answer):
+                terminal.show("Passage must be present as whole words, with 8–200 characters and "
+                              "at most three matches. Try a longer passage if it is short or repeated.")
+                continue
+            terminal.show(f"Confirm passage\n{answer}")
+            confirmation = terminal.ask("Keep this passage? [y/N], or :stop")
+            if confirmation in (None, ":stop"):
+                return None
+            if confirmation.strip().lower() in {"y", "yes"}:
+                return {"answer": "fact", "passage": answer}
 
 
 def progress(log, entries):
-    answers = [row for row in log if "answer" in row]
-    if [row["id"] for row in answers] != [entry["id"] for entry in entries[:len(answers)]]:
-        raise RehearsalError("private answers do not match the draw")
+    answers = []
+    for row in log:
+        if "answer" not in row:
+            continue
+        if row.get("correction"):
+            if not answers or row["id"] != answers[-1]["id"]:
+                raise RehearsalError("private correction does not match the last marked case")
+            answers[-1] = {**row, "seconds": answers[-1].get("seconds", 0) + row.get("seconds", 0)}
+        else:
+            index = len(answers)
+            if index >= len(entries) or row["id"] != entries[index]["id"]:
+                raise RehearsalError("private answers do not match the draw")
+            answers.append(row)
     spent = sum(row.get("seconds", 0) for row in log)
     return answers, spent
 
@@ -183,26 +239,56 @@ def progress(log, entries):
 def view(cases, entries, out, terminal, clock=time.monotonic):
     with answer_log(out) as (file, log):
         done, spent = progress(log, entries)
-        for index, entry in enumerate(entries[len(done):], len(done) + 1):
-            if spent >= HOUR:
-                break
+        correcting = False
+        findings_exist = (out / "findings.json").exists()
+        while True:
+            index = len(done) if correcting else len(done) + 1
+            if not correcting and (index > len(entries) or spent >= HOUR):
+                if not done:
+                    break
+                choice = terminal.ask(":correct for the last marked case, or :stop")
+                if choice in (None, ":stop"):
+                    break
+                correcting = choice == ":correct"
+                continue
+            entry = entries[index - 1]
             started = clock()
             _, _, function, request, full = cases.case(entry)
             terminal.show(f"Case {index}/{len(entries)} — {entry['chars']} chars, {entry['bytes']} bytes; used {spent:.1f} s")
             terminal.show(f"Request\n{request or '(no stored request)'}")
             terminal.show(f"Call\n{json.dumps(function, ensure_ascii=False)}\nResult tail")
+            if correcting:
+                last = done[-1]
+                terminal.show(f"Current mark: {last.get('passage', last['answer'])}")
             answer = None
             try:
-                answer = mark(full, terminal)
+                answer = mark(full, terminal, can_correct=bool(done) and not correcting)
             finally:
                 elapsed = max(0, clock() - started)
-                append(file, {**(answer or {}), "id": entry["id"], "seconds": elapsed})
+                record = {"id": entry["id"], "seconds": elapsed}
+                if answer and "answer" in answer:
+                    if findings_exist:
+                        emit(out, "findings.json", {"rule": read.RULE_HASH, "seconds": spent, "cases": []},
+                             read.FINDINGS)
+                        findings_exist = False
+                    record.update(answer)
+                    if correcting:
+                        record["correction"] = True
+                append(file, record)
                 spent += elapsed
             if answer is None:
                 break
-            done.append({"seconds": elapsed})
-            if index <= 5:
-                mean = sum(row["seconds"] for row in done) / index
+            if answer.get("correct"):
+                correcting = True
+                continue
+            if correcting:
+                record["seconds"] += done[-1].get("seconds", 0)
+                done[-1] = record
+                correcting = False
+            else:
+                done.append(record)
+            if not record.get("correction") and index <= 5:
+                mean = sum(row.get("seconds", 0) for row in done) / index
                 terminal.show(f"Case {index} took {elapsed:.1f} s; forecast {mean * len(entries):.1f} s for {len(entries)} cases")
         terminal.show(f"{len(done)}/{len(entries)} marked; used {spent:.1f} s" + ("; hour reached" if spent >= HOUR else ""))
 
@@ -210,7 +296,6 @@ def view(cases, entries, out, terminal, clock=time.monotonic):
 def grades(full, passage):
     from hermes_lcm.extraction import sanitize_pre_compaction_content
     from hermes_lcm.summary_input_clip import externalized_preview
-    from hermes_lcm.tokens import count_tokens
 
     text = sanitize_pre_compaction_content(full)
     excerpts = dict(zip(read.EXCERPTS, (
@@ -221,20 +306,28 @@ def grades(full, passage):
         f"\n[preview: {text[:800]} … {text[-3200:]}]",
         text[:12_000],
     )))
-    tokens = {arm: count_tokens(excerpts[arm]) for arm in ("A", "E", "L")}
-    return {arm: passage in normalized(text) for arm, text in excerpts.items()}, tokens
+    estimates = {arm: (len(excerpts[arm]) + 3) // 4 for arm in ("A", "E", "L")}
+    pattern = whole_words(passage)
+    return {arm: bool(pattern.search(normalized(text))) for arm, text in excerpts.items()}, estimates
 
 
-def judgment(text, passage):
-    if not text:
+def judgment(texts, passage):
+    if not texts:
         return "absent"
-    return "literal" if passage in normalized(text) else "pending"
+    pattern = whole_words(passage)
+    return "literal" if any(pattern.search(normalized(text)) for text in texts) else "pending"
 
 
 def check(cases, entries, out, terminal=None):
     with answer_log(out) as (file, log):
         answers, spent = progress(log, entries)
-        saved = {(row["id"], row["arm"]): row["mark"] for row in log if "arm" in row}
+        saved = {}
+        for row in log:
+            if "arm" in row:
+                saved[row["id"], row["arm"]] = row["mark"]
+            if row.get("correction"):
+                for arm in ("S", "B"):
+                    saved.pop((row["id"], arm), None)
         findings, review, prior_candidates = [], [], []
         for entry, answer in zip(entries, answers):
             identifier = entry["id"]
@@ -243,15 +336,16 @@ def check(cases, entries, out, terminal=None):
             if answer["answer"] != "fact":
                 continue
             row, call_id, _, _, full = cases.case(entry)
-            passage = normalized(answer["passage"])
-            if not passage or len(answer["passage"]) > 200 or passage not in normalized(full):
+            if not valid_passage(full, answer["passage"]):
                 raise RehearsalError("private passage no longer matches the full result")
+            passage = normalized(answer["passage"])
             s, b = cases.evidence(row, call_id)
             excerpt, tokens = grades(full, passage)
-            finding.update(excerpt=excerpt, tokens=tokens, S=judgment(s, passage), B=judgment(b, passage))
+            finding.update(excerpt=excerpt, token_estimates=tokens, S=judgment(s, passage),
+                           B=judgment((b,) if b else (), passage))
             if b and call_id:
-                prior_candidates.append((row["session_id"], identifier, call_id, passage))
-            for arm, text in (("S", s), ("B", b)):
+                prior_candidates.append((row["session_id"], identifier, call_id, whole_words(passage)))
+            for arm, text in (("S", "\n\n--- Next covering summary ---\n\n".join(s)), ("B", b)):
                 if finding[arm] != "pending":
                     continue
                 old = saved.get((identifier, arm))
@@ -269,9 +363,9 @@ def check(cases, entries, out, terminal=None):
             for finding, arm, text, passage in review:
                 terminal.show(f"Case {finding['id']} — {arm}\nMarked passage: {passage}\n{text}")
                 mark_value = terminal.ask("says it | says it wrongly | does not say it | :stop")
-                while mark_value != ":stop" and mark_value not in JUDGMENTS:
+                while mark_value not in (None, ":stop") and mark_value not in JUDGMENTS:
                     mark_value = terminal.ask("Choose one of the three judgments, or :stop")
-                if mark_value == ":stop":
+                if mark_value in (None, ":stop"):
                     break
                 append(file, {"id": finding["id"], "arm": arm, "mark": mark_value})
                 finding[arm] = mark_value
@@ -307,6 +401,9 @@ def main():
             load_cells()
             from . import records
 
+            terminal = None
+            if args.command == "view" or (args.command == "check" and args.judge):
+                terminal = private_terminal(stack, standard_input, standard_output)
             out = args.out
             directory = None if args.command == "read" else args.payloads.resolve(strict=True)
             if directory is not None:
@@ -328,9 +425,6 @@ def main():
                     conn, _ = stack.enter_context(source_store(out / COPY))
                     conn.row_factory = sqlite3.Row
                     cases = records.Cases(conn, ids, directory)
-                    terminal = None
-                    if args.command == "view" or args.judge:
-                        terminal = private_terminal(stack, standard_input, standard_output)
                     report = view(cases, entries, out, terminal) if args.command == "view" else check(cases, entries, out, terminal)
             guard.check()
         if report:

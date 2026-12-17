@@ -7,7 +7,7 @@ from math import comb, sqrt
 from bench.instruments.exact_rerun_rehearsal.read import keyed_hash, load_public, number
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-RULE_HASH = "c7a14a6763b7f6e077562e6fd98f5989fb167b5e10856f97403d162bb63f94d3"
+RULE_HASH = "8f89e308d2d5071d26a266eb4cf65e7f39a091ceda7d3b24130955488f68bd63"
 EXCERPTS = ("A", "E", "L", "450+450", "800+3200", "12000 head")
 MARKS = ("literal", "says it", "says it wrongly", "does not say it", "absent", "prior", "pending")
 FACT_MARKS = ("fact", "no fact", "unknown")
@@ -16,7 +16,7 @@ FINDINGS = {
     "rule": keyed_hash, "seconds": number,
     "cases": [{"id": int, "answer": FACT_MARKS, "S?": MARKS, "B?": MARKS,
                "excerpt?": {arm: bool for arm in EXCERPTS},
-               "tokens?": {arm: int for arm in ("A", "E", "L")}}],
+               "token_estimates?": {arm: int for arm in ("A", "E", "L")}}],
 }
 
 
@@ -56,7 +56,7 @@ def render(data, ids):
     cases = data["cases"]
     if ([row["id"] for row in cases] != ids[:len(cases)]
             or data["rule"] != RULE_HASH
-            or any((row["answer"] == "fact") != ({"S", "B", "excerpt", "tokens"} <= row.keys())
+            or any((row["answer"] == "fact") != ({"S", "B", "excerpt", "token_estimates"} <= row.keys())
                    for row in cases)):
         raise RehearsalError("findings do not match the draw or rule")
     facts = [row for row in cases if row["answer"] == "fact"]
@@ -64,7 +64,7 @@ def render(data, ids):
     counts = Counter(row["answer"] for row in cases)
     covered = [row for row in facts if row["S"] != "absent"]
     uncovered = [row for row in facts if row["S"] == "absent"]
-    retained = sum(map(survives, facts))
+    retained = sum(map(survives, covered))
     lines = [f"Rule SHA-256 {RULE_HASH}", f"Marking time {data['seconds']:.1f} s", "",
              "| Reading | Count / total (share, 95% Wilson) |",
              "|---|---|"]
@@ -72,15 +72,14 @@ def render(data, ids):
               "No fact": (counts["no fact"], answered), "Cannot say": (counts["unknown"], answered),
               "No summary yet": (len(uncovered), n),
               "S (summary exists)": (sum(row["S"] in HELD for row in covered), len(covered)),
-              "B": (sum(row["B"] in HELD for row in facts), n), "S or B": (retained, n),
-              "S or B (summary exists)": (sum(map(survives, covered)), len(covered)),
+              "B": (sum(row["B"] in HELD for row in covered), len(covered)), "S or B": (retained, len(covered)),
               "B (no summary yet)": (sum(map(survives, uncovered)), len(uncovered))}
     shares.update({arm: (sum(row["excerpt"][arm] for row in facts), n) for arm in EXCERPTS})
     lines.extend(f"| {label} | {share(*values)} |" for label, values in shares.items())
-    readable = n >= 40 and all("pending" not in (row["S"], row["B"]) for row in facts)
-    lower, upper = wilson(retained, n) if n else (0, 1)
+    readable = len(covered) >= 40 and all("pending" not in (row["S"], row["B"]) for row in facts)
+    lower, upper = wilson(retained, len(covered)) if covered else (0, 1)
     survival = "SURVIVES" if lower >= .65 else "OFTEN LOST" if upper <= .75 else "OPEN"
-    lines += ["", "| Comparison | Wins | Losses | Gain | Exact p | Gains outside S/B | Mean added tokens |",
+    lines += ["", "| Comparison | Wins | Losses | Gain | Exact p | Gains outside S/B | Estimated tokens added (mean) |",
               "|---|---:|---:|---:|---:|---:|---:|"]
     verdicts, proposals = [], []
     for arm in ("E", "L"):
@@ -89,13 +88,13 @@ def render(data, ids):
         wins = len(gains)
         p = paired_p(wins, losses)
         delta = (wins - losses) / n if n else 0
-        cost = sum(row["tokens"][arm] - row["tokens"]["A"] for row in facts) / n if n else 0
+        cost = sum(row["token_estimates"][arm] - row["token_estimates"]["A"] for row in facts) / n if n else 0
         lines.append(f"| {arm} vs A | {wins} | {losses} | {delta:+.1%} | {p:.4g} | "
                      f"{sum(not survives(row) for row in gains)} | {cost:+.1f} |")
         better = 10 * (wins - losses) >= n and p < .025
         verdicts.append(f"{arm} vs A — " + (("BETTER" if better else "NOT SHOWN") if readable else "NOT READABLE"))
         if readable and survival == "OFTEN LOST" and better:
-            proposals.append(f"Propose {arm} for summary input ({cost:+.1f} mean excerpt tokens vs A).")
+            proposals.append(f"Propose {arm} for summary input ({cost:+.1f} estimated mean excerpt tokens vs A).")
     return "\n".join([*lines, "", f"S or B — {survival if readable else 'NOT READABLE'}",
                       *verdicts, *proposals, ""])
 
