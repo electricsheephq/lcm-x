@@ -107,7 +107,7 @@ BOOLEAN_POLICIES = {
 RAW_READERS = {
     # _engine_took_slot reads the scalar HERMES_HOME path for inactive records.
     "__init__.py": {"_session_context_value", "register", "_engine_took_slot"},
-    "cloud_restore.py": {"_safe_path"},  # Scalar HERMES_HOME restore destination guard.
+    "cloud_restore.py": {"_hermes_home"},  # Scalar HERMES_HOME restore destination guard.
     "command.py": {"_env_float", "_embedding_backfill_batch_size", "_preset_suggest_text"},
     "config.py": {
         "_parse_int_env", "_parse_float_env", "_parse_bool_env", "_parse_str_env",
@@ -148,7 +148,7 @@ def test_boolean_policy_inventory():
                      and ast.unparse(node.func) in ("os.environ.get", "os.getenv", "lcm_env_get")]
             if reads:
                 raw_readers.setdefault(path.name, set()).add(function.name)
-            if (path.name, function.name) == ("cloud_restore.py", "_safe_path"):
+            if (path.name, function.name) == ("cloud_restore.py", "_hermes_home"):
                 assert len(reads) == 1 and ast.unparse(reads[0].func) == "os.environ.get"
                 assert ast.literal_eval(reads[0].args[0]) == "HERMES_HOME"
         for call in calls:
