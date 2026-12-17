@@ -28,6 +28,7 @@ from .db_bootstrap import (
     existing_sqlite_target,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
+    require_existing_db,
     run_versioned_migrations,
     verify_assertion_schema,
 )
@@ -219,6 +220,12 @@ class AssertionStore:
 
     def __init__(self, db_path: str | Path, *, read_only: bool = False):
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self.read_only = bool(read_only)
         self._write_lock = threading.RLock()
         self._conn = self._open_connection()
@@ -230,19 +237,20 @@ class AssertionStore:
             raise
 
     def _open_connection(self, *, require_existing: bool = False) -> sqlite3.Connection:
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
         if self.read_only:
-            database = f"file:{quote(str(self.db_path), safe='/')}?mode=ro"
+            database = f"file:{quote(str(target_path), safe='/')}?mode=ro"
             connect_kwargs: tuple[tuple[str, object], ...] = (
                 ("uri", True), ("timeout", 5.0), ("check_same_thread", False),
                 ("isolation_level", None),
             )
             setup = ("PRAGMA query_only=ON", "PRAGMA busy_timeout=30000")
         else:
-            if require_existing:
-                database, use_uri = existing_sqlite_target(self.db_path)
+            if require_existing or require_existing_db():
+                database, use_uri = existing_sqlite_target(target_path)
             else:
-                self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                database, use_uri = str(self.db_path), False
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                database, use_uri = str(target_path), False
             connect_kwargs = (
                 ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", None),
             )
@@ -295,14 +303,14 @@ class AssertionStore:
         with self._write_lock:
             if self._conn is not None:
                 return
-            self._conn = self._open_connection(require_existing=require_existing)
             try:
+                self._conn = self._open_connection(require_existing=require_existing)
                 has_table = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_assertions'"
                 ).fetchone()
                 if has_table is None:
                     self._init_db()
-            except Exception:
+            except BaseException:
                 self.close()
                 raise
 

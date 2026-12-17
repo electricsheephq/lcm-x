@@ -22,6 +22,7 @@ import time
 import uuid
 import weakref
 from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterable, Sequence
 from urllib.parse import unquote
@@ -465,13 +466,31 @@ def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     return conn
 
 
+_REQUIRE_EXISTING_DB: ContextVar[bool] = ContextVar("lcm_require_existing_db", default=False)
+
+
+def require_existing_db() -> bool:
+    """True inside a bounded existing-only first-open scope (e.g., unloaded lazy clone)."""
+    return bool(_REQUIRE_EXISTING_DB.get())
+
+
+@contextmanager
+def existing_db_only():
+    """Force SQLite opens in this context to fail atomically if the target file is absent."""
+    token = _REQUIRE_EXISTING_DB.set(True)
+    try:
+        yield
+    finally:
+        _REQUIRE_EXISTING_DB.reset(token)
+
+
 def existing_sqlite_target(path: str | Path) -> tuple[str, bool]:
     """Return ``(connect_target, use_uri)`` for opening an existing SQLite file without creating it.
 
-    Uses an atomic ``?mode=rw`` URI when the path has an empty URI authority
-    (all POSIX paths and local Windows drive paths). Falls back to the plain
-    path after verifying ``is_file()`` for Windows UNC paths (``\\\\host\\share\\...``),
-    where SQLite rejects a non-empty URI authority with ``invalid uri authority``.
+    Uses an atomic ``?mode=rw`` URI for POSIX paths, local Windows drive paths
+    (``file:///...``), and Windows UNC paths (rewritten from ``file://host/share/...``
+    to empty-authority ``file:////host/share/...`` so SQLite's win32 VFS opens the
+    UNC file atomically with ``?mode=rw`` without ``invalid uri authority``).
     """
     raw = str(path)
     if raw == ":memory:":
@@ -485,6 +504,8 @@ def existing_sqlite_target(path: str | Path) -> tuple[str, bool]:
         return raw, False
     if uri.startswith("file:///"):
         return f"{uri}?mode=rw", True
+    if uri.startswith("file://"):
+        return f"file:////{uri[len('file://'):]}?mode=rw", True
     return raw, False
 
 

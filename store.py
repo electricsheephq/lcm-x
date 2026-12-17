@@ -36,6 +36,7 @@ from .db_bootstrap import (
     ensure_message_stem_fts,
     existing_sqlite_target,
     held_checkpoint,
+    require_existing_db,
     mark_migration_step_complete,
     hold_store_locks,
     put_store_on_host_list,
@@ -1038,7 +1039,8 @@ class MessageStore:
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
         if store_guard is not None:
             store_guard(self.db_identity)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not require_existing_db():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
             event_time_dates = (
@@ -1082,10 +1084,11 @@ class MessageStore:
             hold_store_locks(self._conn, self.db_identity, self._file_locks)
 
     def _open_store_connection(self, *, require_existing: bool = False) -> None:
-        if require_existing:
-            database, use_uri = existing_sqlite_target(self.db_path)
+        target_path = self.db_path if str(self.db_path) == ":memory:" else Path(self.db_identity)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
         else:
-            database, use_uri = str(self.db_path), False
+            database, use_uri = str(target_path), False
         connect_kwargs: tuple[tuple[str, object], ...] = (
             ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
         )
@@ -3926,8 +3929,8 @@ class MessageStore:
         with self._write_lock:
             if self._conn is not None:
                 return
-            self._open_store_connection(require_existing=require_existing)
             try:
+                self._open_store_connection(require_existing=require_existing)
                 has_messages = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
                 ).fetchone()
@@ -3935,13 +3938,15 @@ class MessageStore:
                     self._init_schema()
                 if getattr(self, "_held_locks_enabled", False):
                     self.hold_locks()
-            except Exception:
+                self.__dict__.pop("_released_by_unload", None)
+            except BaseException:
                 self._close_connection(checkpoint_wait=0.0)
                 raise
 
     def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
         lock = getattr(self, "_write_lock", None)
         with (lock if lock is not None else nullcontext()):
+            self.__dict__.pop("_released_by_unload", None)
             conn = getattr(self, "_conn", None)
             if conn:
                 # Graceful shutdown hygiene: checkpoint committed WAL frames before

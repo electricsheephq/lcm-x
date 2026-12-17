@@ -28,6 +28,7 @@ from .db_bootstrap import (
     conversation_owns_stored_id,
     existing_sqlite_target,
     held_checkpoint,
+    require_existing_db,
     owned_conversation_clause,
     refuse_schema_version_too_new,
     rotation_predecessor_session_ids,
@@ -189,7 +190,14 @@ class LifecycleState:
 class LifecycleStateStore:
     def __init__(self, db_path: str | Path, *, stuck_window_keys: dict[str, bool] | None = None):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
+        if not require_existing_db():
+            self._resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         # The connection is opened check_same_thread=False in autocommit mode
         # and is shared across the gateway thread, dispatcher, and sub-agents.
@@ -200,10 +208,11 @@ class LifecycleStateStore:
         self._init_db()
 
     def _open_lifecycle_connection(self, *, require_existing: bool = False) -> None:
-        if require_existing:
-            database, use_uri = existing_sqlite_target(self.db_path)
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
         else:
-            database, use_uri = str(self.db_path), False
+            database, use_uri = str(target_path), False
         connect_kwargs: tuple[tuple[str, object], ...] = (
             ("timeout", 30.0), ("check_same_thread", False), ("isolation_level", None),
         )
@@ -227,15 +236,15 @@ class LifecycleStateStore:
         with self._lock:
             if self._conn is not None:
                 return
-            self._open_lifecycle_connection(require_existing=require_existing)
             try:
+                self._open_lifecycle_connection(require_existing=require_existing)
                 has_table = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_lifecycle_state'"
                 ).fetchone()
                 if has_table is None:
                     run_versioned_migrations(self._conn)
                     self._conn.commit()
-            except Exception:
+            except BaseException:
                 self._close_connection(checkpoint_wait=0.0)
                 raise
 

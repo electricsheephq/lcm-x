@@ -3237,17 +3237,21 @@ class VectorStore:
             (_CHUNK_TASK,),
         ).fetchone()
 
-    def close(self) -> None:
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
         if getattr(self, "_borrowed_view", False):
             # The deadline loader owns its connection; the pooled store owns
             # the shared caches, including any fills made through this view.
             return
         conn = getattr(self, "_conn", None)
         if conn is not None:
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass
             conn.close()
             self._conn = None
         with self._cache_lock:
@@ -3255,6 +3259,9 @@ class VectorStore:
             self._chunk_matrix_cache.clear()
             self._binary_matrix_cache.clear()
             self._chunk_binary_matrix_cache.clear()
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

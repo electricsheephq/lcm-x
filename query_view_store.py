@@ -28,6 +28,7 @@ from .db_bootstrap import (
     held_checkpoint,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
+    require_existing_db,
     run_versioned_migrations,
 )
 
@@ -536,11 +537,12 @@ class QueryViewStore:
     """Versioned, exact-provenance materialized evidence views."""
 
     def _open_query_view_connection(self, *, require_existing: bool = False) -> None:
-        if require_existing:
-            database, use_uri = existing_sqlite_target(self.db_path)
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
         else:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            database, use_uri = str(self.db_path), False
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            database, use_uri = str(target_path), False
         connect_kwargs: tuple[tuple[str, object], ...] = (("timeout", 5.0), ("check_same_thread", False))
         if use_uri:
             connect_kwargs = (*connect_kwargs, ("uri", True))
@@ -566,6 +568,12 @@ class QueryViewStore:
 
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._write_lock = threading.RLock()
         self._open_query_view_connection(require_existing=False)
         try:
@@ -1286,14 +1294,14 @@ class QueryViewStore:
         with self._write_lock:
             if self._conn is not None:
                 return
-            self._open_query_view_connection(require_existing=require_existing)
             try:
+                self._open_query_view_connection(require_existing=require_existing)
                 has_table = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_query_views'"
                 ).fetchone()
                 if has_table is None:
                     self._init_schema()
-            except Exception:
+            except BaseException:
                 self._close_connection(checkpoint_wait=0.0)
                 raise
 

@@ -12,7 +12,7 @@ import uuid
 
 from .db_bootstrap import (ENTITY_MIGRATION_STEP, configure_connection, ensure_entity_tables,
                            existing_sqlite_target, mark_migration_step_complete, refuse_schema_version_too_new,
-                           run_versioned_migrations, verify_entity_schema)
+                           require_existing_db, run_versioned_migrations, verify_entity_schema)
 from .sqlite_session import ConnectionPolicy, open_connection
 
 
@@ -43,14 +43,15 @@ class EntityStore:
     """
 
     def _open_entity_connection(self, *, require_existing: bool = False) -> sqlite3.Connection:
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
         if self.read_only:
-            database = f"file:{quote(str(self.db_path), safe='/')}?mode=ro"
+            database = f"file:{quote(str(target_path), safe='/')}?mode=ro"
             use_uri = True
-        elif require_existing:
-            database, use_uri = existing_sqlite_target(self.db_path)
+        elif require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
         else:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            database, use_uri = str(self.db_path), False
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            database, use_uri = str(target_path), False
         return open_connection(ConnectionPolicy(
             database=database, connect_kwargs=(("uri", use_uri), ("timeout", 5.0),
                 ("check_same_thread", False), ("isolation_level", None)),
@@ -60,6 +61,12 @@ class EntityStore:
 
     def __init__(self, db_path, *, profile_key, read_only=False, id_factory=None, now=None):
         self.db_path, self.read_only = Path(db_path), read_only
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._profile_key, self._ids, self._now = profile_key, id_factory or (lambda: uuid.uuid4().hex), now or time.time
         self._lock, self._depth = threading.RLock(), 0
         self._conn = self._open_entity_connection(require_existing=False)
@@ -97,8 +104,8 @@ class EntityStore:
         with self._lock:
             if self._conn is not None:
                 return
-            self._conn = self._open_entity_connection(require_existing=require_existing)
             try:
+                self._conn = self._open_entity_connection(require_existing=require_existing)
                 has_table = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_entities'"
                 ).fetchone()

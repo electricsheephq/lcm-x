@@ -29,6 +29,7 @@ from .db_bootstrap import (
     ensure_external_content_fts,
     existing_sqlite_target,
     held_checkpoint,
+    require_existing_db,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -208,6 +209,12 @@ class SummaryDAG:
     def __init__(self, db_path: str | Path, *, event_time_dates: bool = True):
         self._event_time_dates = event_time_dates
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._conn: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
         self._init_db()
@@ -225,10 +232,11 @@ class SummaryDAG:
         return self._conn
 
     def _open_dag_connection(self, *, require_existing: bool = False) -> None:
-        if require_existing:
-            database, use_uri = existing_sqlite_target(self.db_path)
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
         else:
-            database, use_uri = str(self.db_path), False
+            database, use_uri = str(target_path), False
         connect_kwargs: tuple[tuple[str, object], ...] = (
             ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
         )
@@ -1246,14 +1254,14 @@ class SummaryDAG:
         with self._db_lock:
             if self._conn is not None:
                 return
-            self._open_dag_connection(require_existing=require_existing)
             try:
+                self._open_dag_connection(require_existing=require_existing)
                 has_nodes = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'summary_nodes'"
                 ).fetchone()
                 if has_nodes is None:
                     self._init_schema()
-            except Exception:
+            except BaseException:
                 self._close_connection(checkpoint_wait=0.0)
                 raise
 
