@@ -481,3 +481,22 @@ def test_exercise_drains_blocks_discards_warmup_and_retries_busy(monkeypatch):
     assert events.count("drain") == 14
     assert all(len(runs[mode]) == 6 for mode in read.MODES)
     assert runs["serial"][0]["busy_attempt"]["reasons"] == [read.SEMANTIC_BUSY]
+
+
+@pytest.mark.parametrize("damaged", ["", "not json", "null", "{}", "7", '["text"]'])
+def test_draw_skips_damaged_tool_calls(tmp_path, damaged):
+    load_cells()
+    from bench.instruments.exact_rerun_rehearsal.draw import draw_queries
+    from hermes_lcm.store import MessageStore
+
+    with closing(MessageStore(tmp_path / "damaged.sqlite3", hermes_home=str(tmp_path))) as store:
+        ids = store.append_batch("synthetic", [
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"call-{n}", "type": "function",
+                "function": {"name": "lcm_recall", "arguments": json.dumps({"query": f"order_{n}"})},
+            }]} for n in (1, 2)
+        ], source="chat")
+        store._conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (damaged, ids[0]))
+        store._conn.commit()
+        index, _, _ = draw_queries(store._conn)
+        assert sum(row["occurrences"] for row in index if row["set"] == "R") == 1

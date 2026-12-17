@@ -40,10 +40,19 @@ def band_of(count):
     return "6–50" if count <= 50 else ">50"
 
 
+def stored_calls(calls_json):
+    """Return a row's tool calls; like the product's reader, skip a damaged value."""
+    try:
+        calls = json.loads(calls_json)
+    except (ValueError, TypeError):
+        return ()
+    return calls if isinstance(calls, list) else ()
+
+
 def historical(conn):
     sql = "SELECT tool_calls FROM messages WHERE tool_calls IS NOT NULL ORDER BY store_id"
     for (calls_json,) in conn.execute(sql):
-        for call in json.loads(calls_json):
+        for call in stored_calls(calls_json):
             if not isinstance(call, dict):
                 continue
             function = call.get("function", call)
@@ -72,7 +81,7 @@ def unnamed_tool_exclusions(conn):
         latest = {}
         for _, store_id, role, call_id, calls_json in session:
             if role == "assistant":
-                for call in json.loads(calls_json) or ():
+                for call in stored_calls(calls_json):
                     if key := _tool_call_id(call):
                         function = call.get("function", call)
                         latest[key] = function.get("name") if isinstance(function, dict) else None
