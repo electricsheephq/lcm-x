@@ -350,10 +350,9 @@ def test_item1_transient_readonly_pending_tail_not_dropped(diff_trees, monkeypat
                 assert e._pending_session_tails
             finally:
                 ro_active.clear()
-            deadline = time.monotonic() + 5
-            while not e._stable_use_closed and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert e._stable_use_closed
+            assert _open_engine_connections(env) == []
+            assert env.open_fds_for() == []
+            assert e._connections_released
         elif reload_mode == "fresh-import":
             # In baseline main, simulate process shutdown flushing pending tails before fresh import.
             e.on_session_end("s1", [deepcopy(q0), deepcopy(a0)])
@@ -1311,8 +1310,10 @@ def test_r10_item5_host_recovery_and_unended_catchup_guards_and_drain(diff_trees
                 db.execute(
                     "INSERT OR REPLACE INTO metadata (key, value) VALUES ('profile:owner', 'other-profile')",
                 )
+            rec_cfg = deepcopy(comp._config)
+            rec_cfg.database_path = str(env.lcm_db)
             hrr_mod._recover_candidate(
-                type(comp), comp._config, str(env.foreign_home), env.lcm_db, env.state_db,
+                type(comp), rec_cfg, str(env.foreign_home), env.lcm_db, env.state_db,
                 "rec-proof", "bound-other", "rec-proof", "cli", 128000, _HostReader(), "",
             )
             assert env.session_rows("rec-proof") == before_foreign
@@ -1321,7 +1322,7 @@ def test_r10_item5_host_recovery_and_unended_catchup_guards_and_drain(diff_trees
             # Opening the store for its own home passes StoreGuard, calls hold_locks(),
             # wires stuck_window_keys into LifecycleStateStore, and stores both stranded rows.
             hrr_mod._recover_candidate(
-                type(comp), comp._config, str(env.home), env.lcm_db, env.state_db,
+                type(comp), rec_cfg, str(env.home), env.lcm_db, env.state_db,
                 "rec-proof", "bound-other", "rec-proof", "cli", 128000, _HostReader(), "",
             )
             after_own = env.session_rows("rec-proof")
@@ -1540,11 +1541,22 @@ def test_diff_council_rejected_compaction_rollback(diff_trees, monkeypatch, unlo
         env.monkeypatch.setenv("LCM_FRESH_TAIL_COUNT", "6")
         env.monkeypatch.setenv("LCM_FRESH_TAIL_MAX_TOKENS", "500")
         env.monkeypatch.setenv("LCM_LEAF_CHUNK_TOKENS", "400")
+        engine_mod = importlib.import_module(env.pkg.__name__ + ".engine")
+        calls = {"n": 0}
+
+        def stub_summarize(*args, **kwargs):
+            calls["n"] += 1
+            return (
+                f"Compressed summary #{calls['n']} of earlier turns.\n"
+                "Expand for details about: stub",
+                1,
+            )
+
+        env.monkeypatch.setattr(engine_mod, "summarize_with_escalation", stub_summarize)
         proto, ctx = env.register()
         e = proto.clone_for_agent()
         e.on_session_start("rb-diff", platform="cli")
         e.update_model("test-model", 10_000, provider="test")
-        e._call_summary_llm = lambda prompt, **_k: ("Compressed summary of earlier turns.", 1, "stub")
 
         msgs = [
             _msg("user" if i % 2 == 0 else "assistant", f"turn {i}: " + ("word " * 40), float(i + 1))

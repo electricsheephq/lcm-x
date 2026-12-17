@@ -603,7 +603,9 @@ def register(ctx):
     from .engine_registry import (
         ActiveEngineUseStatus,
         EngineUnloadGroup,
+        _CURRENT_UNLOAD_GROUP,
         _normalize_home_path,
+        bind_engine_manager_registry,
         manager_engine_registry,
         resolve_active_lcm_engine,
         use_active_lcm_engine,
@@ -649,7 +651,7 @@ def register(ctx):
 
     engine = LCMEngine(config=config, hermes_home=hermes_home)
     manager_registry = manager_engine_registry(ctx)
-    engine._manager_registry = manager_registry
+    bind_engine_manager_registry(engine, manager_registry)
     unload_group = EngineUnloadGroup()
     unload_group.register_engine(engine)
     registered_home = _normalize_home_path(hermes_home)
@@ -661,6 +663,8 @@ def register(ctx):
         if _normalize_home_path(manager_home) != registered_home:
             return False, ""
         return True, registered_home
+
+    engine._hook_profile_scope = _hook_profile_scope
 
     if _env_flag_enabled("LCM_RECORDER_ENABLED", default=False):  # #2243: off imports and installs nothing
         from . import recorder
@@ -803,12 +807,17 @@ def register(ctx):
                     return bool(result.used and isinstance(result.value, int) and outcome.get("linked")
                                 and "error" not in outcome)
 
-                aux_session.run_live_child_store(
-                    session_id,
-                    store,
-                    rows=len(history),
-                    owner=EngineUnloadGroup.for_engine(child_engine),
-                )
+                child_group = EngineUnloadGroup.for_engine(child_engine)
+                tok = _CURRENT_UNLOAD_GROUP.set(child_group) if child_group is not None else None
+                try:
+                    aux_session.run_live_child_store(
+                        session_id,
+                        store,
+                        rows=len(history),
+                    )
+                finally:
+                    if tok is not None:
+                        _CURRENT_UNLOAD_GROUP.reset(tok)
             except Exception as exc:
                 logger.debug("LCM live delegated-child store error: %s", exc)
             return None
@@ -839,13 +848,16 @@ def register(ctx):
                 ok, scope_home = _hook_profile_scope()
                 if not ok:
                     return None
-                result = use_active_lcm_engine(
-                    prepare,
-                    session_id=session_id,
-                    conversation_id=conversation_id,
-                    registry=manager_registry,
-                    hermes_home=scope_home,
-                )
+                try:
+                    result = use_active_lcm_engine(
+                        prepare,
+                        session_id=session_id,
+                        conversation_id=conversation_id,
+                        registry=manager_registry,
+                        hermes_home=scope_home,
+                    )
+                except engine_registry._UnloadedDatabaseMissingError:
+                    return None
                 if not result.used:
                     return None
                 return result.value
@@ -1032,7 +1044,19 @@ def register(ctx):
                 _ingest_and_note(active_engine)
 
             try:
-                ok, scope_home = _hook_profile_scope()
+                scope_fn = getattr(engine, "_hook_profile_scope", None)
+                ok, scope_home = scope_fn() if callable(scope_fn) else (True, "")
+                registry = getattr(engine, "_manager_registry", None)
+                group = getattr(engine, "_unload_group", None)
+                unloading = bool(
+                    getattr(engine, "_unloaded_from_plugin", False)
+                    or (group is not None and group.closing.is_set())
+                )
+                registry_kwargs = (
+                    {"registry": registry, "hermes_home": scope_home}
+                    if (registry is not None or scope_home)
+                    else {}
+                )
                 if host_engine is not None:
                     result = use_lcm_engine(
                         host_engine,
@@ -1047,19 +1071,17 @@ def register(ctx):
                         session_id=session_id,
                         conversation_id=conversation_id,
                         timeout=None,
-                        registry=manager_registry,
-                        hermes_home=scope_home,
+                        **registry_kwargs,
                     )
                     if (
                         result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT
-                        and not unload_group.closing.is_set()
+                        and not unloading
                     ):
                         result = use_cold_lcm_engine(
                             engine,
                             _bind_and_ingest,
                             timeout=None,
-                            registry=manager_registry,
-                            hermes_home=scope_home,
+                            **registry_kwargs,
                         )
                         if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
                             # No engine of the child's own: store its rows without binding one.

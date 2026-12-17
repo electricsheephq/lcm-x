@@ -899,13 +899,16 @@ def warn_live_child_moved(session_id: str) -> None:
     )
 
 
-def run_live_child_store(session_id: str, operation, rows: int = 0, *, owner: object = None) -> None:
+def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
     """Run ``operation`` on a worker thread and wait at most ``_LIVE_CHILD_STORE_JOIN_S`` (#2482); never raises.
 
     A host hook must stay far below its own timeout, and a store can wait on SQLite past the lock bounds. One store
     per child runs at a time: a list handed over meanwhile replaces any older pending one and runs right after it
     (each list holds every earlier row, and the store appends only what is not stored yet).
     """
+    from .engine_registry import EngineUnloadGroup
+
+    owner = EngineUnloadGroup.current()
     with _LIVE_CHILD_LOCK:
         _LIVE_CHILD_HANDED_ROWS[session_id] = rows
         if owner is not None:

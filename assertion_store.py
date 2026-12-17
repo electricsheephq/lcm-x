@@ -306,8 +306,7 @@ class AssertionStore:
                 self.close()
                 raise
 
-    def close(self, *, checkpoint_wait: float | None = None) -> None:
-        del checkpoint_wait
+    def close(self) -> None:
         with self._write_lock:
             conn = self._conn
             if conn is None:

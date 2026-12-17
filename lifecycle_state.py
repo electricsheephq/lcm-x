@@ -236,10 +236,10 @@ class LifecycleStateStore:
                     run_versioned_migrations(self._conn)
                     self._conn.commit()
             except Exception:
-                self.close(checkpoint_wait=0.0)
+                self._close_connection(checkpoint_wait=0.0)
                 raise
 
-    def close(self, *, checkpoint_wait: float | None = None) -> None:
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
         lock = getattr(self, "_lock", None)
         with (lock if lock is not None else nullcontext()):
             conn = getattr(self, "_conn", None)
@@ -254,6 +254,9 @@ class LifecycleStateStore:
                         pass
                 conn.close()
                 self._conn = None
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

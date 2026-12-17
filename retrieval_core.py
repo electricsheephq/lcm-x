@@ -45,11 +45,10 @@ if TYPE_CHECKING:
 # so a pooled store observes cross-process writes and never serves stale vectors.
 _POOL_MAX_PATHS = 2
 _pool_lock = threading.Lock()
-_pool_cond = threading.Condition(_pool_lock)
 # Entries track reservations under _pool_lock, including callers awaiting "lock".
-# Keyed by (owner_id_or_None, db_path, scan_rows) so unloading one registration
-# closes only its own pooled vector stores and never another registration's.
-_vector_store_pool: "OrderedDict[tuple[int | None, str, int], dict[str, Any]]" = OrderedDict()
+# Each entry records its optional unload-group owner_key and closed_event so
+# plugin unload closes only its own pooled stores while preserving (db_path, scan_rows) keys.
+_vector_store_pool: "OrderedDict[tuple[str, int], dict[str, Any]]" = OrderedDict()
 _retired_vector_entries: set[int] = set()
 _retired_vector_map: dict[int, dict[str, Any]] = {}
 
@@ -64,7 +63,9 @@ def _retire_vector_store(entry: dict[str, Any]) -> None:
             entry["store"].close()
         except Exception:  # pragma: no cover - defensive
             pass
-        _pool_cond.notify_all()
+        closed_event = entry.get("closed_event")
+        if closed_event is not None:
+            closed_event.set()
     else:
         _retired_vector_entries.add(id(entry))
         _retired_vector_map[id(entry)] = entry
@@ -96,19 +97,27 @@ def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bo
     owner_key = id(owner)
     deadline = time.monotonic() + max(0.0, float(timeout))
     with _pool_lock:
-        matching_keys = [key for key in _vector_store_pool if key[0] == owner_key]
+        matching_keys = [
+            key for key, entry in _vector_store_pool.items()
+            if entry.get("owner_key") == owner_key
+        ]
         for key in matching_keys:
             entry = _vector_store_pool.pop(key)
             _retire_vector_store(entry)
-        while any(
-            entry.get("owner_key") == owner_key and entry["users"] > 0
+        wait_events = [
+            entry["closed_event"]
             for entry in _retired_vector_map.values()
-        ):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            _pool_cond.wait(remaining)
-        return True
+            if entry.get("owner_key") == owner_key
+            and entry["users"] > 0
+            and entry.get("closed_event") is not None
+        ]
+    for event in wait_events:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return event.is_set()
+        if not event.wait(remaining):
+            return False
+    return True
 
 
 def _acquire_vector_store(
@@ -132,12 +141,16 @@ def _acquire_vector_store(
     ephemeral = bool(getattr(engine, "_ephemeral_connections", False)) or (
         owner is not None and owner.closing.is_set()
     )
-    key = (owner_key, str(engine._store.db_path), resolved_scan)
+    key = (str(engine._store.db_path), resolved_scan)
     event_time_dates = engine._config.event_time_dates
     with _pool_lock:
         if not ephemeral:
             entry = _vector_store_pool.get(key)
-            if entry is not None and entry["event_time_dates"] == event_time_dates:
+            if (
+                entry is not None
+                and entry["event_time_dates"] == event_time_dates
+                and entry.get("owner_key") == owner_key
+            ):
                 _vector_store_pool.move_to_end(key)
                 entry["users"] += 1
                 return entry["store"], _vector_store_lease(entry), False
@@ -150,6 +163,9 @@ def _acquire_vector_store(
             return store, None, True
         entry = _vector_store_pool.get(key)
         if entry is not None:
+            existing_owner = entry.get("owner_key")
+            if existing_owner is not None and owner_key is not None and existing_owner != owner_key:
+                return store, None, True
             _vector_store_pool.pop(key)
             _retire_vector_store(entry)
         entry = {
@@ -159,6 +175,7 @@ def _acquire_vector_store(
             "retired": False,
             "event_time_dates": event_time_dates,
             "owner_key": owner_key,
+            "closed_event": threading.Event(),
         }
         _vector_store_pool[key] = entry
         while len(_vector_store_pool) > _POOL_MAX_PATHS:

@@ -207,7 +207,6 @@ class UnendedCatchupMixin:
                     scheduled = _HOST_ROW_RECOVERY_SCHEDULER.schedule(
                         scheduler_key,
                         lambda: _catch_up(*args, marker_home=marker_home),
-                        owner=getattr(self, '_host_recovery_owner', None),
                     )
                 if scheduled:
                     _SEEN[key] = now

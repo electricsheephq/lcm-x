@@ -1048,7 +1048,6 @@ class MessageStore:
         self._hermes_home = hermes_home or str(self.db_path.parent)
         self._context_window_tokens: dict[str, int] = {}  # transient, session-keyed; never LCMConfig/SQLite
         self._conn: Optional[sqlite3.Connection] = None
-        self._held_locks_enabled = False
         self._carried_relation_connections: set[sqlite3.Connection] = set()
         # ``self._conn`` is shared across threads (the connection is opened with
         # ``check_same_thread=False``). SQLite's own C-level mutex serializes
@@ -3934,13 +3933,13 @@ class MessageStore:
                 ).fetchone()
                 if has_messages is None:
                     self._init_schema()
-                if self._held_locks_enabled:
+                if getattr(self, "_held_locks_enabled", False):
                     self.hold_locks()
             except Exception:
-                self.close(checkpoint_wait=0.0)
+                self._close_connection(checkpoint_wait=0.0)
                 raise
 
-    def close(self, *, checkpoint_wait: float | None = None) -> None:
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
         lock = getattr(self, "_write_lock", None)
         with (lock if lock is not None else nullcontext()):
             conn = getattr(self, "_conn", None)
@@ -3963,6 +3962,9 @@ class MessageStore:
                 carried = getattr(self, "_carried_relation_connections", None)
                 if carried is not None:
                     carried.clear()
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

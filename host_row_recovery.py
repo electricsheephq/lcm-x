@@ -348,9 +348,7 @@ class HostRowRecoveryMixin:
                     )
                 else:
                     scheduled = _HOST_ROW_RECOVERY_SCHEDULER.schedule(
-                        scheduler_key,
-                        lambda: _recover(*args),
-                        owner=getattr(self, "_host_recovery_owner", None),
+                        scheduler_key, lambda: _recover(*args),
                     )
                 if scheduled:
                     _SEEN.add(key)

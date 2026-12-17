@@ -111,8 +111,7 @@ class EntityStore:
                 self.close()
                 raise
 
-    def close(self, *, checkpoint_wait: float | None = None):
-        del checkpoint_wait
+    def close(self):
         with self._lock:
             if self._conn is not None:
                 self._conn.close()

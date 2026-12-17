@@ -2023,14 +2023,27 @@ class _WorkerCapacityError(RuntimeError):
     """Raised when no bounded worker slot is available."""
 
 
+_deadline_worker_owner: ContextVar[Any] = ContextVar("lcm_deadline_worker_owner", default=None)
+_deadline_worker_cancel: ContextVar[Any] = ContextVar("lcm_deadline_worker_cancel", default=None)
+
+
+@contextmanager
+def _deadline_worker_context(*, engine: Any = None, on_unload=None):
+    owner_tok = _deadline_worker_owner.set(engine)
+    cancel_tok = _deadline_worker_cancel.set(on_unload)
+    try:
+        yield
+    finally:
+        _deadline_worker_cancel.reset(cancel_tok)
+        _deadline_worker_owner.reset(owner_tok)
+
+
 def _run_within_deadline(
     fn,
     *,
     remaining_s: float,
     name: str,
     worker_slots: threading.BoundedSemaphore | None = None,
-    engine: Any = None,
-    on_unload=None,
 ):
     """Run ``fn`` in a bounded daemon worker, raising if the deadline lapses.
 
@@ -2043,7 +2056,8 @@ def _run_within_deadline(
     remaining_s = float(remaining_s)
     if remaining_s <= 0:
         raise TimeoutError("semantic latency budget exhausted")
-    owner = EngineUnloadGroup.current(engine)
+    owner = EngineUnloadGroup.current(_deadline_worker_owner.get())
+    on_unload = _deadline_worker_cancel.get()
     slots = _lcm_semantic_worker_slots if worker_slots is None else worker_slots
     if not slots.acquire(blocking=False):
         raise _WorkerCapacityError(f"{name} worker capacity is exhausted")
@@ -2209,14 +2223,13 @@ def _lcm_grep_full_text_with_deadline(
                 watchdog.join()
 
     try:
-        return _run_within_deadline(
-            invoke,
-            remaining_s=remaining,
-            name="lcm-full-text",
-            worker_slots=_lcm_full_text_worker_slots,
-            engine=engine,
-            on_unload=cancel_full_text,
-        )
+        with _deadline_worker_context(engine=engine, on_unload=cancel_full_text):
+            return _run_within_deadline(
+                invoke,
+                remaining_s=remaining,
+                name="lcm-full-text",
+                worker_slots=_lcm_full_text_worker_slots,
+            )
     except (_WorkerCapacityError, TimeoutError) as exc:
         payload = _lcm_grep_deadline_error(
             str(args.get("mode") or "semantic").lower(), "full_text"
@@ -2331,9 +2344,10 @@ def _lcm_grep_embed_query(
             return interactive(outbound_query, timeout=max(0.001, remaining_s))
         return provider.embed_query(outbound_query)
 
-    vector = _run_within_deadline(
-        invoke, remaining_s=remaining_s, name="lcm-query-embed", engine=engine,
-    )
+    with _deadline_worker_context(engine=engine):
+        vector = _run_within_deadline(
+            invoke, remaining_s=remaining_s, name="lcm-query-embed",
+        )
     return [float(value) for value in vector]
 
 
@@ -2605,12 +2619,12 @@ def _lcm_grep_semantic(
         return response
 
     try:
-        provider = _run_within_deadline(
-            lambda: _lcm_grep_resolve_provider(engine, deadline=deadline),
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-provider-resolution",
-            engine=engine,
-        )
+        with _deadline_worker_context(engine=engine):
+            provider = _run_within_deadline(
+                lambda: _lcm_grep_resolve_provider(engine, deadline=deadline),
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-provider-resolution",
+            )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}")
     except TimeoutError:
@@ -2660,12 +2674,12 @@ def _lcm_grep_semantic(
         )
 
     try:
-        knn_results = _run_within_deadline(
-            _run_knn,
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-knn",
-            engine=engine,
-        )
+        with _deadline_worker_context(engine=engine):
+            knn_results = _run_within_deadline(
+                _run_knn,
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-knn",
+            )
         coverage = knn_results.coverage
         ranked_rows = list(knn_results)
     except _WorkerCapacityError as exc:
@@ -2695,17 +2709,17 @@ def _lcm_grep_semantic(
         return degraded("semantic retrieval returned no vector candidates")
 
     try:
-        hydrated_nodes = _run_within_deadline(
-            lambda: hydrate_semantic_nodes(
-                engine,
-                ranked_rows=ranked_rows,
-                knn_limit=knn_limit,
-                deadline=deadline,
-            ),
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-result-hydration",
-            engine=engine,
-        )
+        with _deadline_worker_context(engine=engine):
+            hydrated_nodes = _run_within_deadline(
+                lambda: hydrate_semantic_nodes(
+                    engine,
+                    ranked_rows=ranked_rows,
+                    knn_limit=knn_limit,
+                    deadline=deadline,
+                ),
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-result-hydration",
+            )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}")
     except TimeoutError:
@@ -4373,25 +4387,25 @@ def _lcm_recall_summary_arm(
     timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]], str | None]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
-    knn_results = _run_within_deadline(
-        lambda: run_knn(
-            engine,
-            query_vector=query_vector,
-            provider=provider,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            since=time_from,
-            until=time_to,
-            conversation_ids=candidate_session_ids,
-            source=None,
-            vector_store_cls=_engine_vector_store_cls(engine),
-            scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
-            **_lcm_recall_scan_bounds(engine),
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-summary-knn",
-        engine=engine,
-    )
+    with _deadline_worker_context(engine=engine):
+        knn_results = _run_within_deadline(
+            lambda: run_knn(
+                engine,
+                query_vector=query_vector,
+                provider=provider,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                since=time_from,
+                until=time_to,
+                conversation_ids=candidate_session_ids,
+                source=None,
+                vector_store_cls=_engine_vector_store_cls(engine),
+                scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
+                **_lcm_recall_scan_bounds(engine),
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-summary-knn",
+        )
     if timing is not None:
         timing.completed_vector_scans.add("summary")
         timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
@@ -4399,17 +4413,17 @@ def _lcm_recall_summary_arm(
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total, [], getattr(knn_results, "reason", None)
-    nodes = _run_within_deadline(
-        lambda: hydrate_semantic_nodes(
-            engine,
-            ranked_rows=ranked_rows,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-summary-hydrate",
-        engine=engine,
-    )
+    with _deadline_worker_context(engine=engine):
+        nodes = _run_within_deadline(
+            lambda: hydrate_semantic_nodes(
+                engine,
+                ranked_rows=ranked_rows,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-summary-hydrate",
+        )
     current = engine.current_session_id
     bounded = time_from is not None or time_to is not None
     source_anchors = {}
@@ -4462,25 +4476,25 @@ def _lcm_recall_chunk_arm(
     timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
-    knn_results = _run_within_deadline(
-        lambda: run_chunk_knn(
-            engine,
-            query_vector=query_vector,
-            provider=provider,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            since=time_from,
-            until=time_to,
-            conversation_ids=candidate_session_ids,
-            source=None,
-            vector_store_cls=_engine_vector_store_cls(engine),
-            scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
-            **_lcm_recall_scan_bounds(engine),
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-chunk-knn",
-        engine=engine,
-    )
+    with _deadline_worker_context(engine=engine):
+        knn_results = _run_within_deadline(
+            lambda: run_chunk_knn(
+                engine,
+                query_vector=query_vector,
+                provider=provider,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                since=time_from,
+                until=time_to,
+                conversation_ids=candidate_session_ids,
+                source=None,
+                vector_store_cls=_engine_vector_store_cls(engine),
+                scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
+                **_lcm_recall_scan_bounds(engine),
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-chunk-knn",
+        )
     if timing is not None:
         timing.completed_vector_scans.add("chunk")
         timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
@@ -4488,18 +4502,18 @@ def _lcm_recall_chunk_arm(
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total
-    raw_hits = _run_within_deadline(
-        lambda: hydrate_chunk_hits(
-            engine,
-            ranked_rows=ranked_rows,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-chunk-hydrate",
-        engine=engine,
-    )
+    with _deadline_worker_context(engine=engine):
+        raw_hits = _run_within_deadline(
+            lambda: hydrate_chunk_hits(
+                engine,
+                ranked_rows=ranked_rows,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-chunk-hydrate",
+        )
     current = engine.current_session_id
     hits: list[dict[str, Any]] = []
     for hit, _score in raw_hits:
@@ -5583,16 +5597,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             embedding_stage = "embed_summary" if run_summary else "embed_chunk"
             embedding_started = time.monotonic()
             try:
-                provider = _run_within_deadline(
-                    lambda: _resolve_recall_provider(
-                        engine,
-                        deadline=deadline,
-                        provider_override=provider_override,
-                    ),
-                    remaining_s=deadline - time.monotonic(),
-                    name="lcm-provider-resolution",
-                    engine=engine,
-                )
+                with _deadline_worker_context(engine=engine):
+                    provider = _run_within_deadline(
+                        lambda: _resolve_recall_provider(
+                            engine,
+                            deadline=deadline,
+                            provider_override=provider_override,
+                        ),
+                        remaining_s=deadline - time.monotonic(),
+                        name="lcm-provider-resolution",
+                    )
                 if provider is None:
                     degraded_reasons.append("embedding provider is not configured")
                     summary_fts_fallback = not run_fts and run_summary
@@ -5634,14 +5648,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if run_chunk and provider is not None:
                 embedding_started = time.monotonic()
                 try:
-                    chunk_provider = _run_within_deadline(
-                        lambda: _resolve_recall_chunk_provider(
-                            engine, provider, deadline=deadline
-                        ),
-                        remaining_s=deadline - time.monotonic(),
-                        name="lcm-chunk-provider-resolution",
-                        engine=engine,
-                    )
+                    with _deadline_worker_context(engine=engine):
+                        chunk_provider = _run_within_deadline(
+                            lambda: _resolve_recall_chunk_provider(
+                                engine, provider, deadline=deadline
+                            ),
+                            remaining_s=deadline - time.monotonic(),
+                            name="lcm-chunk-provider-resolution",
+                        )
                     if chunk_provider is None:
                         degraded_reasons.append(
                             "chunk embedding provider is not configured"

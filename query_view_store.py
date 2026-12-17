@@ -1294,10 +1294,10 @@ class QueryViewStore:
                 if has_table is None:
                     self._init_schema()
             except Exception:
-                self.close(checkpoint_wait=0.0)
+                self._close_connection(checkpoint_wait=0.0)
                 raise
 
-    def close(self, *, checkpoint_wait: float | None = None) -> None:
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
         lock = getattr(self, "_write_lock", None)
         with (lock if lock is not None else nullcontext()):
             conn = getattr(self, "_conn", None)
@@ -1312,6 +1312,9 @@ class QueryViewStore:
                         pass
                 conn.close()
                 self._conn = None
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive cleanup
         try:

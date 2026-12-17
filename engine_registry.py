@@ -38,7 +38,7 @@ _LIVE_UNLOAD_GROUPS: set["EngineUnloadGroup"] = set()
 _CURRENT_UNLOAD_GROUP: ContextVar["EngineUnloadGroup | None"] = ContextVar(
     "lcm_current_unload_group", default=None,
 )
-_PLUGIN_ROOT_KEY = str(Path(__file__).resolve().parent)
+_ENGINE_MANAGER_REGISTRIES: "weakref.WeakKeyDictionary[Any, _ManagerEngineRegistry]" = weakref.WeakKeyDictionary()
 
 
 def _normalize_home_path(value: Any) -> str:
@@ -54,6 +54,10 @@ def _normalize_home_path(value: Any) -> str:
 
 def _engine_home_key(engine: Any) -> str:
     return _normalize_home_path(getattr(engine, "_hermes_home", ""))
+
+
+class _UnloadedDatabaseMissingError(sqlite3.OperationalError):
+    """Raised when a late call on an unloaded engine finds its database removed."""
 
 
 class _ManagerEngineRegistry:
@@ -88,45 +92,85 @@ def manager_engine_registry(ctx: Any) -> _ManagerEngineRegistry | None:
     Real Hermes ``PluginManager`` instances are weak-referenceable, so their
     registry lives in a ``WeakKeyDictionary`` without adding any attributes to
     the host object. Non-weakref test doubles (such as ``SimpleNamespace``)
-    fall back to a private per-plugin-root mapping on the mock object.
+    fall back to a private per-plugin mapping on the mock object.
     """
     manager = getattr(ctx, "_manager", None) if ctx is not None else None
     if manager is None:
         return None
+    plugin_key = str(getattr(ctx, "plugin_name", "") or "hermes-lcm-x")
     lock, store = _manager_registry_store()
     with lock:
         try:
-            by_root = store.get(manager)
-            if by_root is None:
-                by_root = {}
-                store[manager] = by_root
+            by_plugin = store.get(manager)
+            if by_plugin is None:
+                by_plugin = {}
+                store[manager] = by_plugin
         except TypeError:
-            by_root = getattr(manager, "_lcm_x_engine_registries", None)
-            if not isinstance(by_root, dict):
-                by_root = {}
+            by_plugin = getattr(manager, "_lcm_x_engine_registries", None)
+            if not isinstance(by_plugin, dict):
+                by_plugin = {}
                 try:
-                    setattr(manager, "_lcm_x_engine_registries", by_root)
+                    setattr(manager, "_lcm_x_engine_registries", by_plugin)
                 except Exception:
                     return None
-        registry = by_root.get(_PLUGIN_ROOT_KEY)
+        registry = by_plugin.get(plugin_key)
         if registry is None:
             registry = _ManagerEngineRegistry()
-            by_root[_PLUGIN_ROOT_KEY] = registry
+            by_plugin[plugin_key] = registry
         return registry
 
 
-def _unload_deadline_seconds() -> float:
-    from .config import lcm_env_get
+def bind_engine_manager_registry(engine: Any, registry: _ManagerEngineRegistry | None) -> None:
+    """Associate ``engine`` with a cross-generation manager registry without touching ingest-traced state."""
+    if engine is None or registry is None:
+        return
+    try:
+        _ENGINE_MANAGER_REGISTRIES[engine] = registry
+    except TypeError:
+        pass
+    try:
+        engine._manager_registry = registry
+    except Exception:
+        pass
 
-    raw = lcm_env_get("LCM_SHUTDOWN_COMPACTION_WAIT_S", "")
-    if raw:
-        try:
-            value = float(raw)
-            if value >= 0:
-                return value
-        except ValueError:
-            pass
-    return 5.0
+
+def engine_manager_registry(engine: Any) -> _ManagerEngineRegistry | None:
+    if engine is None:
+        return None
+    try:
+        found = _ENGINE_MANAGER_REGISTRIES.get(engine)
+    except TypeError:
+        found = None
+    if found is not None:
+        return found
+    return getattr(engine, "_manager_registry", None)
+
+
+def track_pending_tail_engine(engine: Any) -> None:
+    registry = engine_manager_registry(engine)
+    if registry is None:
+        return
+    try:
+        registry.pending_tail_engines.add(engine)
+    except TypeError:
+        pass
+
+
+def untrack_pending_tail_engine(engine: Any) -> None:
+    registry = engine_manager_registry(engine)
+    if registry is None:
+        return
+    try:
+        registry.pending_tail_engines.discard(engine)
+    except TypeError:
+        pass
+
+
+def _unload_deadline_seconds() -> float:
+    from .config import _parse_float_env
+
+    value = _parse_float_env("LCM_SHUTDOWN_COMPACTION_WAIT_S", 5.0)
+    return value if value >= 0 else 5.0
 
 
 class EngineUnloadGroup:
@@ -137,6 +181,7 @@ class EngineUnloadGroup:
         self.closing = threading.Event()
         self.unloaded = threading.Event()
         self._engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._strong_engines: list[Any] = []
         self._workers: dict[threading.Thread, Callable[[], None] | None] = {}
         self._unload_started = False
         with _LIVE_UNLOAD_GROUPS_LOCK:
@@ -159,7 +204,11 @@ class EngineUnloadGroup:
         with self._lock:
             if self.closing.is_set():
                 return False
-            self._engines.add(engine)
+            try:
+                self._engines.add(engine)
+            except TypeError:
+                if not any(existing is engine for existing in self._strong_engines):
+                    self._strong_engines.append(engine)
             engine._unload_group = self
             return True
 
@@ -195,8 +244,9 @@ class EngineUnloadGroup:
     def detach(self) -> None:
         """Disassociate tracked engines when a host lacks or rejects ``ctx.on_unload``."""
         with self._lock:
-            engines = list(self._engines)
+            engines = list(self._engines) + list(self._strong_engines)
             self._engines.clear()
+            self._strong_engines.clear()
         with _LIVE_UNLOAD_GROUPS_LOCK:
             _LIVE_UNLOAD_GROUPS.discard(self)
         for engine in engines:
@@ -214,7 +264,8 @@ class EngineUnloadGroup:
                 self.closing.set()
                 already_done = False
                 wait_event = None
-                engines = list(self._engines)
+                engines = list(self._engines) + list(self._strong_engines)
+                self._strong_engines.clear()
                 workers = list(self._workers.items())
         if wait_event is not None:
             if not already_done:
@@ -630,9 +681,12 @@ def _maps_have_resident(
     by_home_session: "weakref.WeakValueDictionary",
     by_home_conversation: "weakref.WeakValueDictionary",
 ) -> bool:
+    def _is_active_resident(engine: Any) -> bool:
+        return engine is not None and not getattr(engine, "_unloaded_from_plugin", False)
+
     if home_key:
         return any(
-            _engine_matches_home(engine, home_key)
+            _is_active_resident(engine) and _engine_matches_home(engine, home_key)
             for engine in (
                 list(by_home_session.values())
                 + list(by_home_conversation.values())
@@ -640,7 +694,10 @@ def _maps_have_resident(
                 + list(by_conversation.values())
             )
         )
-    return bool(list(by_session.values()) or list(by_conversation.values()))
+    return any(
+        _is_active_resident(engine)
+        for engine in (list(by_session.values()) + list(by_conversation.values()))
+    )
 
 
 def has_resident_lcm_engine(
