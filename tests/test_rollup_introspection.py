@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 
 import pytest
@@ -380,6 +381,63 @@ def test_rollup_operator_surfaces_bound_adversarial_error_text(engine):
     assert inspect["truncated"] is True
     assert inspect["temporal_rollups"]["truncated_fields"] == ["last_error"]
     assert len(inspect["temporal_rollups"]["last_error"]) <= 1_000
+
+
+@pytest.mark.parametrize("first_level", [False, True])
+@pytest.mark.parametrize("header", [
+    "rollup-wait 2 " + "a" * 64,
+    "rollup-retry 2 2026-07-16T00:00:00+00:00 first:" + "a" * 64,
+])
+def test_rollup_operator_surfaces_strip_internal_headers(engine, first_level, header):
+    engine._config.rollup_from_first_level = first_level
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        token = store.upsert_building("day", "2026-07-15", engine.current_session_id)
+        store.mark_failed(token, f"{header}\nProvider unavailable.")
+
+    slash = handle_lcm_command("rollups", engine)
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    doctor = handle_lcm_command("doctor", engine)
+    assert header not in doctor
+    if first_level and header.startswith("rollup-retry "):
+        assert "Provider unavailable." in doctor
+    assert "last_error: Provider unavailable." in slash
+    assert inspect["temporal_rollups"]["last_error"] == "Provider unavailable."
+
+
+def test_operator_rebuild_reports_copied_input_as_deferred(engine, monkeypatch):
+    engine._config.rollup_from_first_level = True
+    scope = engine.current_session_id
+    stamp = datetime(2026, 7, 15, 12, tzinfo=timezone.utc).timestamp()
+    with engine._dag.connection:
+        message = engine._dag.connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (scope, "Dated source.", stamp),
+        ).lastrowid
+    engine._dag.add_node(SummaryNode(
+        session_id=scope, depth=0, summary="Dated source.", token_count=4,
+        source_token_count=4, source_ids=[message], source_type="messages",
+        created_at=stamp, earliest_at=stamp, latest_at=stamp,
+    ))
+    monkeypatch.setattr(builder_module, "summarize_with_escalation", lambda text, **_: (text, 1))
+
+    result = handle_lcm_command("rollups rebuild day 2026-07-15", engine)
+    assert "- day 2026-07-15: deferred (incomplete:" in result
+    assert "copied rollup input" in result and "next attempt" in result
+    assert "rollup-retry " not in result
+
+
+def test_operator_rebuild_clears_retry_count_for_queued_targets(engine):
+    engine._config.rollup_from_first_level = True
+    engine._config.rollup_builds_per_pass = 1
+    scope = engine.current_session_id
+    week = "2026-07-13"
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        token = store.upsert_building("week", week, scope)
+        store.mark_failed(token, "rollup-retry 6 2026-07-20T00:00:00+00:00 first:old\nUnavailable.")
+
+        result = handle_lcm_command("rollups rebuild all 2026-07-15", engine)
+        assert f"- week {week}: stale (bounded; not attempted)" in result
+        assert store.get_rollup("week", week, scope)["error"] is None
 
 
 def test_rollups_rebuild_multi_target_seed_is_atomic(engine, monkeypatch):

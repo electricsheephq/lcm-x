@@ -663,7 +663,7 @@ class RollupStore:
                     targets,
                 )
 
-    def defer_incomplete(self, token: RollupBuildToken, reason: str) -> bool:
+    def defer_incomplete(self, token: RollupBuildToken, reason: str, *, wait_for_change: bool = True) -> bool:
         """Release a claimed aggregate build back to ``stale`` with a reason.
 
         Called when a claimed aggregate cannot be published because a constituent
@@ -674,7 +674,7 @@ class RollupStore:
         unchanged (a deferral is not an input change). Returns ``True`` when the
         owned ``building`` row was released, ``False`` when superseded.
         """
-        if token.retry:
+        if token.retry and wait_for_change:
             reason = token.retry.encode(reason, token.generation)
         with self._write_transaction():
             cur = self._conn.execute(

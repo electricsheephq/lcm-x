@@ -341,6 +341,8 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
                 0, int((datetime.now(timezone.utc) - stale_start).total_seconds())
             )
 
+        from .rollup_builder import ROLLUP_ERROR_HEADER_MAX_CHARS, rollup_error_detail, rollup_retry_status
+
         error_row = conn.execute(
             """
             SELECT substr(error, 1, ?)
@@ -349,11 +351,10 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
             ORDER BY rollup_id DESC
             LIMIT 1
             """,
-            (_tools._OPERATOR_TEXT_FIELD_MAX_CHARS + 1, scope),
+            (_tools._OPERATOR_TEXT_FIELD_MAX_CHARS + 1 + ROLLUP_ERROR_HEADER_MAX_CHARS, scope),
         ).fetchone()
-        from .rollup_builder import rollup_retry_status
 
-        error = rollup_retry_status(engine) or (error_row[0] if error_row else "")
+        error = rollup_retry_status(engine) or (rollup_error_detail(error_row[0]) if error_row else "")
         if error:
             last_error, was_truncated = _bounded_operator_field(error)
             payload["last_error"] = last_error

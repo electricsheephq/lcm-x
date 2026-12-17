@@ -723,6 +723,84 @@ def test_changed_input_and_operator_rebuild_reset_retry(parts, monkeypatch):
     assert len(model.requests) >= 3 and "T17:00:00+00:00" in model.requests[2]
 
 
+@pytest.mark.parametrize(("child", "parent", "parent_date", "builder"), [
+    ("day", "week", MONDAY, build_day),
+    ("week", "month", MONTH, build_week),
+])
+@pytest.mark.parametrize("prior_wait", [False, True])
+def test_parent_recovers_when_building_child_is_restored(
+    parts, monkeypatch, child, parent, parent_date, builder, prior_wait,
+):
+    store, dag, config, clock = parts
+    leaf = _node(dag, "First-level source.", [_ts(MONDAY)])
+    model = Model()
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    for _ in range(3):
+        run_rollup_maintenance(dag, config, SCOPE)
+    assert _row(parts, parent, parent_date)["status"] == "ready"
+
+    if child == "day":
+        merged = _node(dag, "Merged source.", [_ts(MONDAY)], depth=1, children=(leaf,))
+        with dag.connection:
+            dag.connection.execute("UPDATE summary_nodes SET summary='Repaired.' WHERE node_id=?", (merged,))
+        store.drain_invalidations(event_limit=256, day_budget=256)
+    else:
+        store.stale_aggregates_for_day(MONDAY, SCOPE)
+    clock.current += timedelta(minutes=10)
+    model.requests.clear()
+    claim = RollupStore.upsert_building
+    errors = []
+
+    def claim_then_run_other_builder(self, kind, start, scope, **kwargs):
+        token = claim(self, kind, start, scope, **kwargs)
+        if self is store and kind == child:
+            assert token is not None
+            assert run_rollup_maintenance(dag, config, SCOPE) == 0
+            row = _row(parts, parent, parent_date)
+            assert row["status"] == "stale"
+            errors.append(row["error"])
+            if prior_wait:
+                # Model a wait row persisted by the previous version.
+                policy = rollup_builder._rollup_retry_policy(config)
+                error = f"rollup-wait {row['generation']} {policy}\nincomplete: {child} {MONDAY}"
+                with store.connection:
+                    store.connection.execute(
+                        "UPDATE lcm_rollups SET error=? WHERE rollup_id=?", (error, row["rollup_id"]),
+                    )
+        return token
+
+    monkeypatch.setattr(RollupStore, "upsert_building", claim_then_run_other_builder)
+    result = _build(parts, builder, MONDAY, model, attempt_cutoff=clock.current.isoformat())
+    assert result is not None and result["status"] == "ready"
+    assert errors and child in errors[0]
+    if not prior_wait:
+        assert not errors[0].startswith("rollup-wait ")
+    clock.current += timedelta(minutes=10)
+    assert run_rollup_maintenance(dag, config, SCOPE) == 0
+    assert _row(parts, parent, parent_date)["status"] == "ready"
+    assert model.requests == []
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_retry_slots_depend_on_fresh_work(parts, monkeypatch, fresh):
+    _, dag, config, clock = parts
+    config.rollup_builds_per_pass = 3
+    model = Model(lambda text, _: ("Unavailable.", 3))
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", model)
+    for offset in range(3):
+        _node(dag, f"Old source {offset}.", [_ts(MONDAY + timedelta(days=offset))])
+    assert run_rollup_maintenance(dag, config, SCOPE) == 3
+    clock.current += timedelta(hours=1, minutes=10)
+    if fresh:
+        _node(dag, "Fresh source.", [_ts(FRIDAY)])
+    model.requests.clear()
+    model.answer = "Dated account."
+    assert run_rollup_maintenance(dag, config, SCOPE) == (2 if fresh else 3)
+    if fresh:
+        assert "Fresh source." in model.requests[0]
+        assert sum(_row(parts, "day", MONDAY + timedelta(days=n))["status"] == "ready" for n in range(3)) == 1
+
+
 def test_full_candidate_window_and_quiet_pass(parts, monkeypatch):
     store, dag, config, clock = parts
     _node(dag, "Older, complete day.", [_ts(MONDAY)])

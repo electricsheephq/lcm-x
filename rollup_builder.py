@@ -599,6 +599,8 @@ def build_day(
                 return None
             source_ids, fingerprint, text = inputs
             publication = {"validate": lambda connection: read(connection) == inputs}
+            _, week, month = store._period_starts_for_day(day)
+            publication["parents"] = [("week", week), ("month", month)]
         else:
             sources = _daily_sources(dag, scope, day, **read_options)
             source_ids = sorted(int(source["node_id"]) for source in sources)
@@ -642,9 +644,6 @@ def build_day(
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
         )
-        if publication:
-            _, week, month = store._period_starts_for_day(day)
-            publication["parents"] = [("week", week), ("month", month)]
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
         if published and not publication:
             # A (re)built daily makes any already-published week/month that
@@ -903,9 +902,12 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap):
         )
     }
     required, blocked, missing, work = set(), [], [], {}
+    building = False
 
     def ready(child):
+        nonlocal building
         row = rows.get(child)
+        building |= row is not None and row[0] == "building"
         label = " ".join(child)
         if row and row[0] == "ready":
             if (row[1] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX).startswith("first:"):
@@ -932,7 +934,7 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap):
         if child[0] == "week":
             ready(child)
     if blocked or not required:
-        return ([], "", ""), blocked, missing
+        return ([], "", ""), blocked, missing, building
 
     children = [(kind, key, rows[kind, key][2]) for kind, key in sorted(required, key=lambda child: child[1])]
     ids = [rows[child][3] for child in required]
@@ -943,7 +945,7 @@ def _first_aggregate_input(connection, kind, start, end, scope, cap):
     if len(source_ids) > cap:
         raise RollupWorkLimitExceeded(f"aggregate source union exceeds bounded work limit ({cap})")
     text = "\n\n".join(f"[{kind.title()} {key} (UTC)]\n{body}" for kind, key, body in children)
-    return (source_ids, "first:" + _stable_hash(children), text), blocked, missing
+    return (source_ids, "first:" + _stable_hash(children), text), blocked, missing, building
 
 
 def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
@@ -952,11 +954,11 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
         return _first_aggregate_input(connection, kind, start, end, scope, cap)
 
     snapshot = _read_first(dag, read)
-    (source_ids, fingerprint, text), blocked, missing = snapshot
+    (source_ids, fingerprint, text), blocked, missing, building = snapshot
     if blocked:
         now = datetime.now(timezone.utc)
         store.seed_missing([target for target in missing if _period_end(*target[:2]) <= now])
-        store.defer_incomplete(token, "incomplete: " + ", ".join(blocked))
+        store.defer_incomplete(token, "incomplete: " + ", ".join(blocked), wait_for_change=not building)
         return None
     if not text:
         store.resolve_no_source(token)
@@ -968,8 +970,9 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
         return None
     def validate(connection):
         return read(connection) == snapshot
+    parents = [("month", start.replace(day=1).isoformat())] if kind == "week" and start.month == end.month else []
     if not (attempt_cutoff is not None and _restore_unchanged_rollup(
-        store, token, source_ids, fingerprint, max_tokens=max_tokens, validate=validate,
+        store, token, source_ids, fingerprint, max_tokens=max_tokens, validate=validate, parents=parents,
     )):
         try:
             token.retry.fingerprint = fingerprint
@@ -980,7 +983,6 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
         except RollupContextLengthRefused:
             _park_context_length_refusal(store, token, kind, start, park_key)
             return None
-        parents = [("month", start.replace(day=1).isoformat())] if kind == "week" and start.month == end.month else []
         store.mark_ready(token, summary, count, source_ids, fingerprint, validate=validate, parents=parents)
     return store.get_rollup(kind, start.isoformat(), scope, **page)
 
@@ -1240,9 +1242,10 @@ def _day_due(connection, scope: str, end: datetime, now: datetime) -> bool:
     return coverage.proof == "exact" and not coverage.uncovered
 
 
-def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, within_budget):
+def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, within_budget, build_count):
     policy = _rollup_retry_policy(config)
     for retry in (False, True):
+        fresh_builds = build_count()
         for kind in ("day", "week", "month"):
             lower, upper = ("", now.date().isoformat())
             if per_turn and kind != "day":
@@ -1267,7 +1270,8 @@ def _first_candidates(dag, config, scope, now, cap, window, per_turn, coverage, 
                     if retry and _first_retry_waits(dag, kind, start, scope, cap, error, now):
                         continue
                     yield kind, start, False
-                    if retry:
+                    # In a mixed pass, limit retries that actually used a model slot.
+                    if retry and fresh_builds and build_count() > fresh_builds:
                         return
                 upper = rows[-1][0]
 
@@ -1282,21 +1286,29 @@ def _first_retry_waits(dag, kind, start, scope, cap, error, now):
                 inputs = _first_day_input(dag.connection, scope, start, cap)
             else:
                 day, end = _period_window(kind, start)
-                inputs, _, _ = _first_aggregate_input(dag.connection, kind, day, end, scope, cap)
+                inputs, *_ = _first_aggregate_input(dag.connection, kind, day, end, scope, cap)
     except Exception:
         return True
     return (inputs[1] if inputs else "") == fingerprint
+
+
+ROLLUP_ERROR_HEADER_MAX_CHARS = 160
+
+
+def rollup_error_detail(error: str) -> str:
+    header, separator, detail = error.partition("\n")
+    return detail if separator and header.startswith(("rollup-retry ", "rollup-wait ")) else error
 
 
 def rollup_retry_status(engine):
     if not getattr(engine._config, "rollup_from_first_level", False):
         return ""
     row = engine._dag.connection.execute(
-        "SELECT substr(error, instr(error, char(10)) + 1, 801) FROM lcm_rollups "
+        "SELECT substr(error, 1, ?) FROM lcm_rollups "
         "WHERE scope=? AND error GLOB 'rollup-retry *' ORDER BY rollup_id DESC LIMIT 1",
-        (engine.current_session_id,),
+        (801 + ROLLUP_ERROR_HEADER_MAX_CHARS, engine.current_session_id),
     ).fetchone()
-    return row[0] if row else ""
+    return rollup_error_detail(row[0])[:801] if row else ""
 
 
 def run_rollup_maintenance(
@@ -1439,9 +1451,10 @@ def run_rollup_maintenance(
             catchup_remaining.update((kind, start) for kind, start, early in aggregates if early)
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
+        builds_started = 0
         if first:
             rows = _first_candidates(dag, config, scope, now, cap, candidates_per_query,
-                                     turn_key is not None, coverage, within_budget)
+                                     turn_key is not None, coverage, within_budget, lambda: builds_started)
             attempt_cutoff = now.isoformat()
         elif turn_key is None:
             rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
@@ -1454,7 +1467,6 @@ def run_rollup_maintenance(
             "week": build_week,
             "month": build_month,
         }
-        builds_started = 0
         summarization_started = False
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
