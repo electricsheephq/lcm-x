@@ -32,6 +32,11 @@ def main(argv=None):
         sub.add_argument('--' + name, required=True, type=int if name == 'generation' else str)
     for name in ('origin', 'owner-file', 'objects-dir'):
         sub.add_argument('--' + name, type=Path)
+    sub.add_argument(
+        '--hermes-home',
+        type=Path,
+        help='Additional Hermes home directory to refuse as a restore target (adds to, never removes, other home checks).',
+    )
     sub.add_argument('--transcript', action='append', default=[])
     args = parser.parse_args(argv)
     if 'hermes_lcm' not in sys.modules:
@@ -63,7 +68,7 @@ def main(argv=None):
         if args.command == 'restore':
             result = cloud_restore.restore(transport, prefix, args.copy_id, args.generation, args.to,
                 origin=args.origin, owner_file=args.owner_file, transcripts=args.transcript,
-                objects_dir=args.objects_dir, reader_argv=None)
+                objects_dir=args.objects_dir, reader_argv=None, hermes_home=args.hermes_home)
         else:
             hooks = cloud_guard.install(args.home, args.copy_id, transport, prefix, uploader=cloud_copy) if args.command == 'publish' else {}
             manifest = cloud_copy.publish(args.home, args.copy_id, transport, prefix,
