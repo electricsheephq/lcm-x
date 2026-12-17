@@ -291,7 +291,8 @@ def test_main_tool_behavior(report):
             # With local days, lcm_recent never returns another day's event.
             assert arms["S"]["outcome"] != "wrong" and not arms["S"]["raw"]["extra"], cell
         else:
-            assert arms["S"]["outcome"] == "NOT_BUILT"
+            assert arms["S"]["bounds"] == [cell["day"], cell["day"]]
+            assert arms["S"]["raw"] == local["raw"]
         if cell["tool"] == "lcm_recent":
             assert u["raw"]["returned"] or (u["outcome"] == "unusable" and u["raw"]["reason"])
             if cell["store"] != "UTC":

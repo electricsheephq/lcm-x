@@ -834,8 +834,11 @@ By default every day of the rollups and of `lcm_recent` runs from midnight to mi
 `LCM_LOCAL_DAYS=true` to use the days of `LCM_SUMMARY_TIME_ZONE` instead. Weeks start on the local
 Monday and months on the local first. `today` and `yesterday` follow the zone, the response of
 `lcm_recent` names it in `time_zone`, and its `window` stays in exact UTC instants. A day can last 23
-or 25 hours when the clocks change, and a date the zone skipped is an empty day. The setting does not
-change search bounds in `lcm_grep` or `lcm_recall`.
+or 25 hours when the clocks change, and a date the zone skipped is an empty day for `lcm_recent`.
+With the setting on, `lcm_grep` and `lcm_recall` accept plain `YYYY-MM-DD` dates as search bounds.
+Use the same date for `time_from` and `time_to` to search the whole local day. The response names
+the zone in `time_zone`. Search rejects dates the zone skipped and compact date strings such as
+`20261125`. Unix seconds and timestamps with an offset or `Z` keep their meaning.
 
 The store notes the zone its rollups were built for. When the zone or the setting changes, the next
 maintenance pass marks every rollup stale, adds the days, weeks and months the content now falls in,

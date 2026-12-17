@@ -18,7 +18,7 @@ import unicodedata
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import cache, partial
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
@@ -87,6 +87,7 @@ from . import expand_tools as _expand_tools
 from .presets import preset_status_payload
 from . import recent as _recent
 from .retrieval_context import RetrievalContext
+from .rollup_periods import RollupCalendar
 from .retrieval_core import (
     _hit_identity,
     _lcm_recall_excerpt_expand_hint,
@@ -375,6 +376,41 @@ def _parse_optional_timestamp(value: Any, name: str) -> tuple[float | None, str 
             return None, f"{name} ISO timestamp must include a timezone offset or Z"
         timestamp = parsed.timestamp()
     return (timestamp, None) if math.isfinite(timestamp) else (None, non_finite)
+
+
+def _parse_search_time_bounds(
+    args: Dict[str, Any], config: Any,
+) -> tuple[float | None, float | None, str | None, str | None]:
+    calendar = RollupCalendar.from_config(config)
+    zone = None
+    bounds = []
+    for name in ("time_from", "time_to"):
+        value = args.get(name)
+        if calendar.enabled and isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value.strip()):
+            compact = value.strip()
+            return None, None, None, f"{name} must use {compact[:4]}-{compact[4:6]}-{compact[6:]} for a date"
+        if calendar.enabled and isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            try:
+                day = date.fromisoformat(value)
+            except ValueError:
+                return None, None, None, f"{name} is not a valid date: {value}"
+            try:
+                start, end = calendar.bounds("day", day)
+            except (ValueError, OverflowError):
+                return None, None, None, f"{name} date {value} is outside the supported range in {calendar.name}"
+            if start >= end:
+                return None, None, None, f"{name} date {value} does not exist in {calendar.name}"
+            zone = calendar.name
+            timestamp = start.timestamp() if name == "time_from" else math.nextafter(end.timestamp(), -math.inf)
+        else:
+            timestamp, error = _parse_optional_timestamp(value, name)
+            if error:
+                return None, None, None, error
+        bounds.append(timestamp)
+    lower, upper = bounds
+    if lower is not None and upper is not None and upper < lower:
+        return None, None, None, "time_to must be greater than or equal to time_from"
+    return lower, upper, zone, None
 
 
 def _parse_grep_role(value: Any) -> tuple[str | None, str | None]:
@@ -1439,14 +1475,9 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return json.dumps({"error": role_error})
-    time_from, time_from_error = _parse_optional_timestamp(args.get("time_from"), "time_from")
-    if time_from_error:
-        return json.dumps({"error": time_from_error})
-    time_to, time_to_error = _parse_optional_timestamp(args.get("time_to"), "time_to")
-    if time_to_error:
-        return json.dumps({"error": time_to_error})
-    if time_from is not None and time_to is not None and time_to < time_from:
-        return json.dumps({"error": "time_to must be greater than or equal to time_from"})
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    if time_error:
+        return json.dumps({"error": time_error})
     summary_filter_active = role is not None or conversation_id is not None
     raw_message_filter_active = summary_filter_active or time_from is not None or time_to is not None
     externalized_filter_active = raw_message_filter_active or source is not None
@@ -1933,6 +1964,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["time_from"] = time_from
     if time_to is not None:
         response["time_to"] = time_to
+    if time_zone is not None:
+        response["time_zone"] = time_zone
     if summary_filter_active:
         response["summary_results_omitted"] = True
     if externalized_results_omitted:
@@ -2425,14 +2458,9 @@ def _lcm_grep_semantic(
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return {"error": role_error}
-    time_from, time_from_error = _parse_optional_timestamp(args.get("time_from"), "time_from")
-    if time_from_error:
-        return {"error": time_from_error}
-    time_to, time_to_error = _parse_optional_timestamp(args.get("time_to"), "time_to")
-    if time_to_error:
-        return {"error": time_to_error}
-    if time_from is not None and time_to is not None and time_to < time_from:
-        return {"error": "time_to must be greater than or equal to time_from"}
+    time_from, time_to, _, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    if time_error:
+        return {"error": time_error}
 
     def degraded(reason: str) -> dict[str, Any]:
         if not allow_fallback:
@@ -5212,14 +5240,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if not query:
         return json.dumps({"error": "No query provided"})
 
-    time_from, time_from_error = _parse_optional_timestamp(args.get("time_from"), "time_from")
-    if time_from_error:
-        return json.dumps({"error": time_from_error})
-    time_to, time_to_error = _parse_optional_timestamp(args.get("time_to"), "time_to")
-    if time_to_error:
-        return json.dumps({"error": time_to_error})
-    if time_from is not None and time_to is not None and time_to < time_from:
-        return json.dumps({"error": "time_to must be greater than or equal to time_from"})
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    if time_error:
+        return json.dumps({"error": time_error})
     time_window = (
         {"time_from": time_from, "time_to": time_to}
         if time_from is not None or time_to is not None else None
@@ -5904,6 +5927,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ),
         delivery_order=delivery_order,
         **({"time_window": time_window} if time_window else {}),
+        **({"time_zone": time_zone} if time_zone is not None else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
     if copy_filter is None or delivery_unit == "session":
