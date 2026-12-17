@@ -102,6 +102,7 @@ def deliver_recall(
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
     time_window: dict[str, float | None] | None = None,
+    time_zone: str | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -468,6 +469,8 @@ def deliver_recall(
     }
     if time_window is not None:
         response["time_window"] = time_window
+    if time_zone is not None:
+        response["time_zone"] = time_zone
     if session_floor_info is not None:
         response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
     if later_statements is not None:

@@ -293,7 +293,8 @@ def test_main_tool_behavior(report):
             # A day with items returns at least one item of that day.
             assert not arms["S"]["raw"]["gold"] or arms["S"]["raw"]["returned"], cell
         else:
-            assert arms["S"]["outcome"] == "NOT_BUILT"
+            assert arms["S"]["bounds"] == [cell["day"], cell["day"]]
+            assert arms["S"]["raw"] == local["raw"]
         if cell["tool"] == "lcm_recent":
             assert u["raw"]["returned"] or (u["outcome"] == "unusable" and u["raw"]["reason"])
             if cell["store"] != "UTC":

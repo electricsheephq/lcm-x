@@ -1353,7 +1353,7 @@ def recall_guidance_schemas(schemas, variant):
 
 
 def local_day_schemas(schemas, calendar):
-    """With local days on, ``lcm_recent`` says its days are days of the configured zone."""
+    """Advertise calendar dates in the configured zone when local days are on."""
     if not calendar.enabled:
         return schemas
     selected = []
@@ -1371,5 +1371,16 @@ def local_day_schemas(schemas, calendar):
                     + f" Dates, today and yesterday are {calendar.name} dates; window instants stay in UTC.",
                 }}},
             }
+        elif schema.get("name") in {"lcm_grep", "lcm_recall"}:
+            params = schema["parameters"]
+            properties = dict(params["properties"])
+            for name, edge in (("time_from", "start"), ("time_to", "end")):
+                bound = properties[name]
+                properties[name] = {
+                    **bound,
+                    "description": bound["description"]
+                    + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
+                }
+            schema = {**schema, "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected
