@@ -3814,11 +3814,12 @@ class LCMEngine(
                                         if until > now}, key: now + rest}
 
     @contextlib.contextmanager
-    def _retry_summary_breaker(self, budget):
+    def _retry_summary_breaker(self, budget, deadline):
         """#3202: the covered-messages attempt's call runs on copies of the summary circuit, the spend guard and the route
         estimates; the yielded function gives a stored leaf's writes to the engine's own. Once the call is made, the
-        attempt's own marker stops every further call: an attempt makes one call. The marker and the rest are set right
-        before the provider is called, also when main's call has already taken the pass's spend-guard slot."""
+        attempt's own marker stops every further call: an attempt makes one call. Right before the provider is called,
+        with less than the route's usual call time left before ``deadline`` no call is made and no rest starts; else the
+        marker and the rest are set, also when main's call has already taken the pass's spend-guard slot."""
         shared, events, rests = self._summary_circuit_breaker, [], dict(getattr(self, "_covered_aside_brake", {}))
         with shared._lock:
             private = copy.copy(shared)
@@ -3839,7 +3840,9 @@ class LCMEngine(
                 return got
             setattr(on, name, record)
 
-        def admit():
+        def admit(route_key):
+            if deadline - time.monotonic() < budget.estimate(route_key):
+                raise SweepBudgetExhausted("the covered-messages attempt has no usual call time left", reason="covered_aside_time")
             budget.covered_aside_called = True
             self._rest_covered_aside(self._hold_conversation_key())
         def allows(model, **kwargs):  # once its call is made, no further route, level or rescue

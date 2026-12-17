@@ -99,8 +99,10 @@ def test_one_compress_commits_the_aside_only_with_its_leaf(tmp_path, monkeypatch
             assert _covered(engine) == ids[:6]
         assert [row["store_id"] for row in _rows(engine)] == ids
         logs = [r.message for r in caplog.records if "covered messages set aside" in r.message]
-        # #3202: the aside is recorded only with its stored leaf.
-        assert logs == ([] if failure else ["LCM covered messages set aside: 1 left"])
+        # #3202: the aside is recorded only with its stored leaf. A locked write is a failed repair: one warning (the
+        # summariser is stubbed above the provider seam here, so the attempt's call marker is not set).
+        assert logs == (["LCM covered messages set aside: the repair failed (no call was made); nothing is stored"]
+                        if failure == "locked" else [] if failure else ["LCM covered messages set aside: 1 left"])
     finally:
         engine.shutdown()
 

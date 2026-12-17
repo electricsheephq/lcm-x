@@ -260,6 +260,8 @@ _ACCEPTED |= {f"_foreground_budget.{field}" for field in ("pre_leaf", "estimates
 # #3202: not saved, as the attempt runs after main's own course and nothing reads them after it: the summary call's
 # per-call flags, the pass's spend slot and catch-up state, and its selection cache.
 _ACCEPTED |= {"_last_leaf_level_3_verbatim", "_last_leaf_content_filter_error"}
+# #3202: a repair that stores nothing moves its seconds out of the pass's clock, and names them on the stop line.
+_ACCEPTED |= {"_foreground_budget.t0", "_foreground_budget.covered_aside_seconds"}
 _TRACED = {"_conn", "_write_lock", "_db_lock", "_lock"}
 # The call that was made (its spend and route estimates), and the retry's own rest.
 _CALL_ACCOUNTING = {"_summary_spend_guard._calls", "_foreground_estimates.calls", "_covered_aside_brake"} | {
@@ -424,7 +426,7 @@ def test_a_retry_that_prepares_and_gives_no_result_puts_the_shared_state_back(tm
         # A call that was made ends the pre-leaf phase's SQL trace (#1127), which feeds one warning line only, and
         # stays in the route estimates and the spend slot.
         budget_changed = _changed(before[1], after[1])
-        assert budget_changed <= {"pre_leaf", "catchup_open", "catchup_ended", "slot_taken"} | (
+        assert budget_changed <= {"pre_leaf", "catchup_open", "catchup_ended", "slot_taken", "t0", "covered_aside_seconds"} | (
                 {"estimates", "covered_aside_called"} if called else set()), budget_changed
         assert before[3:7] == after[3:7]  # occurrence registry, larger-input pauses, lineage, focus
 
@@ -647,6 +649,6 @@ def test_a_retry_summary_error_is_logged_with_its_traceback(tmp_path, monkeypatc
         engine.compress(view, current_tokens=count_messages_tokens(view))
     finally:
         engine.shutdown()
-    records = [r for r in caplog.records if "retry's leaf was not summarised" in r.getMessage()]
+    records = [r for r in caplog.records if "the repair failed" in r.getMessage()]
     assert len(records) == 1 and records[0].exc_info is not None
     assert "maximum context length exceeded" in caplog.text

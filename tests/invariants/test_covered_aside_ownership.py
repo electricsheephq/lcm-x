@@ -327,12 +327,12 @@ def _assert_retry_stops_before(engine, monkeypatch, view, ids, contradicted_stam
     retry = engine._retry_covered_leaf
     retry_touched = set()
 
-    def observe(state, leaf, action, dependents, step_done):
-        choice = retry(state, leaf, action, dependents, step_done)
-        if choice is not None:
-            second, _, commit = choice
+    def observe(state, leaf, action, dependents):
+        choice = retry(state, leaf, action, dependents)
+        if choice is not None:  # #3202: stored; the rows it set aside are on the pass's budget
+            second = choice[0]
             (_, _, consumed, _, _), _, _ = engine._proven_leaf_consumption(second, second.summary_input_chunk, dependents)
-            retry_touched.update(row.get("timestamp") for row in [*commit.aside_rows, *consumed])
+            retry_touched.update(row.get("timestamp") for row in [*state.budget.aside_rows, *consumed])
         return choice
 
     monkeypatch.setattr(engine, "_retry_covered_leaf", observe)

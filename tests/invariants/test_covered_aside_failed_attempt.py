@@ -23,7 +23,7 @@ import hermes_lcm.identity_anchor as identity_anchor
 import hermes_lcm.store_complete as store_complete
 from hermes_lcm.engine import LCMEngine, _summary_part_text
 from tests.invariants.test_covered_aside_narrow_form import _Clock, _fresh_pass, _long_tail, _rv_make
-from tests.invariants.test_covered_messages_aside import _ends_as_main, _seed
+from tests.invariants.test_covered_messages_aside import _ends_as_main, _seed, _user
 from tests.invariants.test_issue_2815_uid_restart import _open
 from tests.test_host_uid_shadow import _state_db
 from hermes_lcm.lifecycle_state import LifecyclePublicationConflictError
@@ -32,7 +32,15 @@ from tests.test_issue_581_582_store_complete_survival import _covered, _rows, _s
 
 SUMMARY = "Earlier turns.\nExpand for details about: turns"
 KINDS = ["hang", "provider-error", "empty-reply", "not-shorter", "config-error", "quota-error", "context-length",
-         "publication-refused", "publication-locked", "publication-conflict", "binding-changes", "cancelled"]
+         "publication-refused", "publication-locked", "publication-conflict", "binding-changes", "cancelled",
+         "select-exc", "prep-exc", "select-locked", "publication-ioerr", "gate-exc"]
+# Exceptions forced inside the repair, at every pass it reaches that step: where, and what.
+FORCED = {"select-exc": ("select", lambda: ValueError("forced in the repair's selection")),
+          "select-locked": ("select", lambda: sqlite3.OperationalError("database is locked")),
+          "prep-exc": ("prepare", lambda: RuntimeError("forced in the repair's preparation")),
+          "gate-exc": ("gate", lambda: RuntimeError("forced in the repair's gate")),
+          "publication-ioerr": ("publish", lambda: sqlite3.DatabaseError("disk I/O error"))}
+NO_CALL = ("select-exc", "prep-exc", "select-locked", "gate-exc")  # forced before the attempt's call
 ERRORS = {"provider-error": "provider unavailable", "config-error": "Error code: 404 - model not found: m1",
           "quota-error": "Error code: 429 - rate limit exceeded", "context-length": "maximum context length exceeded"}
 MODULES = (escalation, lcm_compaction, store_complete, identity_anchor, host_uid)
@@ -43,6 +51,8 @@ ALLOWED = ("engine._identity_anchor_text_memo", "engine._hidden_backlog_unknown_
            "engine._open_tool_group_cut_logged", "engine._contiguity_hole_logged", "engine._unattributed_leaf_warned",
            "engine._foreground_budget.pre_leaf", "engine._thread_context.foreground_budget.pre_leaf",
            "engine._covered_aside_brake", "engine._foreground_budget.covered_aside_called",  # the rest; the pass's marker
+           # The repair's seconds, moved out of the pass's clock and named on the stop line.
+           "engine._foreground_budget.t0", "engine._foreground_budget.covered_aside_seconds",
            # Not saved, as nothing reads them after the attempt's place: per-call flags, the pass's slot and cache.
            "engine._last_leaf_level_3_verbatim", "engine._last_leaf_content_filter_error",
            "engine._foreground_budget.slot_taken", "engine._foreground_budget.catchup", "cache",
@@ -138,28 +148,55 @@ class _Attempt:
 
     def __init__(self, monkeypatch, clock, kind):
         self.kind, self.clock, self.inside, self.calls, self.binding_changed = kind, clock, [], [], False
-        self.records, self.main_seconds = [], 0.0
+        self.records, self.main_seconds, self.chosen, self.repairing, self.raised, self.figures = [], 0.0, False, False, 0, []
+        self.slowed = 0
         choose, retry, build, publish = (LCMEngine._choose_covered_leaf, LCMEngine._retry_covered_leaf,
                                          LCMEngine._build_leaf_publication, LCMEngine._publish_selected_leaf)
-        changed = LCMEngine._compress_binding_changed
+        select, prepare, finish = (LCMEngine._select_leaf_candidate, LCMEngine._prepare_leaf_input,
+                                   LCMEngine._finish_foreground_budget)
+        changed, anchored = LCMEngine._compress_binding_changed, lcm_compaction.identity_anchor_enabled
         attempt = self
 
         def choosing(engine, *args):
             attempt.inside.append(True)
             try:
-                return choose(engine, *args)
+                got = choose(engine, *args)
+                attempt.chosen = got is not None
+                return got
             finally:
                 attempt.inside.pop()
                 attempt.binding_changed = False
 
         def retrying(engine, *args):
             before = _state(engine)
-            got = None
+            got, attempt.repairing = None, True
             try:
                 got = retry(engine, *args)
                 return got
             finally:
+                attempt.repairing = False
                 attempt.records.append((got, before, _state(engine)))
+
+        def selecting(engine, *args):
+            if attempt.inside:
+                attempt.force("select")
+            return select(engine, *args)
+
+        def preparing(engine, state, *args):
+            if attempt.inside:
+                attempt.force("prepare")
+            got = prepare(engine, state, *args)
+            if attempt.inside and attempt.kind == "slow-prep":  # less than one usual call time is left, but 15 s
+                attempt.slowed += 1
+                left = max(15.5, state.budget.estimate(engine._primary_summary_route()) - 1.0)
+                attempt.clock.offset += state.budget.usable_deadline - time.monotonic() - left
+            return got
+
+        def finishing(engine, budget, *args, **kwargs):  # the stop line's figures: elapsed, pre, calls, finalize
+            now, first, last = time.monotonic(), budget.first_call_started, budget.last_call_ended
+            attempt.figures.append((round(now - budget.t0), None if first is None else round(first - budget.t0),
+                                    None if last is None else round(last - first), None if last is None else round(now - last)))
+            return finish(engine, budget, *args, **kwargs)
 
         def building(engine, state, leaf, *args):
             if leaf.aside_count and attempt.kind == "publication-refused":
@@ -167,8 +204,9 @@ class _Attempt:
             return build(engine, state, leaf, *args)
 
         def publishing(engine, state, leaf, *args, **kwargs):  # the store write of the attempt's leaf
-            if leaf.aside_count and attempt.kind in ("publication-locked", "publication-conflict"):
+            if leaf.aside_count and attempt.kind in ("publication-locked", "publication-conflict", "publication-ioerr"):
                 def failing(*_args, **_kwargs):
+                    attempt.force("publish")
                     if attempt.kind == "publication-locked":
                         raise sqlite3.OperationalError("database is locked")
                     raise LifecyclePublicationConflictError("forced conflict at the attempt's publication")
@@ -182,17 +220,30 @@ class _Attempt:
         monkeypatch.setattr(LCMEngine, "_retry_covered_leaf", retrying)
         monkeypatch.setattr(LCMEngine, "_build_leaf_publication", building)
         monkeypatch.setattr(LCMEngine, "_publish_selected_leaf", publishing)
+        monkeypatch.setattr(LCMEngine, "_select_leaf_candidate", selecting)
+        monkeypatch.setattr(LCMEngine, "_prepare_leaf_input", preparing)
+        monkeypatch.setattr(LCMEngine, "_finish_foreground_budget", finishing)
+        monkeypatch.setattr(lcm_compaction, "identity_anchor_enabled",  # the repair's gate, before its choice
+                            lambda: (attempt.repairing and not attempt.inside and attempt.force("gate")) or anchored())
         monkeypatch.setattr(LCMEngine, "_compress_binding_changed",
                             lambda engine: attempt.binding_changed or changed(engine))
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", escalation.summarize_with_escalation)
         monkeypatch.setattr(escalation, "_invoke_summary_llm", self.provider)
 
+    def force(self, stage):
+        if FORCED.get(self.kind, ("",))[0] == stage:
+            self.raised += 1
+            raise FORCED[self.kind][1]()
+
     def provider(self, prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
         self.calls.append(("attempt" if self.inside else "main", model, timeout))
         if not self.inside:
+            if timeout is not None and self.main_seconds > timeout:  # the host ends a call at its timeout
+                self.clock.offset += timeout
+                raise TimeoutError("auxiliary stream timed out at the host compression deadline")
             self.clock.offset += self.main_seconds
             return SUMMARY
-        if self.kind in ("publication-refused", "publication-locked", "publication-conflict", "answers"):
+        if self.kind in ("publication-refused", "publication-locked", "publication-conflict", "publication-ioerr", "answers"):
             return SUMMARY
         if self.kind == "cancelled":
             raise asyncio.CancelledError()
@@ -226,13 +277,16 @@ def _outcome(engine, returned, raised):
         admitted=engine.should_compress(engine.threshold_tokens + 1),
         spend=len(engine._summary_spend_guard._calls),
         estimates=sorted((route, [round(wall, 1) for wall in walls]) for route, walls in engine._foreground_estimates.calls.items()),
+        finalize=[round(wall) for wall in engine._foreground_estimates.finalize],
         circuit=(sorted(breaker._failures.items()), sorted(breaker._open_until.items()), repr(breaker._route_state)))
 
 
 def _with_and_without(tmp_path, monkeypatch, clock, kind, main):
-    """The same chat run with the attempt and with the attempt switched off: each pass's outcome, the attempt's calls
-    per pass and whether the attempt rests after it. Main makes no call (the reported chat), or its own calls of
-    ``main`` seconds come first (the second review's chat 12, whose pass 1 holds the attempt)."""
+    """The same chat run with the attempt and with the attempt switched off: each pass's outcome with its stop-line
+    figures, the attempt's calls per pass and whether the attempt rests after it. Main makes no call (the reported
+    chat), or its own calls of ``main`` seconds come first (the second review's chat 12, whose pass 1 holds the
+    attempt). Then the first review's follow-up: an hour later, every hold and rest run out, the repair off in both
+    arms, one pass whose own call takes 105 s."""
     outcomes, handed = {}, []
     for arm in ("off", "attempt"):
         path = tmp_path / arm
@@ -250,18 +304,23 @@ def _with_and_without(tmp_path, monkeypatch, clock, kind, main):
             trail, called, rests = [], [], []
             try:
                 for step in range(3 if main is None else 4):
-                    raised, calls = None, len(attempt.calls)
+                    raised, calls, figures = None, len(attempt.calls), len(attempt.figures)
                     try:
                         view = engine.compress(view, current_tokens=count_messages_tokens(view))
                     except BaseException as exc:  # noqa: BLE001 - a cancellation is compared, not raised
                         raised, view = type(exc).__name__, handed[step]
                     if arm == "off":
                         handed.append(view)
-                    trail.append(_outcome(engine, None if raised else view, raised))
+                    trail.append({**_outcome(engine, None if raised else view, raised), "figures": attempt.figures[figures:]})
                     called.append([who for who, _, _ in attempt.calls[calls:]].count("attempt"))
                     rests.append(engine._covered_aside_rests())
                     engine.note_turn_complete()
                     clock.offset += 60
+                clock.offset += 4000
+                patch.setattr(LCMEngine, "_retry_covered_leaf", lambda *args, **kwargs: None)
+                attempt.main_seconds, figures = 105.0, len(attempt.figures)
+                view = engine.compress(view, current_tokens=count_messages_tokens(view))
+                trail.append({**_outcome(engine, view, None), "figures": attempt.figures[figures:]})
             finally:
                 engine.shutdown()
             outcomes[arm] = trail, called, rests, attempt
@@ -280,7 +339,11 @@ def test_a_failed_attempt_leaves_no_trace(tmp_path, monkeypatch, clock, kind, ma
     if kind == "not-shorter" and main is not None:  # chat 12's source is small: stored whole, the accepted rule
         assert sum(called) == 1 and any(got is not None for got, _, _ in attempt.records)
         return
-    assert sum(called) == 1 and rests[called.index(1)], (called, rests)  # one call; the rest from it on
+    if kind in NO_CALL:  # a fault that recurs at every pass: it is met once, then the repair rests; no call
+        assert sum(called) == 0 and attempt.raised == 1 and any(rests), (called, attempt.raised, rests)
+    else:
+        assert sum(called) == 1 and rests[called.index(1)], (called, rests)  # one call; the rest from it on
+        assert attempt.raised == (kind in FORCED)
     if kind == "cancelled":
         at = called.index(1)
         assert trail[at]["raised"] == "CancelledError" and control[at]["raised"] is None
@@ -304,7 +367,7 @@ def test_a_failed_attempt_writes_only_its_rest(tmp_path, monkeypatch, clock, kin
         _fresh_pass(engine, view)
     finally:
         engine.shutdown()
-    assert [who for who, _, _ in attempt.calls].count("attempt") == 1, attempt.calls
+    assert [who for who, _, _ in attempt.calls].count("attempt") == (kind not in NO_CALL), attempt.calls
     tried = [(before, after) for got, before, after in attempt.records if got is None]
     assert tried and len(tried) == len(attempt.records)
     for before, after in tried:
@@ -548,14 +611,14 @@ def test_a_disabled_spend_guard_still_rests_the_attempt(tmp_path, monkeypatch, c
 
 
 def test_a_stored_write_that_fails_leaves_no_trace(tmp_path, monkeypatch, clock, caplog):
-    """The attempt's leaf is summarised and published, and its write in the caller hits a locked database: nothing is
-    stored, the shared spend guard, circuit and estimates (finalize included) are as before, and the retry rests."""
+    """The attempt's leaf is summarised, and its write hits a locked database: nothing is stored, the shared spend
+    guard, circuit and estimates (finalize included) are as before, and the retry rests."""
     caplog.set_level(logging.WARNING)
     attempt = _Attempt(monkeypatch, clock, "answers")
     publish = LCMEngine._publish_leaf_node
 
     def locked(engine, *args, **kwargs):
-        if attempt.records and attempt.records[-1][0] is not None:
+        if attempt.repairing and attempt.chosen:
             raise sqlite3.OperationalError("database is locked")
         return publish(engine, *args, **kwargs)
 
@@ -566,10 +629,10 @@ def test_a_stored_write_that_fails_leaves_no_trace(tmp_path, monkeypatch, clock,
         before, nodes, finalize = _accounting(engine), len(engine._dag.get_session_nodes("S")), []
         finalize[:] = engine._foreground_estimates.finalize
         _fresh_pass(engine, view)
-        assert [got is not None for got, _, _ in attempt.records] == [True]
+        assert attempt.chosen and [got is not None for got, _, _ in attempt.records] == [False]
         assert _accounting(engine) == before and engine._foreground_estimates.finalize == finalize
         assert len(engine._dag.get_session_nodes("S")) == nodes and engine._covered_aside_rests()
-        assert len([r for r in caplog.records if "is not counted" in r.getMessage()]) == 1
+        assert len([r for r in caplog.records if "summary call was made); nothing is stored" in r.getMessage()]) == 1
     finally:
         engine.shutdown()
 
@@ -606,3 +669,242 @@ def _rv_chat(path, seed, **extra):
     engine._last_compacted_store_id = ids[case["k"] - 1]
     return engine, [{"role": "user", "content": _summary_part_text(engine._summary_frontier_nodes()[0])},
                     *deepcopy(case["view"])]
+
+
+@pytest.mark.parametrize("main", [None, 17], ids=["main-no-call", "main-call-17s"])
+def test_slow_preparation_leaves_no_call_time_and_makes_no_call(tmp_path, monkeypatch, clock, main):
+    """The attempt's preparation runs so long that less than one usual call time is left (but more than the first
+    call's 15 s floor): the time check right before the provider call makes no call and starts no rest, and every
+    pass, its figures included, equals main's."""
+    outcomes = _with_and_without(tmp_path, monkeypatch, clock, "slow-prep", main)
+    (trail, called, rests, attempt), (control, _, _, _) = outcomes["attempt"], outcomes["off"]
+    assert attempt.slowed and sum(called) == 0 and not any(rests), (attempt.slowed, called, rests)
+    assert trail == control, [(i, key, a[key], b.get(key)) for i, (a, b) in enumerate(zip(trail, control))
+                              for key in a if a[key] != b.get(key)]
+
+
+def test_a_stored_repair_ends_the_pass_and_the_next_pass_merges(tmp_path, monkeypatch, clock):
+    """With a merge waiting once the repair's leaf is stored (fan-in 2): the pass stores that one summary with one
+    provider call and merges nothing; it still ends as a compacted pass. The next ordinary pass merges."""
+    attempt = _Attempt(monkeypatch, clock, "answers")
+    engine = _one_route(tmp_path, condensation_fanin=2)
+    try:
+        view, ids = _seed(engine)
+
+        def depths():
+            return sorted(node.depth for node in engine._dag.get_session_nodes("S"))
+
+        assert depths() == [0]
+        view = _fresh_pass(engine, view)
+        assert [got is not None for got, _, _ in attempt.records] == [True] and _covered(engine) == ids[:6]
+        assert depths() == [0, 0] and [who for who, _, _ in attempt.calls] == ["attempt"]
+        assert engine._last_compression_status == "compacted"
+        engine.note_turn_complete()
+        clock.offset += 60
+        view = _fresh_pass(engine, [*view, {"role": "user", "content": "one more question " * 40},
+                                    {"role": "assistant", "content": "one more answer " * 40}])
+        assert 1 in depths(), depths()
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("error", ["locked", "runtime"])
+@pytest.mark.parametrize("at", ["_uid_shown_summary_nodes", "_aside_summary_coverage"])
+def test_a_failed_read_after_the_store_keeps_the_repair_s_list(tmp_path, monkeypatch, clock, caplog, at, error):
+    """The proof read behind the returned list fails after the repair's leaf is stored: the pass returns the list
+    its compacted ending assembled, not the host's list, whose rows the stored leaf summarises."""
+    caplog.set_level(logging.WARNING)
+    results = {}
+    for arm in ("plain", "failing"):
+        path = tmp_path / arm
+        path.mkdir()
+        with monkeypatch.context() as patch:
+            attempt = _Attempt(patch, clock, "answers")
+            real = getattr(LCMEngine, at)
+
+            def reading(engine, *args, _real=real):
+                if arm == "failing" and getattr(engine._foreground_budget, "committed_aside", None) is not None:
+                    raise sqlite3.OperationalError("database is locked") if error == "locked" else RuntimeError("forced")
+                return _real(engine, *args)
+
+            patch.setattr(LCMEngine, at, reading)
+            engine = _one_route(path)
+            try:
+                view, ids = _seed(engine)
+                returned = _fresh_pass(engine, view)
+                assert [got is not None for got, _, _ in attempt.records] == [True]
+                results[arm] = (returned, engine._last_compression_status, _covered(engine) == ids[:6])
+            finally:
+                engine.shutdown()
+    assert results["failing"] == results["plain"] and results["plain"][1:] == ("compacted", True)
+    assert any("shown summaries could not be read" in r.getMessage() for r in caplog.records)
+
+
+def test_a_stored_repair_leaves_no_remnant_main_cannot_summarise(tmp_path, monkeypatch, clock, caplog):
+    """The bench card's chat (137, 16) in small: after the covered head a new reply, then the newest question, a short
+    user message outside main's fresh tail, before a tool group larger than the leaf chunk. The repair's choice ends
+    where main's own fresh tail starts, so it takes the question with the reply, as main's own leaf would. Main then
+    never meets the question alone: its summary, longer than the question (no small source is stored whole at
+    l3_truncate_tokens=1), would be refused at every pass."""
+    caplog.set_level(logging.WARNING)
+    attempt = _Attempt(monkeypatch, clock, "answers")
+    reply = "Earlier turns, summarised at some length for the record. " * 5 + "\nExpand for details about: turns"
+
+    def provider(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
+        attempt.calls.append(("attempt" if attempt.inside else "main", model, timeout))
+        return reply
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open(tmp_path, fresh_tail_count=2, leaf_chunk_tokens=300, survival_fit=True, dynamic_leaf_chunk_enabled=False,
+                   dynamic_leaf_chunk_max=300, temporal_rollups_enabled=False, embeddings_enabled=False,
+                   summary_model="m1", l3_truncate_tokens=1)
+
+    def call(n, cid, content):
+        return [{"role": "assistant", "content": "", "timestamp": 1000.0 + n, "message_uid": f"u{n}",
+                 "tool_calls": [{"id": cid, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": cid, "content": content, "timestamp": 1001.0 + n, "message_uid": f"u{n + 1}"}]
+
+    stored = [_user("old covered " * 480, 0), *[_user(f"hidden {i}", i) for i in range(1, 5)],
+              {"role": "assistant", "content": "new reply " * 60, "timestamp": 1005.0, "message_uid": "u5"},
+              _user("ask: the newest question, in a few more words than one", 6),
+              *call(7, "c1", "result data " * 300), *call(9, "c2", "small result"),
+              {"role": "assistant", "content": "recent reply", "timestamp": 1011.0, "message_uid": "u11"}]
+    try:
+        engine.ingest(deepcopy(stored))
+        ids = [row["store_id"] for row in _rows(engine)]
+        _stage(engine, 0, ids[:5])
+        engine._last_compacted_store_id = ids[4]
+        view = [{"role": "user", "content": _summary_part_text(engine._summary_frontier_nodes()[0])}, stored[0],
+                *stored[5:]]
+        for _ in range(4):
+            view = _fresh_pass(engine, view)
+            engine.note_turn_complete()
+            clock.offset += 60
+        assert [got is not None for got, _, _ in attempt.records][:1] == [True]
+        assert ids[6] in _covered(engine)  # the question went with the reply
+        assert not [r for r in caplog.records if "not_shorter" in r.getMessage()]
+    finally:
+        engine.shutdown()
+
+
+def _try_lines():
+    """The lines of the repair's one try (gate, selection, preparation, summary, publication) in its source."""
+    import inspect
+    lines, first = inspect.getsourcelines(lcm_compaction.LCMEngine._retry_covered_leaf
+                                          if hasattr(lcm_compaction, "LCMEngine") else LCMEngine._retry_covered_leaf)
+    start = next(i for i, line in enumerate(lines) if line.strip() == "try:")
+    end = next(i for i, line in enumerate(lines) if line.strip().startswith("except BaseException"))
+    return first + start, first + end
+
+
+class _Injector:
+    """``sys.settrace`` on calls only: finds every function of the package that runs while the repair's one try is on
+    the stack, in first-call order, each marked as before or after the leaf's commit (the return of the DAG's
+    ``add_node`` with a node id); or raises ``error`` at the first call of ``target`` there in every pass: a fault
+    that recurs."""
+
+    def __init__(self, target=None, error=None):
+        import os
+        self.root, self.lines = os.path.dirname(lcm_compaction.__file__) + os.sep, _try_lines()
+        self.block = LCMEngine._retry_covered_leaf.__code__
+        self.target, self.error, self.fired, self.passes, self.committed, self.found = target, error, 0, 0, False, {}
+
+    def inside(self, frame):
+        while frame is not None:
+            if frame.f_code is self.block:
+                return self.lines[0] < frame.f_lineno < self.lines[1]
+            frame = frame.f_back
+        return False
+
+    def __call__(self, frame, event, arg):
+        code = frame.f_code
+        if (event != "call" or not code.co_filename.startswith(self.root) or f"{self.root}tests" in code.co_filename
+                or code is self.block or not self.inside(frame.f_back)):
+            return None
+        if self.target is None:
+            self.found.setdefault(code, self.committed)
+            if code.co_name == "add_node" and code.co_filename.endswith("dag.py"):
+                def on_return(_frame, ev, value):
+                    if ev == "return" and value is not None:
+                        self.committed = True
+                return on_return
+            return None
+        if code is self.target and self.fired < self.passes:
+            self.fired += 1
+            raise self.error()
+        return None
+
+
+def _injected_passes(path, monkeypatch, clock, injector=None, off=False):
+    """Two passes of the reported chat, the attempt answered (it stores), traced by ``injector``."""
+    path.mkdir()
+    with monkeypatch.context() as patch:
+        _Attempt(patch, clock, "answers")
+        if off:
+            patch.setattr(LCMEngine, "_retry_covered_leaf", lambda *args, **kwargs: None)
+        engine = _one_route(path)
+        trail = []
+        try:
+            view, _ = _seed(engine)
+            for _ in range(2):
+                raised = None
+                if injector is not None:
+                    injector.passes += 1
+                sys.settrace(injector)
+                try:
+                    view = engine.compress(view, current_tokens=count_messages_tokens(view))
+                except BaseException as exc:  # noqa: BLE001 - an escaped exception is compared, not raised
+                    raised = type(exc).__name__
+                finally:
+                    sys.settrace(None)
+                tables = {name: engine._store._conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                          for (name,) in engine._store._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                # The stop-line figures are left out: tracing every call slows main's own steps by real seconds.
+                trail.append({**_outcome(engine, None if raised else view, raised), "tables": tables})
+                engine.note_turn_complete()
+                clock.offset += 60
+        finally:
+            engine.shutdown()
+    return trail
+
+
+@pytest.mark.parametrize("error", [lambda: RuntimeError("forced"), lambda: sqlite3.OperationalError("database is locked")],
+                         ids=["runtime", "locked"])
+def test_an_exception_anywhere_in_the_repair_leaves_the_pass_as_main_s(tmp_path, monkeypatch, clock, error):
+    """The property behind the one try: every function of the package that the try calls, found by walking its calls,
+    raises in turn at its first call there. Before the leaf's commit, the pass and the next one equal the pass with
+    the repair switched off (outcome, holds, accounting and the row count of every table), or, where an inner handler
+    took the exception, the uninjected stored run; after
+    it, the leaf stays stored as in the uninjected run. No exception leaves ``compress``. A new writer or reader added
+    to the repair is injected too."""
+    finder = _Injector()
+    stored = _injected_passes(tmp_path / "stored", monkeypatch, clock, finder)
+    control = _injected_passes(tmp_path / "off", monkeypatch, clock, off=True)
+    assert finder.committed and len(finder.found) > 50 and stored != control
+    store_fields = ("raised", "status", "returned", "rows", "nodes", "frontier")
+    wrong, seen = [], {"nothing happened": 0, "stored anyway": 0, "stored the next pass": 0, "after the commit": 0}
+
+    def store(outcome):
+        return {key: outcome[key] for key in store_fields}
+
+    for n, (code, after_commit) in enumerate(finder.found.items()):
+        injector = _Injector(code, error)
+        trail = _injected_passes(tmp_path / f"i{n}", monkeypatch, clock, injector)
+        name = f"{code.co_filename.rsplit('/', 1)[-1]}:{code.co_name}:{code.co_firstlineno}"
+        if not injector.fired:
+            continue  # reached only through another function's first call
+        if after_commit:
+            seen["after the commit"] += 1
+            if list(map(store, trail)) != list(map(store, stored)):
+                wrong.append((name, "after the commit", trail[0]["raised"]))
+        elif trail == control:
+            seen["nothing happened"] += 1
+        elif trail == stored:  # an inner handler took the exception, and the repair stored as without it
+            seen["stored anyway"] += 1
+        elif trail[0] == control[0] and store(trail[1]) == store(stored[0]):  # nothing, then a repair that stores
+            seen["stored the next pass"] += 1
+        else:
+            wrong.append((name, [key for a, b in zip(trail, control) for key in a if a[key] != b.get(key)]))
+    assert not wrong, (wrong, seen)
+    assert seen["nothing happened"] > 50 and seen["after the commit"], seen
