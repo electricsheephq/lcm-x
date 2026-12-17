@@ -215,6 +215,7 @@ from .host_uid_emit import (
 from .store_complete import HiddenBacklog, StoreCompleteMixin
 from .survival_fit import SurvivalFitMixin, _carries_survival_notice, _host_estimate, survival_reserve_fraction
 from .db_bootstrap import (
+    existing_db_only,
     refresh_legacy_conversation_ids,
     rotation_predecessor_metadata_key,
     walk_rotation_predecessors,
@@ -1211,14 +1212,15 @@ class LCMEngine(
         self._storage_owner_warnings = set()
         self._lease_cond = threading.Condition()
         self._active_storage_leases = 0
+        self._reopening_connections = 0
         self._releasing_connections = False
+        self._storage_closing = False
         self._ephemeral_connections = False
         self._connections_released = False
         self._unloaded_from_plugin = False
         self._db_existed_before_unload = False
         self._unload_group = None
         self._manager_registry = None
-        self._host_recovery_owner = object()
 
         self._session_id: str = ""
         self._pending_host_session_id = ""
@@ -1734,6 +1736,71 @@ class LCMEngine(
                 return True
         return False
 
+    def _is_unloaded_or_closing(self) -> bool:
+        if self._unloaded_from_plugin:
+            return True
+        group = EngineUnloadGroup.for_engine(self)
+        return group is not None and group.closing.is_set()
+
+    def _capture_pending_sender(self, payload: dict[str, Any]) -> None:
+        sender_capture.create_pending(self, payload)
+
+    def _opened_db_path_for_unload(self) -> str:
+        if not self._storage_lock.acquire(blocking=False):
+            return ""
+        try:
+            if not self._storage_ready or str(self._db_path) == ":memory:":
+                return ""
+            store = self.__dict__.get("_store")
+            db_id = getattr(store, "db_identity", None) if store is not None else None
+            if db_id and not str(db_id).startswith(":memory:"):
+                return str(db_id)
+            return str(self._db_path)
+        finally:
+            self._storage_lock.release()
+
+    def _acquire_storage_lease_ref(self) -> bool:
+        """Reserve one ref-counted storage lease for a bounded worker thread."""
+        with self._lease_cond:
+            while self._releasing_connections or self._storage_closing:
+                self._lease_cond.wait()
+            if self._stable_use_closed:
+                return False
+            self._active_storage_leases += 1
+            return True
+
+    def _release_storage_lease_ref(self) -> None:
+        """Release a worker storage lease ref, closing ephemeral handles on 0."""
+        should_release = False
+        with self._lease_cond:
+            self._active_storage_leases -= 1
+            if self._active_storage_leases == 0:
+                while self._reopening_connections > 0:
+                    self._lease_cond.wait()
+                self._lease_cond.notify_all()
+                if (
+                    self._active_storage_leases == 0
+                    and self._ephemeral_connections
+                    and not self._releasing_connections
+                    and not self._storage_closing
+                    and not self._stable_use_closed
+                    and self._compaction_inflight == 0
+                    and self._has_open_physical_connections()
+                ):
+                    self._releasing_connections = True
+                    should_release = True
+        if should_release:
+            try:
+                with self._storage_lock:
+                    if not self._stable_use_closed:
+                        self._release_physical_connections_locked(checkpoint_wait=0.05)
+            except Exception:
+                logger.debug("LCM ephemeral connection release failed", exc_info=True)
+            finally:
+                with self._lease_cond:
+                    self._releasing_connections = False
+                    self._lease_cond.notify_all()
+
     @contextlib.contextmanager
     def _storage_lease(self):
         """Hold a ref-counted lease over physical SQLite connections.
@@ -1753,7 +1820,7 @@ class LCMEngine(
             return
 
         with self._lease_cond:
-            while self._releasing_connections:
+            while self._releasing_connections or self._storage_closing:
                 self._lease_cond.wait()
             self._active_storage_leases += 1
         self._thread_context.storage_lease_depth = 1
@@ -1765,31 +1832,7 @@ class LCMEngine(
             if token is not None:
                 _CURRENT_UNLOAD_GROUP.reset(token)
             self._thread_context.storage_lease_depth = 0
-            should_release = False
-            with self._lease_cond:
-                self._active_storage_leases -= 1
-                if self._active_storage_leases == 0:
-                    self._lease_cond.notify_all()
-                    if (
-                        self._ephemeral_connections
-                        and not self._releasing_connections
-                        and not self._stable_use_closed
-                        and self._compaction_inflight == 0
-                        and self._has_open_physical_connections()
-                    ):
-                        self._releasing_connections = True
-                        should_release = True
-            if should_release:
-                try:
-                    with self._storage_lock:
-                        if not self._stable_use_closed:
-                            self._release_physical_connections_locked(checkpoint_wait=0.05)
-                except Exception:
-                    logger.debug("LCM ephemeral connection release failed", exc_info=True)
-                finally:
-                    with self._lease_cond:
-                        self._releasing_connections = False
-                        self._lease_cond.notify_all()
+            self._release_storage_lease_ref()
 
     @staticmethod
     def _close_helper_bounded(helper: Any, *, checkpoint_wait: float) -> None:
@@ -1799,16 +1842,51 @@ class LCMEngine(
         else:
             helper.close()
 
+    def _reopen_if_leased_locked(self) -> None:
+        """Reopen released handles only while coordinated with active storage leases."""
+        if not self._connections_released or not self._storage_ready or self._stable_use_closed:
+            return
+        with self._lease_cond:
+            if self._active_storage_leases <= 0 or self._releasing_connections:
+                return
+            self._reopening_connections += 1
+        try:
+            self._reopen_released_connections_locked()
+        finally:
+            with self._lease_cond:
+                self._reopening_connections -= 1
+                self._lease_cond.notify_all()
+
     def _reopen_released_connections_locked(self) -> None:
         """Reopen previously released SQLite handles in place, preserving helper identities."""
         if not self._connections_released or not self._storage_ready:
             return
+        store = self.__dict__.get("_store")
+        db_identity = getattr(store, "db_identity", None) if store is not None else None
+        target_path = (
+            Path(db_identity)
+            if db_identity and not str(db_identity).startswith(":memory:")
+            else self._db_path
+        )
         if (
             self._unloaded_from_plugin
-            and str(self._db_path) != ":memory:"
-            and not self._db_path.is_file()
+            and str(target_path) != ":memory:"
+            and not target_path.is_file()
         ):
-            raise _UnloadedDatabaseMissingError(f"unable to open database file: {self._db_path}")
+            raise _UnloadedDatabaseMissingError(f"unable to open database file: {target_path}")
+        if store is not None and db_identity and not str(db_identity).startswith(":memory:"):
+            owner = StoreGuard(
+                self._config.database_path,
+                self._hermes_home,
+                self._config.allow_shared_database,
+            )
+            try:
+                owner(db_identity)
+            except StoreOwnerRefused:
+                self._storage_owner = owner
+                self._warn_storage_refusal(owner)
+                raise
+            self._storage_owner = owner
         opened: list[Any] = []
         try:
             for attr in self._SQLITE_OPEN_ORDER:
@@ -1827,8 +1905,8 @@ class LCMEngine(
                     pass
             if (
                 self._unloaded_from_plugin
-                and str(self._db_path) != ":memory:"
-                and not self._db_path.is_file()
+                and str(target_path) != ":memory:"
+                and not target_path.is_file()
             ):
                 raise _UnloadedDatabaseMissingError(str(exc)) from exc
             raise
@@ -1864,9 +1942,14 @@ class LCMEngine(
                     logger.debug("LCM failed releasing %s connection", attr, exc_info=True)
             self._connections_released = True
         bound_store = self.__dict__.get("_store")
+        released_tail_stores: set[int] = set()
         for tail in list(self._pending_session_tails):
             tail_store = tail.get("store")
-            if tail_store is None or tail_store is bound_store or getattr(tail_store, "_conn", None) is None:
+            if tail_store is None or tail_store is bound_store:
+                continue
+            if id(tail_store) in released_tail_stores:
+                continue
+            if getattr(tail_store, "_conn", None) is None:
                 continue
             wait = (
                 max(0.0, deadline - time.monotonic())
@@ -1875,29 +1958,38 @@ class LCMEngine(
             )
             try:
                 self._close_helper_bounded(tail_store, checkpoint_wait=wait)
-                tail["_released_by_unload"] = True
+                tail_store._released_by_unload = True
+                released_tail_stores.add(id(tail_store))
             except Exception:
                 logger.debug("LCM failed releasing detached tail store connection", exc_info=True)
 
-    def _begin_plugin_unload(self) -> str:
+    def _begin_plugin_unload(self, *, deadline: float | None = None) -> str:
         """Stop admitting new registration-owned background work without opening lazy storage."""
-        with self._storage_lock:
-            self._unloaded_from_plugin = True
-            if not self._storage_ready:
-                self._db_existed_before_unload = (
-                    str(self._db_path) != ":memory:" and self._db_path.is_file()
-                )
-            opened_path = (
-                str(self._db_path)
-                if self._storage_ready and str(self._db_path) != ":memory:"
-                else ""
-            )
-        sender_capture.retire(self)
+        self._unloaded_from_plugin = True
+        with self._lease_cond:
+            self._ephemeral_connections = True
+        opened_path = ""
+        acquire_timeout = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        if self._storage_lock.acquire(timeout=acquire_timeout):
+            try:
+                if not self._storage_ready:
+                    self._db_existed_before_unload = (
+                        str(self._db_path) != ":memory:" and self._db_path.is_file()
+                    )
+                elif str(self._db_path) != ":memory:":
+                    store = self.__dict__.get("_store")
+                    db_id = getattr(store, "db_identity", None) if store is not None else None
+                    opened_path = (
+                        str(db_id)
+                        if db_id and not str(db_id).startswith(":memory:")
+                        else str(self._db_path)
+                    )
+            finally:
+                self._storage_lock.release()
         with self._embedding_maintenance_lock:
             self._embedding_maintenance_retired = True
             emb_owner = self._embedding_maintenance_owner
         retire_local_model_prepare(emb_owner)
-        self._discard_prepared_leaves()
         return opened_path
 
     def _unload_release_connections(self, *, deadline: float) -> bool:
@@ -1914,7 +2006,11 @@ class LCMEngine(
                 ):
                     return False
         with self._lease_cond:
-            while self._active_storage_leases > 0 or self._releasing_connections:
+            while (
+                self._active_storage_leases > 0
+                or self._reopening_connections > 0
+                or self._releasing_connections
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -1938,9 +2034,14 @@ class LCMEngine(
                     finally:
                         self._stable_use_owner_thread = None
                         self._stable_use_lock.release()
-            with self._storage_lock:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not self._storage_lock.acquire(timeout=remaining):
+                return False
+            try:
                 if not self._stable_use_closed:
                     self._release_physical_connections_locked(deadline=deadline)
+            finally:
+                self._storage_lock.release()
             return True
         finally:
             with self._lease_cond:
@@ -1953,21 +2054,16 @@ class LCMEngine(
             if self._storage_binding:
                 return
             if self._storage_ready:
-                if (
-                    self._connections_released
-                    and self._active_storage_leases > 0
-                    and not self._stable_use_closed
-                ):
-                    self._reopen_released_connections_locked()
+                self._reopen_if_leased_locked()
                 return
             if self._stable_use_closed:
                 raise RuntimeError("LCM engine is closed")
-            if (
+            require_existing = bool(
                 self._unloaded_from_plugin
                 and self._db_existed_before_unload
                 and str(self._db_path) != ":memory:"
-                and not self._db_path.is_file()
-            ):
+            )
+            if require_existing and not self._db_path.is_file():
                 raise _UnloadedDatabaseMissingError(f"unable to open database file: {self._db_path}")
             owner = self._storage_owner
             if owner is not None and owner.decision == "foreign" and owner.key == (
@@ -1977,14 +2073,25 @@ class LCMEngine(
                 owner.raise_refusal()
             self._storage_binding = True
             try:
-                self._bind_storage(self._db_path, self._hermes_home)
+                bind_ctx = existing_db_only() if require_existing else contextlib.nullcontext()
+                with bind_ctx:
+                    self._bind_storage(self._db_path, self._hermes_home)
                 self._storage_ready = True
                 self._connections_released = False
             except StoreOwnerRefused:
                 self._detach_storage()
                 self._warn_storage_refusal(self._storage_owner)
                 raise
+            except sqlite3.OperationalError as exc:
+                self._detach_storage()
+                if require_existing and not self._db_path.is_file():
+                    raise _UnloadedDatabaseMissingError(str(exc)) from exc
+                if not self._storage_open_warning_logged:
+                    self._storage_open_warning_logged = True
+                    logger.warning("LCM storage open failed on first use; will retry: %s", exc)
+                raise
             except Exception as exc:
+                self._detach_storage()
                 if not self._storage_open_warning_logged:
                     self._storage_open_warning_logged = True
                     logger.warning("LCM storage open failed on first use; will retry: %s", exc)
@@ -2019,21 +2126,26 @@ class LCMEngine(
             )
             self._store.hold_locks()
             self._store._stuck_window_keys = load_stuck_window_keys(self._store)
-            self._dag = SummaryDAG(db_path, event_time_dates=self._config.event_time_dates)
+            bound_path: str | Path = (
+                Path(self._store.db_identity)
+                if str(db_path) != ":memory:" and not str(self._store.db_identity).startswith(":memory:")
+                else db_path
+            )
+            self._dag = SummaryDAG(bound_path, event_time_dates=self._config.event_time_dates)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
                 initialize_rollup_invalidation_outbox(self._dag)
-            self._lifecycle = LifecycleStateStore(db_path, stuck_window_keys=self._store._stuck_window_keys)
+            self._lifecycle = LifecycleStateStore(bound_path, stuck_window_keys=self._store._stuck_window_keys)
             self._assertions = (
-                AssertionStore(db_path)
+                AssertionStore(bound_path)
                 if bool(getattr(self._config, "assertions_enabled", False))
                 else None
             )
-            self._entities = (EntityStore(db_path, profile_key=lambda: self._entity_profile_key(db_path))
+            self._entities = (EntityStore(bound_path, profile_key=lambda: self._entity_profile_key(bound_path))
                 if self._config.entities_enabled else None)
             self._query_views = (
-                QueryViewStore(db_path)
+                QueryViewStore(bound_path)
                 if bool(getattr(self._config, "query_views_enabled", False))
                 or bool(getattr(self._config, "adaptive_retrieval_enabled", False))
                 else None
@@ -2102,8 +2214,7 @@ class LCMEngine(
             logger.warning("%s", owner.refusal)
 
     def _check_bound_store_owner(self, db_path: Path, home: str) -> None:
-        if self._connections_released and self._active_storage_leases > 0 and not self._stable_use_closed:
-            self._reopen_released_connections_locked()
+        self._reopen_if_leased_locked()
         store = self.__dict__["_store"]
         owner = StoreGuard(self._config.database_path, home, self._config.allow_shared_database)
         try:
@@ -2229,7 +2340,7 @@ class LCMEngine(
         if not hermes_home:
             return False
         db_path = self._resolve_db_path(hermes_home)
-        if self._unloaded_from_plugin:
+        if self._is_unloaded_or_closing():
             same_home = _normalize_home_path(self._hermes_home) == _normalize_home_path(hermes_home)
             same_db = _normalize_home_path(self._db_path) == _normalize_home_path(db_path)
             if not (same_home and same_db):
@@ -2637,6 +2748,10 @@ class LCMEngine(
         return turn_id is not None and (not turn_id or turn_id == self._host_turn_id_for_deferral())
 
     def update_from_response(self, usage: Dict[str, Any]) -> None:
+        with _engine_storage_lease(self):
+            self._update_from_response_impl(usage)
+
+    def _update_from_response_impl(self, usage: Dict[str, Any]) -> None:
         if self._thread_context_stateless():
             auxiliary_session_id = self._thread_context_session_id()
             if auxiliary_session_id:
@@ -3460,7 +3575,7 @@ class LCMEngine(
         With merge planning enabled, read the frontier once per enqueue and select only
         when the frontier, cached leaves or sweep target changed.
         """
-        if self._unloaded_from_plugin or not getattr(self._config, "background_leaf_prep_enabled", False):
+        if self._is_unloaded_or_closing() or not getattr(self._config, "background_leaf_prep_enabled", False):
             return
         try:
             leaf_prep.enqueue_after_turn(self, history)
@@ -4166,11 +4281,18 @@ class LCMEngine(
     # -- ContextEngine optional methods ------------------------------------
 
     def _rollup_maintenance_key(self, scope: str) -> tuple[str, str]:
-        raw_database_path = str(self._dag.db_path)
+        dag = self.__dict__.get("_dag")
+        raw_database_path = str(dag.db_path if dag is not None else self._db_path)
         if raw_database_path == ":memory:":
-            database_identity = f":memory:{id(self._dag)}"
+            database_identity = f":memory:{id(dag if dag is not None else self)}"
         else:
-            database_identity = str(Path(raw_database_path).resolve())
+            store = self.__dict__.get("_store")
+            store_id = getattr(store, "db_identity", None) if store is not None else None
+            database_identity = (
+                str(store_id)
+                if store_id and not str(store_id).startswith(":memory:")
+                else str(Path(raw_database_path).resolve())
+            )
         return database_identity, str(scope)
 
     def try_acquire_rollup_operator_lease(
@@ -4192,7 +4314,7 @@ class LCMEngine(
     ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
         if (
-            self._unloaded_from_plugin
+            self._is_unloaded_or_closing()
             or not self._config.temporal_rollups_enabled
             or self._session_ignored
             or self._session_stateless
@@ -4287,7 +4409,7 @@ class LCMEngine(
         its lease on a private connection.
         """
         if (
-            self._unloaded_from_plugin
+            self._is_unloaded_or_closing()
             or self._embedding_maintenance_retired
             or not getattr(self._config, "embeddings_enabled", False)
         ):
@@ -7779,7 +7901,17 @@ class LCMEngine(
 
     def get_status(self) -> Dict[str, Any]:
         with _engine_storage_lease(self):
-            return self._get_status_impl()
+            try:
+                return self._get_status_impl()
+            except _UnloadedDatabaseMissingError as exc:
+                status = super().get_status()
+                status.update({
+                    "engine": ENGINE_NAME,
+                    "database_missing": True,
+                    "storage_error": str(exc),
+                    "runtime_identity": self.get_runtime_identity(),
+                })
+                return status
 
     def _get_status_impl(self) -> Dict[str, Any]:
         status = super().get_status()
@@ -12093,7 +12225,7 @@ class LCMEngine(
     ) -> bool:
         """Queue exact persisted rows without blocking the compaction path."""
         if (
-            self._unloaded_from_plugin
+            self._is_unloaded_or_closing()
             or not bool(getattr(self._config, "assertion_extraction_enabled", False))
             or self._assertions is None
             or not messages
@@ -15168,7 +15300,8 @@ class LCMEngine(
         Centralized so the timestamped ``/lcm backup`` slot and the rolling
         ``/lcm rotate apply`` slot share the same directory derivation.
         """
-        db_path = Path(self._store.db_path)
+        store = self.__dict__.get("_store")
+        db_path = Path(store.db_path) if store is not None else Path(self._db_path)
         backup_root = (
             Path(self._hermes_home).expanduser()
             if getattr(self, "_hermes_home", "")
@@ -15182,7 +15315,8 @@ class LCMEngine(
         Centralized so command.py (which writes the backup) and get_status()
         (which reads its mtime to surface last_rotate_at) cannot drift.
         """
-        db_path = Path(self._store.db_path)
+        store = self.__dict__.get("_store")
+        db_path = Path(store.db_path) if store is not None else Path(self._db_path)
         return self.backup_dir() / f"{db_path.stem}-rotate-latest.sqlite3"
 
     def rotate_active_session(
@@ -15242,7 +15376,10 @@ class LCMEngine(
           ``advance_frontier`` did not persist the change.
         """
         with _engine_storage_lease(self):
-            return self._rotate_active_session_impl(apply=apply)
+            try:
+                return self._rotate_active_session_impl(apply=apply)
+            except _UnloadedDatabaseMissingError as exc:
+                return {"ok": False, "reason": "database_missing", "error": str(exc)}
 
     def _rotate_active_session_impl(self, *, apply: bool = False) -> dict[str, Any]:
         session_id = self._session_id
@@ -15775,11 +15912,10 @@ class LCMEngine(
                     if store is self.__dict__.get("_store") and self._storage_ready and self._connections_released:
                         with self._storage_lock:
                             self._reopen_released_connections_locked()
-                    elif tail.get("_released_by_unload"):
+                    elif getattr(store, "_released_by_unload", False):
                         reopen = getattr(store, "_reopen_connection", None)
                         if callable(reopen):
                             reopen(require_existing=True)
-                            tail["_released_by_unload"] = False
                             reopened_detached = store is not self.__dict__.get("_store")
                 with _temporary_sqlite_busy_timeout(
                     [store._conn], max(0, int((deadline - time.monotonic()) * 1000)),
@@ -15844,7 +15980,7 @@ class LCMEngine(
                             store.close()
                     elif reopened_detached and self._ephemeral_connections:
                         self._close_helper_bounded(store, checkpoint_wait=max(0.0, deadline - time.monotonic()))
-                        tail["_released_by_unload"] = True
+                        store._released_by_unload = True
             if time.monotonic() >= deadline:
                 break
         if exiting:
@@ -15985,23 +16121,48 @@ class LCMEngine(
             if self._stable_use_closed:
                 return
             wait_s = _shutdown_compaction_wait_s()
+            shutdown_deadline = time.monotonic() + wait_s
             with self._compaction_gate:
                 if not self._compaction_gate.wait_for(
-                    lambda: self._compaction_inflight == 0, timeout=wait_s,
+                    lambda: self._compaction_inflight == 0,
+                    timeout=max(0.0, shutdown_deadline - time.monotonic()),
                 ):
                     logger.warning(
                         "shutdown: compaction still running after %gs; connections left open", wait_s,
                     )
                     return
-            # Wait for any in-flight ephemeral handle release before closing permanently.
+            # Wait for active storage leases and any in-flight reopen/release before taking
+            # _storage_lock so shutdown never ABBA-deadlocks with ingest() or yanks a live handle.
             with self._lease_cond:
-                while self._releasing_connections:
-                    self._lease_cond.wait()
-            # Wait for running compaction before taking the storage lock: every lazy
-            # helper read takes it, so holding it here could block that pass (#2101, #2152).
-            with self._storage_lock:
-                self._shutdown_unlocked(deadline=time.monotonic() + maintenance_scheduler._SESSION_END_SHUTDOWN_TIMEOUT_MS / 1000)
-                self._stable_use_closed = True
+                self._storage_closing = True
+                self_depth = 1 if getattr(self._thread_context, "storage_lease_depth", 0) > 0 else 0
+                while (
+                    (self._active_storage_leases - self_depth) > 0
+                    or self._reopening_connections > 0
+                    or self._releasing_connections
+                ):
+                    remaining = shutdown_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._storage_closing = False
+                        self._lease_cond.notify_all()
+                        logger.warning(
+                            "shutdown: active storage lease still running after %gs; connections left open",
+                            wait_s,
+                        )
+                        return
+                    self._lease_cond.wait(remaining)
+            try:
+                # Wait for running compaction and active storage leases before taking the storage lock:
+                # every lazy helper read takes it, so holding it here could block those paths (#2101, #2152).
+                with self._storage_lock:
+                    self._shutdown_unlocked(
+                        deadline=time.monotonic() + maintenance_scheduler._SESSION_END_SHUTDOWN_TIMEOUT_MS / 1000,
+                    )
+                    self._stable_use_closed = True
+            finally:
+                with self._lease_cond:
+                    self._storage_closing = False
+                    self._lease_cond.notify_all()
 
     def _shutdown_unlocked(self, *, deadline: float):
         self._pending_refused_emissions = set()

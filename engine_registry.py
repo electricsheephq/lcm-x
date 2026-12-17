@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import logging
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -58,6 +59,8 @@ def _engine_home_key(engine: Any) -> str:
 
 class _UnloadedDatabaseMissingError(sqlite3.OperationalError):
     """Raised when a late call on an unloaded engine finds its database removed."""
+
+    _lcm_unloaded_db_missing = True
 
 
 class _ManagerEngineRegistry:
@@ -166,15 +169,22 @@ def untrack_pending_tail_engine(engine: Any) -> None:
         pass
 
 
+_UNLOAD_WAIT_MAX_S = 86400.0
+
+
 def _unload_deadline_seconds() -> float:
     from .config import _parse_float_env
 
     value = _parse_float_env("LCM_SHUTDOWN_COMPACTION_WAIT_S", 5.0)
-    return value if value >= 0 else 5.0
+    if not math.isfinite(value) or value < 0:
+        return 5.0
+    return min(value, _UNLOAD_WAIT_MAX_S)
 
 
 class EngineUnloadGroup:
     """Own one plugin registration's engines, workers, and shared-deadline unload."""
+
+    _is_lcm_unload_group = True
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -190,7 +200,9 @@ class EngineUnloadGroup:
     @classmethod
     def for_engine(cls, engine: Any) -> "EngineUnloadGroup | None":
         group = getattr(engine, "_unload_group", None) if engine is not None else None
-        return group if isinstance(group, cls) else None
+        if isinstance(group, cls) or getattr(group, "_is_lcm_unload_group", False) is True:
+            return group
+        return None
 
     @classmethod
     def current(cls, engine: Any = None) -> "EngineUnloadGroup | None":
@@ -198,7 +210,9 @@ class EngineUnloadGroup:
         if group is not None:
             return group
         active = _CURRENT_UNLOAD_GROUP.get()
-        return active if isinstance(active, cls) else None
+        if isinstance(active, cls) or getattr(active, "_is_lcm_unload_group", False) is True:
+            return active
+        return None
 
     def register_engine(self, engine: Any) -> bool:
         with self._lock:
@@ -220,15 +234,19 @@ class EngineUnloadGroup:
     ) -> bool:
         with self._lock:
             if self.closing.is_set():
-                return False
+                if not self.unloaded.is_set():
+                    return False
+                # Unload has already completed; allow late foreground retrieval on
+                # retained clones to run ephemerally without sticking in _workers.
+                worker.start()
+                return True
             self._workers[worker] = cancel
-        try:
-            worker.start()
-        except BaseException:
-            with self._lock:
+            try:
+                worker.start()
+            except BaseException:
                 self._workers.pop(worker, None)
-            raise
-        return True
+                raise
+            return True
 
     def finish_worker(self, worker: threading.Thread) -> None:
         with self._lock:
@@ -286,7 +304,7 @@ class EngineUnloadGroup:
                 begin = getattr(engine, "_begin_plugin_unload", None)
                 if callable(begin):
                     try:
-                        opened_path = begin()
+                        opened_path = begin(deadline=deadline)
                         if opened_path:
                             opened_paths.add(opened_path)
                     except Exception:
@@ -300,18 +318,39 @@ class EngineUnloadGroup:
                     except Exception:
                         pass
             for worker, _cancel in workers:
-                if worker.is_alive() and worker is not threading.current_thread():
-                    worker.join(remaining())
+                if worker is not threading.current_thread():
+                    try:
+                        worker.join(remaining())
+                    except RuntimeError:
+                        pass
 
-            # Drain registration-owned live delegated-child stores.
             from . import aux_session, db_bootstrap, leaf_prep, maintenance_scheduler, retrieval_core
 
+            # Drop queued registration-owned leaf prep immediately without disturbing sibling registrations.
+            leaf_prep.discard_for_owner(self)
+
+            # Drain registration-owned live delegated-child stores before releasing engine handles.
             aux_session.drain_live_child_stores_for_owner(self, remaining())
 
-            # Drain already-accepted host-row recovery / unended catch-up jobs owned by this registration.
+            # Wait for active compactions / storage leases to finish and release physical SQLite
+            # handles FIRST so in-flight compress() or lazy _bind_storage() cannot spawn new
+            # background workers after we drain them.
+            for engine in engines:
+                release = getattr(engine, "_unload_release_connections", None)
+                if callable(release):
+                    try:
+                        release(deadline=deadline)
+                    except Exception:
+                        logger.warning("LCM plugin unload handle release failed", exc_info=True)
+                collect_path = getattr(engine, "_opened_db_path_for_unload", None)
+                if callable(collect_path):
+                    opened_path = collect_path()
+                    if opened_path:
+                        opened_paths.add(opened_path)
+
+            # Now drain all background workers (including any spawned by in-flight ops before they ended).
             maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(self, timeout=remaining())
 
-            # Retire per-engine rollup & embedding maintenance, and drain any standalone host recovery.
             for engine in engines:
                 emb_owner = getattr(engine, "_embedding_maintenance_owner", None)
                 if emb_owner is not None:
@@ -323,42 +362,36 @@ class EngineUnloadGroup:
                     maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.retire_owner(
                         rollup_owner, timeout=remaining(),
                     )
-                recovery_owner = getattr(engine, "_host_recovery_owner", None)
-                if recovery_owner is not None:
-                    maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(
-                        recovery_owner, timeout=remaining(),
-                    )
                 assertion_idle = getattr(engine, "_assertion_extraction_idle", None)
                 if assertion_idle is not None and not assertion_idle.is_set():
                     assertion_idle.wait(remaining())
 
+            leaf_prep.wait_idle_for_owner(self, remaining())
             if opened_paths:
-                leaf_prep.wait_idle_for_paths(opened_paths, remaining())
                 db_bootstrap.join_background_db_workers_for_paths(opened_paths, remaining())
 
             retrieval_core.retire_vector_stores_for_owner(self, timeout=remaining())
 
-            # Release physical SQLite handles on every owned engine without shutting down its logical state.
+            # Final non-blocking release pass in case a draining background worker touched an engine.
             for engine in engines:
                 release = getattr(engine, "_unload_release_connections", None)
                 if callable(release):
                     try:
                         release(deadline=deadline)
                     except Exception:
-                        logger.warning("LCM plugin unload handle release failed", exc_info=True)
+                        logger.debug("LCM plugin unload final release check failed", exc_info=True)
 
-            # When no live registration remains in this module, stop idle daemon threads and atexit hooks.
+            # When no live registration remains in this module, request idle worker exit and drop atexit hooks.
             with _LIVE_UNLOAD_GROUPS_LOCK:
                 module_idle = not _LIVE_UNLOAD_GROUPS
             if module_idle:
-                stop_wait = min(0.25, max(0.05, remaining()))
                 for scheduler in (
                     maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER,
                     maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER,
                     maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER,
                 ):
-                    scheduler.stop_if_idle(timeout=stop_wait)
-                leaf_prep.stop_if_idle(timeout=stop_wait)
+                    scheduler.stop_if_idle(timeout=min(0.25, remaining()))
+                leaf_prep.stop_if_idle(timeout=min(0.25, remaining()))
                 maintenance_scheduler._unregister_exit_hooks_if_idle()
         finally:
             self.unloaded.set()

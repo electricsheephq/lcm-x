@@ -2056,11 +2056,21 @@ def _run_within_deadline(
     remaining_s = float(remaining_s)
     if remaining_s <= 0:
         raise TimeoutError("semantic latency budget exhausted")
-    owner = EngineUnloadGroup.current(_deadline_worker_owner.get())
+    owner_engine = _deadline_worker_owner.get()
+    owner = EngineUnloadGroup.current(owner_engine)
     on_unload = _deadline_worker_cancel.get()
     slots = _lcm_semantic_worker_slots if worker_slots is None else worker_slots
     if not slots.acquire(blocking=False):
         raise _WorkerCapacityError(f"{name} worker capacity is exhausted")
+    lease_acquire = getattr(owner_engine, "_acquire_storage_lease_ref", None)
+    lease_release = getattr(owner_engine, "_release_storage_lease_ref", None)
+    held_engine_lease = False
+    if callable(lease_acquire) and callable(lease_release):
+        try:
+            held_engine_lease = bool(lease_acquire())
+        except Exception:
+            slots.release()
+            raise
     outcome: list[tuple[bool, Any]] = []
     worker_holder: list[threading.Thread] = []
 
@@ -2070,6 +2080,11 @@ def _run_within_deadline(
         except BaseException as exc:  # noqa: BLE001 - forwarded to caller
             outcome.append((False, exc))
         finally:
+            if held_engine_lease:
+                try:
+                    lease_release()
+                except Exception:
+                    pass
             if owner is not None and worker_holder:
                 owner.finish_worker(worker_holder[0])
             slots.release()
@@ -2091,6 +2106,11 @@ def _run_within_deadline(
         started_worker = True
     finally:
         if not started_worker:
+            if held_engine_lease:
+                try:
+                    lease_release()
+                except Exception:
+                    pass
             slots.release()
     worker.join(remaining_s)
     if worker.is_alive():

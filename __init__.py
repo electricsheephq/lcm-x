@@ -239,6 +239,8 @@ def _make_command_handler(
                     context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
                 )
         except sqlite3.DatabaseError as exc:
+            if getattr(exc, "_lcm_unloaded_db_missing", False):
+                return f"LCM database unavailable after plugin unload: {exc}"
             from .diagnostics import damaged_store_answer
 
             answer = damaged_store_answer(active_engine, exc)
@@ -845,7 +847,11 @@ def register(ctx):
                     or ""
                 )
                 def prepare(active_engine):
-                    create_pending(active_engine, payload)
+                    capture_fn = getattr(active_engine, "_capture_pending_sender", None)
+                    if callable(capture_fn):
+                        capture_fn(payload)
+                    else:
+                        create_pending(active_engine, payload)
                     return _pre_llm_context(active_engine, payload)
 
                 ok, scope_home = _hook_profile_scope()
@@ -859,8 +865,10 @@ def register(ctx):
                         registry=manager_registry,
                         hermes_home=scope_home,
                     )
-                except engine_registry._UnloadedDatabaseMissingError:
-                    return None
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "_lcm_unloaded_db_missing", False):
+                        return None
+                    raise
                 if not result.used:
                     return None
                 return result.value

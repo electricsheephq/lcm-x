@@ -115,6 +115,7 @@ class _RollupMaintenanceScheduler:
                 )
                 return False
             if key in self._queued_keys or key in self._deferred_jobs:
+                self._stop_worker_when_idle = False
                 if delay > 0:
                     self._not_before[key] = max(
                         self._not_before.get(key, 0), time.monotonic() + delay,
@@ -126,6 +127,7 @@ class _RollupMaintenanceScheduler:
                 if self._follow_up_key == key:
                     self._follow_up_key = self._follow_up_job = None
             if key in self._active_keys and not self._running_follow_up and delay <= 0:
+                self._stop_worker_when_idle = False
                 self._follow_up_key = key
                 self._follow_up_job = job
                 self._track_owner_locked(key, owner, job if handoff else None)
@@ -133,6 +135,7 @@ class _RollupMaintenanceScheduler:
                 return True
             if len(self._jobs) >= self._max_pending_jobs:
                 if self._kind == "incremental embedding" and len(self._deferred_jobs) < self._max_pending_jobs:
+                    self._stop_worker_when_idle = False
                     self._deferred_jobs[key] = job
                     self._track_owner_locked(key, owner, job if handoff else None)
                     return True
@@ -335,15 +338,8 @@ class _RollupMaintenanceScheduler:
             return False
 
     def stop_if_idle(self, timeout: float = 0.0) -> bool:
-        """Let an idle daemon worker exit so evicted module copies do not leak threads."""
+        """Request worker exit once idle so evicted module copies never leak daemon threads."""
         with self._condition:
-            if (
-                self._jobs
-                or self._deferred_jobs
-                or self._active_keys
-                or self._follow_up_key is not None
-            ):
-                return False
             worker = self._worker
             if worker is None or not worker.is_alive():
                 self._worker = None
