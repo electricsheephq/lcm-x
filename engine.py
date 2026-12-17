@@ -55,6 +55,7 @@ from .engine_registry import (
     EngineUnloadGroup,
     bind_engine_manager_registry,
     live_bound_session_ids,
+    no_live_unload_groups,
     register_engine_binding,
     resolve_active_lcm_engine,  # noqa: F401  (re-exported: hosts import it from .engine)
     track_pending_tail_engine,
@@ -218,6 +219,7 @@ from .db_bootstrap import (
     existing_db_only,
     refresh_legacy_conversation_ids,
     rotation_predecessor_metadata_key,
+    suppress_background_db_workers,
     walk_rotation_predecessors,
 )
 from .reset_state import ResetStateMixin
@@ -1204,6 +1206,7 @@ class LCMEngine(
         self._assertion_extraction_last_model = ""
 
         self._db_path = self._resolve_db_path(hermes_home)
+        self._opened_db_paths: set[str] = set()
         self._storage_lock = threading.RLock()
         self._storage_ready = False
         self._storage_binding = False
@@ -1745,25 +1748,40 @@ class LCMEngine(
     def _capture_pending_sender(self, payload: dict[str, Any]) -> None:
         sender_capture.create_pending(self, payload)
 
-    def _opened_db_path_for_unload(self) -> str:
-        if not self._storage_lock.acquire(blocking=False):
-            return ""
-        try:
-            if not self._storage_ready or str(self._db_path) == ":memory:":
-                return ""
-            store = self.__dict__.get("_store")
-            db_id = getattr(store, "db_identity", None) if store is not None else None
+    def _opened_db_paths_for_unload(self) -> set[str]:
+        paths = set(getattr(self, "_opened_db_paths", ()))
+        if self._storage_lock.acquire(blocking=False):
+            try:
+                if self._storage_ready and str(self._db_path) != ":memory:":
+                    store = self.__dict__.get("_store")
+                    db_id = getattr(store, "db_identity", None) if store is not None else None
+                    if db_id and not str(db_id).startswith(":memory:"):
+                        paths.add(str(db_id))
+                    else:
+                        paths.add(str(self._db_path))
+            finally:
+                self._storage_lock.release()
+        for tail in list(self._pending_session_tails):
+            tail_store = tail.get("store")
+            db_id = getattr(tail_store, "db_identity", None) if tail_store is not None else None
             if db_id and not str(db_id).startswith(":memory:"):
-                return str(db_id)
-            return str(self._db_path)
-        finally:
-            self._storage_lock.release()
+                paths.add(str(db_id))
+        return paths
 
-    def _acquire_storage_lease_ref(self) -> bool:
+    def _acquire_storage_lease_ref(self, *, timeout: float | None = None) -> bool:
         """Reserve one ref-counted storage lease for a bounded worker thread."""
+        caller_holds_lease = getattr(self._thread_context, "storage_lease_depth", 0) > 0
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         with self._lease_cond:
-            while self._releasing_connections or self._storage_closing:
-                self._lease_cond.wait()
+            if not caller_holds_lease:
+                while self._releasing_connections or self._storage_closing:
+                    if deadline is None:
+                        self._lease_cond.wait()
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._lease_cond.wait(remaining)
             if self._stable_use_closed:
                 return False
             self._active_storage_leases += 1
@@ -1910,7 +1928,7 @@ class LCMEngine(
             ):
                 raise _UnloadedDatabaseMissingError(str(exc)) from exc
             raise
-        except Exception:
+        except BaseException:
             for helper in reversed(opened):
                 try:
                     self._close_helper_bounded(helper, checkpoint_wait=0.0)
@@ -1941,7 +1959,7 @@ class LCMEngine(
                 except Exception:
                     logger.debug("LCM failed releasing %s connection", attr, exc_info=True)
             self._connections_released = True
-        bound_store = self.__dict__.get("_store")
+        bound_store = self.__dict__.get("_store") if self._storage_ready else None
         released_tail_stores: set[int] = set()
         for tail in list(self._pending_session_tails):
             tail_store = tail.get("store")
@@ -1963,12 +1981,12 @@ class LCMEngine(
             except Exception:
                 logger.debug("LCM failed releasing detached tail store connection", exc_info=True)
 
-    def _begin_plugin_unload(self, *, deadline: float | None = None) -> str:
+    def _begin_plugin_unload(self, *, deadline: float | None = None) -> set[str]:
         """Stop admitting new registration-owned background work without opening lazy storage."""
         self._unloaded_from_plugin = True
         with self._lease_cond:
             self._ephemeral_connections = True
-        opened_path = ""
+        opened_paths = set(getattr(self, "_opened_db_paths", ()))
         acquire_timeout = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
         if self._storage_lock.acquire(timeout=acquire_timeout):
             try:
@@ -1979,18 +1997,23 @@ class LCMEngine(
                 elif str(self._db_path) != ":memory:":
                     store = self.__dict__.get("_store")
                     db_id = getattr(store, "db_identity", None) if store is not None else None
-                    opened_path = (
+                    opened_paths.add(
                         str(db_id)
                         if db_id and not str(db_id).startswith(":memory:")
                         else str(self._db_path)
                     )
             finally:
                 self._storage_lock.release()
+        for tail in list(self._pending_session_tails):
+            tail_store = tail.get("store")
+            db_id = getattr(tail_store, "db_identity", None) if tail_store is not None else None
+            if db_id and not str(db_id).startswith(":memory:"):
+                opened_paths.add(str(db_id))
         with self._embedding_maintenance_lock:
             self._embedding_maintenance_retired = True
             emb_owner = self._embedding_maintenance_owner
         retire_local_model_prepare(emb_owner)
-        return opened_path
+        return opened_paths
 
     def _unload_release_connections(self, *, deadline: float) -> bool:
         """Arm ephemeral mode and release physical handles once idle within ``deadline``."""
@@ -2010,6 +2033,7 @@ class LCMEngine(
                 self._active_storage_leases > 0
                 or self._reopening_connections > 0
                 or self._releasing_connections
+                or self._storage_closing
             ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -2050,6 +2074,8 @@ class LCMEngine(
 
     def _ensure_storage(self) -> None:
         """Open once on real use; recursive binder reads share this lock."""
+        if self._storage_ready and not self._connections_released:
+            return
         with self._storage_lock:
             if self._storage_binding:
                 return
@@ -2058,6 +2084,7 @@ class LCMEngine(
                 return
             if self._stable_use_closed:
                 raise RuntimeError("LCM engine is closed")
+            unloaded_or_closing = self._is_unloaded_or_closing()
             require_existing = bool(
                 self._unloaded_from_plugin
                 and self._db_existed_before_unload
@@ -2074,7 +2101,8 @@ class LCMEngine(
             self._storage_binding = True
             try:
                 bind_ctx = existing_db_only() if require_existing else contextlib.nullcontext()
-                with bind_ctx:
+                bg_ctx = suppress_background_db_workers() if unloaded_or_closing else contextlib.nullcontext()
+                with bind_ctx, bg_ctx:
                     self._bind_storage(self._db_path, self._hermes_home)
                 self._storage_ready = True
                 self._connections_released = False
@@ -2122,6 +2150,8 @@ class LCMEngine(
                 event_time_dates=self._config.event_time_dates,
                 store_guard=owner,
             )
+            if str(db_path) != ":memory:" and not str(self._store.db_identity).startswith(":memory:"):
+                self._opened_db_paths.add(str(self._store.db_identity))
             self._store.hold_locks()
             self._store._stuck_window_keys = load_stuck_window_keys(self._store)
             bound_path: str | Path = (
@@ -3429,11 +3459,10 @@ class LCMEngine(
         next ingest for the same binding handles it under the store write lock. A new compaction
         applies it before advancing the call number for its own ingest. A refusal without a matching
         snapshot skips the restore."""
-        with _engine_storage_lease(self):
-            try:
-                self._record_rejected_compaction_impl()
-            except _UnloadedDatabaseMissingError:
-                logger.debug("LCM compaction refusal skipped: database removed after unload")
+        try:
+            self._record_rejected_compaction_impl()
+        except _UnloadedDatabaseMissingError:
+            logger.debug("LCM compaction refusal skipped: database removed after unload")
 
     def _record_rejected_compaction_impl(self) -> None:
         if self._bypasses_lcm_context_management():
@@ -3454,20 +3483,21 @@ class LCMEngine(
             if not acquired:
                 logger.warning("LCM compaction refusal restore deferred: engine lifecycle lock timed out")
                 return
-            with self._compaction_gate:
-                can_restore = not self._compaction_closing and self._compress_owner is None
-                if can_restore:
-                    self._claim_compress_owner(caller)
-            if not can_restore:
-                logger.info("LCM compaction refusal restore deferred: compaction gate busy")
-                return
-            try:
-                store = self._store
-                with store._write_lock:
-                    self._restore_refused_compaction(snapshot, store)
-            finally:
+            with _engine_storage_lease(self):
                 with self._compaction_gate:
-                    self._release_compress_owner()
+                    can_restore = not self._compaction_closing and self._compress_owner is None
+                    if can_restore:
+                        self._claim_compress_owner(caller)
+                if not can_restore:
+                    logger.info("LCM compaction refusal restore deferred: compaction gate busy")
+                    return
+                try:
+                    store = self._store
+                    with store._write_lock:
+                        self._restore_refused_compaction(snapshot, store)
+                finally:
+                    with self._compaction_gate:
+                        self._release_compress_owner()
 
     def _compaction_refusal_binding(self):
         return self._bound_store_unopened(), self._session_id, self._conversation_id, self._pressure_yield_reset_epoch
@@ -4103,12 +4133,20 @@ class LCMEngine(
 
     @wraps(CompactionMixin.compress)
     def compress(self, messages, *args, **kwargs):
-        with _engine_storage_lease(self):
-            try:
+        try:
+            # Bind a cold compress session BEFORE entering _storage_lease so lock order
+            # stays strictly _exclusive_lifecycle -> _storage_lease.
+            if self._pending_host_session_id and not self._session_id and not self._bypasses_lcm_context_management():
+                if reason := self._bind_cold_compress_session():
+                    self._last_compression_status = "noop"
+                    self._last_compression_noop_reason = reason
+                    logger.info('LCM compaction stop: reason=noop leaves=0 progress=none refused="%s"', reason)
+                    return messages
+            with _engine_storage_lease(self):
                 return self._compress_entry(messages, *args, **kwargs)
-            except _UnloadedDatabaseMissingError:
-                logger.debug("LCM compress skipped: database removed after unload")
-                return messages
+        except _UnloadedDatabaseMissingError:
+            logger.debug("LCM compress skipped: database removed after unload")
+            return messages
 
     def _compress_entry(self, messages, *args, **kwargs):
         # All compaction routes converge here, with the original host list still available.
@@ -4378,7 +4416,9 @@ class LCMEngine(
                     pending = SimpleNamespace(seeds=set(), after_compaction=False, initial_catchup=False)
                 job = profile_bound(maintain)
                 job.rollup_pending = pending
-                if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner):
+                group = EngineUnloadGroup.for_engine(self)
+                unload_gate = group.closing if group is not None else None
+                if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner, gate=unload_gate):
                     pending.after_compaction |= after_compaction
                     # A fresh compaction coalesced with a continuation still gets its initial retry.
                     pending.initial_catchup |= after_compaction and not continuation
@@ -4472,7 +4512,12 @@ class LCMEngine(
             def enqueue(delay=0.0) -> None:
                 with self._embedding_maintenance_lock:
                     if not self._embedding_maintenance_retired and owner is self._embedding_maintenance_owner:
-                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule(maintenance_key, bound_maintain, owner=owner, delay=delay, handoff=pass_state is not None)
+                        group = EngineUnloadGroup.for_engine(self)
+                        unload_gate = group.closing if group is not None else None
+                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule(
+                            maintenance_key, bound_maintain, owner=owner, delay=delay,
+                            handoff=pass_state is not None, gate=unload_gate,
+                        )
                     elif pass_state is not None:
                         maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner, delay=delay)
 
@@ -6051,94 +6096,96 @@ class LCMEngine(
         new id here. The handle is kept only for read-only recovery (#2624).
         Detachment is unsupported: Hermes must keep review-fork compression off.
         """
-        with _engine_storage_lease(self):
-            try:
-                self._bind_session_state_impl(session_db=session_db, session_id=session_id, persistence=persistence)
-            except _UnloadedDatabaseMissingError:
-                logger.debug("LCM bind_session_state skipped: database removed after unload")
-
-    def _bind_session_state_impl(self, session_db: Any = None, session_id: str = "", persistence: Any = None) -> None:
         session_id = str(session_id or "")
         if not session_id:
             raise NotImplementedError(
                 "LCM-X cannot detach a context engine from its session; "
                 "keep compression off on this fork"
             )
-        with self._exclusive_lifecycle("rebind"):
-            with contextlib.suppress(Exception):  # a closed store can raise on attribute lookup
-                if (callable(getattr(getattr(persistence, "messages", None), "read_conversation", None))
-                        and callable(getattr(getattr(persistence, "lineage", None), "tip", None))):
-                    session_db = HostPersistenceReader(persistence)
-            if session_db is not None:  # a call without a handle keeps the one already held
-                self._host_session_db = session_db
-            if not self._session_id and not self._stable_use_closed:
-                # Normal agent init follows this with on_session_start.
-                self._pending_host_session_id = session_id
-            if (
-                self._stable_use_closed
-                or not self._session_id
-                or session_id == self._session_id
-                or (
-                    self._session_id != self._foreground_session_id
-                    # An initially filtered session has no foreground marker.
-                    # Let it reach the exact empty-reset proof below, but never
-                    # let a filtered side channel replace an existing foreground.
-                    and (self._foreground_session_id or not (self._session_ignored or self._session_stateless))
-                )
-                or self._thread_context_stateless()
-                or self._thread_context_has_auxiliary_session(session_id)
-                or self._is_live_auxiliary_child_session(session_id, self._session_id, {})
-            ):
-                return
-            state = self._lifecycle.get_by_conversation(self._conversation_id)
-            if state is not None and state.current_session_id == self._session_id:
-                # Empty-history CLI /new skips end. Require a reset of this exact
-                # binding and no stored/attempted ingest or summary/commit history.
-                # Prefix fingerprints survive reset, including a failed ingest.
-                empty_reset_binding = (
-                    self._pending_reset_session_id == self._session_id
-                    and self._pending_reset_conversation_id == self._conversation_id
-                    and self._pending_reset_frontier_store_id == 0
-                    and self._ingest_cursor == 0
-                    and not self._compression_boundary_ingest_pending
-                    and not self._pending_context_anchor_messages
-                    and not self._lcm_normal_message_prefix_fingerprints.get(
-                        (self._session_id, self._conversation_id)
+        try:
+            with self._exclusive_lifecycle("rebind"):
+                with _engine_storage_lease(self):
+                    self._bind_session_state_unlocked(
+                        session_db=session_db, session_id=session_id, persistence=persistence,
                     )
-                    and state.current_frontier_store_id == 0
-                    and state.last_finalized_session_id is None
-                    and state.last_finalized_frontier_store_id == 0
-                    and state.last_finalized_at is None
-                    and state.last_rollover_at is None
-                    and state.last_maintenance_attempt_at is None
-                    and not state.debt_kind and state.debt_size_estimate == 0
-                    and state.last_reset_at is not None
-                    and state.updated_at == state.last_reset_at
-                    and self._store.get_session_count(self._session_id) == 0
-                    and self._dag.get_session_node_count(self._session_id) == 0
-                    and self._dag.get_session_node_count(self._conversation_id) == 0
+        except _UnloadedDatabaseMissingError:
+            logger.debug("LCM bind_session_state skipped: database removed after unload")
+
+    def _bind_session_state_unlocked(self, session_db: Any = None, session_id: str = "", persistence: Any = None) -> None:
+        with contextlib.suppress(Exception):  # a closed store can raise on attribute lookup
+            if (callable(getattr(getattr(persistence, "messages", None), "read_conversation", None))
+                    and callable(getattr(getattr(persistence, "lineage", None), "tip", None))):
+                session_db = HostPersistenceReader(persistence)
+        if session_db is not None:  # a call without a handle keeps the one already held
+            self._host_session_db = session_db
+        if not self._session_id and not self._stable_use_closed:
+            # Normal agent init follows this with on_session_start.
+            self._pending_host_session_id = session_id
+        if (
+            self._stable_use_closed
+            or not self._session_id
+            or session_id == self._session_id
+            or (
+                self._session_id != self._foreground_session_id
+                # An initially filtered session has no foreground marker.
+                # Let it reach the exact empty-reset proof below, but never
+                # let a filtered side channel replace an existing foreground.
+                and (self._foreground_session_id or not (self._session_ignored or self._session_stateless))
+            )
+            or self._thread_context_stateless()
+            or self._thread_context_has_auxiliary_session(session_id)
+            or self._is_live_auxiliary_child_session(session_id, self._session_id, {})
+        ):
+            return
+        state = self._lifecycle.get_by_conversation(self._conversation_id)
+        if state is not None and state.current_session_id == self._session_id:
+            # Empty-history CLI /new skips end. Require a reset of this exact
+            # binding and no stored/attempted ingest or summary/commit history.
+            # Prefix fingerprints survive reset, including a failed ingest.
+            empty_reset_binding = (
+                self._pending_reset_session_id == self._session_id
+                and self._pending_reset_conversation_id == self._conversation_id
+                and self._pending_reset_frontier_store_id == 0
+                and self._ingest_cursor == 0
+                and not self._compression_boundary_ingest_pending
+                and not self._pending_context_anchor_messages
+                and not self._lcm_normal_message_prefix_fingerprints.get(
+                    (self._session_id, self._conversation_id)
                 )
-                if not empty_reset_binding:
-                    return
-                self._on_session_end_unlocked(self._session_id, [])
-                if self._session_ignored or self._session_stateless:
-                    # Bypass end hooks skip lifecycle writes. The exact reset
-                    # and empty-binding proof above permits finalizing here.
-                    self._lifecycle.finalize_session(self._conversation_id, self._session_id)
-                state = self._lifecycle.get_by_conversation(self._conversation_id)
-            if (
-                state is None
-                or state.current_session_id is not None
-                or state.last_finalized_session_id != self._session_id
-            ):
+                and state.current_frontier_store_id == 0
+                and state.last_finalized_session_id is None
+                and state.last_finalized_frontier_store_id == 0
+                and state.last_finalized_at is None
+                and state.last_rollover_at is None
+                and state.last_maintenance_attempt_at is None
+                and not state.debt_kind and state.debt_size_estimate == 0
+                and state.last_reset_at is not None
+                and state.updated_at == state.last_reset_at
+                and self._store.get_session_count(self._session_id) == 0
+                and self._dag.get_session_node_count(self._session_id) == 0
+                and self._dag.get_session_node_count(self._conversation_id) == 0
+            )
+            if not empty_reset_binding:
                 return
-            self._on_session_start_unlocked(session_id, platform=self._session_platform)
+            self._on_session_end_unlocked(self._session_id, [])
             if self._session_ignored or self._session_stateless:
-                # This is an explicit foreground reset, unlike a side-channel
-                # start. Keep it eligible for the next reset back to normal.
-                self._foreground_session_id = self._session_id
-                self._foreground_session_platform = self._session_platform
-                self._foreground_conversation_id = self._conversation_id
+                # Bypass end hooks skip lifecycle writes. The exact reset
+                # and empty-binding proof above permits finalizing here.
+                self._lifecycle.finalize_session(self._conversation_id, self._session_id)
+            state = self._lifecycle.get_by_conversation(self._conversation_id)
+        if (
+            state is None
+            or state.current_session_id is not None
+            or state.last_finalized_session_id != self._session_id
+        ):
+            return
+        self._on_session_start_unlocked(session_id, platform=self._session_platform)
+        if self._session_ignored or self._session_stateless:
+            # This is an explicit foreground reset, unlike a side-channel
+            # start. Keep it eligible for the next reset back to normal.
+            self._foreground_session_id = self._session_id
+            self._foreground_session_platform = self._session_platform
+            self._foreground_conversation_id = self._conversation_id
 
     def _bind_cold_compress_session(self) -> str:
         """Bind the chat the host named for a one-off compaction without a session start (#3506).
@@ -6146,44 +6193,47 @@ class LCMEngine(
         Return a refusal reason, or an empty string when the pass can proceed."""
         try:
             with self._exclusive_lifecycle("rebind"):
-                session_id = self._pending_host_session_id
-                if self._session_id or not session_id or self._bypasses_lcm_context_management():
-                    return ""
-                if self._stable_use_closed:
-                    return "engine is closed"
-                if (
-                    self._thread_context_has_auxiliary_session(session_id)
-                    or self._is_live_auxiliary_child_session(session_id, self._session_id, {})
-                ):
-                    return "session is auxiliary"
-                row = self._store.connection.execute(
-                    "SELECT source FROM messages WHERE session_id = ? ORDER BY store_id DESC LIMIT 1",
-                    (session_id,),
-                ).fetchone()
-                if row is None:
-                    return "session has no stored messages"
-                position = self._lifecycle.get_by_session(session_id)
-                if position is None:
-                    return "session has no compaction position"
-                if position.current_session_id not in (None, session_id):
-                    return "another session holds the compaction position"
-                self._cold_compress_binding = True
-                try:
-                    self._on_session_start_unlocked(session_id, conversation_id=position.conversation_id, platform=row[0])
-                except Exception:
-                    self._session_id = self._foreground_session_id = ""
-                    self._conversation_id = self._foreground_conversation_id = ""
-                    raise
-                self._pending_host_session_id = ""
+                with _engine_storage_lease(self):
+                    session_id = self._pending_host_session_id
+                    if self._session_id or not session_id or self._bypasses_lcm_context_management():
+                        return ""
+                    if self._stable_use_closed:
+                        return "engine is closed"
+                    if (
+                        self._thread_context_has_auxiliary_session(session_id)
+                        or self._is_live_auxiliary_child_session(session_id, self._session_id, {})
+                    ):
+                        return "session is auxiliary"
+                    row = self._store.connection.execute(
+                        "SELECT source FROM messages WHERE session_id = ? ORDER BY store_id DESC LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                    if row is None:
+                        return "session has no stored messages"
+                    position = self._lifecycle.get_by_session(session_id)
+                    if position is None:
+                        return "session has no compaction position"
+                    if position.current_session_id not in (None, session_id):
+                        return "another session holds the compaction position"
+                    self._cold_compress_binding = True
+                    try:
+                        self._on_session_start_unlocked(session_id, conversation_id=position.conversation_id, platform=row[0])
+                    except Exception:
+                        self._session_id = self._foreground_session_id = ""
+                        self._conversation_id = self._foreground_conversation_id = ""
+                        raise
+                    self._pending_host_session_id = ""
+        except _UnloadedDatabaseMissingError:
+            raise
         except Exception as exc:
             logger.warning("LCM could not bind the chat for this compaction", exc_info=True)
             return f"could not bind the session ({type(exc).__name__})"
         return ""
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
-        with _engine_storage_lease(self):
-            try:
-                with self._exclusive_lifecycle("rebind"):
+        try:
+            with self._exclusive_lifecycle("rebind"):
+                with _engine_storage_lease(self):
                     if self._stable_use_closed:
                         raise RuntimeError("LCM engine is closed")
                     if kwargs.get("boundary_reason") != "compression":
@@ -6199,7 +6249,7 @@ class LCMEngine(
                             self._frontier_holder().filter_by_binding(
                                 proof=name == "_compress_commit_proof", descriptors=name == "_last_emission_descriptors",
                             )
-            except _UnloadedDatabaseMissingError:
+        except _UnloadedDatabaseMissingError:
                 logger.debug("LCM on_session_start skipped: database removed after unload")
 
     def _on_session_start_unlocked(self, session_id: str, **kwargs) -> None:
@@ -6584,14 +6634,14 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
-        with _engine_storage_lease(self):
-            try:
-                if self._config.background_leaf_prep_enabled:
-                    leaf_prep._LEAF_PREP.mark_turn(session_id)
-                started = time.perf_counter()
-                sender_capture.retire(self)
-                admission_started = time.perf_counter()
-                with self._exclusive_lifecycle("end"):
+        try:
+            if self._config.background_leaf_prep_enabled:
+                leaf_prep._LEAF_PREP.mark_turn(session_id)
+            started = time.perf_counter()
+            sender_capture.retire(self)
+            admission_started = time.perf_counter()
+            with self._exclusive_lifecycle("end"):
+                with _engine_storage_lease(self):
                     self._pending_host_session_id = ""
                     if self._stable_use_closed:
                         return
@@ -6606,8 +6656,8 @@ class LCMEngine(
                             self._on_session_end_unlocked(session_id, messages, **host_view)
                         finally:
                             self._session_end_flush_active = False
-            except _UnloadedDatabaseMissingError:
-                logger.debug("LCM on_session_end skipped: database removed after unload")
+        except _UnloadedDatabaseMissingError:
+            logger.debug("LCM on_session_end skipped: database removed after unload")
 
     def _on_session_end_unlocked(
         self,
@@ -7471,15 +7521,15 @@ class LCMEngine(
             raise
 
     def on_session_reset(self) -> None:
-        with _engine_storage_lease(self):
-            try:
-                sender_capture.retire(self)
-                with self._exclusive_lifecycle("reset"):
+        try:
+            sender_capture.retire(self)
+            with self._exclusive_lifecycle("reset"):
+                with _engine_storage_lease(self):
                     if self._stable_use_closed:
                         return
                     self._on_session_reset_unlocked()
-            except _UnloadedDatabaseMissingError:
-                logger.debug("LCM on_session_reset skipped: database removed after unload")
+        except _UnloadedDatabaseMissingError:
+            logger.debug("LCM on_session_reset skipped: database removed after unload")
 
     def _on_session_reset_unlocked(self) -> None:
         self._pending_host_session_id = ""
@@ -7670,18 +7720,17 @@ class LCMEngine(
         3. bind the engine to the new session
         4. optionally move retained summaries into the new session
         """
-        with _engine_storage_lease(self):
-            try:
-                return self._rollover_session_impl(
-                    old_session_id,
-                    new_session_id,
-                    previous_messages=previous_messages,
-                    carry_over_context=carry_over_context,
-                    **kwargs,
-                )
-            except _UnloadedDatabaseMissingError:
-                logger.debug("LCM rollover skipped: database removed after unload")
-                return 0
+        try:
+            return self._rollover_session_impl(
+                old_session_id,
+                new_session_id,
+                previous_messages=previous_messages,
+                carry_over_context=carry_over_context,
+                **kwargs,
+            )
+        except _UnloadedDatabaseMissingError:
+            logger.debug("LCM rollover skipped: database removed after unload")
+            return 0
 
     def _rollover_session_impl(
         self,
@@ -7700,7 +7749,8 @@ class LCMEngine(
         )
 
         if carry_over_context and boundary_reason == "compression" and old_session_id and old_session_id != new_session_id:
-            before_node_ids = {node.node_id for node in self._dag.get_session_nodes(new_session_id)}
+            with _engine_storage_lease(self):
+                before_node_ids = {node.node_id for node in self._dag.get_session_nodes(new_session_id)}
             if can_carry_over:
                 self.on_session_end(old_session_id, previous_messages)
             else:
@@ -7714,7 +7764,8 @@ class LCMEngine(
                 old_session_id=old_session_id,
                 **kwargs,
             )
-            after_node_ids = {node.node_id for node in self._dag.get_session_nodes(new_session_id)}
+            with _engine_storage_lease(self):
+                after_node_ids = {node.node_id for node in self._dag.get_session_nodes(new_session_id)}
             return len(after_node_ids - before_node_ids)
 
         if old_session_id and can_carry_over:
@@ -15903,18 +15954,21 @@ class LCMEngine(
             deadline = time.monotonic() + _SESSION_END_BUSY_TIMEOUT_MS / 1000
         for tail in list(self._pending_session_tails):
             store = tail["store"]
+            is_bound_active_store = bool(
+                self._storage_ready and store is self.__dict__.get("_store")
+            )
             reopened_detached = False
             committed = False
             try:
                 if getattr(store, "_conn", None) is None:
-                    if store is self.__dict__.get("_store") and self._storage_ready and self._connections_released:
+                    if is_bound_active_store and self._connections_released:
                         with self._storage_lock:
                             self._reopen_released_connections_locked()
                     elif getattr(store, "_released_by_unload", False):
                         reopen = getattr(store, "_reopen_connection", None)
                         if callable(reopen):
                             reopen(require_existing=True)
-                            reopened_detached = store is not self.__dict__.get("_store")
+                            reopened_detached = not is_bound_active_store
                 with _temporary_sqlite_busy_timeout(
                     [store._conn], max(0, int((deadline - time.monotonic()) * 1000)),
                 ):
@@ -15956,12 +16010,12 @@ class LCMEngine(
                     self._pending_session_tails.remove(tail)
                     # Read the bound store without a lazy open (#2152): after a failed
                     # rebind, opening the new home here would raise out of shutdown's cleanup.
-                    if store is self.__dict__.get("_store") and tail["session_id"] == self._session_id:
+                    if is_bound_active_store and tail["session_id"] == self._session_id:
                         self._ingest_cursor_needs_reconcile = True
             except (Exception, KeyboardInterrupt) as exc:
                 if committed and tail in self._pending_session_tails:
                     self._pending_session_tails.remove(tail)
-                    if store is self.__dict__.get("_store") and tail["session_id"] == self._session_id:
+                    if is_bound_active_store and tail["session_id"] == self._session_id:
                         self._ingest_cursor_needs_reconcile = True
                 if isinstance(exc, KeyboardInterrupt) or _is_ingest_busy_error(exc):
                     self._ledger_count("ledger.tail.retry.deferred")
@@ -15970,7 +16024,7 @@ class LCMEngine(
                 self._ledger_count("ledger.tail.retry_failed")
                 logger.warning("LCM pending session-end retry failed (%s); retry pending", type(exc).__name__)
             finally:
-                if store is not self.__dict__.get("_store"):
+                if not is_bound_active_store:
                     if not any(t["store"] is store for t in self._pending_session_tails):
                         if reopened_detached and self._ephemeral_connections:
                             self._close_helper_bounded(store, checkpoint_wait=max(0.0, deadline - time.monotonic()))
@@ -15987,6 +16041,8 @@ class LCMEngine(
         elif not self._pending_session_tails:
             maintenance_scheduler._PENDING_TAIL_ENGINES.discard(self)
             untrack_pending_tail_engine(self)
+            if not maintenance_scheduler._PENDING_TAIL_ENGINES and no_live_unload_groups():
+                maintenance_scheduler._unregister_exit_hooks_if_idle()
 
     def _cold_tail_absent_count(self, tail, *, deadline=None):
         """Count absent occurrences once, matching known stamps before untimed rows."""
@@ -16047,6 +16103,8 @@ class LCMEngine(
         # One exit attempt, even if embedding quiesce also invokes the hook.
         maintenance_scheduler._PENDING_TAIL_ENGINES.discard(self)
         untrack_pending_tail_engine(self)
+        if not maintenance_scheduler._PENDING_TAIL_ENGINES and no_live_unload_groups():
+            maintenance_scheduler._unregister_exit_hooks_if_idle()
 
     @contextmanager
     def _exclusive_lifecycle(self, action: str, *, deadline: float | None = None):
@@ -16188,6 +16246,20 @@ class LCMEngine(
         )
         self._discard_prepared_leaves()
         self._retire_embedding_maintenance(wait=True)
+        bound_store = self.__dict__.get("_store")
+        detached_tail_closes = []
+        seen_detached: set[int] = set()
+        for tail in list(self._pending_session_tails):
+            tail_store = tail.get("store")
+            if (
+                tail_store is None
+                or tail_store is bound_store
+                or id(tail_store) in seen_detached
+            ):
+                continue
+            seen_detached.add(id(tail_store))
+            if getattr(tail_store, "_conn", None) is not None:
+                detached_tail_closes.append(tail_store.close)
         cleanup = [
             self._unregister_active_engine_binding,
             *(
@@ -16195,6 +16267,7 @@ class LCMEngine(
                 for attr in self._CLOSING_ORDER
                 if (helper := self.__dict__.get(attr)) is not None
             ),
+            *detached_tail_closes,
         ]
         failures = []
         for close in cleanup:

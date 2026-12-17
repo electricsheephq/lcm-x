@@ -98,6 +98,7 @@ class _RollupMaintenanceScheduler:
         owner: object | None = None,
         delay: float = 0.0,
         handoff: bool = False,
+        gate: Any = None,
     ) -> bool:
         global _EMBEDDING_EXIT_QUIESCE_REGISTERED
         with self._condition:
@@ -106,6 +107,12 @@ class _RollupMaintenanceScheduler:
                     logger.info("LCM %s maintenance scheduler is closed", self._kind)
                     self._closed_logged = True
                 return False
+            if gate is not None and gate.is_set():
+                return False
+            if owner is not None:
+                owner_closing = getattr(owner, "closing", None)
+                if owner_closing is not None and owner_closing.is_set():
+                    return False
             if key in self._exclusive_keys:
                 logger.info(
                     "LCM temporal rollup maintenance deferred while an operator "
@@ -154,9 +161,11 @@ class _RollupMaintenanceScheduler:
                 return False
             self._stop_worker_when_idle = False
             if self._worker is None or not self._worker.is_alive():
-                if self is _EMBEDDING_MAINTENANCE_SCHEDULER and not _EMBEDDING_EXIT_QUIESCE_REGISTERED:
-                    atexit.register(_quiesce_embedding_maintenance)
-                    _EMBEDDING_EXIT_QUIESCE_REGISTERED = True
+                if self is _EMBEDDING_MAINTENANCE_SCHEDULER:
+                    with _EXIT_HOOK_LOCK:
+                        if not _EMBEDDING_EXIT_QUIESCE_REGISTERED:
+                            atexit.register(_quiesce_embedding_maintenance)
+                            _EMBEDDING_EXIT_QUIESCE_REGISTERED = True
                 worker = threading.Thread(
                     target=self._run,
                     name=self._thread_name,
@@ -482,12 +491,12 @@ def _flush_pending_tails_at_exit() -> None:
     for engine in tuple(_PENDING_TAIL_ENGINES):
         lease_fn = getattr(engine, "_storage_lease", None)
         lease = lease_fn() if callable(lease_fn) else nullcontext()
-        with lease:
-            with engine._exclusive_lifecycle("exit flush", deadline=deadline) as acquired:
-                if acquired:
+        with engine._exclusive_lifecycle("exit flush", deadline=deadline) as acquired:
+            if acquired:
+                with lease:
                     engine._retry_pending_session_tails(deadline=deadline, exiting=True)
-                else:
-                    engine._warn_unflushed_session_tails("lifecycle lock", deadline=deadline)
+            else:
+                engine._warn_unflushed_session_tails("lifecycle lock", deadline=deadline)
 
 
 _ensure_pending_tail_exit_hook()

@@ -2067,19 +2067,28 @@ def _run_within_deadline(
     held_engine_lease = False
     if callable(lease_acquire) and callable(lease_release):
         try:
-            held_engine_lease = bool(lease_acquire())
+            held_engine_lease = bool(lease_acquire(timeout=remaining_s))
         except Exception:
             slots.release()
             raise
+        if not held_engine_lease and not getattr(owner_engine, "_stable_use_closed", False):
+            slots.release()
+            raise TimeoutError(f"{name} timed out waiting for storage lease")
     outcome: list[tuple[bool, Any]] = []
     worker_holder: list[threading.Thread] = []
 
     def invoke() -> None:
+        tc = getattr(owner_engine, "_thread_context", None) if held_engine_lease else None
+        prev_depth = getattr(tc, "storage_lease_depth", 0) if tc is not None else 0
+        if tc is not None:
+            tc.storage_lease_depth = prev_depth + 1
         try:
             outcome.append((True, fn()))
         except BaseException as exc:  # noqa: BLE001 - forwarded to caller
             outcome.append((False, exc))
         finally:
+            if tc is not None:
+                tc.storage_lease_depth = prev_depth
             if held_engine_lease:
                 try:
                     lease_release()
@@ -2180,8 +2189,10 @@ def _lcm_grep_full_text_with_deadline(
                 stop.wait(0.01)
 
         try:
+            from .retrieval_core import _store_resolved_db_path
+
             require_remaining("database path resolution")
-            db_path = Path(engine._store.db_path).resolve()
+            db_path = _store_resolved_db_path(engine._store)
             require_remaining("database path resolution")
             uri = f"{db_path.as_uri()}?mode=ro"
             require_remaining("database URI construction")

@@ -490,6 +490,10 @@ class _LeafPrep:
 
     def enqueue(self, job: _Job) -> bool:
         with self._condition:
+            if job.owner is not None:
+                closing = getattr(job.owner, "closing", None)
+                if closing is not None and closing.is_set():
+                    return False
             if job.generation != self._generations.get(job.db_path, 0):
                 return False
             remembered = self._merge_plans.get(job.key)

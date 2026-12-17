@@ -172,6 +172,12 @@ def untrack_pending_tail_engine(engine: Any) -> None:
 _UNLOAD_WAIT_MAX_S = 86400.0
 
 
+def no_live_unload_groups() -> bool:
+    """True when no active plugin registration remains in this module copy."""
+    with _LIVE_UNLOAD_GROUPS_LOCK:
+        return not _LIVE_UNLOAD_GROUPS
+
+
 def _unload_deadline_seconds() -> float:
     from .config import _parse_float_env
 
@@ -304,9 +310,12 @@ class EngineUnloadGroup:
                 begin = getattr(engine, "_begin_plugin_unload", None)
                 if callable(begin):
                     try:
-                        opened_path = begin(deadline=deadline)
-                        if opened_path:
-                            opened_paths.add(opened_path)
+                        opened = begin(deadline=deadline)
+                        if isinstance(opened, str):
+                            if opened:
+                                opened_paths.add(opened)
+                        elif opened:
+                            opened_paths.update(p for p in opened if p)
                     except Exception:
                         logger.debug("LCM begin plugin unload failed", exc_info=True)
 
@@ -342,11 +351,9 @@ class EngineUnloadGroup:
                         release(deadline=deadline)
                     except Exception:
                         logger.warning("LCM plugin unload handle release failed", exc_info=True)
-                collect_path = getattr(engine, "_opened_db_path_for_unload", None)
-                if callable(collect_path):
-                    opened_path = collect_path()
-                    if opened_path:
-                        opened_paths.add(opened_path)
+                collect_paths = getattr(engine, "_opened_db_paths_for_unload", None)
+                if callable(collect_paths):
+                    opened_paths.update(p for p in collect_paths() if p)
 
             # Now drain all background workers (including any spawned by in-flight ops before they ended).
             maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(self, timeout=remaining())
@@ -366,6 +373,7 @@ class EngineUnloadGroup:
                 if assertion_idle is not None and not assertion_idle.is_set():
                     assertion_idle.wait(remaining())
 
+            leaf_prep.discard_for_owner(self)
             leaf_prep.wait_idle_for_owner(self, remaining())
             if opened_paths:
                 db_bootstrap.join_background_db_workers_for_paths(opened_paths, remaining())
@@ -661,6 +669,15 @@ def _resolve_in_maps(
     return None
 
 
+def _engine_visible_to_registry(
+    engine: Any, registry: _ManagerEngineRegistry | None,
+) -> bool:
+    if registry is None:
+        return True
+    engine_reg = engine_manager_registry(engine)
+    return engine_reg is None or engine_reg is registry
+
+
 def resolve_active_lcm_engine(
     session_id: str = "",
     conversation_id: str = "",
@@ -695,7 +712,7 @@ def resolve_active_lcm_engine(
             if found is not None:
                 return found
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
-        return _resolve_in_maps(
+        found = _resolve_in_maps(
             session_id,
             conversation_id,
             home_key,
@@ -704,6 +721,9 @@ def resolve_active_lcm_engine(
             by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
             by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
         )
+        if found is not None and not _engine_visible_to_registry(found, registry):
+            return None
+        return found
 
 
 def _maps_have_resident(
@@ -713,9 +733,14 @@ def _maps_have_resident(
     by_conversation: "weakref.WeakValueDictionary",
     by_home_session: "weakref.WeakValueDictionary",
     by_home_conversation: "weakref.WeakValueDictionary",
+    registry: _ManagerEngineRegistry | None = None,
 ) -> bool:
     def _is_active_resident(engine: Any) -> bool:
-        return engine is not None and not getattr(engine, "_unloaded_from_plugin", False)
+        return (
+            engine is not None
+            and not getattr(engine, "_unloaded_from_plugin", False)
+            and _engine_visible_to_registry(engine, registry)
+        )
 
     if home_key:
         return any(
@@ -757,6 +782,7 @@ def has_resident_lcm_engine(
             by_conversation=_ACTIVE_ENGINES_BY_CONVERSATION_ID,
             by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
             by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
+            registry=registry,
         )
 
 
@@ -787,12 +813,12 @@ def live_bound_session_ids(*, registry: _ManagerEngineRegistry | None = None) ->
         result.update(
             str(session_id)
             for session_id, engine in list(_ACTIVE_ENGINES_BY_SESSION_ID.items())
-            if session_id and engine is not None
+            if session_id and engine is not None and _engine_visible_to_registry(engine, registry)
         )
         result.update(
             str(session_id)
             for (_home, session_id), engine in list(_ACTIVE_ENGINES_BY_HOME_SESSION_ID.items())
-            if session_id and engine is not None
+            if session_id and engine is not None and _engine_visible_to_registry(engine, registry)
         )
     return result
 
@@ -857,6 +883,8 @@ def _binding_still_selects(
                 by_home_conversation=registry.by_home_conversation,
             ):
                 return True
+        if not _engine_visible_to_registry(engine, registry):
+            return False
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
         return _binding_selects_in_maps(
             engine,
