@@ -579,6 +579,7 @@ def test_lowered_limit_run_and_read_label_ready_as_test(tiny, tmp_path, monkeypa
 
 
 def test_exercise_drains_blocks_discards_warmup_and_retries_busy(monkeypatch):
+    load_cells()
     from bench.instruments.exact_rerun_rehearsal import recall
 
     events = []
