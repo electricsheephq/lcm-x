@@ -2126,8 +2126,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         for index, (period_kind, period_start) in enumerate(targets):
             period_key = period_start.isoformat()
             if index >= limit:
-                row = store.get_rollup(period_kind, period_key, scope)
-                status = str(row["status"]) if row else "missing"
+                # Read the row with the zone note: a row of another zone is never reported ready.
+                with store._write_lock, _sqlite_savepoint(store.connection):
+                    row = store.get_rollup(period_kind, period_key, scope)
+                    moved = (stored_rollup_zone(store.connection) or "UTC") != calendar.name
+                status = "time_zone" if moved else str(row["status"]) if row else "missing"
                 outcomes.append(
                     _RollupRebuildResult(
                         period_kind,
@@ -2147,12 +2150,10 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
             )
-            # Read the row with the zone note: a row of another zone is never reported ready.
-            with store._write_lock, _sqlite_savepoint(store.connection):
-                row = store.get_rollup(period_kind, period_key, scope)
-                moved = (stored_rollup_zone(store.connection) or "UTC") != calendar.name
-            outcome, detail = ((_RollupBuildOutcome.SUPERSEDED, "time_zone") if moved
-                               else _classify_rollup_build_outcome(result, row))
+            row = store.get_rollup(period_kind, period_key, scope)
+            outcome, detail = _classify_rollup_build_outcome(result, row)
+            if calendar.enabled and result is None and outcome is _RollupBuildOutcome.READY:
+                outcome = _RollupBuildOutcome.SUPERSEDED  # Ready is only a build of one's own that published.
             outcomes.append(
                 _RollupRebuildResult(
                     period_kind,

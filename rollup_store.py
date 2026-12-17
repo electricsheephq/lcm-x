@@ -87,10 +87,11 @@ class RollupBuildToken(NamedTuple):
 class RollupStore:
     """SQLite-backed store for temporal rollups and their source nodes."""
 
-    def __init__(self, db_path: str | Path, calendar: RollupCalendar = UTC_CALENDAR):
+    def __init__(self, db_path: str | Path, calendar: RollupCalendar = UTC_CALENDAR, *, moves_zone: bool = True):
         self.db_path = Path(db_path)
         self.calendar = calendar
-        self.zone_moved = False
+        # A follow-up opens its store with moves_zone off: on another zone's note it does nothing.
+        self.moves_zone, self.zone_moved, self.zone_lost, self.noted = moves_zone, False, False, False
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
@@ -154,7 +155,9 @@ class RollupStore:
                 # Take the writer before reading the zone note, so another
                 # process cannot move the zone between this check and the write.
                 self._conn.execute("BEGIN IMMEDIATE")
-            yield (stored_rollup_zone(self._conn) or "UTC") == self.calendar.name
+            matches = (stored_rollup_zone(self._conn) or "UTC") == self.calendar.name
+            self.zone_lost |= not matches
+            yield matches
 
     def _calendar_settled(self, noted: str | None) -> bool:
         # No note means UTC days. A store gets a note only once local days are on.
@@ -163,7 +166,9 @@ class RollupStore:
     def reconcile_calendar(self) -> bool:
         """Move the store's rollups to this calendar; report whether the store has a zone note."""
         noted = stored_rollup_zone(self._conn)
-        if self._calendar_settled(noted):
+        self.noted = noted is not None
+        if self._calendar_settled(noted) or not self.moves_zone:
+            self.zone_lost |= not self._calendar_settled(noted)
             return noted is not None
         with self._write_transaction():
             self._conn.execute("BEGIN IMMEDIATE")
@@ -214,8 +219,7 @@ class RollupStore:
         try:
             previous.zone
         except (KeyError, ValueError):
-            # A zone this machine does not know cannot map its days; drains and maintenance seed them again.
-            return
+            previous = None  # A zone this machine does not know: seed the old date and its neighbours.
         owners = ", access_scope" if stamped else ""
         insert = ("INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status"
                   f"{owners}) VALUES (?, ?, ?, 'stale'{', ?' if stamped else ''})")
@@ -225,7 +229,9 @@ class RollupStore:
             f"SELECT period_start, scope{owners} FROM lcm_rollups WHERE period_kind='day'"
         ).fetchall():
             try:
-                start, end = previous.bounds("day", date.fromisoformat(key))
+                old, day = date.fromisoformat(key), timedelta(days=1)
+                start, end = previous.bounds("day", old) if previous else (
+                    self.calendar.bounds("day", old - day)[0], self.calendar.bounds("day", old + day)[1])
             except (ValueError, OverflowError):
                 continue
             if start == end:

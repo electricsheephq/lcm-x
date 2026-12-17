@@ -953,3 +953,103 @@ def test_a_replay_after_a_skipped_date_is_read_once(h):
     # Read on its stored day and once on its observed day; the skipped date stays empty.
     assert [section["period"] for section in week["sections"]] == ["date:2012-01-02", "date:2011-12-31"]
     assert any(empty["start"] <= "2011-12-30" <= empty["end"] for empty in week["empty_ranges"])
+
+
+# Third round: two zones on one store. A build asks the model only while its claim is its own.
+
+@pytest.mark.parametrize("switched_off", [False, True], ids=["on", "off-after-a-zone"])
+def test_a_week_never_asks_the_model_about_sources_of_another_zone(h, switched_off):
+    h.leaf(datetime(2026, 5, 24, 16, tzinfo=timezone.utc).timestamp(), "Edge entry.")
+    _settled_in(h, BKK)
+    config, tokyo = _other(h, TYO)
+    if switched_off:  # A store with a note keeps the check after the switch goes off.
+        h.local(None)
+        h.settle()
+    sources = rollup_builder._rollup_source_ids
+
+    def tokyo_moves_first(*args, **kwargs):
+        tokyo.reconcile_calendar()
+        for n in range(7):
+            build_day(tokyo, h.dag, config, SCOPE, date(2026, 5, 25) + timedelta(days=n))
+        h.calls.clear()
+        h.patch.setattr(rollup_builder, "_rollup_source_ids", sources)
+        return sources(*args, **kwargs)
+
+    h.patch.setattr(rollup_builder, "_rollup_source_ids", tokyo_moves_first)
+    local = RollupStore(h.path, RollupCalendar.from_config(h.config))
+    assert build_week(local, h.dag, h.config, SCOPE, "2026-05-25") is None
+    assert h.calls == [] and _note(h) == TYO
+    local.close()
+    tokyo.close()
+
+
+def test_a_follow_up_never_moves_the_zone_back_in_a_nested_drain(h):
+    _settled_in(h, BKK)
+    with h.store.connection:
+        h.store.connection.execute("UPDATE lcm_rollups SET status='stale', built_at=NULL, source_fingerprint=NULL WHERE period_kind='day'")
+    _, tokyo = _other(h, TYO)
+    model = h.model
+
+    def tokyo_takes_over(text, **kwargs):
+        rollup_builder.summarize_with_escalation = model
+        tokyo.reconcile_calendar()
+        return model(text, **kwargs)
+
+    h.patch.setattr(rollup_builder, "summarize_with_escalation", tokyo_takes_over)
+    requests = []
+    h.run(after_compaction=True, continuation=True, on_catchup_remaining=lambda: requests.append(1))
+    assert _note(h) == TYO and requests == []
+    tokyo.close()
+
+
+def _operator_while_tokyo_publishes(h, tokens, then_back=False):
+    _settled_in(h, BKK)
+    config, tokyo = _other(h, TYO)
+    model = h.model
+
+    def tokyo_publishes(text, **kwargs):
+        rollup_builder.summarize_with_escalation = model
+        tokyo.reconcile_calendar()
+        for n in range(7):
+            build_day(tokyo, h.dag, config, SCOPE, date(2026, 5, 25) + timedelta(days=n))
+        build_week(tokyo, h.dag, config, SCOPE, "2026-05-25")
+        return model(text, **kwargs)
+
+    def back_to_bangkok_before_the_readback(*args, **kwargs):
+        result = original(*args, **kwargs)
+        RollupStore(h.path, RollupCalendar(BKK, True)).reconcile_calendar()
+        return result
+
+    original = getattr(rollup_builder, f"build_{tokens[0]}", None)
+    if then_back:
+        h.patch.setattr(rollup_builder, f"build_{tokens[0]}", back_to_bangkok_before_the_readback)
+    h.patch.setattr(rollup_builder, "summarize_with_escalation", tokyo_publishes)
+    text = _rollups_rebuild_text(tokens, h.engine())
+    tokyo.close()
+    return text
+
+
+@pytest.mark.parametrize("target", [("day", "2026-05-26"), ("week", "2026-05-25")], ids=["day", "week"])
+def test_a_rejected_publication_is_never_reported_ready(h, target):
+    text = _operator_while_tokyo_publishes(h, list(target), then_back=True)
+    assert f"{target[0]} {target[1]}: ready" not in text, text
+
+
+def test_a_target_not_attempted_is_never_called_ready_in_another_zone(h):
+    h.config.rollup_builds_per_pass = 1
+    text = _operator_while_tokyo_publishes(h, ["all", "2026-05-26"])
+    assert "week 2026-05-25: ready" not in text, text
+
+
+@pytest.mark.parametrize("first_level", [False, True], ids=["default", "first_level"])
+def test_an_unknown_previous_zone_rebuilds_a_lone_events_new_day(h, first_level):
+    h.config.rollup_from_first_level = first_level
+    h.leaf(datetime(2026, 5, 31, 18, tzinfo=timezone.utc).timestamp(), "Lone entry.")
+    h.clock.current = datetime(2026, 7, 5, tzinfo=timezone.utc)
+    h.settle()
+    with h.store.connection:
+        h.store.connection.execute(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES ('rollup_time_zone', 'America/Not_Here')")
+    h.local(BKK)
+    h.settle()
+    assert {("day", "2026-06-01"), ("week", "2026-06-01"), ("month", "2026-06-01")} <= _ready(h)

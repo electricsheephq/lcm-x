@@ -19,9 +19,7 @@ from .day_sources import day_coverage, day_sources, first_level_day_sources
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
-from .rollup_periods import (
-    UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage, stored_rollup_zone,
-)
+from .rollup_periods import UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage
 from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
@@ -530,6 +528,25 @@ def _restore_unchanged_rollup(
     return True if published or not publication else None
 
 
+class _ClaimLost(Exception):
+    pass
+
+
+def _while_claimed(store, token, summarizer):
+    """Ask the model only while the claim is this build's own; a change of zone revokes every claim."""
+    if not (store.calendar.enabled or store.noted):
+        return summarizer
+
+    def summarize(*args, **kwargs):
+        if store.connection.execute(
+            "SELECT 1 FROM lcm_rollups WHERE rollup_id=? AND status='building' AND generation=? AND lease_nonce=?",
+            (token.rollup_id, token.generation, token.nonce),
+        ).fetchone() is None:
+            raise _ClaimLost
+        return summarizer(*args, **kwargs)
+    return summarize
+
+
 def _read_first(dag, read):
     with dag._db_lock, _sqlite_savepoint(dag.connection):
         return read(dag.connection)
@@ -592,6 +609,7 @@ def build_day(
         )
         if token is None:
             return None
+        summarizer = _while_claimed(store, token, summarizer)
         page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
         read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
         publication = {}
@@ -655,7 +673,7 @@ def build_day(
             local_days=store.calendar.enabled,
         )
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
-        if not published and publication:
+        if not published and (publication or store.calendar.enabled):
             return None
         if published and not publication:
             # A (re)built daily makes any already-published week/month that
@@ -665,6 +683,8 @@ def build_day(
         return store.get_rollup("day", day.isoformat(), scope, **page)
     except RollupContextLengthRefused:
         _park_context_length_refusal(store, token, "day", day, park_key)
+        return None
+    except _ClaimLost:
         return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, "day", exc)
@@ -709,22 +729,18 @@ def _daily_statuses(
     connection = store.connection
     if connection is None:
         return {}
-    # The note and the days come from one snapshot: days of another zone are never read.
-    with store._write_lock, _sqlite_savepoint(connection):
-        if (stored_rollup_zone(connection) or "UTC") != store.calendar.name:
-            return {}
-        rows = connection.execute(
-            """
-            SELECT period_start, status, source_fingerprint, summary, token_count, rollup_id
-            FROM lcm_rollups
-            WHERE period_kind = 'day'
-              AND period_start >= ?
-              AND period_start <= ?
-              AND scope = ?
-            ORDER BY period_start
-            """,
-            (start.isoformat(), end.isoformat(), scope),
-        ).fetchall()
+    rows = connection.execute(
+        """
+        SELECT period_start, status, source_fingerprint, summary, token_count, rollup_id
+        FROM lcm_rollups
+        WHERE period_kind = 'day'
+          AND period_start >= ?
+          AND period_start <= ?
+          AND scope = ?
+        ORDER BY period_start
+        """,
+        (start.isoformat(), end.isoformat(), scope),
+    ).fetchall()
     return {
         str(row["period_start"]): {
             "status": str(row["status"]),
@@ -912,9 +928,6 @@ def _defer_for_pending_days(
 
 
 def _first_aggregate_input(connection, kind, start, end, scope, cap, calendar):
-    # The note and the children come from one snapshot: days of another zone never reach a request.
-    if (stored_rollup_zone(connection) or "UTC") != calendar.name:
-        return ([], "", ""), ["time zone moved"], [], False
     rows = {
         (row[0], row[1]): row[2:] for row in connection.execute(
             "SELECT period_kind, period_start, status, source_fingerprint, summary, rollup_id "
@@ -1040,6 +1053,7 @@ def _build_aggregate(
         )
         if token is None:
             return None
+        summarizer = _while_claimed(store, token, summarizer)
         if config.rollup_from_first_level:
             page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
             cap = _FRONTIER_TOTAL_LIMIT if page else _FRONTIER_WORK_LIMIT
@@ -1123,10 +1137,13 @@ def _build_aggregate(
         content_days = _days_with_content(dag, scope, start, end, calendar=store.calendar, **read_options)
         if _defer_for_pending_days(store, token, scope, content_days, _daily_statuses(store, start, end, scope)):
             return None
-        store.mark_ready(token, summary, token_count, source_ids, fingerprint)
+        if not store.mark_ready(token, summary, token_count, source_ids, fingerprint) and store.calendar.enabled:
+            return None
         return store.get_rollup(period_kind, start.isoformat(), scope, **page)
     except RollupContextLengthRefused:
         _park_context_length_refusal(store, token, period_kind, start, park_key)
+        return None
+    except _ClaimLost:
         return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, period_kind, exc)
@@ -1377,7 +1394,7 @@ def run_rollup_maintenance(
             ).fetchone() is not None
 
         def request_follow_up() -> None:
-            if turn_key is not None or not (after_compaction or rebuilding) or on_catchup_remaining is None:
+            if turn_key is not None or not (after_compaction or rebuilding) or on_catchup_remaining is None or store.zone_lost:
                 return
             if spend_guard is not None and remaining_at_start != float("inf"):
                 remaining = spend_guard.remaining()
@@ -1398,11 +1415,10 @@ def run_rollup_maintenance(
 
         # The one place a pass turns the configuration into its calendar.
         calendar = RollupCalendar.from_config(config)
-        store = RollupStore(dag.db_path, calendar)
-        if continuation and not seed and not store._calendar_settled(stored_rollup_zone(store.connection)):
-            # Another zone has the store. Only a fresh trigger moves it back.
-            return 0
+        store = RollupStore(dag.db_path, calendar, moves_zone=not continuation or bool(seed))
         noted = store.reconcile_calendar()
+        if store.zone_lost:
+            return 0
         # A change of zone that used up the budget leaves a follow-up to build.
         rebuilding = store.zone_moved
         if time_budget_reached():
