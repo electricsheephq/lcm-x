@@ -3707,7 +3707,7 @@ def _lcm_recall_event_time_rows(
     try:
         from .retrieval_core import _store_resolved_db_path
 
-        db_path = _store_resolved_db_path(engine._store)
+        db_path = Path(_store_resolved_db_path(engine._store)).resolve()
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -3785,7 +3785,7 @@ def _lcm_recall_summary_event_time_rows(
     try:
         from .retrieval_core import _store_resolved_db_path
 
-        db_path = _store_resolved_db_path(engine._store)
+        db_path = Path(_store_resolved_db_path(engine._store)).resolve()
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,

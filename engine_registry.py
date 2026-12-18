@@ -80,11 +80,8 @@ class _ManagerEngineRegistry:
             all_regs.add(self)
 
 
-def _all_manager_registries_store() -> tuple[threading.Lock, "weakref.WeakSet[_ManagerEngineRegistry]"]:
-    lock = getattr(sqlite3, "_lcm_x_all_manager_registries_lock", None)
-    if lock is None:
-        lock = threading.Lock()
-        sqlite3._lcm_x_all_manager_registries_lock = lock
+def _all_manager_registries_store() -> tuple[threading.RLock, "weakref.WeakSet[_ManagerEngineRegistry]"]:
+    lock, _ = _manager_registry_store()
     with lock:
         all_regs = getattr(sqlite3, "_lcm_x_all_manager_registries", None)
         if all_regs is None:
@@ -93,10 +90,10 @@ def _all_manager_registries_store() -> tuple[threading.Lock, "weakref.WeakSet[_M
     return lock, all_regs
 
 
-def _manager_registry_store() -> tuple[threading.Lock, "weakref.WeakKeyDictionary[Any, dict[str, _ManagerEngineRegistry]]"]:
+def _manager_registry_store() -> tuple[threading.RLock, "weakref.WeakKeyDictionary[Any, dict[str, _ManagerEngineRegistry]]"]:
     lock = getattr(sqlite3, "_lcm_x_manager_registries_lock", None)
     if lock is None:
-        lock = threading.Lock()
+        lock = threading.RLock()
         sqlite3._lcm_x_manager_registries_lock = lock
     with lock:
         store = getattr(sqlite3, "_lcm_x_manager_registries", None)
@@ -270,10 +267,11 @@ class EngineUnloadGroup:
         worker: threading.Thread,
         *,
         cancel: Callable[[], None] | None = None,
+        allow_after_unload: bool = True,
     ) -> bool:
         with self._lock:
             if self.closing.is_set():
-                if not self.unloaded.is_set():
+                if not allow_after_unload or not self.unloaded.is_set():
                     return False
                 # Unload has already completed; allow late foreground retrieval on
                 # retained clones to run ephemerally without sticking in _workers.
@@ -402,9 +400,15 @@ class EngineUnloadGroup:
                 if cur_emb_owner is not None and not any(o is cur_emb_owner for o in emb_owners):
                     emb_owners.append(cur_emb_owner)
                 for emb_owner in emb_owners:
-                    maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
+                    retired = maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
                         emb_owner, timeout=remaining(),
                     )
+                    if retired:
+                        emb_lock = getattr(engine, "_embedding_maintenance_lock", None)
+                        unloading = getattr(engine, "_unloading_embedding_owners", None)
+                        if isinstance(unloading, list) and emb_lock is not None:
+                            with emb_lock:
+                                unloading[:] = [o for o in unloading if o is not emb_owner]
                 rollup_owner = getattr(engine, "_rollup_maintenance_owner", None)
                 if rollup_owner is not None:
                     maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.retire_owner(
@@ -583,7 +587,9 @@ def register_engine_binding(engine: Any, session_id: str, conversation_id: str) 
     home_key = _engine_home_key(engine)
     mgr = getattr(engine, "_manager_registry", None)
     if mgr is not None:
-        with mgr.cold_start_lock, mgr.lock, _ACTIVE_ENGINE_COLD_START_LOCK, _ACTIVE_ENGINE_REGISTRY_LOCK:
+        # Global lock DAG: mgr.cold_start_lock -> _ACTIVE_ENGINE_COLD_START_LOCK
+        # -> mgr.lock -> _ACTIVE_ENGINE_REGISTRY_LOCK (matches use_cold_lcm_engine).
+        with mgr.cold_start_lock, _ACTIVE_ENGINE_COLD_START_LOCK, mgr.lock, _ACTIVE_ENGINE_REGISTRY_LOCK:
             _remove_entries_from_maps(
                 engine,
                 by_session=mgr.by_session,
@@ -778,13 +784,14 @@ def _maps_have_resident(
     by_home_session: "weakref.WeakValueDictionary",
     by_home_conversation: "weakref.WeakValueDictionary",
     registry: _ManagerEngineRegistry | None = None,
+    unmanaged_only: bool = False,
 ) -> bool:
     def _is_active_resident(engine: Any) -> bool:
-        return (
-            engine is not None
-            and not getattr(engine, "_unloaded_from_plugin", False)
-            and _engine_visible_to_registry(engine, registry)
-        )
+        if engine is None or getattr(engine, "_unloaded_from_plugin", False):
+            return False
+        if unmanaged_only:
+            return engine_manager_registry(engine) is None
+        return _engine_visible_to_registry(engine, registry)
 
     if home_key:
         return any(
@@ -827,6 +834,7 @@ def has_resident_lcm_engine(
             by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
             by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
             registry=registry,
+            unmanaged_only=registry is not None,
         )
 
 

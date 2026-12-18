@@ -660,7 +660,7 @@ def register(ctx):
     def _hook_profile_scope() -> tuple[bool, str]:
         manager_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
         if manager_home is None or str(manager_home).strip() == "":
-            return True, ""
+            return True, _normalize_home_path(getattr(engine, "_hermes_home", "") or registered_home)
         if _normalize_home_path(manager_home) != registered_home:
             return False, ""
         return True, registered_home

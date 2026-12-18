@@ -234,6 +234,7 @@ from .message_content import (
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
 )
+from .sqlite_session import close_opened_connections_on_error
 from .sqlite_util import (
     _SqliteSavepointError,
     _IngestReclassify,
@@ -1220,9 +1221,6 @@ class LCMEngine(
         self._storage_closing = False
         self._ephemeral_connections = False
         self._connections_released = False
-        self._pruned_tool_source_store = None
-        self._pruned_tool_source_identities = {}
-        self._pruned_tool_source_generation = None
         self._unloaded_from_plugin = False
         self._db_existed_before_unload = False
         self._unload_group = None
@@ -1909,39 +1907,40 @@ class LCMEngine(
                 raise
             self._storage_owner = owner
         opened: list[Any] = []
-        try:
-            for attr in self._SQLITE_OPEN_ORDER:
-                helper = self.__dict__.get(attr)
-                if helper is None or getattr(helper, "_conn", None) is not None:
-                    continue
-                reopen = getattr(helper, "_reopen_connection", None)
-                if callable(reopen):
-                    reopen(require_existing=True)
-                    opened.append(helper)
-        except sqlite3.OperationalError as exc:
-            for helper in reversed(opened):
-                try:
-                    self._close_helper_bounded(helper, checkpoint_wait=0.0)
-                except Exception:
-                    pass
-            if (
-                self._unloaded_from_plugin
-                and str(target_path) != ":memory:"
-                and not target_path.is_file()
-            ):
-                raise _UnloadedDatabaseMissingError(str(exc)) from exc
-            raise
-        except BaseException:
-            for helper in reversed(opened):
-                try:
-                    self._close_helper_bounded(helper, checkpoint_wait=0.0)
-                except Exception:
-                    pass
-            raise
+        with close_opened_connections_on_error():
+            try:
+                for attr in self._SQLITE_OPEN_ORDER:
+                    helper = self.__dict__.get(attr)
+                    if helper is None or getattr(helper, "_conn", None) is not None:
+                        continue
+                    reopen = getattr(helper, "_reopen_connection", None)
+                    if callable(reopen):
+                        reopen(require_existing=True)
+                        opened.append(helper)
+            except sqlite3.OperationalError as exc:
+                for helper in reversed(opened):
+                    try:
+                        self._close_helper_bounded(helper, checkpoint_wait=0.0)
+                    except Exception:
+                        pass
+                if (
+                    self._unloaded_from_plugin
+                    and str(target_path) != ":memory:"
+                    and not target_path.is_file()
+                ):
+                    raise _UnloadedDatabaseMissingError(str(exc)) from exc
+                raise
+            except BaseException:
+                for helper in reversed(opened):
+                    try:
+                        self._close_helper_bounded(helper, checkpoint_wait=0.0)
+                    except Exception:
+                        pass
+                raise
         self._connections_released = False
-        self._pruned_tool_source_store = None
-        self._pruned_tool_source_identities = {}
-        self._pruned_tool_source_generation = None
+        self.__dict__.pop("_pruned_tool_source_store", None)
+        self.__dict__.pop("_pruned_tool_source_identities", None)
+        self.__dict__.pop("_pruned_tool_source_generation", None)
 
     def _release_physical_connections_locked(
         self,
@@ -1997,6 +1996,11 @@ class LCMEngine(
         if self._storage_lock.acquire(timeout=acquire_timeout):
             try:
                 if not self._storage_ready:
+                    if str(self._db_path) != ":memory:":
+                        try:
+                            self._db_path = self._db_path.resolve()
+                        except (OSError, RuntimeError, ValueError):
+                            pass
                     self._db_existed_before_unload = (
                         str(self._db_path) != ":memory:" and self._db_path.is_file()
                     )
@@ -2118,9 +2122,6 @@ class LCMEngine(
                     self._bind_storage(self._db_path, self._hermes_home)
                 self._storage_ready = True
                 self._connections_released = False
-                self._pruned_tool_source_store = None
-                self._pruned_tool_source_identities = {}
-                self._pruned_tool_source_generation = None
             except StoreOwnerRefused:
                 self._detach_storage()
                 self._warn_storage_refusal(self._storage_owner)
@@ -2157,65 +2158,66 @@ class LCMEngine(
         self._assertion_extractor = None
         owner = StoreGuard(self._config.database_path, hermes_home, self._config.allow_shared_database)
         self._storage_owner = owner
-        try:
-            self._store = MessageStore(
-                db_path,
-                ingest_protection_config=self._config,
-                hermes_home=hermes_home,
-                event_time_dates=self._config.event_time_dates,
-                store_guard=owner,
-            )
-            if str(db_path) != ":memory:" and not str(self._store.db_identity).startswith(":memory:"):
-                db_id = str(self._store.db_identity)
-                self._opened_db_paths.add(db_id)
-                group = EngineUnloadGroup.for_engine(self)
-                if group is not None:
-                    group.record_opened_db_path(db_id)
-            self._store.hold_locks()
-            self._store._stuck_window_keys = load_stuck_window_keys(self._store)
-            bound_path: str | Path = (
-                Path(self._store.db_identity)
-                if str(db_path) != ":memory:" and not str(self._store.db_identity).startswith(":memory:")
-                else db_path
-            )
-            self._dag = SummaryDAG(bound_path, event_time_dates=self._config.event_time_dates)
-            if self._config.temporal_rollups_enabled:
-                # Install the transaction-coupled summary mutation triggers before
-                # this engine can publish or delete a DAG node.
-                initialize_rollup_invalidation_outbox(self._dag)
-            self._lifecycle = LifecycleStateStore(bound_path, stuck_window_keys=self._store._stuck_window_keys)
-            self._assertions = (
-                AssertionStore(bound_path)
-                if bool(getattr(self._config, "assertions_enabled", False))
-                else None
-            )
-            self._entities = (EntityStore(bound_path, profile_key=lambda: self._entity_profile_key(bound_path))
-                if self._config.entities_enabled else None)
-            self._query_views = (
-                QueryViewStore(bound_path)
-                if bool(getattr(self._config, "query_views_enabled", False))
-                or bool(getattr(self._config, "adaptive_retrieval_enabled", False))
-                else None
-            )
-            self._adaptive_retrieval = (
-                AdaptiveRetrievalRegistry(self._query_views)
-                if bool(
-                    getattr(self._config, "adaptive_retrieval_enabled", False)
+        with close_opened_connections_on_error():
+            try:
+                self._store = MessageStore(
+                    db_path,
+                    ingest_protection_config=self._config,
+                    hermes_home=hermes_home,
+                    event_time_dates=self._config.event_time_dates,
+                    store_guard=owner,
                 )
-                else None
-            )
-            if (
-                self._assertions is not None
-                and bool(getattr(self._config, "assertion_extraction_enabled", False))
-            ):
-                self._assertion_extractor = ModelAssertionExtractor(
-                    self._assertions,
-                    model=self._assertion_extraction_model(),
-                    timeout_seconds=self._assertion_extraction_timeout(),
+                if str(db_path) != ":memory:" and not str(self._store.db_identity).startswith(":memory:"):
+                    db_id = str(self._store.db_identity)
+                    self._opened_db_paths.add(db_id)
+                    group = EngineUnloadGroup.for_engine(self)
+                    if group is not None:
+                        group.record_opened_db_path(db_id)
+                self._store.hold_locks()
+                self._store._stuck_window_keys = load_stuck_window_keys(self._store)
+                bound_path: str | Path = (
+                    Path(self._store.db_identity)
+                    if str(db_path) != ":memory:" and not str(self._store.db_identity).startswith(":memory:")
+                    else db_path
                 )
-        except Exception:
-            self._close_storage()
-            raise
+                self._dag = SummaryDAG(bound_path, event_time_dates=self._config.event_time_dates)
+                if self._config.temporal_rollups_enabled:
+                    # Install the transaction-coupled summary mutation triggers before
+                    # this engine can publish or delete a DAG node.
+                    initialize_rollup_invalidation_outbox(self._dag)
+                self._lifecycle = LifecycleStateStore(bound_path, stuck_window_keys=self._store._stuck_window_keys)
+                self._assertions = (
+                    AssertionStore(bound_path)
+                    if bool(getattr(self._config, "assertions_enabled", False))
+                    else None
+                )
+                self._entities = (EntityStore(bound_path, profile_key=lambda: self._entity_profile_key(bound_path))
+                    if self._config.entities_enabled else None)
+                self._query_views = (
+                    QueryViewStore(bound_path)
+                    if bool(getattr(self._config, "query_views_enabled", False))
+                    or bool(getattr(self._config, "adaptive_retrieval_enabled", False))
+                    else None
+                )
+                self._adaptive_retrieval = (
+                    AdaptiveRetrievalRegistry(self._query_views)
+                    if bool(
+                        getattr(self._config, "adaptive_retrieval_enabled", False)
+                    )
+                    else None
+                )
+                if (
+                    self._assertions is not None
+                    and bool(getattr(self._config, "assertion_extraction_enabled", False))
+                ):
+                    self._assertion_extractor = ModelAssertionExtractor(
+                        self._assertions,
+                        model=self._assertion_extraction_model(),
+                        timeout_seconds=self._assertion_extraction_timeout(),
+                    )
+            except BaseException:
+                self._close_storage()
+                raise
         self._publish_ingest_context_window()
 
     def _publish_ingest_context_window(self) -> int:
@@ -4567,14 +4569,45 @@ class LCMEngine(
             self._embedding_maintenance_retired = True
             # Snapshot under the lock: a concurrent rearm mints a new owner, which must stay live.
             owner = self._embedding_maintenance_owner
+            prev_owners = [
+                o for o in (getattr(self, "_unloading_embedding_owners", None) or ())
+                if o is not None and o is not owner
+            ]
+        timeout_s = _EMBEDDING_RETIRE_TIMEOUT_S if wait else 0
         retire_local_model_prepare(owner)
         try:
-            maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
+            retired = maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
                 owner,
-                timeout=_EMBEDDING_RETIRE_TIMEOUT_S if wait else 0,
+                timeout=timeout_s,
             )
+            if not retired:
+                with self._embedding_maintenance_lock:
+                    unloading = getattr(self, "_unloading_embedding_owners", None)
+                    if unloading is None:
+                        unloading = []
+                        self._unloading_embedding_owners = unloading
+                    if owner is not None and not any(o is owner for o in unloading):
+                        unloading.append(owner)
+            else:
+                with self._embedding_maintenance_lock:
+                    unloading = getattr(self, "_unloading_embedding_owners", None)
+                    if isinstance(unloading, list):
+                        unloading[:] = [o for o in unloading if o is not owner]
         except Exception:
             logger.warning("LCM could not retire background incremental embedding", exc_info=True)
+        for prev in prev_owners:
+            retire_local_model_prepare(prev)
+            try:
+                if maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
+                    prev,
+                    timeout=timeout_s,
+                ):
+                    with self._embedding_maintenance_lock:
+                        unloading = getattr(self, "_unloading_embedding_owners", None)
+                        if isinstance(unloading, list):
+                            unloading[:] = [o for o in unloading if o is not prev]
+            except Exception:
+                logger.warning("LCM could not retire background incremental embedding", exc_info=True)
 
     def drain_embedding_maintenance(self, timeout: float | None = None) -> bool:
         """Wait for embedding passes scheduled by this engine (tests and diagnostics)."""
@@ -12231,6 +12264,8 @@ class LCMEngine(
         snapshots: tuple[SourceSnapshot, ...],
         model: str,
         timeout_seconds: float,
+        *,
+        owner_group: Any = None,
     ) -> None:
         """Derive one bounded batch on a daemon worker outside raw writes."""
         started = time.perf_counter()
@@ -12292,6 +12327,8 @@ class LCMEngine(
                     self._assertion_extraction_output_tokens += extractor.total_output_tokens
             self._assertion_extraction_idle.set()
             _ASSERTION_EXTRACTION_PROCESS_SLOT.release()
+            if owner_group is not None:
+                owner_group.finish_worker(threading.current_thread())
 
     def _schedule_pre_compaction_assertions(
         self, messages: List[Dict[str, Any]]
@@ -12337,6 +12374,9 @@ class LCMEngine(
                 self._assertion_extraction_batches_skipped_busy += 1
             return False
 
+        from .retrieval_core import _store_resolved_db_path
+
+        group = EngineUnloadGroup.for_engine(self)
         model = self._assertion_extraction_model()
         timeout_seconds = self._assertion_extraction_timeout()
         with self._assertion_extraction_metrics_lock:
@@ -12345,12 +12385,19 @@ class LCMEngine(
         self._assertion_extraction_idle.clear()
         worker = threading.Thread(
             target=profile_bound(self._run_assertion_extraction_batch),
-            args=(str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
+            args=(str(_store_resolved_db_path(self._store)), tuple(snapshots), model, timeout_seconds),
+            kwargs={"owner_group": group},
             name="lcm-assertion-extraction",
             daemon=True,
         )
         try:
-            worker.start()
+            if self._is_unloaded_or_closing():
+                started = False
+            elif group is not None:
+                started = group.start_worker(worker, allow_after_unload=False)
+            else:
+                worker.start()
+                started = True
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"[:300]
             with self._assertion_extraction_metrics_lock:
@@ -12363,6 +12410,17 @@ class LCMEngine(
                 "Structured assertion worker could not start: %s",
                 last_error,
             )
+            return False
+        if not started:
+            with self._assertion_extraction_metrics_lock:
+                self._assertion_extraction_batches_scheduled = max(
+                    0, self._assertion_extraction_batches_scheduled - 1
+                )
+                self._assertion_extraction_sources_scheduled = max(
+                    0, self._assertion_extraction_sources_scheduled - len(snapshots)
+                )
+            self._assertion_extraction_idle.set()
+            _ASSERTION_EXTRACTION_PROCESS_SLOT.release()
             return False
         return True
 

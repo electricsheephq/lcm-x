@@ -1155,7 +1155,9 @@ def _schema_stamp_drop_lines(plan: dict[str, Any], *, applied: bool) -> list[str
 
 
 def _doctor_repair_schema_stamp_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp"]
     if not db_path.exists():
         return "\n".join([
@@ -1188,7 +1190,9 @@ def _doctor_repair_schema_stamp_text(engine) -> str:
 
 
 def _doctor_repair_schema_stamp_apply_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp apply"]
     if not db_path.exists():
         return "\n".join([
@@ -2292,7 +2296,9 @@ def _assertions_rebuild_text(tokens: list[str], engine) -> str:
     try:
         target = assertions
         if not apply:
-            reader = AssertionStore(engine._store.db_path, read_only=True)
+            from .retrieval_core import _store_resolved_db_path
+
+            reader = AssertionStore(_store_resolved_db_path(engine._store), read_only=True)
             target = reader
         result = rebuild_assertions(
             target,
@@ -2555,7 +2561,11 @@ def _embedding_register_profiles(config, db_path, *, allow_download: bool) -> st
 def _embedding_warmup_text(engine) -> str:
     """Warm and dimension-lock both summary and chunk vector profiles."""
     try:
-        result = _embedding_register_profiles(engine._config, engine._store.db_path, allow_download=True)
+        from .retrieval_core import _store_resolved_db_path
+
+        result = _embedding_register_profiles(
+            engine._config, _store_resolved_db_path(engine._store), allow_download=True,
+        )
         if isinstance(result, dict):
             from .embedding_maintenance import note_local_model_present
 
@@ -3689,8 +3699,11 @@ def _embedding_backfill_summary_text(
     engine, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
+    resolved_db = _store_resolved_db_path(engine._store)
     result = _embedding_backfill_summary_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, resolved_db, apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
     )
@@ -3698,7 +3711,7 @@ def _embedding_backfill_summary_text(
         return result
     if apply and not result["error"] and (result["embedded"] or result["status"] == "complete"):
         # Operator progress supersedes an older automatic-pass failure in /lcm doctor (#1959).
-        clear_incremental_embedding_failures(engine._store.db_path)
+        clear_incremental_embedding_failures(resolved_db)
     return _embedding_backfill_report(**result)
 
 
@@ -5492,8 +5505,10 @@ def _chunk_backfill_text(
     confirm_raw_text: bool = False, include_next_hint: bool = True,
     expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
     result = _chunk_backfill_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, _store_resolved_db_path(engine._store), apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, policy=policy,
         confirm_raw_text=confirm_raw_text, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
@@ -6452,12 +6467,19 @@ def handle_lcm_command(
         )
         decision = authorize(invocation)
     if decision is Decision.CHECK_RESIDENT:
+        engine_dict = getattr(engine, "__dict__", None)
+        mgr_registry = engine_dict.get("_manager_registry") if isinstance(engine_dict, dict) else None
+        resident_present = (
+            has_resident_lcm_engine(
+                registry=mgr_registry,
+                hermes_home=engine_dict.get("_hermes_home", ""),
+            )
+            if mgr_registry is not None
+            else has_resident_lcm_engine()
+        )
         invocation = dataclasses.replace(
             invocation,
-            resident_engine_present=has_resident_lcm_engine(
-                registry=getattr(engine, "_manager_registry", None),
-                hermes_home=getattr(engine, "_hermes_home", ""),
-            ),
+            resident_engine_present=resident_present,
         )
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
@@ -6476,8 +6498,8 @@ def handle_lcm_command(
                                      and (not context_conversation_id or context_conversation_id == active._conversation_id)),
         )
         return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
-    lease_fn = getattr(engine, "_storage_lease", None)
-    lease = lease_fn() if callable(lease_fn) else nullcontext()
+    lease_method = getattr(type(engine), "_storage_lease", None)
+    lease = lease_method(engine) if callable(lease_method) else nullcontext()
     try:
         with lease:
             if not session_engine_resolved:

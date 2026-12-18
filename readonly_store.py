@@ -322,7 +322,6 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self._hermes_home = hermes_home
         self._context_window_tokens = {}
         self._conn = conn
-        self._connection_epoch = 0
         self._carried_relation_connections = set()
         self._write_lock = threading.RLock()
         self._transaction_owner = TransactionOwner(self._write_lock)

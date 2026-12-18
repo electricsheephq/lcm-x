@@ -295,7 +295,10 @@ class _RollupMaintenanceScheduler:
                 while keys & self._active_keys:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        for key in sorted(keys & self._active_keys):
+                        active = keys & self._active_keys
+                        if active:
+                            self._retired_active_keys[owner] = active
+                        for key in sorted(active):
                             logger.warning(
                                 "LCM %s maintenance retirement timeout for database=%s scope=%s",
                                 self._kind, key[0], key[1],
