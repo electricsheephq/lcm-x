@@ -2881,7 +2881,6 @@ def test_round10_profile_scoped_command_rebind_cold_race_delegate_child_and_fail
     """Covers Round 10 findings: profile-scoped/post-unload resolved /lcm, mid-command clone rebind, cold-start residency-lock race, post-unload delegated child rows, failed first open past unload deadline, and failed register() group cleanup."""
     import hermes_lcm
     from hermes_lcm import engine_registry, maintenance_scheduler
-    from hermes_lcm.config import LCMConfig
     from hermes_lcm.engine_registry import ActiveEngineUseStatus, use_cold_lcm_engine
 
     # 1. Profile-scoped active clone /lcm status & backup + post-unload surviving clone /lcm status (no NameError).
@@ -3028,7 +3027,7 @@ def test_round10_profile_scoped_command_rebind_cold_race_delegate_child_and_fail
         assert not (hc3 / "lcm.db").exists()
         ctx_c3.unload_callbacks[0]()
 
-    # 4. Delegated subagent child clone surviving plugin unload still stores #1931 child rows (Neon R10 #2, Astra R10 #4).
+    # 4. Bypassed #1931 delegated subagent child surviving plugin unload still stores child rows via _store_delegate_child (Neon R10 #2, Astra R10 #4).
     hd = tmp_path / "r10_delegate"
     hd.mkdir()
     monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: hd)
@@ -3037,26 +3036,37 @@ def test_round10_profile_scoped_command_rebind_cold_race_delegate_child_and_fail
     parent_d = proto_d.clone_for_agent()
     parent_d.on_session_start("r10-parent", platform="cli")
     parent_d.ingest([{"role": "user", "content": "PARENT_ROW"}])
-    # Seed state.db so _store_delegate_child_turn links child to parent cleanly.
-    state_db_d = hd / "state.db"
-    with closing(sqlite3.connect(state_db_d)) as sdb, sdb:
-        sdb.execute(
-            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, "
-            "parent_session_id TEXT, started_at REAL, ended_at REAL, end_reason TEXT)"
-        )
-        sdb.execute(
-            "INSERT OR REPLACE INTO sessions VALUES ('r10-child', 'subagent', 'r10-parent', 1.0, NULL, NULL)"
-        )
+
+    class _DelegateAgent:
+        def __init__(self, sid: str, parent_sid: str):
+            self.session_id = sid
+            self._parent_session_id = parent_sid
+            self._subagent_id = "sa-r10"
+            self._delegate_depth = 1
+            self.log_prefix = "[subagent-0]"
+            self.enabled_toolsets = ["terminal", "file"]
+
+        def start(self, eng):
+            eng.on_session_start(self.session_id, platform="subagent", context_length=200_000)
+
+        def turn(self, ctx_obj, eng, history):
+            ctx_obj.hooks["post_llm_call"](
+                session_id=self.session_id,
+                platform="subagent",
+                context_compressor=eng,
+                conversation_history=list(history),
+            )
+
     child_d = proto_d.clone_for_agent()
-    child_d.bind_session_state(SimpleNamespace(db_path=state_db_d), "r10-child")
-    child_d.on_session_start("r10-child", platform="subagent")
+    child_agent = _DelegateAgent("r10-child", "r10-parent")
+    child_agent.start(child_d)
+    assert child_d._session_id == ""  # genuinely bypassed #1931 child (not managed)
     ctx_d.unload_callbacks[0]()
-    # Explicit context_compressor=child_d after unload must still persist child rows.
-    ctx_d.hooks["post_llm_call"](
-        session_id="r10-child",
-        platform="subagent",
-        context_compressor=child_d,
-        conversation_history=[
+    # Explicit context_compressor=child_d after unload must store child rows via _store_delegate_child.
+    child_agent.turn(
+        ctx_d,
+        child_d,
+        [
             {"role": "user", "content": "CHILD_USER_AFTER_UNLOAD"},
             {"role": "assistant", "content": "CHILD_ASST_AFTER_UNLOAD"},
         ],
@@ -3064,7 +3074,6 @@ def test_round10_profile_scoped_command_rebind_cold_race_delegate_child_and_fail
     child_rows = [r for r in _read_rows(hd / "lcm.db") if r[0] == "r10-child"]
     assert [r[3] for r in child_rows] == ["CHILD_USER_AFTER_UNLOAD", "CHILD_ASST_AFTER_UNLOAD"]
     (hd / "lcm.db").unlink()
-    state_db_d.unlink()
 
     # 5. Pre-existing DB whose first open holds _storage_lock past unload deadline and fails schema validation is never recreated after deletion (Astra R10 #5).
     hs5 = tmp_path / "r10_schema_race"
@@ -3143,3 +3152,230 @@ def test_round10_profile_scoped_command_rebind_cold_race_delegate_child_and_fail
         with maintenance_scheduler._EXIT_HOOK_LOCK:
             assert not maintenance_scheduler._EXIT_TAIL_FLUSH_REGISTERED
             assert not maintenance_scheduler._EMBEDDING_EXIT_QUIESCE_REGISTERED
+
+
+def test_round11_stuck_window_inflight_first_open_relative_path_failed_reg_deadline_and_cross_gen_refusal(
+    unload_lab, tmp_path, monkeypatch,
+):
+    """Covers Round 11 findings: stuck-window apply cross-profile rebind, in-flight first open after unload+delete, timed-out unload relative path pinning, failed register() with published clone, bounded retire_local_model_prepare under _STATE_LOCK contention, and cross-generation StoreOwnerRefused in /lcm."""
+    import hermes_lcm
+    from hermes_lcm import embedding_maintenance, engine_registry
+    from hermes_lcm.config import LCMConfig
+
+    # 1. doctor repair stuck-window apply cannot mutate B when clone rebinds A -> B after resolution (Astra R11 #1).
+    ha1, hb1 = tmp_path / "r11_sw_a", tmp_path / "r11_sw_b"
+    ha1.mkdir()
+    hb1.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: ha1)
+    resolved_ev, resume_ev = threading.Event(), threading.Event()
+    orig_res = engine_registry.resolve_active_lcm_engine
+    sw_target: list = []
+
+    def _pause_sw_resolve(*args, **kwargs):
+        found = orig_res(*args, **kwargs)
+        if sw_target and found is sw_target[0] and not resolved_ev.is_set():
+            resolved_ev.set()
+            assert resume_ev.wait(5.0)
+        return found
+
+    sw_out: list[str] = []
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(engine_registry, "resolve_active_lcm_engine", _pause_sw_resolve)
+        proto_sw, ctx_sw = unload_lab.register(profile_scoped=False)
+        clone_sw = proto_sw.clone_for_agent()
+        sw_target.append(clone_sw)
+        clone_sw.on_session_start("r11-sw-s", platform="cli")
+        clone_sw.ingest([{"role": "user", "content": "SW_A"}])
+        clone_sw._compress_refusal = {"refused": True, "reason": "test_stuck"}
+        monkeypatch.setenv("HERMES_SESSION_ID", "r11-sw-s")
+        t_sw = threading.Thread(
+            target=lambda: sw_out.append(ctx_sw.commands["lcm"]("doctor repair stuck-window apply"))
+        )
+        t_sw.start()
+        assert resolved_ev.wait(3.0)
+        clone_sw.on_session_start("r11-sw-s", platform="cli", hermes_home=str(hb1))
+        clone_sw.ingest([{"role": "user", "content": "SW_B"}])
+        clone_sw._compress_refusal = {"refused": True, "reason": "test_stuck"}
+        ctx_sw.unload_callbacks[0]()
+        resume_ev.set()
+        t_sw.join(5.0)
+        assert not t_sw.is_alive()
+    assert len(sw_out) == 1
+    with closing(sqlite3.connect(hb1 / "lcm.db")) as cb1:
+        armed = cb1.execute(
+            "SELECT value FROM metadata WHERE key LIKE '%stuck%'"
+        ).fetchall()
+    assert all("armed" not in str(v) for (v,) in armed)
+    for p in (ha1 / "lcm.db", hb1 / "lcm.db"):
+        if p.exists():
+            p.unlink()
+
+    # 2. In-flight first open paused inside _bind_storage before unload+delete must not recreate deleted DB (Astra R11 #2).
+    h2 = tmp_path / "r11_inflight_open"
+    h2.mkdir()
+    db2 = h2 / "lcm.db"
+    seed2 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h2))
+    seed2.on_session_start("seed-r11-2", platform="cli")
+    seed2.ingest([{"role": "user", "content": "SEED2"}])
+    seed2.shutdown()
+    assert db2.is_file()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h2)
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    proto_2, ctx_2 = unload_lab.register(profile_scoped=True)
+    clone_2 = proto_2.clone_for_agent()
+    entered_bind, resume_bind = threading.Event(), threading.Event()
+    orig_bind2 = clone_2._bind_storage
+
+    def _pausing_bind2(*args, **kwargs):
+        entered_bind.set()
+        assert resume_bind.wait(5.0)
+        return orig_bind2(*args, **kwargs)
+
+    clone_2._bind_storage = _pausing_bind2
+    t2 = threading.Thread(target=lambda: clone_2.on_session_start("r11-2-s", platform="cli"))
+    t2.start()
+    assert entered_bind.wait(3.0)
+    ctx_2.unload_callbacks[0]()
+    db2.unlink()
+    assert not db2.exists()
+    resume_bind.set()
+    t2.join(5.0)
+    assert not t2.is_alive()
+    assert not db2.exists()
+    assert clone_2._session_id == ""
+
+    # 3. Timed-out unload pins relative _db_path so chdir + retry never writes to foreign dir's rel.db (Astra R11 #3).
+    dir_a, dir_b = tmp_path / "r11_rel_a", tmp_path / "r11_rel_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    with closing(sqlite3.connect(dir_a / "rel.db")) as ca3, ca3:
+        ca3.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        ca3.execute("INSERT INTO metadata VALUES ('schema_version', '999')")
+    seed_b3 = LCMEngine(
+        config=LCMConfig(database_path=str(dir_b / "rel.db"), embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(dir_b),
+    )
+    seed_b3.on_session_start("seed-b3", platform="cli")
+    seed_b3.ingest([{"role": "user", "content": "B3_ONLY"}])
+    seed_b3.shutdown()
+    monkeypatch.chdir(dir_a)
+    monkeypatch.setenv("LCM_DATABASE_PATH", "rel.db")
+    monkeypatch.setenv("LCM_ALLOW_SHARED_DATABASE", "true")
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: dir_a)
+    proto_3, ctx_3 = unload_lab.register(profile_scoped=True)
+    clone_3 = proto_3.clone_for_agent()
+    entered_b3, resume_b3 = threading.Event(), threading.Event()
+    orig_bind3 = clone_3._bind_storage
+
+    def _pausing_bind3(*args, **kwargs):
+        entered_b3.set()
+        assert resume_b3.wait(5.0)
+        return orig_bind3(*args, **kwargs)
+
+    clone_3._bind_storage = _pausing_bind3
+    errs3: list[BaseException] = []
+
+    def _first_open3():
+        try:
+            clone_3.on_session_start("r11-3-s", platform="cli")
+        except BaseException as exc:
+            errs3.append(exc)
+
+    t3 = threading.Thread(target=_first_open3)
+    t3.start()
+    assert entered_b3.wait(3.0)
+    ctx_3.unload_callbacks[0]()
+    resume_b3.set()
+    t3.join(5.0)
+    assert len(errs3) == 1 and isinstance(errs3[0], db_bootstrap.SchemaVersionTooNewError)
+    monkeypatch.chdir(dir_b)
+    clone_3._bind_storage = orig_bind3
+    with pytest.raises(db_bootstrap.SchemaVersionTooNewError):
+        clone_3.on_session_start("r11-3-retry", platform="cli")
+    assert [r[3] for r in _read_rows(dir_b / "rel.db")] == ["B3_ONLY"]
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    monkeypatch.delenv("LCM_ALLOW_SHARED_DATABASE", raising=False)
+    for p in (dir_a / "rel.db", dir_b / "rel.db"):
+        if p.exists():
+            p.unlink()
+
+    # 4. Failed register() after publishing/opening clone and accepting on_unload still closes handles (Astra R11 #4).
+    h4 = tmp_path / "r11_fail_after_pub"
+    h4.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h4)
+    accepted_unloads: list = []
+    published_clones: list = []
+
+    def _pub_and_open(eng):
+        cl = eng.clone_for_agent()
+        cl.on_session_start("r11-pub-s", platform="cli")
+        cl.ingest([{"role": "user", "content": "PUB_ROW"}])
+        published_clones.append(cl)
+
+    bad_cmd_ctx = SimpleNamespace(
+        _manager=SimpleNamespace(_context_engine=None, home_path=h4),
+        _load_abandoned=False,
+        register_context_engine=_pub_and_open,
+        register_skill=lambda *a, **k: None,
+        register_system_prompt_section=lambda *a: None,
+        register_hook=lambda *a, **k: None,
+        register_tool=lambda **k: None,
+        register_command=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cmd reg failed")),
+        on_unload=accepted_unloads.append,
+    )
+    with pytest.raises(RuntimeError, match="cmd reg failed"):
+        hermes_lcm.register(bad_cmd_ctx)
+    assert len(accepted_unloads) == 1
+    accepted_unloads[0]()
+    (h4 / "lcm.db").unlink()
+
+    # 5. Unload deadline stays bounded under embedding_maintenance._STATE_LOCK contention (Astra R11 #5).
+    h5 = tmp_path / "r11_emb_lock"
+    h5.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h5)
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    _proto_5, ctx_5 = unload_lab.register(profile_scoped=True)
+    lock_held, release_lock = threading.Event(), threading.Event()
+
+    def _hold_state_lock():
+        with embedding_maintenance._STATE_LOCK:
+            lock_held.set()
+            release_lock.wait(2.0)
+
+    t_hold = threading.Thread(target=_hold_state_lock)
+    t_hold.start()
+    assert lock_held.wait(3.0)
+    try:
+        t0 = time.monotonic()
+        ctx_5.unload_callbacks[0]()
+        elapsed = time.monotonic() - t0
+    finally:
+        release_lock.set()
+        t_hold.join(3.0)
+    assert elapsed < 0.45, f"unload exceeded bounded deadline under _STATE_LOCK contention: {elapsed:.3f}s"
+
+    # 6. Cross-generation StoreOwnerRefused from a retained Gen-1 clone is caught cleanly by Gen-2 /lcm backup (Astra R11 #6).
+    h6_a, h6_b = tmp_path / "r11_xgen_a", tmp_path / "r11_xgen_b"
+    h6_a.mkdir()
+    h6_b.mkdir()
+    custom_db = tmp_path / "r11_xgen_custom.db"
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(custom_db))
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h6_a)
+    proto_6a, ctx_6a = unload_lab.register(profile_scoped=False)
+    clone_6a = proto_6a.clone_for_agent()
+    clone_6a.on_session_start("r11-xgen-s", platform="cli")
+    clone_6a.ingest([{"role": "user", "content": "XGEN_ROW"}])
+    ctx_6a.unload_callbacks[0]()
+    # Stamp the custom DB with a foreign profile while unloaded.
+    with closing(sqlite3.connect(custom_db)) as cx, cx:
+        cx.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES ('profile:owner', 'foreign-other-profile')")
+    pkg_6b = unload_lab.fresh_pkg("r11_xgen_b")
+    _proto_6b, ctx_6b = unload_lab.register(pkg=pkg_6b, manager=ctx_6a._manager, profile_scoped=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "r11-xgen-s")
+    out_6b = ctx_6b.commands["lcm"]("backup")
+    assert "foreign-other-profile" in out_6b or "refused" in out_6b.lower()
+    ctx_6b.unload_callbacks[0]()
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    if custom_db.exists():
+        custom_db.unlink()
