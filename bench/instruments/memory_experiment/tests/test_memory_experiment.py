@@ -802,6 +802,49 @@ def test_verify_refuses_an_artifact_that_does_not_match_its_record(main, tmp_pat
         assert failed and problem in report, name
 
 
+@pytest.mark.parametrize("change", ["missing", "wrong", "duplicate"])
+def test_verify_requires_each_accepted_case_to_name_one_checked_moment(main, tmp_path, change):
+    out = tmp_path / "out"
+    record = run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}]), out)
+    if change == "missing":
+        record["moments"] = []
+    elif change == "wrong":
+        record["cases"][0]["moment"] += 1
+    else:
+        record["moments"].append(dict(record["moments"][0]))
+    (out / run.RECORD_NAME).write_text(json.dumps(record))
+    report, failed = run.verify(out)
+    assert failed and "the record's cases do not match its moments" in report
+
+
+@pytest.mark.parametrize("change", ["unnamed", "missing_member", "extra_member", "duplicate_member", "wrong_turn"])
+def test_verify_requires_every_checked_moment_to_be_named_by_its_cases(main, tmp_path, change):
+    out = tmp_path / "out"
+    record = run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}]), out)
+    moment = record["moments"][0]
+    if change == "unnamed":
+        record["cases"][0] = {"case": 0, "turn": main.turn, "reason": "turn not found"}
+    elif change == "wrong_turn":
+        record["cases"][0]["turn"] += 1
+    else:
+        moment["cases"] = {"missing_member": [], "extra_member": [0, 1], "duplicate_member": [0, 0]}[change]
+    moment["sha256"]["record"] = run.entry_hash(moment)
+    (out / run.RECORD_NAME).write_text(json.dumps(record))
+    report, failed = run.verify(out)
+    assert failed and "the record's cases do not match its moments" in report
+
+
+def test_verify_accepts_empty_record_only_when_every_case_is_left_out(tmp_path):
+    path = tmp_path / run.RECORD_NAME
+    record = {"cases": [{"case": 0, "turn": 10, "reason": "turn not found"},
+                        {"case": 1, "turn": 20, "reason": "saved result missing"}], "moments": []}
+    path.write_text(json.dumps(record))
+    assert run.verify(tmp_path) == ("0 moments checked, 2 cases left out\n", False)
+    del record["cases"][1]["reason"]
+    path.write_text(json.dumps(record))
+    assert run.verify(tmp_path)[1] is True
+
+
 def test_survey_counts_the_moments_the_clock_rule_takes(main, tmp_path):
     """From ids, roles, times and import records only: the moments a store would lose, before any build."""
     turns = [store_id for (store_id,) in rows(main.b, "SELECT store_id FROM messages WHERE role = 'user'")]
@@ -914,20 +957,49 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
 
 
 
-def test_deleted_summary_is_an_ordering_witness(tmp_path):
+@pytest.mark.parametrize("witness", ["provenance", "import", "both"])
+@pytest.mark.parametrize("back", [True, False])
+def test_deleted_summary_is_an_ordering_witness(tmp_path, witness, back):
     db, home = small_store(tmp_path / "s")
-    with fixture.Clock() as clock, ExitStack() as stack:
+    with fixture.Clock(89) as clock, ExitStack() as stack:
         w = fixture.Writer(db, home, clock, stack)
         early = w.say("a", "a", "user", "early")
-        turn = w.say("a", "a", "user", "cut")
-        late = w.summarize("witness", [early], "late witness", level=1)
-        clock.tick(-4)
+        if back:
+            clock.tick(9)
+            turn = w.say("a", "a", "user", "cut")  # T = 100
+            clock.tick(1)  # witness at 102
+        else:
+            clock.tick(7)  # pre-T control: witness at 98, survivor at 99, turn at 100; no clock step
+        late = w.summarize("witness", [early], "late witness", level=1 if witness != "import" else None)
+        with w.store.connection as conn:
+            conn.execute("UPDATE summary_nodes SET node_id = 10 WHERE node_id = ?", (late,))
+            if witness != "import":
+                conn.execute("UPDATE summary_node_provenance SET node_id = 10 WHERE node_id = ?", (late,))
+            if witness != "provenance":
+                conn.execute(IMPORT_NODES)
+                conn.execute("INSERT INTO lcm_imported_summaries VALUES ('run', 'n10', 1, 'witness', 10, ?)",
+                             (clock.now,))
+                conn.execute("UPDATE summary_nodes SET created_at = 80 WHERE node_id = 10")
+        clock.tick(-5 if back else 0)  # survivor at 98 after the step, otherwise at 99
         survivor = w.summarize("a", [early], "zqdeletedwitness", level=1)
+        if not back:
+            turn = w.say("a", "a", "user", "cut")
         w.dag.delete_session_nodes("witness")
+    assert survivor == 11
     counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "out")
-    assert rows(tmp_path / "out" / asof.STORE, "SELECT node_id FROM summary_nodes") == []
+    assert rows(tmp_path / "out" / asof.STORE, "SELECT node_id FROM summary_nodes") == ([] if back else [(11,)])
     assert counts["summaries"] + sum(counts["left_out"]["summaries"].values()) == 2
-    assert survivor > late and check.verify(tmp_path / "out", ["zqdeletedwitness"]) == []
+    assert counts["left_out"]["summaries"][asof.AFTER if back else asof.DELETED] == 1
+    assert rows(tmp_path / "out" / asof.STORE, "SELECT store_id FROM messages") == [(early,)]
+    assert check.verify(tmp_path / "out", ["zqdeletedwitness"] if back else []) == []
+    if witness == "both":  # both remnants count once, at the later time in either direction
+        for provenance, imported in ((98, 102), (102, 98)):
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE summary_node_provenance SET created_at = ? WHERE node_id = 10", (provenance,))
+                conn.execute("UPDATE lcm_imported_summaries SET imported_at = ? WHERE target_node_id = 10", (imported,))
+            counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / f"both-{provenance}")
+            assert counts["summaries"] == 0 and counts["left_out"]["summaries"][asof.AFTER] == 1
+            assert sum(counts["left_out"]["summaries"].values()) == 2
 
 
 def test_absent_references_are_not_inventory(tmp_path):
@@ -1009,9 +1081,9 @@ def test_readme_commands_are_executable(main, tmp_path):
     commands = readme.split("```bash\n", 1)[1].split("```", 1)[0].replace("\\\n", "")
     env = {**os.environ, "SCRATCH": str(tmp_path), "STORE": str(main.b), "PAYLOADS": str(main.b_payloads),
            "CASES": str(write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])),
-           "PRIVATE_WORDS_FILE": str(tmp_path / "words.txt")}
+           "HOME": str(tmp_path / "home"), "HERMES_HOME": str(tmp_path / "home")}
+    env.pop("PRIVATE_WORDS_FILE", None)
     (tmp_path / "home").mkdir()
-    (tmp_path / "words.txt").write_text("\n".join(WORDS))
     for line in commands.splitlines():
         if "-m bench.instruments.memory_experiment.run" in line:
             line = line.replace("python -B", shlex.quote(sys.executable) + " -B")

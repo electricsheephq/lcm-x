@@ -27,7 +27,7 @@ STEP = 5.0  # seconds a row after the turn may be dated before T (two writers) b
 AFTER, DISAGREE, SOURCE, SESSION = "after T", "place and time disagree", "a source is missing", \
     "its session had no message before T"
 MISSING, UNNAMED, RELATED = "saved result missing", "no kept message names it", "made at or after T or an end left out"
-DELETED = "deleted after T"  # a summary whose provenance row outlived it (a session reset)
+DELETED = "deleted after T"  # a summary whose provenance or import row outlived it (a session reset)
 LEFT = {"messages": (AFTER, DISAGREE), "summaries": (AFTER, DISAGREE, SOURCE, DELETED), "links": (AFTER, SESSION),
         "relations": (RELATED,), "saved_results": (DISAGREE, MISSING, UNNAMED)}
 RELATIONS = ("message_relations", "host_uid_bindings", "lcm_message_copy")
@@ -224,7 +224,8 @@ class Index:
             else:
                 entry[4].append(value)
         self.order = sorted(self.nodes)
-        deleted = {node_id: time for node_id, time in published.items() if node_id not in self.nodes}
+        deleted = {node_id: max(published.get(node_id, -LATE), self.imported_nodes.get(node_id, -LATE))
+                   for node_id in published.keys() | self.imported_nodes.keys() if node_id not in self.nodes}
         self.deleted = sorted(deleted.values())
         self.horizon = sorted(self.nodes.keys() | deleted.keys())
         self.info = {}

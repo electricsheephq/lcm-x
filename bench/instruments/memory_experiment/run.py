@@ -153,6 +153,24 @@ def verify(out, words_path=None):
     from .check import verify as check
 
     record = read.load_public(out / RECORD_NAME, RECORD)
+    cases = {entry["case"]: entry for entry in record["cases"]}
+    moments = {entry["moment"]: entry for entry in record["moments"]}
+    mismatch = len(cases) != len(record["cases"]) or len(moments) != len(record["moments"])
+    for entry in cases.values():
+        if "reason" in entry:
+            mismatch |= "moment" in entry
+        else:
+            moment = moments.get(entry.get("moment"))
+            mismatch |= moment is None or entry["turn"] != entry.get("moment") or \
+                moment["cases"].count(entry["case"]) != 1
+    for moment in moments.values():
+        members = moment["cases"]
+        mismatch |= not members or len(members) != len(set(members))
+        for member in members:
+            entry = cases.get(member)
+            mismatch |= entry is None or "reason" in entry or entry.get("moment") != moment["moment"]
+    if mismatch:
+        return "the record's cases do not match its moments\n", True
     words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
     lines, failed = [], False
     for moment in record["moments"]:

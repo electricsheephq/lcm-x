@@ -61,8 +61,10 @@ profile or inside this repository.
 - A message changed after T (a host time, sender or source filled in later, a move to another session or
   conversation) keeps today's row; a transcript collection after T makes its file missing.
 - A row deleted after T (a session purge or reset) is gone; summaries over it cannot be shown and are left out.
-  A deleted summary is counted (reason "deleted after T") only where its provenance row remains; a deleted
-  message or a summary without one leaves no trace to count. The reason word says more than is known: a summary
+  A deleted summary is counted where its provenance or import record remains, using the later time if both
+  remain, and still witnesses summary order. One dated before T is counted as "deleted after T", otherwise as
+  "after T". Deleted messages are not counted as present; a summary without either record leaves no trace to count.
+  The reason word says more than is known: a summary
   deleted before T is counted under it too. The total is right.
 - `verify` sees a count of the record that was changed by accident. It does not see one that was changed together
   with its hash, where the count cannot be taken again from the rebuilt store (rows left out, times).
@@ -123,7 +125,7 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/out" \
   --rule bench/instruments/memory_experiment/RULE.md
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run verify \
-  --out "$SCRATCH/out" --words "$PRIVATE_WORDS_FILE"
+  --out "$SCRATCH/out"
 ```
 
 Each moment's store is `out/moment-<turn>/store.sqlite3`; open it with `home` beside it as the Hermes home so the
@@ -132,7 +134,8 @@ product's read-only open, and optionally that none of the given words appears an
 ids, roles, times and import records and prints, through an allowlist, how many messages are imports and how
 many of the person's turns (or of the cases' turns) this store would lose to the clock rule.
 
-The `--cases` option for `survey` and `--words` for `verify` are optional; omit each option and its value when unused.
+The `--cases` option for `survey` is optional. To also scan for marker words, add `--words "$PRIVATE_WORDS_FILE"`
+to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
 ## Disk and time
 
