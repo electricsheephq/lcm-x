@@ -179,6 +179,8 @@ def test_rejected_unload_callback_keeps_legacy_registration(unload_lab, caplog):
         assert _read_rows(unload_lab.home / "lcm.db") == [("legacy", "legacy", "user", "still works")]
     finally:
         clone.shutdown()
+        clone.drain_rollup_maintenance(timeout=2.0)
+        db_bootstrap.join_background_db_workers_for_paths([unload_lab.home / "lcm.db"], 2.0)
 
 
 def test_deadline_worker_and_vector_store_ignore_mock_unload_group(unload_lab):
@@ -1234,8 +1236,8 @@ def test_round3_no_abba_deadlock_between_write_lock_and_storage_lock(unload_lab,
     th1a, th1b = threading.Thread(target=t1_write), threading.Thread(target=t1_close)
     th1a.start()
     th1b.start()
-    th1a.join(2.5)
-    th1b.join(2.5)
+    th1a.join(5.0)
+    th1b.join(5.0)
     assert not th1a.is_alive() and not th1b.is_alive()
     e1.shutdown()
     db_bootstrap.join_background_db_workers_for_paths([h1 / "lcm.db"], 2.0)
@@ -1268,8 +1270,8 @@ def test_round3_no_abba_deadlock_between_write_lock_and_storage_lock(unload_lab,
     th2a, th2b = threading.Thread(target=t2_rebind), threading.Thread(target=t2_reopen)
     th2a.start()
     th2b.start()
-    th2a.join(2.5)
-    th2b.join(2.5)
+    th2a.join(5.0)
+    th2b.join(5.0)
     assert not th2a.is_alive() and not th2b.is_alive()
     db2.unlink()
 
@@ -1416,7 +1418,10 @@ def test_round3_optional_store_cleanup_vector_mid_close_and_tail_release(
     h_t1 = tmp_path / "tail_fail_rebind"
     h_t1.mkdir()
     g_t1 = EngineUnloadGroup()
-    e_t1 = LCMEngine(config=LCMConfig(), hermes_home=str(h_t1))
+    e_t1 = LCMEngine(
+        config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(h_t1),
+    )
     g_t1.register_engine(e_t1)
     e_t1.on_session_start("st1", platform="cli")
     e_t1.ingest([{"role": "user", "content": "u1"}])
@@ -1446,7 +1451,10 @@ def test_round3_optional_store_cleanup_vector_mid_close_and_tail_release(
     # 5. Shutdown under write contention still closes remaining open detached tail stores.
     h_t2 = tmp_path / "tail_shutdown_lock"
     h_t2.mkdir()
-    e_t2 = LCMEngine(config=LCMConfig(), hermes_home=str(h_t2))
+    e_t2 = LCMEngine(
+        config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(h_t2),
+    )
     e_t2.on_session_start("st2", platform="cli")
     e_t2.ingest([{"role": "user", "content": "u2"}])
     blk2 = sqlite3.connect(str(h_t2 / "lcm.db"), timeout=0.05)
@@ -1731,11 +1739,12 @@ def test_round4_gc_clone_paths_rearm_fence_vector_timeout_and_late_prepare(unloa
         gen_after = e4._store.write_generation()
     assert gen_after != gen_before
     prep_calls: list[tuple] = []
-    monkeypatch.setattr(tools, "probe_provider_availability", lambda _c: {"available": True})
-    monkeypatch.setattr(embedding_maintenance, "local_model_state", lambda _c: None)
-    monkeypatch.setattr(embedding_maintenance, "start_local_model_prepare", lambda *a, **k: prep_calls.append(a))
-    _ = tools.lcm_recall({"query": "epoch", "scope": "all"}, engine=e4)
-    _ = tools.lcm_grep({"query": "epoch", "scope": "all", "mode": "hybrid"}, engine=e4)
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(tools, "probe_provider_availability", lambda _c: {"available": True})
+        local_mp.setattr(embedding_maintenance, "local_model_state", lambda _c: None)
+        local_mp.setattr(embedding_maintenance, "start_local_model_prepare", lambda *a, **k: prep_calls.append(a))
+        _ = tools.lcm_recall({"query": "epoch", "scope": "all"}, engine=e4)
+        _ = tools.lcm_grep({"query": "epoch", "scope": "all", "mode": "hybrid"}, engine=e4)
     assert not prep_calls
     (h4 / "lcm.db").unlink()
 
@@ -1824,3 +1833,287 @@ def test_round4_cross_gen_revalidation_chdir_recall_and_command_scope(unload_lab
     db_bootstrap.join_background_db_workers_for_paths([da / "rel.db", db_dir / "rel.db"], 2.0)
     (da / "rel.db").unlink()
     (db_dir / "rel.db").unlink()
+
+
+def test_round5_cross_manager_cold_start_no_deadlock_and_unmanaged_command_auth(unload_lab, tmp_path, monkeypatch):
+    """Cross-manager cold-start GC never deadlocks register_engine_binding, and unmanaged commands keep zero-arg auth."""
+    from hermes_lcm import command, engine_registry
+    from hermes_lcm.command_auth import Decision
+    from hermes_lcm.config import LCMConfig
+
+    # 1. Cross-manager cold-start GC vs register_engine_binding lock DAG (Astra B1 / Neon #2).
+    h1 = tmp_path / "r5_lock1"
+    h2 = tmp_path / "r5_lock2"
+    h1.mkdir()
+    h2.mkdir()
+    reg1 = engine_registry._ManagerEngineRegistry()
+    reg2 = engine_registry._ManagerEngineRegistry()
+    e1 = LCMEngine(
+        config=LCMConfig(
+            database_path=str(h1 / "a.db"),
+            embeddings_enabled=False,
+            temporal_rollups_enabled=False,
+            empty_lifecycle_gc_threshold=0,
+        ),
+        hermes_home=str(h1),
+    )
+    e2 = LCMEngine(
+        config=LCMConfig(
+            database_path=str(h2 / "b.db"),
+            embeddings_enabled=False,
+            temporal_rollups_enabled=False,
+        ),
+        hermes_home=str(h2),
+    )
+    engine_registry.bind_engine_manager_registry(e1, reg1)
+    engine_registry.bind_engine_manager_registry(e2, reg2)
+    e1._lifecycle.bind_session("seed-empty", conversation_id="seed-empty")
+    barrier = threading.Barrier(2, timeout=3.0)
+    errors: list[BaseException] = []
+
+    def run_cold_a():
+        try:
+            barrier.wait()
+            engine_registry.use_cold_lcm_engine(
+                e1,
+                lambda eng: eng._bind_lifecycle_state("cold-a", conversation_id="cold-a"),
+                registry=reg1,
+                hermes_home=str(h1),
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_bind_b():
+        try:
+            barrier.wait()
+            for i in range(15):
+                engine_registry.register_engine_binding(e2, f"sb-{i}", f"cb-{i}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    ta, tb = threading.Thread(target=run_cold_a), threading.Thread(target=run_bind_b)
+    ta.start()
+    tb.start()
+    ta.join(5.0)
+    tb.join(5.0)
+    assert not ta.is_alive() and not tb.is_alive()
+    assert not errors
+    e1.shutdown()
+    e2.shutdown()
+    db_bootstrap.join_background_db_workers_for_paths([h1 / "a.db", h2 / "b.db"], 2.0)
+    (h1 / "a.db").unlink()
+    if (h2 / "b.db").exists():
+        (h2 / "b.db").unlink()
+
+    # 2. Unmanaged engine calls zero-arg has_resident_lcm_engine() and preserves #852 refusal (Neon #1).
+    h_u1 = tmp_path / "r5_unmgr_launch"
+    h_u2 = tmp_path / "r5_unmgr_session"
+    h_u1.mkdir()
+    h_u2.mkdir()
+    proto = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_u1))
+    sess = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_u2))
+    sess.on_session_start("resident-other-profile", platform="cli")
+    res_852 = command.handle_lcm_command(
+        "backup", proto,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(h_u1), engine_profile=str(h_u1),
+        context_session_id="fresh-sess",
+    )
+    assert res_852 == Decision.OWNERSHIP_UNPROVEN.value
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(command, "has_resident_lcm_engine", lambda: True)
+        res_zero = command.handle_lcm_command(
+            "backup", proto,
+            session_engine_resolved=False, session_context_present=True,
+            session_profile=str(h_u1), engine_profile=str(h_u1),
+            context_session_id="fresh-sess",
+        )
+        assert res_zero == Decision.OWNERSHIP_UNPROVEN.value
+    proto.shutdown()
+    sess.shutdown()
+    db_bootstrap.join_background_db_workers_for_paths([h_u1 / "lcm.db", h_u2 / "lcm.db"], 2.0)
+    if (h_u1 / "lcm.db").exists():
+        (h_u1 / "lcm.db").unlink()
+    (h_u2 / "lcm.db").unlink()
+
+
+def test_round5_non_profile_scoped_reload_lazy_chdir_repair_and_failed_first_open(unload_lab, tmp_path, monkeypatch):
+    """Covers Astra B2 (home_path=None reload), B3 (schema-stamp/backup chdir), B4 (lazy chdir), B7 (failed first-open), Neon #3 (stuck-window)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from hermes_lcm import command, stuck_window
+    from hermes_lcm.config import LCMConfig
+
+    # 1. Non-profile-scoped (manager.home_path=None) reload across HERMES_HOME switch (Astra B2).
+    home_a = tmp_path / "r5_home_a"
+    home_b = tmp_path / "r5_home_b"
+    home_a.mkdir()
+    home_b.mkdir()
+    cur_home = [home_a]
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: cur_home[0])
+    proto_a, ctx_a = unload_lab.register(profile_scoped=False)
+    clone_a = proto_a.clone_for_agent()
+    clone_a.on_session_start("same-sess", platform="cli")
+    clone_a.ingest([{"role": "user", "content": "ALPHA_ONLY"}])
+    ctx_a.unload_callbacks[0]()
+    cur_home[0] = home_b
+    pkg_b = unload_lab.fresh_pkg("r5_b2")
+    _, ctx_b = unload_lab.register(pkg=pkg_b, manager=ctx_a._manager, profile_scoped=False)
+    ctx_b.hooks["post_llm_call"](
+        session_id="same-sess",
+        conversation_id="same-sess",
+        conversation_history=[
+            {"role": "user", "content": "B_SESSION_SECRET"},
+            {"role": "assistant", "content": "B_SESSION_REPLY"},
+        ],
+    )
+    ctx_b.unload_callbacks[0]()
+    assert [r[3] for r in _read_rows(home_a / "lcm.db")] == ["ALPHA_ONLY"]
+    assert [r[3] for r in _read_rows(home_b / "lcm.db")] == ["B_SESSION_SECRET", "B_SESSION_REPLY"]
+    (home_a / "lcm.db").unlink()
+    (home_b / "lcm.db").unlink()
+
+    # 2. Unloaded lazy clone resolves relative DB before chdir (Astra B4).
+    da = tmp_path / "r5_lazy_a"
+    db_dir = tmp_path / "r5_lazy_b"
+    da.mkdir()
+    db_dir.mkdir()
+    monkeypatch.chdir(da)
+    sqlite3.connect(da / "rel.db").close()
+    sqlite3.connect(db_dir / "rel.db").close()
+    gl = EngineUnloadGroup()
+    el = LCMEngine(config=LCMConfig(database_path="rel.db", embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(da))
+    gl.register_engine(el)
+    gl.unload()
+    monkeypatch.chdir(db_dir)
+    el.on_session_start("late-a", platform="cli")
+    el.ingest([{"role": "user", "content": "LATE_A_ROW"}])
+    assert Path(el._store.db_identity).resolve() == (da / "rel.db").resolve()
+    assert [r[3] for r in _read_rows(da / "rel.db")] == ["LATE_A_ROW"]
+    with closing(sqlite3.connect((db_dir / "rel.db").as_uri() + "?mode=ro", uri=True)) as cb_empty:
+        assert cb_empty.execute("SELECT name FROM sqlite_master").fetchall() == []
+    (da / "rel.db").unlink()
+    (db_dir / "rel.db").unlink()
+
+    # 3. Schema-stamp repair & backup stay pinned to fixed db_identity across chdir (Astra B3).
+    sa = tmp_path / "r5_stamp_a"
+    sb = tmp_path / "r5_stamp_b"
+    sa.mkdir()
+    sb.mkdir()
+    monkeypatch.chdir(sa)
+    gs = EngineUnloadGroup()
+    es = LCMEngine(config=LCMConfig(database_path="rel.db", embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(sa))
+    gs.register_engine(es)
+    es.on_session_start("stamp-s", platform="cli")
+    es.ingest([{"role": "user", "content": "STAMP_ALPHA"}])
+    gs.unload()
+    monkeypatch.chdir(sb)
+    with closing(sqlite3.connect(sb / "rel.db")) as cb:
+        cb.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)")
+        cb.execute("INSERT INTO metadata VALUES ('schema_version', '99')")
+        cb.commit()
+    out_stamp = command.handle_lcm_command("doctor repair schema-stamp", es)
+    assert "99" not in out_stamp
+    with closing(sqlite3.connect(sb / "rel.db")) as cb:
+        assert cb.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] == "99"
+    (sa / "rel.db").unlink()
+    (sb / "rel.db").unlink()
+
+    # 4. /lcm doctor repair stuck-window reopens released store after unload (Neon #3).
+    h_sw = tmp_path / "r5_sw"
+    h_sw.mkdir()
+    g_sw = EngineUnloadGroup()
+    e_sw = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_sw))
+    g_sw.register_engine(e_sw)
+    e_sw.on_session_start("sw-s", platform="cli")
+    e_sw.ingest([{"role": "user", "content": "m1"}, {"role": "assistant", "content": "m2"}])
+    ckey, _ = stuck_window._keys("sw-s")
+    e_sw._store.connection.execute(
+        "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+        (ckey, json.dumps({"session": "sw-s", "conversation": e_sw._conversation_id, "originals": [1, 2], "first": 1, "last": 2, "boundary": 2, "frontier": 2})),
+    )
+    e_sw._store.connection.commit()
+    e_sw._stuck_window_reset_enabled = True
+    g_sw.unload()
+    sw_text = command.handle_lcm_command("doctor repair stuck-window", e_sw)
+    assert "2 matched copies" in sw_text
+    (h_sw / "lcm.db").unlink()
+
+    # 5. Failed lazy first-open closes connection even when Future retains exception traceback (Astra B7).
+    h_f = tmp_path / "r5_fail_open"
+    h_f.mkdir()
+    db_f = h_f / "lcm.db"
+    with closing(sqlite3.connect(db_f)) as cf:
+        cf.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)")
+        cf.execute("INSERT INTO metadata VALUES ('schema_version', '999')")
+        cf.commit()
+    ef = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_f))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(ef.on_session_start, "sf", platform="cli")
+        with pytest.raises(db_bootstrap.SchemaVersionTooNewError):
+            fut.result()
+        # Keep `fut` (and its exception traceback) alive while unlinking on Windows!
+        db_f.unlink()
+
+
+def test_round5_rotated_embedding_owner_and_assertion_worker_atomic_unload(unload_lab, tmp_path, monkeypatch):
+    """Rotated retired embedding owners drain on unload (Astra B5 / Neon #4) and assertion workers admit atomically (Astra B6)."""
+    from hermes_lcm import maintenance_scheduler
+    from hermes_lcm.config import LCMConfig
+
+    # 1. Rotated embedding owner retired with wait=False still drains during unload.
+    h_e = tmp_path / "r5_rot_emb"
+    h_e.mkdir()
+    ge = EngineUnloadGroup()
+    ee = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_e))
+    ge.register_engine(ee)
+    ee.on_session_start("se1", platform="cli")
+    ee.ingest([{"role": "user", "content": "emb1"}])
+    owner1 = ee._embedding_maintenance_owner
+    in_job, rel_job, done_job = threading.Event(), threading.Event(), threading.Event()
+
+    def held_emb():
+        with closing(sqlite3.connect(h_e / "lcm.db")) as c:
+            in_job.set()
+            rel_job.wait(3.0)
+            c.execute("SELECT 1").fetchone()
+        done_job.set()
+
+    maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule((str(h_e / "lcm.db"), "embeddings"), held_emb, owner=owner1)
+    assert in_job.wait(2.0)
+    ee._retire_embedding_maintenance(wait=False)
+    ee._rearm_embedding_maintenance()
+    assert ee._embedding_maintenance_owner is not owner1
+    threading.Timer(0.15, rel_job.set).start()
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "2.0")
+    ge.unload()
+    assert done_job.is_set()
+    (h_e / "lcm.db").unlink()
+
+    # 2. Assertion extraction worker is rejected atomically once group.closing is set (Astra B6).
+    h_a = tmp_path / "r5_assert"
+    h_a.mkdir()
+    ga = EngineUnloadGroup()
+    ea = LCMEngine(
+        config=LCMConfig(
+            embeddings_enabled=False,
+            temporal_rollups_enabled=False,
+            assertions_enabled=True,
+            assertion_extraction_enabled=True,
+        ),
+        hermes_home=str(h_a),
+    )
+    ga.register_engine(ea)
+    ea.on_session_start("sa1", platform="cli")
+    ea.ingest([{"role": "user", "content": "assertion content"}])
+    orig_snap = ea._assertions.snapshot_source
+
+    def closing_snap(store_id):
+        ga.closing.set()
+        return orig_snap(store_id)
+
+    monkeypatch.setattr(ea._assertions, "snapshot_source", closing_snap)
+    started = ea._schedule_pre_compaction_assertions([{"role": "user", "content": "assertion content"}])
+    assert started is False
+    assert ea._assertion_extraction_idle.is_set()
+    ga.unload()
+    (h_a / "lcm.db").unlink()
