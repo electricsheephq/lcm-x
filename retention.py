@@ -69,9 +69,11 @@ WITH msg_stats AS (
     GROUP BY session_id
 ),
 node_stats AS (
+    -- A fresh compaction stamps latest_at from its covered messages' time bounds, so
+    -- each node counts as active at whichever of created_at/latest_at is later.
     SELECT session_id,
            COUNT(*) AS node_count,
-           MAX(COALESCE(latest_at, created_at)) AS last_node_at
+           MAX(MAX(created_at, COALESCE(latest_at, created_at))) AS last_node_at
     FROM summary_nodes
     GROUP BY session_id
 ),

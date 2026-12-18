@@ -31,7 +31,7 @@ def _engine(db, home, session="S", conversation="conv") -> LCMEngine:
 
 
 def _seed(engine, session, *, conversation, rows=3, days_old=100.0, covered=True, pinned=False,
-          node_age_days=None, frontier="high"):
+          node_age_days=None, node_latest_age_days=None, frontier="high"):
     """Create one stored session with raw rows, optionally covered by a leaf summary node."""
     now = time.time()
     row_ts = now - days_old * DAY
@@ -54,10 +54,14 @@ def _seed(engine, session, *, conversation, rows=3, days_old=100.0, covered=True
     # connection; SQLite allows only one writer at a time.
     conn.commit()
     node_ts = now - (node_age_days if node_age_days is not None else days_old) * DAY
+    # Real compaction stamps latest_at from the covered messages' time bounds, so a
+    # freshly created node can carry an OLD latest_at (compaction.py get_time_bounds).
+    latest_ts = None if node_latest_age_days is None else now - node_latest_age_days * DAY
     if covered:
         engine._dag.add_node(SummaryNode(
             session_id=session, depth=0, summary=f"{session} condensed", token_count=5,
             source_token_count=10, source_ids=list(ids), source_type="messages", created_at=node_ts,
+            latest_at=latest_ts,
         ))
     conn.execute(
         "INSERT OR REPLACE INTO lcm_lifecycle_state (conversation_id, current_session_id,"
@@ -155,6 +159,36 @@ def test_a_node_newer_than_the_rows_keeps_a_session_young(tmp_path):
         scan = _scan(engine)
         assert scan["candidates"] == []
         assert scan["excluded"].get("under-age") == 1
+    finally:
+        engine.shutdown()
+
+
+def test_a_fresh_compaction_of_old_rows_keeps_a_session_young(tmp_path):
+    # Compaction stamps latest_at from the covered messages' time bounds, so a node
+    # created yesterday over 100-day-old rows carries an OLD latest_at and a fresh
+    # created_at. The age gate must see the fresh created_at (maintainer review and
+    # CodeRabbit thread on retention.py:74; the docstring promises summary activity
+    # resets age).
+    engine = _engine(tmp_path / "lcm.db", tmp_path / "home")
+    try:
+        _seed(engine, "compacted-yesterday", conversation="conv-a", days_old=100.0,
+              node_age_days=1.0, node_latest_age_days=100.0)
+        scan = _scan(engine)
+        assert scan["candidates"] == []
+        assert scan["excluded"].get("under-age") == 1
+    finally:
+        engine.shutdown()
+
+
+def test_a_node_whose_times_are_both_old_keeps_the_session_aged(tmp_path):
+    # The mirror leg: taking the newer timestamp must not launder age. A node whose
+    # created_at AND latest_at are both past the threshold leaves the session eligible.
+    engine = _engine(tmp_path / "lcm.db", tmp_path / "home")
+    try:
+        _seed(engine, "aged-and-long-compacted", conversation="conv-a", days_old=100.0,
+              node_age_days=90.0, node_latest_age_days=100.0)
+        scan = _scan(engine)
+        assert [c["session_id"] for c in scan["candidates"]] == ["aged-and-long-compacted"]
     finally:
         engine.shutdown()
 
