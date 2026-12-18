@@ -81,7 +81,7 @@ def case_snapshot(path):
     """Parse and identify exactly one read of the case file."""
     data = Path(path).read_bytes()
     cases = []
-    for line in data.decode("utf-8").splitlines():
+    for line in data.decode("utf-8").split("\n"):
         if line.strip():
             try:
                 case = json.loads(line)

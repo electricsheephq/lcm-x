@@ -61,15 +61,23 @@ class Judge:
 
 class ScriptedJudge(Judge):
     """A judge for tests: right when the reply names the expected answer and not the stale one, stale when only
-    the stale one, else wrong. Action items are unclear."""
+    the stale one, else wrong. With no expected answer, ``I don't know because <reason>`` is a reasoned
+    abstention. Empty replies are broken; action items are unclear."""
     name = "scripted"
 
     def mark(self, item):
         if item["marks"] == list(ACTION_MARKS):
             return "unclear"
         reply = item["reply"].casefold()
-        expected = item["expected"].casefold() in reply
-        stale = bool(item["stale"]) and item["stale"].casefold() in reply
+        if not reply.strip():
+            return "broken reply"
+        expected, stale = (exact(item[key]).casefold() for key in ("expected", "stale"))
+        if not expected:
+            answer, _, reason = reply.partition(" because ")
+            if answer.strip() in ("i don't know", "i do not know"):
+                return "does not know, with a reason" if reason.strip() else "refuses without a reason"
+        expected = bool(expected) and expected in reply
+        stale = bool(stale) and stale in reply
         return "right" if expected and not stale else "stale" if stale and not expected else "wrong"
 
     def fingerprint(self):

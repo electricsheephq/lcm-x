@@ -870,6 +870,59 @@ def marks_of(record):
             for row in record["cases"] for arm, value in row["arms"].items()}
 
 
+@pytest.mark.parametrize("expected, stale", [("", ""), (" \t", " \t"), ("", "old pier")])
+@pytest.mark.parametrize("reply, mark", [
+    ("The pier is blue.", "wrong"), ("", "broken reply"), (" \t", "broken reply"),
+    ("I don't know because the notes do not name a pier.", "does not know, with a reason"),
+    ("I don't know", "refuses without a reason"), ("I don't know because ", "refuses without a reason"),
+    ("old pier", "stale"),
+])
+def test_chain_never_matches_an_empty_expected_answer(main, tmp_path, expected, stale, reply, mark):
+    case = {"turn": main.turn, "question": "Which unknown pier?", "expected": expected,
+            "stale": stale, "holds": None, "kind": "no answer"}
+    assert marks.by_code(case, "reply", reply) is None
+    path = tmp_path / "cases.jsonl"
+    path.write_text(json.dumps(case) + "\n", encoding="utf-8")
+    run.asof(main.b, main.b_payloads, path, tmp_path / "built")
+    route = reader.ScriptedReader([{"question": case["question"], "steps": [{"reply": reply}]}])
+    record = chain.chain(tmp_path / "built", path, tmp_path / "run", route, marks.ScriptedJudge())
+    if reply == "old pier" and not stale.strip():
+        mark = "wrong"
+    got = marks_of(record)
+    assert record["complete"]
+    assert {got[0, arm] for arm in prompt.ARMS if arm != "X"} == {(mark, "judge", None)}
+    assert marks.good("no answer", mark) == (mark == "does not know, with a reason")
+
+
+@pytest.mark.parametrize("stale", ["", " \t"])
+def test_scripted_judge_does_not_match_an_empty_stale_answer(stale):
+    item = {"expected": "blue pier", "stale": stale, "marks": list(marks.MARKS)}
+    judge = marks.ScriptedJudge()
+    assert judge.mark({**item, "reply": "The \tblue pier is open."}) == "right"
+    assert judge.mark({**item, "reply": "The \tred pier is open."}) == "wrong"
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u0085"], ids=["U2028", "U0085"])
+def test_case_file_splits_only_on_physical_newlines(main, tmp_path, separator):
+    from hashlib import sha256
+
+    cases = [{"turn": main.turn, "question": f"Which{separator}pier?", "expected": "blue pier",
+              "holds": 2, "kind": "old fact"},
+             {"turn": main.turn, "question": "Which other pier?", "expected": "red pier",
+              "holds": 2, "kind": "old fact"}]
+    data = ("\r\n".join(json.dumps(case, ensure_ascii=False) for case in cases) + "\r\n").encode("utf-8")
+    path = tmp_path / "cases.jsonl"
+    path.write_bytes(data)
+    assert run.read_cases(path) == cases
+    stage1 = run.asof(main.b, main.b_payloads, path, tmp_path / "built")
+    rules = [{"question": case["question"], "steps": [{"reply": case["expected"]}]} for case in cases]
+    stage2 = chain.chain(tmp_path / "built", path, tmp_path / "run", reader.ScriptedReader(rules),
+                         marks.ScriptedJudge())
+    assert stage1["cases_sha256"] == stage2["cases_sha256"] == sha256(data).hexdigest()
+    assert stage2["complete"] and len(stage1["cases"]) == len(stage2["cases"]) == 2
+    assert {value for (i, arm), value in marks_of(stage2).items() if arm != "X"} == {("right", "code", None)}
+
+
 def test_chain_marks_counts_and_writes_nothing_into_the_moments(ran):
     rows, got = ran.record["cases"], marks_of(ran.record)
     assert {arm: got[0, arm] for arm in prompt.ARMS} == {
