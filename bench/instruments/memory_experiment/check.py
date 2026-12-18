@@ -1,6 +1,7 @@
 """Check a built store again: nothing from T or later, word indexes match their rows, product read-only open,
 marker words. Every message is a fixed string; nothing taken from the store is ever printed."""
 
+import codecs
 import hashlib
 import json
 import sqlite3
@@ -20,15 +21,15 @@ LATER = (
      "SELECT 1 FROM summary_nodes c WHERE n.source_type = 'nodes' AND c.node_id = j.value)"),
     ("a summary in a session with no message before T",
      f"SELECT 1 FROM summary_nodes n WHERE NOT {PRESENT.format('n.session_id')}"),
-    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at >= :t"),
+    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at IS NULL OR created_at >= :t"),
     ("a link to a session with no message before T", "SELECT 1 FROM session_lineage s WHERE NOT "
      f"{PRESENT.format('s.child_session_id')} OR NOT {PRESENT.format('s.parent_session_id')}"),
     ("a rotation link to a session with no message before T",
      "SELECT 1 FROM metadata k WHERE substr(k.key, 1, 29) = 'rotation_predecessor_session:' AND (NOT "
      f"{PRESENT.format('substr(k.key, 30)')} OR NOT {PRESENT.format(PARENT)})"),
-    ("a relation made at T or later", f"SELECT 1 FROM message_relations s WHERE s.created_at >= :t OR NOT "
+    ("a relation made at T or later", f"SELECT 1 FROM message_relations s WHERE s.created_at IS NULL OR s.created_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')} OR (s.related_store_id IS NOT NULL AND NOT {KEPT.format('s.related_store_id')})"),
-    ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at >= :t OR NOT "
+    ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at IS NULL OR s.created_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')}"),
     ("a copy marker made at T or later", "SELECT 1 FROM lcm_message_copy s WHERE s.marked_at IS NULL "
      "OR s.marked_at >= :t OR NOT "
@@ -156,13 +157,20 @@ def verify(folder, words=(), expected=None, counts=None):
 
 def contains(path, words, size=1 << 24):
     """Which words the file holds (any case), read once in overlapping blocks so a large store stays out of memory."""
-    needles, found, tail = [word.lower().encode() for word in words], set(), b""
+    needles, found, tail = [word.encode().lower() for word in words], set(), b""
+    folded, text_tail = [word.casefold() for word in words], ""
     keep = max(map(len, needles), default=1)
+    text_keep = max(map(len, folded), default=1)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     with open(path, "rb") as stream:
         while block := stream.read(size):
-            text = (tail + block).lower()
-            found |= {i for i, needle in enumerate(needles) if needle in text}
-            tail = block[-keep:]
+            binary = (tail + block).lower()
+            text = text_tail + decoder.decode(block).casefold()
+            found |= {i for i, needle in enumerate(needles) if needle in binary}
+            found |= {i for i, needle in enumerate(folded) if needle in text}
+            tail, text_tail = binary[-keep:], text[-text_keep:]
+        text = text_tail + decoder.decode(b"", final=True).casefold()
+        found |= {i for i, needle in enumerate(folded) if needle in text}
     return found
 
 
@@ -179,13 +187,12 @@ def marker_hits(db, payloads, words):
         for table in tables if words else ():  # one pass over each table for all words
             text = " || ' ' || ".join(f"COALESCE(CAST({quote(row[1])} AS TEXT), '')"
                                       for row in conn.execute(f"PRAGMA table_info({quote(table)})"))
-            flags = conn.execute("SELECT " + ", ".join(f"MAX(instr(lower({text}), lower(?{i + 1})) > 0)"
-                                                       for i in range(len(words))) + f" FROM {quote(table)}",
-                                 words).fetchone()
-            hits |= {(i, "a table") for i, flag in enumerate(flags) if flag}
+            for (value,) in conn.execute(f"SELECT CAST(({text}) AS BLOB) FROM {quote(table)}"):
+                folded = value.decode("utf-8", errors="replace").casefold()
+                hits |= {(i, "a table") for i, word in enumerate(words) if word.casefold() in folded}
         for i, word in enumerate(words):
             hits |= {(i, "a word index") for name in ("messages_fts", "messages_fts_stem", "nodes_fts") if
-                     conn.execute(f"SELECT 1 FROM {name} WHERE {name} MATCH ? LIMIT 1", ('"' + word + '"',)).fetchone()}
+                     conn.execute(f"SELECT 1 FROM {name} WHERE {name} MATCH ? LIMIT 1", ('"' + word.replace('"', '""') + '"',)).fetchone()}
     hits |= {(i, "the store's bytes") for i in contains(db, words)}
     files = sorted(payloads.iterdir()) if payloads.is_dir() else []
     hits |= {(i, "the saved results") for path in files for i in contains(path, words)}

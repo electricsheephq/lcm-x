@@ -121,7 +121,8 @@ class Index:
     """Everything the builds of one run need from the source, read once for all moments."""
 
     def __init__(self, conn, payloads):
-        self.conn, self.payloads = conn, Path(payloads)
+        self.conn, self.payloads = conn, Path(payloads).resolve()
+        refuse_live(self.payloads / "-")
         tables = [name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
         self.tables = set(tables)
         self.unknown = [name for name in tables if name not in KNOWN and not name.startswith("sqlite_")
@@ -223,16 +224,19 @@ class Index:
             else:
                 entry[4].append(value)
         self.order = sorted(self.nodes)
-        self.deleted = sorted(time for node_id, time in published.items() if node_id not in self.nodes)
+        deleted = {node_id: time for node_id, time in published.items() if node_id not in self.nodes}
+        self.deleted = sorted(deleted.values())
+        self.horizon = sorted(self.nodes.keys() | deleted.keys())
         self.info = {}
         for node_id in self.order:
             self._info(node_id, set())
         # What each summary and every lower-numbered one is known to reach: the latest creation, the highest
         # source place and the latest source time, over the summary and its sources down to the messages.
         self.running, high = ([], [], []), (-LATE, -1, -LATE)
-        for node_id in self.order:
-            info = self.info[node_id]
-            high = (max(high[0], info[8]), max(high[1], info[9]), max(high[2], info[10]))
+        for node_id in self.horizon:
+            info = self.info.get(node_id)
+            known = info[8:11] if info is not None else (deleted[node_id], -1, -LATE)
+            high = (max(high[0], known[0]), max(high[1], known[1]), max(high[2], known[2]))
             for column, value in zip(self.running, high):
                 column.append(value)
 
@@ -285,7 +289,7 @@ class Index:
         or after the turn, or timed after T): no summary from it on counts as before T."""
         created, place, written = self.running
         position = min(bisect_left(created, t_time), bisect_left(place, turn), bisect_right(written, t_time))
-        return self.order[position] if position < len(self.order) else LATE
+        return self.horizon[position] if position < len(self.horizon) else LATE
 
     def written_at(self, ref):
         """The payload's recorded time of writing, or None when the file is missing or unreadable."""
@@ -320,7 +324,7 @@ def turn_time(index, turn, written):
 # The rules of D2, one place each (the tests take each out and expect the proof to fail).
 # Place before the turn AND time before T (temp.dropped holds the rows placed before it but timed after T).
 MESSAGES = "WHERE s.store_id < ? AND s.store_id NOT IN temp.dropped ORDER BY s.store_id"
-LINEAGE = "(s.created_at IS NULL OR s.created_at < ?)"  # a link whose recorded time is T or later did not exist
+LINEAGE = "(s.created_at < ?)"  # a link whose recorded time is T or later did not exist
 
 
 def node_kept(top, first_late, latest, newest, leaf_time, turn, t_time):
@@ -380,7 +384,7 @@ def plan(index, turn, session, conversation, t_time):
     links = {child: parent for child, parent in index.links.items() if link_kept(child, parent, present)}
     left["links"][SESSION] = len(index.links) - len(links)
     for child, parent, created in index.lineage:
-        if not (created is None or created < t_time):
+        if created is None or created >= t_time:
             left["links"][AFTER] += 1
         elif not (child in present and parent in present):
             left["links"][SESSION] += 1
@@ -410,7 +414,7 @@ def plan(index, turn, session, conversation, t_time):
             left["summaries"][AFTER if own >= t_time else DISAGREE] += 1
     deleted = bisect_left(index.deleted, t_time)  # published before T, gone today
     left["summaries"][DELETED], left["summaries"][AFTER] = deleted, left["summaries"][AFTER] + len(index.deleted) - deleted
-    copy, namers, named = [], set(), set()
+    copy, namers, named, absent = [], set(), set(), 0
     for ref, kept in candidates(index, turn, t_time).items():
         named.add(ref)
         written = index.written_at(ref)
@@ -419,13 +423,16 @@ def plan(index, turn, session, conversation, t_time):
         if file_kept(written, t_time) and attached_when_stored(written, kept):
             copy.append(ref)
             continue
-        left["saved_results"][DISAGREE if file_kept(written, t_time) else MISSING] += 1
+        if ref not in index.files:
+            absent += 1
+        else:
+            left["saved_results"][DISAGREE if file_kept(written, t_time) else MISSING] += 1
         if any(in_case(s, c) for _, s, c, _, _ in kept):
             raise LeftOut("saved result missing")
         namers |= {naming[0] for naming in kept}
     left["saved_results"][UNNAMED] = len(index.files - named)
     return {"t_time": t_time, "sessions": present, "links": links, "nodes": nodes, "moved": moved, "copy": copy,
-            "namers": namers, "dropped": dropped, "left": left}
+            "namers": namers, "dropped": dropped, "left": left, "absent_references": absent}
 
 
 def columns(conn, schema, table):
@@ -509,8 +516,8 @@ def write(conn, index, plan_, turn):
     relations = 0  # each read through its store id index up to the turn, never whole
     for table, where in (
             ("message_relations", f"{kept_row.format('store_id')} AND (s.related_store_id IS NULL OR "
-             f"{kept_row.format('related_store_id')}) AND (s.created_at IS NULL OR s.created_at < ?)"),
-            ("host_uid_bindings", f"{kept_row.format('store_id')} AND (s.created_at IS NULL OR s.created_at < ?)"),
+             f"{kept_row.format('related_store_id')}) AND (s.created_at < ?)"),
+            ("host_uid_bindings", f"{kept_row.format('store_id')} AND (s.created_at < ?)"),
             ("lcm_message_copy", f"{kept_row.format('store_id')} AND (s.copy_of IS NULL OR "
              f"{kept_row.format('copy_of')}) AND s.marked_at < ?")):
         if table in index.tables:
@@ -556,7 +563,7 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
-    source, payloads, out = Path(source).resolve(), Path(payloads), Path(out).resolve()
+    source, payloads, out = Path(source).resolve(), Path(payloads).resolve(), Path(out).resolve()
     refuse_live(payloads / "-")
     refuse_output(out)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
@@ -589,4 +596,4 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         with private_file(out / MOMENT) as stream:
             stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"],
                                      **imported}))
-        return {**counts, "payloads": len(decided["copy"]), "left_out": decided["left"], "bytes": db.stat().st_size}
+        return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}

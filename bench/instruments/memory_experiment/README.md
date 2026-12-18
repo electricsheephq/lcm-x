@@ -31,7 +31,7 @@ no network, no product code change; every later stage opens these stores with th
   leaves out every case of the moment when the case's conversation names it, and any case whose answer names it,
   wherever the file belongs.
 - **Every row left out is counted:** `record.json` holds, per moment, `left_out` by kind (messages, summaries,
-  links, relations, saved results) and fixed reason (`asof.LEFT`), so that what is kept and what is left out add
+  links, relations, saved results) and fixed reason (`asof.LEFT`), with absent file references counted separately as `absent_references`, so that what is kept and what is left out add
   up to the source. A summary that falls because a source fell is counted under its source's reason.
 - **Left empty:** lifecycle state, ledgers, rollups, vectors, notes and assertions, query views, trajectories,
   every other metadata key. A table the builder does not know that holds rows stops the run.
@@ -118,12 +118,12 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 ```bash
 sqlite3 -readonly "$STORE" "PRAGMA integrity_check; SELECT value FROM metadata WHERE key='schema_version';"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
-  --store "$STORE" [--cases "$CASES"]
+  --store "$STORE" --cases "$CASES"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
   --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/out" \
   --rule bench/instruments/memory_experiment/RULE.md
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run verify \
-  --out "$SCRATCH/out" [--words PRIVATE_WORDS_FILE]
+  --out "$SCRATCH/out" --words "$PRIVATE_WORDS_FILE"
 ```
 
 Each moment's store is `out/moment-<turn>/store.sqlite3`; open it with `home` beside it as the Hermes home so the
@@ -131,6 +131,8 @@ reader finds the saved results. `verify` checks each store again: nothing from T
 product's read-only open, and optionally that none of the given words appears anywhere. `survey` reads only
 ids, roles, times and import records and prints, through an allowlist, how many messages are imports and how
 many of the person's turns (or of the cases' turns) this store would lose to the clock rule.
+
+The `--cases` option for `survey` and `--words` for `verify` are optional; omit each option and its value when unused.
 
 ## Disk and time
 

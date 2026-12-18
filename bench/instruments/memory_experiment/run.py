@@ -16,14 +16,14 @@ from hashlib import sha256
 from pathlib import Path
 
 from bench.instruments.exact_rerun_rehearsal import read
-from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, source_store
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
 from .asof import LEFT, REASONS
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
         "stale?": str, "kind": KINDS}
-COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "bytes")
+COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "absent_references", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
 RECORD = {
@@ -87,6 +87,8 @@ def asof(store, payloads, cases_path, out):
     cases = read_cases(cases_path)
     out = Path(out).resolve()
     refuse_output(out)
+    payloads = Path(payloads).resolve()
+    refuse_live(payloads / "-")
     entries = [{"case": i, "turn": case["turn"]} for i, case in enumerate(cases)]
     moments = []
     with new_output(out), source_store(store) as (conn, _):

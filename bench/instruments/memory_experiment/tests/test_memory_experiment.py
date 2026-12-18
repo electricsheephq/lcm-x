@@ -104,6 +104,14 @@ def test_every_field_of_every_summary_and_the_links_match_the_stopped_replay(pro
     provenance = "SELECT * FROM summary_node_provenance ORDER BY node_id"
     assert [r for r in rows(proof.a, provenance) if r[0] != repaired] == \
         [r for r in rows(proof.c, provenance) if r[0] != repaired]
+    if repaired is not None:
+        stopped_prov = {r[0]: r for r in rows(proof.a, provenance)}
+        rebuilt_prov = {r[0]: r for r in rows(proof.c, provenance)}
+        full_prov = {r[0]: r for r in rows(proof.view, provenance)}
+        names = [r[1] for r in rows(proof.a, "PRAGMA table_info(summary_node_provenance)")]
+        at = names.index("created_at")
+        assert rebuilt_prov[repaired][at] == stopped_prov[repaired][at]
+        assert rebuilt_prov[repaired] == full_prov[repaired]
     for sql in ("SELECT * FROM messages ORDER BY store_id",
                 "SELECT key, value FROM metadata WHERE key LIKE 'rotation%' ORDER BY key"):
         assert rows(proof.a, sql) == rows(proof.c, sql)
@@ -687,7 +695,9 @@ def test_relative_output_and_failed_build_retry(main, tmp_path, monkeypatch):
     out = scratch / "out"
     rule = Path(run.__file__).with_name("RULE.md")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(REPO), os.environ.get("PYTHONPATH", "")))}
-    env.setdefault("HERMES_HOME", env["HOME"])
+    home = tmp_path / "home"
+    home.mkdir()
+    env.update(HOME=str(home), HERMES_HOME=str(home))
     done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "asof",
                            "--store", str(main.b), "--payloads", str(main.b_payloads), "--cases", str(cases),
                            "--out", "../scratch/out", "--rule", str(rule)], cwd=caller, env=env,
@@ -901,3 +911,148 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
         rows(built, "SELECT step_name FROM lcm_migration_state"))
     assert check.verify(tmp_path / "c", WORDS) == []
     assert call_all(built, tmp_path / "c" / asof.HOME, main.t_time, CALLS["handover"][:1])[0][1]["total_results"] > 0
+
+
+
+def test_deleted_summary_is_an_ordering_witness(tmp_path):
+    db, home = small_store(tmp_path / "s")
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        early = w.say("a", "a", "user", "early")
+        turn = w.say("a", "a", "user", "cut")
+        late = w.summarize("witness", [early], "late witness", level=1)
+        clock.tick(-4)
+        survivor = w.summarize("a", [early], "zqdeletedwitness", level=1)
+        w.dag.delete_session_nodes("witness")
+    counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "out")
+    assert rows(tmp_path / "out" / asof.STORE, "SELECT node_id FROM summary_nodes") == []
+    assert counts["summaries"] + sum(counts["left_out"]["summaries"].values()) == 2
+    assert survivor > late and check.verify(tmp_path / "out", ["zqdeletedwitness"]) == []
+
+
+def test_absent_references_are_not_inventory(tmp_path):
+    db, payloads, turn, tools = gc_store(tmp_path / "s", "other")
+    # The kept other conversation names a file never supplied in the snapshot.
+    absent = "never-supplied.json"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?",
+                     (f"[Externalized tool output: missing; ref={absent}]", tools["other"]))
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": turn}])
+    record = run.asof(db, payloads, cases, tmp_path / "out")
+    count = record["moments"][0]
+    assert count["payloads"] + sum(count["left_out"]["saved_results"].values()) == len(list(payloads.glob("*.json")))
+    assert count["absent_references"] == 1
+    assert run.verify(tmp_path / "out")[1] is False
+    cases = write_cases(tmp_path / "answer.jsonl", [{"turn": turn, "kind": "old fact", "holds": tools["other"]}])
+    assert run.asof(db, payloads, cases, tmp_path / "answer-out")["cases"][0]["reason"] == "saved result missing"
+
+
+def test_payload_alias_refused_before_indexing(main, tmp_path, monkeypatch):
+    live = tmp_path / "profiles" / "generated" / asof.PAYLOADS
+    live.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(live, target_is_directory=True)
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])
+    for name in ("direct", "entry", "index"):
+        with pytest.raises(RehearsalError, match="possible live profile"):
+            if name == "direct":
+                asof.build(main.b, alias, main.turn, tmp_path / name)
+            elif name == "entry":
+                with monkeypatch.context() as patcher:
+                    patcher.setattr(asof, "Index", lambda *a: pytest.fail("indexed before guard"))
+                    run.asof(main.b, alias, cases, tmp_path / name)
+            else:
+                with closing(sqlite3.connect(main.b)) as conn:
+                    asof.Index(conn, alias)
+        assert not (tmp_path / name).exists()
+
+
+@pytest.mark.parametrize("markers", [["äbc", "STRASSE"], ['A"B']])
+def test_unicode_and_quoted_markers(main, tmp_path, markers):
+    db = altered_copy(main.c, tmp_path, 'CREATE TABLE marker_text AS SELECT ? AS text', ('ÄBC Straße A"B',))
+    payloads = tmp_path / "payloads"
+    payloads.mkdir()
+    (payloads / "text.json").write_text('ÄBC Straße A"B', encoding="utf-8")
+    hits = check.marker_hits(db, payloads, markers)
+    for i in range(len(markers)):
+        assert f"marker {i} in a table" in hits
+        assert f"marker {i} in the saved results" in hits
+    assert check.contains(payloads / "text.json", ['äbc', 'STRASSE', 'A"B'], size=1) == {0, 1, 2}
+
+
+def test_fixture_rotates_across_midpoint(tmp_path, monkeypatch):
+    # Small fixture batches exercise both aligned and unaligned midpoints; no size run.
+    for count in (20, 22):
+        calls = []
+        original = fixture.Writer.rotate
+        with monkeypatch.context() as patcher:
+            patcher.setattr(fixture.Writer, "rotate", lambda self, a, b: (calls.append((a, b)), original(self, a, b)))
+            db, home = small_store(tmp_path / str(count))
+            fixture.size_store(db, home, count, moments=2, batch=5)
+        assert calls == [("big-a", "big-a2")]
+
+
+def test_fixture_returns_only_user_turns(tmp_path):
+    db, home = small_store(tmp_path / "s")
+    with pytest.raises(ValueError, match="not enough person turns"):
+        fixture.size_store(db, home, 20, moments=20, batch=1)
+    db, home = small_store(tmp_path / "enough")
+    turns = fixture.size_store(db, home, 20, moments=10, batch=1)
+    assert turns and len(turns) == len(set(turns))
+    assert all(rows(db, "SELECT role FROM messages WHERE store_id = ?", (turn,)) == [("user",)] for turn in turns)
+
+
+def test_readme_commands_are_executable(main, tmp_path):
+    import shlex
+    readme = Path(run.__file__).with_name("README.md").read_text()
+    commands = readme.split("```bash\n", 1)[1].split("```", 1)[0].replace("\\\n", "")
+    env = {**os.environ, "SCRATCH": str(tmp_path), "STORE": str(main.b), "PAYLOADS": str(main.b_payloads),
+           "CASES": str(write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])),
+           "PRIVATE_WORDS_FILE": str(tmp_path / "words.txt")}
+    (tmp_path / "home").mkdir()
+    (tmp_path / "words.txt").write_text("\n".join(WORDS))
+    for line in commands.splitlines():
+        if "-m bench.instruments.memory_experiment.run" in line:
+            line = line.replace("python -B", shlex.quote(sys.executable) + " -B")
+            done = subprocess.run(["/bin/bash", "-c", line], cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+            assert done.returncode == 0, done.stderr
+
+
+def test_repaired_publication_comparison_detects_change(main, monkeypatch):
+    original = rows
+    repaired = main.nodes["fragment"]
+    columns = [r[1] for r in rows(main.c, "PRAGMA table_info(summary_node_provenance)")]
+    def changed(db, sql, args=()):
+        result = original(db, sql, args)
+        if db == main.c and sql == "SELECT * FROM summary_node_provenance ORDER BY node_id":
+            result = [tuple(value - 0.25 if i == columns.index("created_at") and row[0] == repaired else value
+                            for i, value in enumerate(row)) for row in result]
+        return result
+    monkeypatch.setattr(sys.modules[__name__], "rows", changed)
+    with pytest.raises(AssertionError):
+        test_every_field_of_every_summary_and_the_links_match_the_stopped_replay(main)
+
+
+def test_undated_links_and_relations_are_excluded(main, tmp_path):
+    db = altered_copy(main.b, tmp_path, "UPDATE session_lineage SET created_at = NULL")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE message_relations SET created_at = NULL")
+        conn.execute("CREATE TABLE host_uid_bindings (store_id INTEGER, created_at REAL)")
+        conn.execute("INSERT INTO host_uid_bindings VALUES (3, NULL)")
+    counts = asof.build(db, main.b_payloads, main.turn, tmp_path / "out")
+    built = tmp_path / "out" / asof.STORE
+    assert rows(built, "SELECT count(*) FROM session_lineage WHERE created_at IS NULL") == [(0,)]
+    assert rows(built, "SELECT count(*) FROM message_relations WHERE created_at IS NULL") == [(0,)]
+    assert rows(built, "SELECT count(*) FROM host_uid_bindings") == [(0,)]
+    rotations = len(rows(db, "SELECT key FROM metadata WHERE key LIKE 'rotation_predecessor_session:%'"))
+    assert counts["links"] + sum(counts["left_out"]["links"].values()) == len(table_rows(db, "session_lineage")) + rotations
+    assert counts["relations"] + sum(counts["left_out"]["relations"].values()) == sum(len(table_rows(db, t)) for t in asof.RELATIONS)
+    with sqlite3.connect(built) as conn:
+        conn.execute("INSERT INTO session_lineage(child_session_id, parent_session_id, source, created_at) "
+                     "VALUES ('s2', 's1', 'test', NULL)")
+        conn.execute("INSERT INTO host_uid_bindings VALUES (3, NULL)")
+        conn.execute("INSERT INTO message_relations(store_id, kind, related_store_id, ordinal, created_at) "
+                     "VALUES (3, 'reply_to', 1, 0, NULL)")
+    problems = check.verify(tmp_path / "out")
+    assert {"a link made at T or later", "a relation made at T or later", "a binding made at T or later"} <= set(problems)
