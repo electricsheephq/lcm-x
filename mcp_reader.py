@@ -49,6 +49,7 @@ from .readonly_store import (
     probe_capabilities,
     store_uuid_for,
 )
+from .rollup_periods import RollupCalendar
 from .vector_store import _VECTOR_BYTEORDER, EmbeddingIdentity, VectorStore
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,7 @@ def tool_definitions(disabled: set[str], config: LCMConfig | None = None) -> lis
         from .recall_session import session_schema
         selected = [session_schema(s) for s in selected]
     selected = schemas.recall_guidance_schemas(selected, getattr(config, "recall_guidance", "v1"))
+    selected = schemas.local_day_schemas(selected, RollupCalendar.from_config(config))
     return [{"name": name, "description": schema.get("description", "") + READER_NOTE,
              "inputSchema": schema.get("parameters") or {"type": "object", "properties": {}},
              "annotations": {"readOnlyHint": True}}  # every reader tool only reads the store

@@ -408,8 +408,6 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
             for arm, bounds in (*windows.items(), ("S", local)):
                 reference_ids, limit, truncated = references[tool, rollups]
                 sources = rollup_sources
-                if arm == "S" and tool != "lcm_recent":
-                    continue
                 if tool == "lcm_recent":
                     if arm == "L":
                         arms[arm] = {"outcome": "NOT_EXPRESSIBLE"}
@@ -419,8 +417,13 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
                         response = local_responses[rollups][day]
                         (reference_ids, limit, truncated), sources = local_references[rollups], local_sources
                 else:
-                    args = dict(SEARCH_ARGS[tool], time_from=bounds[0], time_to=bounds[1])
-                    response = _call(engine, tool, args)
+                    search_bounds = (day, day) if arm == "S" else bounds
+                    args = dict(SEARCH_ARGS[tool], time_from=search_bounds[0], time_to=search_bounds[1])
+                    with patch.context() as setting:
+                        if arm == "S":
+                            setting.setattr(engine._config, "local_days", True)
+                            setting.setattr(engine._config, "summary_time_zone", fixture["zone"])
+                        response = _call(engine, tool, args)
                 low, high = _timestamps(bounds)
                 row_time = "observed_at" if tool == "lcm_recent" and fixture["shape"] else "timestamp"
                 has_rows = level == "raw" and any(
@@ -437,10 +440,10 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
                     score.update(served=response.get("mode", "summaries_and_messages"), reasons=_recent_reasons(response),
                                  coverage=response.get("coverage"))
                 if arm == "S":
-                    # Arm S has its own reference set, read with local days on.
                     score["reference_truncated"] = truncated
+                    if tool != "lcm_recent":
+                        score["bounds"] = search_bounds
                 arms[arm] = score
-            arms.setdefault("S", {"outcome": "NOT_BUILT"})
             reference_ids, limit, truncated = references[tool, rollups]
             yield dict(store=fixture["store"], shape=fixture["shape"], level=level,
                        day=day, tool=tool, rollups=rollups, reference_ids=sorted(reference_ids),

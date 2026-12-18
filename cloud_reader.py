@@ -54,7 +54,7 @@ PLAIN = set('''active_session_only best_rank byte_position candidate_files char_
     role scan_truncated scanned_files scope_bias score searched seed_limit seen_ref_count session_count
     session_scope sessions_delivered sessions_in_pool snippet_char_cap sort source source_index
     source_limit source_offset source_token_count source_type store_message_count summary_truncated
-    termination_reason timestamp token_budget token_count tool_call_id tool_name total_messages
+    termination_reason time_zone timestamp token_budget token_count tool_call_id tool_name total_messages
     total_results total_source_tokens total_sources total_tokens truncated type unit
     time_from time_to time_uncertain observed_at ingested_at date stored_at occurred_at event_at event_date precision
     unreferenced_dropped_count unreferenced_omitted_count partial payloads_searched payloads_total prefix_bytes'''.split())
