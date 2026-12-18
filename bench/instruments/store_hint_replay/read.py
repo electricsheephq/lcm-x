@@ -9,7 +9,7 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .rules import JUDGED, PROMPT, RULES
 
-RULE_HASH = "c711508dff5459a04c5ac6e07f4431e3d42f024eb83f5a8f7f07a05e91dc2d5d"
+RULE_HASH = "be87a2a473924b0fcb55d5f5a54447ab02ad9e9909df82108fad77fd6c91b550"
 ARMS = (*RULES, *PROMPT)
 STATES = ("done", "unknown", "empty", "boundary")
 MARKS = ("useful", "noise")
