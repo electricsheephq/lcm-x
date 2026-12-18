@@ -23,6 +23,7 @@ from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock, marks, prompt, reader
+from .check import MomentChanged
 from .asof import REASONS, refuse_output
 from .prompt import whole
 from .run import KINDS, RECORD, RECORD_NAME, case_snapshot, check_links, entry_hash, folder
@@ -125,7 +126,7 @@ def load(path, default=None):
 
 def checked_moments(built, cases_sha):
     """Stage 1's record, bound to this case file, each moment's folder checked against its hashes."""
-    from .check import fingerprint
+    from .check import checked_fingerprint as fingerprint
 
     data = (built / RECORD_NAME).read_bytes()
     snapshot = SimpleNamespace(name=RECORD_NAME, open=lambda **kwargs: io.StringIO(data.decode("utf-8")))
@@ -139,7 +140,7 @@ def checked_moments(built, cases_sha):
             raise RehearsalError("the record's counts do not match their hash")
         expected = {k: v for k, v in moment["sha256"].items() if k != "record"}
         if fingerprint(folder(built, moment["moment"])) != expected:
-            raise RehearsalError("a moment does not match its record")
+            raise MomentChanged("a moment does not match its record")
         hashes[moment["moment"]] = expected
     return record, hashes, sha256(data).hexdigest()
 
@@ -172,20 +173,20 @@ def open_run(out, state):
 
 def moment_records(moment, private, turn, reuse=True, expected=None):
     """The moment's export, kept when whole, else built again."""
-    from .check import fingerprint
+    from .check import checked_fingerprint as fingerprint
 
     expected = expected if expected is not None else fingerprint(moment.db.parent)
     path = private / f"export-{turn}.jsonl"
     if not (prompt.kept_export(path, expected) if reuse else None):
         prompt.export(moment, path)
     if prompt.kept_export(path, expected) is None:
-        raise RehearsalError("the export does not match its moment files")
+        raise MomentChanged("the export does not match its moment files")
     return prompt.load_export(path)
 
 
 def check_moment(built, turn, expected, private):
     """Only completed work from an unchanged moment may be reused."""
-    from .check import fingerprint
+    from .check import checked_fingerprint as fingerprint
 
     path = folder(built, turn)
     if fingerprint(path) != expected or any((path / prompt.STORE).with_name(prompt.STORE + suffix).exists()
@@ -237,8 +238,14 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
     """Run every case of every built moment on every arm, mark the replies and write the records."""
     reader.check_seconds(step_seconds)
     with fixed_counter() as kind:
-        return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
-                      cap=cap, step_seconds=step_seconds, kind=kind)
+        try:
+            return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
+                          cap=cap, step_seconds=step_seconds, kind=kind)
+        except MomentChanged:
+            private = Path(out) / PRIVATE
+            if private.is_dir():
+                write(private / "invalid.json", {"cause": "a moment changed during the run"})
+            raise
 
 
 def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, cap, step_seconds, kind):
@@ -277,9 +284,14 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         if turn not in hashes or (not members and tools_seen):  # a moment stage 1 left out has no folder
             continue
         check_moment(built, turn, hashes[turn], private)
-        write(private / "inflight.json", {"moment": turn, "sha256": hashes[turn]})
+        write(private / "inflight.json", {"moment": turn, "sha256": hashes[turn],
+                                         **({"case": inflight["case"]} if turn == interrupted and
+                                            "case" in inflight else {})})
         with ExitStack() as stack:
-            moment = prompt.Moment.from_folder(folder(built, turn))
+            try:
+                moment = prompt.Moment.from_folder(folder(built, turn))
+            except OSError:
+                raise MomentChanged("a moment changed during the run") from None
             with clock.at(moment.t_time):  # the moment's connections are opened at T
                 stack.enter_context(moment)
             store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
@@ -343,21 +355,31 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 entry.update({"mark": marks.FAILED, "by": "judge", "outcome": "judge error"}
                              if "cause" in judged[line["id"]] else
                              {"mark": mark, "by": "judge"} if mark else {"reason": NO_MARK})
+            if entry.get("outcome") == "judge error":
+                line["entry"] = entry
             row["arms"][arm] = entry
+        case_path = private / CASES / f"case-{i}.json"
+        if i in results and load(case_path) != result:
+            write(case_path, result)
         table.append(row)
     complete = len(results) == len(cases)
     drawn = 0
     if complete:
         sheet = private / "person-sheet.jsonl"
-        if not sheet.exists():
-            replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
-                       if line["entry"].get("outcome") == "reply"}  # only replies go onto the sheet
-            marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
-                      for i, row in enumerate(table) for arm, entry in row["arms"].items()}
+        replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
+                   if line["entry"].get("outcome") == "reply"}
+        marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
+                  for i, row in enumerate(table) for arm, entry in row["arms"].items()}
+        sample_hash = sha256(json.dumps([[i, arm, line["id"], line["reply"], table[i]["arms"][arm]]
+                                         for i, r in sorted(results.items())
+                                         for arm, line in sorted(r["arms"].items())], sort_keys=True).encode()).hexdigest()
+        binding = private / "person-source.json"
+        if not sheet.exists() or not (private / "person-key.json").exists() or load(binding) != sample_hash:
             rows, sheet_key = marks.sheet(replies, cases, marked, key)
             write(private / "person-key.json", sheet_key)
             with whole(sheet) as stream:
                 marks.write_lines(stream, rows)
+            write(binding, sample_hash)  # published last: an interrupted sheet/key rebuild is retried
         drawn = sum(bool(line.strip()) for line in sheet.read_text(encoding="utf-8").split("\n"))
     for turn, expected in hashes.items():  # the chain writes nothing into what stage 1 built
         check_moment(built, turn, expected, private)

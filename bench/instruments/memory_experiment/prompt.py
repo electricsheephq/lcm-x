@@ -467,7 +467,7 @@ def export(moment, path):
     from hermes_lcm.message_content import normalize_content_value
     from hermes_lcm.store import _message_event_time_sql
 
-    from .check import fingerprint
+    from .check import MomentChanged, checked_fingerprint as fingerprint
 
     moment_hash = fingerprint(moment.db.parent)
     path = Path(path)
@@ -503,7 +503,9 @@ def export(moment, path):
     for payload in files:
         try:
             data = json.loads(payload.read_bytes())
-        except (OSError, ValueError):
+        except OSError:
+            raise MomentChanged("the moment changed during its export") from None
+        except ValueError:
             data = {}
         data = data if isinstance(data, dict) else {}
         records.append({"id": f"saved {payload.name}", "time": data.get("created_at"), "session": data.get("session_id"),
@@ -516,7 +518,7 @@ def export(moment, path):
         return (-when, kind, -key if kind < 2 else 0, key if kind == 2 else "")
 
     if fingerprint(moment.db.parent) != moment_hash:
-        raise RehearsalError("the moment changed during its export")
+        raise MomentChanged("the moment changed during its export")
     with whole(path) as stream:
         for record in sorted(records, key=newest):
             record.pop("order")

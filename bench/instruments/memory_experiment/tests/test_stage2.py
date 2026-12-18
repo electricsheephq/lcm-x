@@ -1804,3 +1804,149 @@ def test_checkout_git_failure_has_clear_refusal(monkeypatch, failure):
 def test_chain_docstring_names_interrupted_work():
     assert "in-progress marker" in chain.__doc__
     assert "export" in chain.__doc__ and "unfinished case" in chain.__doc__
+
+
+@pytest.mark.parametrize("phase", ["resume", "final", "export-start", "export-end"])
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_fingerprint_read_failure_permanently_invalidates(ran, tmp_path, monkeypatch, phase, error):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    if phase == "resume":
+        invoke()
+    digest = check.digest
+    export = prompt.export
+    active = phase == "resume"
+    fired = []
+    def failing(path, *args, **kwargs):
+        if active and not fired:
+            fired.append(1)
+            raise error("synthetic private path")
+        return digest(path, *args, **kwargs)
+    def exporting(*args, **kwargs):
+        nonlocal active
+        active = phase == "export-start"
+        if phase == "export-end":
+            # The start fingerprint hashes the store and moment, then the end check starts.
+            calls = []
+            def ending(path, *a, **k):
+                calls.append(1)
+                if len(calls) == 3:
+                    fired.append(1)
+                    raise error("synthetic private path")
+                return digest(path, *a, **k)
+            monkeypatch.setattr(check, "digest", ending)
+        return export(*args, **kwargs)
+    def judging(self, item):
+        nonlocal active
+        active = phase == "final"
+        return "wrong"
+    monkeypatch.setattr(check, "digest", failing)
+    monkeypatch.setattr(prompt, "export", exporting)
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", judging)
+    with pytest.raises(RehearsalError, match="moment") as caught:
+        invoke()
+    assert fired and "synthetic private path" not in str(caught.value)
+    assert chain.load(out / chain.PRIVATE / "invalid.json")
+    monkeypatch.setattr(check, "digest", digest)
+    with pytest.raises(RehearsalError, match="invalid"):
+        invoke()
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_verify_fingerprint_read_failure_refuses(main, monkeypatch, error):
+    expected = check.fingerprint(main.rebuilt)
+    def failing(*args):
+        raise error("synthetic private path")
+    monkeypatch.setattr(check, "digest", failing)
+    assert check.verify(main.rebuilt, expected=expected) == ["the artifact does not match its record"]
+
+
+def test_second_interruption_preserves_case_exclusion(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    invoke()
+    private = out / chain.PRIVATE
+    turn = ran.cases[0]["turn"]
+    chain.write(private / "inflight.json", {"moment": turn, "case": 0, "sha256": ran.before[turn]})
+    original = chain.moment_records
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(chain, "moment_records", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        invoke()
+    monkeypatch.setattr(chain, "moment_records", original)
+    settled, settle = [], chain.settle
+    monkeypatch.setattr(chain, "settle", lambda *a, **k: (settled.append(a[5]), settle(*a, **k))[1])
+    invoke()
+    assert settled == [0]
+
+
+def test_judge_failure_is_private_and_never_sampled(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    def broken(self, item):
+        raise ValueError("synthetic judge fault")
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", broken)
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    key = chain.load(out / chain.PRIVATE / "person-key.json")
+    assert all(v["mark"] != marks.FAILED for v in key.values())
+    for row in record["cases"]:
+        saved = chain.load(out / chain.PRIVATE / chain.CASES / f"case-{row['case']}.json")
+        for arm, entry in row["arms"].items():
+            if entry.get("outcome") == "judge error":
+                assert saved["arms"][arm]["entry"] == entry
+
+
+@pytest.mark.parametrize("drop", ["hash", "inflight"])
+def test_regenerated_case_rebuilds_person_sheet_and_key(ran, tmp_path, monkeypatch, drop):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    invoke()
+    private = out / chain.PRIVATE
+    if drop == "hash":
+        path = private / chain.CASES / "case-0.json"
+        saved = chain.load(path)
+        saved["sha256"] = {}
+        chain.write(path, saved)
+    else:
+        turn = ran.cases[0]["turn"]
+        chain.write(private / "inflight.json", {"moment": turn, "case": 0, "sha256": ran.before[turn]})
+    chain.write(private / "person-key.json", {"stale": {}})
+    (private / "person-sheet.jsonl").write_text('{"id":"stale"}\n')
+    sheet, calls = marks.sheet, []
+    monkeypatch.setattr(marks, "sheet", lambda *a, **k: (calls.append(1), sheet(*a, **k))[1])
+    invoke()
+    assert calls == [1]
+    assert "stale" not in chain.load(private / "person-key.json")
+    assert all(json.loads(line)["id"] != "stale"
+               for line in (private / "person-sheet.jsonl").read_text().splitlines())
+
+
+@pytest.mark.parametrize("source", ["moment", "payload"])
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_moment_content_read_failure_invalidates(ran, tmp_path, monkeypatch, source, error):
+    out = tmp_path / "run"
+    built = ran.base / "built"
+    reading_bytes, reading_text = Path.read_bytes, Path.read_text
+    fired = []
+    def fail(path):
+        if not fired and ((source == "moment" and path.name == asof.MOMENT) or
+                          (source == "payload" and path.parent.name == asof.PAYLOADS)):
+            fired.append(1)
+            raise error("synthetic private path")
+    def read_bytes(path):
+        fail(path)
+        return reading_bytes(path)
+    def read_text(path, *a, **k):
+        fail(path)
+        return reading_text(path, *a, **k)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(RehearsalError, match="moment") as caught:
+        chain.chain(built, ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert fired and "synthetic private path" not in str(caught.value)
+    assert chain.load(out / chain.PRIVATE / "invalid.json")
+    with pytest.raises(RehearsalError, match="invalid"):
+        chain.chain(built, ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
