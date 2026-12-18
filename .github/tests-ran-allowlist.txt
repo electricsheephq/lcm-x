@@ -26,3 +26,4 @@ tests/test_real_host_persistence_handle.py  # Needs a real Hermes; real-host.yml
 tests/test_real_host_profile_store_guard.py  # Needs a real Hermes (its profile naming and list of open databases); real-host.yml runs it on the pinned hosts (#1340).
 tests/test_real_host_recovery_attempts.py  # Needs a real Hermes; real-host.yml runs it. Run by hand on v0.23.6 and v1.0.2, with results in the PR of #3448.
 tests/test_real_host_saved_output.py  # Needs a real Hermes (its own function saves the results); real-host.yml runs it on the pinned hosts.
+tests/test_install_parity.py  # Needs Windows, pwsh 7, Git-for-Windows bash and symlink privilege; run by hand on Windows with results in the PR.
