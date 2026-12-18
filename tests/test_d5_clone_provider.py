@@ -410,6 +410,8 @@ def test_the_placeholder_size_pattern_is_bounded():
     ratios, smalls = [], []
     for _ in range(11):
         small = scan_time(small_text)
+        # Fail fast on a pathological pattern: a healthy scan takes about 0.1 s of CPU.
+        assert small < 5.0, f"one scan of 280,000 characters took {small:.1f} CPU seconds"
         large = scan_time(large_text)
         smalls.append(small)
         ratios.append(large / max(small, 1e-9))
