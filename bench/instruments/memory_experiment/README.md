@@ -52,8 +52,9 @@ profile or inside this repository.
 - "Created before T" is read as "published before T where the store records it": a summary's time is the later
   of its creation and its provenance row's time. A summary prepared before T and published after it, with no
   provenance row (the product writes one only with an escalation level), keeps its creation time and is kept.
-  The product records publications since 30 September 2026; every summary written before that day counts from
-  its creation.
+  The product records publications since release v0.24.8 (1 October 2026), and only for summaries written
+  after a store was upgraded to it; an earlier summary counts from its creation, and an imported one from its
+  import.
 - Who owned a summary at T, where no rotation link records the handover (a carry-over without a link): the
   session of its newest source.
 - When a rotation link was made: kept if both sessions had messages before T.
