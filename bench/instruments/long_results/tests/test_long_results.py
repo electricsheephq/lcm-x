@@ -429,8 +429,8 @@ def test_s_checks_each_result_leaf_independently(tmp_path):
         cases = records.Cases(conn, [result], tmp_path)
         leaves, _ = cases.evidence(cases.results[result][0], call)
     assert leaves == ("first leaf", "second leaf has decisive value")
-    assert run.judge_evidence(leaves, run.whole_words("decisive value"))[0]
-    assert not run.judge_evidence(leaves, run.whole_words("first leaf second leaf"))[0]
+    assert [run.judge_evidence(leaf, run.whole_words("decisive value"))[0] for leaf in leaves] == [False, True]
+    assert not any(run.judge_evidence(leaf, run.whole_words("first leaf second leaf"))[0] for leaf in leaves)
 
 
 def test_passage_minimum_repeats_and_whole_words():
@@ -439,9 +439,9 @@ def test_passage_minimum_repeats_and_whole_words():
     assert run.mark(full, ui) == {"answer": "fact", "passage": "42 status"}
     assert shown.getvalue().count("Try a longer passage") == 2
     pattern = run.whole_words("42 status")
-    assert not run.judge_evidence(("142 status",), pattern)[0]
-    assert not run.judge_evidence(("42 statushint",), pattern)[0]
-    assert run.judge_evidence(("42 status!",), pattern)[0]
+    assert not run.judge_evidence("142 status", pattern)[0]
+    assert not run.judge_evidence("42 statushint", pattern)[0]
+    assert run.judge_evidence("42 status!", pattern)[0]
     assert run.valid_passage("answer yes " * 3, "answer yes")
     assert not run.valid_passage("142 status", "42 status")
     assert not run.valid_passage("ßßßß", "ßßßß")
@@ -577,6 +577,8 @@ def test_pending_judgment_blocks_reading():
     result = read.render(data, list(range(50)))
     assert result.count("NOT READABLE") == 3
     assert "Propose" not in result
+    data["cases"][0].update(S="says it", S_pending=True)
+    assert read.render(data, list(range(50))).count("NOT READABLE") == 3
 
 
 def test_a_sanitizes_injected_context():
@@ -806,7 +808,7 @@ def test_repeat_refusal_reports_exact_count_and_unknown_cases(tmp_path):
 ])
 def test_shared_passage_comparison(text, passage):
     assert run.valid_passage(text, passage)
-    matched, evidence = run.judge_evidence((text,), run.whole_words(run.normalized(passage)))
+    matched, evidence = run.judge_evidence(text, run.whole_words(run.normalized(passage)))
     left = evidence.index("⟦")
     right = evidence.index("⟧")
     assert matched and run.normalized(evidence[left + 1:right]) == run.normalized(passage)
@@ -877,3 +879,181 @@ def test_result_leaves_ignore_deeper_nodes_with_message_sources(tmp_path):
                          (depth, "messages", json.dumps([result]), summary))
         cases = records.Cases(conn, [result], tmp_path)
         assert cases.evidence(cases.results[result][0], call)[0] == ("Covering leaf",)
+
+
+def test_covering_summaries_get_separate_marks(tmp_path):
+    passage = "status ready"
+    entries = [{"id": 2}]
+
+    class Case:
+        def case(self, entry):
+            return {"session_id": "s"}, 1, None, None, passage
+
+        def evidence(self, row, call_id):
+            return ("No status ready seen.", "The system was prepared.", "Nothing else recorded."), ""
+
+        def prior_facts(self, candidates, normalize_text, call_arguments):
+            return set()
+
+    with run.answer_log(tmp_path) as (file, _):
+        run.append(file, {"id": 2, "answer": "fact", "passage": passage})
+        # A previous version saved a single S mark for all three texts.
+        run.append(file, {"id": 2, "arm": "S", "mark": "says it wrongly", "code_match": True})
+    ui, shown = terminal("says it wrongly", "says it", ":stop")
+    assert run.check(Case(), entries, tmp_path, ui).endswith("1 judgments pending")
+    assert "No ⟦status ready⟧ seen." in shown.getvalue()
+    assert "The system was prepared." in shown.getvalue()
+    assert "| S (person found) | 1/1" in read.read_report(tmp_path, [2])
+    ui, shown = terminal("does not say it")
+    assert run.check(Case(), entries, tmp_path, ui).endswith("0 judgments pending")
+    assert "Nothing else recorded." in shown.getvalue() and "system was prepared" not in shown.getvalue()
+    assert load(tmp_path / "findings.json")["cases"][0]["S"] == "says it"
+    with run.answer_log(tmp_path) as (file, log):
+        assert [row["mark"] for row in log[2:]] == ["says it wrongly", "says it", "does not say it"]
+        run.append(file, {"id": 2, "answer": "fact", "passage": passage, "correction": True})
+    assert run.check(Case(), entries, tmp_path).endswith("3 judgments pending")
+
+
+def test_inventory_counts_whitespace_wrapped_expand_ref(store, tmp_path):
+    db, directory = store
+    with closing(sqlite3.connect(db)) as conn, conn:
+        row, raw = conn.execute("SELECT store_id, tool_calls FROM messages WHERE tool_calls LIKE '%expand-1%'").fetchone()
+        calls = json.loads(raw)
+        function = calls[0]["function"]
+        args = json.loads(function["arguments"])
+        args["externalized_ref"] = " \t" + args["externalized_ref"] + "\n "
+        function["arguments"] = json.dumps(args)
+        conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (json.dumps(calls), row))
+    run.inventory(db, directory, tmp_path, records)
+    assert load(tmp_path / "inventory.json")["opened"] == 1
+
+
+def test_draw_excludes_fork_imported_before_parent(tmp_path):
+    from hermes_lcm import claude_code_store as cc
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.dag import SummaryDAG, SummaryNode
+
+    def entry(session, uid, when, role, content):
+        return {"sessionId": session, "uuid": uid, "timestamp": when, "type": role,
+                "message": {"role": role, "content": content}}
+
+    def transcript(session, entries):
+        path = tmp_path / f"{session}.jsonl"
+        path.write_text("".join(json.dumps(item) + "\n" for item in entries))
+        return cc.Lineage(session, None, path)
+
+    directory = tmp_path / "payloads"
+    cfg = LCMConfig(large_output_externalization_path=str(directory))
+    cc_home = tmp_path / "capture"
+    db = cc.admit(cc_home, hermes_home=tmp_path / "isolated-home")
+    old, new = "2026-11-01T00:00:00Z", "2026-11-01T02:00:00Z"
+    original = entry("parent", "request", old, "user", "Copied request")
+    fork = transcript("fork", [
+        {**original, "sessionId": "fork"},
+        entry("fork", "tool-use", new, "assistant", [{"type": "tool_use", "id": "tool_1",
+              "name": "Read", "input": {"path": "sample.txt"}}]),
+        entry("fork", "tool-answer", new, "user", [{"type": "tool_result", "tool_use_id": "tool_1",
+              "content": "Generated output\n" * 900}]),
+    ])
+    with closing(cc.open_store(db, cc_home, cfg)) as captured:
+        captured.update_metadata_json(cc.FORK_PREFIX + "fork", lambda _: {"started_at": 1793494800})
+        assert cc.drain(captured, fork) == "drained"
+        assert cc.drain(captured, transcript("parent", [original])) == "drained"
+        conn = captured.connection
+        if records.table_exists(conn, "session_lineage"):
+            assert not conn.execute("SELECT 1 FROM session_lineage WHERE child_session_id='fork'").fetchone()
+        result, = conn.execute("SELECT store_id FROM messages WHERE session_id='fork' AND role='tool'").fetchone()
+    with closing(SummaryDAG(db)) as dag:
+        dag.add_node(SummaryNode(session_id="fork", depth=0, summary="Covering leaf",
+                                source_ids=[result], source_type="messages"))
+    out = tmp_path / "draw"
+    out.mkdir()
+    run.draw(db, directory, out, records)
+    assert [(row["id"], row["reason"]) for row in load(out / "draw.json")["rows"]] == [(result, "helper")]
+
+
+def test_quarantine_text_is_used_for_prior_facts_and_b(tmp_path):
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.ingest_protection import protect_message_for_ingest
+
+    passage = "status ready"
+    text = "Repeating answer.\n" * 4000 + passage
+    cfg = LCMConfig(large_output_externalization_path=str(tmp_path))
+    stub = protect_message_for_ingest({"role": "assistant", "content": text}, cfg,
+                                     hermes_home=str(tmp_path), session_id="s")["content"]
+    assert stub.startswith("[Externalized LCM ingest payload: assistant output quarantined;")
+    with closing(evidence_store()) as conn:
+        before = evidence_row(conn, "assistant", text)
+        call = evidence_row(conn, "assistant", calls=["id"])
+        result = evidence_row(conn, "tool", passage, call="id")
+        after = evidence_row(conn, "assistant", text)
+        cases = records.Cases(conn, [result], tmp_path)
+        candidate = [("s", result, run.whole_words(passage))]
+        for content in (text, stub):
+            conn.execute("UPDATE messages SET content=? WHERE store_id IN (?, ?)", (content, before, after))
+            assert cases.prior_facts(candidate, run.normalized, run.call_arguments) == {result}
+            assert cases.evidence(cases.results[result][0], call)[1] == text
+        payload_path = tmp_path / stub.rpartition("; ref=")[2].removesuffix("]")
+        payload = load(payload_path)
+        for field, wrong in (("role", "user"), ("session_id", "other"), ("kind", "ingest_payload")):
+            payload_path.write_text(json.dumps({**payload, field: wrong}))
+            assert cases.prior_facts(candidate, run.normalized, run.call_arguments) == set()
+            assert cases.evidence(cases.results[result][0], call)[1] == stub
+
+
+def test_inventory_refuses_to_replace_source_store(store):
+    db, directory = store
+    source = db.with_name("inventory.json")
+    db.rename(source)
+    before = snapshot(source.parent)
+    with pytest.raises(RehearsalError, match="inventory.*source"):
+        run.inventory(source, directory, source.parent, records)
+    assert snapshot(source.parent) == before
+
+
+def test_draw_can_retry_after_backup_failure(store, tmp_path, monkeypatch):
+    db, directory = store
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def interrupted(source, dest, digest):
+        dest.write_text("incomplete")
+        dest.with_name(dest.name + "-journal").touch()
+        raise sqlite3.OperationalError("injected failure while copying")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(run, "backup", interrupted)
+        with pytest.raises(sqlite3.OperationalError, match="while copying"):
+            run.draw(db, directory, out, records)
+    assert list(out.iterdir()) == []
+    run.draw(db, directory, out, records)
+    assert len(run.load_draw(out, records)) == 60
+    assert stat.S_IMODE((out / COPY).stat().st_mode) == 0o600
+
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    (occupied / COPY).write_bytes(b"existing private copy")
+    before = snapshot(occupied)
+    with pytest.raises((RehearsalError, FileExistsError)):
+        run.draw(db, directory, occupied, records)
+    assert snapshot(occupied) == before
+
+
+@pytest.mark.parametrize(("arm", "head", "tail"), [
+    ("A", 600, 300), ("E", 200, 700), ("L", 400, 1600),
+    ("450+450", 450, 450), ("800+3200", 800, 3200), ("12000 head", 12000, 0),
+])
+def test_excerpt_cuts_respect_source_word_boundaries(arm, head, tail):
+    passage = "status ready"
+    text = " " * (head - len(passage)) + passage + "ing"
+    text = text.ljust(12500) + passage
+    text = text.ljust(19000)
+    assert not run.grades(text, passage)[0][arm]
+    assert run.grades(text.replace("readying", "ready   "), passage)[0][arm]
+    if tail:
+        prefix = text[:19000 - tail - 1]
+        assert not run.grades(prefix + "x" + passage.ljust(tail), passage)[0][arm]
+        assert run.grades(prefix + " " + passage.ljust(tail), passage)[0][arm]
+        stitched = (" " * (head - len("status")) + "status").ljust(12500) + "status … ready"
+        stitched = stitched.ljust(19000 - tail) + "ready".ljust(tail)
+        assert not run.grades(stitched, "status … ready")[0][arm]

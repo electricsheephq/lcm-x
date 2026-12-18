@@ -10,6 +10,7 @@ from itertools import groupby
 from pathlib import Path
 from types import SimpleNamespace
 
+from hermes_lcm.claude_code_store import FORK_PREFIX
 from hermes_lcm.engine import _MISSING_TOOL_RESULT_STUB
 from hermes_lcm.externalize import (
     _content_digest_prefix,
@@ -18,6 +19,7 @@ from hermes_lcm.externalize import (
     is_generated_payload_ref_name,
     load_externalized_payload,
 )
+from hermes_lcm.ingest_content import _QUARANTINED_ASSISTANT_KIND
 from hermes_lcm.ingest_persisted import _expected_persisted_output_chars
 from hermes_lcm.ingest_protection import (
     _is_hermes_persisted_output_marker,
@@ -155,6 +157,10 @@ def sizes(text, form):
     return tuple(int(x) if x else None for x in match.groups()) if match else (None, None)
 
 
+def ingest_ref(stub):
+    return stub.strip().rpartition("; ref=")[2].removesuffix("]")
+
+
 def inspect_result(row, directory):
     text = row["content"] or ""
     form, stub, structured, partial = result_form(text)
@@ -162,9 +168,7 @@ def inspect_result(row, directory):
     ref, payload = None, None
     status = "inline"
     if form in (*STUBS.values(), "old tool stub"):
-        ref = extract_externalized_ref(stub)
-        if form == "ingest stub":
-            ref = stub.strip().rpartition("; ref=")[2].removesuffix("]")
+        ref = ingest_ref(stub) if form == "ingest stub" else extract_externalized_ref(stub)
         status, payload = load_saved(directory, ref)
         if payload and isinstance(full := payload["content"], str):
             actual = len(full), len(full.encode("utf-8"))
@@ -234,6 +238,8 @@ def expansion_ref(function, text):
     args = function.get("arguments")
     args = decoded(args) if isinstance(args, str) else args
     ref = args.get("externalized_ref") if isinstance(args, dict) else None
+    if isinstance(ref, str):
+        ref = ref.strip()
     answer = decoded(text)
     if (safe_ref(ref) and isinstance(answer, dict) and "error" not in answer
             and answer.get("externalized_ref") == ref and isinstance(answer.get("content"), str)
@@ -263,6 +269,11 @@ def scan(conn, directory, *, draw=False):
     visible = keep or "1"
     lineage = ("EXISTS (SELECT 1 FROM session_lineage WHERE child_session_id=m.session_id)"
                if table_exists(conn, "session_lineage") else "0")
+    forks = set()
+    if draw and table_exists(conn, "metadata"):
+        # A fork can have its capture marker before its parent link exists.
+        markers = conn.execute("SELECT key, value FROM metadata WHERE key GLOB ?", (FORK_PREFIX + "*",))
+        forks = {key.removeprefix(FORK_PREFIX) for key, value in markers if decoded(value)}
     columns = f"{COLUMNS}, ({visible}) AS visible, ({lineage}) AS child"
     rows = conn.execute(f"""SELECT {columns} FROM messages m
         WHERE role='tool' OR (role='assistant' AND tool_calls IS NOT NULL)
@@ -285,7 +296,8 @@ def scan(conn, directory, *, draw=False):
                             "form": form, "file": status, "structured": structured})
             continue
         name = function.get("name") if isinstance(function, dict) else None
-        helper = row["session_id"].startswith(sidecar_session_id("")) or row["source"] == _SUBAGENT_SOURCE or row["child"]
+        helper = (row["session_id"].startswith(sidecar_session_id("")) or row["source"] == _SUBAGENT_SOURCE
+                  or row["child"] or row["session_id"] in forks)
         if not row["visible"]:
             reason = "hidden copy"
         elif helper:
@@ -372,6 +384,11 @@ class Cases:
         text = row["content"] or ""
         if row["role"] == "tool":
             payload = inspect_result(row, self.directory)[-1]
+        elif (row["role"] == "assistant" and form_of(text) == "ingest stub"
+              and text.lstrip().startswith("[Externalized LCM ingest payload: assistant output quarantined;")):
+            _, payload = load_saved(self.directory, ingest_ref(text))
+            if payload and payload["kind"] != _QUARANTINED_ASSISTANT_KIND:
+                payload = None
         else:
             ref = extract_externalized_ref(text) if form_of(text) == "payload stub" else None
             payload = load_saved(self.directory, ref)[1] if ref else None

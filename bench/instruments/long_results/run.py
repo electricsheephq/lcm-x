@@ -10,9 +10,11 @@ import sqlite3
 import stat
 import sys
 import time
+from collections import defaultdict
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from os.path import commonprefix
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from unicodedata import normalize
 
 from bench.instruments.exact_rerun_rehearsal.read import keyed_hash, load_public, number, validate
@@ -66,6 +68,8 @@ def load_draw(directory, records):
 
 
 def inventory(source, directory, out, records):
+    if (out / "inventory.json").resolve() == source.resolve():
+        raise RehearsalError("inventory output is the source store")
     start = time.monotonic()
     with source_store(source) as (conn, _):
         conn.row_factory = sqlite3.Row
@@ -90,7 +94,13 @@ def draw(source, directory, out, records):
         digest = source_digest(file)
         rows, _, _, _ = records.scan(conn, directory, draw=True)
     selected = records.sample(rows)
-    backup(source, out / COPY, digest)
+    with TemporaryDirectory(dir=out) as stage:
+        staged_copy = Path(stage) / COPY
+        backup(source, staged_copy, digest)
+        try:
+            os.link(staged_copy, out / COPY)
+        except FileExistsError:
+            raise RehearsalError("private backup already exists; choose an empty run directory") from None
     for row in rows:
         del row["session"]
     emit(out, "draw.json", {"store": digest, "seed": records.SEED, "selected": selected, "rows": rows},
@@ -351,17 +361,22 @@ def grades(full, passage):
     from hermes_lcm.summary_input_clip import externalized_preview
 
     text = sanitize_pre_compaction_content(full)
-    excerpts = dict(zip(read.EXCERPTS, (
-        externalized_preview(text),
-        f"\n[preview: {text[:200]} … {text[-700:]}]",
-        f"\n[preview: {text[:400]} … {text[-1600:]}]",
-        f"\n[preview: {text[:450]} … {text[-450:]}]",
-        f"\n[preview: {text[:800]} … {text[-3200:]}]",
-        text[:12_000],
-    )))
-    estimates = {arm: (len(excerpts[arm]) + 3) // 4 for arm in ("A", "E", "L")}
-    pattern = whole_words(passage)
-    return {arm: bool(pattern.search(normalized(text))) for arm, text in excerpts.items()}, estimates
+    splits = ((len(text), 0) if len(text) <= 900 else (600, 300),
+              (200, 700), (400, 1600), (450, 450), (800, 3200), (12_000, 0))
+    excerpts = (externalized_preview(text), f"\n[preview: {text[:200]} … {text[-700:]}]",
+                f"\n[preview: {text[:400]} … {text[-1600:]}]")
+    estimates = {arm: (len(excerpt) + 3) // 4 for arm, excerpt in zip(("A", "E", "L"), excerpts)}
+    source = normalized(text)
+    backward = source[::-1]
+    matches = [match.span(1) for match in whole_words(passage).finditer(source)]
+    kept = {}
+    for arm, (head, tail) in zip(read.EXCERPTS, splits):
+        # Align the kept spans with the normalized source. A cut can change
+        # Unicode composition or trim spaces, so count only the shared edges.
+        head_end = len(commonprefix((source, normalized(text[:head]))))
+        tail_start = len(source) - len(commonprefix((backward, normalized(text[-tail:])[::-1]))) if tail else len(source)
+        kept[arm] = any(end <= head_end or start >= tail_start for start, end in matches)
+    return kept, estimates
 
 
 def match_contexts(text, pattern):
@@ -376,22 +391,53 @@ def match_contexts(text, pattern):
         yield prefix + source[max(0, left - 150):left] + "⟦" + source[left:right] + "⟧" + source[right:right + 150] + suffix
 
 
-def judge_evidence(texts, pattern):
-    matches = [context for text in texts for context in match_contexts(text, pattern)]
-    return bool(matches), "\n\n---\n\n".join(matches or texts)
+def judge_evidence(text, pattern):
+    matches = list(match_contexts(text, pattern))
+    return bool(matches), "\n\n---\n\n".join(matches) if matches else text
+
+
+def judge(terminal, review, file):
+    for identifier, arm, index, evidence, passage, full, marks in review:
+        matched = marks[index][1]
+        source = "Found by code (⟦passage⟧)" if matched else "No code match"
+        label = f"S (summary {index + 1}/{len(marks)})" if arm == "S" else arm
+        terminal.show(f"Case {identifier} — {label}\nMarked passage: {passage}\n{source}\n{evidence}")
+        prompt = "says it | says it wrongly | does not say it | :stop" + (" | :all" if matched else "")
+        mark = terminal.ask(prompt)
+        while mark not in (None, ":stop") and mark not in read.JUDGMENTS:
+            if mark == ":all" and matched:
+                terminal.show(full)
+            mark = terminal.ask(prompt)
+        if mark in (None, ":stop"):
+            break
+        row = {"id": identifier, "arm": arm, "mark": mark, "code_match": matched}
+        if arm == "S":
+            # Covering leaves are ordered by node ID in the frozen backup.
+            row["summary"] = index
+        append(file, row)
+        marks[index] = (mark, matched)
+
+
+def aggregate(finding, arm, marks):
+    held = [matched for mark, matched in marks if mark == "says it"]
+    priority = ("says it", "pending", "says it wrongly", "does not say it")
+    present = {mark for mark, _ in marks}
+    finding[arm] = next((mark for mark in priority if mark in present), "absent")
+    finding[f"{arm}_code_match"] = any(held) if held else any(matched for _, matched in marks)
+    if arm == "S" and held and "pending" in present:
+        finding["S_pending"] = True
 
 
 def check(cases, entries, out, terminal=None):
     with answer_log(out) as (file, log):
         answers, spent = progress(log, entries)
-        saved = {}
+        saved = defaultdict(dict)
         for row in log:
             if "arm" in row:
-                saved[row["id"], row["arm"]] = (row["mark"], row.get("code_match", False))
+                saved[row["id"]][row["arm"], row.get("summary")] = (row["mark"], row.get("code_match", False))
             if row.get("correction"):
-                for arm in ("S", "B"):
-                    saved.pop((row["id"], arm), None)
-        findings, review, prior_candidates = [], [], []
+                saved.pop(row["id"], None)
+        findings, review, graded, prior_candidates = [], [], [], []
         for entry, answer in zip(entries, answers):
             identifier = entry["id"]
             finding = {"id": identifier, "answer": answer["answer"]}
@@ -411,37 +457,28 @@ def check(cases, entries, out, terminal=None):
             pattern = whole_words(passage)
             prior_candidates.append((row["session_id"], identifier, pattern))
             for arm, texts in (("S", s), ("B", (b,) if b else ())):
-                matched, evidence = judge_evidence(texts, pattern)
-                finding[f"{arm}_code_match"] = matched
-                finding[arm] = "absent"
-                if not texts:
-                    continue
-                old, old_match = saved.get((identifier, arm), (None, None))
-                if old in read.JUDGMENTS and old_match is matched:
-                    finding[arm] = old
-                else:
-                    finding[arm] = "pending"
-                    review.append((finding, arm, evidence, answer["passage"], texts))
+                marks = []
+                graded.append((finding, arm, marks))
+                previous = saved.get(identifier, {})
+                for index, text in enumerate(texts):
+                    matched, evidence = judge_evidence(text, pattern)
+                    key = (arm, index if arm == "S" else None)
+                    # A legacy aggregate S mark identifies the summary only in a single-leaf case.
+                    old, old_match = previous.get(key, previous.get((arm, None), (None, None))
+                                                  if len(texts) == 1 else (None, None))
+                    mark = old if old in read.JUDGMENTS and old_match is matched else "pending"
+                    marks.append((mark, matched))
+                    if mark == "pending":
+                        review.append((identifier, arm, index, evidence, answer["passage"], text, marks))
         prior = cases.prior_facts(prior_candidates, normalized, call_arguments)
         if prior:
             raise RehearsalError(f"private passage no longer matches the rule (case {min(prior)}): {PRIOR_PASSAGE}")
         if terminal:
-            for finding, arm, text, passage, full_texts in review:
-                matched = finding[f"{arm}_code_match"]
-                source = "Found by code (⟦passage⟧)" if matched else "No code match"
-                terminal.show(f"Case {finding['id']} — {arm}\nMarked passage: {passage}\n{source}\n{text}")
-                prompt = "says it | says it wrongly | does not say it | :stop"
-                mark_value = terminal.ask(prompt + (" | :all" if matched else ""))
-                while mark_value not in (None, ":stop") and mark_value not in read.JUDGMENTS:
-                    if mark_value == ":all" and matched:
-                        terminal.show("\n\n---\n\n".join(full_texts))
-                    mark_value = terminal.ask(prompt + (" | :all" if matched else ""))
-                if mark_value in (None, ":stop"):
-                    break
-                append(file, {"id": finding["id"], "arm": arm, "mark": mark_value, "code_match": matched})
-                finding[arm] = mark_value
+            judge(terminal, review, file)
+        for finding, arm, marks in graded:
+            aggregate(finding, arm, marks)
         emit(out, "findings.json", {"rule": read.RULE_HASH, "seconds": spent, "cases": findings}, read.FINDINGS)
-        pending = sum(row[arm] == "pending" for row, arm, *_ in review)
+        pending = sum(mark == "pending" for _, _, marks in graded for mark, _ in marks)
         return f"{len(findings)} checked; {pending} judgments pending"
 
 

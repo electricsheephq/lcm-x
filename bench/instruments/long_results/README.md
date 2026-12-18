@@ -25,7 +25,8 @@ run=(python -m bench.instruments.long_results.run)
 
 The inventory counts long results without a first-level summary. The draw
 selects only results that such a summary covers. Claude Code forks count as
-helpers and are left out of the draw.
+helpers and are left out of the draw, including forks marked during capture
+whose parent has yet to be linked.
 
 A person familiar with the work marks the decisive passage. In `view`, use
 `:find WORDS` to see the total and the first 20 matches, including partial words
@@ -45,8 +46,10 @@ Code matches show the highlighted passage with about 300 characters of context.
 Use `:all` to see the full text. When code finds no match, the full text
 appears immediately. Choose “says it”, “says it wrongly”, or “does not say it”.
 This adds a short judgment for each code match. The reading distinguishes code
-matches you confirm from facts you find on your own. Any first-level summary
-covering the result can hold the fact. Agent text starts after the last result
+matches you confirm from facts you find on your own. Mark each covering
+first-level summary separately. A single “says it” mark counts for S. Resuming
+an older run asks for separate marks where one mark covered several summaries.
+Agent text starts after the last result
 of the same answer and stops at the next answer's result or a person's message.
 Plain `check` counts pending judgments and scores the excerpts by code. Rerun
 it after a correction. The reading needs at least 40 marked facts. Token costs

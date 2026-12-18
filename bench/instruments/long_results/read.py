@@ -16,7 +16,7 @@ HELD = {"says it"}
 FINDINGS = {
     "rule": keyed_hash, "seconds": number,
     "cases": [{"id": int, "answer": FACT_MARKS, "repeated?": bool, "S?": MARKS, "B?": MARKS,
-               "S_code_match?": bool, "B_code_match?": bool,
+               "S_code_match?": bool, "B_code_match?": bool, "S_pending?": bool,
                "excerpt?": {arm: bool for arm in EXCERPTS},
                "token_estimates?": {arm: int for arm in ("A", "E", "L")}}],
 }
@@ -86,7 +86,9 @@ def render(data, ids):
             )
     shares.update({arm: (sum(row["excerpt"][arm] for row in facts), n) for arm in EXCERPTS})
     lines.extend(f"| {label} | {share(*values)} |" for label, values in shares.items())
-    readable = len(covered) >= 40 and all("pending" not in (row["S"], row["B"]) for row in facts)
+    readable = len(covered) >= 40 and all(
+        "pending" not in (row["S"], row["B"]) and not row.get("S_pending") for row in facts
+    )
     lower, upper = wilson(retained, len(covered)) if covered else (0, 1)
     survival = "SURVIVES" if lower >= .65 else "OFTEN LOST" if upper <= .75 else "OPEN"
     lines += ["", "| Comparison | Wins | Losses | Gain | Exact p | Gains outside S/B | Estimated tokens added (mean) |",
