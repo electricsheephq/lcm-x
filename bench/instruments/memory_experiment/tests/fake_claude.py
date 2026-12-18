@@ -1,0 +1,161 @@
+"""A stand-in for the `claude` command line in the route's tests: no model, no network. It reads its plan from
+``fake_claude.plan.json`` beside itself, answers ``auth status`` and ``--version``, and for ``-p`` starts the tool
+server of ``--mcp-config`` (the real gate) and drives it over the tool protocol as its plan says, printing the
+stream the real command line prints. It records its arguments, environment and folders in
+``fake_claude.record.jsonl`` beside itself. The account it reports is invented."""
+
+import json
+import os
+import platform
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLAN = json.load(open(os.path.join(HERE, "fake_claude.plan.json"), encoding="utf-8"))
+EMAIL = PLAN.get("email", "reader.test@example.invalid")
+
+
+def record(entry):
+    with open(os.path.join(HERE, "fake_claude.record.jsonl"), "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry) + "\n")
+
+
+def emit(event):
+    sys.stdout.write(json.dumps(event) + "\n")
+    sys.stdout.flush()
+
+
+def option(args, name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def usage(n):
+    return {"input_tokens": 3, "cache_creation_input_tokens": 100 * n, "cache_read_input_tokens": 10 * n,
+            "output_tokens": 7}
+
+
+class Server:
+    def __init__(self, config):
+        name, spec = next(iter(config["mcpServers"].items()))
+        self.name, self.ident = name, 0
+        self.proc = subprocess.Popen([spec["command"], *spec.get("args", [])], env={**os.environ, **spec.get("env", {})},
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.ask("initialize", {"protocolVersion": "2025-06-18"})
+        self.tools = self.ask("tools/list", {})["result"]["tools"]
+
+    def ask(self, method, params):
+        self.ident += 1
+        self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.ident, "method": method, "params": params}) + "\n")
+        self.proc.stdin.flush()
+        return json.loads(self.proc.stdout.readline())
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait(10)
+
+
+def fill(value, words):
+    if isinstance(value, str):
+        for key, word in words.items():
+            value = value.replace("{" + key + "}", word)
+        return value
+    if isinstance(value, dict):
+        return {k: fill(v, words) for k, v in value.items()}
+    if isinstance(value, list):
+        return [fill(v, words) for v in value]
+    return value
+
+
+def session(args, text):
+    words = {"email": EMAIL, "cwd": os.getcwd(), "os": f"{platform.system()} {platform.release()}",
+             "today": PLAN.get("today", "")}
+    system = option(args, "--system-prompt", "")
+    seen = system + "\n" + text
+    rules = PLAN["judge"] if "--json-schema" in args else PLAN["reader"]
+    rule = next((r for r in rules if r.get("if", "") in seen), {"steps": [{"reply": ""}]})
+    steps = fill(rule["steps"], words)
+    config = json.loads(option(args, "--mcp-config", "null") or "null")
+    server = Server(config) if config else None
+    tools = ([f"mcp__{server.name}__{t['name']}" for t in server.tools] if server else
+             ["StructuredOutput"] if "--json-schema" in args else [])
+    init = {"type": "system", "subtype": "init", "tools": tools, "model": option(args, "--model"),
+            "mcp_servers": [{"name": server.name, "status": "connected"}] if server else [],
+            "apiKeySource": "none", "permissionMode": option(args, "--permission-mode"), "skills": [],
+            "slash_commands": [], "plugins": [{"name": "p", "source": "p@builtin"}],
+            "memory_paths": {"auto": "/nonexistent/fake/memory/"}}
+    init.update(rule.get("init", {}))
+    emit(init)
+    stopped = {"by": None}
+
+    def interrupted(signum, frame):
+        stopped["by"] = signum
+        if signum == signal.SIGINT and not rule.get("deaf"):
+            emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                  "usage": {"input_tokens": 0, "output_tokens": 0}})
+            sys.exit(0)
+        if signum == signal.SIGTERM and not rule.get("deaf"):
+            sys.exit(143)
+
+    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    turn = 0
+    for step in steps:
+        turn += 1
+        if "sleep" in step:
+            end = time.monotonic() + step["sleep"]
+            while time.monotonic() < end:
+                time.sleep(0.05)
+            continue
+        message = {"id": f"msg{turn}", "usage": usage(turn), "content": []}
+        if "call" in step:
+            use = f"use{turn}"
+            message["content"] = [{"type": "tool_use", "id": use, "name": step["call"],
+                                   "input": step.get("arguments", {})}]
+            emit({"type": "assistant", "message": message})
+            name = step["call"]
+            if server and name.startswith(f"mcp__{server.name}__"):
+                answer = server.ask("tools/call", {"name": name.split("__", 2)[2], "arguments": step.get("arguments", {})})
+                content = answer.get("result", {}).get("content", [{"type": "text", "text": "error"}])
+                if step.get("preview"):
+                    content = [{"type": "text", "text": "<persisted-output>\nOutput too large. Preview..."}]
+                error = answer.get("result", {}).get("isError", False)
+            else:
+                content, error = [{"type": "text", "text": f"<tool_use_error>No such tool available: {name}"}], True
+            emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
+                                                           "content": content, "is_error": error}]}})
+            continue
+        if "reply" in step:
+            message["content"] = [{"type": "text", "text": step["reply"]}]
+            emit({"type": "assistant", "message": message})
+            result = {"type": "result", "subtype": "success", "is_error": False, "result": step["reply"],
+                      "stop_reason": "end_turn", "num_turns": turn, "usage": usage(turn)}
+            if "--json-schema" in args:
+                result["structured_output"] = {"mark": step["reply"]}
+            result.update(step.get("result", {}))
+            emit(result)
+    if server:
+        server.close()
+    return int(PLAN.get("exit", 0))
+
+
+def main():
+    args = sys.argv[1:]
+    record({"args": args, "env": dict(os.environ), "cwd": os.getcwd()})
+    if args[:2] == ["auth", "status"]:
+        print(json.dumps({"loggedIn": PLAN.get("logged_in", True), "authMethod": PLAN.get("auth", "claude.ai"),
+                          "email": EMAIL, "orgId": "org-invented", "orgName": "Invented"}))
+        return 0
+    if args == ["--version"]:
+        print("9.9.9 (Fake)")
+        return 0
+    text = sys.stdin.read()
+    if "-p" in args and not text:
+        print("Error: Input must be provided", file=sys.stderr)
+        return 1
+    return session(args, text)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

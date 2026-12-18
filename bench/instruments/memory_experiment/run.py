@@ -6,6 +6,7 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py verify --out OUT [--words WORDS]
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
+                 [--claude PATH] [--spacing SECONDS]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 
@@ -42,7 +43,7 @@ SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, 
 RULE_HASH = "59e7dbfdcbf144c0e793f658fa612c5c92fffac955a9b0f0cf884177b0d63b40"
 
 
-def _scripted_reader(path):
+def _scripted_reader(path, args=None):
     from .reader import ScriptedReader
 
     if path is None:
@@ -50,16 +51,41 @@ def _scripted_reader(path):
     return ScriptedReader(json.loads(path.read_text(encoding="utf-8")))
 
 
-def _scripted_judge():
+def _scripted_judge(args=None):
     from .marks import ScriptedJudge
 
     return ScriptedJudge()
 
 
-# The routes a run may name (reader.NAMES, marks.NAMES). No real route exists yet; a run names both, and there is
-# no default.
-READERS = {"scripted": _scripted_reader}
-JUDGES = {"scripted": _scripted_judge}
+ACCOUNT = {}  # the login checked once for the run (R5); its email stays in memory
+
+
+def _account(args):
+    import shutil
+
+    from .claude_route import Account
+
+    path = args.claude or shutil.which("claude")
+    if path not in ACCOUNT:
+        ACCOUNT[path] = Account.check(path)
+    return ACCOUNT[path]
+
+
+def _claude_reader(path, args):
+    from .claude_route import ClaudeReader
+
+    return ClaudeReader(_account(args), spacing=args.spacing)
+
+
+def _claude_judge(args):
+    from .claude_route import ClaudeJudge
+
+    return ClaudeJudge(_account(args), spacing=args.spacing)
+
+
+# The routes a run may name (reader.NAMES, marks.NAMES); a run names both, and there is no default.
+READERS = {"scripted": _scripted_reader, "claude-p": _claude_reader}
+JUDGES = {"scripted": _scripted_judge, "claude-p": _claude_judge}
 
 
 def rule_hash(path):
@@ -252,7 +278,10 @@ def main(argv=None):
     ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
     ask.add_argument("--reserve", type=int, default=20_000, help="tokens every arm sets aside for an arm's own text")
     ask.add_argument("--cap", type=int, default=8_000, help="tokens of one tool answer")
-    ask.add_argument("--step-seconds", type=float, default=600.0, help="the time a route may take for one step")
+    ask.add_argument("--step-seconds", type=float, default=None,
+                     help="the time a route may take for one step (600), or for one session of claude-p (1200)")
+    ask.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
+    ask.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -272,9 +301,13 @@ def main(argv=None):
             elif args.command == "chain":
                 from . import chain
 
-                record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script),
-                                     JUDGES[args.judge](), window=args.window, answers=args.answers,
-                                     reserve=args.reserve, cap=args.cap, step_seconds=args.step_seconds)
+                from .reader import SESSION_SECONDS, STEP_SECONDS
+
+                seconds = args.step_seconds if args.step_seconds is not None else \
+                    SESSION_SECONDS if args.reader == "claude-p" else STEP_SECONDS
+                record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
+                                     JUDGES[args.judge](args), window=args.window, answers=args.answers,
+                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "read":
                 from . import chain

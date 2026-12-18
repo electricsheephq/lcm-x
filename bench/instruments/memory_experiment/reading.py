@@ -118,4 +118,22 @@ def render(record, person=None):
         sums = [round(sum(run[key] for run in runs), 3) for key in COSTS]
         middle = median(run["seconds"] for run in runs) if runs else 0
         lines.append(f"| {arm} | {len(runs)} | " + " | ".join(str(v) for v in sums) + f" | {middle} |")
+    if record.get("control"):  # R9.1: which date each arm gave when asked only for today's date; not paired
+        lines += ["", "Control case (today's date only, once for each arm that ran):", "",
+                  "| arm | outcome | date given |", "|---|---|---|"]
+        lines += [f"| {entry['arm']} | {entry['outcome']} | {entry.get('date', '-')} |" for entry in record["control"]]
+    if "sessions_started" in record:  # R8: the provider's counts beside the harness's, and what the route hid (R9.3)
+        lines += ["", f"Sessions started {record['sessions_started']}, counted {record['sessions_counted']}; "
+                  f"subscription login: {'yes' if record.get('subscription_login') else 'no'}.", "",
+                  "| arm | prompt tokens (harness) | first request (provider) | ratio | sessions with usage unknown "
+                  "| marks put in place of the account, folder or OS | judge input, cached, output tokens |",
+                  "|---|---|---|---|---|---|---|"]
+        for arm in ARMS:
+            runs = [case["arms"][arm] for case in record["cases"] if "sessions" in case["arms"].get(arm, {})]
+            ours, theirs = (sum(run.get(key, 0) for run in runs) for key in ("prompt_tokens", "provider_prompt_tokens"))
+            judge = ", ".join(str(sum(run.get(f"judge_{key}", 0) for run in runs))
+                              for key in ("input_tokens", "cached_tokens", "output_tokens"))
+            lines.append(f"| {arm} | {ours} | {theirs} | {theirs / ours:.2f} | " if ours else f"| {arm} | 0 | {theirs} | - | ")
+            lines[-1] += (f"{sum(run.get('usage_unknown', 0) for run in runs)} | "
+                          f"{sum(run.get('hidden', 0) + run.get('judge_hidden', 0) for run in runs)} | {judge} |")
     return "\n".join(lines) + "\n"
