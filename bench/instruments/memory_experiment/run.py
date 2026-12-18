@@ -135,7 +135,8 @@ def survey(store, cases_path=None):
             turns += 1
             t_time = imported.get(store_id, stamp(written))
             lost += t_time != LATE and after[k + 1] < t_time - STEP
-    record = {"messages": len(rows), "imported": len(imported), "turns": turns, "lost_to_clock": lost,
+    kept = {store_id for store_id, _, _ in rows}  # an import record can outlive its row (a session reset)
+    record = {"messages": len(rows), "imported": len(kept & imported.keys()), "turns": turns, "lost_to_clock": lost,
               "step_seconds": STEP}
     read.validate(record, SURVEY, "survey")
     return record

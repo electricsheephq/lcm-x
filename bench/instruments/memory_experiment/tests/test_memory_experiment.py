@@ -708,6 +708,10 @@ def test_survey_counts_the_moments_the_clock_rule_takes(main, tmp_path):
         lost = sum(entry.get("reason") == asof.CLOCK for entry in record["cases"])
         assert run.survey(db, cases)["lost_to_clock"] == lost == (0 if imported else len(turns))
         assert run.survey(db)["imported"] == (3 if imported else 0)
+        if imported:  # an import record whose row is gone is not a message
+            with sqlite3.connect(db) as conn:
+                conn.execute("DELETE FROM messages WHERE store_id = (SELECT max(target_store_id) FROM lcm_imported_messages)")
+            assert run.survey(db)["imported"] == 2
 
 
 def test_rule_hash(tmp_path):

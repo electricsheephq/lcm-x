@@ -52,6 +52,8 @@ profile or inside this repository.
 - "Created before T" is read as "published before T where the store records it": a summary's time is the later
   of its creation and its provenance row's time. A summary prepared before T and published after it, with no
   provenance row (the product writes one only with an escalation level), keeps its creation time and is kept.
+  The product records publications since 30 September 2026; every summary written before that day counts from
+  its creation.
 - Who owned a summary at T, where no rotation link records the handover (a carry-over without a link): the
   session of its newest source.
 - When a rotation link was made: kept if both sessions had messages before T.
@@ -59,7 +61,10 @@ profile or inside this repository.
   conversation) keeps today's row; a transcript collection after T makes its file missing.
 - A row deleted after T (a session purge or reset) is gone; summaries over it cannot be shown and are left out.
   A deleted summary is counted (reason "deleted after T") only where its provenance row remains; a deleted
-  message or a summary without one leaves no trace to count.
+  message or a summary without one leaves no trace to count. The reason word says more than is known: a summary
+  deleted before T is counted under it too. The total is right.
+- `verify` sees a count of the record that was changed by accident. It does not see one that was changed together
+  with its hash, where the count cannot be taken again from the rebuilt store (rows left out, times).
 - **What a clock can still hide.** A clock set back after T is seen only through a message stored after the
   turn. Summaries, saved results and links written after a step back, but dated before T, stay hidden in two
   cases. The step is no more than `STEP` (5 seconds). Or no message is stored after the turn while the clock is
