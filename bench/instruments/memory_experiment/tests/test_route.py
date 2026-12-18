@@ -31,11 +31,29 @@ QUESTION = "Which row holds the beans?"
 REAL_SYSTEM_TEMP = claude_route.system_temp  # before the hermetic fixture replaces it
 
 
+def private_folder(path, **kwargs):
+    path.mkdir(**kwargs)
+    path.chmod(0o700)
+    return path
+
+
+def test_working_folders_pass_the_account_check_under_group_writable_umask(tmp_path):
+    previous = os.umask(0o002)
+    try:
+        home = private_folder(tmp_path / "claude-home")
+        temp = private_folder(tmp_path / "claude-temp")
+        account = claude_route.Account.check(fake(tmp_path), home=home, temp=temp)
+        assert account.home == str(home.resolve()) and account.temp == str(temp.resolve())
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o700 for path in (home, temp))
+    finally:
+        os.umask(previous)
+
+
 def test_the_working_folders_go_under_the_accounts_own_temp_never_tmp(monkeypatch, tmp_path):
     """Python 3.11 lacks the name of macOS's per-user temp folder in ``os.confstr_names``; its number still works.
     Where no per-user folder is had, the route refuses rather than use the shared /tmp."""
     own = tmp_path / "own-temp"
-    own.mkdir()
+    private_folder(own)
 
     def confstr(name):
         if name == claude_route.DARWIN_USER_TEMP_DIR:
@@ -58,8 +76,8 @@ def test_the_working_folders_go_under_the_accounts_own_temp_never_tmp(monkeypatc
 def test_a_working_folder_that_fails_the_check_is_refused(tmp_path, monkeypatch, case):
     program = fake(tmp_path)
     home, temp = tmp_path / "claude-home", tmp_path / "claude-temp"
-    home.mkdir()
-    temp.mkdir(mode=0o700)
+    private_folder(home)
+    private_folder(temp)
     monkeypatch.setattr(claude_route.tempfile, "mkdtemp", lambda **_: pytest.fail("the folder was used"))
     words = {"writable_by_others": "writable by group or others", "another_owner": "not owned by this user",
              "the_shared_temp": "the shared temp folder", "missing": "does not exist"}[case]
@@ -87,10 +105,12 @@ def test_a_good_working_folder_passes_the_check(tmp_path, places):
 
 
 @pytest.fixture(autouse=True)
-def hermetic(request, monkeypatch):
+def hermetic(request, monkeypatch, tmp_path):
     """A test that reaches for the real home or the real temp folder fails (the live test excepted)."""
     if request.node.name.startswith("test_live"):
         return
+
+    private_folder(tmp_path, exist_ok=True)
 
     def refuse():
         raise AssertionError("a test reached for a real folder")
@@ -102,8 +122,8 @@ def hermetic(request, monkeypatch):
 @pytest.fixture
 def places(tmp_path):
     found = SimpleNamespace(home=tmp_path / "claude-home", temp=tmp_path / "claude-temp")
-    found.home.mkdir()
-    found.temp.mkdir()
+    private_folder(found.home)
+    private_folder(found.temp)
     return found
 
 
@@ -115,7 +135,7 @@ def login(program, places):
 def built(tmp_path_factory):
     """The continued conversation (no upper summary: N is left out), one case, stage 1 built."""
     base = tmp_path_factory.mktemp("route")
-    (base / "home").mkdir()
+    private_folder(base / "home")
     info = fixture.continued(base / "store.sqlite3", base / "home")
     case = {"turn": info["turns"]["turn"], "question": QUESTION, "expected": "row 1", "stale": "row 2", "holds": 1,
             "kind": "old fact"}
@@ -154,7 +174,7 @@ def server_spec(tmp_path, folder, arm, *, cap=reader.CAP, budget=prompt.ANSWERS,
         import hashlib
 
         spec.update(export=str(export), export_sha256=hashlib.sha256(Path(export).read_bytes()).hexdigest())
-    (tmp_path / "home").mkdir(exist_ok=True)
+    private_folder(tmp_path / "home", exist_ok=True)
     path = tmp_path / f"spec-{arm}.json"
     path.write_text(json.dumps(spec), encoding="utf-8")
     return path, log, moment
@@ -268,7 +288,7 @@ def test_the_server_reads_every_clock_at_T(tmp_path):
     from hermes_lcm.mcp_reader import StoreReader
 
     base = tmp_path / "spread"
-    (base / "home").mkdir(parents=True)
+    private_folder(base / "home", parents=True)
     with fixture.Clock() as clock_, ExitStack() as stack:
         w = fixture.Writer(base / "store.sqlite3", base / "home", clock_, stack)
         fillers = [w.say("s", "c", "user", f"Filler {i} about gardens and weather.") for i in range(10)]
@@ -303,9 +323,9 @@ def test_the_command_line_runs_the_route_with_its_guards(built, tmp_path):
     plan, rules = chain_plan(built)
     program = fake(tmp_path, rules, [{"steps": [{"reply": "right"}]}], **plan)
     home = tmp_path / "home"
-    home.mkdir()
-    (tmp_path / "claude-home").mkdir()
-    (tmp_path / "claude-temp").mkdir()
+    private_folder(home)
+    private_folder(tmp_path / "claude-home")
+    private_folder(tmp_path / "claude-temp")
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "HERMES_HOME": str(home), "LANG": "C.UTF-8"}
     done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "chain", "--built",
                            str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
@@ -415,8 +435,8 @@ def session_of(tmp_path, places, built, rules, *, arm="A", seconds=60.0, cap=rea
     route = route or claude_route.ClaudeReader(login(program, places), spacing=spacing)
     moment = prompt.Moment.from_folder(built.folder)
     tools = reader.Gate(arm, moment).definitions
-    (tmp_path / "private").mkdir(exist_ok=True)
-    (tmp_path / "home").mkdir(exist_ok=True)
+    private_folder(tmp_path / "private", exist_ok=True)
+    private_folder(tmp_path / "home", exist_ok=True)
     spec = {"root": str(REPO), "home": str(tmp_path / "home"), "counter": chain.counter(),
             "private": str(tmp_path / "private"), "folder": str(built.folder), "arm": arm, "cap": cap,
             "budget": budget, "definitions": tools, "export": None, "export_sha256": None}
@@ -766,7 +786,7 @@ def test_one_spacing_clock_for_reader_and_judge_and_the_judges_raw_files(built, 
                                                 spacing=2.0, judge_rules=[{"steps": [{"reply": "right"}]}])
     judge = claude_route.ClaudeJudge(route.account, spacing=2.0)
     judge.private = tmp_path / "judge-private"
-    judge.private.mkdir()
+    private_folder(judge.private)
     started = time.monotonic()
     assert judge.mark(item) == "right"
     assert time.monotonic() - started >= 1.9 and judge.last["seconds"] < 1.9  # the pause, outside the call's time
@@ -814,7 +834,7 @@ def test_the_limit_covers_the_writing_of_the_prompt(built, tmp_path, places, mon
     program = fake(tmp_path, [{"steps": [{"reply": "late"}]}], no_read=20)
     route = claude_route.ClaudeReader(login(program, places))
     big = prompt.Prompt({**shown_for(moment, "A", tools).sections, "tail": "generated words " * 30_000}, tools)
-    (tmp_path / "private").mkdir()
+    private_folder(tmp_path / "private")
     spec = {"root": str(REPO), "home": str(tmp_path), "counter": chain.counter(), "private": str(tmp_path / "private"),
             "folder": str(built.folder), "arm": "A", "cap": reader.CAP, "budget": prompt.ANSWERS,
             "definitions": tools, "export": None, "export_sha256": None}
@@ -832,7 +852,7 @@ def test_a_cancel_ends_one_session_only_and_the_pause_is_outside_the_limit(built
     route = claude_route.ClaudeReader(login(program, places), spacing=2.5)
     moment = prompt.Moment.from_folder(built.folder)
     tools = reader.Gate("A", moment).definitions
-    (tmp_path / "private").mkdir()
+    private_folder(tmp_path / "private")
     spec = {"root": str(REPO), "home": str(tmp_path), "counter": chain.counter(), "private": str(tmp_path / "private"),
             "folder": str(built.folder), "arm": "A", "cap": reader.CAP, "budget": prompt.ANSWERS,
             "definitions": tools, "export": None, "export_sha256": None}
@@ -901,7 +921,7 @@ def test_the_login_output_keeps_four_keys():
 
 def test_a_judges_mark_outside_the_list_is_a_failed_judging(built, tmp_path, places, monkeypatch):
     home = tmp_path / "home"
-    home.mkdir()
+    private_folder(home)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
     judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "nearly"}]}]), places))
@@ -913,7 +933,7 @@ def test_a_judges_mark_outside_the_list_is_a_failed_judging(built, tmp_path, pla
 
 def test_the_reading_shows_a_session_judges_tokens_with_a_scripted_reader(built, tmp_path, places, monkeypatch):
     home = tmp_path / "home"
-    home.mkdir()
+    private_folder(home)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
     judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "wrong"}]}]), places))
@@ -946,7 +966,7 @@ class Interrupting(claude_route.ClaudeJudge):
 
 def test_the_whole_chain_through_the_fake_command_line(built, tmp_path, places, monkeypatch):
     home = tmp_path / "home"
-    home.mkdir()
+    private_folder(home)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
     plan, rules = chain_plan(built)
@@ -1049,7 +1069,7 @@ def test_control_spanning_midnight_records_both_dates(built, tmp_path, places, m
     import time as wall
 
     home = tmp_path / "home"
-    home.mkdir()
+    private_folder(home)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
     program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-12-10"}]},
@@ -1324,7 +1344,7 @@ def test_relative_executable_is_resolved_for_every_launch(tmp_path, places):
 def test_account_is_shared_within_one_main_only(built, tmp_path, monkeypatch):
     accounts, seen = [], []
     home = tmp_path / "home"
-    home.mkdir()
+    private_folder(home)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
 
