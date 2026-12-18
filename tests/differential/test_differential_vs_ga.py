@@ -59,8 +59,8 @@ def test_v0315_host_view_regression(case, outputs):
 
 
 def test_previous_ga_pin():
-    assert PREVIOUS_GA == "v0.32.1"
-    assert BASELINES[PREVIOUS_GA] == "4508e0dd582a884f2eaea9a64434c7dc7b9a1c9c"
+    assert PREVIOUS_GA == "v0.33.0"
+    assert BASELINES[PREVIOUS_GA] == "d18b04269cb91cc24a801ee8bc420b46e32481f9"
     assert BASELINE_CONFIG[PREVIOUS_GA] == "bare"
 
 
