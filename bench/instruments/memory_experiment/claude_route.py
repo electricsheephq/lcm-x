@@ -63,13 +63,26 @@ def password_home():
     return pwd.getpwuid(os.getuid()).pw_dir
 
 
+DARWIN_USER_TEMP_DIR = 65537  # _CS_DARWIN_USER_TEMP_DIR of macOS <unistd.h>; Python 3.11 lacks the name, not the call
+
+
 def system_temp():
-    """The system's temp folder, not one a surrounding variable names (which may name the person or the project)."""
-    try:
-        found = os.confstr("CS_DARWIN_USER_TEMP_DIR")
-    except (ValueError, OSError, AttributeError):
-        found = None
-    return found if found and os.path.isdir(found) else "/tmp"
+    """The account's own temp folder on macOS (the per-user folder ``confstr`` names), never one a surrounding variable
+    names (which may name the person or the project) and never the shared ``/tmp``. Where there is none (Linux), the
+    route refuses: a folder under the run's own folder would put the run's path in every session's added text (R9.2);
+    ``--claude-temp`` names a folder instead."""
+    found = None
+    if sys.platform == "darwin":
+        for name in ("CS_DARWIN_USER_TEMP_DIR", DARWIN_USER_TEMP_DIR):
+            try:
+                found = os.confstr(name)
+            except (ValueError, OSError, TypeError):
+                continue
+            if found:
+                break
+    if not (found and os.path.isdir(found) and os.path.realpath(found) not in ("/tmp", "/private/tmp")):
+        raise RehearsalError("no per-user temp folder for claude-p's working folders; name one with --claude-temp")
+    return found
 
 
 def child_env(claude, tmp, home):

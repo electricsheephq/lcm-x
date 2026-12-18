@@ -40,7 +40,7 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "2b7c3b54380b891fd7d3b87bac4e8eac68e17d006cc33313ae81a4b8c69079b3"
+RULE_HASH = "bd30d7dbe5f733aef576263955a7c9f35c695dcf1667bdbb2a1506a431928cde"
 
 
 def _scripted_reader(path, args=None):
@@ -281,7 +281,8 @@ def main(argv=None):
     ask.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
     ask.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the account's "
                                            "home from the password database; never a surrounding HOME)")
-    ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the system's temp)")
+    ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own temp folder on "
+                                           "macOS; required elsewhere)")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")

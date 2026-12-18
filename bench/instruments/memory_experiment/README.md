@@ -269,7 +269,8 @@ wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every produc
 
 **The real route `claude-p`** (`claude_route.py`, `gate_server.py`; design R1 to R11). One `claude -p` session for
 each case and arm, with the model pinned as `claude-opus-5-5`, unsaved, in a new folder with a random name under the
-system's temp folder; the prompt goes in on standard input. The model gets no built-in tool and no tool server of
+account's own temp folder (on macOS the per-user folder, never the shared `/tmp`; elsewhere `--claude-temp` names
+one, or the route refuses); the prompt goes in on standard input. The model gets no built-in tool and no tool server of
 the user's configuration: only the gate, which the command line starts as a tool server over standard input and
 output (`gate_server.py`, server name `store` in every arm, so the model sees `mcp__store__<tool>`). The server is the
 same `Gate` as the scripted loop (`Gate.turn` decides every call in both); it clears its environment to PATH, HOME,

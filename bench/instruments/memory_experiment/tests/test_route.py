@@ -28,6 +28,32 @@ OS = f"{platform.system()} {platform.release()}"
 QUESTION = "Which row holds the beans?"
 
 
+REAL_SYSTEM_TEMP = claude_route.system_temp  # before the hermetic fixture replaces it
+
+
+def test_the_working_folders_go_under_the_accounts_own_temp_never_tmp(monkeypatch, tmp_path):
+    """Python 3.11 lacks the name of macOS's per-user temp folder in ``os.confstr_names``; its number still works.
+    Where no per-user folder is had, the route refuses rather than use the shared /tmp."""
+    own = tmp_path / "own-temp"
+    own.mkdir()
+
+    def confstr(name):
+        if name == claude_route.DARWIN_USER_TEMP_DIR:
+            return str(own)
+        raise ValueError("unrecognized configuration name")
+
+    monkeypatch.setattr(claude_route.sys, "platform", "darwin")
+    monkeypatch.setattr(claude_route.os, "confstr", confstr)
+    assert REAL_SYSTEM_TEMP() == str(own)
+    monkeypatch.setattr(claude_route.os, "confstr", lambda name: "/tmp")
+    with pytest.raises(RehearsalError, match="--claude-temp"):
+        REAL_SYSTEM_TEMP()
+    monkeypatch.setattr(claude_route.sys, "platform", "linux")
+    monkeypatch.setattr(claude_route.os, "confstr", confstr)
+    with pytest.raises(RehearsalError, match="--claude-temp"):
+        REAL_SYSTEM_TEMP()
+
+
 @pytest.fixture(autouse=True)
 def hermetic(request, monkeypatch):
     """A test that reaches for the real home or the real temp folder fails (the live test excepted)."""
