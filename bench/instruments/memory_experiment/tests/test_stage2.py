@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -1808,12 +1809,13 @@ def test_chain_docstring_names_interrupted_work():
 
 @pytest.mark.parametrize("phase", ["resume", "final", "export-start", "export-end"])
 @pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
-def test_fingerprint_read_failure_permanently_invalidates(ran, tmp_path, monkeypatch, phase, error):
+def test_fingerprint_read_failure_respects_run_boundary(ran, tmp_path, monkeypatch, phase, error):
     out = tmp_path / "run"
     def invoke():
         return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     if phase == "resume":
         invoke()
+    before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
     digest = check.digest
     export = prompt.export
     active = phase == "resume"
@@ -1847,10 +1849,65 @@ def test_fingerprint_read_failure_permanently_invalidates(ran, tmp_path, monkeyp
     with pytest.raises(RehearsalError, match="moment") as caught:
         invoke()
     assert fired and "synthetic private path" not in str(caught.value)
+    if phase == "resume":
+        assert {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+        monkeypatch.setattr(check, "digest", digest)
+        assert invoke()["complete"]
+        return
     assert chain.load(out / chain.PRIVATE / "invalid.json")
     monkeypatch.setattr(check, "digest", digest)
     with pytest.raises(RehearsalError, match="invalid"):
         invoke()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("mistake", ["wrong-build", "copy-times", "changed-moment"])
+def test_initial_moment_refusal_leaves_run_unchanged(ran, tmp_path, monkeypatch, stopped, mistake):
+    built, out = ran.base / "built", tmp_path / "run"
+    def invoke(source=built):
+        return chain.chain(source, ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    if stopped:
+        ask, calls = reader.ask, []
+        def interrupt(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 9:
+                raise KeyboardInterrupt
+            return ask(*args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "ask", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                invoke()
+    else:
+        invoke()
+    before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    source = built
+    if mistake != "changed-moment":
+        source = tmp_path / "other-built"
+        shutil.copytree(built, source)
+    moment = run.folder(source, ran.cases[0]["turn"])
+    if mistake == "copy-times":
+        payload = next((moment / asof.HOME / asof.PAYLOADS).iterdir())
+        saved = payload.stat()
+        os.utime(payload, ns=(saved.st_atime_ns, saved.st_mtime_ns + 1_000_000_000))
+        assert check.fingerprint(moment) != ran.before[ran.cases[0]["turn"]]
+    else:
+        path = moment / asof.MOMENT
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+    try:
+        with pytest.raises(RehearsalError, match="moment.*record"):
+            invoke(source)
+    finally:
+        if mistake == "changed-moment":
+            path.write_bytes(original)
+    assert {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+    def stable(value):
+        if isinstance(value, dict):
+            return {k: stable(v) for k, v in value.items() if k not in chain.TIMES}
+        if isinstance(value, list):
+            return [stable(v) for v in value]
+        return value
+    assert stable(invoke()) == stable(ran.record)
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])

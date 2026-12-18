@@ -258,7 +258,11 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     reader.check_room(answers)
     built, out = Path(built).resolve(), Path(out).resolve()
     cases, cases_sha = case_snapshot(cases_path)
-    stage1, hashes, built_sha = checked_moments(built, cases_sha)
+    try:
+        stage1, hashes, built_sha = checked_moments(built, cases_sha)
+    except MomentChanged as error:
+        # No saved state has matched yet: this refusal says nothing about the output run.
+        raise RehearsalError(str(error)) from None
     state = {"built": built_sha, "moment_hashes": {str(k): v for k, v in hashes.items()},
              "checkout_commit": checkout_commit(), "checkout_source": checkout_source(),
              "cases_sha256": cases_sha, "reader": route.name,
