@@ -1,0 +1,327 @@
+"""Stage 2's chain on the moments stage 1 built: prompt, reader, marks, sheet, public record (D4 to D8).
+
+Everything that holds text (prompts, replies, tool answers, the judge's input, the person's sheet, the keys, the
+exports, the run's state) is private: mode 600 under ``<out>/private``. The public record holds ids, marks, counts,
+tokens and times, checked against an allowlist. Each file is written whole or not at all (to a temporary name,
+then renamed). The results of a case are written once, in one file, when all its arms are settled; a run that
+stops is continued by running the same command again: a case with its file is kept, every other case is done
+again from the start. The run's state binds everything that can change an answer; any difference stops it."""
+
+import json
+import random
+import secrets
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+from pathlib import Path
+
+from bench.instruments.exact_rerun_rehearsal import read
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
+
+from . import clock, marks, prompt, reader
+from .asof import REASONS, refuse_output
+from .prompt import whole
+from .run import KINDS, RECORD, RECORD_NAME, case_snapshot, folder
+
+PUBLIC, PRIVATE, STATE, CASES, JUDGED = "run.json", "private", "state.json", "cases", "judged.json"
+SEED = 20261218  # the order of the arms within a case
+COUNT = ("requests", "request_bytes", *reader.USAGE, "tool_calls", "refused", "tool_bytes", "prompt_tokens")
+TIMES = ("seconds", "tool_seconds")
+NO_MARK = "the judge gave no valid mark"
+# The words that name each bound of the state when a continued run finds another value.
+BOUND = {"built": "stage 1 build", "cases_sha256": "case file", "reader": "reader route",
+         "reader_fingerprint": "reader route's script or model", "judge": "judge route",
+         "judge_fingerprint": "judge route's script or model", "counter": "token counter", "window": "window",
+         "answers": "room for tool answers", "reserve": "reserve", "cap": "cap on one tool answer",
+         "step_seconds": "time limit of a step"}
+RUN = {
+    "reader": reader.NAMES, "judge": marks.NAMES, "counter": ("exact", "estimate"), "window": int, "answers": int,
+    "reserve": int, "cap": int, "step_seconds": read.number, "seed": int, "cases_sha256": read.keyed_hash,
+    "complete": bool, "drawn_for_person": int,
+    "cases": [{"case": int, "kind": KINDS, "moment?": int, "reason?": REASONS + prompt.CASE_REASONS,
+               "summaries_left?": int, "tail_left?": int,
+               "arms": {f"{arm}?": {"mark?": marks.MARKS + marks.ACTION_MARKS + (marks.FAILED, marks.LIMIT, marks.ROOM),
+                                    "by?": ("code", "judge"),
+                                    "reason?": prompt.ARM_REASONS + (prompt.BROKEN, NO_MARK),
+                                    "outcome?": reader.OUTCOMES, **{f"{k}?": int for k in COUNT},
+                                    **{f"{k}?": read.number for k in TIMES}} for arm in prompt.ARMS}}],
+}
+
+
+def counter():
+    """The product's token counter, settled once for the run: exact only if its encoder is already loaded."""
+    from hermes_lcm import tokens
+
+    tokens._get_encoder()
+    if tokens._encoder_thread is not None:
+        tokens._encoder_thread.join(timeout=30)
+    return "exact" if tokens._encoder_ready and tokens._encoder is not None else "estimate"
+
+
+@contextmanager
+def fixed_counter():
+    """Pin every product counting path, including imported aliases, for the whole run."""
+    from functools import lru_cache, partial
+    from unittest.mock import patch
+
+    from hermes_lcm import tokens
+
+    kind = counter()
+    encoder = tokens._encoder if kind == "exact" else None
+    fixed = partial(tokens.count_tokens_with_encoder, encoder=encoder)
+    @lru_cache(maxsize=2048)
+    def cached(text, generation):
+        return fixed(text)
+
+    with patch.object(tokens, "_get_encoder", lambda: encoder), \
+            patch.object(tokens, "_count_tokens_core", fixed), \
+            patch.object(tokens, "_count_tokens_cached", cached):
+        yield kind
+
+
+def digest(path):
+    return sha256(Path(path).read_bytes()).hexdigest()
+
+
+def write(path, value):
+    with whole(path) as stream:
+        stream.write(json.dumps(value, sort_keys=True, ensure_ascii=False))
+
+
+def load(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def checked_moments(built, cases_sha):
+    """Stage 1's record, bound to this case file, each moment's folder checked against its hashes."""
+    from .check import fingerprint
+
+    record = read.load_public(built / RECORD_NAME, RECORD)
+    if record["cases_sha256"] != cases_sha:
+        raise RehearsalError("the cases are not those stage 1 built")
+    hashes = {}
+    for moment in record["moments"]:
+        expected = {k: v for k, v in moment["sha256"].items() if k != "record"}
+        if fingerprint(folder(built, moment["moment"])) != expected:
+            raise RehearsalError("a moment does not match its record")
+        hashes[moment["moment"]] = expected
+    return record, hashes
+
+
+def open_run(out, state):
+    """A new run folder with its private key, or the folder of the same run to continue; returns the key. A new
+    folder is built under a temporary name with its state and renamed, so that the folder and its state appear
+    together."""
+    private = out / PRIVATE
+    if out.exists():
+        held = load(private / STATE)
+        if not isinstance(held, dict) or "key" not in held:
+            raise RehearsalError("the folder holds no run to continue")
+        for bound, words in BOUND.items():
+            if held.get(bound) != state[bound]:
+                raise RehearsalError(f"the run was started with another {words}")
+        return held["key"]
+    refuse_output(out)
+    new = out.with_name(f".{out.name}.{secrets.token_hex(4)}.new")
+    new.mkdir(mode=0o700)
+    (new / PRIVATE).mkdir(mode=0o700)
+    (new / PRIVATE / CASES).mkdir(mode=0o700)
+    key = secrets.token_hex(16)  # the run's private key: the draw for the person's sheet
+    write(new / PRIVATE / STATE, {**state, "key": key})
+    new.rename(out)
+    return key
+
+
+def moment_records(moment, private, turn):
+    """The moment's export, kept when whole, else built again."""
+    path = private / f"export-{turn}.jsonl"
+    return prompt.load_export(prompt.kept_export(path) or prompt.export(moment, path))
+
+
+def settle(moment, turn, tools, store, records, i, case, *, window, answers, reserve, cap, step_seconds, route):
+    """Every arm of one case: its prompt, its run and its code mark. Returns the case's private result."""
+    result = {"row": {"moment": turn}, "arms": {}}
+    try:
+        with clock.at(moment.t_time):
+            found = prompt.evidence(moment, case, tools, window=window, answers=answers, reserve=reserve)
+    except prompt.Refused as refused:
+        result["row"]["reason"] = refused.reason
+        return result
+    except Exception:  # noqa: BLE001 - one case that cannot be built does not stop the run
+        result["row"]["reason"] = prompt.BROKEN
+        return result
+    result["row"].update(summaries_left=found.left["summaries"], tail_left=found.left["tail"])
+    order = list(prompt.ARMS)
+    random.Random(f"{SEED}/{i}").shuffle(order)
+    for arm in order:
+        gate = reader.Gate(arm, moment, store, records, cap=cap, budget=answers)
+        line = {"id": marks.blind_id("j"), "reply": None}
+        try:
+            with clock.at(moment.t_time):
+                shown = prompt.render(moment, found, arm, case, tools[arm])
+        except prompt.Refused as refused:
+            line["entry"] = {"reason": refused.reason}
+        except Exception:  # noqa: BLE001
+            line["entry"] = {"reason": prompt.BROKEN}
+        else:
+            outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds)
+            counts["prompt_tokens"] = shown.tokens()
+            line.update(reply=reply, prompt={"system": shown.system, "user": shown.user,
+                                             "tools": [t["name"] for t in shown.tools]},
+                        exchange=exchange, log=gate.log, entry={"outcome": outcome, **counts})
+            code = marks.by_code(case, outcome, reply)
+            if code is not None:
+                line["entry"].update(mark=code, by="code")
+        result["arms"][arm] = line
+    return result
+
+
+def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers=prompt.ANSWERS,
+          reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS):
+    """Run every case of every built moment on every arm, mark the replies and write the records."""
+    reader.check_seconds(step_seconds)
+    with fixed_counter() as kind:
+        return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
+                      cap=cap, step_seconds=step_seconds, kind=kind)
+
+
+def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, cap, step_seconds, kind):
+    from hermes_lcm.mcp_reader import StoreReader
+
+    from .check import fingerprint
+
+    if getattr(route, "name", None) not in reader.NAMES or not isinstance(route, reader.Route) or \
+            getattr(judge, "name", None) not in marks.NAMES or not isinstance(judge, marks.Judge):
+        raise RehearsalError("a run names its reader route and its judge route")
+    reader.check_cap(cap)
+    reader.check_room(answers)
+    built, out = Path(built).resolve(), Path(out).resolve()
+    cases, cases_sha = case_snapshot(cases_path)
+    stage1, hashes = checked_moments(built, cases_sha)
+    state = {"built": digest(built / RECORD_NAME), "cases_sha256": cases_sha, "reader": route.name,
+             "reader_fingerprint": route.fingerprint(), "judge": judge.name, "judge_fingerprint": judge.fingerprint(),
+             "counter": kind, "window": window, "answers": answers, "reserve": reserve, "cap": cap,
+             "step_seconds": step_seconds}
+    key = open_run(out, state)
+    private = out / PRIVATE
+    results = {i: load(private / CASES / f"case-{i}.json") for i in range(len(cases))}
+    results = {i: r for i, r in results.items() if isinstance(r, dict)}
+    tools_seen = load(private / "tools.json", {})
+    for turn in dict.fromkeys(case["turn"] for case in cases):  # a missing tools.json is built again
+        members = [i for i, entry in enumerate(stage1["cases"]) if entry["turn"] == turn and i not in results]
+        for i in [i for i in members if "reason" in stage1["cases"][i]]:
+            results[i] = {"row": {"reason": stage1["cases"][i]["reason"]}, "arms": {}}
+            write(private / CASES / f"case-{i}.json", results[i])
+        members = [i for i in members if i not in results]
+        if turn not in hashes or (not members and tools_seen):  # a moment stage 1 left out has no folder
+            continue
+        with ExitStack() as stack:
+            moment = prompt.Moment.from_folder(folder(built, turn))
+            with clock.at(moment.t_time):  # the moment's connections are opened at T
+                stack.enter_context(moment)
+            store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+            records = moment_records(moment, private, turn)
+            tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
+            tools_seen.update(tools)
+            if load(private / "tools.json") != tools_seen:  # written whole before it is used
+                write(private / "tools.json", tools_seen)
+            for i in members:
+                try:
+                    results[i] = settle(moment, turn, tools, store, records, i, cases[i], window=window,
+                                        answers=answers, reserve=reserve, cap=cap, step_seconds=step_seconds,
+                                        route=route)
+                except reader.Stuck as stuck:  # recorded; the case has no file, so continuing does it again
+                    write(private / "stopped.json", {"case": i, "cause": "a route did not end after its time limit"})
+                    raise RehearsalError(str(stuck)) from None
+                write(private / CASES / f"case-{i}.json", results[i])
+    judged = load(private / JUDGED, {})
+    ids = {(i, arm): line["id"] for i, r in results.items() for arm, line in r["arms"].items()}
+    pending = {(i, arm): line["reply"] or "" for i, r in results.items() for arm, line in r["arms"].items()
+               if "mark" not in line["entry"] and "reason" not in line["entry"] and line["id"] not in judged}
+    items = marks.judge_items(pending, cases, ids)
+    back = {line_id: list(k) for k, line_id in ids.items()}
+    # Written whole before the judge reads it, in the order of the random ids.
+    given_input = sorted([entry["item"] for entry in judged.values()] + items, key=lambda item: item["id"])
+    if not (private / "judge-input.jsonl").exists() or [json.loads(line) for line in (
+            private / "judge-input.jsonl").read_text(encoding="utf-8").splitlines()] != given_input:
+        with whole(private / "judge-input.jsonl") as stream:
+            marks.write_lines(stream, given_input)
+    key_back = {**{line_id: entry["case"] for line_id, entry in judged.items()},
+                **{item["id"]: back[item["id"]] for item in items}}
+    if load(private / "judge-key.json") != key_back:
+        write(private / "judge-key.json", key_back)
+    for item in items:
+        try:
+            given = judge.mark(dict(item))
+        except Exception:  # noqa: BLE001 - a judge failure leaves this reply unmarked, counted
+            given = None
+        judged[item["id"]] = {"case": back[item["id"]], "item": item,
+                              "mark": given if given in item["marks"] else None}
+    if items:  # the judge's marks, private
+        write(private / JUDGED, judged)
+    table = []
+    for i, case in enumerate(cases):
+        result = results.get(i, {"row": {}, "arms": {}})
+        row = {"case": i, "kind": case["kind"], **result["row"], "arms": {}}
+        for arm, line in result["arms"].items():
+            entry = dict(line["entry"])
+            if line["id"] in judged:
+                mark = judged[line["id"]]["mark"]
+                entry.update({"mark": mark, "by": "judge"} if mark else {"reason": NO_MARK})
+            row["arms"][arm] = entry
+        table.append(row)
+    complete = len(results) == len(cases)
+    drawn = 0
+    if complete:
+        sheet = private / "person-sheet.jsonl"
+        if not sheet.exists():
+            replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
+                       if line["entry"].get("outcome") == "reply"}  # only replies go onto the sheet
+            marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
+                      for i, row in enumerate(table) for arm, entry in row["arms"].items()}
+            rows, sheet_key = marks.sheet(replies, cases, marked, key)
+            write(private / "person-key.json", sheet_key)
+            with whole(sheet) as stream:
+                marks.write_lines(stream, rows)
+        drawn = len(sheet.read_text(encoding="utf-8").splitlines())
+    for turn, expected in hashes.items():  # the chain writes nothing into what stage 1 built
+        if fingerprint(folder(built, turn)) != expected or any(
+                (folder(built, turn) / prompt.STORE).with_name(prompt.STORE + s).exists()
+                for s in ("-wal", "-shm", "-journal")):
+            raise RehearsalError("a moment changed during the run")
+    record = {"reader": route.name, "judge": judge.name, "counter": kind, "window": window, "answers": answers,
+              "reserve": reserve, "cap": cap, "step_seconds": step_seconds, "seed": SEED, "cases_sha256": cases_sha,
+              "complete": complete, "drawn_for_person": drawn, "cases": table}
+    read.validate(record, RUN, PUBLIC)
+    text = json.dumps(record, sort_keys=True, indent=1) + "\n"
+    if not (out / PUBLIC).exists() or (out / PUBLIC).read_text(encoding="utf-8") != text:
+        with whole(out / PUBLIC) as stream:
+            stream.write(text)
+        (out / PUBLIC).chmod(0o644)  # the public record
+    return record
+
+
+def person(out, filled):
+    """The person's filled sheet against the machine's marks: (rows compared, rows that differ) by who marked."""
+    key = json.loads((Path(out) / PRIVATE / "person-key.json").read_text(encoding="utf-8"))
+    found = {}
+    with open(filled, encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                row = json.loads(line)
+                entry = key.get(row.get("id"))
+                if entry is None or row.get("person") not in row.get("marks", ()) or entry["mark"] is None \
+                        or entry["mark"] in (marks.FAILED, marks.LIMIT, marks.ROOM):
+                    continue
+                compared, differ = found.get(entry["by"], (0, 0))
+                found[entry["by"]] = (compared + 1, differ + (row["person"] != entry["mark"]))
+    return found
+
+
+def reading(out, filled=None):
+    from .reading import render
+
+    record = read.load_public(Path(out) / PUBLIC, RUN)
+    return render(record, person(out, filled) if filled else None)

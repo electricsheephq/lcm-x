@@ -1,8 +1,12 @@
-"""Stage 1 of the memory experiment: build one store as of each moment of a case file, then check them.
+"""The memory experiment: build one store as of each moment of a case file and check them (stage 1); on them,
+build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2).
 
     run.py survey --store STORE [--cases CASES]
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
     run.py verify --out OUT [--words WORDS]
+    run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
+                 [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
+    run.py read --out RUN [--person FILLED_SHEET]
 """
 
 import argparse
@@ -18,15 +22,16 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
-from .asof import LEFT, REASONS
+from .asof import LEFT, REASONS, sqlite_int
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
-        "stale?": str, "kind": KINDS}
+        "stale?": str, "kind": KINDS, "extra?": {"text": str, "written_at": read.number}}  # extra: arm X's text
 COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "absent_references", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
 RECORD = {
+    "cases_sha256": read.keyed_hash,  # binds the case file to the build; stage 2 refuses another
     "cases": [{"case": int, "turn": int, "moment?": int, "reason?": REASONS}],
     "moments": [{"moment": int, "cases": [int], "seconds": read.number, "left_out": LEFT_OUT, "sha256": SHA256,
                  **dict.fromkeys(COUNTS, int)}],
@@ -34,7 +39,27 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "db411017e6ee03a26cff5ca0fedc925a9f3280c06ef5b47ec416e0f7c5a042e1"
+RULE_HASH = "59e7dbfdcbf144c0e793f658fa612c5c92fffac955a9b0f0cf884177b0d63b40"
+
+
+def _scripted_reader(path):
+    from .reader import ScriptedReader
+
+    if path is None:
+        raise RehearsalError("the scripted reader needs its script")
+    return ScriptedReader(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _scripted_judge():
+    from .marks import ScriptedJudge
+
+    return ScriptedJudge()
+
+
+# The routes a run may name (reader.NAMES, marks.NAMES). No real route exists yet; a run names both, and there is
+# no default.
+READERS = {"scripted": _scripted_reader}
+JUDGES = {"scripted": _scripted_judge}
 
 
 def rule_hash(path):
@@ -49,19 +74,24 @@ def folder(out, turn):
 
 
 def read_cases(path):
+    return case_snapshot(path)[0]
+
+
+def case_snapshot(path):
+    """Parse and identify exactly one read of the case file."""
+    data = Path(path).read_bytes()
     cases = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                try:
-                    case = json.loads(line)
-                except ValueError:
-                    raise RehearsalError("cases: a line is not JSON") from None
-                read.validate(case, CASE, "cases")
-                cases.append(case)
+    for line in data.decode("utf-8").split("\n"):
+        if line.strip():
+            try:
+                case = json.loads(line)
+            except ValueError:
+                raise RehearsalError("cases: a line is not JSON") from None
+            read.validate(case, CASE, "cases")
+            cases.append(case)
     if not cases:
         raise RehearsalError("cases: the file holds no case")
-    return cases
+    return cases, sha256(data).hexdigest()
 
 
 def answer(conn, case, turn, decided):
@@ -70,7 +100,7 @@ def answer(conn, case, turn, decided):
     if case["kind"] == "no answer" and holds is None:
         return {}
     row = conn.execute("SELECT 1 FROM messages WHERE store_id = ?", (holds,)).fetchone() \
-        if type(holds) is int else None
+        if sqlite_int(holds) else None
     if row is None or holds >= turn:
         return {"reason": "the answer's message is not before the turn"}
     if holds in decided["dropped"]:  # the same rule as every message
@@ -84,7 +114,7 @@ def asof(store, payloads, cases_path, out):
     from .asof import Index, LeftOut, build, new_output, prepare, refuse_output
     from .check import fingerprint
 
-    cases = read_cases(cases_path)
+    cases, cases_sha = case_snapshot(cases_path)
     out = Path(out).resolve()
     refuse_output(out)
     payloads = Path(payloads).resolve()
@@ -112,7 +142,8 @@ def asof(store, payloads, cases_path, out):
             except LeftOut as left:
                 for i in members:
                     entries[i]["reason"] = left.reason
-        record = {"cases": entries, "moments": moments}
+        record = {"cases_sha256": cases_sha, "cases": entries,
+                  "moments": moments}
         read.validate(record, RECORD, RECORD_NAME)
         (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
     return record
@@ -169,7 +200,8 @@ def verify(out, words_path=None):
         for member in members:
             entry = cases.get(member)
             mismatch |= entry is None or "reason" in entry or entry.get("moment") != moment["moment"]
-    if mismatch:
+    named = {folder(out, turn).name for turn in moments}
+    if mismatch or {path.name for path in out.glob("moment-*")} != named:  # no folder the record does not name
         return "the record's cases do not match its moments\n", True
     words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
     lines, failed = [], False
@@ -179,7 +211,8 @@ def verify(out, words_path=None):
             problems = ["the record's counts do not match their hash"]
         else:
             problems = check(folder(out, moment["moment"]), words, expected=hashes,
-                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"})
+                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"},
+                             turn=moment["moment"])
         failed |= bool(problems)
         lines.append(f"moment {moment['moment']}: " + ("; ".join(sorted(set(problems))) or "ok"))
     left = sum("reason" in entry for entry in record["cases"])
@@ -201,6 +234,20 @@ def main(argv=None):
     check = commands.add_parser("verify")
     check.add_argument("--out", required=True, type=Path)
     check.add_argument("--words", type=Path, help="private file of marker words that must not appear")
+    ask = commands.add_parser("chain")
+    for name in ("built", "cases", "out"):
+        ask.add_argument(f"--{name}", required=True, type=Path)
+    ask.add_argument("--reader", required=True, choices=sorted(READERS), help="the reader route; no default")
+    ask.add_argument("--reader-script", type=Path, help="private file of the scripted reader's rules")
+    ask.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
+    ask.add_argument("--window", type=int, default=200_000)
+    ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
+    ask.add_argument("--reserve", type=int, default=20_000, help="tokens every arm sets aside for an arm's own text")
+    ask.add_argument("--cap", type=int, default=8_000, help="tokens of one tool answer")
+    ask.add_argument("--step-seconds", type=float, default=600.0, help="the time a route may take for one step")
+    reading = commands.add_parser("read")
+    reading.add_argument("--out", required=True, type=Path)
+    reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
     guard = None
     try:
@@ -214,6 +261,17 @@ def main(argv=None):
             load_cells()
             if args.command == "survey":
                 report, failed = json.dumps(survey(args.store, args.cases), sort_keys=True) + "\n", False
+            elif args.command == "chain":
+                from . import chain
+
+                record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script),
+                                     JUDGES[args.judge](), window=args.window, answers=args.answers,
+                                     reserve=args.reserve, cap=args.cap, step_seconds=args.step_seconds)
+                report, failed = f"{len(record['cases'])} cases run\n", False
+            elif args.command == "read":
+                from . import chain
+
+                report, failed = chain.reading(args.out, args.person), False
             elif args.command == "asof":
                 rule_hash(args.rule)
                 record = asof(args.store, args.payloads, args.cases, args.out)

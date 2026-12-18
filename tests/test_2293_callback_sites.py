@@ -16,6 +16,7 @@ ALLOWLIST = (
     ('bench/instruments/gate_kit/live_rows/run.py', 'trace_transactions.connect', 'set_trace_callback', 'instrument, not product: conn is the instrumented connection; the --trace-txn diagnostic'),
     ('bench/instruments/local_catchup/tests/test_1653.py', 'test_08_audit_reads_one_snapshot.concurrent', 'set_trace_callback', 'instrument, not product: c is the instrumented connection'),
     ('bench/instruments/local_catchup/tests/test_i2_fix1.py', 'test_cheap_counts_ignore_new_trace_and_foreign_identity.connect', 'set_trace_callback', 'instrument, not product: c is the instrumented connection'),
+    ('bench/instruments/memory_experiment/clock.py', 'clocks.frozen_connect', 'create_function', "instrument, not product: connection is the instrumented connection; the database's date functions read T"),
     ('bench/instruments/reliability/test_reply_held_fault.py', 'test_kill_exit_checks_rollback_order', 'set_trace_callback', 'instrument, not product: held.reservation is the instrumented connection'),
     ('bench/instruments/store_hint_replay/hint.py', 'count_readings', 'set_progress_handler', 'instrument, not product: clears the deadline handler on the private replay connection'),
     ('bench/instruments/store_hint_replay/hint.py', 'count_readings', 'set_progress_handler', 'instrument, not product: enforces each reading deadline on the private replay connection'),

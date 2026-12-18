@@ -20,8 +20,7 @@ REPO = Path(__file__).resolve().parents[3]
 CLOCK = "a clock was set back after T"
 REASONS = ("turn not found", "the turn is not a person's message", "the turn has no store time",
            "the answer's message is not before the turn", "the answer's place and time disagree",
-           "a summary or saved result shares the turn's time", "saved result missing", "unknown table with rows",
-           CLOCK)
+           "a summary or saved result shares the turn's time", "saved result missing", CLOCK)
 STEP = 5.0  # seconds a row after the turn may be dated before T (two writers) before the moment is left out
 # Every row left out of a built moment is counted under one of these fixed reasons, by kind.
 AFTER, DISAGREE, SOURCE, SESSION = "after T", "place and time disagree", "a source is missing", \
@@ -127,6 +126,8 @@ class Index:
         self.tables = set(tables)
         self.unknown = [name for name in tables if name not in KNOWN and not name.startswith("sqlite_")
                         and conn.execute(f"SELECT 1 FROM {quote(name)} LIMIT 1").fetchone()]
+        if self.unknown:
+            raise AsofError("a table the builder does not know holds rows")
         self.links = {}
         for key, value in conn.execute("SELECT key, value FROM metadata WHERE substr(key, 1, ?) = ?",
                                        (len(ROTATION), ROTATION)):
@@ -306,7 +307,14 @@ class Index:
         return self.written[ref]
 
 
+def sqlite_int(value):
+    """An id SQLite can hold (64 bits); a case's turn or answer beyond it names no row."""
+    return type(value) is int and -(1 << 63) <= value < (1 << 63)
+
+
 def turn_row(conn, turn):
+    if not sqlite_int(turn):
+        raise LeftOut("turn not found")
     row = conn.execute("SELECT role, session_id, conversation_id, ingested_at FROM messages WHERE store_id = ?",
                        (turn,)).fetchone()
     if row is None:
@@ -373,8 +381,6 @@ def link_kept(child, parent, sessions):
 def plan(index, turn, session, conversation, t_time):
     """Decide every kept summary, its owner at T, every saved result and every link, before writing, and count
     every row left out under the reason that caused it."""
-    if index.unknown:
-        raise LeftOut("unknown table with rows")
     if index.clock_back(turn, t_time):
         raise LeftOut(CLOCK)
     left = {kind: dict.fromkeys(reasons, 0) for kind, reasons in LEFT.items()}
@@ -419,7 +425,9 @@ def plan(index, turn, session, conversation, t_time):
     for ref, kept in candidates(index, turn, t_time).items():
         named.add(ref)
         written = index.written_at(ref)
-        if written == t_time:
+        # A tie with T matters only for a file that a row of the case's own conversation names; any other is not
+        # copied (it was not written before T) and counted.
+        if written == t_time and any(in_case(s, c) for _, s, c, _, _ in kept):
             raise LeftOut("a summary or saved result shares the turn's time")
         if file_kept(written, t_time) and attached_when_stored(written, kept):
             copy.append(ref)

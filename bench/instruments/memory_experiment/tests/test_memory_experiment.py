@@ -669,8 +669,7 @@ def test_every_reason(main, tmp_path):
     for name, sql, args, reason in (
             ("time", "UPDATE messages SET ingested_at = NULL WHERE store_id = ?", (turn,), "the turn has no store time"),
             ("tie", "UPDATE summary_nodes SET created_at = ? WHERE node_id = ?", (main.t_time, main.nodes["l0c"]),
-             "a summary or saved result shares the turn's time"),
-            ("table", "CREATE TABLE mystery AS SELECT 1 AS x", (), "unknown table with rows")):
+             "a summary or saved result shares the turn's time")):
         db = altered_copy(main.b, tmp_path / name, sql, args)
         record = run.asof(db, main.b_payloads, write_cases(tmp_path / name / "cases.jsonl", [{"turn": turn}]),
                           tmp_path / name / "out")
@@ -678,7 +677,68 @@ def test_every_reason(main, tmp_path):
     db, payloads, turn, _ = gc_store(tmp_path / "gc", "case")
     record = run.asof(db, payloads, write_cases(tmp_path / "gc" / "cases.jsonl", [{"turn": turn}]), tmp_path / "gc" / "out")
     assert [entry.get("reason") for entry in record["cases"]] == ["saved result missing"]
-    assert len(asof.REASONS) == 9  # the others: the lower-slot, missing-result and clock tests
+    assert len(asof.REASONS) == 8  # the others: the lower-slot, missing-result and clock tests
+
+
+def test_an_unknown_table_with_rows_stops_the_run(main, tmp_path):
+    """Follow-up 1: the rule says the run stops; it is a run error, not every moment left out with exit 0."""
+    db = altered_copy(main.b, tmp_path / "table", "CREATE TABLE mystery AS SELECT 1 AS x")
+    cases = write_cases(tmp_path / "table" / "cases.jsonl", [{"turn": main.turn}])
+    with pytest.raises(asof.AsofError, match="does not know holds rows"):
+        run.asof(db, main.b_payloads, cases, tmp_path / "table" / "out")
+    assert not (tmp_path / "table" / "out").exists()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "HOME": str(home), "HERMES_HOME": str(home)}
+    done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "asof", "--store",
+                           str(db), "--payloads", str(main.b_payloads), "--cases", str(cases), "--out",
+                           str(tmp_path / "cli"), "--rule", str(Path(run.__file__).with_name("RULE.md"))],
+                          cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode != 0 and not (tmp_path / "cli").exists()
+
+
+def test_a_tie_with_T_only_counts_for_a_file_of_the_cases_own_conversation(tmp_path):
+    """Follow-up 2: a saved result that only another conversation names, written exactly at T, is not copied and
+    counted; it does not take the moment down. One of the case's own conversation still does."""
+    for collected, built in (("other", True), ("case", False)):
+        db, payloads, turn, _ = gc_store(tmp_path / collected, collected)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            t_time = asof.turn_time(asof.Index(conn, payloads), turn, asof.turn_row(conn, turn)[2])
+        for path in payloads.glob("*.json"):
+            data = json.loads(path.read_text())
+            path.write_text(json.dumps({**data, "created_at": t_time}))
+        if built:
+            counts = asof.build(db, payloads, turn, tmp_path / collected / "out")
+            assert (counts["payloads"], counts["left_out"]["saved_results"][asof.MISSING]) == (0, 1)
+        else:
+            with pytest.raises(asof.LeftOut, match="shares the turn's time"):
+                asof.build(db, payloads, turn, tmp_path / collected / "out")
+
+
+def test_a_turn_or_answer_beyond_64_bits_leaves_its_case_out(main, tmp_path):
+    """Follow-up 4: a case whose turn or answer SQLite cannot hold is left out by itself; the batch goes on."""
+    huge = 1 << 70
+    cases = [{"turn": huge}, {"turn": main.turn, "kind": "old fact", "holds": huge}, {"turn": main.turn}]
+    record = run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", cases), tmp_path / "out")
+    assert [entry.get("reason") for entry in record["cases"]] == [
+        "turn not found", "the answer's message is not before the turn", None]
+
+
+def test_verify_compares_the_folders_and_each_turn_with_the_record(main, tmp_path):
+    """Follow-ups 5 and 6: a moment folder the record does not name fails verify, and so does a folder whose own
+    turn is not its entry's."""
+    out = tmp_path / "out"
+    run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}]), out)
+    assert run.verify(out)[1] is False
+    shutil.copytree(run.folder(out, main.turn), run.folder(out, main.turn + 1000))
+    assert run.verify(out) == ("the record's cases do not match its moments\n", True)
+    shutil.move(run.folder(out, main.turn + 1000), tmp_path / "away")
+    moment = run.folder(out, main.turn) / asof.MOMENT
+    data = json.loads(moment.read_text())
+    assert check.verify(run.folder(out, main.turn), turn=main.turn) == []
+    moment.chmod(0o600)
+    moment.write_text(json.dumps({**data, "turn": main.turn - 1}))
+    assert check.verify(run.folder(out, main.turn), turn=main.turn) == ["the moment's turn is not its entry's"]
 
 
 def test_newer_schema_refused(main, tmp_path):
@@ -836,8 +896,9 @@ def test_verify_requires_every_checked_moment_to_be_named_by_its_cases(main, tmp
 
 def test_verify_accepts_empty_record_only_when_every_case_is_left_out(tmp_path):
     path = tmp_path / run.RECORD_NAME
-    record = {"cases": [{"case": 0, "turn": 10, "reason": "turn not found"},
-                        {"case": 1, "turn": 20, "reason": "saved result missing"}], "moments": []}
+    record = {"cases_sha256": "0" * 64, "cases": [{"case": 0, "turn": 10, "reason": "turn not found"},
+                                                {"case": 1, "turn": 20, "reason": "saved result missing"}],
+              "moments": []}
     path.write_text(json.dumps(record))
     assert run.verify(tmp_path) == ("0 moments checked, 2 cases left out\n", False)
     del record["cases"][1]["reason"]
@@ -1084,11 +1145,14 @@ def test_readme_commands_are_executable(main, tmp_path):
            "HOME": str(tmp_path / "home"), "HERMES_HOME": str(tmp_path / "home")}
     env.pop("PRIVATE_WORDS_FILE", None)
     (tmp_path / "home").mkdir()
+    ran = []
     for line in commands.splitlines():
         if "-m bench.instruments.memory_experiment.run" in line:
             line = line.replace("python -B", shlex.quote(sys.executable) + " -B")
             done = subprocess.run(["/bin/bash", "-c", line], cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
             assert done.returncode == 0, done.stderr
+            ran.append(line.split("-m bench.instruments.memory_experiment.run", 1)[1].split()[0])
+    assert sorted(ran) == ["asof", "survey", "verify"]  # each example ran once; a misspelled one is not skipped
 
 
 def test_repaired_publication_comparison_detects_change(main, monkeypatch):
@@ -1128,3 +1192,15 @@ def test_undated_links_and_relations_are_excluded(main, tmp_path):
                      "VALUES (3, 'reply_to', 1, 0, NULL)")
     problems = check.verify(tmp_path / "out")
     assert {"a link made at T or later", "a relation made at T or later", "a binding made at T or later"} <= set(problems)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_unknown_rows_stop_before_an_invalid_turn(main, tmp_path, batch):
+    db = altered_copy(main.b, tmp_path / "unknown", "CREATE TABLE mystery AS SELECT 1 AS x")
+    with pytest.raises(asof.AsofError, match="does not know holds rows"):
+        if batch:
+            cases = write_cases(tmp_path / "cases.jsonl", [{"turn": 999999}])
+            run.asof(db, main.b_payloads, cases, tmp_path / "out")
+        else:
+            asof.build(db, main.b_payloads, 999999, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

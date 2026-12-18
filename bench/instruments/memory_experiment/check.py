@@ -89,10 +89,11 @@ def kept_counts(folder):
                 "bytes": (folder / STORE).stat().st_size}
 
 
-def verify(folder, words=(), expected=None, counts=None):
+def verify(folder, words=(), expected=None, counts=None, turn=None):
     """Return the problems found in one moment's folder (empty when it passes). With ``expected`` (the public
     record's hashes), a folder that does not match is refused before anything else is read; with ``counts`` (the
-    record's), the counts the store shows by itself must equal them."""
+    record's), the counts the store shows by itself must equal them; with ``turn`` (the entry's), the folder's own
+    turn must be the same."""
     from hermes_lcm.readonly_store import open_readonly_connection
 
     folder = Path(folder)
@@ -101,6 +102,8 @@ def verify(folder, words=(), expected=None, counts=None):
     if counts is not None and any(counts[key] != value for key, value in kept_counts(folder).items()):
         return ["a count in the record does not match the store"]
     moment = json.loads((folder / MOMENT).read_text(encoding="utf-8"))
+    if turn is not None and moment.get("turn") != turn:  # the public entry's turn against the folder's own
+        return ["the moment's turn is not its entry's"]
     imported_messages = dict(moment.get("imported_messages", []))
     imported_summaries = dict(moment.get("imported_summaries", []))
 
