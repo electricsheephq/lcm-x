@@ -40,7 +40,7 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "a50b8bfaf35563c0e272ca50b57c22c3333a6b383961eda2e23ea5167fd68196"
+RULE_HASH = "9afd53b880ecf658ef5286f8136633b6a1709de46cefb8f6c213cb0ee5edc7a3"
 
 
 def _scripted_reader(path, args=None):
