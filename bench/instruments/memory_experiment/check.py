@@ -1,33 +1,54 @@
-"""Check a built store again: nothing from T or later, indexes whole, product read-only open, marker words."""
+"""Check a built store again: nothing from T or later, word indexes match their rows, product read-only open,
+marker words. Every message is a fixed string; nothing taken from the store is ever printed."""
 
 import json
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from .asof import FTS, HOME, MOMENT, PAYLOADS, REF, STORE, AsofError, open_check, quote
+from .asof import HOME, MOMENT, PAYLOADS, REF, STORE, AsofError, attached_when_stored, check_indexes, open_check, \
+    quote, stamp
 
+PRESENT = "(EXISTS (SELECT 1 FROM messages m WHERE m.session_id = {0}) OR {0} = :session)"
+PARENT = "(CASE WHEN json_valid(k.value) THEN json_extract(k.value, '$') END)"
+KEPT = "EXISTS (SELECT 1 FROM messages m WHERE m.store_id = {})"
 LATER = (
-    ("a message from the turn or later", "SELECT 1 FROM messages WHERE store_id >= :turn"),
-    ("a summary created at T or later", "SELECT 1 FROM summary_nodes WHERE created_at IS NULL OR created_at >= :t"),
+    ("a message from T or later", "SELECT 1 FROM messages WHERE store_id >= :turn OR ingested_at IS NULL "
+     "OR ingested_at > :t"),
+    ("a summary created at T or later", "SELECT 1 FROM summary_nodes WHERE created_at IS NULL OR created_at >= :cut"),
     ("a summary whose source is not kept",
      "SELECT 1 FROM summary_nodes n, json_each(n.source_ids) j WHERE NOT EXISTS ("
      "SELECT 1 FROM messages m WHERE n.source_type = 'messages' AND m.store_id = j.value) AND NOT EXISTS ("
      "SELECT 1 FROM summary_nodes c WHERE n.source_type = 'nodes' AND c.node_id = j.value)"),
-    ("a summary in a session with no message before T", "SELECT 1 FROM summary_nodes n WHERE NOT EXISTS ("
-     "SELECT 1 FROM messages m WHERE m.session_id = n.session_id)"),
-    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at >= :t"),
-    ("a link to a session with no message before T", "SELECT 1 FROM session_lineage s WHERE NOT EXISTS ("
-     "SELECT 1 FROM messages m WHERE m.session_id = s.child_session_id) OR NOT EXISTS ("
-     "SELECT 1 FROM messages m WHERE m.session_id = s.parent_session_id)"),
-    ("a rotation link to a session with no message before T", "SELECT 1 FROM metadata k WHERE "
-     "substr(k.key, 1, 29) = 'rotation_predecessor_session:' AND (NOT EXISTS (SELECT 1 FROM messages m "
-     "WHERE m.session_id = substr(k.key, 30)) OR NOT EXISTS (SELECT 1 FROM messages m "
-     "WHERE m.session_id = CASE WHEN json_valid(k.value) THEN json_extract(k.value, '$') END))"),
-    ("a relation made at T or later", "SELECT 1 FROM message_relations WHERE created_at >= :t "
-     "OR store_id >= :turn OR related_store_id >= :turn"),
-    ("a binding made at T or later", "SELECT 1 FROM host_uid_bindings WHERE created_at >= :t OR store_id >= :turn"),
-    ("a copy marker made at T or later", "SELECT 1 FROM lcm_message_copy WHERE marked_at >= :t OR store_id >= :turn"),
+    ("a summary in a session with no message before T",
+     f"SELECT 1 FROM summary_nodes n WHERE NOT {PRESENT.format('n.session_id')}"),
+    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at >= :cut"),
+    ("a link to a session with no message before T", "SELECT 1 FROM session_lineage s WHERE NOT "
+     f"{PRESENT.format('s.child_session_id')} OR NOT {PRESENT.format('s.parent_session_id')}"),
+    ("a rotation link to a session with no message before T",
+     "SELECT 1 FROM metadata k WHERE substr(k.key, 1, 29) = 'rotation_predecessor_session:' AND (NOT "
+     f"{PRESENT.format('substr(k.key, 30)')} OR NOT {PRESENT.format(PARENT)})"),
+    ("a relation made at T or later", f"SELECT 1 FROM message_relations s WHERE s.created_at >= :cut OR NOT "
+     f"{KEPT.format('s.store_id')} OR (s.related_store_id IS NOT NULL AND NOT {KEPT.format('s.related_store_id')})"),
+    ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at >= :cut OR NOT "
+     f"{KEPT.format('s.store_id')}"),
+    ("a copy marker made at T or later", f"SELECT 1 FROM lcm_message_copy s WHERE s.marked_at >= :cut OR NOT "
+     f"{KEPT.format('s.store_id')} OR (s.copy_of IS NOT NULL AND NOT {KEPT.format('s.copy_of')})"),
 )
+
+
+def indexes_match(db):
+    """The word indexes' content check (FTS5 integrity-check, rank 1) inside a transaction that is never
+    committed, so a stored artifact is checked as it is now and left unchanged."""
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("BEGIN")
+        try:
+            check_indexes(conn)
+            return True
+        except AsofError:
+            return False
+        finally:
+            conn.execute("ROLLBACK")
 
 
 def verify(folder, words=()):
@@ -42,32 +63,34 @@ def verify(folder, words=()):
         open_check(db, folder / HOME)
     except AsofError as error:
         problems.append(str(error))
+    if not indexes_match(db):
+        problems.append("a word index does not match its rows")
+    namings = {}
     with closing(open_readonly_connection(db)) as conn:
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        arguments = {"turn": moment["turn"], "t": moment["t_time"]}
+        cut = moment.get("cut", moment["t_time"])  # summaries, files and links: T moved back by a later clock step
+        arguments = {"turn": moment["turn"], "t": moment["t_time"], "cut": cut, "session": moment["session"]}
         for problem, sql in LATER:
             table = sql.split(" FROM ", 1)[1].split()[0]
             if table in tables and conn.execute(sql, arguments).fetchone():
                 problems.append(problem)
-        for name, content in FTS.items():
-            key = "store_id" if content == "messages" else "node_id"
-            if conn.execute(f"SELECT count(*) FROM {name}_docsize").fetchone() != \
-                    conn.execute(f"SELECT count(*) FROM {content}").fetchone() or conn.execute(
-                        f"SELECT 1 FROM {name}_docsize d WHERE NOT EXISTS "
-                        f"(SELECT 1 FROM {content} c WHERE c.{key} = d.id) LIMIT 1").fetchone():
-                problems.append(f"index {name} is not whole")
-        named = {ref for (text,) in conn.execute(
-            "SELECT content FROM messages WHERE instr(content, 'ref=') > 0 UNION ALL "
-            "SELECT tool_calls FROM messages WHERE instr(tool_calls, 'ref=') > 0")
-            for ref in (REF.findall(text) if isinstance(text, str) else ())}
-    for path in sorted(payloads.iterdir()):
+        for store_id, written, *texts in conn.execute(
+                "SELECT store_id, ingested_at, content, tool_calls FROM messages "
+                "WHERE instr(content, 'ref=') > 0 OR instr(tool_calls, 'ref=') > 0"):
+            for text in texts:
+                for opener, ref in REF.findall(text) if isinstance(text, str) else ():
+                    namings.setdefault(ref, []).append((store_id, None, None, stamp(written),
+                                                        opener.startswith("GC'd")))
+    for path in sorted(payloads.iterdir()) if payloads.is_dir() else ():
         try:
             written = json.loads(path.read_bytes()).get("created_at")
         except (OSError, ValueError, AttributeError):
             written = None
-        if type(written) not in (int, float) or written >= moment["t_time"]:
+        if type(written) not in (int, float) or written >= cut:
             problems.append("a saved result written at T or later")
-        if path.name not in named:
+        elif path.name in namings and not attached_when_stored(written, namings[path.name]):
+            problems.append("a saved result attached after its row was stored")
+        if path.name not in namings:
             problems.append("a saved result no kept message names")
     return problems + marker_hits(db, payloads, words)
 
@@ -86,11 +109,11 @@ def contains(path, words, size=1 << 24):
 
 def marker_hits(db, payloads, words):
     """Where each word appears in a store (any column of any table, the word indexes, the file's bytes) and in
-    its folder of saved results. Words are reported by their position in ``words``, never spelled out."""
+    its folder of saved results. A word is reported by its position in ``words``, a place by a fixed name."""
     from hermes_lcm.readonly_store import open_readonly_connection
 
     db, payloads = Path(db), Path(payloads)
-    hits, words = [], list(words)
+    hits, words = set(), list(words)
     with closing(open_readonly_connection(db)) as conn:
         tables = [name for (name,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'")]
@@ -100,11 +123,11 @@ def marker_hits(db, payloads, words):
             flags = conn.execute("SELECT " + ", ".join(f"MAX(instr(lower({text}), lower(?{i + 1})) > 0)"
                                                        for i in range(len(words))) + f" FROM {quote(table)}",
                                  words).fetchone()
-            hits += [(i, f"table {table}") for i, flag in enumerate(flags) if flag]
+            hits |= {(i, "a table") for i, flag in enumerate(flags) if flag}
         for i, word in enumerate(words):
-            hits += [(i, f"index {name}") for name in FTS if conn.execute(
-                f"SELECT 1 FROM {name} WHERE {name} MATCH ? LIMIT 1", ('"' + word + '"',)).fetchone()]
-    hits += [(i, "store bytes") for i in contains(db, words)]
-    files = set().union(*(contains(path, words) for path in sorted(payloads.iterdir())))
-    hits += [(i, "saved results") for i in files]
+            hits |= {(i, "a word index") for name in ("messages_fts", "messages_fts_stem", "nodes_fts") if
+                     conn.execute(f"SELECT 1 FROM {name} WHERE {name} MATCH ? LIMIT 1", ('"' + word + '"',)).fetchone()}
+    hits |= {(i, "the store's bytes") for i in contains(db, words)}
+    files = sorted(payloads.iterdir()) if payloads.is_dir() else []
+    hits |= {(i, "the saved results") for path in files for i in contains(path, words)}
     return [f"marker {i} in {place}" for i, place in sorted(hits)]

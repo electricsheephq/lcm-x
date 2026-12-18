@@ -7,37 +7,71 @@ no network, no product code change; every later stage opens these stores with th
 
 ## What it does
 
-- **Messages:** every message stored before the turn, in store order, with its old id. The turn itself is not
-  stored; the question lives in the private case file and is added once, in stage 2.
-- **Summaries:** every summary created before T whose sources, down to the messages, were all stored (or
-  created) before T. A summary of the case's conversation belongs to the case's session; any other stays in its
-  session if that session had messages before T, else goes where its newest source is.
+- **The time of T** is the store time of the turn. Summaries, saved results and links are read against an
+  earlier time when a message placed after the turn has an earlier store time (a clock set back after T); this
+  addition to D2 catches summaries written after the step over early messages, which D2's own rules let in.
+- **Messages:** every message whose place in the store is before the turn AND whose store time is not after the
+  turn's, in store order, with its old id. The turn itself is not stored; the question lives in the private case file and is
+  added once, in stage 2.
+- **Summaries:** every summary created before T, with no lower-numbered summary created at or after T, whose
+  sources, down to the messages, are kept. A summary stays with its session unless a handover moved it: from the
+  session that owns it today, the rotation links are followed back to the first session that had messages before T
+  (the case's own session counts, even at its first message). Only when no such session is found does the session
+  of its newest source decide, the case's session winning a tie in the case's conversation.
 - **Links:** a rotation link (no time) is kept when both sessions had messages before T; `session_lineage`,
-  `message_relations`, `host_uid_bindings` and `lcm_message_copy` rows also need a recorded time before T.
-- **Saved results:** a new folder with only the files that kept messages name and whose recorded time of writing
-  is before T. A missing one named in the case's conversation leaves the moment out; elsewhere it is counted.
+  `message_relations`, `host_uid_bindings` and `lcm_message_copy` rows also need both ends kept and a recorded time
+  before T.
+- **Saved results:** a new folder with only the files that kept messages name, written before T, and present when
+  the naming row was stored. A file that a transcript collection attached to a row never counts: the collection
+  is always a later update of that row, whatever the times say. A missing one leaves out every case of the moment when the case's conversation names it, and any case
+  whose answer names it, wherever the file belongs.
+- **Place and time disagree:** rows left out because their place and their time do not agree are counted, per
+  moment, in `record.json` under `rows_left_out` → `place and time disagree`; a case whose answer is one of them
+  is left out.
 - **Left empty:** lifecycle state, ledgers, rollups, vectors, notes and assertions, query views, trajectories,
   every other metadata key. A table the builder does not know that holds rows stops the run.
 - **Indexes** are filled by the product's own triggers, checked with the full-text `integrity-check` (rank 1),
   and the store is closed in rollback-journal mode and opened once with `probe_capabilities`.
 
 Each case left out gets one fixed reason (`asof.REASONS`). `record.json` is public: ids, counts and reasons only,
-checked against an allowlist. Everything else in the output folder is private (mode 600/700).
+checked against an allowlist. Everything else in the output folder is private (mode 600/700). The output folder
+may not lie inside a live profile or inside this repository.
 
 ## What a store cannot show (today's state, limited to what existed before T)
 
-- A summary repaired after T keeps today's wording and producer (`summary_node_provenance`); sources are equal.
-- Who owned a summary at T: taken from its sources, as above. A store with empty conversation ids falls back to
-  the case's session and its rotation predecessors.
+- A summary repaired after T keeps today's wording, size and producer (`summary_node_provenance`).
+- Who owned a summary at T, where no rotation link records the handover (a carry-over without a link): the
+  session of its newest source.
 - When a rotation link was made: kept if both sessions had messages before T.
-- A message changed after T (a transcript collection, a host time, sender or source filled in later, a move to
-  another session or conversation) keeps today's row; a collection that wrote its file after T makes it missing.
+- A message changed after T (a host time, sender or source filled in later, a move to another session or
+  conversation) keeps today's row; a transcript collection after T makes its file missing.
 - A row deleted after T (a session purge or reset) is gone; summaries over it cannot be shown and are left out.
-- Store order is taken as time order: a message stored before the turn with a later clock (a clock step, two
-  writers) is kept, and summaries are compared on the turn's own store time.
+- A clock set back after T is seen only through messages placed after the turn: a summary written after the
+  step but before the next stored message, and dated before T, is kept. One later-placed message with an older
+  time moves T back for every earlier moment too, so those moments keep fewer summaries and files.
+- Store order is taken as the order of writing: the product only ever adds rows with higher ids.
 - A saved result's owner session and metadata merged into it after T are today's; files found only by call id
   (no message names them) are not copied.
 - The new store's own keys (`schema_version`, `fts_stem_state`, `fts_integrity_checked_at:*`) carry build time.
+
+## Clocks on the reading path (stage 2 sets each to T or switches it off; stage 1 only lists them)
+
+Found by running the reader's five tools under a traced `time.time` and by searching the modules they load
+for `time.time`, `time_ns`, `datetime.now`, `utcnow`, `strftime('%s','now')`, `unixepoch(`, `CURRENT_TIMESTAMP`
+and `datetime('now')`; `time_ns` used only to name new files is left out:
+- Python wall clock in ranking: `store.py:390`, `store.py:407`, `store.py:419` (message hybrid and FTS sort keys),
+  `dag.py:94`, `dag.py:110`, `dag.py:123` (summary sort keys), `tools.py:158` (combined sort key),
+  `tools.py:4983` and `tools.py:5794` (`lcm_recall`).
+- The database's own clock, `strftime('%s','now')`, in hybrid ranking SQL: `store.py:367`, `store.py:3783`,
+  `dag.py:79`. Freezing Python's clock does not change these.
+- Calendar "now" for relative dates and day windows: `rollup_periods.py:367`, `recent.py:480` (`lcm_recent`),
+  `summary_stamps.py:203` (dated summary lines in the prompt), `inspect_tools.py:349` (stale-rollup age).
+- Saved-result lookup by call id: `externalize.py:1436` (`time_ns`, which decides whether a file has settled).
+- Not on the five tools' path, listed for stage 2 to judge: `tools.py:6266` and `tools.py:6286` (embedding
+  health, read by the doctor command), `adaptive_retrieval.py:771` (how long an adaptive retrieval state lives,
+  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:619`
+  (retention scan). Stamps that only write a new row's time are left out.
+- Deadlines use `time.monotonic` (for example `tools.py:496`); they bound work, not what counts as now.
 
 ## What the copy needs
 
@@ -68,12 +102,20 @@ product's read-only open, and optionally that none of the given words appears an
 
 Each moment costs about one copy of the store up to T, word indexes included. A generated store of 300,000
 messages (103 MiB, 3,298 summaries, 100 saved results) with 20 evenly spread moments, on an M4 Pro: `asof` took
-24 s in all (0.1 to 2.2 s a moment, 180 MiB memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
-word took 5 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
+26 s in all (0.1 to 2.4 s a moment, 200 MiB memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
+word took 15 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
 
 ## Proof
 
-`tests/` runs one generated conversation twice: stopped at T, and to the end and then rebuilt as of T. Summaries,
-messages, links and a fixed set of `lcm_grep`, `lcm_describe`, `lcm_expand` and `lcm_recall` calls are compared;
-marker words that exist only after T must appear nowhere in the rebuilt store, and taking out any one rule of D2
-lets its marker in.
+`tests/` runs two generated conversations (one handed over twice, one whose conversation id goes on in a new
+session without a handover) twice each: stopped at T, and to the end and then rebuilt as of T, at three turns in
+all. Every stored field of every summary, its provenance, the messages, the links between messages and sessions,
+the saved results byte for byte, and a fixed set of `lcm_grep`, `lcm_describe`, `lcm_expand`, `lcm_recall` and
+`lcm_load_session` calls are compared. Marker words that exist only after T must appear nowhere in the rebuilt
+store; taking out any one rule of D2 lets its marker in, and `verify` alone sees each except the order of
+summaries. Further tests cover a clock set back, a row put into a lower slot, a file attached by a later update,
+the first message after a handover, a summary carried without a handover link, deleted sources, and a store with
+the product's lazily made tables. Guards kept for inputs the product never makes, with no test: a copy marker
+pointing to a later row, a summary source type other than messages or summaries, a cycle of summaries, a
+symlinked saved result, a ref holding a path, and the build's own index check (the triggers fill the indexes;
+`verify`'s check is tested). A deleted source is also caught by the time rule, so its own guard is doubled.

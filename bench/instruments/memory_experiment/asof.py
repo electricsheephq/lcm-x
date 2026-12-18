@@ -9,16 +9,19 @@ import json
 import re
 import shutil
 import sqlite3
+from bisect import bisect_left
 from contextlib import closing, nullcontext
 from pathlib import Path
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file, refuse_live, source_store
 
 STORE, HOME, PAYLOADS, MOMENT = "store.sqlite3", "home", "lcm-large-outputs", "moment.json"
+REPO = Path(__file__).resolve().parents[3]
 REASONS = ("turn not found", "the turn is not a person's message", "the turn has no store time",
-           "the answer's message is not before the turn", "a summary or saved result shares the turn's time",
-           "saved result missing", "unknown table with rows")
-# The review's table (review-astra-harness-draft1.md, "D2 table disposition").
+           "the answer's message is not before the turn", "the answer's place and time disagree",
+           "a summary or saved result shares the turn's time", "saved result missing", "unknown table with rows")
+DISAGREE = "place and time disagree"  # the fixed reason under which such rows are counted
+# The design review's table of every table of the schema ("D2 table disposition").
 CUT = ("messages", "summary_nodes", "summary_node_provenance", "message_relations", "session_lineage",
        "host_uid_bindings", "lcm_message_copy", "metadata")
 KEEP = ("lcm_migration_state", "sqlite_sequence")
@@ -40,9 +43,11 @@ KNOWN = {*CUT, *KEEP, *FTS, *DROP} | {f"{name}_{part}" for name in (*FTS, "lcm_t
                                       for part in ("data", "idx", "docsize", "config", "content")}
 LAZY = ("summary_node_provenance", "message_relations", "session_lineage", "host_uid_bindings", "lcm_message_copy")
 ROTATION = "rotation_predecessor_session:"
-# The product's two placeholder forms (cloud_copy.EXTERNALIZED_REF_RE and INGEST_PLACEHOLDER_RE).
-REF = re.compile(r"\[(?:(?:Externalized|GC'd externalized) (?:tool output|payload)|Externalized LCM ingest payload):"
-                 r".*?;\s*ref=([^;\]\s]+)\]")
+# The product's placeholder forms (cloud_copy.EXTERNALIZED_REF_RE and INGEST_PLACEHOLDER_RE); the first group tells
+# a transcript collection (a later update of a stored row) from a placeholder written when the row was stored.
+REF = re.compile(r"\[(GC'd externalized (?:tool output|payload)|Externalized (?:tool output|payload|LCM ingest "
+                 r"payload)):.*?;\s*ref=([^;\]\s]+)\]")
+LATE = float("inf")  # a missing time counts as later than any T
 
 
 class AsofError(RehearsalError):
@@ -62,8 +67,20 @@ def quote(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def stamp(value):
+    return float(value) if type(value) in (int, float) else LATE
+
+
+def refuse_output(out):
+    """Never write inside a live profile or inside this repository."""
+    out = Path(out).absolute()
+    refuse_live(out)
+    if REPO == out.resolve() or REPO in out.resolve().parents:
+        raise AsofError("the output folder is inside the repository")
+
+
 class Index:
-    """Everything the builds of one run need from the source, read once (no case reads a whole table again)."""
+    """Everything the builds of one run need from the source, read once for all moments."""
 
     def __init__(self, conn, payloads):
         self.conn, self.payloads = conn, Path(payloads)
@@ -71,7 +88,6 @@ class Index:
         self.tables = set(tables)
         self.unknown = [name for name in tables if name not in KNOWN and not name.startswith("sqlite_")
                         and conn.execute(f"SELECT 1 FROM {quote(name)} LIMIT 1").fetchone()]
-        self.first = dict(conn.execute("SELECT session_id, MIN(store_id) FROM messages GROUP BY session_id"))
         self.links = {}
         for key, value in conn.execute("SELECT key, value FROM metadata WHERE substr(key, 1, ?) = ?",
                                        (len(ROTATION), ROTATION)):
@@ -81,58 +97,107 @@ class Index:
                 continue
             if isinstance(parent, str) and parent:
                 self.links[key[len(ROTATION):]] = parent
+        self._read_messages(conn)
         self._read_nodes(conn)
+        self.provenance = self._rows(conn, "summary_node_provenance")
+        self.migrations = self._rows(conn, "lcm_migration_state")
         self.refs = {}
-        for store_id, session, conversation, *texts in conn.execute(
-                "SELECT store_id, session_id, conversation_id, content, tool_calls FROM messages "
+        for store_id, session, conversation, written, *texts in conn.execute(
+                "SELECT store_id, session_id, conversation_id, ingested_at, content, tool_calls FROM messages "
                 "WHERE instr(content, 'ref=') > 0 OR instr(tool_calls, 'ref=') > 0 ORDER BY store_id"):
             for text in texts:
-                for ref in REF.findall(text) if isinstance(text, str) else ():
+                for opener, ref in REF.findall(text) if isinstance(text, str) else ():
                     if Path(ref).name == ref and "\\" not in ref:
-                        self.refs.setdefault(ref, []).append((store_id, session, conversation))
+                        self.refs.setdefault(ref, []).append(
+                            (store_id, session, conversation, stamp(written), opener.startswith("GC'd")))
         self.written = {}
 
+    def _rows(self, conn, table):
+        if table not in self.tables:
+            return [], []
+        cursor = conn.execute(f"SELECT * FROM {quote(table)}")
+        return [column[0] for column in cursor.description], cursor.fetchall()
+
+    def _read_messages(self, conn):
+        """One pass in store order: each session's earliest times (to tell which had messages before T), and every
+        row whose time is earlier than a row placed before it (the only rows where place and time can disagree)."""
+        self.sessions, self.inverted, latest = {}, {}, -LATE
+        for store_id, session, written in conn.execute(
+                "SELECT store_id, session_id, ingested_at FROM messages ORDER BY store_id"):
+            written = stamp(written)
+            lows = self.sessions.setdefault(session, [])
+            if not lows or written < lows[-1][1]:
+                lows.append((store_id, written))
+            if written < latest or written == LATE:
+                self.inverted[store_id] = written
+            if written != LATE:  # a row without a time marks only itself
+                latest = max(latest, written)
+
     def _read_nodes(self, conn):
-        self.nodes = {node_id: [session, kind, created, [], []] for node_id, session, kind, created in
+        self.node_columns, rows = self._rows(conn, "summary_nodes")
+        self.node_rows = {row[0]: row for row in rows}
+        self.nodes = {node_id: [session, kind, stamp(created), [], []] for node_id, session, kind, created in
                       conn.execute("SELECT node_id, session_id, source_type, created_at FROM summary_nodes")}
-        for node_id, value, store_id, session, conversation in conn.execute(
-                "SELECT n.node_id, j.value, m.store_id, m.session_id, m.conversation_id FROM summary_nodes n, "
+        for node_id, value, store_id, session, conversation, written in conn.execute(
+                "SELECT n.node_id, j.value, m.store_id, m.session_id, m.conversation_id, m.ingested_at "
+                "FROM summary_nodes n, "
                 "json_each(CASE WHEN json_type(n.source_ids) = 'array' THEN n.source_ids ELSE '[]' END) j "
                 "LEFT JOIN messages m ON n.source_type = 'messages' AND m.store_id = j.value"):
             entry = self.nodes[node_id]
             if entry[1] == "messages":
-                entry[3].append((store_id, session, conversation))
+                entry[3].append((store_id, session, conversation, stamp(written)))
             else:
                 entry[4].append(value)
+        self.order = sorted(self.nodes)
+        self.running, latest = [], -LATE  # the latest creation among each node and all lower-numbered ones
+        for node_id in self.order:
+            latest = max(latest, self.nodes[node_id][2])
+            self.running.append(latest)
         self.info = {}
-        for node_id in self.nodes:
+        for node_id in self.order:
             self._info(node_id, set())
 
     def _info(self, node_id, path):
-        """(provable, latest creation in the subtree, newest leaf message, leaf conversations, its session)."""
+        """(provable, latest creation in the subtree, newest leaf, latest leaf time, leaf conversations,
+        leaf sessions, the newest leaf's session)."""
         if node_id in self.info:
             return self.info[node_id]
         entry = self.nodes.get(node_id) if type(node_id) is int else None
-        if entry is None or node_id in path or entry[2] is None:
-            return (False, None, None, frozenset(), None)
+        if entry is None or node_id in path:
+            return (False, LATE, LATE, LATE, frozenset(), frozenset(), None)
         session, kind, created, leaves, children = entry
-        ok, latest, newest, conversations, last = kind in ("messages", "nodes") and bool(leaves or children), \
-            created, -1, set(), None
-        for store_id, leaf_session, conversation in leaves:
+        ok = kind in ("messages", "nodes") and bool(leaves or children) and created != LATE
+        latest, newest, leaf_time, conversations, sessions, last = created, -1, -LATE, set(), set(), None
+        for store_id, leaf_session, conversation, written in leaves:
             ok = ok and store_id is not None
             if store_id is not None and store_id > newest:
                 newest, last = store_id, leaf_session
+            leaf_time = max(leaf_time, written)
             conversations.add(conversation)
+            sessions.add(leaf_session)
         for child in children:
-            child_ok, child_latest, child_newest, child_conversations, child_last = self._info(child, path | {node_id})
-            ok = ok and child_ok
-            if child_ok:
-                latest = max(latest, child_latest)
-                conversations |= child_conversations
-                if child_newest > newest:
-                    newest, last = child_newest, child_last
-        self.info[node_id] = result = (ok, latest, newest, frozenset(conversations), last)
+            info = self._info(child, path | {node_id})
+            ok = ok and info[0]
+            if info[0]:
+                latest, leaf_time = max(latest, info[1]), max(leaf_time, info[3])
+                conversations |= info[4]
+                sessions |= info[5]
+                if info[2] > newest:
+                    newest, last = info[2], info[6]
+        self.info[node_id] = result = (ok, latest, newest, leaf_time, frozenset(conversations), frozenset(sessions),
+                                       last)
         return result
+
+    def present(self, session, turn, cut):
+        """The session had a message whose place and time are both before T."""
+        lows = self.sessions.get(session, ())
+        position = bisect_left(lows, (turn,)) - 1
+        return position >= 0 and lows[position][1] <= cut
+
+    def first_late(self, cut):
+        """The lowest summary number created at or after T: no summary from it on is before T."""
+        position = bisect_left(self.running, cut)
+        return self.order[position] if position < len(self.order) else LATE
 
     def written_at(self, ref):
         """The payload's recorded time of writing, or None when the file is missing or unreadable."""
@@ -161,36 +226,53 @@ def turn_row(conn, turn):
 
 
 # The rules of D2, one place each (the tests take each out and expect the proof to fail).
-MESSAGES = "WHERE s.store_id < ? ORDER BY s.store_id"  # every message stored before the turn, in store order
+MESSAGES = "WHERE s.store_id < ? AND s.ingested_at <= ? ORDER BY s.store_id"  # place AND time before T
 LINEAGE = "(s.created_at IS NULL OR s.created_at < ?)"  # a link whose recorded time is T or later did not exist
 
 
-def node_kept(own, latest, newest, turn, t_time):
-    """Created before T, with every source down to the messages stored (or created) before T."""
-    return latest < t_time and newest < turn
+def cut_time(index, turn, t_time):
+    """The time against which summaries, saved results and links are read: the earliest store time of the turn and
+    of every message placed after it. A clock set back after T shows here (an addition to D2, whose own rules do
+    not see a summary written after the step over early messages); messages keep the turn's own time."""
+    return min([t_time, *(w for store_id, w in index.inverted.items() if store_id > turn)])
 
 
-def owner(today, conversations, last, case):
-    """A summary of the case's conversation belongs to the case's session; any other belongs where its sources
-    are: its own session if that had messages before T, else the session of its newest source."""
-    if case["conversation"] and conversations == {case["conversation"]} or \
-            not case["conversation"] and last in case["chain"]:
-        return case["session"]
-    return today if today in case["sessions"] else last
+def node_kept(node_id, first_late, latest, newest, leaf_time, turn, cut, t_time):
+    """Created before T with no lower-numbered summary created at or after T, and every source, down to the
+    messages, stored (place and time) before T."""
+    return node_id < first_late and latest < cut and newest < turn and leaf_time <= t_time
 
 
-def candidates(index, turn):
-    """The saved results that the kept messages name, with those namings."""
+def owner(today, links, present, fallback):
+    """A summary stays with its session unless a handover moved it: from today's owner, follow the handover links
+    back to the first session that had messages before T."""
+    current, seen = today, set()
+    while current is not None and current not in seen:
+        if current in present:
+            return current
+        seen.add(current)
+        current = links.get(current)
+    return fallback
+
+
+def candidates(index, turn, t_time):
+    """The saved results that kept messages name, with those namings."""
     found = {}
     for ref, namings in index.refs.items():
-        kept = [naming for naming in namings if naming[0] < turn]
+        kept = [naming for naming in namings if naming[0] < turn and naming[3] <= t_time]
         if kept:
             found[ref] = kept
     return found
 
 
-def file_kept(written, t_time):
-    return written is not None and written < t_time
+def file_kept(written, cut):
+    return written is not None and written < cut
+
+
+def attached_when_stored(written, namings):
+    """A file counts only if it existed when its naming row was stored. A transcript collection is always a later
+    update of the row it rewrites, so a file it attached never counts, whatever the times say."""
+    return all(not collected and written <= row_time for _, _, _, row_time, collected in namings)
 
 
 def link_kept(child, parent, sessions):
@@ -198,58 +280,88 @@ def link_kept(child, parent, sessions):
 
 
 def plan(index, turn, session, conversation, t_time):
-    """Decide every kept summary, its session at T, every saved result and every link, before writing."""
+    """Decide every kept summary, its owner at T, every saved result and every link, before writing."""
     if index.unknown:
         raise LeftOut("unknown table with rows")
-    sessions = {name for name, first in index.first.items() if first < turn}
-    links = {child: parent for child, parent in index.links.items() if link_kept(child, parent, sessions)}
-    chain, current = {session}, session
-    while links.get(current) and links[current] not in chain:  # the case's session and its predecessors
-        current = links[current]
+    cut = cut_time(index, turn, t_time)
+    present = {name for name in index.sessions if index.present(name, turn, t_time)} | {session}
+    links = {child: parent for child, parent in index.links.items() if link_kept(child, parent, present)}
+    chain, current = set(), session
+    while current and current not in chain:  # the case's session and the sessions handed over to it
         chain.add(current)
-    case = {"session": session, "conversation": conversation, "chain": chain, "sessions": sessions}
+        current = links.get(current)
 
-    nodes, moved = {}, 0
-    for node_id, (ok, latest, newest, conversations, last) in index.info.items():
+    def in_case(leaf_session, leaf_conversation):
+        return leaf_session in chain or bool(conversation) and leaf_conversation == conversation
+
+    first_late = index.first_late(cut)
+    nodes, moved, disagree = {}, 0, 0
+    for node_id in index.order:
+        ok, latest, newest, leaf_time, conversations, sessions, last = index.info[node_id]
+        today, own = index.nodes[node_id][0], index.nodes[node_id][2]
+        disagree += own < cut and node_id > first_late
         if not ok:
             continue
-        today, own = index.nodes[node_id][0], index.nodes[node_id][2]
-        if newest < turn and latest == t_time:
+        if node_id == first_late and own == cut and newest < turn and leaf_time <= t_time:
             raise LeftOut("a summary or saved result shares the turn's time")
-        if node_kept(own, latest, newest, turn, t_time):
-            nodes[node_id] = owner(today, conversations, last, case)
+        if node_kept(node_id, first_late, latest, newest, leaf_time, turn, cut, t_time):
+            tie = session if conversation and conversations == {conversation} and session in sessions else last
+            nodes[node_id] = owner(today, index.links, present, tie)
             moved += nodes[node_id] != today
-    copy, elsewhere = [], 0
-    for ref, kept in candidates(index, turn).items():
+    copy, missing, namers, files_disagree = [], 0, set(), 0
+    for ref, kept in candidates(index, turn, t_time).items():
         written = index.written_at(ref)
-        if written == t_time:
+        if written == cut:
             raise LeftOut("a summary or saved result shares the turn's time")
-        if file_kept(written, t_time):
+        if file_kept(written, cut) and attached_when_stored(written, kept):
             copy.append(ref)
-        elif any(c == conversation if conversation else s in chain for _, s, c in kept):
+            continue
+        files_disagree += file_kept(written, cut)
+        if any(in_case(s, c) for _, s, c, _, _ in kept):
             raise LeftOut("saved result missing")
-        else:
-            elsewhere += 1
-    return {"sessions": sessions, "links": links, "nodes": nodes, "moved": moved, "copy": copy,
-            "elsewhere": elsewhere}
+        missing += 1
+        namers |= {naming[0] for naming in kept}
+    rows_after = sum(store_id > turn and written < t_time for store_id, written in index.inverted.items())
+    rows_before = 0
+    if any(store_id <= turn for store_id in index.inverted):
+        rows_before = index.conn.execute("SELECT count(*) FROM messages WHERE store_id < ? AND "
+                                         "(ingested_at IS NULL OR ingested_at > ?)", (turn, t_time)).fetchone()[0]
+    return {"cut": cut, "t_time": t_time, "sessions": present, "links": links, "nodes": nodes, "moved": moved, "copy": copy,
+            "missing": missing, "namers": namers,
+            "disagree": {"messages": rows_before + rows_after, "summaries": disagree, "saved_results": files_disagree}}
 
 
 def columns(conn, schema, table):
     return [row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({quote(table)})")]
 
 
-def copy_rows(conn, table, where, args=(), *, select=None, verb="INSERT"):
-    """Copy the source rows that ``where`` selects, with every column the target knows; a source column the
-    current schema lacks may only be empty."""
-    source, target = columns(conn, "src", table), set(columns(conn, "main", table))
-    for name in source:
+def known_columns(conn, table, names, rows):
+    """The columns the current schema has; a source column it lacks may only be empty."""
+    target = set(columns(conn, "main", table))
+    for i, name in enumerate(names):
+        if name not in target and any(row[i] is not None for row in rows):
+            raise AsofError("a source column unknown to the current schema holds values")
+    return [i for i, name in enumerate(names) if name in target]
+
+
+def insert_rows(conn, table, names, rows, *, verb="INSERT"):
+    keep = known_columns(conn, table, names, rows)
+    conn.executemany(f"{verb} INTO main.{quote(table)} ({', '.join(quote(names[i]) for i in keep)}) VALUES "
+                     f"({', '.join('?' * len(keep))})", [[row[i] for i in keep] for row in rows])
+    return len(rows)
+
+
+def copy_rows(conn, table, where, args=()):
+    """Copy the source rows that ``where`` selects, with every column the target knows."""
+    names, target = columns(conn, "src", table), set(columns(conn, "main", table))
+    for name in names:
         if name not in target and conn.execute(
                 f"SELECT 1 FROM src.{quote(table)} WHERE {quote(name)} IS NOT NULL LIMIT 1").fetchone():
             raise AsofError("a source column unknown to the current schema holds values")
-    names = [name for name in source if name in target]
-    values = ", ".join((select or {}).get(name, f"s.{quote(name)}") for name in names)
-    return conn.execute(f"{verb} INTO main.{quote(table)} ({', '.join(map(quote, names))}) "
-                        f"SELECT {values} FROM src.{quote(table)} s {where}", args).rowcount
+    kept = [name for name in names if name in target]
+    return conn.execute(f"INSERT INTO main.{quote(table)} ({', '.join(map(quote, kept))}) "
+                        f"SELECT {', '.join('s.' + quote(n) for n in kept)} FROM src.{quote(table)} s {where}",
+                        args).rowcount
 
 
 def create_empty(db, home):
@@ -264,8 +376,8 @@ def create_empty(db, home):
         pass
 
 
-def write(conn, index, plan_, turn, t_time):
-    counts = {}
+def write(conn, index, plan_, turn):
+    cut, counts = plan_["cut"], {}
     version = "SELECT CAST(value AS INTEGER) FROM {}.metadata WHERE key = 'schema_version'"
     if (conn.execute(version.format("src")).fetchone() or (0,))[0] > conn.execute(version.format("main")).fetchone()[0]:
         raise AsofError("the source schema is newer than this build")
@@ -275,48 +387,53 @@ def write(conn, index, plan_, turn, t_time):
             for (sql,) in conn.execute("SELECT sql FROM src.sqlite_master WHERE tbl_name = ? AND sql IS NOT NULL "
                                        "AND type IN ('table', 'index') ORDER BY type = 'index'", (table,)).fetchall():
                 conn.execute(sql)
-    conn.execute("CREATE TEMP TABLE keep (node_id INTEGER PRIMARY KEY, session_id TEXT)")
-    conn.executemany("INSERT INTO temp.keep VALUES (?, ?)", sorted(plan_["nodes"].items()))
-    counts["messages"] = copy_rows(conn, "messages", MESSAGES, (turn,))
-    counts["summaries"] = copy_rows(conn, "summary_nodes", "JOIN temp.keep k ON k.node_id = s.node_id "
-                                    "ORDER BY s.node_id", select={"session_id": "k.session_id"})
+    counts["messages"] = copy_rows(conn, "messages", MESSAGES, (turn, plan_["t_time"]))
+    session = index.node_columns.index("session_id")
+    kept = [(*row[:session], plan_["nodes"][node_id], *row[session + 1:])
+            for node_id, row in sorted(index.node_rows.items()) if node_id in plan_["nodes"]]
+    counts["summaries"] = insert_rows(conn, "summary_nodes", index.node_columns, kept)
     counts["summaries_left_out"] = len(index.nodes) - counts["summaries"]
     counts["summaries_moved"] = plan_["moved"]
-    if "summary_node_provenance" in index.tables:
-        copy_rows(conn, "summary_node_provenance", "JOIN temp.keep k ON k.node_id = s.node_id")
+    names, rows = index.provenance
+    if names:
+        insert_rows(conn, "summary_node_provenance", names, [row for row in rows if row[0] in plan_["nodes"]])
     conn.execute("CREATE TEMP TABLE sessions (session_id TEXT PRIMARY KEY)")
     conn.executemany("INSERT INTO temp.sessions VALUES (?)", [(name,) for name in sorted(plan_["sessions"])])
     links = 0
     if "session_lineage" in index.tables:
         links += copy_rows(conn, "session_lineage", "WHERE s.child_session_id IN temp.sessions AND "
-                           "s.parent_session_id IN temp.sessions AND " + LINEAGE,
-                           (t_time,))
+                           "s.parent_session_id IN temp.sessions AND " + LINEAGE, (cut,))
     for child in sorted(plan_["links"]):
         links += conn.execute("INSERT OR REPLACE INTO main.metadata (key, value) SELECT key, value FROM "
                               "src.metadata WHERE key = ?", (ROTATION + child,)).rowcount
     counts["links"] = links
-    relations = 0
-    for table, where, args in (
-            ("message_relations", "s.store_id < ? AND (s.related_store_id IS NULL OR s.related_store_id < ?) "
-             "AND (s.created_at IS NULL OR s.created_at < ?)", (turn, turn, t_time)),
-            ("host_uid_bindings", "s.store_id < ? AND (s.created_at IS NULL OR s.created_at < ?)", (turn, t_time)),
-            ("lcm_message_copy", "s.store_id < ? AND (s.copy_of IS NULL OR s.copy_of < ?) AND s.marked_at < ?",
-             (turn, turn, t_time))):
+    kept_row = "EXISTS (SELECT 1 FROM main.messages k WHERE k.store_id = s.{})"
+    relations = 0  # each read through its store id index up to the turn, never whole
+    for table, where in (
+            ("message_relations", f"{kept_row.format('store_id')} AND (s.related_store_id IS NULL OR "
+             f"{kept_row.format('related_store_id')}) AND (s.created_at IS NULL OR s.created_at < ?)"),
+            ("host_uid_bindings", f"{kept_row.format('store_id')} AND (s.created_at IS NULL OR s.created_at < ?)"),
+            ("lcm_message_copy", f"{kept_row.format('store_id')} AND (s.copy_of IS NULL OR "
+             f"{kept_row.format('copy_of')}) AND s.marked_at < ?")):
         if table in index.tables:
-            relations += copy_rows(conn, table, "WHERE " + where, args)
+            relations += copy_rows(conn, table, "WHERE s.store_id < ? AND " + where, (turn, cut))
     counts["relations"] = relations
-    if "lcm_migration_state" in index.tables:
-        copy_rows(conn, "lcm_migration_state", "", verb="INSERT OR IGNORE")
+    names, rows = index.migrations
+    if names:
+        insert_rows(conn, "lcm_migration_state", names, rows, verb="INSERT OR IGNORE")
     return counts
 
 
 def check_indexes(conn):
     """Each full-text index answers for exactly its content rows (the external-content check, rank 1)."""
     for name, content in FTS.items():
-        conn.execute(f"INSERT INTO {name}({name}, rank) VALUES ('integrity-check', 1)")
+        try:
+            conn.execute(f"INSERT INTO {name}({name}, rank) VALUES ('integrity-check', 1)")
+        except sqlite3.DatabaseError:
+            raise AsofError("a word index does not match its rows") from None
         if conn.execute(f"SELECT count(*) FROM {name}_docsize").fetchone() != \
                 conn.execute(f"SELECT count(*) FROM {content}").fetchone():
-            raise AsofError("a full-text index does not cover its rows")
+            raise AsofError("a word index does not match its rows")
 
 
 def open_check(db, home):
@@ -330,19 +447,26 @@ def open_check(db, home):
     return caps
 
 
-def build(source, payloads, turn, out, *, index=None):
+def prepare(index, turn):
+    """The turn's checks and the plan of its moment; raises LeftOut."""
+    session, conversation, t_time = turn_row(index.conn, turn)
+    return {**plan(index, turn, session, conversation, t_time), "session": session}
+
+
+def build(source, payloads, turn, out, *, index=None, decided=None):
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
     source, payloads, out = Path(source).resolve(), Path(payloads), Path(out)
     refuse_live(payloads / "-")
+    refuse_output(out)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
     with holder as (conn, _):
         index = index or Index(conn, payloads)
-        session, conversation, t_time = turn_row(conn, turn)
-        decided = plan(index, turn, session, conversation, t_time)
+        decided = decided or prepare(index, turn)
         out.mkdir(mode=0o700)
-        (out / HOME / PAYLOADS).mkdir(mode=0o700, parents=True)
+        (out / HOME).mkdir(mode=0o700)
+        (out / HOME / PAYLOADS).mkdir(mode=0o700)
         db = out / STORE
         create_empty(db, out / HOME)
         with closing(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None)) as target:
@@ -350,7 +474,7 @@ def build(source, payloads, turn, out, *, index=None):
                 raise AsofError("the new store did not leave WAL mode")
             target.execute("ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro&immutable=1",))
             target.execute("BEGIN")
-            counts = write(target, index, decided, turn, t_time)
+            counts = write(target, index, decided, turn)
             target.execute("COMMIT")
             target.execute("DETACH DATABASE src")
             check_indexes(target)
@@ -362,6 +486,7 @@ def build(source, payloads, turn, out, *, index=None):
         db.chmod(0o600)
         open_check(db, out / HOME)
         with private_file(out / MOMENT) as stream:
-            stream.write(json.dumps({"turn": turn, "t_time": t_time}))
-    return {**counts, "payloads": len(decided["copy"]), "payloads_missing_elsewhere": decided["elsewhere"],
-            "bytes": db.stat().st_size}
+            stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "cut": decided["cut"],
+                                     "session": decided["session"]}))
+    return {**counts, "payloads": len(decided["copy"]), "payloads_missing": decided["missing"],
+            "disagree": decided["disagree"], "bytes": db.stat().st_size}

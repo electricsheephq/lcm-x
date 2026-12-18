@@ -12,6 +12,7 @@ MARKERS = {
     "late_message": "zqlatemsgx", "batch_after_turn": "zqbatchx", "late_summary": "zqlatesumx",
     "late_source": "zqbacksumx", "late_child": "zqlatechildx", "late_file": "zqlatefilex",
     "unnamed_file": "zqunnamedfilex", "late_link": "zqlinkx", "late_session": "zqlatesessx",
+    "clock_back": "zqclockx",
 }
 REPAIRED = "Repaired wording of the early ferry notes."
 
@@ -99,34 +100,47 @@ def _repair(w):
         raise RuntimeError(f"fixture repair did not run: {result.get('reason')}")
 
 
-def conversation(db, home, *, stop):
-    """One conversation with compactions on three levels, two rotations, a repair after T, an interleaved
-    session, saved tool results before and after T, a batch holding the turn, and rows without a host time.
+def next_id(w):
+    return w.store.connection.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()[0] + 1
 
-    With ``stop`` the run ends just before the turn (the replay stopped at T); otherwise it runs to the end.
-    Returns the turn, its store time and the named node ids."""
+
+def conversation(db, home, *, stop=None):
+    """One conversation handed over twice, with compactions on three levels, a repair after T, an interleaved
+    session, saved tool results before and after T, a batch holding a turn, rows without a host time or with a
+    blank conversation id, and links between messages. Two turns: "early" (before the first handover) and
+    "batch" (inside a stored batch, after it).
+
+    With ``stop`` (a turn's name) the run ends just before that turn (the replay stopped at T) and returns its id;
+    otherwise it runs to the end and returns every turn, its store time and the named summaries."""
     from hermes_lcm import escalation
     from hermes_lcm.externalize import maybe_externalize_payload
 
     m = MARKERS
-    ids = {}
+    ids, turns, times = {}, {}, {}
     with Clock() as clock, ExitStack() as stack:
         w = Writer(db, home, clock, stack)
         s1, side = [], []
         for i in range(12):
             role = "user" if i % 2 == 0 else "assistant"
-            s1.append(w.say("s1", MAIN, role, f"Ferry note {i}: the boat to Lindholm leaves at {i + 7} o'clock.",
-                            host_time=i % 3 != 0))
+            s1.append(w.say("s1", MAIN if i >= 6 else "", role,  # early rows: blank (legacy) conversation ids
+                            f"Ferry note {i}: the boat to Lindholm leaves at {i + 7} o'clock.", host_time=i % 3 != 0))
             if i % 3 == 1:
                 side.append(w.say("side", SIDE, role, f"Side thread {i}: the garden shed needs blue paint."))
+        w.store.add_message_relations([[(s1[1], "reply_to", s1[0], 0, None)]])
         w.tool("s1", MAIN, "call-early", "Early harbour report bluefinch. " * 30)
         w.clock.tick()
         unnamed = maybe_externalize_payload(f"Unnamed scratch output {m['unnamed_file']}. " * 30, kind="raw_payload",
-                                  role="assistant", session_id="s1", config=w.cfg, hermes_home=w.home, force=True)
+                                            role="assistant", session_id="s1", config=w.cfg, hermes_home=w.home,
+                                            force=True)
         ids["l0a"] = w.summarize("s1", s1[0:4], "Ferry times from seven to ten.")
         ids["l0b"] = w.summarize("s1", s1[4:8], "Ferry times from eleven to fourteen.")
         ids["l1a"] = w.summarize("s1", [ids["l0a"], ids["l0b"]], "Ferry times, morning to afternoon.",
                                  depth=1, kind="nodes")
+        if stop == "early":
+            return {"turn": next_id(w), "nodes": dict(ids)}
+        turns["early"] = w.say("s1", MAIN, "user", "Which ferry leaves first?")
+        times["early"] = clock.now
+        w.store.add_message_relations([[(s1[3], "reply_to", s1[2], 0, None)]])
         ids["fragment"] = w.summarize("s1", s1[8:10], "Ferry fifteen. " + escalation._L3_TRUNCATION_MARKER, level=3)
         ids["side"] = w.summarize("side", side, "Side thread about the shed.")
         w.store.record_session_lineage("side", "s1", source="fixture")
@@ -142,26 +156,51 @@ def conversation(db, home, *, stop):
                  {"role": "user", "content": "When does the last ferry to Lindholm leave?"},
                  {"role": "assistant", "content": f"It leaves at eighteen {m['batch_after_turn']}."}]
         rows = w.store.append_batch("s2", batch[:1] if stop else batch, conversation_id=MAIN, source="chat")
-        if stop:
-            return {"turn": rows[0] + 1, "t_time": clock.now, "nodes": ids}
-        turn, t_time = rows[1], clock.now
+        if stop == "batch":
+            return {"turn": rows[0] + 1, "nodes": dict(ids)}
+        turns["batch"], times["batch"] = rows[1], clock.now
+        t_time = clock.now
         late = [w.say("s2", MAIN, "user", f"Later the timetable changed {m['late_message']}."),
                 w.say("side", SIDE, "assistant", f"Side later {m['late_message']}.", host_time=False)]
-        w.summarize("s2", s2[4:6], f"Late summary of early rows {m['late_summary']}.")
-        w.summarize("s2", late[:1], f"Late summary of late rows {m['late_summary']}.")
         w.summarize("s2", late[:1], f"Backdated summary {m['late_source']}.", created_at=t_time - 0.5)
+        w.summarize("s2", s2[4:6], f"Late summary of early rows {m['late_summary']}.", level=2)
+        w.summarize("s2", late[:1], f"Late summary of late rows {m['late_summary']}.")
         child = w.summarize("s2", s2[0:2], "Child summary of early rows.")
         w.summarize("s2", [child], f"Backdated parent {m['late_child']}.", depth=1, kind="nodes",
                     created_at=t_time - 0.25)
+        w.summarize("s2", s2[0:2], f"Written after a clock set back {m['clock_back']}.", created_at=t_time - 0.1)
         w.clock.tick()
         _repair(w)
         w.tool("s2", MAIN, "call-late", f"Late harbour report {m['late_file']}. " * 30)
         w.say("s2", MAIN, "assistant", f"[Externalized payload: kind=raw_payload; ref={unnamed['path'].name}]")
+        w.store.add_message_relations([[(late[0], "reply_to", s2[5], 0, None)]])
         w.clock.tick()
         w.store.record_session_lineage("s2", "side", source=m["late_link"])
         w.rotate("s2", m["late_session"])
         w.say(m["late_session"], MAIN, "user", "A new day on the ferry.")
-    return {"turn": turn, "t_time": t_time, "nodes": ids}
+    return {"turns": turns, "times": times, "nodes": ids}
+
+
+def continued(db, home, *, stop=None):
+    """A conversation id that goes on in a new session without a handover: the summary of the first session
+    stays there."""
+    m = MARKERS
+    with Clock() as clock, ExitStack() as stack:
+        w = Writer(db, home, clock, stack)
+        first = [w.say("p", "chat-1", "user" if i % 2 == 0 else "assistant",
+                       f"Garden note {i}: the beans go in row {i + 1}.") for i in range(6)]
+        ids = {"p0": w.summarize("p", first[:4], "Bean rows one to four.")}
+        second = [w.say("q", "chat-1", "user" if i % 2 == 0 else "assistant",
+                        f"Garden note {i + 6}: water row {i + 1} at dawn.") for i in range(4)]
+        ids["q0"] = w.summarize("q", second[:2], "Watering at dawn.")
+        if stop:
+            return {"turn": next_id(w), "nodes": dict(ids)}
+        turn = w.say("q", "chat-1", "user", "Which row holds the beans?")
+        t_time = clock.now
+        late = w.say("q", "chat-1", "assistant", f"Row one {m['late_message']}.")
+        w.summarize("q", [late], f"Late {m['late_summary']}.")
+        w.summarize("p", first[4:6], f"Late summary of the first session {m['late_summary']}.")
+    return {"turns": {"turn": turn}, "times": {"turn": t_time}, "nodes": ids}
 
 
 def size_store(db, home, messages, moments=20, batch=50):
