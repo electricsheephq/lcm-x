@@ -32,6 +32,8 @@ _ACTIVE_ENGINE_REGISTRY_LOCK = threading.RLock()
 _ACTIVE_ENGINE_COLD_START_LOCK = threading.RLock()
 _ACTIVE_ENGINES_BY_SESSION_ID = weakref.WeakValueDictionary()
 _ACTIVE_ENGINES_BY_CONVERSATION_ID = weakref.WeakValueDictionary()
+_MODULE_BY_SESSION_SENTINEL = _ACTIVE_ENGINES_BY_SESSION_ID
+_MODULE_BY_CONVERSATION_SENTINEL = _ACTIVE_ENGINES_BY_CONVERSATION_ID
 _ACTIVE_ENGINES_BY_HOME_SESSION_ID = weakref.WeakValueDictionary()
 _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID = weakref.WeakValueDictionary()
 _LIVE_UNLOAD_GROUPS_LOCK = threading.Lock()
@@ -763,6 +765,7 @@ def resolve_active_lcm_engine(
     registry: _ManagerEngineRegistry | None = None,
     hermes_home: str = "",
     unloaded_hermes_home: str = "",
+    scope_fn: Callable[[], tuple[bool, str]] | None = None,
 ) -> Any:
     """Return a point-in-time LCM runtime clone bound to a session/lane.
 
@@ -776,6 +779,12 @@ def resolve_active_lcm_engine(
     """
     session_id = str(session_id or "")
     conversation_id = str(conversation_id or "")
+    if callable(scope_fn):
+        ok, live_home = scope_fn()
+        if not ok:
+            return None
+        if live_home:
+            hermes_home = live_home
     home_key = _normalize_home_path(hermes_home)
     unloaded_home_key = _normalize_home_path(unloaded_hermes_home)
     if registry is not None:
@@ -821,6 +830,9 @@ def _maps_have_resident(
     registry: _ManagerEngineRegistry | None = None,
     unmanaged_only: bool = False,
 ) -> bool:
+    if not by_session and not by_conversation:
+        return False
+
     def _is_active_resident(engine: Any) -> bool:
         if engine is None or getattr(engine, "_unloaded_from_plugin", False):
             return False
@@ -866,7 +878,10 @@ def has_resident_lcm_engine(
                 by_home_conversation=registry.by_home_conversation,
             ):
                 return True
-    else:
+    elif (
+        _ACTIVE_ENGINES_BY_SESSION_ID is _MODULE_BY_SESSION_SENTINEL
+        and _ACTIVE_ENGINES_BY_CONVERSATION_ID is _MODULE_BY_CONVERSATION_SENTINEL
+    ):
         reg_lock, all_regs = _all_manager_registries_store()
         with reg_lock:
             registries = list(all_regs)
@@ -951,41 +966,72 @@ def _binding_selects_in_maps(
 ) -> bool:
     if not _engine_matches_home_scope(engine, home_key, unloaded_home_key):
         return False
-    scoped_home = home_key or (
-        unloaded_home_key if getattr(engine, "_unloaded_from_plugin", False) else ""
-    )
-    if scoped_home:
+    if home_key:
         if session_id:
-            if by_home_session.get((scoped_home, session_id)) is engine and _engine_matches_session_binding(
-                engine, session_id
-            ):
+            current_home = by_home_session.get((home_key, session_id))
+            if current_home is engine and _engine_matches_session_binding(engine, session_id):
                 return True
+            if (
+                current_home is not None
+                and _engine_matches_session_binding(current_home, session_id)
+                and _engine_matches_home(current_home, home_key)
+            ):
+                return False
         elif conversation_id:
-            if by_home_conversation.get((scoped_home, conversation_id)) is engine and _engine_matches_conversation_binding(
-                engine, conversation_id
-            ):
+            current_home = by_home_conversation.get((home_key, conversation_id))
+            if current_home is engine and _engine_matches_conversation_binding(engine, conversation_id):
                 return True
+            if (
+                current_home is not None
+                and _engine_matches_conversation_binding(current_home, conversation_id)
+                and _engine_matches_home(current_home, home_key)
+            ):
+                return False
     if session_id:
-        if by_session.get(session_id) is engine and _engine_matches_session_binding(
-            engine, session_id
-        ):
+        current = by_session.get(session_id)
+        if current is engine and _engine_matches_session_binding(engine, session_id):
             return True
-        if not home_key and not getattr(engine, "_unloaded_from_plugin", False):
-            ehome = _engine_home_key(engine)
-            if ehome and by_home_session.get((ehome, session_id)) is engine and _engine_matches_session_binding(
-                engine, session_id
+        # Preserve resolver precedence: a live/in-scope replacement in by_session
+        # supersedes any older home-scoped entry for the same session_id.
+        if (
+            current is not None
+            and _engine_matches_session_binding(current, session_id)
+            and _engine_matches_home_scope(current, home_key, unloaded_home_key)
+        ):
+            return False
+        if not home_key:
+            fallback_home = (
+                unloaded_home_key
+                if getattr(engine, "_unloaded_from_plugin", False)
+                else _engine_home_key(engine)
+            )
+            if (
+                fallback_home
+                and by_home_session.get((fallback_home, session_id)) is engine
+                and _engine_matches_session_binding(engine, session_id)
             ):
                 return True
         return False
     if conversation_id:
-        if by_conversation.get(conversation_id) is engine and _engine_matches_conversation_binding(
-            engine, conversation_id
-        ):
+        current = by_conversation.get(conversation_id)
+        if current is engine and _engine_matches_conversation_binding(engine, conversation_id):
             return True
-        if not home_key and not getattr(engine, "_unloaded_from_plugin", False):
-            ehome = _engine_home_key(engine)
-            if ehome and by_home_conversation.get((ehome, conversation_id)) is engine and _engine_matches_conversation_binding(
-                engine, conversation_id
+        if (
+            current is not None
+            and _engine_matches_conversation_binding(current, conversation_id)
+            and _engine_matches_home_scope(current, home_key, unloaded_home_key)
+        ):
+            return False
+        if not home_key:
+            fallback_home = (
+                unloaded_home_key
+                if getattr(engine, "_unloaded_from_plugin", False)
+                else _engine_home_key(engine)
+            )
+            if (
+                fallback_home
+                and by_home_conversation.get((fallback_home, conversation_id)) is engine
+                and _engine_matches_conversation_binding(engine, conversation_id)
             ):
                 return True
         return False
@@ -1000,8 +1046,15 @@ def _binding_still_selects(
     registry: _ManagerEngineRegistry | None = None,
     hermes_home: str = "",
     unloaded_hermes_home: str = "",
+    scope_fn: Callable[[], tuple[bool, str]] | None = None,
 ) -> bool:
     """Revalidate with the resolver's established session-first semantics."""
+    if callable(scope_fn):
+        ok, live_home = scope_fn()
+        if not ok:
+            return False
+        if live_home:
+            hermes_home = live_home
     home_key = _normalize_home_path(hermes_home)
     unloaded_home_key = _normalize_home_path(unloaded_hermes_home)
     if registry is not None:
@@ -1045,6 +1098,7 @@ def use_active_lcm_engine(
     registry: _ManagerEngineRegistry | None = None,
     hermes_home: str = "",
     unloaded_hermes_home: str = "",
+    scope_fn: Callable[[], tuple[bool, str]] | None = None,
 ) -> ActiveEngineUseResult:
     """Resolve and use one engine while its validated binding stays stable."""
     session_id = str(session_id or "")
@@ -1055,6 +1109,7 @@ def use_active_lcm_engine(
         registry=registry,
         hermes_home=hermes_home,
         unloaded_hermes_home=unloaded_hermes_home,
+        scope_fn=scope_fn,
     )
     if engine is None:
         return ActiveEngineUseResult(ActiveEngineUseStatus.ENGINE_NOT_RESIDENT)
@@ -1070,6 +1125,7 @@ def use_active_lcm_engine(
             registry=registry,
             hermes_home=hermes_home,
             unloaded_hermes_home=unloaded_hermes_home,
+            scope_fn=scope_fn,
         ),
         timeout=timeout,
     )

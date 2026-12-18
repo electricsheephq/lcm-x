@@ -663,16 +663,18 @@ def register(ctx):
     unload_group.register_engine(engine)
     registered_home = _normalize_home_path(hermes_home)
 
+    def _unloaded_hook_home() -> str:
+        return _normalize_home_path(getattr(engine, "_hermes_home", "") or registered_home)
+
     def _hook_profile_scope() -> tuple[bool, str]:
         manager_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
         if manager_home is None or str(manager_home).strip() == "":
+            if getattr(engine, "_unloaded_from_plugin", False) or unload_group.closing.is_set():
+                return True, _unloaded_hook_home()
             return True, ""
         if _normalize_home_path(manager_home) != registered_home:
             return False, ""
         return True, registered_home
-
-    def _unloaded_hook_home() -> str:
-        return _normalize_home_path(getattr(engine, "_hermes_home", "") or registered_home)
 
     _hook_profile_scope.unloaded_home = _unloaded_hook_home
     engine._hook_profile_scope = _hook_profile_scope
@@ -741,6 +743,7 @@ def register(ctx):
                     registry=manager_registry,
                     hermes_home=scope_home,
                     unloaded_hermes_home=_unloaded_hook_home(),
+                    scope_fn=_hook_profile_scope,
                 )
                 if resolved is None or resolved._session_id_bypasses_lcm(
                     session_id, platform=resolved._lcm_session_last_platform.get(session_id, ""),
@@ -876,6 +879,7 @@ def register(ctx):
                         registry=manager_registry,
                         hermes_home=scope_home,
                         unloaded_hermes_home=_unloaded_hook_home(),
+                        scope_fn=_hook_profile_scope,
                     )
                 except sqlite3.OperationalError as exc:
                     if getattr(exc, "_lcm_unloaded_db_missing", False):
@@ -1083,6 +1087,7 @@ def register(ctx):
                         "registry": registry,
                         "hermes_home": scope_home,
                         "unloaded_hermes_home": unloaded_home,
+                        **({"scope_fn": scope_fn} if callable(scope_fn) else {}),
                     }
                     if (registry is not None or scope_home or unloaded_home)
                     else {}
@@ -1160,6 +1165,7 @@ def register(ctx):
                         registry=manager_registry,
                         hermes_home=scope_home,
                         unloaded_hermes_home=_unloaded_hook_home(),
+                        scope_fn=_hook_profile_scope,
                     )
 
             try:
