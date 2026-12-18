@@ -34,7 +34,7 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "0dd57fdd9b8ecc4289fb0d7aaf15e73a1a1b57679483c4df6c007da35b1640bb"
+RULE_HASH = "db411017e6ee03a26cff5ca0fedc925a9f3280c06ef5b47ec416e0f7c5a042e1"
 
 
 def rule_hash(path):

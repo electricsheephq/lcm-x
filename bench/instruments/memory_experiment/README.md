@@ -129,7 +129,8 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 ```
 
 Each moment's store is `out/moment-<turn>/store.sqlite3`; open it with `home` beside it as the Hermes home so the
-reader finds the saved results. `verify` checks each store again: nothing from T or later, whole indexes, the
+reader finds the saved results. `verify` checks each store again: nothing placed at or after the turn and no time after T (an earlier
+message may carry T's own time), whole indexes, the
 product's read-only open, and optionally that none of the given words appears anywhere. `survey` reads only
 ids, roles, times and import records and prints, through an allowlist, how many messages are imports and how
 many of the person's turns (or of the cases' turns) this store would lose to the clock rule.
