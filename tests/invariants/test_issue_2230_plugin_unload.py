@@ -2464,6 +2464,10 @@ def test_round7_shadowed_residency_managerless_reload_and_ast_extracted_hook(unl
     unloads_a[0]()
     cur_home[0] = mlb
     p_mlb, hooks_b, cmds_b, unloads_b = register_managerless()
+    # Verify /lcm command handler skips unloaded profile-A clone BEFORE B's hook rebinds ml-sid.
+    monkeypatch.setenv("HERMES_SESSION_ID", "ml-sid")
+    status_before_hook = cmds_b["lcm"]("status")
+    assert str(mla) not in status_before_hook
     hooks_b["post_llm_call"](
         session_id="ml-sid",
         conversation_id="ml-sid",
@@ -2473,7 +2477,6 @@ def test_round7_shadowed_residency_managerless_reload_and_ast_extracted_hook(unl
             {"role": "assistant", "content": "ML_B_A"},
         ],
     )
-    monkeypatch.setenv("HERMES_SESSION_ID", "ml-sid")
     status_out = cmds_b["lcm"]("status")
     assert str(mla) not in status_out
     unloads_b[0]()
@@ -2510,3 +2513,112 @@ def test_round7_shadowed_residency_managerless_reload_and_ast_extracted_hook(unl
     e_ast.shutdown()
     db_bootstrap.join_background_db_workers_for_paths([h_ast / "lcm.db"], 2.0)
     (h_ast / "lcm.db").unlink()
+
+
+def test_round8_inflight_unloading_hook_superseded_revalidation_and_852_clear(unload_lab, tmp_path, monkeypatch):
+    """Covers Astra R8 #1 (in-flight unloading hook vs live gen-2 B), #2 (superseded binding revalidation), and #3/Claude R8 #1 (#852 legacy two-map clear)."""
+    from hermes_lcm import engine_registry
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.engine_registry import ActiveEngineUseStatus
+
+    # 1. Paused Gen-1 A post_llm_call and retained /lcm handler never resolve live Gen-2 B after A unloads (Astra R8 #1).
+    home_a = tmp_path / "r8_a"
+    home_b = tmp_path / "r8_b"
+    home_a.mkdir()
+    home_b.mkdir()
+    cur_home = [home_a]
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: cur_home[0])
+    proto_a, ctx_a = unload_lab.register(profile_scoped=False)
+    paused, resume = threading.Event(), threading.Event()
+    orig_use_active = engine_registry.use_active_lcm_engine
+    target_hook = ctx_a.hooks["post_llm_call"]
+    orig_resolve = engine_registry.resolve_active_lcm_engine
+
+    def pausing_resolve(*args, **kwargs):
+        if kwargs.get("session_id") == "same-r8" and not paused.is_set():
+            paused.set()
+            assert resume.wait(5.0)
+        return orig_resolve(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(engine_registry, "resolve_active_lcm_engine", pausing_resolve)
+        t_old = threading.Thread(
+            target=lambda: target_hook(
+                session_id="same-r8",
+                conversation_id="same-r8",
+                platform="cli",
+                conversation_history=[{"role": "user", "content": "A_TURN"}],
+            ),
+        )
+        t_old.start()
+        assert paused.wait(3.0)
+        ctx_a.unload_callbacks[0]()
+        cur_home[0] = home_b
+        pkg_b = unload_lab.fresh_pkg("r8_b")
+        proto_b, ctx_b = unload_lab.register(pkg=pkg_b, manager=ctx_a._manager, profile_scoped=False)
+        clone_b = proto_b.clone_for_agent()
+        clone_b.on_session_start("same-r8", platform="cli")
+        resume.set()
+        t_old.join(5.0)
+        assert not t_old.is_alive()
+    # Retained Gen-1 /lcm status handler must also stay scoped to A, never resolving B.
+    monkeypatch.setenv("HERMES_SESSION_ID", "same-r8")
+    old_status = ctx_a.commands["lcm"]("status")
+    assert str(home_b) not in old_status
+    assert _read_rows(home_a / "lcm.db") == []
+    assert _read_rows(home_b / "lcm.db") == []
+    ctx_b.unload_callbacks[0]()
+    for p in (home_a / "lcm.db", home_b / "lcm.db"):
+        if p.exists():
+            p.unlink()
+
+    # 2. Superseded live binding returns BINDING_CHANGED during _run_stably revalidation (Astra R8 #2).
+    hs_a = tmp_path / "r8_sup_a"
+    hs_b = tmp_path / "r8_sup_b"
+    hs_a.mkdir()
+    hs_b.mkdir()
+    reg_sup = engine_registry._ManagerEngineRegistry()
+    ea = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(hs_a))
+    eb = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(hs_b))
+    engine_registry.bind_engine_manager_registry(ea, reg_sup)
+    engine_registry.bind_engine_manager_registry(eb, reg_sup)
+    ea.on_session_start("sup-s", platform="cli")
+    results: list = []
+    with ea._stable_use_lock:
+        t_use = threading.Thread(
+            target=lambda: results.append(
+                orig_use_active(
+                    lambda eng: eng.ingest([{"role": "user", "content": "B_TEXT"}]),
+                    session_id="sup-s",
+                    registry=reg_sup,
+                )
+            )
+        )
+        t_use.start()
+        time.sleep(0.05)
+        eb.on_session_start("sup-s", platform="cli")
+    t_use.join(5.0)
+    assert not t_use.is_alive()
+    assert len(results) == 1 and results[0].status is ActiveEngineUseStatus.BINDING_CHANGED
+    assert _read_rows(hs_a / "lcm.db") == []
+    ea.shutdown()
+    eb.shutdown()
+    for p in (hs_a / "lcm.db", hs_b / "lcm.db"):
+        if p.exists():
+            p.unlink()
+
+    # 3. Clearing only the two legacy module maps makes has_resident_lcm_engine() return False (#852 test compat).
+    h_852 = tmp_path / "r8_852_clear"
+    h_852.mkdir()
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(engine_registry, "_ACTIVE_ENGINES_BY_SESSION_ID", weakref.WeakValueDictionary())
+        local_mp.setattr(engine_registry, "_ACTIVE_ENGINES_BY_CONVERSATION_ID", weakref.WeakValueDictionary())
+        e_852 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_852))
+        e_852.on_session_start("s-852", conversation_id="k-852", platform="cli")
+        assert engine_registry.has_resident_lcm_engine() is True
+        engine_registry._ACTIVE_ENGINES_BY_SESSION_ID.clear()
+        engine_registry._ACTIVE_ENGINES_BY_CONVERSATION_ID.clear()
+        assert engine_registry.has_resident_lcm_engine() is False
+        e_852.shutdown()
+    if (h_852 / "lcm.db").exists():
+        (h_852 / "lcm.db").unlink()

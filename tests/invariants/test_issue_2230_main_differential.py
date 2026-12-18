@@ -137,9 +137,21 @@ class _Env:
         )
         registered: list = []
 
+        def _track_engine(eng):
+            if not any(existing is eng for existing in self.engines):
+                self.engines.append(eng)
+            orig_clone = getattr(eng, "clone_for_agent", None)
+            if callable(orig_clone) and not getattr(orig_clone, "_diff2230_wrapped", False):
+                def _tracked_clone(*args, _orig=orig_clone, **kwargs):
+                    clone = _orig(*args, **kwargs)
+                    _track_engine(clone)
+                    return clone
+                _tracked_clone._diff2230_wrapped = True
+                eng.clone_for_agent = _tracked_clone
+
         def take_slot(engine):
             registered.append(engine)
-            self.engines.append(engine)
+            _track_engine(engine)
             manager._context_engine = engine
 
         ctx.register_context_engine = take_slot
@@ -216,6 +228,8 @@ class _Env:
         return hits
 
     def close(self) -> None:
+        import gc
+
         for ctx in reversed(self.ctxs):
             for cb in getattr(ctx, "unload_callbacks", ()):
                 try:
@@ -227,6 +241,21 @@ class _Env:
                 engine.shutdown()
             except Exception:
                 pass
+            drain = getattr(engine, "drain_rollup_maintenance", None)
+            if callable(drain):
+                try:
+                    drain(timeout=2.0)
+                except Exception:
+                    pass
+        for prefix in self.loaded_prefixes:
+            db_mod = sys.modules.get(prefix + ".db_bootstrap")
+            join_fn = getattr(db_mod, "join_background_db_workers_for_paths", None)
+            if callable(join_fn):
+                try:
+                    join_fn([self.lcm_db], 2.0)
+                except Exception:
+                    pass
+        gc.collect()
         self.tmpdir.cleanup()
 
 
