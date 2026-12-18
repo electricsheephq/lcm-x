@@ -309,3 +309,17 @@ only), each arm differs from A only where its name says, the tools answer the sa
 database's clocks move a year (taken out, the wall clock flips a hybrid search and moves `lcm_recall`; no answer
 on the test store depends on the database's or the calendar clock, so those two are shown set by a probe only),
 and each rule of D6 to D8 and the reading.
+
+### Interrupted creation and checkout identity
+
+A crash before the new run folder is renamed can leave a hidden sibling named
+`.<run-name>.<random>.new`. It is unused by subsequent starts and may be kept for inspection.
+Saved state privately binds the Git commit and the current Python source of the harness and product, including
+uncommitted and untracked files. Outside a Git checkout the commit is unavailable (`null`); the source hash still
+binds a continuation. Missing Git or Git directory overrides inside a checkout stop with a clear refusal.
+Saved work also binds the moment file hashes. An in-progress marker makes an interrupted moment rebuild
+its export and unfinished case before they can be reused; completed, hash-checked cases are kept. If the final moment check fails, the run is marked
+invalid and cannot be continued, even after the moment is restored; start in a fresh output folder.
+Saved cases and exports are checked against their moment hashes before reuse. An export records its source
+hash before reading and checks it after reading; its private binding also covers the export's bytes.
+Judge exceptions are failed runs; their causes stay in the private judged record.

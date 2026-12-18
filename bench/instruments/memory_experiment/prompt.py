@@ -137,11 +137,13 @@ def line(row, search=False):
     product wrote names G's reader."""
     from hermes_lcm.message_content import normalize_content_value
 
-    role, content, calls, tool = row
+    role, content, calls, tool, *ids = row
+    call_id = ids[0] if ids else None
     text = normalize_content_value(content) or ""
     text = plain(text) if search else text
     if role == "tool":
-        return f"tool result ({tool or 'tool'}): {text}"
+        identity = f", call {call_id}" if call_id else ""
+        return f"tool result ({tool or 'tool'}{identity}): {text}"
     try:
         calls = json.loads(calls) if calls else []
     except ValueError:
@@ -149,7 +151,7 @@ def line(row, search=False):
     for call in calls if isinstance(calls, list) else ():
         function = call.get("function") if isinstance(call, dict) else None
         if isinstance(function, dict):
-            text += f"\n(calls {function.get('name')} with {function.get('arguments')})"
+            text += f"\n(calls {function.get('name')} with {function.get('arguments')}, call {call.get('id')})"
     return f"{role}: {text.strip()}"
 
 
@@ -341,8 +343,8 @@ class Moment:
                 f"SELECT store_id, role, content, tool_calls, tool_name, tool_call_id, session_id, conversation_id "
                 f"FROM messages WHERE session_id IN "
                 f"({', '.join('?' * len(sessions))}) ORDER BY store_id", sessions).fetchall()
-            self._tail_rows = [(row[0], line(row[1:5])) for row in rows if row[0] not in covered]
-            self._plain = {row[0]: line(row[1:5], search=True) for row in rows if row[0] not in covered}
+            self._tail_rows = [(row[0], line(row[1:6])) for row in rows if row[0] not in covered]
+            self._plain = {row[0]: line(row[1:6], search=True) for row in rows if row[0] not in covered}
             calls, results = {}, {}
             for row in rows:
                 store_id, role, _, raw, _, call_id, session, conversation = row
@@ -465,6 +467,9 @@ def export(moment, path):
     from hermes_lcm.message_content import normalize_content_value
     from hermes_lcm.store import _message_event_time_sql
 
+    from .check import MomentChanged, checked_fingerprint as fingerprint
+
+    moment_hash = fingerprint(moment.db.parent)
     path = Path(path)
     folder = moment.home / PAYLOADS
     files = sorted(folder.glob("*.json")) if folder.is_dir() else []
@@ -498,7 +503,9 @@ def export(moment, path):
     for payload in files:
         try:
             data = json.loads(payload.read_bytes())
-        except (OSError, ValueError):
+        except OSError:
+            raise MomentChanged("the moment changed during its export") from None
+        except ValueError:
             data = {}
         data = data if isinstance(data, dict) else {}
         records.append({"id": f"saved {payload.name}", "time": data.get("created_at"), "session": data.get("session_id"),
@@ -510,12 +517,17 @@ def export(moment, path):
         kind, key = record["order"]
         return (-when, kind, -key if kind < 2 else 0, key if kind == 2 else "")
 
+    if fingerprint(moment.db.parent) != moment_hash:
+        raise MomentChanged("the moment changed during its export")
     with whole(path) as stream:
         for record in sorted(records, key=newest):
             record.pop("order")
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
     with whole(path.with_name(path.name + ".sha256")) as stream:
-        stream.write(hashlib.sha256(path.read_bytes()).hexdigest())
+        stream.write(digest)
+    with whole(path.with_name(path.name + ".moment.json")) as stream:
+        json.dump({"moment": moment_hash, "sha256": digest}, stream, sort_keys=True)
     return path
 
 
@@ -530,7 +542,7 @@ def whole(path):
     os.replace(new, path)
 
 
-def kept_export(path):
+def kept_export(path, moment_hash=None):
     """The export at ``path`` if it is whole (its hash beside it matches), else None."""
     import hashlib
 
@@ -538,7 +550,15 @@ def kept_export(path):
     held = path.with_name(path.name + ".sha256")
     if not (path.exists() and held.exists()):
         return None
-    return path if hashlib.sha256(path.read_bytes()).hexdigest() == held.read_text(encoding="utf-8") else None
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if moment_hash is not None:
+        try:
+            bound = json.loads(path.with_name(path.name + ".moment.json").read_bytes())
+        except (OSError, ValueError):
+            return None
+        if bound != {"moment": moment_hash, "sha256": digest}:
+            return None
+    return path if digest == held.read_text(encoding="utf-8") else None
 
 
 def load_export(path):

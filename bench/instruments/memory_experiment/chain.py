@@ -4,23 +4,29 @@ Everything that holds text (prompts, replies, tool answers, the judge's input, t
 exports, the run's state) is private: mode 600 under ``<out>/private``. The public record holds ids, marks, counts,
 tokens and times, checked against an allowlist. Each file is written whole or not at all (to a temporary name,
 then renamed). The results of a case are written once, in one file, when all its arms are settled; a run that
-stops is continued by running the same command again: a case with its file is kept, every other case is done
-again from the start. The run's state binds everything that can change an answer; any difference stops it."""
+stops is continued by running the same command again: completed, hash-checked cases are kept. An in-progress marker
+makes the interrupted moment's export and unfinished case run again, even if that case has a file. The run's state
+binds everything that can change an answer; any difference stops it."""
 
+import io
 import json
+import os
 import random
 import secrets
+import subprocess
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock, marks, prompt, reader
+from .check import MomentChanged
 from .asof import REASONS, refuse_output
 from .prompt import whole
-from .run import KINDS, RECORD, RECORD_NAME, case_snapshot, folder
+from .run import KINDS, RECORD, RECORD_NAME, case_snapshot, check_links, entry_hash, folder
 
 PUBLIC, PRIVATE, STATE, CASES, JUDGED = "run.json", "private", "state.json", "cases", "judged.json"
 SEED = 20261218  # the order of the arms within a case
@@ -32,7 +38,8 @@ BOUND = {"built": "stage 1 build", "cases_sha256": "case file", "reader": "reade
          "reader_fingerprint": "reader route's script or model", "judge": "judge route",
          "judge_fingerprint": "judge route's script or model", "counter": "token counter", "window": "window",
          "answers": "room for tool answers", "reserve": "reserve", "cap": "cap on one tool answer",
-         "step_seconds": "time limit of a step"}
+         "step_seconds": "time limit of a step", "moment_hashes": "moment files",
+         "checkout_commit": "checkout commit", "checkout_source": "checkout source"}
 RUN = {
     "reader": reader.NAMES, "judge": marks.NAMES, "counter": ("exact", "estimate"), "window": int, "answers": int,
     "reserve": int, "cap": int, "step_seconds": read.number, "seed": int, "cases_sha256": read.keyed_hash,
@@ -42,7 +49,7 @@ RUN = {
                "arms": {f"{arm}?": {"mark?": marks.MARKS + marks.ACTION_MARKS + (marks.FAILED, marks.LIMIT, marks.ROOM),
                                     "by?": ("code", "judge"),
                                     "reason?": prompt.ARM_REASONS + (prompt.BROKEN, NO_MARK),
-                                    "outcome?": reader.OUTCOMES, **{f"{k}?": int for k in COUNT},
+                                    "outcome?": reader.OUTCOMES + ("judge error",), **{f"{k}?": int for k in COUNT},
                                     **{f"{k}?": read.number for k in TIMES}} for arm in prompt.ARMS}}],
 }
 
@@ -78,8 +85,31 @@ def fixed_counter():
         yield kind
 
 
-def digest(path):
-    return sha256(Path(path).read_bytes()).hexdigest()
+def checkout_commit():
+    """Identity of the checkout that supplies both harness and product; None outside Git."""
+    root = Path(__file__).resolve().parents[3]
+    if not (root / ".git").exists():
+        return None
+    if any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+        raise RehearsalError("cannot bind the checkout commit with Git directory overrides")
+    try:
+        result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise RehearsalError("cannot read the checkout commit; Git is unavailable or failed") from None
+    return result.stdout.strip()
+
+
+def checkout_source():
+    """Private identity of Python source, including uncommitted and untracked harness/product files."""
+    root, digest = Path(__file__).resolve().parents[3], sha256()
+    paths = set(root.glob("*.py")) | set((root / "bench" / "instruments").rglob("*.py"))
+    for package in root.iterdir():
+        if package.is_dir() and (package / "__init__.py").is_file():
+            paths.update(package.rglob("*.py"))
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(root)).encode() + b"\0" + sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def write(path, value):
@@ -96,18 +126,23 @@ def load(path, default=None):
 
 def checked_moments(built, cases_sha):
     """Stage 1's record, bound to this case file, each moment's folder checked against its hashes."""
-    from .check import fingerprint
+    from .check import checked_fingerprint as fingerprint
 
-    record = read.load_public(built / RECORD_NAME, RECORD)
+    data = (built / RECORD_NAME).read_bytes()
+    snapshot = SimpleNamespace(name=RECORD_NAME, open=lambda **kwargs: io.StringIO(data.decode("utf-8")))
+    record = read.load_public(snapshot, RECORD)
+    check_links(built, record)
     if record["cases_sha256"] != cases_sha:
         raise RehearsalError("the cases are not those stage 1 built")
     hashes = {}
     for moment in record["moments"]:
+        if moment["sha256"]["record"] != entry_hash(moment):
+            raise RehearsalError("the record's counts do not match their hash")
         expected = {k: v for k, v in moment["sha256"].items() if k != "record"}
         if fingerprint(folder(built, moment["moment"])) != expected:
-            raise RehearsalError("a moment does not match its record")
+            raise MomentChanged("a moment does not match its record")
         hashes[moment["moment"]] = expected
-    return record, hashes
+    return record, hashes, sha256(data).hexdigest()
 
 
 def open_run(out, state):
@@ -116,6 +151,8 @@ def open_run(out, state):
     together."""
     private = out / PRIVATE
     if out.exists():
+        if (private / "invalid.json").exists():
+            raise RehearsalError("the run is invalid after a moment changed; use a fresh output folder")
         held = load(private / STATE)
         if not isinstance(held, dict) or "key" not in held:
             raise RehearsalError("the folder holds no run to continue")
@@ -134,10 +171,28 @@ def open_run(out, state):
     return key
 
 
-def moment_records(moment, private, turn):
+def moment_records(moment, private, turn, reuse=True, expected=None):
     """The moment's export, kept when whole, else built again."""
+    from .check import checked_fingerprint as fingerprint
+
+    expected = expected if expected is not None else fingerprint(moment.db.parent)
     path = private / f"export-{turn}.jsonl"
-    return prompt.load_export(prompt.kept_export(path) or prompt.export(moment, path))
+    if not (prompt.kept_export(path, expected) if reuse else None):
+        prompt.export(moment, path)
+    if prompt.kept_export(path, expected) is None:
+        raise MomentChanged("the export does not match its moment files")
+    return prompt.load_export(path)
+
+
+def check_moment(built, turn, expected, private):
+    """Only completed work from an unchanged moment may be reused."""
+    from .check import checked_fingerprint as fingerprint
+
+    path = folder(built, turn)
+    if fingerprint(path) != expected or any((path / prompt.STORE).with_name(prompt.STORE + suffix).exists()
+                                          for suffix in ("-wal", "-shm", "-journal")):
+        write(private / "invalid.json", {"cause": "a moment changed during the run"})
+        raise RehearsalError("a moment changed during the run")
 
 
 def settle(moment, turn, tools, store, records, i, case, *, window, answers, reserve, cap, step_seconds, route):
@@ -183,14 +238,18 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
     """Run every case of every built moment on every arm, mark the replies and write the records."""
     reader.check_seconds(step_seconds)
     with fixed_counter() as kind:
-        return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
-                      cap=cap, step_seconds=step_seconds, kind=kind)
+        try:
+            return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
+                          cap=cap, step_seconds=step_seconds, kind=kind)
+        except MomentChanged:
+            private = Path(out) / PRIVATE
+            if private.is_dir():
+                write(private / "invalid.json", {"cause": "a moment changed during the run"})
+            raise
 
 
 def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, cap, step_seconds, kind):
     from hermes_lcm.mcp_reader import StoreReader
-
-    from .check import fingerprint
 
     if getattr(route, "name", None) not in reader.NAMES or not isinstance(route, reader.Route) or \
             getattr(judge, "name", None) not in marks.NAMES or not isinstance(judge, marks.Judge):
@@ -199,15 +258,26 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     reader.check_room(answers)
     built, out = Path(built).resolve(), Path(out).resolve()
     cases, cases_sha = case_snapshot(cases_path)
-    stage1, hashes = checked_moments(built, cases_sha)
-    state = {"built": digest(built / RECORD_NAME), "cases_sha256": cases_sha, "reader": route.name,
+    try:
+        stage1, hashes, built_sha = checked_moments(built, cases_sha)
+    except MomentChanged as error:
+        # No saved state has matched yet: this refusal says nothing about the output run.
+        raise RehearsalError(str(error)) from None
+    state = {"built": built_sha, "moment_hashes": {str(k): v for k, v in hashes.items()},
+             "checkout_commit": checkout_commit(), "checkout_source": checkout_source(),
+             "cases_sha256": cases_sha, "reader": route.name,
              "reader_fingerprint": route.fingerprint(), "judge": judge.name, "judge_fingerprint": judge.fingerprint(),
              "counter": kind, "window": window, "answers": answers, "reserve": reserve, "cap": cap,
              "step_seconds": step_seconds}
     key = open_run(out, state)
     private = out / PRIVATE
+    inflight = load(private / "inflight.json", {})
+    interrupted = inflight.get("moment")
+    if interrupted is not None and inflight.get("sha256") != hashes.get(interrupted):
+        raise RehearsalError("the interrupted moment has another file hash")
     results = {i: load(private / CASES / f"case-{i}.json") for i in range(len(cases))}
-    results = {i: r for i, r in results.items() if isinstance(r, dict)}
+    results = {i: r for i, r in results.items() if isinstance(r, dict) and i != inflight.get("case")
+               and ("moment" not in r.get("row", {}) or r.get("sha256") == hashes.get(cases[i]["turn"]))}
     tools_seen = load(private / "tools.json", {})
     for turn in dict.fromkeys(case["turn"] for case in cases):  # a missing tools.json is built again
         members = [i for i, entry in enumerate(stage1["cases"]) if entry["turn"] == turn and i not in results]
@@ -217,17 +287,26 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         members = [i for i in members if i not in results]
         if turn not in hashes or (not members and tools_seen):  # a moment stage 1 left out has no folder
             continue
+        check_moment(built, turn, hashes[turn], private)
+        write(private / "inflight.json", {"moment": turn, "sha256": hashes[turn],
+                                         **({"case": inflight["case"]} if turn == interrupted and
+                                            "case" in inflight else {})})
         with ExitStack() as stack:
-            moment = prompt.Moment.from_folder(folder(built, turn))
+            try:
+                moment = prompt.Moment.from_folder(folder(built, turn))
+            except (OSError, ValueError, TypeError, KeyError):
+                raise MomentChanged("a moment changed during the run") from None
             with clock.at(moment.t_time):  # the moment's connections are opened at T
                 stack.enter_context(moment)
             store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
-            records = moment_records(moment, private, turn)
+            records = moment_records(moment, private, turn, reuse=turn != interrupted, expected=hashes[turn])
             tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
             tools_seen.update(tools)
             if load(private / "tools.json") != tools_seen:  # written whole before it is used
                 write(private / "tools.json", tools_seen)
+            check_moment(built, turn, hashes[turn], private)
             for i in members:
+                write(private / "inflight.json", {"moment": turn, "case": i, "sha256": hashes[turn]})
                 try:
                     results[i] = settle(moment, turn, tools, store, records, i, cases[i], window=window,
                                         answers=answers, reserve=reserve, cap=cap, step_seconds=step_seconds,
@@ -235,7 +314,12 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 except reader.Stuck as stuck:  # recorded; the case has no file, so continuing does it again
                     write(private / "stopped.json", {"case": i, "cause": "a route did not end after its time limit"})
                     raise RehearsalError(str(stuck)) from None
+                check_moment(built, turn, hashes[turn], private)
+                results[i]["sha256"] = hashes[turn]
                 write(private / CASES / f"case-{i}.json", results[i])
+                write(private / "inflight.json", {"moment": None})
+        check_moment(built, turn, hashes[turn], private)
+        write(private / "inflight.json", {"moment": None})
     judged = load(private / JUDGED, {})
     ids = {(i, arm): line["id"] for i, r in results.items() for arm, line in r["arms"].items()}
     pending = {(i, arm): line["reply"] or "" for i, r in results.items() for arm, line in r["arms"].items()
@@ -245,7 +329,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     # Written whole before the judge reads it, in the order of the random ids.
     given_input = sorted([entry["item"] for entry in judged.values()] + items, key=lambda item: item["id"])
     if not (private / "judge-input.jsonl").exists() or [json.loads(line) for line in (
-            private / "judge-input.jsonl").read_text(encoding="utf-8").splitlines()] != given_input:
+            private / "judge-input.jsonl").read_text(encoding="utf-8").split("\n") if line.strip()] != given_input:
         with whole(private / "judge-input.jsonl") as stream:
             marks.write_lines(stream, given_input)
     key_back = {**{line_id: entry["case"] for line_id, entry in judged.items()},
@@ -253,12 +337,15 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     if load(private / "judge-key.json") != key_back:
         write(private / "judge-key.json", key_back)
     for item in items:
+        cause = None
         try:
             given = judge.mark(dict(item))
-        except Exception:  # noqa: BLE001 - a judge failure leaves this reply unmarked, counted
+        except Exception as error:  # noqa: BLE001 - private cause; public record carries only the failed outcome
             given = None
+            cause = f"{type(error).__name__}: {error}"
         judged[item["id"]] = {"case": back[item["id"]], "item": item,
-                              "mark": given if given in item["marks"] else None}
+                              "mark": given if given in item["marks"] else None,
+                              **({"cause": cause} if cause else {})}
     if items:  # the judge's marks, private
         write(private / JUDGED, judged)
     table = []
@@ -269,28 +356,38 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             entry = dict(line["entry"])
             if line["id"] in judged:
                 mark = judged[line["id"]]["mark"]
-                entry.update({"mark": mark, "by": "judge"} if mark else {"reason": NO_MARK})
+                entry.update({"mark": marks.FAILED, "by": "judge", "outcome": "judge error"}
+                             if "cause" in judged[line["id"]] else
+                             {"mark": mark, "by": "judge"} if mark else {"reason": NO_MARK})
+            if entry.get("outcome") == "judge error":
+                line["entry"] = entry
             row["arms"][arm] = entry
+        case_path = private / CASES / f"case-{i}.json"
+        if i in results and load(case_path) != result:
+            write(case_path, result)
         table.append(row)
     complete = len(results) == len(cases)
     drawn = 0
     if complete:
         sheet = private / "person-sheet.jsonl"
-        if not sheet.exists():
-            replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
-                       if line["entry"].get("outcome") == "reply"}  # only replies go onto the sheet
-            marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
-                      for i, row in enumerate(table) for arm, entry in row["arms"].items()}
+        replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
+                   if line["entry"].get("outcome") == "reply"}
+        marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
+                  for i, row in enumerate(table) for arm, entry in row["arms"].items()}
+        sample_hash = sha256(json.dumps([[i, arm, line["id"], line["reply"], table[i]["arms"][arm]]
+                                         for i, r in sorted(results.items())
+                                         for arm, line in sorted(r["arms"].items())], sort_keys=True).encode()).hexdigest()
+        binding = private / "person-source.json"
+        if not sheet.exists() or not (private / "person-key.json").exists() or load(binding) != sample_hash:
+            write(binding, None)  # invalidate before either member of the pair can change
             rows, sheet_key = marks.sheet(replies, cases, marked, key)
             write(private / "person-key.json", sheet_key)
             with whole(sheet) as stream:
                 marks.write_lines(stream, rows)
-        drawn = len(sheet.read_text(encoding="utf-8").splitlines())
+            write(binding, sample_hash)  # published last: an interrupted sheet/key rebuild is retried
+        drawn = sum(bool(line.strip()) for line in sheet.read_text(encoding="utf-8").split("\n"))
     for turn, expected in hashes.items():  # the chain writes nothing into what stage 1 built
-        if fingerprint(folder(built, turn)) != expected or any(
-                (folder(built, turn) / prompt.STORE).with_name(prompt.STORE + s).exists()
-                for s in ("-wal", "-shm", "-journal")):
-            raise RehearsalError("a moment changed during the run")
+        check_moment(built, turn, expected, private)
     record = {"reader": route.name, "judge": judge.name, "counter": kind, "window": window, "answers": answers,
               "reserve": reserve, "cap": cap, "step_seconds": step_seconds, "seed": SEED, "cases_sha256": cases_sha,
               "complete": complete, "drawn_for_person": drawn, "cases": table}
@@ -312,7 +409,9 @@ def person(out, filled):
             if line.strip():
                 row = json.loads(line)
                 entry = key.get(row.get("id"))
-                if entry is None or row.get("person") not in row.get("marks", ()) or entry["mark"] is None \
+                if entry is None:
+                    raise RehearsalError("the person's sheet has a row absent from this run's key")
+                if row.get("person") not in row.get("marks", ()) or entry["mark"] is None \
                         or entry["mark"] in (marks.FAILED, marks.LIMIT, marks.ROOM):
                     continue
                 compared, differ = found.get(entry["by"], (0, 0))

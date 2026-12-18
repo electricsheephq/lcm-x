@@ -180,10 +180,8 @@ def entry_hash(entry):
     return sha256(json.dumps({k: v for k, v in entry.items() if k != "sha256"}, sort_keys=True).encode()).hexdigest()
 
 
-def verify(out, words_path=None):
-    from .check import verify as check
-
-    record = read.load_public(out / RECORD_NAME, RECORD)
+def check_links(out, record):
+    """The case/moment bijection and folder membership, shared by verify and chain."""
     cases = {entry["case"]: entry for entry in record["cases"]}
     moments = {entry["moment"]: entry for entry in record["moments"]}
     mismatch = len(cases) != len(record["cases"]) or len(moments) != len(record["moments"])
@@ -202,7 +200,17 @@ def verify(out, words_path=None):
             mismatch |= entry is None or "reason" in entry or entry.get("moment") != moment["moment"]
     named = {folder(out, turn).name for turn in moments}
     if mismatch or {path.name for path in out.glob("moment-*")} != named:  # no folder the record does not name
-        return "the record's cases do not match its moments\n", True
+        raise RehearsalError("the record's cases do not match its moments")
+
+
+def verify(out, words_path=None):
+    from .check import verify as check
+
+    record = read.load_public(out / RECORD_NAME, RECORD)
+    try:
+        check_links(out, record)
+    except RehearsalError as error:
+        return str(error) + "\n", True
     words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
     lines, failed = [], False
     for moment in record["moments"]:

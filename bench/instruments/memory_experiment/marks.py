@@ -68,7 +68,7 @@ class ScriptedJudge(Judge):
     def mark(self, item):
         if item["marks"] == list(ACTION_MARKS):
             return "unclear"
-        reply = item["reply"].casefold()
+        reply = unicodedata.normalize("NFC", item["reply"]).casefold()
         if not reply.strip():
             return "broken reply"
         expected, stale = (exact(item[key]).casefold() for key in ("expected", "stale"))

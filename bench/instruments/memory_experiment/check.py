@@ -8,6 +8,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
+
 from .asof import HOME, MOMENT, PAYLOADS, REF, RELATIONS, ROTATION, STORE, AsofError, attached_when_stored, \
     check_indexes, open_check, quote, stamp
 
@@ -70,6 +72,17 @@ def fingerprint(folder):
     return {"store": digest(folder / STORE), "moment": digest(folder / MOMENT), "saved_results": files.hexdigest()}
 
 
+class MomentChanged(RehearsalError):
+    """A moment's integrity could not be established; saved run work is invalid."""
+
+
+def checked_fingerprint(folder):
+    try:
+        return fingerprint(folder)
+    except OSError:
+        raise MomentChanged("a moment changed during the run") from None
+
+
 def kept_counts(folder):
     """The public counts that the rebuilt store and its folder show by themselves."""
     from hermes_lcm.readonly_store import open_readonly_connection
@@ -97,8 +110,13 @@ def verify(folder, words=(), expected=None, counts=None, turn=None):
     from hermes_lcm.readonly_store import open_readonly_connection
 
     folder = Path(folder)
-    if expected is not None and fingerprint(folder) != expected:
-        return ["the artifact does not match its record"]
+    if expected is not None:
+        try:
+            matches = fingerprint(folder) == expected
+        except OSError:
+            matches = False
+        if not matches:
+            return ["the artifact does not match its record"]
     if counts is not None and any(counts[key] != value for key, value in kept_counts(folder).items()):
         return ["a count in the record does not match the store"]
     moment = json.loads((folder / MOMENT).read_text(encoding="utf-8"))
