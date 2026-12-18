@@ -473,8 +473,8 @@ def test_the_gate_holds_each_answer_under_the_cap_and_all_answers_under_the_set_
            for i in range(200, 0, -1)]
     shown = SimpleNamespace(system="s", user="u")
     with main.moment:
-        for arm, call, cap in (("G", ("search", {"query": "ferry", "limit": 200}), 300),
-                               ("A", ("lcm_grep", {"query": "ferry", "limit": 200}), 80)):
+        for arm, call, cap in (("G", ("search", {"query": "ferry", "limit": 200}), 450),
+                               ("A", ("lcm_load_session", {"session_id": "s2", "limit": 200}), 450)):
             gate = reader.Gate(arm, main.moment, None if arm == "G" else StoreReaderFor(main), big, cap=cap)
             text, _ = gate.call(*call)
             note = reader.cut_note(cap, next(d for d in gate.definitions if d["name"] == call[0]))
@@ -482,23 +482,23 @@ def test_the_gate_holds_each_answer_under_the_cap_and_all_answers_under_the_set_
             taken = set(next(d for d in gate.definitions if d["name"] == call[0])["inputSchema"]["properties"])
             named = set(note.split("other ")[1].split(" for the rest")[0].split(", "))
             assert named and named <= taken and "offset" not in named, (arm, named)
-        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+        gate = reader.Gate("G", main.moment, None, big, cap=450, budget=1000)
         outcome, reply, exchange, counts = reader.ask(Calls([("search", {"query": "ferry", "limit": 200})]), shown,
                                                       gate)
         results = [entry["result"] for entry in exchange]
         assert outcome == "room used up" and reply is None and results[-1] == reader.ROOM_UP
         assert prompt.count(json.dumps(exchange)) <= 1000 and len(results) < reader.LIMIT
-        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+        gate = reader.Gate("G", main.moment, None, big, cap=450, budget=1000)
         huge = ("search", {"query": "ferry " + "word " * 2000})  # a call that alone passes the room
         outcome, reply, exchange, counts = reader.ask(Calls([huge, "seven"]), shown, gate)
         assert (outcome, reply, counts["requests"], counts["tool_calls"]) == ("reply", "seven", 2, 1)
         assert exchange == [{"name": "search", "arguments": {}, "result": reader.TOO_BIG, "refused": False}]
-        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+        gate = reader.Gate("G", main.moment, None, big, cap=450, budget=1000)
         outcome, reply, exchange, counts = reader.ask(Calls([huge, huge]), shown, gate)
         assert (outcome, reply, counts["requests"]) == ("room used up", None, 2)
         assert prompt.count(json.dumps(exchange)) <= 1000
         assert marks.by_code({"kind": "old fact", "expected": "x"}, outcome, reply) == marks.ROOM
-        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+        gate = reader.Gate("G", main.moment, None, big, cap=450, budget=1000)
 
         class Heeds(Calls):  # answers once it is told that the room is used up
             def step(self, prompt_, tools, exchange):
@@ -574,6 +574,97 @@ def test_a_cap_smaller_than_its_own_note_is_refused_at_the_start(ran, tmp_path):
         chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES), marks.ScriptedJudge(),
                     cap=8)
     assert not (tmp_path / "run").exists()
+
+
+def test_a_too_small_cap_or_set_aside_is_refused_and_the_advice_reaches_content(main, tmp_path):
+    """Points 3 and 4: a set-aside that cannot hold one refused call is refused at the start, like a cap too small
+    for its note; at the smallest cap allowed, following a cut answer's advice reaches content in A and in G."""
+    with pytest.raises(RehearsalError, match="does not hold one refused call"):
+        reader.Gate("G", main.moment, budget=reader.margin())
+    def allowed(cap):
+        try:
+            reader.check_cap(cap)
+        except RehearsalError:
+            return False
+        return True
+
+    smallest = next(cap for cap in range(1, 4000) if allowed(cap))
+    with pytest.raises(RehearsalError, match="does not hold its own cut-off note"):
+        reader.Gate("G", main.moment, cap=smallest - 1)
+    from hermes_lcm.mcp_reader import StoreReader
+
+    moment, _ = long_message(tmp_path / "long")
+    with clock.at(moment.t_time), moment:
+        records = prompt.load_export(prompt.export(moment, tmp_path / "export.jsonl"))
+    store_id = next(int(r["id"].split()[1]) for r in records if "lighthouse" in r["text"])
+    store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+    for arm, tool, key in (("A", "lcm_expand", {"store_id": store_id}), ("G", "read", {"id": f"message {store_id}"})):
+        gate = reader.Gate(arm, moment, store, records, cap=smallest)
+        first, _ = gate.call(tool, {**key, "max_tokens": 4000})
+        assert first.endswith(reader.cut_note(smallest, next(d for d in gate.definitions if d["name"] == tool)))
+        page = json.loads(gate.call(tool, {**key, "max_tokens": 100})[0])  # the advice
+        assert "lighthouse" in page["content"] and page["has_more"], arm
+        more = json.loads(gate.call(tool, {**key, "max_tokens": 100,
+                                           "content_offset": len(page["content"])})[0])
+        assert more["content"] and more["content"] != page["content"], arm
+
+
+def long_message(directory):
+    """A store with one long message (about 6,000 tokens) before the turn."""
+    db, home = directory / "store.sqlite3", directory / "home"
+    home.mkdir(parents=True)
+    with fixture.Clock() as clock_, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock_, stack)
+        w.say("s", "c", "user", "The lighthouse log. " + " ".join(f"Entry {i}: the lamp was lit." for i in range(1200)))
+        turn = w.say("s", "c", "user", "What does the log say?")
+    asof.build(db, home / asof.PAYLOADS, turn, directory / "m")
+    return prompt.Moment.from_folder(directory / "m"), turn
+
+
+def test_A_answers_lose_the_reader_envelope_like_G(main):
+    """Point 5: the store reader's envelope (its id and flags, about 99 tokens an answer) is in no arm's answers,
+    so the room is charged alike; the product's own JSON is kept byte for byte."""
+    from hermes_lcm.mcp_reader import StoreReader
+
+    store = StoreReader(main.moment.db, main.moment.home, config=main.moment.config(), environ={})
+    for raw in ("{}", '{"a": 1, "b": [2]}', "plain text", '{"error": "x"}'):
+        assert reader.unwrap(store.envelope(raw, None)) == raw
+    assert reader.unwrap('{"store_uuid": 1') == '{"store_uuid": 1'  # anything else is kept
+    with main.moment:
+        text, _ = reader.Gate("A", main.moment, store).call("lcm_describe", {"session_id": "s2"})
+        enveloped, _ = store.call("lcm_describe", {"session_id": "s2"})
+    assert "store_uuid" not in text and "store_uuid" in enveloped and reader.unwrap(enveloped) == text
+    assert prompt.count(enveloped) - prompt.count(text) > 50
+
+
+def test_an_oversized_call_to_a_missing_tool_is_a_refusal(main):
+    """Point 4: a call that does not fit, to a tool the arm lacks, is counted as a refusal, with its answer's
+    bytes."""
+    shown = SimpleNamespace(system="s", user="u")
+    gate = reader.Gate("G", main.moment, None, [], budget=200)
+    outcome, _, exchange, counts = reader.ask(Calls([("lcm_grep", {"query": "x " * 2000}), "seven"]), shown, gate)
+    assert outcome == "reply" and exchange[0]["refused"] and exchange[0]["result"] == reader.TOO_BIG
+    assert (counts["refused"], counts["tool_bytes"]) == (1, len(reader.TOO_BIG.encode()))
+
+
+def test_a_moment_stage_1_left_out_leaves_its_cases_out_and_the_run_goes_on(stores, tmp_path):
+    """Point 2: when stage 1 left the first moment out, its cases are left out under stage 1's reason and counted;
+    the other moments run."""
+    full = stores("handover", "batch")
+    cases = cases_for(full)
+    first = cases[0]["turn"]
+    cases = [{**case, "holds": first + 1} if case["turn"] == first else case for case in cases]  # not before T
+    path = tmp_path / "cases.jsonl"
+    path.write_text("".join(json.dumps(case) + "\n" for case in cases), encoding="utf-8")
+    record1 = run.asof(full.b, full.b_payloads, path, tmp_path / "built")
+    assert first not in {moment["moment"] for moment in record1["moments"]} and record1["moments"]
+    record = chain.chain(tmp_path / "built", path, tmp_path / "run", reader.ScriptedReader(RULES),
+                         marks.ScriptedJudge())
+    reasons = [row.get("reason") for row in record["cases"]]
+    assert record["complete"] and [r for c, r in zip(cases, reasons) if c["turn"] == first] == [
+        "the answer's message is not before the turn"] * sum(c["turn"] == first for c in cases)
+    assert any(row["arms"] for row in record["cases"])
+    assert "the answer's message is not before the turn" in chain.reading(tmp_path / "run")
 
 
 def test_export_holds_everything_the_tools_can_return_and_nothing_else(main, tmp_path, monkeypatch):
@@ -711,8 +802,13 @@ def test_two_runs_of_A_are_compared_only_where_both_replied():
     text = reading.render(synthetic([{"A": right, "A2": failed}, {"A": failed, "A2": right}, {"A": right, "A2": wrong},
                                      {"A": right, "A2": right}, {"A": right, "A2": limit}, {"A": room_, "A2": right}]),
                           None)
-    assert ("The two runs of A: 1 of 2 cases where both replied carry different marks; 4 cases left out because a run "
-            "failed or ended at a limit.") in text
+    unmarked = {"outcome": "reply", "reason": chain.NO_MARK}  # a reply the judge gave no valid mark
+    text = reading.render(synthetic([{"A": right, "A2": failed}, {"A": failed, "A2": right}, {"A": right, "A2": wrong},
+                                     {"A": right, "A2": right}, {"A": right, "A2": limit}, {"A": room_, "A2": right},
+                                     {"A": right, "A2": unmarked}, {"A": right, "A2": {"reason": prompt.OVER}}]),
+                          None)
+    assert ("The two runs of A: 1 of 2 cases where both replied carry different marks; 5 cases left out because a run "
+            "failed, ended at a limit or has no valid mark.") in text
     text = reading.render(synthetic([{"A": right, "A2": failed}, {"A": limit, "A2": limit}]), None)
     assert "The two runs of A: no case where both replied; 2 cases left out" in text and " of 0 " not in text
 

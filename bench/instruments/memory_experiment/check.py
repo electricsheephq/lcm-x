@@ -1,6 +1,7 @@
 """Check a built store again: nothing from T or later, word indexes match their rows, product read-only open,
 marker words. Every message is a fixed string; nothing taken from the store is ever printed."""
 
+import codecs
 import hashlib
 import json
 import sqlite3
@@ -14,27 +15,24 @@ PRESENT = "(EXISTS (SELECT 1 FROM messages m WHERE m.session_id = {0}) OR {0} = 
 PARENT = "(CASE WHEN json_valid(k.value) THEN json_extract(k.value, '$') END)"
 KEPT = "EXISTS (SELECT 1 FROM messages m WHERE m.store_id = {})"
 LATER = (
-    ("a message from T or later", "SELECT 1 FROM messages WHERE store_id >= :turn OR ingested_at IS NULL "
-     "OR ingested_at > :t"),
-    ("a summary created at T or later", "SELECT 1 FROM summary_nodes WHERE created_at IS NULL OR created_at >= :t"),
-    ("a summary published at T or later", "SELECT 1 FROM summary_node_provenance WHERE created_at >= :t"),
     ("a summary whose source is not kept",
      "SELECT 1 FROM summary_nodes n, json_each(n.source_ids) j WHERE NOT EXISTS ("
      "SELECT 1 FROM messages m WHERE n.source_type = 'messages' AND m.store_id = j.value) AND NOT EXISTS ("
      "SELECT 1 FROM summary_nodes c WHERE n.source_type = 'nodes' AND c.node_id = j.value)"),
     ("a summary in a session with no message before T",
      f"SELECT 1 FROM summary_nodes n WHERE NOT {PRESENT.format('n.session_id')}"),
-    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at >= :t"),
+    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at IS NULL OR created_at >= :t"),
     ("a link to a session with no message before T", "SELECT 1 FROM session_lineage s WHERE NOT "
      f"{PRESENT.format('s.child_session_id')} OR NOT {PRESENT.format('s.parent_session_id')}"),
     ("a rotation link to a session with no message before T",
      "SELECT 1 FROM metadata k WHERE substr(k.key, 1, 29) = 'rotation_predecessor_session:' AND (NOT "
      f"{PRESENT.format('substr(k.key, 30)')} OR NOT {PRESENT.format(PARENT)})"),
-    ("a relation made at T or later", f"SELECT 1 FROM message_relations s WHERE s.created_at >= :t OR NOT "
+    ("a relation made at T or later", f"SELECT 1 FROM message_relations s WHERE s.created_at IS NULL OR s.created_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')} OR (s.related_store_id IS NOT NULL AND NOT {KEPT.format('s.related_store_id')})"),
-    ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at >= :t OR NOT "
+    ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at IS NULL OR s.created_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')}"),
-    ("a copy marker made at T or later", f"SELECT 1 FROM lcm_message_copy s WHERE s.marked_at >= :t OR NOT "
+    ("a copy marker made at T or later", "SELECT 1 FROM lcm_message_copy s WHERE s.marked_at IS NULL "
+     "OR s.marked_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')} OR (s.copy_of IS NOT NULL AND NOT {KEPT.format('s.copy_of')})"),
 )
 
@@ -91,10 +89,11 @@ def kept_counts(folder):
                 "bytes": (folder / STORE).stat().st_size}
 
 
-def verify(folder, words=(), expected=None, counts=None):
+def verify(folder, words=(), expected=None, counts=None, turn=None):
     """Return the problems found in one moment's folder (empty when it passes). With ``expected`` (the public
     record's hashes), a folder that does not match is refused before anything else is read; with ``counts`` (the
-    record's), the counts the store shows by itself must equal them."""
+    record's), the counts the store shows by itself must equal them; with ``turn`` (the entry's), the folder's own
+    turn must be the same."""
     from hermes_lcm.readonly_store import open_readonly_connection
 
     folder = Path(folder)
@@ -103,6 +102,17 @@ def verify(folder, words=(), expected=None, counts=None):
     if counts is not None and any(counts[key] != value for key, value in kept_counts(folder).items()):
         return ["a count in the record does not match the store"]
     moment = json.loads((folder / MOMENT).read_text(encoding="utf-8"))
+    if turn is not None and moment.get("turn") != turn:  # the public entry's turn against the folder's own
+        return ["the moment's turn is not its entry's"]
+    imported_messages = dict(moment.get("imported_messages", []))
+    imported_summaries = dict(moment.get("imported_summaries", []))
+
+    def message_time(store_id, written):
+        return imported_messages.get(store_id, stamp(written))
+
+    def summary_time(node_id, written):
+        return imported_summaries.get(node_id, stamp(written))
+
     db, payloads = folder / STORE, folder / HOME / PAYLOADS
     problems = []
     try:
@@ -115,6 +125,14 @@ def verify(folder, words=(), expected=None, counts=None):
     with closing(open_readonly_connection(db)) as conn:
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         arguments = {"turn": moment["turn"], "t": moment["t_time"], "session": moment["session"]}
+        if any(store_id >= moment["turn"] or message_time(store_id, written) > moment["t_time"]
+               for store_id, written in conn.execute("SELECT store_id, ingested_at FROM messages")):
+            problems.append("a message from T or later")
+        for table, problem in (("summary_nodes", "a summary created at T or later"),
+                               ("summary_node_provenance", "a summary published at T or later")):
+            if table in tables and any(summary_time(node_id, written) >= moment["t_time"]
+                                       for node_id, written in conn.execute(f"SELECT node_id, created_at FROM {table}")):
+                problems.append(problem)
         for problem, sql in LATER:
             table = sql.split(" FROM ", 1)[1].split()[0]
             if table in tables and conn.execute(sql, arguments).fetchone():
@@ -124,7 +142,7 @@ def verify(folder, words=(), expected=None, counts=None):
                 "WHERE instr(content, 'ref=') > 0 OR instr(tool_calls, 'ref=') > 0"):
             for text in texts:
                 for opener, ref in REF.findall(text) if isinstance(text, str) else ():
-                    namings.setdefault(ref, []).append((store_id, None, None, stamp(written),
+                    namings.setdefault(ref, []).append((store_id, None, None, message_time(store_id, written),
                                                         opener.startswith("GC'd")))
     for path in sorted(payloads.iterdir()) if payloads.is_dir() else ():
         try:
@@ -142,13 +160,20 @@ def verify(folder, words=(), expected=None, counts=None):
 
 def contains(path, words, size=1 << 24):
     """Which words the file holds (any case), read once in overlapping blocks so a large store stays out of memory."""
-    needles, found, tail = [word.lower().encode() for word in words], set(), b""
+    needles, found, tail = [word.encode().lower() for word in words], set(), b""
+    folded, text_tail = [word.casefold() for word in words], ""
     keep = max(map(len, needles), default=1)
+    text_keep = max(map(len, folded), default=1)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     with open(path, "rb") as stream:
         while block := stream.read(size):
-            text = (tail + block).lower()
-            found |= {i for i, needle in enumerate(needles) if needle in text}
-            tail = block[-keep:]
+            binary = (tail + block).lower()
+            text = text_tail + decoder.decode(block).casefold()
+            found |= {i for i, needle in enumerate(needles) if needle in binary}
+            found |= {i for i, needle in enumerate(folded) if needle in text}
+            tail, text_tail = binary[-keep:], text[-text_keep:]
+        text = text_tail + decoder.decode(b"", final=True).casefold()
+        found |= {i for i, needle in enumerate(folded) if needle in text}
     return found
 
 
@@ -165,13 +190,12 @@ def marker_hits(db, payloads, words):
         for table in tables if words else ():  # one pass over each table for all words
             text = " || ' ' || ".join(f"COALESCE(CAST({quote(row[1])} AS TEXT), '')"
                                       for row in conn.execute(f"PRAGMA table_info({quote(table)})"))
-            flags = conn.execute("SELECT " + ", ".join(f"MAX(instr(lower({text}), lower(?{i + 1})) > 0)"
-                                                       for i in range(len(words))) + f" FROM {quote(table)}",
-                                 words).fetchone()
-            hits |= {(i, "a table") for i, flag in enumerate(flags) if flag}
+            for (value,) in conn.execute(f"SELECT CAST(({text}) AS BLOB) FROM {quote(table)}"):
+                folded = value.decode("utf-8", errors="replace").casefold()
+                hits |= {(i, "a table") for i, word in enumerate(words) if word.casefold() in folded}
         for i, word in enumerate(words):
             hits |= {(i, "a word index") for name in ("messages_fts", "messages_fts_stem", "nodes_fts") if
-                     conn.execute(f"SELECT 1 FROM {name} WHERE {name} MATCH ? LIMIT 1", ('"' + word + '"',)).fetchone()}
+                     conn.execute(f"SELECT 1 FROM {name} WHERE {name} MATCH ? LIMIT 1", ('"' + word.replace('"', '""') + '"',)).fetchone()}
     hits |= {(i, "the store's bytes") for i in contains(db, words)}
     files = sorted(payloads.iterdir()) if payloads.is_dir() else []
     hits |= {(i, "the saved results") for path in files for i in contains(path, words)}

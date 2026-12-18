@@ -168,7 +168,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             getattr(judge, "name", None) not in marks.NAMES or not isinstance(judge, marks.Judge):
         raise RehearsalError("a run names its reader route and its judge route")
     reader.check_cap(cap)
-    built, out = Path(built), Path(out)
+    reader.check_room(answers)
+    built, out = Path(built).resolve(), Path(out).resolve()
     cases, cases_sha = read_cases(cases_path), digest(cases_path)
     stage1, hashes = checked_moments(built, cases_sha)
     kind = counter()
@@ -187,7 +188,7 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             results[i] = {"row": {"reason": stage1["cases"][i]["reason"]}, "arms": {}}
             write(private / CASES / f"case-{i}.json", results[i])
         members = [i for i in members if i not in results]
-        if not members and tools_seen:
+        if turn not in hashes or (not members and tools_seen):  # a moment stage 1 left out has no folder
             continue
         with ExitStack() as stack:
             moment = prompt.Moment.from_folder(folder(built, turn))

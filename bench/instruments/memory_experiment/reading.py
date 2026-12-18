@@ -9,6 +9,11 @@ from statistics import median
 from .marks import FAILED, LIMIT, ROOM, good
 
 NO_REPLY = {FAILED, LIMIT, ROOM}  # marks of a run that gave no reply
+
+
+def ran(entry):
+    """The arm ran for the case (it has a mark, or an outcome the judge could not mark); a refused arm did not."""
+    return "mark" in entry or "outcome" in entry
 from .prompt import ARMS
 
 SEED, DRAWS = 20261219, 10_000
@@ -87,18 +92,20 @@ def render(record, person=None):
     lines += ["", "Cases out of each pair, by reason:", "", "| arm | reason | cases |", "|---|---|---|"]
     for arm, left in lefts.items():
         lines += [f"| {arm} | {reason} | {n} |" for reason, n in sorted(left.items())]
-    both = [case for case in record["cases"] if all("mark" in case["arms"].get(a, {}) for a in ("A", "A2"))]
-    # Only where both runs gave a reply: a failed run, or one that ended at the limit of calls or of room, is apart.
-    paired = [case for case in both if not {case["arms"]["A"]["mark"], case["arms"]["A2"]["mark"]} & NO_REPLY]
+    # Only where both runs gave a reply with a valid mark: a failed run, one that ended at the limit of calls or of
+    # room, or a reply the judge gave no valid mark is counted apart.
+    both = [case for case in record["cases"] if all(ran(case["arms"].get(a, {})) for a in ("A", "A2"))]
+    paired = [case for case in both if all("mark" in case["arms"][a] for a in ("A", "A2"))
+              and not {case["arms"]["A"]["mark"], case["arms"]["A2"]["mark"]} & NO_REPLY]
     differ = sum(case["arms"]["A"]["mark"] != case["arms"]["A2"]["mark"] for case in paired)
     apart = len(both) - len(paired)
     lines.append("")
     if paired:
         lines.append(f"The two runs of A: {differ} of {len(paired)} cases where both replied carry different marks; "
-                     f"{apart} cases left out because a run failed or ended at a limit.")
+                     f"{apart} cases left out because a run failed, ended at a limit or has no valid mark.")
     else:
-        lines.append(f"The two runs of A: no case where both replied; {apart} cases left out because a run failed "
-                     "or ended at a limit.")
+        lines.append(f"The two runs of A: no case where both replied; {apart} cases left out because a run failed, "
+                     "ended at a limit or has no valid mark.")
     if person is None:
         lines.append("Judge and person: the person's sheet has not been read.")
     else:

@@ -34,7 +34,7 @@ scripted stand-ins: no model, no network.
   leaves out every case of the moment when the case's conversation names it, and any case whose answer names it,
   wherever the file belongs.
 - **Every row left out is counted:** `record.json` holds, per moment, `left_out` by kind (messages, summaries,
-  links, relations, saved results) and fixed reason (`asof.LEFT`), so that what is kept and what is left out add
+  links, relations, saved results) and fixed reason (`asof.LEFT`), with absent file references counted separately as `absent_references`, so that what is kept and what is left out add
   up to the source. A summary that falls because a source fell is counted under its source's reason.
 - **Left empty:** lifecycle state, ledgers, rollups, vectors, notes and assertions, query views, trajectories,
   every other metadata key. A table the builder does not know that holds rows stops the run.
@@ -64,8 +64,10 @@ profile or inside this repository.
 - A message changed after T (a host time, sender or source filled in later, a move to another session or
   conversation) keeps today's row; a transcript collection after T makes its file missing.
 - A row deleted after T (a session purge or reset) is gone; summaries over it cannot be shown and are left out.
-  A deleted summary is counted (reason "deleted after T") only where its provenance row remains; a deleted
-  message or a summary without one leaves no trace to count. The reason word says more than is known: a summary
+  A deleted summary is counted where its provenance or import record remains, using the later time if both
+  remain, and still witnesses summary order. One dated before T is counted as "deleted after T", otherwise as
+  "after T". Deleted messages are not counted as present; a summary without either record leaves no trace to count.
+  The reason word says more than is known: a summary
   deleted before T is counted under it too. The total is right.
 - `verify` sees a count of the record that was changed by accident. It does not see one that was changed together
   with its hash, where the count cannot be taken again from the rebuilt store (rows left out, times).
@@ -122,19 +124,24 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 ```bash
 sqlite3 -readonly "$STORE" "PRAGMA integrity_check; SELECT value FROM metadata WHERE key='schema_version';"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
-  --store "$STORE" [--cases "$CASES"]
+  --store "$STORE" --cases "$CASES"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
   --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/out" \
   --rule bench/instruments/memory_experiment/RULE.md
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run verify \
-  --out "$SCRATCH/out" [--words PRIVATE_WORDS_FILE]
+  --out "$SCRATCH/out"
 ```
 
 Each moment's store is `out/moment-<turn>/store.sqlite3`; open it with `home` beside it as the Hermes home so the
-reader finds the saved results. `verify` checks each store again: nothing from T or later, whole indexes, the
+reader finds the saved results. `verify` first compares the record's cases, its moments and the `moment-*`
+folders, and each moment folder's own turn with its entry's; then it checks each store again: nothing placed at or after the turn and no time after T (an earlier
+message may carry T's own time), whole indexes, the
 product's read-only open, and optionally that none of the given words appears anywhere. `survey` reads only
 ids, roles, times and import records and prints, through an allowlist, how many messages are imports and how
 many of the person's turns (or of the cases' turns) this store would lose to the clock rule.
+
+The `--cases` option for `survey` is optional. To also scan for marker words, add `--words "$PRIVATE_WORDS_FILE"`
+to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
 ## Disk and time
 
@@ -162,7 +169,8 @@ symlinked saved result, a ref holding a path, and the build's own index check (t
 ## Stage 2: prompt, arms, reader, marks
 
 **The chain.** `chain` reads stage 1's `record.json`, refuses a case file whose hash is not the one stage 1
-recorded, checks each moment's folder against its hashes, and for each case that stage 1 kept:
+recorded, checks each moment's folder against its hashes (a case or a whole moment that stage 1 left out stays
+out under stage 1's reason and is counted; the others run), and for each case that stage 1 kept:
 
 1. **Evidence, once for the case (D4).** Every arm gets the same room, enforced: the window (default 200,000
    tokens) less a set-aside for tool answers (default 32,000) and one fixed reserve for an arm's own added text
@@ -194,9 +202,10 @@ recorded, checks each moment's folder against its hashes, and for each case that
    harness calls on a step over its limit and then waits for the step to end (a route that does not end within
    10 s stops the run, which the same command continues); and `fingerprint()`. The route runs outside the clock
    at T; prompt building and the gate's tool calls run inside it. The gate refuses at the call a tool the arm
-   does not have and names the ones it has; it cuts any answer over one cap (default 8,000 tokens, every arm; a
-   cap that cannot hold its own note stops the run at the start) and says how to get the rest, naming only what
-   that tool takes; it charges each call and answer to the set-aside, and past it answers "the room for tool
+   does not have and names the ones it has; LCM-X answers lose the store reader's envelope (its store id and
+   flags), so every arm's answers are the tools' own text; it cuts any answer over one cap (default 8,000 tokens,
+   every arm; a cap that cannot hold its own note and 400 tokens of answer, or a set-aside that cannot hold one
+   refused call, stops the run at the start) and says how to get the rest, naming only what that tool takes; it charges each call and answer to the set-aside, and past it answers "the room for tool
    answers is used up: answer now"; a call that does not fit the room left runs no tool, keeps no arguments in
    the exchange and is answered "this call does not fit … answer now"; after either the reader has one more step
    to answer, and a case that calls again ends on its own outcome, shown apart; the reader is told before its last call that it must answer; after 20 calls

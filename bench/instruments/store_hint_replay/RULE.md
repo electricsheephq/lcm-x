@@ -28,7 +28,7 @@ Reported beside them, not judged: single words only; a floor of 1 instead of 3; 
 
 **All met:** I propose the product change, first logging, then showing. **One missed:** the line is not built this way, and the report names the bar. No bar or rule changes after the first run on the copy.
 
-## Amendment 1 (2026-12-17, 21:00 UTC, after a pretest on real chat text, before any run on a store copy)
+## Amendment 1 (2026-12-17, 20:45 UTC, after a pretest on real chat text, before any run on a store copy)
 
 **Why.** "Rare in the store" is not "a topic". On a generated store the line spoke on 193 of 200 ordinary turns. On real chat text (11,558 messages of working sessions on one machine, 221 messages typed by a person; only counts and single common words were read; not the store of the test) it spoke on 96%. The words that made it speak were mostly "something", "okay", "trust", "possible". Words whose messages are bunched in time were real topics: names of projects, places, tools, contests.
 
@@ -53,7 +53,7 @@ Identifiers and quoted phrases need points 1 and 3 only.
 
 **Side readings now:** the rule of the first version; a floor of 3 instead of 5; 6 hours and 3 days instead of 24 hours; seven days instead of three; limits of 50 and 1,000.
 
-## Amendment 2 (2026-12-17, 21:30 UTC, after the script's review, before any run on a store copy)
+## Amendment 2 (2026-12-17, 21:15 UTC, after the script's review, before any run on a store copy)
 
 The review showed ways in which the reading could be wrong or a bar could pass for a wrong reason. Points 1, 4, 5 and 7 make it stricter; points 2, 3 and 6 make it say what it means.
 
@@ -66,7 +66,7 @@ The review showed ways in which the reading could be wrong or a bar could pass f
 7. **Not a topic:** also dates with month names ("Dec-9"), versions with letters ("v0.31.2rc1", "v2", "rc2"), and times and ordinals ("3pm", "12th"). A tool result whose call cannot be found does not count as a message.
 8. **The word index must be complete.** If it holds fewer rows than the store, the run stops with NOT READABLE.
 
-## Amendment 3 (2026-12-17, 22:00 UTC, after the second review, before any run on a store copy)
+## Amendment 3 (2026-12-17, 21:39 UTC, after the second review, before any run on a store copy)
 
 Four clarifications. No bar and no number changes.
 
@@ -75,7 +75,7 @@ Four clarifications. No bar and no number changes.
 3. **"The message after a case"** is the next message of a person in the same session, not the next row.
 4. **Also not a topic:** a month or weekday name that stands beside a number ("December 9th", "Mon 9"), a date with a time ("2026-12-09T10:00Z"), and a date written with 年, 月 and 日. A month name without a number stays a word.
 
-## Amendment 4 (2026-12-17, 22:10 UTC, made exact at 22:40 after two reviews, before any run on a store copy)
+## Amendment 4 (2026-12-17, 21:55 UTC, made exact at 22:03 after two reviews, before any run on a store copy)
 
 **A message that the store keeps outside, with only a stub in its place, does not count as a message about a topic.** A long tool result is stored as a file; its row holds the size, a reference and mostly the tool's name. Some stubs carry a short excerpt of the text. The row would count for the words of the stub or for a few words out of many.
 

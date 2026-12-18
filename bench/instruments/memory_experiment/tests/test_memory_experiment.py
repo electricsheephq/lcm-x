@@ -104,6 +104,14 @@ def test_every_field_of_every_summary_and_the_links_match_the_stopped_replay(pro
     provenance = "SELECT * FROM summary_node_provenance ORDER BY node_id"
     assert [r for r in rows(proof.a, provenance) if r[0] != repaired] == \
         [r for r in rows(proof.c, provenance) if r[0] != repaired]
+    if repaired is not None:
+        stopped_prov = {r[0]: r for r in rows(proof.a, provenance)}
+        rebuilt_prov = {r[0]: r for r in rows(proof.c, provenance)}
+        full_prov = {r[0]: r for r in rows(proof.view, provenance)}
+        names = [r[1] for r in rows(proof.a, "PRAGMA table_info(summary_node_provenance)")]
+        at = names.index("created_at")
+        assert rebuilt_prov[repaired][at] == stopped_prov[repaired][at]
+        assert rebuilt_prov[repaired] == full_prov[repaired]
     for sql in ("SELECT * FROM messages ORDER BY store_id",
                 "SELECT key, value FROM metadata WHERE key LIKE 'rotation%' ORDER BY key"):
         assert rows(proof.a, sql) == rows(proof.c, sql)
@@ -378,6 +386,62 @@ def test_imported_rows_are_judged_by_the_time_of_their_import(main, tmp_path, co
         asof.build(db, main.b_payloads, main.turn, tmp_path / "plain-c")
 
 
+def test_imported_saved_result_uses_import_clock(tmp_path):
+    db, home = small_store(tmp_path / "s")
+    payloads = home / asof.PAYLOADS
+    marker = "zqimportedresultx"
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        w.say("case", "case", "user", "Earlier fact")
+        before = w.say("case", "case", "user", "Before import")
+        result = w.tool("old", "old", "imported-call", (marker + " ") * 60)
+        imported_at = clock.now
+        node = w.summarize("old", [result], "Imported summary", level=1)
+        node_at = clock.now
+        after = w.say("case", "case", "user", "After import")
+        after_time = clock.now
+        with w.store.connection as conn:
+            conn.execute(IMPORT)
+            conn.execute(IMPORT_NODES)
+            for store_id in (result - 1, result):
+                conn.execute("UPDATE messages SET ingested_at = ?, timestamp = ? WHERE store_id = ?",
+                             (imported_at - 3600, imported_at - 3600, store_id))
+                conn.execute("INSERT INTO lcm_imported_messages VALUES ('run', ?, NULL, 1, 'old', ?, ?)",
+                             (store_id, store_id, imported_at))
+            conn.execute("UPDATE summary_nodes SET created_at = ? WHERE node_id = ?", (node_at - 3600, node))
+            conn.execute("INSERT INTO lcm_imported_summaries VALUES ('run', 'n1', 1, 'old', ?, ?)",
+                         (node, node_at))
+    (saved,) = payloads.glob("*.json")
+    assert json.loads(saved.read_bytes())["created_at"] == imported_at
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": before}, {"turn": after, "kind": "old fact", "holds": result}])
+    out = tmp_path / "out"
+    record = run.asof(db, payloads, cases, out)
+    early, late = record["moments"]
+    assert early["payloads"] == 0 and early["left_out"]["saved_results"][asof.UNNAMED] == 1
+    assert early["messages"] == 1 and early["left_out"]["messages"][asof.AFTER] == 4
+    assert late["payloads"] == 1 and late["summaries"] == 1
+    assert check.marker_hits(run.folder(out, before) / asof.STORE, run.folder(out, before) / asof.HOME / asof.PAYLOADS,
+                             [marker]) == []
+    assert (run.folder(out, after) / asof.HOME / asof.PAYLOADS / saved.name).read_bytes() == saved.read_bytes()
+    assert run.verify(out) == (f"moment {before}: ok\nmoment {after}: ok\n2 moments checked, 0 cases left out\n", False)
+
+    # Import time overrides even a source clock ahead of the import, for messages, summary creation and publication.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE messages SET ingested_at = ? WHERE store_id = ?", (after_time + 10, result - 1))
+        conn.execute("UPDATE summary_nodes SET created_at = ? WHERE node_id = ?", (after_time + 10, node))
+        conn.execute("UPDATE summary_node_provenance SET created_at = ? WHERE node_id = ?", (after_time + 10, node))
+    out = tmp_path / "ahead"
+    run.asof(db, payloads, cases, out)
+    assert run.verify(out)[1] is False
+    moment = run.folder(out, after) / asof.MOMENT
+    evidence = json.loads(moment.read_text())
+    assert evidence["imported_messages"] == [[result - 1, imported_at], [result, imported_at]]
+    assert evidence["imported_summaries"] == [[node, node_at]]
+    assert json.loads((run.folder(out, before) / asof.MOMENT).read_text())["imported_messages"] == []
+    moment.write_text(json.dumps({**evidence, "imported_messages": []}))
+    assert "the artifact does not match its record" in run.verify(out)[0]
+
+
 def lower_slot(directory):
     """A row put in later, into a lower slot than the turn (an id rewrite; the product never does this)."""
     db, home = small_store(directory)
@@ -605,8 +669,7 @@ def test_every_reason(main, tmp_path):
     for name, sql, args, reason in (
             ("time", "UPDATE messages SET ingested_at = NULL WHERE store_id = ?", (turn,), "the turn has no store time"),
             ("tie", "UPDATE summary_nodes SET created_at = ? WHERE node_id = ?", (main.t_time, main.nodes["l0c"]),
-             "a summary or saved result shares the turn's time"),
-            ("table", "CREATE TABLE mystery AS SELECT 1 AS x", (), "unknown table with rows")):
+             "a summary or saved result shares the turn's time")):
         db = altered_copy(main.b, tmp_path / name, sql, args)
         record = run.asof(db, main.b_payloads, write_cases(tmp_path / name / "cases.jsonl", [{"turn": turn}]),
                           tmp_path / name / "out")
@@ -614,13 +677,116 @@ def test_every_reason(main, tmp_path):
     db, payloads, turn, _ = gc_store(tmp_path / "gc", "case")
     record = run.asof(db, payloads, write_cases(tmp_path / "gc" / "cases.jsonl", [{"turn": turn}]), tmp_path / "gc" / "out")
     assert [entry.get("reason") for entry in record["cases"]] == ["saved result missing"]
-    assert len(asof.REASONS) == 9  # the others: the lower-slot, missing-result and clock tests
+    assert len(asof.REASONS) == 8  # the others: the lower-slot, missing-result and clock tests
+
+
+def test_an_unknown_table_with_rows_stops_the_run(main, tmp_path):
+    """Follow-up 1: the rule says the run stops; it is a run error, not every moment left out with exit 0."""
+    db = altered_copy(main.b, tmp_path / "table", "CREATE TABLE mystery AS SELECT 1 AS x")
+    cases = write_cases(tmp_path / "table" / "cases.jsonl", [{"turn": main.turn}])
+    with pytest.raises(asof.AsofError, match="does not know holds rows"):
+        run.asof(db, main.b_payloads, cases, tmp_path / "table" / "out")
+    assert not (tmp_path / "table" / "out").exists()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "HOME": str(home), "HERMES_HOME": str(home)}
+    done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "asof", "--store",
+                           str(db), "--payloads", str(main.b_payloads), "--cases", str(cases), "--out",
+                           str(tmp_path / "cli"), "--rule", str(Path(run.__file__).with_name("RULE.md"))],
+                          cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode != 0 and not (tmp_path / "cli").exists()
+
+
+def test_a_tie_with_T_only_counts_for_a_file_of_the_cases_own_conversation(tmp_path):
+    """Follow-up 2: a saved result that only another conversation names, written exactly at T, is not copied and
+    counted; it does not take the moment down. One of the case's own conversation still does."""
+    for collected, built in (("other", True), ("case", False)):
+        db, payloads, turn, _ = gc_store(tmp_path / collected, collected)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            t_time = asof.turn_time(asof.Index(conn, payloads), turn, asof.turn_row(conn, turn)[2])
+        for path in payloads.glob("*.json"):
+            data = json.loads(path.read_text())
+            path.write_text(json.dumps({**data, "created_at": t_time}))
+        if built:
+            counts = asof.build(db, payloads, turn, tmp_path / collected / "out")
+            assert (counts["payloads"], counts["left_out"]["saved_results"][asof.MISSING]) == (0, 1)
+        else:
+            with pytest.raises(asof.LeftOut, match="shares the turn's time"):
+                asof.build(db, payloads, turn, tmp_path / collected / "out")
+
+
+def test_a_turn_or_answer_beyond_64_bits_leaves_its_case_out(main, tmp_path):
+    """Follow-up 4: a case whose turn or answer SQLite cannot hold is left out by itself; the batch goes on."""
+    huge = 1 << 70
+    cases = [{"turn": huge}, {"turn": main.turn, "kind": "old fact", "holds": huge}, {"turn": main.turn}]
+    record = run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", cases), tmp_path / "out")
+    assert [entry.get("reason") for entry in record["cases"]] == [
+        "turn not found", "the answer's message is not before the turn", None]
+
+
+def test_verify_compares_the_folders_and_each_turn_with_the_record(main, tmp_path):
+    """Follow-ups 5 and 6: a moment folder the record does not name fails verify, and so does a folder whose own
+    turn is not its entry's."""
+    out = tmp_path / "out"
+    run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}]), out)
+    assert run.verify(out)[1] is False
+    shutil.copytree(run.folder(out, main.turn), run.folder(out, main.turn + 1000))
+    assert run.verify(out) == ("the record's cases do not match its moments\n", True)
+    shutil.move(run.folder(out, main.turn + 1000), tmp_path / "away")
+    moment = run.folder(out, main.turn) / asof.MOMENT
+    data = json.loads(moment.read_text())
+    assert check.verify(run.folder(out, main.turn), turn=main.turn) == []
+    moment.chmod(0o600)
+    moment.write_text(json.dumps({**data, "turn": main.turn - 1}))
+    assert check.verify(run.folder(out, main.turn), turn=main.turn) == ["the moment's turn is not its entry's"]
 
 
 def test_newer_schema_refused(main, tmp_path):
     db = altered_copy(main.b, tmp_path, "UPDATE metadata SET value = '999' WHERE key = 'schema_version'")
     with pytest.raises(asof.AsofError, match="newer"):
         asof.build(db, main.b_payloads, main.turn, tmp_path / "c")
+
+
+def test_relative_output_and_failed_build_retry(main, tmp_path, monkeypatch):
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])
+    caller, scratch = tmp_path / "caller", tmp_path / "scratch"
+    caller.mkdir()
+    scratch.mkdir()
+    out = scratch / "out"
+    rule = Path(run.__file__).with_name("RULE.md")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(REPO), os.environ.get("PYTHONPATH", "")))}
+    home = tmp_path / "home"
+    home.mkdir()
+    env.update(HOME=str(home), HERMES_HOME=str(home))
+    done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "asof",
+                           "--store", str(main.b), "--payloads", str(main.b_payloads), "--cases", str(cases),
+                           "--out", "../scratch/out", "--rule", str(rule)], cwd=caller, env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert run.verify(out)[1] is False
+    before = snapshot(out)
+    with pytest.raises(FileExistsError):
+        run.asof(main.b, main.b_payloads, cases, out)
+    assert snapshot(out) == before
+
+    retry, direct = scratch / "retry", scratch / "direct"
+    with monkeypatch.context() as patcher:
+        def fail(*args):
+            raise asof.AsofError("injected build failure")
+
+        patcher.setattr(asof, "open_check", fail)
+        with pytest.raises(asof.AsofError, match="injected build failure"):
+            run.asof(main.b, main.b_payloads, cases, retry)
+        with pytest.raises(asof.AsofError, match="injected build failure"):
+            asof.build(main.b, main.b_payloads, main.turn, direct)
+        assert not retry.exists() and not direct.exists()
+    run.asof(main.b, main.b_payloads, cases, retry)
+    asof.build(main.b, main.b_payloads, main.turn, direct)
+    assert run.verify(retry)[1] is False and check.verify(direct) == []
+    before = snapshot(direct)
+    with pytest.raises(FileExistsError):
+        asof.build(main.b, main.b_payloads, main.turn, direct)
+    assert snapshot(direct) == before
 
 
 def test_store_with_a_wal_beside_it_is_refused(main, tmp_path):
@@ -694,6 +860,50 @@ def test_verify_refuses_an_artifact_that_does_not_match_its_record(main, tmp_pat
         (out / run.RECORD_NAME).write_text(json.dumps(record))
         report, failed = run.verify(out)
         assert failed and problem in report, name
+
+
+@pytest.mark.parametrize("change", ["missing", "wrong", "duplicate"])
+def test_verify_requires_each_accepted_case_to_name_one_checked_moment(main, tmp_path, change):
+    out = tmp_path / "out"
+    record = run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}]), out)
+    if change == "missing":
+        record["moments"] = []
+    elif change == "wrong":
+        record["cases"][0]["moment"] += 1
+    else:
+        record["moments"].append(dict(record["moments"][0]))
+    (out / run.RECORD_NAME).write_text(json.dumps(record))
+    report, failed = run.verify(out)
+    assert failed and "the record's cases do not match its moments" in report
+
+
+@pytest.mark.parametrize("change", ["unnamed", "missing_member", "extra_member", "duplicate_member", "wrong_turn"])
+def test_verify_requires_every_checked_moment_to_be_named_by_its_cases(main, tmp_path, change):
+    out = tmp_path / "out"
+    record = run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}]), out)
+    moment = record["moments"][0]
+    if change == "unnamed":
+        record["cases"][0] = {"case": 0, "turn": main.turn, "reason": "turn not found"}
+    elif change == "wrong_turn":
+        record["cases"][0]["turn"] += 1
+    else:
+        moment["cases"] = {"missing_member": [], "extra_member": [0, 1], "duplicate_member": [0, 0]}[change]
+    moment["sha256"]["record"] = run.entry_hash(moment)
+    (out / run.RECORD_NAME).write_text(json.dumps(record))
+    report, failed = run.verify(out)
+    assert failed and "the record's cases do not match its moments" in report
+
+
+def test_verify_accepts_empty_record_only_when_every_case_is_left_out(tmp_path):
+    path = tmp_path / run.RECORD_NAME
+    record = {"cases_sha256": "0" * 64, "cases": [{"case": 0, "turn": 10, "reason": "turn not found"},
+                                                {"case": 1, "turn": 20, "reason": "saved result missing"}],
+              "moments": []}
+    path.write_text(json.dumps(record))
+    assert run.verify(tmp_path) == ("0 moments checked, 2 cases left out\n", False)
+    del record["cases"][1]["reason"]
+    path.write_text(json.dumps(record))
+    assert run.verify(tmp_path)[1] is True
 
 
 def test_survey_counts_the_moments_the_clock_rule_takes(main, tmp_path):
@@ -805,3 +1015,180 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
         rows(built, "SELECT step_name FROM lcm_migration_state"))
     assert check.verify(tmp_path / "c", WORDS) == []
     assert call_all(built, tmp_path / "c" / asof.HOME, main.t_time, CALLS["handover"][:1])[0][1]["total_results"] > 0
+
+
+
+@pytest.mark.parametrize("witness", ["provenance", "import", "both"])
+@pytest.mark.parametrize("back", [True, False])
+def test_deleted_summary_is_an_ordering_witness(tmp_path, witness, back):
+    db, home = small_store(tmp_path / "s")
+    with fixture.Clock(89) as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        early = w.say("a", "a", "user", "early")
+        if back:
+            clock.tick(9)
+            turn = w.say("a", "a", "user", "cut")  # T = 100
+            clock.tick(1)  # witness at 102
+        else:
+            clock.tick(7)  # pre-T control: witness at 98, survivor at 99, turn at 100; no clock step
+        late = w.summarize("witness", [early], "late witness", level=1 if witness != "import" else None)
+        with w.store.connection as conn:
+            conn.execute("UPDATE summary_nodes SET node_id = 10 WHERE node_id = ?", (late,))
+            if witness != "import":
+                conn.execute("UPDATE summary_node_provenance SET node_id = 10 WHERE node_id = ?", (late,))
+            if witness != "provenance":
+                conn.execute(IMPORT_NODES)
+                conn.execute("INSERT INTO lcm_imported_summaries VALUES ('run', 'n10', 1, 'witness', 10, ?)",
+                             (clock.now,))
+                conn.execute("UPDATE summary_nodes SET created_at = 80 WHERE node_id = 10")
+        clock.tick(-5 if back else 0)  # survivor at 98 after the step, otherwise at 99
+        survivor = w.summarize("a", [early], "zqdeletedwitness", level=1)
+        if not back:
+            turn = w.say("a", "a", "user", "cut")
+        w.dag.delete_session_nodes("witness")
+    assert survivor == 11
+    counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "out")
+    assert rows(tmp_path / "out" / asof.STORE, "SELECT node_id FROM summary_nodes") == ([] if back else [(11,)])
+    assert counts["summaries"] + sum(counts["left_out"]["summaries"].values()) == 2
+    assert counts["left_out"]["summaries"][asof.AFTER if back else asof.DELETED] == 1
+    assert rows(tmp_path / "out" / asof.STORE, "SELECT store_id FROM messages") == [(early,)]
+    assert check.verify(tmp_path / "out", ["zqdeletedwitness"] if back else []) == []
+    if witness == "both":  # both remnants count once, at the later time in either direction
+        for provenance, imported in ((98, 102), (102, 98)):
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE summary_node_provenance SET created_at = ? WHERE node_id = 10", (provenance,))
+                conn.execute("UPDATE lcm_imported_summaries SET imported_at = ? WHERE target_node_id = 10", (imported,))
+            counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / f"both-{provenance}")
+            assert counts["summaries"] == 0 and counts["left_out"]["summaries"][asof.AFTER] == 1
+            assert sum(counts["left_out"]["summaries"].values()) == 2
+
+
+def test_absent_references_are_not_inventory(tmp_path):
+    db, payloads, turn, tools = gc_store(tmp_path / "s", "other")
+    # The kept other conversation names a file never supplied in the snapshot.
+    absent = "never-supplied.json"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?",
+                     (f"[Externalized tool output: missing; ref={absent}]", tools["other"]))
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": turn}])
+    record = run.asof(db, payloads, cases, tmp_path / "out")
+    count = record["moments"][0]
+    assert count["payloads"] + sum(count["left_out"]["saved_results"].values()) == len(list(payloads.glob("*.json")))
+    assert count["absent_references"] == 1
+    assert run.verify(tmp_path / "out")[1] is False
+    cases = write_cases(tmp_path / "answer.jsonl", [{"turn": turn, "kind": "old fact", "holds": tools["other"]}])
+    assert run.asof(db, payloads, cases, tmp_path / "answer-out")["cases"][0]["reason"] == "saved result missing"
+
+
+def test_payload_alias_refused_before_indexing(main, tmp_path, monkeypatch):
+    live = tmp_path / "profiles" / "generated" / asof.PAYLOADS
+    live.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(live, target_is_directory=True)
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])
+    for name in ("direct", "entry", "index"):
+        with pytest.raises(RehearsalError, match="possible live profile"):
+            if name == "direct":
+                asof.build(main.b, alias, main.turn, tmp_path / name)
+            elif name == "entry":
+                with monkeypatch.context() as patcher:
+                    patcher.setattr(asof, "Index", lambda *a: pytest.fail("indexed before guard"))
+                    run.asof(main.b, alias, cases, tmp_path / name)
+            else:
+                with closing(sqlite3.connect(main.b)) as conn:
+                    asof.Index(conn, alias)
+        assert not (tmp_path / name).exists()
+
+
+@pytest.mark.parametrize("markers", [["äbc", "STRASSE"], ['A"B']])
+def test_unicode_and_quoted_markers(main, tmp_path, markers):
+    db = altered_copy(main.c, tmp_path, 'CREATE TABLE marker_text AS SELECT ? AS text', ('ÄBC Straße A"B',))
+    payloads = tmp_path / "payloads"
+    payloads.mkdir()
+    (payloads / "text.json").write_text('ÄBC Straße A"B', encoding="utf-8")
+    hits = check.marker_hits(db, payloads, markers)
+    for i in range(len(markers)):
+        assert f"marker {i} in a table" in hits
+        assert f"marker {i} in the saved results" in hits
+    assert check.contains(payloads / "text.json", ['äbc', 'STRASSE', 'A"B'], size=1) == {0, 1, 2}
+
+
+def test_fixture_rotates_across_midpoint(tmp_path, monkeypatch):
+    # Small fixture batches exercise both aligned and unaligned midpoints; no size run.
+    for count in (20, 22):
+        calls = []
+        original = fixture.Writer.rotate
+        with monkeypatch.context() as patcher:
+            patcher.setattr(fixture.Writer, "rotate", lambda self, a, b: (calls.append((a, b)), original(self, a, b)))
+            db, home = small_store(tmp_path / str(count))
+            fixture.size_store(db, home, count, moments=2, batch=5)
+        assert calls == [("big-a", "big-a2")]
+
+
+def test_fixture_returns_only_user_turns(tmp_path):
+    db, home = small_store(tmp_path / "s")
+    with pytest.raises(ValueError, match="not enough person turns"):
+        fixture.size_store(db, home, 20, moments=20, batch=1)
+    db, home = small_store(tmp_path / "enough")
+    turns = fixture.size_store(db, home, 20, moments=10, batch=1)
+    assert turns and len(turns) == len(set(turns))
+    assert all(rows(db, "SELECT role FROM messages WHERE store_id = ?", (turn,)) == [("user",)] for turn in turns)
+
+
+def test_readme_commands_are_executable(main, tmp_path):
+    import shlex
+    readme = Path(run.__file__).with_name("README.md").read_text()
+    commands = readme.split("```bash\n", 1)[1].split("```", 1)[0].replace("\\\n", "")
+    env = {**os.environ, "SCRATCH": str(tmp_path), "STORE": str(main.b), "PAYLOADS": str(main.b_payloads),
+           "CASES": str(write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])),
+           "HOME": str(tmp_path / "home"), "HERMES_HOME": str(tmp_path / "home")}
+    env.pop("PRIVATE_WORDS_FILE", None)
+    (tmp_path / "home").mkdir()
+    ran = []
+    for line in commands.splitlines():
+        if "-m bench.instruments.memory_experiment.run" in line:
+            line = line.replace("python -B", shlex.quote(sys.executable) + " -B")
+            done = subprocess.run(["/bin/bash", "-c", line], cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+            assert done.returncode == 0, done.stderr
+            ran.append(line.split("-m bench.instruments.memory_experiment.run", 1)[1].split()[0])
+    assert sorted(ran) == ["asof", "survey", "verify"]  # each example ran once; a misspelled one is not skipped
+
+
+def test_repaired_publication_comparison_detects_change(main, monkeypatch):
+    original = rows
+    repaired = main.nodes["fragment"]
+    columns = [r[1] for r in rows(main.c, "PRAGMA table_info(summary_node_provenance)")]
+    def changed(db, sql, args=()):
+        result = original(db, sql, args)
+        if db == main.c and sql == "SELECT * FROM summary_node_provenance ORDER BY node_id":
+            result = [tuple(value - 0.25 if i == columns.index("created_at") and row[0] == repaired else value
+                            for i, value in enumerate(row)) for row in result]
+        return result
+    monkeypatch.setattr(sys.modules[__name__], "rows", changed)
+    with pytest.raises(AssertionError):
+        test_every_field_of_every_summary_and_the_links_match_the_stopped_replay(main)
+
+
+def test_undated_links_and_relations_are_excluded(main, tmp_path):
+    db = altered_copy(main.b, tmp_path, "UPDATE session_lineage SET created_at = NULL")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE message_relations SET created_at = NULL")
+        conn.execute("CREATE TABLE host_uid_bindings (store_id INTEGER, created_at REAL)")
+        conn.execute("INSERT INTO host_uid_bindings VALUES (3, NULL)")
+    counts = asof.build(db, main.b_payloads, main.turn, tmp_path / "out")
+    built = tmp_path / "out" / asof.STORE
+    assert rows(built, "SELECT count(*) FROM session_lineage WHERE created_at IS NULL") == [(0,)]
+    assert rows(built, "SELECT count(*) FROM message_relations WHERE created_at IS NULL") == [(0,)]
+    assert rows(built, "SELECT count(*) FROM host_uid_bindings") == [(0,)]
+    rotations = len(rows(db, "SELECT key FROM metadata WHERE key LIKE 'rotation_predecessor_session:%'"))
+    assert counts["links"] + sum(counts["left_out"]["links"].values()) == len(table_rows(db, "session_lineage")) + rotations
+    assert counts["relations"] + sum(counts["left_out"]["relations"].values()) == sum(len(table_rows(db, t)) for t in asof.RELATIONS)
+    with sqlite3.connect(built) as conn:
+        conn.execute("INSERT INTO session_lineage(child_session_id, parent_session_id, source, created_at) "
+                     "VALUES ('s2', 's1', 'test', NULL)")
+        conn.execute("INSERT INTO host_uid_bindings VALUES (3, NULL)")
+        conn.execute("INSERT INTO message_relations(store_id, kind, related_store_id, ordinal, created_at) "
+                     "VALUES (3, 'reply_to', 1, 0, NULL)")
+    problems = check.verify(tmp_path / "out")
+    assert {"a link made at T or later", "a relation made at T or later", "a binding made at T or later"} <= set(problems)

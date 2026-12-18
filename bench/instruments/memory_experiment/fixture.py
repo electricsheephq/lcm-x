@@ -207,7 +207,7 @@ def size_store(db, home, messages, moments=20, batch=50):
     """A large generated store for the size run: four interleaved sessions, leaf and condensed summaries,
     saved tool results and a rotation. Returns ``moments`` person turns spread over the store."""
     sessions = [("big-a", MAIN), ("big-b", SIDE), ("big-c", "conv-third"), ("big-d", "conv-fourth")]
-    turns, leaves, open_rows = [], {}, {}
+    users, leaves, open_rows = [], {}, {}
     with Clock() as clock, ExitStack() as stack:
         w = Writer(db, home, clock, stack)
         for start in range(0, messages, batch):
@@ -227,10 +227,10 @@ def size_store(db, home, messages, moments=20, batch=50):
                 if len(leaves[session]) >= 10:
                     w.summarize(session, leaves.pop(session), f"Prices of {session}, ten blocks.", depth=1,
                                 kind="nodes")
-            if start == messages // 2:
+            if start <= messages // 2 < start + len(rows):
                 w.rotate("big-a", "big-a2")
                 sessions[0] = ("big-a2", MAIN)
-            step = max(1, messages // moments // batch)
-            if (start // batch) % step == step - 1 and len(turns) < moments:
-                turns.append(ids[0])
-    return turns
+            users.extend(store_id for store_id, row in zip(ids, rows) if row["role"] == "user")
+    if moments > len(users):
+        raise ValueError("not enough person turns for the requested moments")
+    return [users[(i + 1) * len(users) // (moments + 1)] for i in range(moments)]

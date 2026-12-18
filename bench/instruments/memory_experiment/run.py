@@ -20,14 +20,14 @@ from hashlib import sha256
 from pathlib import Path
 
 from bench.instruments.exact_rerun_rehearsal import read
-from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, source_store
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
-from .asof import LEFT, REASONS
+from .asof import LEFT, REASONS, sqlite_int
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
         "stale?": str, "kind": KINDS, "extra?": {"text": str, "written_at": read.number}}  # extra: arm X's text
-COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "bytes")
+COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "absent_references", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
 RECORD = {
@@ -39,7 +39,7 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "402e2f72d1d2a794cbbcff4db26f0ed5e97c53b48676681f6a4801a5059c22b1"
+RULE_HASH = "38d5b9dc4f51e0e870cbb776a832bfe810680c994da87771b6262d566aff0b89"
 
 
 def _scripted_reader(path):
@@ -95,7 +95,7 @@ def answer(conn, case, turn, decided):
     if case["kind"] == "no answer" and holds is None:
         return {}
     row = conn.execute("SELECT 1 FROM messages WHERE store_id = ?", (holds,)).fetchone() \
-        if type(holds) is int else None
+        if sqlite_int(holds) else None
     if row is None or holds >= turn:
         return {"reason": "the answer's message is not before the turn"}
     if holds in decided["dropped"]:  # the same rule as every message
@@ -106,15 +106,17 @@ def answer(conn, case, turn, decided):
 
 
 def asof(store, payloads, cases_path, out):
-    from .asof import Index, LeftOut, build, prepare, refuse_output
+    from .asof import Index, LeftOut, build, new_output, prepare, refuse_output
     from .check import fingerprint
 
     cases = read_cases(cases_path)
+    out = Path(out).resolve()
     refuse_output(out)
-    out.mkdir(mode=0o700)
+    payloads = Path(payloads).resolve()
+    refuse_live(payloads / "-")
     entries = [{"case": i, "turn": case["turn"]} for i, case in enumerate(cases)]
     moments = []
-    with source_store(store) as (conn, _):
+    with new_output(out), source_store(store) as (conn, _):
         index = Index(conn, payloads)
         for turn in dict.fromkeys(case["turn"] for case in cases):
             members = [i for i, case in enumerate(cases) if case["turn"] == turn]
@@ -135,9 +137,10 @@ def asof(store, payloads, cases_path, out):
             except LeftOut as left:
                 for i in members:
                     entries[i]["reason"] = left.reason
-    record = {"cases_sha256": sha256(cases_path.read_bytes()).hexdigest(), "cases": entries, "moments": moments}
-    read.validate(record, RECORD, RECORD_NAME)
-    (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+        record = {"cases_sha256": sha256(cases_path.read_bytes()).hexdigest(), "cases": entries,
+                  "moments": moments}
+        read.validate(record, RECORD, RECORD_NAME)
+        (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
     return record
 
 
@@ -176,6 +179,25 @@ def verify(out, words_path=None):
     from .check import verify as check
 
     record = read.load_public(out / RECORD_NAME, RECORD)
+    cases = {entry["case"]: entry for entry in record["cases"]}
+    moments = {entry["moment"]: entry for entry in record["moments"]}
+    mismatch = len(cases) != len(record["cases"]) or len(moments) != len(record["moments"])
+    for entry in cases.values():
+        if "reason" in entry:
+            mismatch |= "moment" in entry
+        else:
+            moment = moments.get(entry.get("moment"))
+            mismatch |= moment is None or entry["turn"] != entry.get("moment") or \
+                moment["cases"].count(entry["case"]) != 1
+    for moment in moments.values():
+        members = moment["cases"]
+        mismatch |= not members or len(members) != len(set(members))
+        for member in members:
+            entry = cases.get(member)
+            mismatch |= entry is None or "reason" in entry or entry.get("moment") != moment["moment"]
+    named = {folder(out, turn).name for turn in moments}
+    if mismatch or {path.name for path in out.glob("moment-*")} != named:  # no folder the record does not name
+        return "the record's cases do not match its moments\n", True
     words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
     lines, failed = [], False
     for moment in record["moments"]:
@@ -184,7 +206,8 @@ def verify(out, words_path=None):
             problems = ["the record's counts do not match their hash"]
         else:
             problems = check(folder(out, moment["moment"]), words, expected=hashes,
-                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"})
+                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"},
+                             turn=moment["moment"])
         failed |= bool(problems)
         lines.append(f"moment {moment['moment']}: " + ("; ".join(sorted(set(problems))) or "ok"))
     left = sum("reason" in entry for entry in record["cases"])

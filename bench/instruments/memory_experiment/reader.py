@@ -56,6 +56,7 @@ CUT = "\n[cut at {cap} tokens: the answer goes on{how}]"
 ROOM_UP = "The room for tool answers is used up: answer now."
 TOO_BIG = "This call does not fit the room left for tool answers: answer now."
 NAME = 64  # characters of a tool name kept in the exchange of a call that did not fit
+MIN_ANSWER = 400  # tokens a cap must leave beside its note: a tool's own fields, then some content
 
 
 def cut_note(cap, definition):
@@ -65,13 +66,52 @@ def cut_note(cap, definition):
 
 
 def check_cap(cap):
-    """A cap must hold the longest cut-off note and some answer; else the run is refused at the start."""
+    """A cap must hold the longest cut-off note and enough answer that following its advice reaches content (a
+    tool's own fields come before the content); else the run is refused at the start."""
     from .prompt import count
 
     longest = count(CUT.format(cap=cap, how=f"; ask again with other {', '.join(PAGING)} for the rest"))
-    if cap <= longest:
+    if cap < longest + MIN_ANSWER:
         raise RehearsalError(f"the cap on one tool answer ({cap} tokens) does not hold its own cut-off note "
-                             f"({longest} tokens)")
+                             f"({longest} tokens) and {MIN_ANSWER} tokens of answer")
+
+
+def margin():
+    """The room kept free until the end of a case: the entry of a call that did not fit, with its notice."""
+    from .prompt import count
+
+    return count(json.dumps({"name": "x" * NAME, "arguments": {}, "result": TOO_BIG, "refused": True,
+                             "notice": LAST_CALL}))
+
+
+def check_room(answers):
+    """The set-aside must hold at least that entry, so that no call can pass it; else the run is refused."""
+    if answers <= margin():
+        raise RehearsalError(f"the room for tool answers ({answers} tokens) does not hold one refused call "
+                             f"({margin()} tokens)")
+
+
+def unwrap(text):
+    """An LCM-X answer without the store reader's envelope (``mcp_reader.StoreReader.envelope``: the store's id
+    and the reader's flags put before the product's own JSON), so that every arm's answers are the tools' own
+    text and are charged alike. The product's bytes follow the envelope unchanged; anything else is kept."""
+    decoder, head = json.JSONDecoder(), '{"store_uuid": '
+    try:
+        if not text.startswith(head):
+            return text
+        _, at = decoder.raw_decode(text, len(head))
+        if not text.startswith(', "reader": ', at):
+            return text
+        _, at = decoder.raw_decode(text, at + len(', "reader": '))
+        rest = text[at:]
+        if rest == "}":
+            return "{}"
+        if rest.startswith(', "result": '):
+            value, end = decoder.raw_decode(text, at + len(', "result": '))
+            return value if text[end:] == "}" and isinstance(value, str) else text
+        return "{" + rest[2:] if rest.startswith(", ") else text
+    except ValueError:
+        return text
 
 
 class Stuck(RuntimeError):
@@ -134,15 +174,12 @@ class Gate:
 
         self.arm, self.moment, self.reader = ARMS[arm_name], moment, reader
         self.records = records or []
-        from .prompt import count
-
         check_cap(cap)
         self.cap, self.budget = cap, ANSWERS if budget is None else budget
+        check_room(self.budget)
         self.calls, self.refused, self.bytes, self.seconds, self.used = 0, 0, 0, 0.0, 0
         self.full = self.elided = False  # the room for tool answers is used up; a call itself did not fit
-        # Kept free until the end, so that a call that does not fit can still be answered with TOO_BIG.
-        self.margin = count(json.dumps({"name": "x" * NAME, "arguments": {}, "result": TOO_BIG, "refused": False,
-                                        "notice": LAST_CALL}))
+        self.margin = margin()  # kept free until the end, so that a call that does not fit is still answered
         self.log = []  # every request and every tool call, with its size and time (private)
 
     @property
@@ -163,12 +200,14 @@ class Gate:
         self.calls += 1
         frame = count(json.dumps({"name": name, "arguments": arguments, "result": "", "refused": False,
                                   "notice": LAST_CALL}))
+        refused = name not in self.names()
         if self.used + frame > self.budget - self.margin:
             self.full = self.elided = True
             self.used += self.margin
-            return TOO_BIG, False
+            self.refused += refused
+            self.bytes += len(TOO_BIG.encode("utf-8"))
+            return TOO_BIG, refused
         self.used += frame
-        refused = name not in self.names()
         if refused:
             self.refused += 1
             text = json.dumps({"error": f"tool {name} is not available; the tools are: {', '.join(self.names())}"})
@@ -176,7 +215,7 @@ class Gate:
             started = time.monotonic()
             with clock.at(self.moment.t_time):
                 if not self.arm.search:
-                    text, _ = self.reader.call(name, arguments)
+                    text = unwrap(self.reader.call(name, arguments)[0])
                 else:
                     text = (search if name == "search" else read)(self.records, arguments)
             self.seconds += time.monotonic() - started

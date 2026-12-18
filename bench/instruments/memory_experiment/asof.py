@@ -10,7 +10,7 @@ import re
 import shutil
 import sqlite3
 from bisect import bisect_left, bisect_right
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file, refuse_live, source_store
@@ -20,14 +20,13 @@ REPO = Path(__file__).resolve().parents[3]
 CLOCK = "a clock was set back after T"
 REASONS = ("turn not found", "the turn is not a person's message", "the turn has no store time",
            "the answer's message is not before the turn", "the answer's place and time disagree",
-           "a summary or saved result shares the turn's time", "saved result missing", "unknown table with rows",
-           CLOCK)
+           "a summary or saved result shares the turn's time", "saved result missing", CLOCK)
 STEP = 5.0  # seconds a row after the turn may be dated before T (two writers) before the moment is left out
 # Every row left out of a built moment is counted under one of these fixed reasons, by kind.
 AFTER, DISAGREE, SOURCE, SESSION = "after T", "place and time disagree", "a source is missing", \
     "its session had no message before T"
 MISSING, UNNAMED, RELATED = "saved result missing", "no kept message names it", "made at or after T or an end left out"
-DELETED = "deleted after T"  # a summary whose provenance row outlived it (a session reset)
+DELETED = "deleted after T"  # a summary whose provenance or import row outlived it (a session reset)
 LEFT = {"messages": (AFTER, DISAGREE), "summaries": (AFTER, DISAGREE, SOURCE, DELETED), "links": (AFTER, SESSION),
         "relations": (RELATED,), "saved_results": (DISAGREE, MISSING, UNNAMED)}
 RELATIONS = ("message_relations", "host_uid_bindings", "lcm_message_copy")
@@ -90,6 +89,17 @@ def refuse_output(out):
         raise AsofError("the output folder is inside the repository")
 
 
+@contextmanager
+def new_output(out):
+    """Remove only the folder this attempt created if the build fails."""
+    out.mkdir(mode=0o700)
+    try:
+        yield
+    except BaseException:
+        shutil.rmtree(out)
+        raise
+
+
 def imports(conn, tables, table, column):
     """The import script's record of when each row was imported (scripts/import_lossless_claw.py)."""
     if table not in tables:
@@ -98,11 +108,20 @@ def imports(conn, tables, table, column):
         f"SELECT {column}, max(imported_at) FROM {table} GROUP BY {column}")}
 
 
+def kept_imports(conn, imported, table, column):
+    """The import clocks of the rows actually copied, with no source identifiers or text."""
+    if not imported:
+        return []
+    return [(row_id, imported[row_id]) for (row_id,) in conn.execute(f"SELECT {column} FROM {table} ORDER BY {column}")
+            if row_id in imported]
+
+
 class Index:
     """Everything the builds of one run need from the source, read once for all moments."""
 
     def __init__(self, conn, payloads):
-        self.conn, self.payloads = conn, Path(payloads)
+        self.conn, self.payloads = conn, Path(payloads).resolve()
+        refuse_live(self.payloads / "-")
         tables = [name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
         self.tables = set(tables)
         self.unknown = [name for name in tables if name not in KNOWN and not name.startswith("sqlite_")
@@ -204,16 +223,20 @@ class Index:
             else:
                 entry[4].append(value)
         self.order = sorted(self.nodes)
-        self.deleted = sorted(time for node_id, time in published.items() if node_id not in self.nodes)
+        deleted = {node_id: max(published.get(node_id, -LATE), self.imported_nodes.get(node_id, -LATE))
+                   for node_id in published.keys() | self.imported_nodes.keys() if node_id not in self.nodes}
+        self.deleted = sorted(deleted.values())
+        self.horizon = sorted(self.nodes.keys() | deleted.keys())
         self.info = {}
         for node_id in self.order:
             self._info(node_id, set())
         # What each summary and every lower-numbered one is known to reach: the latest creation, the highest
         # source place and the latest source time, over the summary and its sources down to the messages.
         self.running, high = ([], [], []), (-LATE, -1, -LATE)
-        for node_id in self.order:
-            info = self.info[node_id]
-            high = (max(high[0], info[8]), max(high[1], info[9]), max(high[2], info[10]))
+        for node_id in self.horizon:
+            info = self.info.get(node_id)
+            known = info[8:11] if info is not None else (deleted[node_id], -1, -LATE)
+            high = (max(high[0], known[0]), max(high[1], known[1]), max(high[2], known[2]))
             for column, value in zip(self.running, high):
                 column.append(value)
 
@@ -266,7 +289,7 @@ class Index:
         or after the turn, or timed after T): no summary from it on counts as before T."""
         created, place, written = self.running
         position = min(bisect_left(created, t_time), bisect_left(place, turn), bisect_right(written, t_time))
-        return self.order[position] if position < len(self.order) else LATE
+        return self.horizon[position] if position < len(self.horizon) else LATE
 
     def written_at(self, ref):
         """The payload's recorded time of writing, or None when the file is missing or unreadable."""
@@ -282,7 +305,14 @@ class Index:
         return self.written[ref]
 
 
+def sqlite_int(value):
+    """An id SQLite can hold (64 bits); a case's turn or answer beyond it names no row."""
+    return type(value) is int and -(1 << 63) <= value < (1 << 63)
+
+
 def turn_row(conn, turn):
+    if not sqlite_int(turn):
+        raise LeftOut("turn not found")
     row = conn.execute("SELECT role, session_id, conversation_id, ingested_at FROM messages WHERE store_id = ?",
                        (turn,)).fetchone()
     if row is None:
@@ -301,7 +331,7 @@ def turn_time(index, turn, written):
 # The rules of D2, one place each (the tests take each out and expect the proof to fail).
 # Place before the turn AND time before T (temp.dropped holds the rows placed before it but timed after T).
 MESSAGES = "WHERE s.store_id < ? AND s.store_id NOT IN temp.dropped ORDER BY s.store_id"
-LINEAGE = "(s.created_at IS NULL OR s.created_at < ?)"  # a link whose recorded time is T or later did not exist
+LINEAGE = "(s.created_at < ?)"  # a link whose recorded time is T or later did not exist
 
 
 def node_kept(top, first_late, latest, newest, leaf_time, turn, t_time):
@@ -349,8 +379,8 @@ def link_kept(child, parent, sessions):
 def plan(index, turn, session, conversation, t_time):
     """Decide every kept summary, its owner at T, every saved result and every link, before writing, and count
     every row left out under the reason that caused it."""
-    if index.unknown:
-        raise LeftOut("unknown table with rows")
+    if index.unknown:  # the rule: the run stops (not one moment left out)
+        raise AsofError("a table the builder does not know holds rows")
     if index.clock_back(turn, t_time):
         raise LeftOut(CLOCK)
     left = {kind: dict.fromkeys(reasons, 0) for kind, reasons in LEFT.items()}
@@ -361,7 +391,7 @@ def plan(index, turn, session, conversation, t_time):
     links = {child: parent for child, parent in index.links.items() if link_kept(child, parent, present)}
     left["links"][SESSION] = len(index.links) - len(links)
     for child, parent, created in index.lineage:
-        if not (created is None or created < t_time):
+        if created is None or created >= t_time:
             left["links"][AFTER] += 1
         elif not (child in present and parent in present):
             left["links"][SESSION] += 1
@@ -391,22 +421,27 @@ def plan(index, turn, session, conversation, t_time):
             left["summaries"][AFTER if own >= t_time else DISAGREE] += 1
     deleted = bisect_left(index.deleted, t_time)  # published before T, gone today
     left["summaries"][DELETED], left["summaries"][AFTER] = deleted, left["summaries"][AFTER] + len(index.deleted) - deleted
-    copy, namers, named = [], set(), set()
+    copy, namers, named, absent = [], set(), set(), 0
     for ref, kept in candidates(index, turn, t_time).items():
         named.add(ref)
         written = index.written_at(ref)
-        if written == t_time:
+        # A tie with T matters only for a file that a row of the case's own conversation names; any other is not
+        # copied (it was not written before T) and counted.
+        if written == t_time and any(in_case(s, c) for _, s, c, _, _ in kept):
             raise LeftOut("a summary or saved result shares the turn's time")
         if file_kept(written, t_time) and attached_when_stored(written, kept):
             copy.append(ref)
             continue
-        left["saved_results"][DISAGREE if file_kept(written, t_time) else MISSING] += 1
+        if ref not in index.files:
+            absent += 1
+        else:
+            left["saved_results"][DISAGREE if file_kept(written, t_time) else MISSING] += 1
         if any(in_case(s, c) for _, s, c, _, _ in kept):
             raise LeftOut("saved result missing")
         namers |= {naming[0] for naming in kept}
     left["saved_results"][UNNAMED] = len(index.files - named)
     return {"t_time": t_time, "sessions": present, "links": links, "nodes": nodes, "moved": moved, "copy": copy,
-            "namers": namers, "dropped": dropped, "left": left}
+            "namers": namers, "dropped": dropped, "left": left, "absent_references": absent}
 
 
 def columns(conn, schema, table):
@@ -490,8 +525,8 @@ def write(conn, index, plan_, turn):
     relations = 0  # each read through its store id index up to the turn, never whole
     for table, where in (
             ("message_relations", f"{kept_row.format('store_id')} AND (s.related_store_id IS NULL OR "
-             f"{kept_row.format('related_store_id')}) AND (s.created_at IS NULL OR s.created_at < ?)"),
-            ("host_uid_bindings", f"{kept_row.format('store_id')} AND (s.created_at IS NULL OR s.created_at < ?)"),
+             f"{kept_row.format('related_store_id')}) AND (s.created_at < ?)"),
+            ("host_uid_bindings", f"{kept_row.format('store_id')} AND (s.created_at < ?)"),
             ("lcm_message_copy", f"{kept_row.format('store_id')} AND (s.copy_of IS NULL OR "
              f"{kept_row.format('copy_of')}) AND s.marked_at < ?")):
         if table in index.tables:
@@ -537,14 +572,14 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
-    source, payloads, out = Path(source).resolve(), Path(payloads), Path(out)
+    source, payloads, out = Path(source).resolve(), Path(payloads).resolve(), Path(out).resolve()
     refuse_live(payloads / "-")
     refuse_output(out)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
-    with holder as (conn, _):
+    with ExitStack() as stack, holder as (conn, _):
         index = index or Index(conn, payloads)
         decided = decided or prepare(index, turn)
-        out.mkdir(mode=0o700)
+        stack.enter_context(new_output(out))
         (out / HOME).mkdir(mode=0o700)
         (out / HOME / PAYLOADS).mkdir(mode=0o700)
         db = out / STORE
@@ -558,6 +593,8 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
             target.execute("COMMIT")
             target.execute("DETACH DATABASE src")
             check_indexes(target)
+            imported = {"imported_messages": kept_imports(target, index.imported, "messages", "store_id"),
+                        "imported_summaries": kept_imports(target, index.imported_nodes, "summary_nodes", "node_id")}
         if any(db.with_name(db.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
             raise AsofError("the new store kept a sidecar")
         for ref in decided["copy"]:  # with its file times: the product orders old-style names by them
@@ -566,5 +603,6 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         db.chmod(0o600)
         open_check(db, out / HOME)
         with private_file(out / MOMENT) as stream:
-            stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"]}))
-    return {**counts, "payloads": len(decided["copy"]), "left_out": decided["left"], "bytes": db.stat().st_size}
+            stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"],
+                                     **imported}))
+        return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}
