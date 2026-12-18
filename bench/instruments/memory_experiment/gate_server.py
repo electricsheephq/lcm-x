@@ -9,15 +9,12 @@ opens the store, then checks them against its own gate at the first call.
 
 ``SPEC`` is a private JSON file: ``root`` (the checkout), ``home`` (HOME and HERMES_HOME of the harness), ``folder``
 (the moment), ``arm``, ``export`` and ``export_sha256`` (arm G), ``cap``, ``budget``, ``counter``, ``definitions``,
-``log`` and ``queue``. The queue is where the route puts the calls the command line refused itself (a name not in
-the list): the gate takes each one as the gate in the harness's process would (R10.6), counted, refused and charged
-to the room, and logs that it took it. The log holds no text (R10.9): a listed tool's name, sizes, flags and hashes;
-of a refused name only that it was not in the list."""
+and ``log``. The log holds no text (R10.9): a listed tool's name, sizes, flags and hashes; of a refused name only
+that it was not in the list. It is created with mode 600 and only appended to."""
 
 import json
 import os
 import sys
-import threading
 import time
 from hashlib import sha256
 
@@ -45,7 +42,6 @@ def digest(text):
 class Server:
     def __init__(self, spec):
         self.spec, self.gate, self.log_path = spec, None, spec["log"]
-        self.lock, self.read = threading.RLock(), 0
 
     def log(self, entry):
         with open(os.open(self.log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "a", encoding="utf-8") as out:
@@ -72,58 +68,24 @@ class Server:
             raise RuntimeError("the gate's tools are not the ones the session was given")
         return gate
 
-    def call(self, name, arguments, queued=None):
-        """One call through ``Gate.turn``; ``queued``: a call the command line refused itself, taken in its order."""
+    def call(self, name, arguments):
+        """One call through ``Gate.turn``."""
         from bench.instruments.memory_experiment import reader
 
-        with self.lock:
-            if queued is None:
-                self.take()  # a call the command line refused before this one is taken first, as it came
-            if self.gate is None:
-                self.gate = self.open_gate()
-            gate, started = self.gate, time.monotonic()
-            listed = queued is None and name in gate.names()
-            mark = {"queued": queued} if queued is not None else {}
-            entry, stop = gate.turn(name, arguments if isinstance(arguments, dict) else {}, refuse=queued is not None)
-            if stop:
-                text = reader.NO_CALL if stop == "call limit" else reader.ROOM_UP
-                self.log({"stop": stop, "listed": listed, "sha256": digest(text), **mark, **gate.counters()})
-                return text, False
-            # A refused call's answer reaches no one, nor its notice: the next answer served is the 20th call's,
-            # which carries the newer notice (no call left) itself.
-            notice = entry.get("notice")
-            text = entry["result"] + (f"\n\n{notice}" if notice else "")
-            self.log({**gate.log[-1], "listed": listed,
-                      "elided": entry["name"] == reader.OMITTED, "notice": notice,
-                      "sha256": digest(text), "full": gate.full, "used": gate.used, **mark,
-                      "wall": round(time.monotonic() - started, 3), **gate.counters()})
-            return text, bool(entry["refused"])
-
-    def take(self):
-        """The calls the command line refused itself, as the route queued them, each taken once and in order."""
-        if not self.spec.get("queue"):
-            return
-        with self.lock:
-            try:
-                with open(self.spec["queue"], "rb") as stream:
-                    stream.seek(self.read)
-                    data = stream.read()
-            except OSError:
-                return
-            for line in data.split(b"\n")[:-1]:  # only whole lines
-                self.read += len(line) + 1
-                if not line.strip():
-                    continue
-                item = json.loads(line)
-                try:
-                    self.call(item.get("name"), item.get("arguments") or {}, queued=item.get("n"))
-                except Exception as error:  # noqa: BLE001
-                    self.log({"stop": "gate error", "cause": type(error).__name__, "queued": item.get("n")})
-
-    def watch(self):
-        while True:
-            self.take()
-            time.sleep(0.02)
+        if self.gate is None:
+            self.gate = self.open_gate()
+        gate, started = self.gate, time.monotonic()
+        listed = name in gate.names()
+        entry, stop = gate.turn(name, arguments if isinstance(arguments, dict) else {})
+        if stop:
+            text = reader.NO_CALL if stop == "call limit" else reader.ROOM_UP
+            self.log({"stop": stop, "listed": listed, "sha256": digest(text), **gate.counters()})
+            return text, False
+        text = entry["result"] + (f"\n\n{entry['notice']}" if "notice" in entry else "")
+        self.log({**gate.log[-1], "listed": listed, "elided": entry["name"] == reader.OMITTED,
+                  "notice": entry.get("notice"), "sha256": digest(text), "full": gate.full, "used": gate.used,
+                  "wall": round(time.monotonic() - started, 3), **gate.counters()})
+        return text, bool(entry["refused"])
 
     def answer(self, message):
         method, ident = message.get("method"), message.get("id")
@@ -171,8 +133,6 @@ def main(argv=None):
     server = Server(spec)
     server.log({"started": True, "environment": sorted(os.environ)})
     with fixed_counter(spec["counter"]):
-        if spec.get("queue"):
-            threading.Thread(target=server.watch, daemon=True).start()
         for line in sys.stdin:
             if not line.strip():
                 continue
@@ -184,7 +144,6 @@ def main(argv=None):
             if reply is not None:
                 out.write(json.dumps(reply) + "\n")
                 out.flush()
-        server.take()  # the command line has closed the channel: what the route queued is taken before the end
     return 0
 
 

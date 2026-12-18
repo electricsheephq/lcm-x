@@ -345,23 +345,6 @@ def test_the_login_check_reads_the_kind_the_organisation_and_the_plan_only(tmp_p
         claude_route.Account.check(str(tmp_path / "missing"), home=places.home, temp=places.temp)
 
 
-class Calls(reader.Route):
-    """A scripted route that makes the given calls, then answers."""
-    name = "scripted"
-
-    def __init__(self, calls):
-        self.calls = calls
-
-    def step(self, prompt_, tools, exchange):
-        if len(exchange) < len(self.calls):
-            name, arguments = self.calls[len(exchange)]
-            return reader.Step(name=name, arguments=arguments, usage={})
-        return reader.Step(reply="done", usage={})
-
-    def fingerprint(self):
-        return "calls"
-
-
 def shown_for(moment, arm, tools):
     return prompt.Prompt({"system": prompt.system_text(moment.t_time), "note": prompt.note_for(prompt.ARMS[arm]),
                           "summaries": "", "extra": "", "tail": "", "question": "user: " + QUESTION}, tools)
@@ -390,128 +373,82 @@ def written(folder):
 def test_a_session_runs_the_gate_and_replaces_nothing(built, tmp_path, places, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-invented")
     rules = [{"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
-                        {"call": "Bash", "arguments": {"command": "ls"}},
                         {"reply": "Row 1. Mail {email}, folder {cwd}, system {os}."}]}]
     (outcome, reply, exchange, counts, log), program, _ = session_of(tmp_path, places, built, rules)
     assert outcome == "reply", log[-1]
     seen = [entry for entry in records_of(program) if "-p" in entry["args"]][0]
     cwd = seen["cwd"]
     assert outcome == "reply" and reply == f"Row 1. Mail {EMAIL}, folder {cwd}, system {OS}."  # R10: nothing replaced
-    assert counts["folder_quoted"] == 1  # R10.2: counted, never replaced
-    assert (counts["tool_calls"], counts["refused"], counts["requests"]) == (2, 1, 3)  # Bash: refused by the CLI
-    assert counts["input_tokens"] == 3 + 300 and counts["cached_tokens"] == 30 and counts["output_tokens"] == 7
+    assert counts["folder_quoted"] == 1 and counts["outside_list"] == 0  # R10.2: counted, never replaced
+    assert (counts["tool_calls"], counts["refused"], counts["requests"]) == (1, 0, 2)
+    assert counts["input_tokens"] == 3 + 200 and counts["cached_tokens"] == 20 and counts["output_tokens"] == 7
     assert counts["provider_prompt_tokens"] == 3 + 100 + 10 and counts["sessions"] == 1
-    assert exchange[0]["name"] == "lcm_grep" and exchange[1]["refused"] and any("tool" in entry for entry in log)
+    assert exchange[0]["name"] == "lcm_grep" and any("tool" in entry for entry in log)
     assert not [key for key in seen["env"] if key.startswith(("ANTHROPIC_", "CLAUDE_"))
                 and key not in claude_route.SWITCHES]
     assert seen["env"]["HOME"] == str(places.home) and Path(cwd).parent == places.temp.resolve()
     assert not os.path.exists(cwd) and not list(places.temp.iterdir())  # removed when empty
-    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in (tmp_path / "private").iterdir())
 
 
-def steps(names, arm_tools):
-    """The same calls as the session's model makes them: a listed tool with the server's prefix; another name as
-    given (``search`` in arm A gets the prefix too: refused by the command line all the same)."""
-    out = []
-    for name, arguments in names:
-        out.append({"call": claude_route.PREFIX + name if name in arm_tools or name == "search" else name,
-                    "arguments": arguments})
-    return out + [{"reply": "done"}]
+@pytest.mark.parametrize("steps", [
+    [{"call": "Bash", "arguments": {"command": "ls"}}, {"reply": "row 1"}],
+    [{"call": "lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}],
+    [{"call": "mcp__store__search", "arguments": {"query": "beans"}}, {"reply": "row 1"}],
+    [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}, {"call": "Bash", "arguments": {}},
+     {"reply": "row 1"}],
+    [{"calls": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
+                {"call": "Bash", "arguments": {}}]}, {"reply": "row 1"}],
+], ids=["builtin", "listed_without_prefix", "other_arms_tool", "after_a_listed_call", "in_one_request"])
+def test_a_call_outside_the_list_fails_the_session(built, tmp_path, places, steps):
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    assert (outcome, reply) == ("route error", None) and log[-1]["cause"] == claude_route.OUTSIDE
+    assert counts["outside_list"] == 1 and counts["sessions"] == 1  # counted for its arm, out of the pair
 
 
-def test_a_listed_name_without_the_prefix_is_refused_by_the_command_line_and_by_the_gate(built, tmp_path, places):
-    """The command line refuses ``lcm_grep`` without its server's prefix; the gate counts it as a call and a
-    refusal, charges it, and runs nothing."""
-    rules = [{"steps": [{"call": "lcm_grep", "arguments": {"query": "beans"}},
-                        {"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}]}]
-    (outcome, reply, exchange, counts, log), _, _ = session_of(tmp_path, places, built, rules)
-    assert (outcome, reply) == ("reply", "row 1"), log[-1]
-    assert (counts["tool_calls"], counts["refused"]) == (2, 1) and exchange[0]["refused"]
-    taken = [e for e in log if "queued" in e]
-    assert len(taken) == 1 and taken[0]["listed"] is False and taken[0]["tool"] is None
+@pytest.mark.parametrize("step", [
+    {"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "skip_server": True},
+    {"server_only": "lcm_grep", "arguments": {"query": "beans"}},
+], ids=["listed_call_without_gate_entry", "gate_entry_without_call"])
+def test_the_stream_and_the_gate_log_must_agree(built, tmp_path, places, step):
+    rules = [{"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}, step, {"reply": "row 1"}]}]
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert (outcome, reply) == ("route error", None) and "listed calls and the gate's log" in log[-1]["cause"]
 
 
-@pytest.mark.parametrize("order", ["refused_first", "listed_first"])
-def test_a_refused_and_a_listed_call_in_one_request_fail_the_session(built, tmp_path, places, order):
-    calls = [{"call": "Bash", "arguments": {"command": "ls"}},
-             {"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}]
-    rules = [{"steps": [{"calls": calls if order == "refused_first" else calls[::-1]}, {"reply": "row 1"}]}]
-    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, rules)
-    assert (outcome, reply) == ("route error", None) and log[-1]["cause"] == claude_route.MIXED
-    assert counts["sessions"] == 1 and counts["requests"] >= 1  # counted, out of the pair
+@pytest.mark.parametrize("stop", [None, "stop_sequence", "tool_use"])
+def test_only_the_end_of_a_turn_is_a_reply(built, tmp_path, places, stop):
+    rules = [{"steps": [{"reply": "row 1", "result": {"stop_reason": stop}}]}]
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert (outcome, reply) == ("route error", None) and "stop" in log[-1]["cause"], log[-1]
 
 
-def scripted_counts(built, calls, **gate):
-    from hermes_lcm.mcp_reader import StoreReader
-
-    moment = prompt.Moment.from_folder(built.folder)
-    tools = reader.Gate("A", moment).definitions
-    with moment:
-        store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
-        return reader.ask(Calls(calls), shown_for(moment, "A", tools), reader.Gate("A", moment, store, [], **gate))
-
-
-def test_a_request_of_refused_calls_only_keeps_parity(built, tmp_path, places):
-    calls = [("lcm_grep", {"query": "beans"}), ("Bash", {"command": "ls"}), ("search", {"query": "x"}),
-             ("lcm_grep", {"query": "row"})]
-    scripted = scripted_counts(built, calls)
-    steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
-             {"calls": [{"call": "Bash", "arguments": {"command": "ls"}},
-                        {"call": "mcp__store__search", "arguments": {"query": "x"}}]},
-             {"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}, {"reply": "done"}]
-    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
-    keys = ("tool_calls", "refused", "tool_bytes")
-    assert outcome == scripted[0] == "reply", log[-1]
-    assert {k: counts[k] for k in keys} == {k: scripted[3][k] for k in keys}
+def test_the_first_message_names_the_sessions_own_folder(built, tmp_path, places):
+    (outcome, _, _, _, log), _, _ = session_of(tmp_path, places, built, [
+        {"init": {"cwd": str(tmp_path)}, "steps": [{"reply": "row 1"}]}])
+    assert outcome == "route error" and "cwd" in log[-1]["cause"]
+    (tmp_path / "linked").mkdir()
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path / "linked", places, built, [{"steps": [
+        {"reply": "row 1"}]}], cwd_link=str(tmp_path / "linked" / "link"))
+    assert (outcome, reply) == ("reply", "row 1"), log[-1]  # the same folder through a link
 
 
-@pytest.mark.parametrize("listed", [2, 20])
-def test_a_refused_call_the_ended_gate_never_took_ends_as_the_scripted_path(built, tmp_path, places, listed):
-    calls = [("lcm_grep", {"query": "beans"})] * listed + [("Bash", {"command": "ls"})]
-    scripted = scripted_counts(built, calls)
-    steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}] * listed + [
-        {"kill_server": True}, {"call": "Bash", "arguments": {"command": "ls"}}, {"reply": "done"}]
-    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
-    assert outcome == scripted[0] == ("reply" if listed == 2 else "call limit"), log[-1]
-    assert (counts["tool_calls"], counts["refused"]) == (scripted[3]["tool_calls"], scripted[3]["refused"])
-
-
-def test_after_a_refused_nineteenth_call_the_next_answer_says_no_call_is_left(built, tmp_path, places):
-    calls = [("lcm_grep", {"query": "beans"})] * 18 + [("Bash", {"command": "ls"}), ("lcm_grep", {"query": "row"})]
-    scripted = scripted_counts(built, calls)
-    steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}] * 18 + [
-        {"call": "Bash", "arguments": {"command": "ls"}},
-        {"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}, {"reply": "done"}]
-    (outcome, _, exchange, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
-    assert outcome == scripted[0] == "reply", log[-1]
-    assert exchange[-1]["result"].endswith(reader.NO_CALL) and scripted[2][-1]["notice"] == reader.NO_CALL
-    assert (counts["tool_calls"], counts["refused"]) == (20, 1) == (scripted[3]["tool_calls"], scripted[3]["refused"])
-
-
-@pytest.mark.parametrize("ending", ["room used up", "call limit"])
-def test_refused_calls_count_and_end_the_same_in_both_paths(built, tmp_path, places, ending):
-    moment = prompt.Moment.from_folder(built.folder)
-    tools = reader.Gate("A", moment).definitions
-    arm_tools = {t["name"] for t in tools}
-    if ending == "room used up":
-        gate = {"cap": reader.MIN_ANSWER + 200, "budget": reader.margin() + 900}
-        calls = [("Bash", {"command": "x" * 3000}), ("lcm_grep", {"query": "row", "limit": 50}),
-                 ("search", {"query": "beans"}), ("lcm_grep", {"query": "beans"})] * 3
-    else:
-        gate = {"cap": reader.CAP, "budget": prompt.ANSWERS}
-        calls = [("Bash", {"command": "ls"}), ("lcm_grep", {"query": "beans"}), ("search", {"query": "x"})] * 8
-    from hermes_lcm.mcp_reader import StoreReader
-
-    with moment:
-        store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
-        scripted = reader.ask(Calls(calls), shown_for(moment, "A", tools),
-                              reader.Gate("A", moment, store, [], **gate))
-    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps(calls, arm_tools)}],
-                                                  **gate)
-    assert scripted[0] == outcome == ending, log[-1]
-    keys = ("tool_calls", "refused", "tool_bytes")
-    assert {k: counts[k] for k in keys} == {k: scripted[3][k] for k in keys}, (
-        [(e.get("tool"), e.get("refused"), e.get("bytes")) for e in log if "bytes" in e], [(e["name"], e["refused"]) for e in scripted[2]])
+def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
+    old = os.umask(0o022)
+    try:
+        (outcome, _, _, _, log), _, route = session_of(tmp_path, places, built, [{"steps": [
+            {"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}]}],
+            judge_rules=[{"steps": [{"reply": "right"}]}])
+        judge = claude_route.ClaudeJudge(route.account)
+        judge.private = tmp_path / "private"
+        judge.mark({"id": "j", "question": "q", "expected": "e", "stale": "", "reply": "r",
+                    "marks": list(marks.MARKS)})
+    finally:
+        os.umask(old)
+    files = [path for path in (tmp_path / "private").iterdir()]
+    assert outcome == "reply" and len(files) >= 5, log[-1]  # gate log, reader stream and error, judge's two
+    assert {stat.S_IMODE(path.stat().st_mode) for path in files} == {0o600}
+    with pytest.raises(FileExistsError):
+        claude_route.private_write(files[0], "again")
 
 
 @pytest.mark.parametrize("rule", [
@@ -755,6 +692,18 @@ def test_the_login_output_keeps_four_keys():
                                                "subscriptionType": "max"}
 
 
+def test_a_judges_mark_outside_the_list_is_a_failed_judging(built, tmp_path, places, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "nearly"}]}]), places))
+    scripted = reader.ScriptedReader([{"question": QUESTION, "steps": [{"reply": "row 9"}]}])
+    record = chain.chain(built.base / "built", built.path, tmp_path / "run", scripted, judge)
+    judged = [entry for entry in record["cases"][0]["arms"].values() if entry.get("by") == "judge"]
+    assert judged and {entry["outcome"] for entry in judged} == {"judge error"}
+
+
 def test_the_reading_shows_a_session_judges_tokens_with_a_scripted_reader(built, tmp_path, places, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
@@ -829,9 +778,9 @@ def test_the_whole_chain_through_the_fake_command_line(built, tmp_path, places, 
 
 @pytest.mark.skipif(os.environ.get("LCMX_MEMORY_LIVE") != "1", reason="live model run: set LCMX_MEMORY_LIVE=1")
 def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch):
-    """With the model, within 8 sessions: the fixture's one case through the reader on arm A only, the control on
-    every arm (six) and one judge call; the reader on arms 0, A2 and G and any other judge call are refused here
-    before they start (recorded as route errors, counted as started by the chain, never run). Generated text only."""
+    """With the model, within 3 sessions: the fixture's one case through the reader on arm A only, the control on
+    arm A and one judge call; every other session is refused here before it starts (recorded as a route error,
+    counted as started by the chain, never run). Generated text only."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -845,7 +794,7 @@ def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch):
 
         def session(self, prompt_, tools, spec, seconds):
             kind = "control" if prompt_.user == "user: " + prompt.CONTROL else "reader"
-            if Live.failed or (kind == "reader" and spec["arm"] != "A"):
+            if Live.failed or spec["arm"] != "A":
                 raise claude_route.RouteError("not started: the live test's budget")
             ran[kind] += 1
             result = super().session(prompt_, tools, spec, seconds)
@@ -863,5 +812,5 @@ def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch):
     record = chain.chain(built.base / "built", built.path, out, Live(account, spacing=2.0),
                          Capped(account, spacing=2.0), step_seconds=600.0)
     (out.parent / "live-sessions-run.json").write_text(json.dumps(ran))
-    assert record["complete"] and sum(ran.values()) <= 8 and ran["control"] == 6
-    assert [c["outcome"] for c in record["control"]] == ["reply"] * 6
+    assert record["complete"] and sum(ran.values()) <= 3 and ran["control"] == 1
+    assert [c["outcome"] for c in record["control"] if c["arm"] == "A"] == ["reply"]

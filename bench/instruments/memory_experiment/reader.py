@@ -52,8 +52,9 @@ READ = {"name": "read", "description": (
 USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 # What a session route reports besides USAGE: the provider's count of the first request (R8, beside the harness's own
 # count of the prompt), a session whose provider gave no usage, the sessions it took, and a reply that quotes the
-# working folder's random name, which only the command line's own added text holds (R10.2; counted, never replaced).
-SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "sessions", "folder_quoted")
+# working folder's random name, which only the command line's own added text holds (R10.2; counted, never replaced),
+# and a session failed for a call outside the arm's list (R11.1).
+SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "sessions", "folder_quoted", "outside_list")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
@@ -241,9 +242,8 @@ class Gate:
     def names(self):
         return [tool["name"] for tool in self.definitions]
 
-    def call(self, name, arguments, refuse=False):
-        """One call; returns (text, refused). A tool the arm does not have is refused here, not only left out, and so
-        is any call with ``refuse`` (one the command line refused itself, whatever its name). The
+    def call(self, name, arguments):
+        """One call; returns (text, refused). A tool the arm does not have is refused here, not only left out. The
         call itself (its name, its arguments, a notice) is charged to the room for tool answers too; a call that
         does not fit runs no tool and is answered "answer now", its arguments left out of the exchange."""
         from .prompt import count
@@ -251,7 +251,7 @@ class Gate:
         self.calls += 1
         frame = count(json.dumps({"name": name, "arguments": arguments, "result": "", "refused": False,
                                   "notice": LAST_CALL}))
-        refused = refuse or name not in self.names()
+        refused = name not in self.names()
         if self.used + frame > self.budget - self.margin:
             self.full = self.elided = True
             self.used += self.margin
@@ -288,7 +288,7 @@ class Gate:
         self.bytes += len(text.encode("utf-8"))
         return text
 
-    def turn(self, name, arguments, refuse=False):
+    def turn(self, name, arguments):
         """One call as the reader makes it, the same in both routes (the scripted loop and the gate's tool server):
         ``(entry, None)`` with the exchange entry, or ``(None, outcome)`` when the call ends the case: past the
         limit of calls, or after the reader was told that the room is used up. Each call run is logged; of a name not in
@@ -298,7 +298,7 @@ class Gate:
         if self.full:  # it was told that the room for tool answers is used up, and called again
             return None, "room used up"
         called = time.monotonic()
-        text, refused = self.call(name, arguments, refuse)
+        text, refused = self.call(name, arguments)
         self.log.append({"tool": None if refused else name, "bytes": len(text.encode("utf-8")), "refused": refused,
                          "seconds": round(time.monotonic() - called, 3)})
         done = {"name": name, "arguments": arguments, "result": text, "refused": refused}

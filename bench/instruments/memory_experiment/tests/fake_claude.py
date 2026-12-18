@@ -96,9 +96,13 @@ def session(args, text):
             "mcp_servers": [{"name": server.name, "status": "connected"}] if server else [],
             "apiKeySource": "none", "permissionMode": option(args, "--permission-mode"), "skills": [],
             "slash_commands": [], "plugins": [{"name": "p", "path": "builtin", "source": "p@builtin"}],
+            "cwd": os.getcwd(),
             "memory_paths": {"auto": "/nonexistent/fake/memory/"}}
     for event in rule.get("before", []):  # events before the first message
         emit(event)
+    if PLAN.get("cwd_link"):  # the working folder named through a link
+        os.symlink(os.getcwd(), PLAN["cwd_link"])
+        init["cwd"] = PLAN["cwd_link"]
     if rule.get("init", {}) is None:  # a session that gives no first message
         init = None
     else:
@@ -134,9 +138,8 @@ def session(args, text):
             sys.stdout.buffer.write(bytes.fromhex(step["bytes"]) + b"\n")
             sys.stdout.buffer.flush()
             continue
-        if step.get("kill_server") and server:  # the gate ends before the route's queue reaches it
-            server.proc.kill()
-            server.proc.wait()
+        if "server_only" in step:  # a call the gate sees that the stream never shows
+            server.ask("tools/call", {"name": step["server_only"], "arguments": step.get("arguments", {})})
             continue
         if "calls" in step:  # one request with several calls: one event per block, then the answers
             message = {"id": f"msg{turn}", "usage": usage(turn), "content": []}
@@ -150,7 +153,6 @@ def session(args, text):
                 content, error = answer_of(server, tools, call["call"], call.get("arguments", {}))
                 emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
                                                                "content": content, "is_error": error}]}})
-            time.sleep(PLAN.get("round_trip", 0.3))
             continue
         if "sleep" in step:
             end = time.monotonic() + step["sleep"]
@@ -164,7 +166,7 @@ def session(args, text):
                                    "input": step.get("arguments", {})}]
             emit({"type": "assistant", "message": message})
             name = step["call"]
-            if name in tools:  # the command line refuses any other name itself, prefix or not
+            if name in tools and not step.get("skip_server"):  # any other name the command line refuses itself
                 answer = server.ask("tools/call", {"name": name.split("__", 2)[2], "arguments": step.get("arguments", {})})
                 content = answer.get("result", {}).get("content", [{"type": "text", "text": "error"}])
                 if step.get("preview"):
@@ -174,15 +176,14 @@ def session(args, text):
                 content, error = [{"type": "text", "text": f"<tool_use_error>No such tool available: {name}"}], True
             emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
                                                            "content": content, "is_error": error}]}})
-            if name not in tools:
-                time.sleep(PLAN.get("round_trip", 0.3))  # the model's next request takes a while
             continue
         if "reply" in step:
             message["content"] = [{"type": "text", "text": step["reply"]}]
             message.update(step.get("message", {}))
             emit({"type": "assistant", "message": message})
             result = {"type": "result", "subtype": "success", "is_error": False, "result": step["reply"],
-                      "stop_reason": "end_turn", "num_turns": turn, "usage": usage(turn)}
+                      "stop_reason": "tool_use" if "--json-schema" in args else "end_turn", "num_turns": turn,
+                      "usage": usage(turn)}
             if "--json-schema" in args:
                 result["structured_output"] = {"mark": step["reply"]}
             result.update(step.get("result", {}))

@@ -128,8 +128,9 @@ def render(record, person=None):
                                                                    for kind in started) +
                   f"; subscription login: {'yes' if record.get('subscription_login') else 'no'}.", "",
                   "| arm | prompt tokens (harness) | first request (provider) | ratio | sessions with usage unknown "
-                  "| replies quoting the working folder | replies naming a tool | judge input, cached, output tokens |",
-                  "|---|---|---|---|---|---|---|---|"]
+                  "| replies quoting the working folder | replies naming a tool | sessions with a call outside the list "
+                  "| judge input, cached, output tokens |",
+                  "|---|---|---|---|---|---|---|---|---|"]
         for arm in ARMS:
             runs = [case["arms"][arm] for case in record["cases"] if "sessions" in case["arms"].get(arm, {})]
             judged = [case["arms"][arm] for case in record["cases"] if arm in case["arms"]]  # any reader
@@ -139,5 +140,6 @@ def render(record, person=None):
             lines.append(f"| {arm} | {ours} | {theirs} | {theirs / ours:.2f} | " if ours else f"| {arm} | 0 | {theirs} | - | ")
             lines[-1] += (f"{sum(run.get('usage_unknown', 0) for run in runs)} | "
                           f"{sum(run.get('folder_quoted', 0) for run in runs)} | "
-                          f"{sum(run.get('tool_named', 0) for run in runs)} | {judge} |")
+                          f"{sum(run.get('tool_named', 0) for run in runs)} | "
+                          f"{sum(run.get('outside_list', 0) for run in runs)} | {judge} |")
     return "\n".join(lines) + "\n"

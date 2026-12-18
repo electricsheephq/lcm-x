@@ -6,9 +6,8 @@ database), the locale, its own temp folder, the user, and the privacy switches; 
 whose name starts with ANTHROPIC_ or CLAUDE_. Its working folder is a new folder with a random name under the temp
 folder (R9.2). The session's first message is required and must list the gate's tools and server and nothing else
 (R3, R10.4); every abnormal end is a failure with its cause, never a reply (R10.5); the result event decides, never
-the exit code (R9.6). Calls the command line refuses itself go to the gate through a private queue, so that they are
-counted and charged to the room as the gate in this process does (R10.6); a request that mixes such a call with a
-listed one is a failure of its own, so that the two channels never need an order. Nothing is replaced in any text (R10): the
+the exit code (R9.6). A call outside the arm's list fails the session (R11.1), and every listed call in the stream
+must have its one entry in the gate's log (R11.2). Nothing is replaced in any text (R10): the
 login check is read only for the kind of login, the organisation's id and the plan; no address is read."""
 
 import json
@@ -40,7 +39,7 @@ STOP_GRACE = (10.0, 5.0)  # after an interrupt, after a termination; then the ch
 PERSISTED = "<persisted-output>"  # the command line's preview in place of a long tool answer (R9.5)
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
              "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
-MIXED = "a refused and a listed call in one request"
+OUTSIDE = "a call outside the list"
 KNOWN_EVENTS = ("system", "assistant", "user", "result", "stream_event", "rate_limit_event")
 BUILTIN_AGENTS = {"claude", "Explore", "general-purpose", "Plan", "statusline-setup"}  # 2.1.348; no tool reaches them
 LOGIN_KEYS = ("loggedIn", "authMethod", "orgId", "subscriptionType")  # all that is read of the login check (R10.1)
@@ -80,7 +79,10 @@ def child_env(claude, tmp, home):
 
 
 def private_write(path, text):
-    with open(os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as stream:
+    """A new private file, mode 600 whatever the umask; a path that exists already is refused (R11.6)."""
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.fchmod(descriptor, 0o600)
+    with open(descriptor, "w", encoding="utf-8") as stream:
         stream.write(text)
 
 
@@ -183,6 +185,7 @@ class Child:
     is stopped by interrupt, termination and kill (R6.4)."""
 
     def __init__(self, command, env, cwd):
+        self.cwd = cwd  # the working folder made for this session (R11.4)
         self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True)
         self.events, self.errors, self.stopping = [], [], threading.Event()
@@ -338,18 +341,19 @@ INIT_FIELDS = {
     "written_at": _text, "messaging_socket_path": _text, "fast_mode_state": _text,
     "fast_mode_disabled_reason": _text, "view_mode": _text,
 }
-REQUIRED = ("type", "subtype", "tools", "mcp_servers", "model", "permissionMode", "apiKeySource")
+REQUIRED = ("type", "subtype", "tools", "mcp_servers", "model", "permissionMode", "apiKeySource", "cwd")
 
 
 def _field(name):
     return name if re.fullmatch(r"[A-Za-z0-9_]{1,64}", str(name)) else "a field with an unusual name"
 
 
-def proof(init, *, tools, servers):
+def proof(init, *, tools, servers, cwd=None):
     """R3, R10.4: the first message holds only fields the route knows, each as it must be: exactly ``tools`` and
     ``servers`` (name, status), and nothing a session could use besides (no skill, command, extra folder or output
     style; built-in plugins and agents only, no tool reaches an agent; no key source; the model and the permission
-    mode as set; an empty memory folder). Returns the cause, naming fields and never their values, or None."""
+    mode as set; an empty memory folder), and the working folder made for this session, ``cwd`` (R11.4, compared
+    after resolving links on both sides). Returns the cause, naming fields and never their values, or None."""
     if not isinstance(init, dict):
         return "the session gave no first message"
     unknown = sorted(_field(key) for key in init if key not in INIT_FIELDS)
@@ -366,6 +370,8 @@ def proof(init, *, tools, servers):
         bad.append("tools")
     if listed != servers:
         bad.append("mcp_servers")
+    if cwd is not None and not (isinstance(init["cwd"], str) and os.path.realpath(init["cwd"]) == os.path.realpath(cwd)):
+        bad.append("cwd")
     return f"the first message holds what it may not ({', '.join(sorted(bad))})" if bad else None
 
 
@@ -382,7 +388,7 @@ def first_message(state, event, child, *, tools, servers):
     state["seen"] += 1
     is_init = event.get("type") == "system" and event.get("subtype") == "init"
     if state["seen"] == 1:
-        state["proof"] = proof(event, tools=tools, servers=servers) if is_init else \
+        state["proof"] = proof(event, tools=tools, servers=servers, cwd=child.cwd) if is_init else \
             f"an event came before the first message ({kind_of(event)})"
     elif is_init:
         state["proof"] = state["proof"] or "the stream gave a second first message"
@@ -401,8 +407,10 @@ def _hook(event):
     return any("hook" in str(event.get(key, "")).lower() for key in ("type", "subtype"))
 
 
-def abnormal(child):
-    """R10.5: every end that is not a clean answer, with its cause; None for a clean one."""
+def abnormal(child, ends=("end_turn",)):
+    """R10.5, R11.3: every end that is not a clean answer, with its cause; None for a clean one. Only a stop reason
+    in ``ends`` is a clean end: the ordinary end of a turn for the reader, the structured-output call for the
+    judge."""
     events = child.events
     if child.crashed:
         return f"the thread that reads the stream failed ({child.crashed})"
@@ -427,6 +435,9 @@ def abnormal(child):
     bad = next((stop for stop in stops if stop in BAD_STOPS), None)
     if bad:
         return f"the session stopped with {BAD_STOPS[bad]}"
+    if result.get("stop_reason") not in ends:
+        return "the session's stop reason is not the end of a turn" if result.get("stop_reason") is None else \
+            f"the session stopped with {_field(result.get('stop_reason'))}, not {' or '.join(ends)}"
     if result.get("subtype") != "success" or result.get("is_error"):
         return f"the session ended with {result.get('subtype')}"
     return None
@@ -517,14 +528,11 @@ class ClaudeReader(_Claude, SessionRoute):
         names = [PREFIX + tool["name"] for tool in tools]
         work = Path(spec["private"])
         tag = secrets.token_hex(6)
-        log_path, spec_path, queue = (work / f"gate-{tag}.jsonl", work / f"gate-{tag}.json",
-                                      work / f"queue-{tag}.jsonl")
-        private_write(queue, "")
+        log_path, spec_path = work / f"gate-{tag}.jsonl", work / f"gate-{tag}.json"
         private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
-                                             "definitions": tools, "log": str(log_path), "queue": str(queue)}))
+                                             "definitions": tools, "log": str(log_path)}))
         state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
-                 "requests": [], "first": None, "read": 0, "gate": [], "queued": 0, "mixed": False,
-                 "request": None, "names": names}
+                 "requests": [], "first": None, "read": 0, "gate": [], "outside": False, "names": names}
 
         def gate_entries():
             if log_path.exists():  # whole lines only: the gate may be writing one
@@ -539,27 +547,12 @@ class ClaudeReader(_Claude, SessionRoute):
                     state["stop"] = entry["stop"]
             return state["gate"]
 
-        def request_done():
-            """R10.6 and the coordinator's rule 1: a request is whole once another event follows its last block. Its
-            calls the command line refused go to the gate's queue (no wait: the gate takes them before the next
-            listed call, and at its end); a request that also made a listed call fails the session."""
-            request, state["request"] = state["request"], None
-            if request is None or state["mixed"] or not request["refused"]:
-                return
-            with open(queue, "a", encoding="utf-8") as stream:
-                for name, arguments in request["refused"]:
-                    state["queued"] += 1
-                    bare = name[len(PREFIX):] if isinstance(name, str) and name.startswith(PREFIX) else name
-                    stream.write(json.dumps({"n": state["queued"], "name": bare, "arguments": arguments}) + "\n")
-
         def on_event(event, child):
             if first_message(state, event, child, tools=names, servers=[(SERVER, "connected")]):
                 return
             kind = event.get("type")
-            message = (event.get("message") or {}) if kind == "assistant" else {}
-            if state["request"] is not None and message.get("id") != state["request"]["id"]:
-                request_done()
             if kind == "assistant":
+                message = event.get("message") or {}
                 if message.get("id") not in state["requests"]:
                     state["requests"].append(message.get("id"))
                     if state["first"] is None:
@@ -571,14 +564,8 @@ class ClaudeReader(_Claude, SessionRoute):
                     if block.get("id") in state["uses"]:  # the same call again in the stream: counted once
                         continue
                     state["uses"][block.get("id")] = (name, arguments)
-                    if state["request"] is None:
-                        state["request"] = {"id": message.get("id"), "refused": [], "listed": 0}
-                    if name in names:
-                        state["request"]["listed"] += 1
-                    else:  # the command line refuses it itself; the gate sees it only through the queue
-                        state["request"]["refused"].append((name, arguments if isinstance(arguments, dict) else {}))
-                    if state["request"]["listed"] and state["request"]["refused"]:
-                        state["mixed"] = True
+                    if name not in names:  # R11.1: decided from the model's own block, not from what follows
+                        state["outside"] = True
                         child.stop()
             elif kind == "user":
                 for block in (event.get("message") or {}).get("content") or []:
@@ -596,10 +583,7 @@ class ClaudeReader(_Claude, SessionRoute):
                                                         work / f"stream-{tag}.jsonl")
         finally:
             _remove_file(spec_path)
-            _remove_file(queue)
-        request_done()
         gate_entries()
-        extra = self.untaken(state)
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         outcome, reply, cause = self.outcome(state, child, result, ended, kept, time.monotonic() - started, seconds)
@@ -621,35 +605,12 @@ class ClaudeReader(_Claude, SessionRoute):
                 entry["notice"] = gated["notice"]
             exchange.append(entry)
         usage["folder_quoted"] = int(isinstance(reply, str) and folder in reply)  # R10.2: counted, never replaced
+        usage["outside_list"] = int(cause == OUTSIDE)  # R11.1: counted for each arm
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
-        gate = {key: last.get(key, 0) + extra.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes",
-                                                                      "tool_seconds")}
+        gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
         return SessionResult(outcome, reply, exchange, log, usage, gate, len(state["requests"]),
                              size * max(1, len(state["requests"])), cause)
-
-    @staticmethod
-    def untaken(state):
-        """Calls the route queued that the gate never took (it had already ended): charged here as ``Gate.turn``
-        would, from the gate's last counters. Each is a call and a refusal; one past the limit of calls, or after the
-        room was used up, ends the session as the scripted path does. Their answer's size and room are not charged
-        (no later call reads them). Returns the counts to add."""
-        taken = {entry.get("queued") for entry in state["gate"] if "queued" in entry}
-        left = [n for n in range(1, state["queued"] + 1) if n not in taken]
-        last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
-        full = next((e["full"] for e in reversed(state["gate"]) if "full" in e), False)
-        calls, extra = last.get("tool_calls", 0), {"tool_calls": 0, "refused": 0}
-        for _ in left:
-            if state["stop"]:
-                break
-            if calls >= LIMIT or full:
-                state["stop"] = "call limit" if calls >= LIMIT else "room used up"
-                break
-            calls += 1
-            extra["tool_calls"] += 1
-            extra["refused"] += 1
-        state["untaken"] = len(left)
-        return extra
 
     def outcome(self, state, child, result, ended, kept, took, seconds):
         """The result event decides (R9.6) once every check holds. Returns (outcome, reply, private cause)."""
@@ -657,8 +618,8 @@ class ClaudeReader(_Claude, SessionRoute):
             return "route error", None, abnormal(child)
         if state["proof"] and state["seen"]:
             return "route error", None, state["proof"]
-        if state["mixed"]:
-            return "route error", None, MIXED
+        if state["outside"]:
+            return "route error", None, OUTSIDE
         if kept:
             return "route error", None, f"the command line kept {kept} files for the session"
         if any(text.startswith(PERSISTED) for _, text, _ in state["results"]):
@@ -671,6 +632,10 @@ class ClaudeReader(_Claude, SessionRoute):
             return "timeout", None, "the session was over its time limit" if took >= seconds else "cancelled"
         if state["proof"]:  # it ended in time and never gave its first message
             return "route error", None, state["proof"]
+        calls = sum(1 for name, _ in state["uses"].values() if name in state["names"])
+        entries = sum(1 for entry in state["gate"] if "sha256" in entry or entry.get("stop"))
+        if calls != entries:  # R11.2: one gate entry for each listed call in the stream, and the other way round
+            return "route error", None, f"the stream holds {calls} listed calls and the gate's log {entries}"
         served = [e["sha256"] for e in state["gate"] if e.get("listed") and "sha256" in e and "stop" not in e]
         seen = [sha256(text.encode()).hexdigest() for use_id, text, _ in state["results"]
                 if state["uses"].get(use_id, ("",))[0] in state["names"]]
@@ -731,8 +696,9 @@ class ClaudeJudge(_Claude, Judge):
         given = answer.get("mark") if isinstance(answer, dict) else None
         cause = (abnormal(child) if child.crashed or child.failed else None) or state["proof"] or \
             ("the command line kept files for the call" if kept else None) or \
-            ("the call was over its time limit" if not ended else None) or abnormal(child) or \
-            (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark")
+            ("the call was over its time limit" if not ended else None) or abnormal(child, ends=("tool_use",)) or \
+            (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark") or \
+            (None if given in item["marks"] else "the judge gave a mark outside the list")  # R11.5
         if cause:
             raise RouteError(cause, usage)
         return given
