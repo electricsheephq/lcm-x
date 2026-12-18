@@ -1205,6 +1205,7 @@ def test_round3_failed_tail_reopen_preserves_unload_flag_and_pre_rebind_workers_
     finally:
         blocker.rollback()
         blocker.close()
+    db_bootstrap.join_background_db_workers_for_paths([h_a / "lcm.db"], 2.0)
     engine._retry_pending_session_tails(exiting=False)
     assert not engine._pending_session_tails
     assert old_store._conn is None
@@ -2682,7 +2683,6 @@ def test_round9_shadowed_residency_inflight_cold_command_and_unmanaged_precedenc
     def _bind_and_drop_sibling() -> weakref.ref:
         eb_ml = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(hb))
         eb_ml.on_session_start("r9-shad-ml", platform="cli")
-        eb_ml.shutdown()
         return weakref.ref(eb_ml)
 
     eb_ref = _bind_and_drop_sibling()
@@ -2788,7 +2788,7 @@ def test_round9_shadowed_residency_inflight_cold_command_and_unmanaged_precedenc
     monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: cur_cmd_home[0])
     for cmd_arg in ("status", "backup"):
         cur_cmd_home[0] = hc_a
-        proto_ca, ctx_ca = unload_lab.register(profile_scoped=False)
+        _proto_ca, ctx_ca = unload_lab.register(profile_scoped=False)
         paused_c, resume_c = threading.Event(), threading.Event()
         cmd_out: list[str] = []
         orig_ctx_val = hermes_lcm._session_context_value
@@ -2875,3 +2875,271 @@ def test_round9_shadowed_residency_inflight_cold_command_and_unmanaged_precedenc
     for p in (hu / "unm_a.db", hu / "mgr_b.db"):
         if p.exists():
             p.unlink()
+
+
+def test_round10_profile_scoped_command_rebind_cold_race_delegate_child_and_failed_register(unload_lab, tmp_path, monkeypatch):
+    """Covers Round 10 findings: profile-scoped/post-unload resolved /lcm, mid-command clone rebind, cold-start residency-lock race, post-unload delegated child rows, failed first open past unload deadline, and failed register() group cleanup."""
+    import hermes_lcm
+    from hermes_lcm import engine_registry, maintenance_scheduler
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.engine_registry import ActiveEngineUseStatus, use_cold_lcm_engine
+
+    # 1. Profile-scoped active clone /lcm status & backup + post-unload surviving clone /lcm status (no NameError).
+    hp = tmp_path / "r10_prof"
+    hp.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: hp)
+    proto_p, ctx_p = unload_lab.register(profile_scoped=True)
+    ctx_p._manager.home_path = hp
+    clone_p = proto_p.clone_for_agent()
+    clone_p.on_session_start("r10-prof-s", platform="cli")
+    clone_p.ingest([{"role": "user", "content": "R10_PROF_ROW"}])
+    monkeypatch.setenv("HERMES_SESSION_ID", "r10-prof-s")
+    status_p = ctx_p.commands["lcm"]("status")
+    assert str(hp) in status_p
+    backup_p = ctx_p.commands["lcm"]("backup")
+    assert "backup" in backup_p.lower()
+    ctx_p.unload_callbacks[0]()
+    # Post-unload resolved surviving clone on non-profile-scoped host also succeeds without NameError.
+    h_un = tmp_path / "r10_unscoped_post"
+    h_un.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h_un)
+    proto_un, ctx_un = unload_lab.register(profile_scoped=False)
+    clone_un = proto_un.clone_for_agent()
+    clone_un.on_session_start("r10-un-s", platform="cli")
+    clone_un.ingest([{"role": "user", "content": "R10_UN_ROW"}])
+    ctx_un.unload_callbacks[0]()
+    monkeypatch.setenv("HERMES_SESSION_ID", "r10-un-s")
+    status_un = ctx_un.commands["lcm"]("status")
+    assert str(h_un) in status_un
+    for p in (hp / "lcm.db", h_un / "lcm.db"):
+        if p.exists():
+            p.unlink()
+    if (hp / "backups").exists():
+        shutil.rmtree(hp / "backups")
+
+    # 2. Clone rebound A -> B + unload + reload between command resolution and execution cannot act on B (Astra R10 #2).
+    ha2, hb2 = tmp_path / "r10_reb_a", tmp_path / "r10_reb_b"
+    ha2.mkdir()
+    hb2.mkdir()
+    cur_h2 = [ha2]
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: cur_h2[0])
+    for cmd_arg in ("status", "backup"):
+        resolved_ev, resume_ev = threading.Event(), threading.Event()
+        cmd_res: list[str] = []
+        orig_res = engine_registry.resolve_active_lcm_engine
+        target_clone: list = []
+
+        def _pause_after_resolve(*args, _orig=orig_res, _r=resolved_ev, _g=resume_ev, _t=target_clone, **kwargs):
+            found = _orig(*args, **kwargs)
+            if _t and found is _t[0] and not _r.is_set():
+                _r.set()
+                assert _g.wait(5.0)
+            return found
+
+        with pytest.MonkeyPatch.context() as local_mp:
+            local_mp.setattr(engine_registry, "resolve_active_lcm_engine", _pause_after_resolve)
+            cur_h2[0] = ha2
+            proto_a2, ctx_a2 = unload_lab.register(profile_scoped=False)
+            clone_a2 = proto_a2.clone_for_agent()
+            target_clone.append(clone_a2)
+            sid2 = f"r10-reb-{cmd_arg}"
+            clone_a2.on_session_start(sid2, platform="cli")
+            clone_a2.ingest([{"role": "user", "content": "A2_ROW"}])
+            monkeypatch.setenv("HERMES_SESSION_ID", sid2)
+            t_c2 = threading.Thread(target=lambda: cmd_res.append(ctx_a2.commands["lcm"](cmd_arg)))
+            t_c2.start()
+            assert resolved_ev.wait(3.0)
+            # Rebind selected clone to B, unload A, register fresh B.
+            clone_a2.on_session_start(sid2, platform="cli", hermes_home=str(hb2))
+            clone_a2.ingest([{"role": "user", "content": "B2_ROW"}])
+            ctx_a2.unload_callbacks[0]()
+            cur_h2[0] = hb2
+            pkg_b2 = unload_lab.fresh_pkg(f"r10_reb_b_{cmd_arg}")
+            proto_b2, ctx_b2 = unload_lab.register(pkg=pkg_b2, manager=ctx_a2._manager, profile_scoped=False)
+            clone_b2 = proto_b2.clone_for_agent()
+            clone_b2.on_session_start(sid2, platform="cli")
+            resume_ev.set()
+            t_c2.join(5.0)
+            assert not t_c2.is_alive()
+        assert len(cmd_res) == 1
+        assert str(hb2) not in cmd_res[0]
+        if cmd_arg == "backup":
+            b2_bak = hb2 / "backups"
+            assert not b2_bak.exists() or not any(b2_bak.rglob("*"))
+        ctx_b2.unload_callbacks[0]()
+        for p in (ha2 / "lcm.db", hb2 / "lcm.db"):
+            if p.exists():
+                p.unlink()
+        if (ha2 / "backups").exists():
+            shutil.rmtree(ha2 / "backups")
+
+    # 3. Cold-start race: unloading or switching profile while has_resident_lcm_engine blocks on reg.lock (Astra R10 #3).
+    for mode in ("unload", "profile_switch"):
+        hc3, hc3_b = tmp_path / f"r10_cold_{mode}_a", tmp_path / f"r10_cold_{mode}_b"
+        hc3.mkdir()
+        hc3_b.mkdir()
+        monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: hc3)
+        proto_c3, ctx_c3 = unload_lab.register(profile_scoped=(mode == "profile_switch"))
+        if mode == "profile_switch":
+            ctx_c3._manager.home_path = hc3
+        entered_res = threading.Event()
+        cold_out: list = []
+        orig_has_res = engine_registry.has_resident_lcm_engine
+
+        def _signaling_has_res(*args, _orig=orig_has_res, _ev=entered_res, **kwargs):
+            _ev.set()
+            return _orig(*args, **kwargs)
+
+        reg_c3 = proto_c3._manager_registry
+        with pytest.MonkeyPatch.context() as local_mp:
+            local_mp.setattr(engine_registry, "has_resident_lcm_engine", _signaling_has_res)
+            with reg_c3.lock:
+                t_c3 = threading.Thread(
+                    target=lambda: cold_out.append(
+                        use_cold_lcm_engine(
+                            proto_c3,
+                            lambda eng: (
+                                eng._on_session_start_unlocked(f"r10-cold-{mode}"),
+                                eng.ingest([{"role": "user", "content": "OLD_HOOK_DATA"}]),
+                            ),
+                            registry=reg_c3,
+                            hermes_home=str(hc3) if mode == "profile_switch" else "",
+                            scope_fn=proto_c3._hook_profile_scope,
+                        )
+                    )
+                )
+                t_c3.start()
+                assert entered_res.wait(3.0)
+                if mode == "unload":
+                    proto_c3._unload_group.closing.set()
+                    proto_c3._unloaded_from_plugin = True
+                else:
+                    ctx_c3._manager.home_path = hc3_b
+            t_c3.join(5.0)
+            assert not t_c3.is_alive()
+        assert len(cold_out) == 1
+        expected_status = (
+            ActiveEngineUseStatus.CLOSED_ENGINE
+            if mode == "unload"
+            else ActiveEngineUseStatus.BINDING_CHANGED
+        )
+        assert cold_out[0].status is expected_status
+        assert proto_c3._session_id == ""
+        assert not (hc3 / "lcm.db").exists()
+        ctx_c3.unload_callbacks[0]()
+
+    # 4. Delegated subagent child clone surviving plugin unload still stores #1931 child rows (Neon R10 #2, Astra R10 #4).
+    hd = tmp_path / "r10_delegate"
+    hd.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: hd)
+    proto_d, ctx_d = unload_lab.register(profile_scoped=True)
+    ctx_d._manager.home_path = hd
+    parent_d = proto_d.clone_for_agent()
+    parent_d.on_session_start("r10-parent", platform="cli")
+    parent_d.ingest([{"role": "user", "content": "PARENT_ROW"}])
+    # Seed state.db so _store_delegate_child_turn links child to parent cleanly.
+    state_db_d = hd / "state.db"
+    with closing(sqlite3.connect(state_db_d)) as sdb, sdb:
+        sdb.execute(
+            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, "
+            "parent_session_id TEXT, started_at REAL, ended_at REAL, end_reason TEXT)"
+        )
+        sdb.execute(
+            "INSERT OR REPLACE INTO sessions VALUES ('r10-child', 'subagent', 'r10-parent', 1.0, NULL, NULL)"
+        )
+    child_d = proto_d.clone_for_agent()
+    child_d.bind_session_state(SimpleNamespace(db_path=state_db_d), "r10-child")
+    child_d.on_session_start("r10-child", platform="subagent")
+    ctx_d.unload_callbacks[0]()
+    # Explicit context_compressor=child_d after unload must still persist child rows.
+    ctx_d.hooks["post_llm_call"](
+        session_id="r10-child",
+        platform="subagent",
+        context_compressor=child_d,
+        conversation_history=[
+            {"role": "user", "content": "CHILD_USER_AFTER_UNLOAD"},
+            {"role": "assistant", "content": "CHILD_ASST_AFTER_UNLOAD"},
+        ],
+    )
+    child_rows = [r for r in _read_rows(hd / "lcm.db") if r[0] == "r10-child"]
+    assert [r[3] for r in child_rows] == ["CHILD_USER_AFTER_UNLOAD", "CHILD_ASST_AFTER_UNLOAD"]
+    (hd / "lcm.db").unlink()
+    state_db_d.unlink()
+
+    # 5. Pre-existing DB whose first open holds _storage_lock past unload deadline and fails schema validation is never recreated after deletion (Astra R10 #5).
+    hs5 = tmp_path / "r10_schema_race"
+    hs5.mkdir()
+    db5 = hs5 / "lcm.db"
+    with closing(sqlite3.connect(db5)) as c5, c5:
+        c5.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        c5.execute("INSERT INTO metadata VALUES ('schema_version', '999')")
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: hs5)
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    proto_5, ctx_5 = unload_lab.register(profile_scoped=True)
+    clone_5 = proto_5.clone_for_agent()
+    open_started, allow_finish = threading.Event(), threading.Event()
+    orig_bind = clone_5._bind_storage
+
+    def _slow_bind(*args, **kwargs):
+        open_started.set()
+        assert allow_finish.wait(5.0)
+        return orig_bind(*args, **kwargs)
+
+    clone_5._bind_storage = _slow_bind
+    open_errs: list[BaseException] = []
+
+    def _run_first_open():
+        try:
+            clone_5.on_session_start("r10-s5", platform="cli")
+        except BaseException as exc:
+            open_errs.append(exc)
+
+    t5 = threading.Thread(target=_run_first_open)
+    t5.start()
+    assert open_started.wait(3.0)
+    # Unload runs and times out acquiring _storage_lock while _slow_bind holds it.
+    ctx_5.unload_callbacks[0]()
+    allow_finish.set()
+    t5.join(5.0)
+    assert not t5.is_alive()
+    assert len(open_errs) == 1 and isinstance(open_errs[0], db_bootstrap.SchemaVersionTooNewError)
+    db5.unlink()
+    assert not db5.exists()
+    clone_5.on_session_start("r10-s5-late", platform="cli")
+    assert not db5.exists()
+    assert clone_5._session_id == ""
+    with pytest.raises(engine_registry._UnloadedDatabaseMissingError):
+        clone_5._ensure_storage()
+    assert not db5.exists()
+
+    # 6. Failed register() detaches its EngineUnloadGroup so _LIVE_UNLOAD_GROUPS does not leak (Astra R10 #6).
+    hf = tmp_path / "r10_failed_reg"
+    hf.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: hf)
+    with engine_registry._LIVE_UNLOAD_GROUPS_LOCK:
+        before_groups = set(engine_registry._LIVE_UNLOAD_GROUPS)
+    bad_ctx = SimpleNamespace(
+        _manager=SimpleNamespace(_context_engine=None, home_path=hf),
+        _load_abandoned=False,
+        register_context_engine=lambda _eng: (_ for _ in ()).throw(RuntimeError("host slot failed")),
+        register_skill=lambda *a, **k: None,
+        register_system_prompt_section=lambda *a: None,
+        register_hook=lambda *a, **k: None,
+        register_tool=lambda **k: None,
+        register_command=lambda *a, **k: None,
+        on_unload=lambda _cb: None,
+    )
+    with pytest.raises(RuntimeError, match="host slot failed"):
+        hermes_lcm.register(bad_ctx)
+    with engine_registry._LIVE_UNLOAD_GROUPS_LOCK:
+        assert set(engine_registry._LIVE_UNLOAD_GROUPS) == before_groups
+    # A subsequent successful registration + unload sees zero leaked groups and cleans up exit hooks.
+    maintenance_scheduler._ensure_pending_tail_exit_hook()
+    _proto_ok, ctx_ok = unload_lab.register(profile_scoped=True)
+    ctx_ok.unload_callbacks[0]()
+    with engine_registry._LIVE_UNLOAD_GROUPS_LOCK:
+        assert set(engine_registry._LIVE_UNLOAD_GROUPS) == before_groups
+    if not before_groups:
+        with maintenance_scheduler._EXIT_HOOK_LOCK:
+            assert not maintenance_scheduler._EXIT_TAIL_FLUSH_REGISTERED
+            assert not maintenance_scheduler._EMBEDDING_EXIT_QUIESCE_REGISTERED
