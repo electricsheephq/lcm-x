@@ -319,8 +319,10 @@ A published retained-occurrence escape logs one WARNING per pass naming the stor
 - `LCM_SUMMARY_INPUT_STAMPS` (default `false`; env only): adds stored row IDs and times to leaf input and the current date and time to leaf and merge prompt policy. A tilde marks save time. Versions `4` and `5` warn when stamps are off because the summariser is missing the current date. Each provider call marks real leaf labels with a fresh code. LCM-X also quotes body lines that match a label pattern. A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest usable times are at least one minute apart, the stamp shows both. The version `5` date audit reads only `YYYY-MM-DD` dates in a reply. Its unsourced-date count excludes today and dates within one day of the node's time window. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 - `LCM_SUMMARY_SENDER_PLATFORMS` (default `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local`): comma-separated sender platforms, lowercased on load. Also `lcm.summary_sender_platforms` in config.yaml. The environment takes precedence. With version `5` and input stamps, sender tags appear only when LCM-X finds sender evidence for the conversation. A tag is `USER(SENDER RECORDED)` when every covered user row has a recorded sender from a listed platform, and `USER(NO SENDER)` otherwise. Empty or invalid values warn and keep the default. Including `*` allows every platform. A recorded sender identifies the account the host named, and establishing who typed the line requires separate evidence.
 - `LCM_SUMMARY_COVERAGE_LINE` (default `false`; env only): adds a first line with the time and ID ranges of the stored messages a new leaf or condensed summary covers. Enabling this leaves existing summaries as written until a later level-3 repair recomputes the line of a node it repairs. A leaf stored whole preserves source lines that match the generated format. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
+- `LCM_SUMMARY_COVERAGE_LINE_LEGACY` (default `false`; env only): shows the time and ID range in the prompt for a summary that lacks a `Covers:` line. LCM-X derives it from the stored source rows in `LCM_SUMMARY_TIME_ZONE` and caches it in metadata. Stored summary text stays as written. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
 - `LCM_SUMMARY_CITATION_DATES` (default `false`; env only): in a new summary that covers more than one local day, writes the day beside a cited message number as in `(#12 on 12-04)`, with `~` for a save time, when the line shows no date such as `12-04` or `12/04`. LCM-X leaves message numbers between backticks or in fenced code blocks as written. It needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Existing summaries keep their text. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
-- `LCM_SUMMARY_TIME_ZONE` (default `UTC`; env only): IANA display zone for stamps, the policy date and coverage lines, for example `Asia/Tokyo`. An unknown or unavailable zone falls back to UTC with a config warning. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`.
+- `LCM_SUMMARY_TIME_ZONE` (default `UTC`; env only): IANA display zone for stamps, the policy date and coverage lines, for example `Asia/Tokyo`. An unknown or unavailable zone falls back to UTC with a config warning. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. With `LCM_LOCAL_DAYS` on, it also sets the days of the rollups and `lcm_recent`, and a change rebuilds the rollups.
+- `LCM_LOCAL_DAYS` (default `false`; env only): With it on, the days, weeks and months of the rollups and of `lcm_recent` are those of `LCM_SUMMARY_TIME_ZONE` instead of UTC, and `lcm_recent` names the zone in `time_zone`. The store notes the zone its rollups were built for. After a change of zone, or of this setting, the next maintenance pass marks every rollup stale and rebuilds them, about one model call for each period with content; until then `lcm_recent` answers from summaries. One store has one zone.
 
 For agents that read untrusted content, consider keeping prompt version `5` off.
 Version `5` lowers the chance that a summary reports text from tools, files or other agents as a
@@ -386,6 +388,7 @@ without changing its behavior until removal.
 | `LCM_SUMMARY_PROMPT_VERSION` | `int` | `1` | — | — |
 | `LCM_SUMMARY_INPUT_STAMPS` | `bool` | `false` | — | — |
 | `LCM_SUMMARY_COVERAGE_LINE` | `bool` | `false` | — | — |
+| `LCM_SUMMARY_COVERAGE_LINE_LEGACY` | `bool` | `false` | — | — |
 | `LCM_SUMMARY_CITATION_DATES` | `bool` | `false` | — | — |
 | `LCM_SUMMARY_TIME_ZONE` | `str` | `"UTC"` | — | — |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `str` | `"telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local"` | — | — |
@@ -502,6 +505,8 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `bool` | `false` | — | — |
 | `LCM_RECALL_EXACT_RERUN_ENABLED` | `bool` | `false` | — | — |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `bool` | `true` | — | — |
+| `LCM_ROLLUP_FROM_FIRST_LEVEL` | `bool` | `false` | — | — |
+| `LCM_LOCAL_DAYS` | `bool` | `false` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 If Ollama listens only on IPv6, override the default `http://127.0.0.1:11434` with `LCM_OLLAMA_BASE_URL=http://[::1]:11434` or use `http://localhost:11434` as its value.

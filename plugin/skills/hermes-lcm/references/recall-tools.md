@@ -109,6 +109,10 @@ Use for semantic discovery across all conversations stored in the local LCM data
 - `scope_bias` and recency are ranking boosts, never hard filters.
 - Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix
   seconds (number or numeric string) or ISO 8601 with `Z` or an offset.
+  With `LCM_LOCAL_DAYS=true`, both `lcm_recall` and `lcm_grep` also accept
+  `YYYY-MM-DD` in the configured zone. A date for `time_from` starts the day
+  and a date for `time_to` includes the day through its last instant. The
+  response names the zone in `time_zone`. Write `2026-11-25` for the date.
   Raw-message bounds in `lcm_recall`, `lcm_grep`, and `lcm_load_session` use the
   message's own time when the host gave a trustworthy one (not before 2000 and
   not more than 5 minutes after LCM stored it), else its stored time. Summary matches
@@ -151,7 +155,11 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
 `month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
-interval). Calendar periods use UTC.
+interval). Calendar periods use UTC. With `LCM_LOCAL_DAYS` on they use the days of
+`LCM_SUMMARY_TIME_ZONE`, and the response names that zone in `time_zone`; `window` stays in UTC. While
+the rollups are rebuilt for a new zone, the reader answers from summaries: first with the reason
+`time_zone`, then section by section with the usual ones, such as `rollups_unavailable`, until each
+period is ready.
 
 Composed responses are newest first. A newly composed section's `source` is `rollup` for a
 ready closed period or `summaries` for summary evidence. The open day and rolling
@@ -161,7 +169,7 @@ request a background build; the current response uses the evidence already
 available. Check `coverage` and
 `incomplete_reasons` before making exhaustive claims. For dates with results, also
 check the section's `coverage_proof` for uncertainty. `empty_ranges` identifies
-verified empty UTC days, with the open day checked up to now. The reader checks
+verified empty days, with the open day checked up to now. The reader checks
 the conversation family by stored time first, then checks the family and up
 to 256 recorded predecessor hops per family session by event time. It uses
 trusted host times for rows owned by the conversation or with a blank
@@ -199,7 +207,8 @@ lead's session when present. Leads may also appear in the top-level `leads` list
 `more_node_ids` groups additional handles by
 session. Open uncovered messages with `lcm_expand(store_id=...)`. A sampled
 count is a lower bound. For exact raw-message windows, use `lcm_grep` with
-explicit `time_from` and `time_to`.
+explicit `time_from` and `time_to`. With local days enabled, pass the same
+plain date for both bounds to search the whole day.
 
 ## Exact evidence and computation
 

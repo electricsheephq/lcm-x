@@ -1350,3 +1350,37 @@ def recall_guidance_schemas(schemas, variant):
                        for key, default in (("before", 6), ("after", 12))}}}}
         selected.append(schema)
     return selected
+
+
+def local_day_schemas(schemas, calendar):
+    """Advertise calendar dates in the configured zone when local days are on."""
+    if not calendar.enabled:
+        return schemas
+    selected = []
+    for schema in schemas:
+        if schema.get("name") == "lcm_recent":
+            params = schema["parameters"]
+            period = params["properties"]["period"]
+            schema = {
+                **schema,
+                "description": schema["description"].replace(
+                    "composed by UTC day", f"composed by day in the {calendar.name} time zone"),
+                "parameters": {**params, "properties": {**params["properties"], "period": {
+                    **period,
+                    "description": period["description"].replace("UTC period:", f"Period in {calendar.name} days:")
+                    + f" Dates, today and yesterday are {calendar.name} dates; window instants stay in UTC.",
+                }}},
+            }
+        elif schema.get("name") in {"lcm_grep", "lcm_recall"}:
+            params = schema["parameters"]
+            properties = dict(params["properties"])
+            for name, edge in (("time_from", "start"), ("time_to", "end")):
+                bound = properties[name]
+                properties[name] = {
+                    **bound,
+                    "description": bound["description"]
+                    + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
+                }
+            schema = {**schema, "parameters": {**params, "properties": properties}}
+        selected.append(schema)
+    return selected

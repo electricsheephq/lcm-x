@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import logging
 import re
+import time
 import unicodedata
 from datetime import date, datetime, timezone, tzinfo
 from threading import Lock
@@ -738,7 +739,7 @@ def _annotate_citation_dates(
 
 def with_coverage_line(
     conn, source_ids, source_type: str, summary: str, time_zone: str, *,
-    deterministic=False, citation_dates: bool = False,
+    deterministic=False, citation_dates: bool = False, deadline: float | None = None,
 ) -> str:
     """Replace the coverage line using durable raw rows under the new node."""
     query = _COVERAGE_ROWS_BY_NODE if source_type == "nodes" else _COVERAGE_ROWS_BY_ID
@@ -753,6 +754,8 @@ def with_coverage_line(
             warn_summary_annotation("citation dates", exc)
     zone = summary_zone(time_zone)
     for store_id, saved, observed in conn.execute(query, (json.dumps(source_ids),)):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("summary coverage lookup expired")
         low_id = store_id if low_id is None else min(low_id, store_id)
         high_id = store_id if high_id is None else max(high_id, store_id)
         epoch, exact = best_row_time(saved, observed)
@@ -764,7 +767,17 @@ def with_coverage_line(
         first = earliest is None or (epoch, not exact) < (earliest[0], not earliest[1])
         last = latest is None or (epoch, exact) > latest[:2]
         if first or last or cited:
-            rendered = _coverage_time(epoch, exact, zone)
+            if deadline is not None and not cited:
+                # The bounded lookup only needs the final endpoints formatted.
+                # Check that each candidate is representable before it can win.
+                try:
+                    datetime.fromtimestamp(epoch, zone)
+                except (OverflowError, OSError, ValueError) as exc:
+                    warn_summary_annotation("coverage time", exc)
+                    continue
+                rendered = ""
+            else:
+                rendered = _coverage_time(epoch, exact, zone)
             if rendered is not None:
                 if first:
                     earliest = (epoch, exact, rendered)
@@ -776,7 +789,10 @@ def with_coverage_line(
         return summary
     span = "time unknown"
     if earliest is not None:
-        span = f"{earliest[2]} to {latest[2]}"
+        start = earliest[2] or _coverage_time(earliest[0], earliest[1], zone)
+        end = latest[2] or _coverage_time(latest[0], latest[1], zone)
+        if start is not None and end is not None:
+            span = f"{start} to {end}"
     if not deterministic:
         summary = strip_leading_coverage_lines(summary)
     if source_type == "nodes":
@@ -792,6 +808,12 @@ def with_coverage_line(
         except Exception as exc:
             warn_summary_annotation("citation dates", exc)
     return f"Covers: {span} (#{low_id} to #{high_id}).\n" + summary
+
+
+def legacy_coverage_line(conn, node, zone, *, deadline):
+    """Use the creation formatter without rewriting any of the stored body."""
+    ids = [node.node_id] if node.source_type == "nodes" else node.source_ids
+    return with_coverage_line(conn, ids, node.source_type, "", zone, deadline=deadline).rstrip("\n")
 
 
 _ISO_DATE = re.compile(r"(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])")

@@ -11,7 +11,9 @@ import sqlite3
 from functools import cache
 from types import SimpleNamespace
 
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, complete_summary_coverage, verify_summary_prefix
+from .summary_prefix import (
+    _LCM_SUMMARY_PART_HEADER_RE, complete_summary_coverage, load_legacy_coverage_line, verify_summary_prefix,
+)
 
 
 def _head_copy_shape_sql(prefix=""):
@@ -54,7 +56,7 @@ def _head_copy_candidate(row) -> bool:
     )
 
 
-def _verify_marked_head_copy(conn, row) -> tuple[int, int | None, list[int]] | None:
+def _verify_marked_head_copy(conn, row, *, load_coverage=None) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -62,8 +64,11 @@ def _verify_marked_head_copy(conn, row) -> tuple[int, int | None, list[int]] | N
         node = conn.execute(
             "SELECT session_id, depth, summary, expand_hint FROM summary_nodes WHERE node_id=?", (node_id,)
         ).fetchone()
-        return SimpleNamespace(node_id=node_id, session_id=node[0], depth=node[1],
-                               summary=node[2], expand_hint=node[3] or "") if node else None
+        result = SimpleNamespace(node_id=node_id, session_id=node[0], depth=node[1],
+                                 summary=node[2], expand_hint=node[3] or "") if node else None
+        if "\nCovers: " in content:
+            return load_legacy_coverage_line(conn, result) if load_coverage is None else load_coverage(result)
+        return result
 
     @cache
     def predecessors():
@@ -161,7 +166,7 @@ def _recorded_carrier_emission(conn, row):
         return False
 
 
-def known_head_copy_parts(conn, row) -> tuple[int, int | None, list[int]] | None:
+def known_head_copy_parts(conn, row, *, load_coverage=None) -> tuple[int, int | None, list[int]] | None:
     """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row):
         return None
@@ -170,12 +175,12 @@ def known_head_copy_parts(conn, row) -> tuple[int, int | None, list[int]] | None
     )
     if relation is None or relation.fetchone() is None:
         return None
-    return _verify_marked_head_copy(conn, row)
+    return _verify_marked_head_copy(conn, row, load_coverage=load_coverage)
 
 
-def is_known_head_copy(conn, row) -> bool:
+def is_known_head_copy(conn, row, *, load_coverage=None) -> bool:
     """Prove this stored user occurrence is fully represented by earlier LCM context."""
-    return known_head_copy_parts(conn, row) is not None
+    return known_head_copy_parts(conn, row, load_coverage=load_coverage) is not None
 
 
 def known_head_copies_in_rows(conn, rows) -> set[int]:

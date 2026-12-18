@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from .sqlite_util import _sqlite_savepoint
 
@@ -292,6 +294,63 @@ def canonical_frontier(
 
 
 @dataclass(frozen=True)
+class RollupCalendar:
+    """The days, weeks and months of rollups and ``lcm_recent``: UTC unless local days are on.
+
+    Instants stay in UTC. Days are counted as dates, because a local day can last 23 or 25 hours.
+    """
+
+    name: str = "UTC"
+    enabled: bool = False
+
+    @classmethod
+    def from_config(cls, config):
+        if not getattr(config, "local_days", False):
+            return UTC_CALENDAR
+        return cls(config.summary_time_zone, enabled=True)
+
+    @property
+    def zone(self) -> tzinfo:
+        return timezone.utc if self.name == "UTC" else ZoneInfo(self.name)
+
+    def bounds(self, kind: str, anchor: date) -> tuple[datetime, datetime]:
+        """The UTC instants that start the period and the next one."""
+        try:
+            start, end = period_bounds(kind, anchor, self.zone)
+            return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        except OverflowError as exc:  # A local midnight of year 1 or 9999 can lie outside the UTC range.
+            raise ValueError("period is outside the supported date range") from exc
+
+    def day(self, instant: datetime | float) -> date:
+        """The date of an instant in this zone."""
+        if isinstance(instant, datetime):
+            return instant.astimezone(self.zone).date()
+        return datetime.fromtimestamp(instant, self.zone).date()
+
+    def has_day(self, day: date) -> bool:
+        """False for a date the zone skipped, such as 30 December 2011 in Apia."""
+        start, end = self.bounds("day", day)
+        return start < end
+
+
+UTC_CALENDAR = RollupCalendar()
+ROLLUP_ZONE_KEY = "rollup_time_zone"
+
+
+def stored_rollup_zone(connection) -> str | None:
+    """The zone the store's rollups were built for; ``None`` means UTC days."""
+    try:
+        row = connection.execute(
+            "SELECT value FROM metadata WHERE key=?", (ROLLUP_ZONE_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: metadata":
+            raise
+        return None
+    return row[0] if row else None
+
+
+@dataclass(frozen=True)
 class RecentPeriodWindow:
     """A normalized UTC ``[start, end)`` retrieval window."""
 
@@ -300,6 +359,7 @@ class RecentPeriodWindow:
     end: datetime
     rollup_kind: str
     subday: bool = False
+    calendar: RollupCalendar = UTC_CALENDAR
 
 
 def _utc_now(now: datetime | None) -> datetime:
@@ -332,18 +392,20 @@ def period_bounds(kind: str, anchor: date, zone: tzinfo) -> tuple[datetime, date
     return datetime.combine(start, time.min, tzinfo=zone), datetime.combine(end, time.min, tzinfo=zone)
 
 
-def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPeriodWindow:
+def parse_recent_period(
+    period: str, *, now: datetime | None = None, calendar: RollupCalendar = UTC_CALENDAR,
+) -> RecentPeriodWindow:
     """Parse an ``lcm_recent`` period into a deterministic UTC window."""
     if not isinstance(period, str) or not period.strip():
         raise ValueError("period is required")
 
     requested = " ".join(period.strip().lower().split())
     current = _utc_now(now)
-    today = current.date()
+    today = calendar.day(current)
 
     def anchored(kind: str, anchor: date) -> RecentPeriodWindow:
-        start, end = period_bounds(kind, anchor, timezone.utc)
-        return RecentPeriodWindow(requested, start, end, kind)
+        start, end = calendar.bounds(kind, anchor)
+        return RecentPeriodWindow(requested, start, end, kind, calendar=calendar)
 
     if requested == "today":
         return anchored("day", today)
@@ -374,18 +436,18 @@ def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPe
             monday = date.fromisocalendar(int(week_match.group(1)), int(week_match.group(2)), 1)
         except ValueError as exc:
             raise ValueError("period week must be a valid ISO YYYY-Www") from exc
-        start, end = period_bounds("week", monday, timezone.utc)
+        start, end = calendar.bounds("week", monday)
         iso = monday.isocalendar()
-        return RecentPeriodWindow(f"week:{iso.year:04d}-W{iso.week:02d}", start, end, "week")
+        return RecentPeriodWindow(f"week:{iso.year:04d}-W{iso.week:02d}", start, end, "week", calendar=calendar)
 
     days_match = re.fullmatch(r"(\d+)d", requested)
     if days_match:
         days = int(days_match.group(1))
         if days <= 0:
             raise ValueError("day period must be at least 1d")
-        start, _ = period_bounds("day", _checked_date_add(today, -(days - 1)), timezone.utc)
-        _, end = period_bounds("day", today, timezone.utc)
-        return RecentPeriodWindow(requested, start, end, "day")
+        start, _ = calendar.bounds("day", _checked_date_add(today, -(days - 1)))
+        _, end = calendar.bounds("day", today)
+        return RecentPeriodWindow(requested, start, end, "day", calendar=calendar)
 
     hours_match = re.fullmatch(r"last (\d+)h", requested)
     if hours_match:
@@ -396,7 +458,7 @@ def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPe
             start = current - timedelta(hours=hours)
         except OverflowError as exc:
             raise ValueError("hour period is outside the supported date range") from exc
-        return RecentPeriodWindow(requested, start, current, "day", subday=True)
+        return RecentPeriodWindow(requested, start, current, "day", subday=True, calendar=calendar)
 
     raise ValueError(
         "period must be one of: today, yesterday, Nd, week, month, "
