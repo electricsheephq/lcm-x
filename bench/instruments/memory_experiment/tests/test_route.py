@@ -936,7 +936,7 @@ def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     account = claude_route.Account.check(os.environ.get("LCMX_MEMORY_CLAUDE") or shutil.which("claude")
                                          or os.path.join(claude_route.password_home(), ".local", "bin", "claude"))
-    ran = {"reader": 0, "control": 0, "judge": 0}
+    ran, judged = {"reader": 0, "control": 0, "judge": 0}, []
 
     class Live(claude_route.ClaudeReader):
         failed = False
@@ -955,11 +955,423 @@ def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch):
             if ran["judge"] >= 1:
                 raise claude_route.RouteError("not started: the live test's budget")
             ran["judge"] += 1
-            return super().mark(item, seconds)
+            mark = super().mark(item, seconds)
+            judged.append(mark)
+            return mark
 
     out = Path(os.environ.get("LCMX_MEMORY_LIVE_OUT") or tmp_path / "run")
-    record = chain.chain(built.base / "built", built.path, out, Live(account, spacing=2.0),
-                         Capped(account, spacing=2.0), step_seconds=600.0)
+    judge = Capped(account, spacing=2.0)
+    record = chain.chain(built.base / "built", built.path, out, Live(account, spacing=2.0), judge, step_seconds=600.0)
+    judge.private = out / chain.PRIVATE
+    check_live_proof(record, ran, judged, judge)
     (out.parent / "live-sessions-run.json").write_text(json.dumps(ran))
+
+
+def check_live_proof(record, ran, judged, judge=None):
+    """The live smoke's assertion boundary, exercised offline with failed judge records."""
+    arm = record["cases"][0]["arms"]["A"]
+    assert arm["outcome"] == "reply" and arm["mark"] in marks.MARKS
+    if ran["judge"] == 0 and arm["by"] == "code" and judge is not None:
+        assert judge.mark({"question": QUESTION, "expected": "row 1", "stale": "row 2",
+                           "reply": "The beans are in row 1.", "marks": list(marks.MARKS)}) in marks.MARKS
     assert record["complete"] and sum(ran.values()) <= 3 and ran["control"] == 1
+    assert ran["reader"] == ran["judge"] == 1 and len(judged) == 1 and judged[0] in marks.MARKS
     assert [c["outcome"] for c in record["control"] if c["arm"] == "A"] == ["reply"]
+
+
+def test_dotted_month_keeps_an_explicit_year():
+    t = 1800014400.0
+    for form in ("15 Jan. 2028", "15 January. 2028", "15 Jan 2028", "Jan. 15, 2028"):
+        assert chain.control_date(form, t, []) == "another date", form
+    for form in ("15 Jan. 2027", "15 Jan 2027", "15 Jan.", "Jan. 15"):
+        assert chain.control_date(form, t, []) == "the date of T", form
+
+
+def test_control_spanning_midnight_records_both_dates(built, tmp_path, places, monkeypatch):
+    import time as wall
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-12-10"}]},
+                              {"steps": [{"reply": "row 1"}]}])
+    real_arm = chain.run_arm
+    now = [1796947199.0]  # 2026-12-10 23:59:59 UTC
+
+    def arm(*args, **kwargs):
+        result = real_arm(*args, **kwargs)
+        if kwargs.get("kind") == "control":
+            now[0] += 2.0
+        return result
+
+    monkeypatch.setattr(chain, "run_arm", arm)
+    monkeypatch.setattr(wall, "time", lambda: now[0])
+    out = tmp_path / "run"
+    record = chain.chain(built.base / "built", built.path, out,
+                         claude_route.ClaudeReader(login(program, places)), marks.ScriptedJudge())
+    assert record["control"][0]["date"] == "the day of the run"
+    controls = json.loads((out / chain.PRIVATE / chain.CONTROL).read_text())
+    assert all(len(entry["asked_at"]) == 2 for entry in controls.values())
+
+
+@pytest.mark.parametrize("extra", ["duplicate", "unknown", "unknown_at_stop", "prior_missing", "stop_missing"])
+def test_every_answer_matches_at_step_five(built, tmp_path, places, monkeypatch, extra):
+    real = claude_route.ClaudeReader.unmatched
+
+    def altered(state, order, entries):
+        state = {**state, "results": list(state["results"])}
+        if extra == "duplicate":
+            state["results"].insert(0, (order[0], "altered", False))
+        elif extra.startswith("unknown"):
+            state["results"].append(("unknown", "unproven", False))
+        else:
+            drop = entries[-1]["call"] if extra == "stop_missing" else order[0]
+            state["results"] = [r for r in state["results"] if r[0] != drop]
+        return real(state, order, entries)
+
+    monkeypatch.setattr(claude_route.ClaudeReader, "unmatched", staticmethod(altered))
+    stopped = extra in ("unknown_at_stop", "prior_missing", "stop_missing")
+    steps = [GREP] * 4 if stopped else [GREP, {"reply": "row 1"}]
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}],
+                                                   **(ROOM if stopped else {}))
+    assert outcome == ("room used up" if extra == "stop_missing" else "route error"), log
+    assert reply is None
+    if extra != "stop_missing":
+        assert any(word in log[-1]["cause"] for word in ("answer", "twice", "without"))
+
+
+def test_request_bytes_include_the_same_history_in_both_paths(built, tmp_path, places):
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    shown = shown_for(moment, "A", tools)
+    calls = [{"name": "lcm_grep", "arguments": {"query": "beans"}},
+             {"name": "lcm_expand", "arguments": {"node_id": 1}}]
+    scripted = reader.ScriptedReader([{"question": QUESTION, "steps": [
+        *[{"call": c["name"], "arguments": c["arguments"]} for c in calls], {"reply": "row 1"}]}])
+    from hermes_lcm.mcp_reader import StoreReader
+
+    with moment:
+        store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+        scripted_result = reader.ask(scripted, shown, reader.Gate("A", moment, store))
+        assert scripted_result[:2] == ("reply", "row 1")
+        expected = scripted_result[3]["request_bytes"]
+    steps = [{"call": claude_route.PREFIX + c["name"], "arguments": c["arguments"]} for c in calls]
+    (outcome, _, exchange, counts, log), _, _ = session_of(tmp_path, places, built, [
+        {"steps": [*steps, {"reply": "row 1"}]}])
+    assert outcome == "reply", log
+    assert len(exchange) == 2 and counts["request_bytes"] == expected
+
+
+def test_private_stdout_preserves_every_original_byte(built, tmp_path, places):
+    steps = [{"raw": "  { \"type\" : \"rate_limit_event\" } \r"}, {"raw": ""},
+             {"raw": "not json"}, {"bytes": "ff00"}, {"reply": "row 1"}]
+    (_, _, _, _, _), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    path = next((tmp_path / "private").glob("stream-*.jsonl"))
+    raw = path.read_bytes()
+    assert b'  { "type" : "rate_limit_event" } \r\n\nnot json\n\xff\x00\n' in raw
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("value", [[1], "bad", 7])
+def test_malformed_usage_cannot_mask_a_timeout(built, tmp_path, places, monkeypatch, value):
+    real = claude_route.mapped_usage
+
+    def malformed(result, first):
+        return real({"usage": value}, value)
+
+    monkeypatch.setattr(claude_route, "mapped_usage", malformed)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    (outcome, reply, _, counts, _), _, _ = session_of(tmp_path, places, built,
+        [{"steps": [{"sleep": 30}]}], seconds=0.5)
+    assert (outcome, reply) == ("timeout", None)
+    assert counts["usage_unknown"] == 1 and counts["usage_malformed"] == 1
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path), places), spacing=0)
+    with pytest.raises(claude_route.RouteError, match="time limit"):
+        judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)},
+                   seconds=0.01)
+    assert judge.last["usage"]["usage_malformed"] == 1
+
+
+@pytest.mark.parametrize("artifact", ["stream", "stderr"])
+def test_failed_private_writes_keep_reader_and_judge_usage(built, tmp_path, places, monkeypatch, artifact):
+    real = claude_route.private_write
+
+    def fail(path, content):
+        if (str(path).endswith(".stderr") if artifact == "stderr" else "stream-" in str(path)):
+            raise OSError("generated failure")
+        return real(path, content)
+
+    monkeypatch.setattr(claude_route, "private_write", fail)
+    (outcome, _, _, counts, _), _, route = session_of(tmp_path, places, built,
+        [{"steps": [{"reply": "row 1"}]}], judge_rules=[{"steps": [{"reply": "right"}]}])
+    assert outcome == "route error"
+    assert counts["input_tokens"] == 103 and counts["sessions"] == 1
+    judge = claude_route.ClaudeJudge(route.account, spacing=0)
+    judge.private = tmp_path / "private"
+    with pytest.raises(claude_route.RouteError):
+        judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+    assert judge.last["usage"]["input_tokens"] == 103
+    assert judge.last["usage"]["sessions"] == 1
+
+
+@pytest.mark.parametrize("error", [False, True])
+def test_outer_timeout_keeps_late_usage_and_log(monkeypatch, error):
+    import threading
+
+    done = threading.Event()
+
+    class Late(reader.SessionRoute):
+        def cancel(self):
+            done.set()
+
+        def session(self, *args):
+            done.wait(2)
+            if error:
+                raise claude_route.RouteError("late failure", {"input_tokens": 9})
+            return reader.SessionResult("reply", "late", log=[{"late": True}], usage={"input_tokens": 9})
+
+    got = reader.ask_session(Late(), None, {"definitions": []}, seconds=0.01, grace=0.01)
+    assert got[:2] == ("timeout", None)
+    assert got[3]["input_tokens"] == 9 and got[4]
+    assert got[4][-1]["failed"] == "timeout"
+
+
+@pytest.mark.parametrize("path", ["session", "step"])
+def test_interrupted_reader_cancels_and_waits(monkeypatch, path):
+    import threading
+
+    done, settled = threading.Event(), threading.Event()
+    real_join = threading.Thread.join
+    joins = []
+
+    def interrupted(thread, timeout=None):
+        joins.append(timeout)
+        if len(joins) == 1:
+            raise KeyboardInterrupt
+        return real_join(thread, timeout)
+
+    class Waiting(reader.SessionRoute):
+        def cancel(self):
+            done.set()
+
+        def session(self, *args):
+            done.wait(2)
+            settled.set()
+            return reader.SessionResult("reply", "late")
+
+        step = session
+
+    monkeypatch.setattr(threading.Thread, "join", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            if path == "session":
+                reader.ask_session(Waiting(), None, {"definitions": []}, seconds=1, grace=0.2)
+            else:
+                reader._bounded(Waiting(), None, [], [], 1, 0.2)
+        assert done.is_set() and settled.is_set() and len(joins) == 2
+    finally:
+        done.set()
+
+
+def test_interrupted_judge_stops_and_reaps_its_detached_child(tmp_path, places, monkeypatch):
+    real_wait = claude_route.Child.wait
+    children = []
+
+    def interrupted(child, deadline):
+        children.append(child)
+        if len(children) == 1:
+            raise KeyboardInterrupt
+        return real_wait(child, deadline)
+
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{
+        "steps": [{"sleep": 30}]}]), places), spacing=0)
+    monkeypatch.setattr(claude_route.Child, "wait", interrupted)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+        assert children[0].proc.poll() is not None and children[0].stopping.is_set()
+        assert judge.current is None
+    finally:
+        children[0].stop()
+        real_wait(children[0], time.monotonic() + 2)
+
+
+def test_stop_escalates_after_the_cli_exits(tmp_path, places, monkeypatch):
+    import signal
+
+    ready = tmp_path / "ready"
+    command = [sys.executable, "-c", "import os,signal,time,sys; p=os.fork(); "
+               "signal.signal(signal.SIGINT,signal.SIG_IGN if p==0 else lambda *a:sys.exit(0)); "
+               "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+               f"open({str(ready)!r},'w').write(str(os.getpid())) if p==0 else None; time.sleep(20)"]
+    child = claude_route.Child(command, claude_route.child_env(sys.executable, places.temp, places.home), places.temp)
+    child.start("", lambda *a: None)
+    deadline = time.monotonic() + 3
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    signals, killpg = [], os.killpg
+
+    def tracked(pid, sig):
+        if sig:
+            signals.append(sig)
+        return killpg(pid, sig)
+
+    monkeypatch.setattr(claude_route.os, "killpg", tracked)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+    try:
+        assert ready.exists()
+        child.stop()
+        child.wait(time.monotonic() + 3)
+        assert signal.SIGTERM in signals and signal.SIGKILL in signals
+        assert child.proc.poll() is not None
+    finally:
+        try:
+            killpg(child.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.proc.wait()
+        for thread in child.threads[:2]:
+            thread.join(2)
+
+
+def test_a_live_stdout_reader_prevents_acceptance(tmp_path, places, monkeypatch):
+    import threading
+
+    command = [sys.executable, "-c", "import os,time; p=os.fork(); time.sleep(1) if p==0 else None"]
+    child = claude_route.Child(command, claude_route.child_env(sys.executable, places.temp, places.home), places.temp)
+    child.start("", lambda *a: None)
+    real_join = threading.Thread.join
+    monkeypatch.setattr(threading.Thread, "join", lambda thread, timeout=None: real_join(thread, 0.001))
+    try:
+        child.wait(time.monotonic() + 3)
+        assert claude_route.stream_fault(child) is not None
+    finally:
+        monkeypatch.setattr(threading.Thread, "join", real_join)
+        child.stop()
+        child.wait(time.monotonic() + 3)
+
+
+def test_relative_executable_is_resolved_for_every_launch(tmp_path, places):
+    program = fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}])
+    relative = os.path.relpath(program)
+    account = login(relative, places)
+    assert account.claude == program
+    judge = claude_route.ClaudeJudge(account)
+    assert judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
+                       "marks": list(marks.MARKS)}) == "right"
+
+
+def test_account_is_shared_within_one_main_only(built, tmp_path, monkeypatch):
+    accounts, seen = [], []
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    def checked(program, **kwargs):
+        account = SimpleNamespace(claude=program, home=kwargs["home"], temp=kwargs["temp"],
+                                  ended_at=None, version="fake", identity="invented")
+        accounts.append(account)
+        return account
+
+    def chained(built_, cases, out, route, judge, **kwargs):
+        seen.append((route.account, judge.account))
+        return {"cases": []}
+
+    monkeypatch.setattr(claude_route.Account, "check", checked)
+    monkeypatch.setattr(chain, "chain", chained)
+    program = str(tmp_path / "fake-only")
+    for name in ("one", "two"):
+        assert run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path),
+                         "--out", str(tmp_path / name), "--reader", "claude-p", "--judge", "claude-p",
+                         "--claude", program, "--claude-home", str(tmp_path / name),
+                         "--claude-temp", str(tmp_path)]) == 0
+    assert len(accounts) == 2 and accounts[0] is not accounts[1]
+    assert all(a is b for a, b in seen) and seen[1][0].home.endswith("two")
+
+
+@pytest.mark.parametrize("frame", [[], 1, None, {"id": 1, "method": "initialize", "params": [1]},
+                                     {"id": 1, "method": "tools/call", "params": "bad"}])
+def test_malformed_protocol_frames_leave_the_server_alive(built, tmp_path, frame):
+    spec, _, _ = server_spec(tmp_path, built.folder, "A")
+    frames = [frame, {"id": 2, "method": "ping"}]
+    done = subprocess.run([sys.executable, "-I", "-B", str(Path(gate_server.__file__)), str(spec)],
+                          input="".join(json.dumps(f) + "\n" for f in frames), capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin"}, timeout=30)
+    replies = [json.loads(line) for line in done.stdout.splitlines()]
+    assert done.returncode == 0 and len(replies) == 2
+    assert "error" in replies[0] and replies[1] == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+
+def test_reader_and_judge_deadlines_are_documented_separately():
+    text = (HERE.parent / "README.md").read_text()
+    assert "judge's 600-second deadline" in text and "regardless of `--step-seconds`" in text
+
+
+@pytest.mark.parametrize("failure", ["judge error", "no judge", "reader error"])
+def test_live_assertions_reject_failed_or_absent_judging(failure):
+    record = {"complete": True, "control": [{"arm": "A", "outcome": "reply"}],
+              "cases": [{"arms": {"A": {"outcome": "reply", "by": "judge", "mark": "right"}}}]}
+    ran, judged = {"reader": 1, "control": 1, "judge": 1}, ["right"]
+    if failure == "judge error":
+        record["cases"][0]["arms"]["A"]["outcome"] = "judge error"
+        judged = []
+    elif failure == "no judge":
+        ran["judge"] = 0
+        judged = []
+    else:
+        record["cases"][0]["arms"]["A"]["outcome"] = "route error"
+    with pytest.raises(AssertionError):
+        check_live_proof(record, ran, judged)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_exact_live_answer_still_requires_a_judge(broken):
+    ran, judged = {"reader": 1, "control": 1, "judge": 0}, []
+    record = {"complete": True, "control": [{"arm": "A", "outcome": "reply"}],
+              "cases": [{"arms": {"A": {"outcome": "reply", "by": "code", "mark": "right"}}}]}
+
+    class Judge:
+        def mark(self, item):
+            assert item["reply"] != item["expected"]
+            ran["judge"] += 1
+            if broken:
+                raise claude_route.RouteError("generated judge failure")
+            judged.append("right")
+            return "right"
+
+    if broken:
+        with pytest.raises(claude_route.RouteError):
+            check_live_proof(record, ran, judged, Judge())
+    else:
+        check_live_proof(record, ran, judged, Judge())
+        assert ran["judge"] == 1 and judged == ["right"]
+
+
+@pytest.mark.parametrize("ident", [None, "unknown", {"nested": 1}, [1]])
+def test_unknown_answer_ids_fail_at_matching_not_during_accounting(built, tmp_path, places, ident):
+    event = {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": ident, "content": "unproven"}]}}
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [{"steps": [
+        GREP, {"event": event}, {"reply": "row 1"}]}])
+    assert (outcome, reply) == ("route error", None)
+    assert log[-1]["cause"] == "the stream holds an answer without its matched call"
+
+
+@pytest.mark.parametrize("first", [None, [], [1]])
+@pytest.mark.parametrize("kind", ["reader", "judge"])
+def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built, tmp_path, places, first, kind):
+    steps = [{"event": {"type": "assistant", "message": {"id": "first", "usage": first, "content": []}}},
+             {"reply": "right" if kind == "judge" else "row 1"}]
+    if kind == "reader":
+        (outcome, _, _, usage, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+        assert outcome == "reply", log
+    else:
+        judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": steps}]), places))
+        assert judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
+                           "marks": list(marks.MARKS)}) == "right"
+        usage = judge.last["usage"]
+    assert usage["provider_prompt_tokens"] == 0
+    assert usage["usage_malformed"] == int(isinstance(first, list))

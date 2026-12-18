@@ -57,18 +57,15 @@ def _scripted_judge(args=None):
     return ScriptedJudge()
 
 
-ACCOUNT = {}  # the login checked once for the run (R5): its kind, and a hash of its organisation and plan
-
-
 def _account(args):
     import shutil
 
     from .claude_route import Account
 
     path = args.claude or shutil.which("claude")
-    if path not in ACCOUNT:
-        ACCOUNT[path] = Account.check(path, home=args.claude_home, temp=args.claude_temp)
-    return ACCOUNT[path]
+    if not hasattr(args, "account"):  # one parsed invocation; shared by its reader and judge only
+        args.account = Account.check(path, home=args.claude_home, temp=args.claude_temp)
+    return args.account
 
 
 def _claude_reader(path, args):

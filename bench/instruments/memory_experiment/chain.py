@@ -35,7 +35,7 @@ TIMES = ("seconds", "tool_seconds")
 # A session route's counts beside them (R8, R10.2), a reply that names one of its arm's tools (R10.3), and the
 # judge's counts for the arm's reply (R7); public, optional.
 SESSION = (*reader.SESSION_COUNTS, "tool_named", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
-           "judge_usage_unknown")
+           "judge_usage_unknown", "judge_usage_malformed")
 KINDS_OF_SESSION = ("reader", "control", "judge")
 JUDGE_TIMES = ("judge_seconds",)
 CONTROL_DATES = ("the date of T", "the day of the run", "both", "another date", "no date")
@@ -317,12 +317,12 @@ def dates_in(text):
         found.append((int(year), int(month), int(day)))
     for first, second, year in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
         found += [(int(year), int(first), int(second)), (int(year), int(second), int(first))]
-    month = r"(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\.?"
+    month = r"(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\b\.?"
     day = r"(\d{1,2})(?:st|nd|rd|th)?"
     year = r"(?:,?\s+(\d{4}))?"
     for name, number, given in re.findall(rf"\b{month}\s+(?:the\s+)?{day}\b{year}", text):
         found.append((int(given) if given else None, MONTHS[name], int(number)))
-    for number, name, given in re.findall(rf"\b{day}\s+(?:of\s+)?{month}\b{year}", text):
+    for number, name, given in re.findall(rf"\b{day}\s+(?:of\s+)?{month}{year}", text):
         found.append((int(given) if given else None, MONTHS[name], int(number)))
     return [date for date in found if 1 <= date[1] <= 12 and 1 <= date[2] <= 31]
 
@@ -349,7 +349,8 @@ def control_date(reply, t_time, run_times):
 def judge_counts(last):
     """A real judge's usage and time for one reply, as the public record counts them (R7)."""
     usage = last.get("usage") or {}
-    found = {f"judge_{key}": usage[key] for key in ("input_tokens", "cached_tokens", "output_tokens", "usage_unknown")
+    found = {f"judge_{key}": usage[key] for key in ("input_tokens", "cached_tokens", "output_tokens", "usage_unknown",
+                                                "usage_malformed")
              if type(usage.get(key)) is int}
     if type(last.get("seconds")) in (int, float):
         found["judge_seconds"] = last["seconds"]
@@ -380,12 +381,13 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
         for arm in todo:
             tools = reader.Gate(arm, moment).definitions
             shown = prompt.control(moment.t_time, arm, tools)
+            asked_at = time.time()
             outcome, reply, exchange, counts, log = run_arm(
                 route, shown, moment, arm, tools, store, records, cap=cap, answers=answers, step_seconds=step_seconds,
                 session=base, private=private, kind="control")
             counts["prompt_tokens"] = shown.tokens()
             controls[arm] = {"reply": reply, "exchange": exchange, "log": log, "t_time": moment.t_time,
-                             "asked_at": [time.time()], "entry": {"arm": arm, "outcome": outcome, **counts}}
+                             "asked_at": [asked_at, time.time()], "entry": {"arm": arm, "outcome": outcome, **counts}}
             if outcome == "reply":
                 controls[arm]["entry"]["date"] = control_date(reply, moment.t_time, controls[arm]["asked_at"])
             write(private / CONTROL, controls)

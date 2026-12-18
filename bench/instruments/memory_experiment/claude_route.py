@@ -84,7 +84,8 @@ def private_write(path, text):
     """A new private file, mode 600 whatever the umask; a path that exists already is refused (R11.6)."""
     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.fchmod(descriptor, 0o600)
-    with open(descriptor, "w", encoding="utf-8") as stream:
+    with open(descriptor, "wb" if isinstance(text, bytes) else "w",
+              **({} if isinstance(text, bytes) else {"encoding": "utf-8"})) as stream:
         stream.write(text)
 
 
@@ -120,6 +121,7 @@ class Account:
         home, temp = home or password_home(), temp or system_temp()
         if not claude or not os.path.isfile(claude) or not os.access(claude, os.X_OK):
             raise RehearsalError("the command line `claude` was not found")
+        claude = os.path.abspath(claude)
         tmp = tempfile.mkdtemp(dir=temp)
         try:
             env = child_env(claude, tmp, home)
@@ -191,6 +193,8 @@ class Child:
         self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True)
         self.events, self.errors, self.stopping = [], [], threading.Event()
+        self.raw, self.stopper = [], None
+        self.artifact_error = False
         self.bad_lines = self.bad_bytes = 0
         self.failed = None  # the route's own handler failed on an event (its type name)
         self.timed_out = self.cancelled = False  # step 1: decided at the limit, whatever arrives after it
@@ -207,6 +211,7 @@ class Child:
         def read():
             try:
                 for raw in self.proc.stdout:
+                    self.raw.append(raw)
                     if not raw.strip():
                         continue
                     try:
@@ -244,21 +249,30 @@ class Child:
         if self.stopping.is_set():
             return
         self.stopping.set()
-        threading.Thread(target=self._stop, daemon=True).start()
+        self.stopper = threading.Thread(target=self._stop, daemon=True)
+        self.stopper.start()
 
     def _stop(self):
         for sig, wait in ((signal.SIGINT, STOP_GRACE[0]), (signal.SIGTERM, STOP_GRACE[1]), (signal.SIGKILL, 5.0)):
-            if self.proc.poll() is not None:
-                return
             try:
-                os.killpg(self.proc.pid, sig) if sig == signal.SIGKILL else self.proc.send_signal(sig)
+                self.proc.poll()  # reap the leader before testing the group's lifetime
+                os.killpg(self.proc.pid, 0)
+                if sig == signal.SIGINT and self.proc.returncode is None:
+                    self.proc.send_signal(sig)
+                else:
+                    os.killpg(self.proc.pid, sig)
             except (ProcessLookupError, PermissionError):
                 return
-            try:
-                self.proc.wait(wait)
+            if sig == signal.SIGKILL:
                 return
-            except subprocess.TimeoutExpired:
-                continue
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                self.proc.poll()
+                try:
+                    os.killpg(self.proc.pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    return
+                time.sleep(0.02)
 
     def wait(self, deadline):
         """Wait until ``deadline`` (monotonic); True when the child ended by itself in time."""
@@ -270,8 +284,13 @@ class Child:
             self.stop()
             ended = False
         self.proc.wait()
+        if self.stopper is not None:
+            self.stopper.join(sum(STOP_GRACE) + 6)
         for thread in self.threads[:2]:
             thread.join(10)
+        if any(thread.is_alive() for thread in self.threads[:2]):
+            self.crashed = self.crashed or "IncompleteDrain"
+            self.stop()
         return ended
 
 
@@ -279,16 +298,20 @@ def mapped_usage(result, first):
     """R8: the provider's usage as the harness counts it. Input that was not read from the cache, cache reads apart,
     output; the first request's whole input beside the harness's count of the prompt. A result without usage, or with
     none on an error, is "usage unknown"."""
-    usage = (result or {}).get("usage") or {}
+    usage = (result or {}).get("usage")
+    malformed = (usage is not None and not isinstance(usage, dict)) or \
+        (first is not None and not isinstance(first, dict))
+    usage = usage if isinstance(usage, dict) else {}
     numbers = {key: usage.get(key) if type(usage.get(key)) is int else 0 for key in (
         "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")}
     found = {"input_tokens": numbers["input_tokens"] + numbers["cache_creation_input_tokens"],
              "cached_tokens": numbers["cache_read_input_tokens"], "output_tokens": numbers["output_tokens"],
              "retries": 0, "sessions": 1}
-    first = first or {}
+    first = first if isinstance(first, dict) else {}
     found["provider_prompt_tokens"] = sum(first.get(key) if type(first.get(key)) is int else 0 for key in (
         "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
     found["usage_unknown"] = int(not usage or not any(numbers.values()))
+    found["usage_malformed"] = int(malformed)
     return found
 
 
@@ -420,6 +443,8 @@ def stream_fault(child):
         return f"the thread that reads the stream failed ({child.crashed})"
     if child.failed:
         return f"the route failed on an event of the stream ({child.failed})"
+    if child.artifact_error:
+        return "the private stream could not be written"
     if child.bad_bytes:
         return f"{child.bad_bytes} lines of the stream are not UTF-8"
     if child.bad_lines:
@@ -514,9 +539,17 @@ class _Claude:
             if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder):
                 kept += count_files(Path(auto))  # the memory folder only, never its parent
             if raw_path is not None:  # private, as the command line gave it (nothing is replaced, R10)
-                private_write(raw_path, "\n".join(json.dumps(e, ensure_ascii=False) for e in child.events) + "\n")
-                private_write(str(raw_path) + ".stderr", "".join(child.errors))
+                try:
+                    private_write(raw_path, b"".join(child.raw))
+                    private_write(str(raw_path) + ".stderr", "".join(child.errors))
+                except OSError:
+                    child.artifact_error = True  # step 2; mapping and the timeout decision still run
             return child, ended, kept, Path(cwd).name
+        except BaseException:
+            if current.get("child") is not None:
+                current["child"].stop()
+                current["child"].wait(time.monotonic() + sum(STOP_GRACE) + 6)
+            raise
         finally:
             self.current, self.account.ended_at = None, time.monotonic()
             _remove_empty(cwd)
@@ -550,7 +583,8 @@ class ClaudeReader(_Claude, SessionRoute):
         private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
                                              "definitions": tools, "log": str(log_path)}))
         state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
-                 "requests": [], "first": None, "read": 0, "gate": [], "outside": False, "twice": False, "bad_id": False,
+                 "requests": [], "histories": [], "first": None, "read": 0, "gate": [], "outside": False,
+                 "twice": False, "bad_id": False,
                  "names": names}
 
         def gate_entries():
@@ -574,8 +608,9 @@ class ClaudeReader(_Claude, SessionRoute):
                 message = event.get("message") or {}
                 if message.get("id") not in state["requests"]:
                     state["requests"].append(message.get("id"))
+                    state["histories"].append([use_id for use_id, _, _ in state["results"]])
                     if state["first"] is None:
-                        state["first"] = message.get("usage") or {}
+                        state["first"] = message.get("usage", {}) if message.get("usage") is not None else {}
                 for block in message.get("content") or []:
                     if not (isinstance(block, dict) and block.get("type") == "tool_use"):
                         continue
@@ -612,11 +647,11 @@ class ClaudeReader(_Claude, SessionRoute):
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         outcome, reply, cause = self.outcome(state, child, result, ended, kept, time.monotonic() - started, seconds)
-        exchange = []
+        exchange, exchange_ids = [], []
         log = [{"request": i + 1} for i in range(len(state["requests"]))] + state["gate"]
         if cause:  # private: why the session is not an answer
             log.append({"failed": outcome, "cause": cause})
-        by_id = {use_id: (text, error) for use_id, text, error in state["results"]}
+        by_id = {use_id: (text, error) for use_id, text, error in state["results"] if isinstance(use_id, str)}
         served = [entry for entry in state["gate"] if entry.get("listed") and "sha256" in entry]
         for use_id, (name, arguments) in state["uses"].items():
             text, error = by_id.get(use_id, ("", False))
@@ -628,14 +663,20 @@ class ClaudeReader(_Claude, SessionRoute):
                 entry.update(name=OMITTED, arguments={})
             if gated is not None and gated.get("notice"):
                 entry["notice"] = gated["notice"]
+                suffix = "\n\n" + gated["notice"]
+                if text.endswith(suffix):
+                    entry["result"] = text[:-len(suffix)]
             exchange.append(entry)
+            exchange_ids.append(use_id)
         usage["folder_quoted"] = int(isinstance(reply, str) and folder in reply)  # R10.2: counted, never replaced
         usage["outside_list"] = int(state["outside"])  # R11.1: counted for each arm, whatever decided the outcome
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
         gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
+        sizes = [size + len(json.dumps([entry for use_id, entry in zip(exchange_ids, exchange)
+                                      if use_id in history]).encode("utf-8")) for history in state["histories"]]
         return SessionResult(outcome, reply, exchange, log, usage, gate, len(state["requests"]),
-                             size * max(1, len(state["requests"])), cause)
+                             sum(sizes) if sizes else size + 2, cause)
 
     @staticmethod
     def to_match(state):
@@ -668,11 +709,17 @@ class ClaudeReader(_Claude, SessionRoute):
                 return "the gate ran another tool than the stream's call"
         if set(calls) - set(ids):
             return "a listed call in the stream has no entry in the gate's log"
-        seen = {use_id: text for use_id, text, _ in state["results"]}
+        seen = {}
+        for use_id, text, _ in state["results"]:
+            if not isinstance(use_id, str) or use_id not in calls:
+                return "the stream holds an answer without its matched call"
+            if use_id in seen:
+                return "an answer for a call appears twice in the stream"
+            seen[use_id] = text
         for entry in entries:
             text = seen.get(entry["call"])
             if text is None:
-                if state["stop"] in GATE_STOPS:  # the harness ended the session before the answer was shown
+                if entry.get("stop") in GATE_STOPS:  # only this stop's answer may not have been shown
                     continue
                 return "a listed call has no answer in the stream"
             if text.startswith(PERSISTED):
@@ -760,7 +807,7 @@ class ClaudeJudge(_Claude, Judge):
             if event.get("type") == "assistant":
                 message = event.get("message") or {}
                 if state["first"] is None:
-                    state["first"] = message.get("usage") or {}
+                    state["first"] = message.get("usage", {}) if message.get("usage") is not None else {}
                 if any(isinstance(block, dict) and block.get("type") == "tool_use"
                        and block.get("name") != "StructuredOutput" for block in message.get("content") or []):
                     state["outside"] = True  # R11.1 for the judge: a valid mark after it does not count
@@ -769,7 +816,11 @@ class ClaudeJudge(_Claude, Judge):
         self.pause()
         started = time.monotonic()
         raw = Path(self.private) / f"judge-stream-{secrets.token_hex(6)}.jsonl" if self.private else None
-        child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw)
+        try:
+            child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw)
+        except RouteError as error:
+            self.last = {"usage": error.usage, "seconds": round(time.monotonic() - started, 3)}
+            raise
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}

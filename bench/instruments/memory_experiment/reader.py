@@ -54,7 +54,7 @@ USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 # count of the prompt), a session whose provider gave no usage, the sessions it took, and a reply that quotes the
 # working folder's random name, which only the command line's own added text holds (R10.2; counted, never replaced),
 # and a session failed for a call outside the arm's list (R11.1).
-SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "sessions", "folder_quoted", "outside_list")
+SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted", "outside_list")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
@@ -404,7 +404,12 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    worker.join(seconds)
+    try:
+        worker.join(seconds)
+    except KeyboardInterrupt:
+        route.cancel()
+        worker.join(grace)
+        raise
     if worker.is_alive():
         route.cancel()
         worker.join(grace)
@@ -474,10 +479,17 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    worker.join(seconds + (GRACE if grace is None else grace) * 3)
-    if worker.is_alive():
+    grace = GRACE if grace is None else grace
+    try:
+        worker.join(seconds + grace * 3)
+    except KeyboardInterrupt:
         route.cancel()
-        worker.join(GRACE if grace is None else grace)
+        worker.join(grace)
+        raise
+    timed_out = worker.is_alive()
+    if timed_out:
+        route.cancel()
+        worker.join(grace)
         if worker.is_alive():
             raise Stuck("a route did not end after its time limit; run the same command again to continue")
     result = box.get("result")
@@ -489,13 +501,15 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
         counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                        if type(value := reported.get(key, 0)) is int and value >= 0})
         counts.update(requests=1, seconds=round(time.monotonic() - started, 3))
-        outcome = "route error" if "error" in box or result is None else "bad reply"
+        outcome = "timeout" if timed_out else "route error" if "error" in box or result is None else "bad reply"
         return outcome, None, [], counts, [{"failed": outcome, "cause": box.get("cause", "no result")}]
     counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                    if type(value := result.usage.get(key, 0)) is int and value >= 0})
     counts.update({key: value for key, value in result.gate.items() if key in counts})
     counts.update(requests=result.requests, request_bytes=result.request_bytes,
                   seconds=round(time.monotonic() - started, 3))
+    if timed_out:
+        return "timeout", None, result.exchange, counts, [*result.log, {"failed": "timeout", "cause": "outer deadline"}]
     if result.outcome == "reply" and not isinstance(result.reply, str):
         return "bad reply", None, result.exchange, counts, result.log
     return result.outcome, result.reply if result.outcome == "reply" else None, result.exchange, counts, result.log

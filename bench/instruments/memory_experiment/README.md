@@ -287,8 +287,9 @@ model saw must be one the gate gave; the command line's session folder for the w
 result event decides the outcome, never the exit code. Every abnormal end is a route error with its private cause,
 never a reply: a stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a
 compaction or a compacting status, a hook, any stop reason but the ordinary end of a turn (`end_turn`; for the judge
-its structured-output call), an error result, an empty result, no result or more than one. A session over its limit (`--step-seconds`, 1200 by default for
-`claude-p`; the writing of the prompt included, the pause between sessions not, one spacing clock for reader,
+its structured-output call), an error result, an empty result, no result or more than one. The reader and control
+use `--step-seconds` (1200 by default for `claude-p`); `judge.mark` uses the judge's 600-second deadline
+regardless of `--step-seconds`. A session over its limit (the writing of the prompt included, the pause between sessions not, one spacing clock for reader,
 control and judge) is interrupted, then terminated,
 then killed; a call past the limit of calls or after the room was used up stops it. The child's environment is
 built from nothing (PATH, the home folder from `--claude-home` or the password database, the locale, its temp
