@@ -1381,8 +1381,10 @@ def test_fix_r1_06_exit_releases_stack_and_engine(lab, mode):
     assert ref() is None
     rec.stopped = None
     ctx.offered.should_compress(1)
-    rec.writer.drain(5)
-    assert [e for e in recorder_module_events(rec) if e.get("name") == "should_compress"][-1]["parent_seq"] is None
+    assert rec.writer.drain(30), "recorder did not flush after should_compress"
+    events = [e for e in recorder_module_events(rec) if e.get("name") == "should_compress"]
+    assert events, "flushed recorder contains no should_compress event"
+    assert events[-1]["parent_seq"] is None
 
 
 @needs312

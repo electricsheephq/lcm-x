@@ -1618,9 +1618,25 @@ def test_a_failed_fork_leaks_no_handshake_descriptor(hook, env, tmp_path, monkey
         raise OSError("fork")
     monkeypatch.setattr(hook.os, "fork", boom)
     payload = {"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(_transcript(tmp_path))}
-    before = len(os.listdir("/dev/fd"))
+    def open_descriptors():
+        descriptors = set()
+        for name in os.listdir("/dev/fd"):
+            fd = int(name)
+            try:
+                info = os.fstat(fd)
+            except OSError:
+                # Listing /dev/fd may include the directory's own closed fd.
+                continue
+            descriptors.add((fd, info.st_dev, info.st_ino, info.st_mode))
+        return descriptors
+
+    import gc
+
+    gc.collect()
+    before = open_descriptors()
     assert hook.main(io.StringIO(json.dumps(payload)), env, detach=True) == 0
-    assert len(os.listdir("/dev/fd")) == before
+    leaked = open_descriptors() - before
+    assert not leaked, f"descriptors still open after failed fork: {leaked}"
     assert _log(env)[-1]["outcome"].endswith("+nofork")
 
 

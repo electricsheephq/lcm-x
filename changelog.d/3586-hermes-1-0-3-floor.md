@@ -1,1 +1,0 @@
-- Changed: LCM-X now requires Hermes 1.0.3 or newer. On an older Hermes, stay on LCM-X v0.32.x.
