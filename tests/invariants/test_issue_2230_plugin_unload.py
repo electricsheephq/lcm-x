@@ -844,6 +844,7 @@ def test_multiple_detached_pending_tails_sharing_store_flush_after_unload(unload
     from hermes_lcm import engine as engine_mod
 
     monkeypatch.setattr(engine_mod, "_SESSION_END_BUSY_TIMEOUT_MS", 50)
+    monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "0")
     engine, ctx = unload_lab.register()
     engine.on_session_start("t1", platform="cli")
     engine.ingest([{"role": "user", "content": "m1"}])
@@ -1325,8 +1326,9 @@ def test_round3_retrieval_fixed_db_identity_across_chdir_and_manager_isolation(
     assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_b) is None
     assert engine_registry.has_resident_lcm_engine(registry=reg_a)
     assert not engine_registry.has_resident_lcm_engine(registry=reg_b)
+    # #753 empty-lifecycle GC must protect live bound sessions across sibling managers sharing a DB.
     assert "shared_sess" in engine_registry.live_bound_session_ids(registry=reg_a)
-    assert "shared_sess" not in engine_registry.live_bound_session_ids(registry=reg_b)
+    assert "shared_sess" in engine_registry.live_bound_session_ids(registry=reg_b)
     g_m.unload()
     e_m.shutdown()
     (h_m / "a.db").unlink()
@@ -1522,3 +1524,303 @@ def test_round3_late_worker_fences_and_exit_hook_unregistration(unload_lab, tmp_
     assert engine_registry.no_live_unload_groups()
     assert not maintenance_scheduler._EXIT_TAIL_FLUSH_REGISTERED
     (h_hook / "lcm.db").unlink()
+
+
+def test_round4_exit_hook_lock_order_legacy_host_and_late_worker_cleanup(unload_lab, tmp_path, monkeypatch):
+    """Exit hooks stay registered without unload, never ABBA-deadlock with schedule(), and drop after late worker exit."""
+    from hermes_lcm import engine_registry, maintenance_scheduler
+    from hermes_lcm.config import LCMConfig
+
+    # 1. Host without ctx.on_unload never unregisters #1397 exit hooks on pending-tail drain.
+    monkeypatch.setattr(engine_registry, "_COMPLETED_UNLOAD_GROUPS", 0)
+    h_no = tmp_path / "r4_no_unload"
+    h_no.mkdir()
+    e_no = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_no))
+    e_no.on_session_start("sno", platform="cli")
+    e_no.ingest([{"role": "user", "content": "u0"}])
+    with maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER._condition:
+        with maintenance_scheduler._EXIT_HOOK_LOCK:
+            maintenance_scheduler._EMBEDDING_EXIT_QUIESCE_REGISTERED = True
+    blk = sqlite3.connect(str(h_no / "lcm.db"), timeout=0.05)
+    blk.execute("BEGIN IMMEDIATE")
+    try:
+        e_no.on_session_end("sno", [{"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"}])
+    finally:
+        blk.rollback()
+        blk.close()
+    e_no._retry_pending_session_tails(exiting=False)
+    assert maintenance_scheduler._EMBEDDING_EXIT_QUIESCE_REGISTERED is True
+    assert maintenance_scheduler._EXIT_TAIL_FLUSH_REGISTERED is True
+    e_no.shutdown()
+    db_bootstrap.join_background_db_workers_for_paths([h_no / "lcm.db"], 2.0)
+    (h_no / "lcm.db").unlink()
+
+    # 2. schedule() and _unregister_exit_hooks_if_idle() share _condition -> _EXIT_HOOK_LOCK order.
+    g_ab = EngineUnloadGroup()
+    g_ab.unload()
+    sched = maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER
+    t_sched = threading.Thread(target=lambda: [sched.schedule(("db", f"k{i}"), lambda: None) for i in range(30)])
+    t_unreg = threading.Thread(target=lambda: [maintenance_scheduler._unregister_exit_hooks_if_idle() for _ in range(30)])
+    t_sched.start()
+    t_unreg.start()
+    t_sched.join(3.0)
+    t_unreg.join(3.0)
+    assert not t_sched.is_alive() and not t_unreg.is_alive()
+    sched.stop_if_idle(timeout=2.0)
+
+    # 3. Timed-out embedding worker unregisters exit hook when it finishes and exits.
+    in_emb, rel_emb = threading.Event(), threading.Event()
+    g_late = EngineUnloadGroup()
+    sched.schedule(("db_late", "s_late"), lambda: (in_emb.set(), rel_emb.wait(2.0)), owner="own_late")
+    assert in_emb.wait(2.0)
+    assert maintenance_scheduler._EMBEDDING_EXIT_QUIESCE_REGISTERED is True
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.03")
+    g_late.unload()
+    rel_emb.set()
+    deadline = time.monotonic() + 2.0
+    while maintenance_scheduler._EMBEDDING_EXIT_QUIESCE_REGISTERED and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not maintenance_scheduler._EMBEDDING_EXIT_QUIESCE_REGISTERED
+
+
+def test_round4_turn_complete_command_and_compress_lock_order(unload_lab, tmp_path, monkeypatch):
+    """on_turn_complete, /lcm doctor repair stuck-window apply, and compress never invert lifecycle->lease order."""
+    import hermes_lcm
+    from hermes_lcm import command, engine_registry
+    from hermes_lcm.config import LCMConfig
+
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "1.5")
+
+    # 1. on_turn_complete(interrupted=True) vs shutdown().
+    h1 = tmp_path / "r4_tc"
+    h1.mkdir()
+    e1 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h1))
+    e1.on_session_start("s1", platform="cli")
+    e1.ingest([{"role": "user", "content": "hi"}])
+    in_canon, rel_canon = threading.Event(), threading.Event()
+    orig_canon = e1._canonical_host_view
+    monkeypatch.setattr(e1, "_canonical_host_view", lambda msgs: (in_canon.set(), rel_canon.wait(2.0), orig_canon(msgs))[2])
+    t_tc = threading.Thread(
+        target=lambda: e1.on_turn_complete([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "cut"}], interrupted=True),
+    )
+    t_tc.start()
+    assert in_canon.wait(2.0)
+    t_sh = threading.Thread(target=e1.shutdown)
+    t_sh.start()
+    time.sleep(0.04)
+    rel_canon.set()
+    t0 = time.monotonic()
+    t_tc.join(2.0)
+    t_sh.join(2.0)
+    assert not t_tc.is_alive() and not t_sh.is_alive()
+    assert time.monotonic() - t0 < 0.8 and e1._stable_use_closed
+    db_bootstrap.join_background_db_workers_for_paths([h1 / "lcm.db"], 2.0)
+    (h1 / "lcm.db").unlink()
+
+    # 2. /lcm doctor repair stuck-window apply vs shutdown().
+    h2 = tmp_path / "r4_cmd"
+    h2.mkdir()
+    e2 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h2))
+    e2.on_session_start("s2", platform="cli")
+    e2.ingest([{"role": "user", "content": "hi2"}])
+    handler = hermes_lcm._make_command_handler(
+        command.handle_lcm_command, e2, engine_registry.resolve_active_lcm_engine,
+    )
+    in_st, rel_st = threading.Event(), threading.Event()
+    t_h = threading.Thread(target=lambda: e2._run_stably(lambda _eng: (in_st.set(), rel_st.wait(2.0))))
+    t_h.start()
+    assert in_st.wait(2.0)
+    t_sh2 = threading.Thread(target=e2.shutdown)
+    t_sh2.start()
+    time.sleep(0.04)
+    t_cmd = threading.Thread(target=lambda: handler("doctor repair stuck-window apply"))
+    t_cmd.start()
+    time.sleep(0.04)
+    rel_st.set()
+    t0 = time.monotonic()
+    for th in (t_h, t_sh2, t_cmd):
+        th.join(2.0)
+        assert not th.is_alive()
+    assert time.monotonic() - t0 < 0.8 and e2._stable_use_closed
+    db_bootstrap.join_background_db_workers_for_paths([h2 / "lcm.db"], 2.0)
+    (h2 / "lcm.db").unlink()
+
+    # 3. CompactionMixin.compress never calls _bind_cold_compress_session inside _storage_lease.
+    h3 = tmp_path / "r4_cold"
+    h3.mkdir()
+    e3 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h3))
+    e3._pending_host_session_id = "cold3"
+    depths: list[int] = []
+    orig_cold = e3._bind_cold_compress_session
+    monkeypatch.setattr(e3, "_bind_cold_compress_session", lambda: (depths.append(getattr(e3._thread_context, "storage_lease_depth", 0)), orig_cold())[1])
+    e3.compress([{"role": "user", "content": "x"}])
+    assert all(d == 0 for d in depths)
+    e3.shutdown()
+    if (h3 / "lcm.db").exists():
+        db_bootstrap.join_background_db_workers_for_paths([h3 / "lcm.db"], 2.0)
+        (h3 / "lcm.db").unlink()
+
+
+def test_round4_gc_clone_paths_rearm_fence_vector_timeout_and_late_prepare(unload_lab, tmp_path, monkeypatch):
+    """GC'd clone DB paths survive on group, _rearm is fenced during unload, timeout=0 retires vectors, and late recall skips prepare."""
+    from hermes_lcm import embedding_maintenance, retrieval_core
+    from hermes_lcm.config import LCMConfig
+
+    # 1. _rearm_embedding_maintenance fenced during closing.
+    h1 = tmp_path / "r4_rearm"
+    h1.mkdir()
+    g1 = EngineUnloadGroup()
+    e1 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h1))
+    g1.register_engine(e1)
+    orig_owner = e1._embedding_maintenance_owner
+    g1.closing.set()
+    e1._embedding_maintenance_retired = True
+    e1._rearm_embedding_maintenance()
+    assert e1._embedding_maintenance_owner is orig_owner and e1._embedding_maintenance_retired is True
+    g1.unload()
+
+    # 2. GC'd clone keeps its opened DB path on EngineUnloadGroup so unload still joins its workers.
+    h2 = tmp_path / "r4_gc"
+    h2.mkdir()
+    g2 = EngineUnloadGroup()
+    e2 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h2))
+    g2.register_engine(e2)
+    e2.on_session_start("s2", platform="cli")
+    e2.ingest([{"role": "user", "content": "gc clone"}])
+    db2_id = str(e2._store.db_identity)
+    e2.shutdown()
+    del e2
+    gc.collect()
+    assert db2_id in g2._opened_db_paths
+    joined: list[str] = []
+    orig_join = db_bootstrap.join_background_db_workers_for_paths
+    monkeypatch.setattr(db_bootstrap, "join_background_db_workers_for_paths", lambda paths, t: (joined.extend(paths), orig_join(paths, t))[1])
+    g2.unload()
+    assert db2_id in joined
+    (h2 / "lcm.db").unlink()
+
+    # 3. Vector retirement with timeout=0 still pops and closes idle entries.
+    h3 = tmp_path / "r4_vec0"
+    h3.mkdir()
+    g3 = EngineUnloadGroup()
+    e3 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h3))
+    g3.register_engine(e3)
+    e3.on_session_start("s3", platform="cli")
+    e3.ingest([{"role": "user", "content": "vec0"}])
+    _vs, lease, transient = _acquire_vector_store(e3, vector_store_cls=VectorStore, scan_rows=None)
+    assert not transient and lease is not None
+    with lease:
+        pass
+    assert retrieval_core.retire_vector_stores_for_owner(g3, timeout=0.0) is True
+    assert not any(k[0] == id(g3) for k in retrieval_core._owned_vector_store_pool)
+    g3.unload()
+    (h3 / "lcm.db").unlink()
+
+    # 4. write_generation epoch invalidates caches across reopen & late retrieval never starts local model prepare.
+    h4 = tmp_path / "r4_epoch"
+    h4.mkdir()
+    g4 = EngineUnloadGroup()
+    e4 = LCMEngine(config=LCMConfig(embeddings_enabled=True, embedding_provider="fastembed", temporal_rollups_enabled=False), hermes_home=str(h4))
+    g4.register_engine(e4)
+    e4.on_session_start("s4", platform="cli")
+    e4.ingest([{"role": "user", "content": "epoch test"}])
+    gen_before = e4._store.write_generation()
+    assert isinstance(gen_before[1], int)
+    g4.unload()
+    with e4._storage_lease():
+        gen_after = e4._store.write_generation()
+    assert gen_after != gen_before
+    prep_calls: list[tuple] = []
+    monkeypatch.setattr(tools, "probe_provider_availability", lambda _c: {"available": True})
+    monkeypatch.setattr(embedding_maintenance, "local_model_state", lambda _c: None)
+    monkeypatch.setattr(embedding_maintenance, "start_local_model_prepare", lambda *a, **k: prep_calls.append(a))
+    _ = tools.lcm_recall({"query": "epoch", "scope": "all"}, engine=e4)
+    _ = tools.lcm_grep({"query": "epoch", "scope": "all", "mode": "hybrid"}, engine=e4)
+    assert not prep_calls
+    (h4 / "lcm.db").unlink()
+
+
+def test_round4_cross_gen_revalidation_chdir_recall_and_command_scope(unload_lab, tmp_path, monkeypatch):
+    """Superseded clones fail manager-authoritative revalidation, chdir recall stays bound, and commands honor scope."""
+    import hermes_lcm
+    from hermes_lcm import command, doctor_dedupe, engine_registry
+    from hermes_lcm.command_auth import Decision
+    from hermes_lcm.config import LCMConfig
+
+    # 1. Cross-generation superseded clone is rejected by _binding_still_selects.
+    h1 = tmp_path / "r4_xgen"
+    h1.mkdir()
+    reg_m = engine_registry._ManagerEngineRegistry()
+    e_gen2 = LCMEngine(config=LCMConfig(database_path=str(h1 / "m.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h1))
+    e_gen1 = LCMEngine(config=LCMConfig(database_path=str(h1 / "m.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h1))
+    engine_registry.bind_engine_manager_registry(e_gen2, reg_m)
+    engine_registry.bind_engine_manager_registry(e_gen1, reg_m)
+    e_gen2.on_session_start("dup_s", platform="cli")
+    with reg_m.lock:
+        reg_m.by_session["dup_s"] = e_gen1
+        reg_m.by_home_session[(engine_registry._normalize_home_path(h1), "dup_s")] = e_gen1
+    assert not engine_registry._binding_still_selects(e_gen2, session_id="dup_s", conversation_id="", registry=reg_m)
+    e_gen2.shutdown()
+    e_gen1.shutdown()
+    db_bootstrap.join_background_db_workers_for_paths([h1 / "m.db"], 2.0)
+    (h1 / "m.db").unlink()
+
+    # 2. Failed profile scope refuses slash commands & CHECK_RESIDENT stays manager-scoped.
+    h2 = tmp_path / "r4_scope"
+    h2.mkdir()
+    reg_a = engine_registry._ManagerEngineRegistry()
+    reg_b = engine_registry._ManagerEngineRegistry()
+    e_a = LCMEngine(config=LCMConfig(database_path=str(h2 / "a.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h2))
+    e_b = LCMEngine(config=LCMConfig(database_path=str(h2 / "b.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h2))
+    engine_registry.bind_engine_manager_registry(e_a, reg_a)
+    engine_registry.bind_engine_manager_registry(e_b, reg_b)
+    e_a.on_session_start("sa", platform="cli")
+    bad_cmd = hermes_lcm._make_command_handler(
+        command.handle_lcm_command, e_b, engine_registry.resolve_active_lcm_engine,
+        registry=reg_b, scope_home=lambda: (False, ""),
+    )
+    assert bad_cmd("backup") == Decision.PROFILE_MISMATCH.value
+    out_b = command.handle_lcm_command(
+        "backup", e_b,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(h2), engine_profile=str(h2),
+        context_session_id="sb_new",
+    )
+    assert out_b != Decision.OWNERSHIP_UNPROVEN.value
+    e_a.shutdown()
+    e_b.shutdown()
+    db_bootstrap.join_background_db_workers_for_paths([h2 / "a.db", h2 / "b.db"], 2.0)
+    (h2 / "a.db").unlink()
+    if (h2 / "b.db").exists():
+        (h2 / "b.db").unlink()
+
+    # 3. Private recall / adjacent / dedupe connections stay bound to fixed db_identity after chdir().
+    da = tmp_path / "r4_chdir_a"
+    db_dir = tmp_path / "r4_chdir_b"
+    da.mkdir()
+    db_dir.mkdir()
+    monkeypatch.chdir(da)
+    ga = EngineUnloadGroup()
+    ea = LCMEngine(config=LCMConfig(database_path="rel.db", embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(da))
+    ga.register_engine(ea)
+    ea.on_session_start("sc", platform="cli")
+    ea.ingest([
+        {"role": "user", "content": "ALPHA_R4_UNIQUE question"},
+        {"role": "assistant", "content": "ALPHA_R4_ADJACENT reply"},
+    ])
+    monkeypatch.chdir(db_dir)
+    eb = LCMEngine(config=LCMConfig(database_path="rel.db", embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(db_dir))
+    eb.on_session_start("sc", platform="cli")
+    eb.ingest([
+        {"role": "user", "content": "FOREIGN_PRIVATE_TEXT_1"},
+        {"role": "assistant", "content": "FOREIGN_PRIVATE_REPLY_2"},
+    ])
+    eb.shutdown()
+    ga.unload()
+    rec = tools.lcm_recall({"query": "ALPHA_R4_UNIQUE", "scope": "all"}, engine=ea)
+    assert "ALPHA_R4_UNIQUE" in rec and "FOREIGN_PRIVATE" not in rec
+    with ea._storage_lease():
+        assert (da / "rel.db").resolve().as_uri() in doctor_dedupe._read_only_uri(ea)
+    db_bootstrap.join_background_db_workers_for_paths([da / "rel.db", db_dir / "rel.db"], 2.0)
+    (da / "rel.db").unlink()
+    (db_dir / "rel.db").unlink()
