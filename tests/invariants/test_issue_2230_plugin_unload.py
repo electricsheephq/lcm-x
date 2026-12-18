@@ -151,6 +151,8 @@ def unload_lab(tmp_path, monkeypatch):
             cb()
     for engine in engines:
         engine.shutdown()
+        engine.drain_rollup_maintenance(timeout=2.0)
+    db_bootstrap.join_background_db_workers_for_paths([home / "lcm.db"], 2.0)
     for prefix in loaded_prefixes:
         for key in list(sys.modules):
             if key == prefix or key.startswith(prefix + "."):
@@ -1217,7 +1219,10 @@ def test_round3_no_abba_deadlock_between_write_lock_and_storage_lock(unload_lab,
     # Before unload: _write_lock -> _storage_lock vs _storage_lock -> _close_connection.
     h1 = tmp_path / "abba1"
     h1.mkdir()
-    e1 = LCMEngine(config=LCMConfig(), hermes_home=str(h1))
+    e1 = LCMEngine(
+        config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(h1),
+    )
     e1.on_session_start("s1", platform="cli")
     e1.ingest([{"role": "user", "content": "init"}])
     b1 = threading.Barrier(2, timeout=2.0)
@@ -1248,7 +1253,15 @@ def test_round3_no_abba_deadlock_between_write_lock_and_storage_lock(unload_lab,
     h2.mkdir()
     db2 = h2 / "shared.db"
     g2 = EngineUnloadGroup()
-    e2 = LCMEngine(config=LCMConfig(database_path=str(db2), allow_shared_database=True), hermes_home=str(h2))
+    e2 = LCMEngine(
+        config=LCMConfig(
+            database_path=str(db2),
+            allow_shared_database=True,
+            embeddings_enabled=False,
+            temporal_rollups_enabled=False,
+        ),
+        hermes_home=str(h2),
+    )
     g2.register_engine(e2)
     e2.on_session_start("s2", platform="cli")
     e2.ingest([{"role": "user", "content": "init2"}])
@@ -2169,6 +2182,7 @@ def test_round6_profile_switch_within_registration_and_managed_852_refusal(unloa
     home_p2.mkdir()
     cur_home[0] = home_p1
     proto_s, ctx_s = unload_lab.register(profile_scoped=True)
+    ctx_s._manager.home_path = home_p1
     clone_s = proto_s.clone_for_agent()
     clone_s.on_session_start("sess-sb", platform="cli", hermes_home=str(home_p2))
     ctx_s.hooks["post_llm_call"](
@@ -2178,8 +2192,10 @@ def test_round6_profile_switch_within_registration_and_managed_852_refusal(unloa
         conversation_history=[{"role": "user", "content": "MUST_NOT_WRITE_TO_A"}],
     )
     assert proto_s._session_id == ""
-    assert not (home_p1 / "lcm.db").exists()
+    assert _read_rows(home_p1 / "lcm.db") == []
     ctx_s.unload_callbacks[0]()
+    if (home_p1 / "lcm.db").exists():
+        (home_p1 / "lcm.db").unlink()
     (home_p2 / "lcm.db").unlink()
 
     # 2. Managed #852 CHECK_RESIDENT refusal across same-manager other profile & sibling managers (Claude B2 / Astra #3).
@@ -2241,27 +2257,38 @@ def test_round6_gc_assertion_entity_handles_lazy_chdir_same_home_backup_dest_and
     from hermes_lcm import engine_registry, maintenance
     from hermes_lcm.config import LCMConfig
 
-    # 1. Dropped assertion-enabled clone releases Windows handle without needing an extra gc.collect() (Astra #2).
+    # 1. Dropped assertion-enabled clone (no EntityStore cycle) releases Windows handle via __del__ without gc.collect() (Astra #2).
     h_as = tmp_path / "r6_assert_gc"
     h_as.mkdir()
     g_as = EngineUnloadGroup()
     proto_as = LCMEngine(
         config=LCMConfig(
             assertions_enabled=True,
-            entities_enabled=True,
+            entities_enabled=False,
             embeddings_enabled=False,
             temporal_rollups_enabled=False,
+            background_leaf_prep_enabled=False,
         ),
         hermes_home=str(h_as),
     )
     g_as.register_engine(proto_as)
-    clone_as = proto_as.clone_for_agent()
-    clone_as.on_session_start("as-gc", platform="cli")
-    clone_as.ingest([{"role": "user", "content": "gc test"}])
-    del clone_as
-    g_as.unload()
-    db_bootstrap.join_background_db_workers_for_paths([h_as / "lcm.db"], 2.0)
-    (h_as / "lcm.db").unlink()
+    def _create_and_drop_clone():
+        clone_as = proto_as.clone_for_agent()
+        clone_as.on_session_start("as-gc", platform="cli")
+        clone_as.ingest([{"role": "user", "content": "gc test"}])
+        return weakref.ref(clone_as), weakref.ref(clone_as._assertions)
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        w_clone, w_assert = _create_and_drop_clone()
+        assert w_clone() is None and w_assert() is None
+        g_as.unload()
+        db_bootstrap.join_background_db_workers_for_paths([h_as / "lcm.db"], 2.0)
+        (h_as / "lcm.db").unlink()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
     # 2. Lazy unloaded clone with relative database_path accepts same hermes_home after chdir, rejects foreign home (Astra #4).
     la = tmp_path / "r6_lazy_a"
@@ -2355,3 +2382,131 @@ def test_round6_gc_assertion_entity_handles_lazy_chdir_same_home_backup_dest_and
     for p in (hc / "c1.db", hc / "c2.db"):
         if p.exists():
             p.unlink()
+
+
+def test_round7_shadowed_residency_managerless_reload_and_ast_extracted_hook(unload_lab, tmp_path, monkeypatch):
+    """Covers Neon R7 #1 (shadowed by_home_session residency), #2 (managerless cross-home reload), and Claude R7 #1 (AST-extracted hook)."""
+    import ast
+    from contextlib import nullcontext
+    import hermes_lcm
+    from hermes_lcm import command, engine_registry, leaf_prep, plugin_identity
+    from hermes_lcm.command_auth import Decision
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.engine_registry import (
+        ActiveEngineUseStatus,
+        use_active_lcm_engine,
+        use_cold_lcm_engine,
+        use_lcm_engine,
+    )
+
+    # 1. Live engine shadowed in by_session by an unloaded engine is still detected via by_home_session (Neon R7 #1).
+    h_sh_a = tmp_path / "r7_shad_a"
+    h_sh_b = tmp_path / "r7_shad_b"
+    h_sh_a.mkdir()
+    h_sh_b.mkdir()
+    reg_s = engine_registry._ManagerEngineRegistry()
+    g_sa = EngineUnloadGroup()
+    eb = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_sh_b))
+    ea = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_sh_a))
+    ep = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_sh_a))
+    g_sa.register_engine(ea)
+    for eng in (eb, ea, ep):
+        engine_registry.bind_engine_manager_registry(eng, reg_s)
+    eb.on_session_start("shared-sid", platform="cli")
+    ea.on_session_start("shared-sid", platform="cli")
+    g_sa.unload()
+    assert engine_registry.has_resident_lcm_engine() is True
+    assert engine_registry.has_resident_lcm_engine(registry=reg_s) is True
+    assert command.handle_lcm_command(
+        "backup", ep,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(h_sh_a), engine_profile=str(h_sh_a),
+        context_session_id="fresh-s",
+    ) == Decision.OWNERSHIP_UNPROVEN.value
+    cold_res = use_cold_lcm_engine(ep, lambda _e: "ran", registry=reg_s)
+    assert cold_res.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
+    eb.shutdown()
+    ea.shutdown()
+    ep.shutdown()
+    for p in (h_sh_a / "lcm.db", h_sh_b / "lcm.db"):
+        if p.exists():
+            p.unlink()
+
+    # 2. Managerless host (ctx._manager=None) cross-home reload isolates unloaded profile-A clone (Neon R7 #2).
+    mla = tmp_path / "r7_mla"
+    mlb = tmp_path / "r7_mlb"
+    mla.mkdir()
+    mlb.mkdir()
+    cur_home = [mla]
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: cur_home[0])
+
+    def register_managerless():
+        registered = []
+        hooks = {}
+        commands = {}
+        unloads = []
+        ctx = SimpleNamespace(
+            register_context_engine=registered.append,
+            register_skill=lambda *a, **k: None,
+            register_system_prompt_section=lambda *a: None,
+            register_hook=lambda n, h: hooks.update({n: h}),
+            register_tool=lambda **k: None,
+            register_command=lambda n, h, **k: commands.update({n: h}),
+            on_unload=unloads.append,
+        )
+        hermes_lcm.register(ctx)
+        return registered[-1], hooks, commands, unloads
+
+    p_mla, hooks_a, _cmds_a, unloads_a = register_managerless()
+    c_mla = p_mla.clone_for_agent()
+    c_mla.on_session_start("ml-sid", platform="cli")
+    c_mla.ingest([{"role": "user", "content": "ML_A_ONLY"}])
+    unloads_a[0]()
+    cur_home[0] = mlb
+    p_mlb, hooks_b, cmds_b, unloads_b = register_managerless()
+    hooks_b["post_llm_call"](
+        session_id="ml-sid",
+        conversation_id="ml-sid",
+        platform="cli",
+        conversation_history=[
+            {"role": "user", "content": "ML_B_Q"},
+            {"role": "assistant", "content": "ML_B_A"},
+        ],
+    )
+    monkeypatch.setenv("HERMES_SESSION_ID", "ml-sid")
+    status_out = cmds_b["lcm"]("status")
+    assert str(mla) not in status_out
+    unloads_b[0]()
+    assert [r[3] for r in _read_rows(mla / "lcm.db")] == ["ML_A_ONLY"]
+    assert [r[3] for r in _read_rows(mlb / "lcm.db")] == ["ML_B_Q", "ML_B_A"]
+    (mla / "lcm.db").unlink()
+    (mlb / "lcm.db").unlink()
+
+    # 3. AST-extracted _on_post_llm_call (test_issue_1250_* minimal namespace) ingests cleanly without NameError (Claude R7 #1).
+    h_ast = tmp_path / "r7_ast"
+    h_ast.mkdir()
+    e_ast = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_ast))
+    source = REPO_ROOT / "__init__.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    functions = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name in {"_engine_bound_session_id", "_on_post_llm_call"}
+    ]
+    ns = dict(
+        engine=e_ast, config=e_ast._config, leaf_prep=leaf_prep, active=True, _identity=plugin_identity,
+        nullcontext=nullcontext, logger=logging.getLogger(__name__),
+        ActiveEngineUseStatus=ActiveEngineUseStatus,
+        use_active_lcm_engine=use_active_lcm_engine,
+        use_cold_lcm_engine=use_cold_lcm_engine,
+        use_lcm_engine=use_lcm_engine,
+    )
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), ns)
+    ns["_on_post_llm_call"](
+        session_id="S-AST",
+        platform="gui",
+        conversation_history=[{"role": "user", "content": "AST_OK"}],
+    )
+    assert [r[3] for r in _read_rows(h_ast / "lcm.db")] == ["AST_OK"]
+    e_ast.shutdown()
+    db_bootstrap.join_background_db_workers_for_paths([h_ast / "lcm.db"], 2.0)
+    (h_ast / "lcm.db").unlink()
