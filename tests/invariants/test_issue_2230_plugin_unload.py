@@ -1774,13 +1774,16 @@ def test_round4_cross_gen_revalidation_chdir_recall_and_command_scope(unload_lab
     db_bootstrap.join_background_db_workers_for_paths([h1 / "m.db"], 2.0)
     (h1 / "m.db").unlink()
 
-    # 2. Failed profile scope refuses slash commands & CHECK_RESIDENT stays manager-scoped.
+    # 2. Failed profile scope refuses slash commands & CHECK_RESIDENT preserves #852 process-wide refusal
+    # for live engines while ignoring unloaded engines.
     h2 = tmp_path / "r4_scope"
     h2.mkdir()
     reg_a = engine_registry._ManagerEngineRegistry()
     reg_b = engine_registry._ManagerEngineRegistry()
+    g_a = EngineUnloadGroup()
     e_a = LCMEngine(config=LCMConfig(database_path=str(h2 / "a.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h2))
     e_b = LCMEngine(config=LCMConfig(database_path=str(h2 / "b.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h2))
+    g_a.register_engine(e_a)
     engine_registry.bind_engine_manager_registry(e_a, reg_a)
     engine_registry.bind_engine_manager_registry(e_b, reg_b)
     e_a.on_session_start("sa", platform="cli")
@@ -1789,13 +1792,21 @@ def test_round4_cross_gen_revalidation_chdir_recall_and_command_scope(unload_lab
         registry=reg_b, scope_home=lambda: (False, ""),
     )
     assert bad_cmd("backup") == Decision.PROFILE_MISMATCH.value
-    out_b = command.handle_lcm_command(
+    out_b_live = command.handle_lcm_command(
         "backup", e_b,
         session_engine_resolved=False, session_context_present=True,
         session_profile=str(h2), engine_profile=str(h2),
         context_session_id="sb_new",
     )
-    assert out_b != Decision.OWNERSHIP_UNPROVEN.value
+    assert out_b_live == Decision.OWNERSHIP_UNPROVEN.value
+    g_a.unload()
+    out_b_after_unload = command.handle_lcm_command(
+        "backup", e_b,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(h2), engine_profile=str(h2),
+        context_session_id="sb_new",
+    )
+    assert out_b_after_unload != Decision.OWNERSHIP_UNPROVEN.value
     e_a.shutdown()
     e_b.shutdown()
     db_bootstrap.join_background_db_workers_for_paths([h2 / "a.db", h2 / "b.db"], 2.0)
@@ -2117,3 +2128,230 @@ def test_round5_rotated_embedding_owner_and_assertion_worker_atomic_unload(unloa
     assert ea._assertion_extraction_idle.is_set()
     ga.unload()
     (h_a / "lcm.db").unlink()
+
+
+def test_round6_profile_switch_within_registration_and_managed_852_refusal(unload_lab, tmp_path, monkeypatch):
+    """Covers Claude B1/Astra #1 (live B clone under home_path=None & cold-start conflict) and Claude B2/Astra #3 (#852 managed CHECK_RESIDENT)."""
+    from hermes_lcm import command, engine_registry
+    from hermes_lcm.command_auth import Decision
+    from hermes_lcm.config import LCMConfig
+
+    # 1. manager.home_path=None: register under A, bind live clone with hermes_home=B, fire hooks without compressor.
+    home_a = tmp_path / "r6_home_a"
+    home_b = tmp_path / "r6_home_b"
+    home_a.mkdir()
+    home_b.mkdir()
+    cur_home = [home_a]
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: cur_home[0])
+    proto_a, ctx_a = unload_lab.register(profile_scoped=False)
+    cur_home[0] = home_b
+    clone_b = proto_a.clone_for_agent()
+    clone_b.on_session_start("sess-b", platform="cli", hermes_home=str(home_b))
+    ctx_a.hooks["post_llm_call"](
+        session_id="sess-b",
+        conversation_id="sess-b",
+        platform="cli",
+        conversation_history=[
+            {"role": "user", "content": "B_SECRET"},
+            {"role": "assistant", "content": "B_REPLY"},
+        ],
+    )
+    assert proto_a._session_id == ""
+    assert not (home_a / "lcm.db").exists()
+    assert [r[3] for r in _read_rows(home_b / "lcm.db")] == ["B_SECRET", "B_REPLY"]
+    ctx_a.unload_callbacks[0]()
+    (home_b / "lcm.db").unlink()
+
+    # 1b. Even with profile_scoped=True (home_path=A), a live B clone on the same manager blocks cold-binding prototype A.
+    home_p1 = tmp_path / "r6_scoped_a"
+    home_p2 = tmp_path / "r6_scoped_b"
+    home_p1.mkdir()
+    home_p2.mkdir()
+    cur_home[0] = home_p1
+    proto_s, ctx_s = unload_lab.register(profile_scoped=True)
+    clone_s = proto_s.clone_for_agent()
+    clone_s.on_session_start("sess-sb", platform="cli", hermes_home=str(home_p2))
+    ctx_s.hooks["post_llm_call"](
+        session_id="sess-sb",
+        conversation_id="sess-sb",
+        platform="cli",
+        conversation_history=[{"role": "user", "content": "MUST_NOT_WRITE_TO_A"}],
+    )
+    assert proto_s._session_id == ""
+    assert not (home_p1 / "lcm.db").exists()
+    ctx_s.unload_callbacks[0]()
+    (home_p2 / "lcm.db").unlink()
+
+    # 2. Managed #852 CHECK_RESIDENT refusal across same-manager other profile & sibling managers (Claude B2 / Astra #3).
+    h_m1 = tmp_path / "r6_852_a"
+    h_m2 = tmp_path / "r6_852_b"
+    h_m1.mkdir()
+    h_m2.mkdir()
+    reg1 = engine_registry._ManagerEngineRegistry()
+    reg2 = engine_registry._ManagerEngineRegistry()
+    g1 = EngineUnloadGroup()
+    g2 = EngineUnloadGroup()
+    p1 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_m1))
+    c_other_profile = p1.clone_for_agent()
+    p_sib = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_m1))
+    g1.register_engine(p1)
+    g1.register_engine(c_other_profile)
+    g2.register_engine(p_sib)
+    engine_registry.bind_engine_manager_registry(p1, reg1)
+    engine_registry.bind_engine_manager_registry(c_other_profile, reg1)
+    engine_registry.bind_engine_manager_registry(p_sib, reg2)
+    c_other_profile.on_session_start("live-b", platform="cli", hermes_home=str(h_m2))
+
+    # Row 1: other profile, same manager -> refuses & never creates A's DB.
+    assert command.handle_lcm_command(
+        "backup", p1,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(h_m1), engine_profile=str(h_m1),
+        context_session_id="fresh-a",
+    ) == Decision.OWNERSHIP_UNPROVEN.value
+    assert not (h_m1 / "lcm.db").exists()
+
+    # Row 2 & 3: sibling manager (same or other profile) -> also refuses while c_other_profile is live.
+    assert command.handle_lcm_command(
+        "backup", p_sib,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(h_m1), engine_profile=str(h_m1),
+        context_session_id="fresh-sib",
+    ) == Decision.OWNERSHIP_UNPROVEN.value
+    assert not (h_m1 / "lcm.db").exists()
+
+    # After unloading the only live resident, fallback is permitted again.
+    g1.unload()
+    assert command.handle_lcm_command(
+        "backup", p_sib,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(h_m1), engine_profile=str(h_m1),
+        context_session_id="fresh-sib",
+    ) != Decision.OWNERSHIP_UNPROVEN.value
+    g2.unload()
+    for p in (h_m1 / "lcm.db", h_m2 / "lcm.db"):
+        if p.exists():
+            p.unlink()
+
+
+def test_round6_gc_assertion_entity_handles_lazy_chdir_same_home_backup_dest_and_cold_default_lock(
+    unload_lab, tmp_path, monkeypatch,
+):
+    """Covers Astra #2 (GC'd assertion/entity clone handle leak), #4 (lazy chdir same-home rebind), #5 (backup dest chdir), #6 (cold default lock)."""
+    from hermes_lcm import engine_registry, maintenance
+    from hermes_lcm.config import LCMConfig
+
+    # 1. Dropped assertion-enabled clone releases Windows handle without needing an extra gc.collect() (Astra #2).
+    h_as = tmp_path / "r6_assert_gc"
+    h_as.mkdir()
+    g_as = EngineUnloadGroup()
+    proto_as = LCMEngine(
+        config=LCMConfig(
+            assertions_enabled=True,
+            entities_enabled=True,
+            embeddings_enabled=False,
+            temporal_rollups_enabled=False,
+        ),
+        hermes_home=str(h_as),
+    )
+    g_as.register_engine(proto_as)
+    clone_as = proto_as.clone_for_agent()
+    clone_as.on_session_start("as-gc", platform="cli")
+    clone_as.ingest([{"role": "user", "content": "gc test"}])
+    del clone_as
+    g_as.unload()
+    db_bootstrap.join_background_db_workers_for_paths([h_as / "lcm.db"], 2.0)
+    (h_as / "lcm.db").unlink()
+
+    # 2. Lazy unloaded clone with relative database_path accepts same hermes_home after chdir, rejects foreign home (Astra #4).
+    la = tmp_path / "r6_lazy_a"
+    lb = tmp_path / "r6_lazy_b"
+    la.mkdir()
+    lb.mkdir()
+    monkeypatch.chdir(la)
+    sqlite3.connect(la / "rel.db").close()
+    sqlite3.connect(lb / "rel.db").close()
+    g_l = EngineUnloadGroup()
+    e_l = LCMEngine(
+        config=LCMConfig(database_path="rel.db", embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(la),
+    )
+    g_l.register_engine(e_l)
+    g_l.unload()
+    monkeypatch.chdir(lb)
+    e_l.on_session_start("same-home-after-chdir", platform="cli", hermes_home=str(la))
+    e_l.ingest([{"role": "user", "content": "SAME_HOME_OK"}])
+    assert [r[3] for r in _read_rows(la / "rel.db")] == ["SAME_HOME_OK"]
+    with pytest.raises(RuntimeError, match="cannot rebind to another profile"):
+        e_l.on_session_start("other-home", platform="cli", hermes_home=str(lb))
+    (la / "rel.db").unlink()
+    (lb / "rel.db").unlink()
+
+    # 3. Backup destination stays pinned to source DB dir when hermes_home="" and relative db_path across chdir (Astra #5).
+    ba = tmp_path / "r6_bak_a"
+    bb = tmp_path / "r6_bak_b"
+    ba.mkdir()
+    bb.mkdir()
+    monkeypatch.chdir(ba)
+    g_b = EngineUnloadGroup()
+    e_b = LCMEngine(
+        config=LCMConfig(database_path="rel.db", embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home="",
+    )
+    g_b.register_engine(e_b)
+    e_b.on_session_start("bak-s", platform="cli")
+    e_b.ingest([{"role": "user", "content": "A_ONLY"}])
+    g_b.unload()
+    monkeypatch.chdir(bb)
+    b_bak_dir = bb / "backups" / "lcm"
+    b_bak_dir.mkdir(parents=True)
+    b_bak_file = b_bak_dir / "rel-rotate-latest.sqlite3"
+    b_bak_file.write_bytes(b"B_ONLY_SENTINEL")
+    with e_b._storage_lease():
+        res = maintenance.rotate_backup_database(e_b)
+    assert res["ok"] is True
+    assert Path(res["backup_path"]).resolve().parent == (ba / "backups" / "lcm").resolve()
+    assert b_bak_file.read_bytes() == b"B_ONLY_SENTINEL"
+    (ba / "rel.db").unlink()
+
+    # 4. Default use_cold_lcm_engine(managed_engine, op) without registry= preserves lock DAG (Astra #6).
+    hc = tmp_path / "r6_cold_default"
+    hc.mkdir()
+    reg_c = engine_registry._ManagerEngineRegistry()
+    ec1 = LCMEngine(config=LCMConfig(database_path=str(hc / "c1.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(hc))
+    ec2 = LCMEngine(config=LCMConfig(database_path=str(hc / "c2.db"), embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(hc))
+    engine_registry.bind_engine_manager_registry(ec1, reg_c)
+    engine_registry.bind_engine_manager_registry(ec2, reg_c)
+    bar = threading.Barrier(2, timeout=3.0)
+    errs: list[BaseException] = []
+
+    def t_cold():
+        try:
+            bar.wait()
+            engine_registry.use_cold_lcm_engine(
+                ec1,
+                lambda eng: engine_registry.register_engine_binding(eng, "c1-s", "c1-c"),
+            )
+        except BaseException as exc:
+            errs.append(exc)
+
+    def t_bind():
+        try:
+            bar.wait()
+            for i in range(25):
+                engine_registry.register_engine_binding(ec2, f"c2-s-{i}", f"c2-c-{i}")
+        except BaseException as exc:
+            errs.append(exc)
+
+    ta, tb = threading.Thread(target=t_cold), threading.Thread(target=t_bind)
+    ta.start()
+    tb.start()
+    ta.join(5.0)
+    tb.join(5.0)
+    assert not ta.is_alive() and not tb.is_alive()
+    assert not errs
+    ec1.shutdown()
+    ec2.shutdown()
+    for p in (hc / "c1.db", hc / "c2.db"):
+        if p.exists():
+            p.unlink()
