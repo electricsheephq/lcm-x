@@ -167,6 +167,17 @@ def _session_context_value(name: str) -> str:
         return ""
 
 
+def _norm_home_path(value) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    try:
+        return str(Path(expanded).resolve())
+    except OSError:
+        return os.path.abspath(expanded)
+
+
 def _command_engine_for_current_session(
     engine,
     resolve_active_lcm_engine,
@@ -176,6 +187,8 @@ def _command_engine_for_current_session(
     hermes_home: str = "",
     unloaded_hermes_home: str = "",
     scope_fn=None,
+    session_id=None,
+    conversation_id=None,
 ):
     """Resolve the runtime serving the current plugin-command invocation.
 
@@ -184,8 +197,10 @@ def _command_engine_for_current_session(
     that lane. Optionally report resolution and context presence so slash
     commands can refuse writes through a cross-profile prototype fallback.
     """
-    session_id = _session_context_value("HERMES_SESSION_ID")
-    conversation_id = _session_context_value("HERMES_SESSION_KEY")
+    if session_id is None:
+        session_id = _session_context_value("HERMES_SESSION_ID")
+    if conversation_id is None:
+        conversation_id = _session_context_value("HERMES_SESSION_KEY")
     if callable(scope_fn):
         ok, live_home = scope_fn()
         if not ok:
@@ -227,6 +242,9 @@ def _make_command_handler(
     unloaded_home="",
 ):
     def _handler(raw_args: str):
+        session_id = _session_context_value("HERMES_SESSION_ID")
+        conversation_id = _session_context_value("HERMES_SESSION_KEY")
+        session_profile = _session_context_value("HERMES_SESSION_PROFILE")
         hermes_home = ""
         if callable(scope_home):
             ok, scoped = scope_home()
@@ -244,37 +262,130 @@ def _make_command_handler(
             hermes_home=hermes_home,
             unloaded_hermes_home=unloaded_value,
             scope_fn=scope_home,
+            session_id=session_id,
+            conversation_id=conversation_id,
         )
-        if callable(scope_home):
-            ok_after, scoped_after = scope_home()
-            if not ok_after:
-                from .command_auth import Decision
 
-                return Decision.PROFILE_MISMATCH.value
-            if (
-                resolved
-                and scoped_after
-                and _normalize_home_path(getattr(active_engine, "_hermes_home", ""))
-                != _normalize_home_path(scoped_after)
-            ):
-                active_engine, resolved, context_present = _command_engine_for_current_session(
-                    engine,
-                    resolve_active_lcm_engine,
-                    with_resolution=True,
-                    registry=registry,
-                    hermes_home=scoped_after,
-                    unloaded_hermes_home=unloaded_value,
-                    scope_fn=scope_home,
-                )
-        try:
+        def _dispatch(target_engine, is_resolved: bool):
             return handle_lcm_command(
-                raw_args, active_engine,
-                session_engine_resolved=resolved, session_context_present=context_present,
-                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-                engine_profile=_command_engine_profile(active_engine),
-                context_session_id=_session_context_value("HERMES_SESSION_ID"),
-                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+                raw_args, target_engine,
+                session_engine_resolved=is_resolved, session_context_present=context_present,
+                session_profile=session_profile,
+                engine_profile=_command_engine_profile(target_engine),
+                context_session_id=session_id,
+                context_conversation_id=conversation_id,
             )
+
+        is_stuck_window_apply = (
+            tuple(part.strip().lower() for part in (raw_args or "").strip().split() if part.strip())
+            == ("doctor", "repair", "stuck-window", "apply")
+        )
+        try:
+            if not callable(scope_home):
+                return _dispatch(active_engine, resolved)
+
+            for attempt in range(2):
+                ok_now, scoped_now = scope_home()
+                if not ok_now:
+                    from .command_auth import Decision
+
+                    return Decision.PROFILE_MISMATCH.value
+                if (
+                    resolved
+                    and scoped_now
+                    and _norm_home_path(getattr(active_engine, "_hermes_home", ""))
+                    != _norm_home_path(scoped_now)
+                ):
+                    if attempt == 0:
+                        active_engine, resolved, context_present = _command_engine_for_current_session(
+                            engine,
+                            resolve_active_lcm_engine,
+                            with_resolution=True,
+                            registry=registry,
+                            hermes_home=scoped_now,
+                            unloaded_hermes_home=unloaded_value,
+                            scope_fn=scope_home,
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                        )
+                        continue
+                    active_engine, resolved = engine, False
+
+                run_stably = getattr(active_engine, "_run_stably", None)
+                if resolved and not is_stuck_window_apply and callable(run_stably):
+                    mismatch_hit = [False]
+
+                    def _validate_selected(selected, _scoped=scoped_now):
+                        ok_v, scoped_v = scope_home()
+                        if not ok_v:
+                            mismatch_hit[0] = True
+                            return False
+                        check_home = scoped_v or _scoped
+                        if (
+                            check_home
+                            and _norm_home_path(getattr(selected, "_hermes_home", ""))
+                            != _norm_home_path(check_home)
+                        ):
+                            return False
+                        rechecked, is_res, _ = _command_engine_for_current_session(
+                            engine,
+                            resolve_active_lcm_engine,
+                            with_resolution=True,
+                            registry=registry,
+                            hermes_home=check_home or hermes_home,
+                            unloaded_hermes_home=unloaded_value,
+                            scope_fn=scope_home,
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                        )
+                        return bool(is_res and rechecked is selected)
+
+                    res = run_stably(
+                        lambda selected: _dispatch(selected, True),
+                        validate=_validate_selected,
+                        timeout=None,
+                    )
+                    if res.used:
+                        return res.value
+                    from .command_auth import Decision
+
+                    if mismatch_hit[0]:
+                        return Decision.PROFILE_MISMATCH.value
+                    ok_retry, scoped_retry = scope_home()
+                    if not ok_retry:
+                        return Decision.PROFILE_MISMATCH.value
+                    if attempt == 0:
+                        active_engine, resolved, context_present = _command_engine_for_current_session(
+                            engine,
+                            resolve_active_lcm_engine,
+                            with_resolution=True,
+                            registry=registry,
+                            hermes_home=scoped_retry or hermes_home,
+                            unloaded_hermes_home=unloaded_value,
+                            scope_fn=scope_home,
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                        )
+                        continue
+                    return Decision.OWNERSHIP_UNPROVEN.value
+
+                ok_final, scoped_final = scope_home()
+                if not ok_final:
+                    from .command_auth import Decision
+
+                    return Decision.PROFILE_MISMATCH.value
+                if (
+                    resolved
+                    and scoped_final
+                    and _norm_home_path(getattr(active_engine, "_hermes_home", ""))
+                    != _norm_home_path(scoped_final)
+                ):
+                    active_engine, resolved = engine, False
+                return _dispatch(active_engine, resolved)
+
+            from .command_auth import Decision
+
+            return Decision.OWNERSHIP_UNPROVEN.value
         except sqlite3.DatabaseError as exc:
             if getattr(exc, "_lcm_unloaded_db_missing", False):
                 return f"LCM database unavailable after plugin unload: {exc}"
@@ -636,6 +747,16 @@ def _engine_took_slot(ctx, engine, hermes_home: str) -> bool:
 
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
+    unload_groups: list = []
+    try:
+        _register_plugin(ctx, unload_groups)
+    except BaseException:
+        for group in unload_groups:
+            group.detach()
+        raise
+
+
+def _register_plugin(ctx, _unload_groups: list):
     from . import engine_registry, leaf_prep
     from .config import LCMConfig
     from .engine import LCMEngine
@@ -691,6 +812,7 @@ def register(ctx):
     manager_registry = manager_engine_registry(ctx)
     bind_engine_manager_registry(engine, manager_registry)
     unload_group = EngineUnloadGroup()
+    _unload_groups.append(unload_group)
     unload_group.register_engine(engine)
     registered_home = _normalize_home_path(hermes_home)
 
@@ -1077,14 +1199,6 @@ def register(ctx):
 
             def _store_delegate_child(active_engine, **flags):
                 # #1931: a delegated child the engine bypassed is stored under its own id; never raises.
-                if getattr(active_engine, "_unloaded_from_plugin", False):
-                    return False
-                active_group = getattr(active_engine, "_unload_group", None)
-                if active_group is not None and active_group.closing.is_set():
-                    return False
-                active_scope = getattr(active_engine, "_hook_profile_scope", None)
-                if callable(active_scope) and not active_scope()[0]:
-                    return False
                 store_child = getattr(active_engine, "_store_delegate_child_turn", None)
                 if session_id and callable(store_child):
                     outcome = {}
@@ -1179,8 +1293,18 @@ def register(ctx):
                                     or (group is not None and group.closing.is_set())
                                 )
                                 if ok_child and not unloading_child:
+                                    def _store_delegate_child_if_live(target_engine):
+                                        if getattr(target_engine, "_unloaded_from_plugin", False):
+                                            return False
+                                        target_group = getattr(target_engine, "_unload_group", None)
+                                        if target_group is not None and target_group.closing.is_set():
+                                            return False
+                                        if callable(scope_fn) and not scope_fn()[0]:
+                                            return False
+                                        return _store_delegate_child(target_engine)
+
                                     # No engine of the child's own: store its rows without binding one.
-                                    stored = use_lcm_engine(engine, _store_delegate_child, timeout=None)
+                                    stored = use_lcm_engine(engine, _store_delegate_child_if_live, timeout=None)
                                     if stored.used and stored.value:
                                         logger.debug(
                                             "LCM post_llm_call delegated child %s: rows stored without binding an engine",

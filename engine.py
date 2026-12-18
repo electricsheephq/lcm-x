@@ -1223,6 +1223,7 @@ class LCMEngine(
         self._connections_released = False
         self._unloaded_from_plugin = False
         self._db_existed_before_unload = False
+        self._db_seen_existing = False
         self._unload_group = None
         self._manager_registry = None
 
@@ -2002,7 +2003,8 @@ class LCMEngine(
                         except (OSError, RuntimeError, ValueError):
                             pass
                     self._db_existed_before_unload = (
-                        str(self._db_path) != ":memory:" and self._db_path.is_file()
+                        str(self._db_path) != ":memory:"
+                        and (self._db_seen_existing or self._db_path.is_file())
                     )
                 elif str(self._db_path) != ":memory:":
                     store = self.__dict__.get("_store")
@@ -2014,6 +2016,12 @@ class LCMEngine(
                     )
             finally:
                 self._storage_lock.release()
+        elif not self._storage_ready and str(self._db_path) != ":memory:":
+            try:
+                if self._db_seen_existing or self._db_path.is_file():
+                    self._db_existed_before_unload = True
+            except OSError:
+                pass
         for tail in list(self._pending_session_tails):
             tail_store = tail.get("store")
             db_id = getattr(tail_store, "db_identity", None) if tail_store is not None else None
@@ -2103,11 +2111,17 @@ class LCMEngine(
             unloaded_or_closing = self._is_unloaded_or_closing()
             require_existing = bool(
                 self._unloaded_from_plugin
-                and self._db_existed_before_unload
+                and (self._db_existed_before_unload or self._db_seen_existing)
                 and str(self._db_path) != ":memory:"
             )
             if require_existing and not self._db_path.is_file():
                 raise _UnloadedDatabaseMissingError(f"unable to open database file: {self._db_path}")
+            if not self._db_seen_existing and str(self._db_path) != ":memory:":
+                try:
+                    if self._db_path.is_file():
+                        self._db_seen_existing = True
+                except OSError:
+                    pass
             owner = self._storage_owner
             if owner is not None and owner.decision == "foreign" and owner.key == (
                 self._config.database_path, self._hermes_home,
@@ -2273,6 +2287,7 @@ class LCMEngine(
             self._close_storage()
             self._detach_storage()
             self._hermes_home, self._db_path = home, db_path
+            self._db_seen_existing = False
             self._storage_ready = False
             self._storage_owner = owner
             self._warn_storage_refusal(owner)
@@ -2402,6 +2417,7 @@ class LCMEngine(
                 return False
             self._hermes_home = hermes_home
             self._db_path = db_path
+            self._db_seen_existing = False
             self._reset_profile_runtime_state()
             return True
         if self._config.database_path:
@@ -2429,6 +2445,7 @@ class LCMEngine(
         self._close_storage()
         self._hermes_home = hermes_home
         self._db_path = db_path
+        self._db_seen_existing = False
         self._storage_ready = False
         self._ensure_storage()
         logger.info("LCM rebound storage for Hermes home %s", hermes_home)

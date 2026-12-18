@@ -1237,6 +1237,25 @@ def use_cold_lcm_engine(
                 return ActiveEngineUseResult(
                     ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
                 )
+            # Re-check after has_resident_lcm_engine(), which may have blocked on a registry
+            # lock while plugin unload completed or the host switched profiles.
+            if _is_unloading(selected):
+                return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
+            if callable(scope_fn):
+                ok, live_home = scope_fn()
+                if not ok:
+                    return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
+                if live_home and _normalize_home_path(live_home) != _normalize_home_path(effective_home):
+                    effective_home = live_home
+                    if has_resident_lcm_engine(registry=effective_registry, hermes_home=effective_home):
+                        return ActiveEngineUseResult(
+                            ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
+                        )
+                    if _is_unloading(selected):
+                        return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
+                    ok_after, _ = scope_fn()
+                    if not ok_after:
+                        return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
             if str(getattr(selected, "_session_id", "") or ""):
                 return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
             return ActiveEngineUseResult(
