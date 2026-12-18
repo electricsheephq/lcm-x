@@ -277,15 +277,20 @@ HERMES_HOME, the locale and the temp folder, blocks sockets in itself, sets ever
 the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
 text (of a name not in the list, only that it was refused). A call the command line refuses itself (a name not in
 its list, with the server's prefix or without) never reaches the server: the route reads it from the stream and
-hands it to the gate through a private queue, which counts it, refuses it and charges it to the room as the scripted
-loop does, before the session goes on. The route checks each session: its first message is required, and must list
-the gate's tools and server and nothing else (no skill, command, hook, extra folder or output style, no key source,
-the model, the permission mode, built-in plugins and agents only, an empty memory folder); every answer the model
+hands it to the gate through a private queue once its request is whole; the gate counts it, refuses it and charges
+it to the room as the scripted loop does, taking the queue before every listed call and at its end. A queued call the
+gate never took (it had already ended) is counted by the route from the gate's last counters, and one past the
+limit of calls or after the room was used up ends the session as in the scripted loop. The route checks each session: its first message is required, must be the first event of the stream, and may
+hold only the fields the route knows (an unknown field refuses the session): the gate's tools and server and nothing
+else (no skill, command, extra folder or output style, no key source, the model, the permission mode, built-in
+plugins and agents only, an empty memory folder); every answer the model
 saw must be one the gate gave; the command line's session folder for the working folder must hold no file; the
 result event decides the outcome, never the exit code. Every abnormal end is a route error with its private cause,
-never a reply: a stream line that cannot be read, a compaction, a refusal or the output limit as stop reason, an
-error result, an empty result, no result. A session over its limit (`--step-seconds`, 1200 by default for
-`claude-p`; the writing of the prompt included, the pause between sessions not) is interrupted, then terminated,
+never a reply: a stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a
+compaction or a compacting status, a hook, a refusal, a paused turn or the output limit as stop reason, an error
+result, an empty result, no result or more than one. A session over its limit (`--step-seconds`, 1200 by default for
+`claude-p`; the writing of the prompt included, the pause between sessions not, one spacing clock for reader,
+control and judge) is interrupted, then terminated,
 then killed; a call past the limit of calls or after the room was used up stops it. The child's environment is
 built from nothing (PATH, the home folder from `--claude-home` or the password database, the locale, its temp
 folder, the user and four privacy switches); no variable of the surrounding process named `ANTHROPIC_*` or
@@ -293,7 +298,8 @@ folder, the user and four privacy switches); no variable of the surrounding proc
 a plan; only those fields are read, and the run is bound to a hash of the two in its private state. Nothing in any
 reply, call, answer, stream or sheet is replaced. The judge `claude-p` is one call per reply, its first message
 proved as strictly (its one tool the command line's structured-output tool, no tool server), bound to the list of
-marks by a schema; its marks are written after each call. Counted besides the scripted counts: the provider's
+marks by a schema; its marks are written after each call, and its raw stream and error output are kept as
+private files. Counted besides the scripted counts: the provider's
 input (uncached and cache writes), cache reads and output, the provider's count of the first request
 (`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions started
 against sessions counted by kind (reader, control, judge; a case done again is paid twice), replies that quote the
@@ -309,16 +315,19 @@ marked). The system text of every arm also asks the model to answer the question
 it used or how it searched.
 
 **Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm; the system
-text asks it not to, and `tool_named` counts the replies that still do (in arm G, whose tools are `search` and
-`read`, the count also takes those ordinary words). What the command line adds (the account's
+text asks it not to, and `tool_named` counts the replies that still do, in any letter case. The count is not
+comparable for arm G, whose tool names (`search`, `read`) are ordinary words. What the command line adds (the account's
 address among it) reaches the model and can appear in a reply, which is kept as given. Dates reach every
 arm alike, arm 0 included, through saved-result names in the tail and the tools (`ref=20270115_080018_...`) and
 through the tools' answers (message timestamps, a summary's earliest and latest times); dates written inside a
 summary's body stay in arm 0 too. The system text names the date of T (R9.1); a real route's command line
 adds the real date too, so the model sees two dates. The tail is rebuilt from the store, not
 from the host's messages of that day. Arm G's search is a plain search in Python, not `rg`. A refused call counts
-toward the 20. A call the command line refuses itself reaches the gate through the queue, and the session waits for
-it before it reads on; a refused and a listed call in the same request can still reach the gate in the other order. Each moment's export is about a third of its store's size. The room charged for a call counts its
+toward the 20. A call the command line refuses itself reaches the gate through the queue once its request is whole; a
+request that holds such a call and a listed call fails the session ("a refused and a listed call in one request").
+The notice a refused call would have carried (the last call, or none left) rides on the next answer the gate
+serves, unless that answer carries a newer one; when no gate answer follows, the session ends at the limit of calls
+as the scripted path does. Each moment's export is about a third of its store's size. The room charged for a call counts its
 name, arguments, a notice and its answer as JSON; a route's own framing of the exchange is not counted. A killed
 case is asked again from the start and its first requests are not counted, so the cost of an interrupted run is
 understated by the repeated cases; a kill during judging repeats the pending judge calls. G's export holds no

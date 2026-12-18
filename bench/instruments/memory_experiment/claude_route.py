@@ -7,7 +7,8 @@ whose name starts with ANTHROPIC_ or CLAUDE_. Its working folder is a new folder
 folder (R9.2). The session's first message is required and must list the gate's tools and server and nothing else
 (R3, R10.4); every abnormal end is a failure with its cause, never a reply (R10.5); the result event decides, never
 the exit code (R9.6). Calls the command line refuses itself go to the gate through a private queue, so that they are
-counted and charged to the room as the gate in this process does (R10.6). Nothing is replaced in any text (R10): the
+counted and charged to the room as the gate in this process does (R10.6); a request that mixes such a call with a
+listed one is a failure of its own, so that the two channels never need an order. Nothing is replaced in any text (R10): the
 login check is read only for the kind of login, the organisation's id and the plan; no address is read."""
 
 import json
@@ -36,9 +37,11 @@ SWITCHES = {"DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}
 LOCALE = "en_US.UTF-8"
 STOP_GRACE = (10.0, 5.0)  # after an interrupt, after a termination; then the child's group is killed
-QUEUE_WAIT = 5.0  # how long the route waits for the gate to take a call the command line refused itself
 PERSISTED = "<persisted-output>"  # the command line's preview in place of a long tool answer (R9.5)
-BAD_STOPS = ("refusal", "max_tokens", "model_context_window_exceeded")  # stop reasons that are no answer (R10.5)
+BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
+             "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
+MIXED = "a refused and a listed call in one request"
+KNOWN_EVENTS = ("system", "assistant", "user", "result", "stream_event", "rate_limit_event")
 BUILTIN_AGENTS = {"claude", "Explore", "general-purpose", "Plan", "statusline-setup"}  # 2.1.348; no tool reaches them
 LOGIN_KEYS = ("loggedIn", "authMethod", "orgId", "subscriptionType")  # all that is read of the login check (R10.1)
 JUDGE_SYSTEM = ("You mark one reply to a question against the expected answer and, where given, the stale answer it "
@@ -103,6 +106,7 @@ class Account:
     def __init__(self, claude, kind, version, identity, home, temp):
         self.claude, self.kind, self.version, self.identity = claude, kind, version, identity
         self.home, self.temp = str(home), str(temp)
+        self.ended_at = None  # when the last session of any route under this login ended (the spacing's clock)
 
     def __repr__(self):
         return f"Account(kind={self.kind!r})"
@@ -119,15 +123,12 @@ class Account:
                                     text=True, timeout=60)
             version = subprocess.run([claude, "--version"], env=env, cwd=tmp, capture_output=True, text=True,
                                      timeout=60).stdout.strip()
+            found = login_fields(status.stdout)
+            status = None  # the raw output is dropped at once, the four keys kept
         except (OSError, subprocess.SubprocessError):
             raise RehearsalError("the command line's login check failed") from None
         finally:
             _remove_empty(tmp)
-        try:  # every other field is dropped as it is parsed
-            found = json.loads(status.stdout, object_pairs_hook=lambda pairs: {k: v for k, v in pairs
-                                                                               if k in LOGIN_KEYS})
-        except ValueError:
-            found = None
         if not isinstance(found, dict) or found.get("loggedIn") is not True or found.get("authMethod") != "claude.ai":
             raise RehearsalError("the command line is not signed in with a subscription login")
         org, plan = found.get("orgId"), found.get("subscriptionType")
@@ -135,6 +136,15 @@ class Account:
             raise RehearsalError("the login check names no organisation or no plan")
         identity = sha256(f"memory-experiment login\0{org}\0{plan}".encode()).hexdigest()
         return cls(claude, "claude.ai", version, identity, home, temp)
+
+
+def login_fields(text):
+    """The login check's four keys; every other field is dropped as it is parsed (R10.1)."""
+    try:
+        found = json.loads(text, object_pairs_hook=lambda pairs: {k: v for k, v in pairs if k in LOGIN_KEYS})
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
 
 
 def session_folder(cwd, home):
@@ -157,49 +167,66 @@ def _content_text(content):
     return ""
 
 
+def read_event(line):
+    """One line of the stream as an event, or None when it is not a JSON object."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
 class Child:
     """One ``claude -p`` process. It is started and recorded before anything is written to it; its input is written
-    by a thread, so that a child that does not read is still stopped at its limit. Its stream is read as it comes
-    (a line that is not JSON is counted, R10.5); it is stopped by interrupt, termination and kill (R6.4)."""
+    by a thread, so that a child that does not read is still stopped at its limit. Its stream is read as bytes as it
+    comes: a line that is not UTF-8 or not JSON is counted, and a crash of the reading thread is recorded (R10.5). It
+    is stopped by interrupt, termination and kill (R6.4)."""
 
     def __init__(self, command, env, cwd):
         self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
-        self.events, self.errors, self.bad_lines, self.stopping = [], [], 0, threading.Event()
+                                     stderr=subprocess.PIPE, start_new_session=True)
+        self.events, self.errors, self.stopping = [], [], threading.Event()
+        self.bad_lines = self.bad_bytes = 0
         self.failed = None  # the route's own handler failed on an event (its type name)
+        self.crashed = None  # the thread that reads the stream failed (its type name)
 
     def start(self, stdin_text, on_event):
         def write():
             try:
-                self.proc.stdin.write(stdin_text)
+                self.proc.stdin.write(stdin_text.encode("utf-8"))
                 self.proc.stdin.close()
             except (BrokenPipeError, OSError, ValueError):
                 pass
 
         def read():
-            for line in self.proc.stdout:
-                if not line.strip():
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    self.bad_lines += 1
-                    continue
-                if not isinstance(event, dict):
-                    self.bad_lines += 1
-                    continue
-                self.events.append(event)
-                try:
-                    on_event(event, self)
-                except Exception as error:  # noqa: BLE001 - a broken handler stops the session, never the reader
-                    self.failed = self.failed or type(error).__name__
-                    self.stop()
+            try:
+                for raw in self.proc.stdout:
+                    if not raw.strip():
+                        continue
+                    try:
+                        line = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        self.bad_bytes += 1
+                        continue
+                    event = read_event(line)
+                    if event is None:
+                        self.bad_lines += 1
+                        continue
+                    self.events.append(event)
+                    try:
+                        on_event(event, self)
+                    except Exception as error:  # noqa: BLE001 - a broken handler stops the session
+                        self.failed = self.failed or type(error).__name__
+                        self.stop()
+            except BaseException as error:  # noqa: BLE001 - the session is a failure, never a reply
+                self.crashed = type(error).__name__
+                self.stop()
 
         def drain():
             size = 0
             for line in self.proc.stderr:
                 if size < 64_000:
-                    self.errors.append(line)
+                    self.errors.append(line.decode("utf-8", "replace"))
                     size += len(line)
 
         self.threads = [threading.Thread(target=f, daemon=True) for f in (read, drain, write)]
@@ -258,51 +285,148 @@ def mapped_usage(result, first):
     return found
 
 
+def _names(value):
+    """Agents or plugins in either shape the command line may send: names, or objects that carry a name."""
+    if not isinstance(value, list):
+        return None
+    found = []
+    for item in value:
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("name"), str):
+            found.append(item["name"])
+        else:
+            return None
+    return found
+
+
+def _builtin_plugin(item):
+    if isinstance(item, str):
+        return item.endswith("@builtin")
+    return isinstance(item, dict) and item.get("path", "builtin") == "builtin" and \
+        str(item.get("source", "")).endswith("@builtin") and set(item) <= {"name", "path", "source"}
+
+
+def _empty_memory(value):
+    """The memory folder the command line names holds no file (that folder only, never its parent)."""
+    return isinstance(value, dict) and set(value) <= {"auto"} and all(
+        isinstance(path, str) and not count_files(Path(path)) for path in value.values())
+
+
+def _text(value):
+    return isinstance(value, str)
+
+
+def _flag(value):
+    return isinstance(value, bool)
+
+
+# R10.4: every field of the first message the route knows, with what it must hold. A field not listed refuses the
+# session; the first seven must be there. ``tools`` and ``mcp_servers`` are checked against the session's own.
+INIT_FIELDS = {
+    "type": lambda v: v == "system", "subtype": lambda v: v == "init", "tools": None, "mcp_servers": None,
+    "model": lambda v: v == MODEL, "permissionMode": lambda v: v == "dontAsk", "apiKeySource": lambda v: v == "none",
+    "skills": lambda v: v == [], "slash_commands": lambda v: v == [], "additional_directories": lambda v: v == [],
+    "agents": lambda v: _names(v) is not None and set(_names(v)) <= BUILTIN_AGENTS,
+    "plugins": lambda v: isinstance(v, list) and all(_builtin_plugin(item) for item in v),
+    "memory_paths": _empty_memory, "output_style": lambda v: v == "default",
+    "analytics_disabled": lambda v: v is True, "product_feedback_disabled": lambda v: v is True,
+    "sandbox_enabled": _flag, "served_by_anthropic": _flag, "per_turn_effort_active": _flag,
+    "ultrathink_available": _flag, "ultrathink_typed_raises": _flag,
+    "capabilities": lambda v: isinstance(v, list) and all(isinstance(item, str) for item in v),
+    "claude_code_version": _text, "cwd": _text, "original_cwd": _text, "session_id": _text, "uuid": _text,
+    "written_at": _text, "messaging_socket_path": _text, "fast_mode_state": _text,
+    "fast_mode_disabled_reason": _text, "view_mode": _text,
+}
+REQUIRED = ("type", "subtype", "tools", "mcp_servers", "model", "permissionMode", "apiKeySource")
+
+
+def _field(name):
+    return name if re.fullmatch(r"[A-Za-z0-9_]{1,64}", str(name)) else "a field with an unusual name"
+
+
 def proof(init, *, tools, servers):
-    """R3, R10.4: the first message lists exactly ``tools`` and ``servers`` (name, status) and nothing a session could
-    use besides: no skill, command, hook, extra folder or output style; built-in plugins and agents only (no tool
-    reaches an agent); no key source; the model and the permission mode as set; an empty memory folder. Returns the
-    cause, or None."""
+    """R3, R10.4: the first message holds only fields the route knows, each as it must be: exactly ``tools`` and
+    ``servers`` (name, status), and nothing a session could use besides (no skill, command, extra folder or output
+    style; built-in plugins and agents only, no tool reaches an agent; no key source; the model and the permission
+    mode as set; an empty memory folder). Returns the cause, naming fields and never their values, or None."""
     if not isinstance(init, dict):
         return "the session gave no first message"
-    listed = [(s.get("name"), s.get("status")) if isinstance(s, dict) else s for s in init.get("mcp_servers") or []]
-    plugins = init.get("plugins") or []
-    memory = init.get("memory_paths") or {}
-    problems = {
-        "tools": sorted(init.get("tools") or []) != sorted(tools),
-        "tool servers": listed != servers,
-        "skills": bool(init.get("skills")), "commands": bool(init.get("slash_commands")),
-        "hooks": any(value for key, value in init.items() if "hook" in key.lower()),
-        "agents": not isinstance(init.get("agents", []), list) or not set(init.get("agents") or []) <= BUILTIN_AGENTS,
-        "plugins": not isinstance(plugins, list) or any(
-            not isinstance(p, dict) or p.get("path") != "builtin" or not str(p.get("source", "")).endswith("@builtin")
-            for p in plugins),
-        "folders": bool(init.get("additional_directories")),
-        "output style": init.get("output_style", "default") != "default",
-        "memory": not isinstance(memory, dict) or set(memory) - {"auto"} or any(
-            count_files(Path(str(path))) for path in memory.values()),
-        "key source": init.get("apiKeySource") != "none",
-        "model": init.get("model") != MODEL,
-        "permission mode": init.get("permissionMode") != "dontAsk",
-    }
-    found = [name for name, bad in problems.items() if bad]
-    return f"the first message lists more than it may ({', '.join(found)})" if found else None
+    unknown = sorted(_field(key) for key in init if key not in INIT_FIELDS)
+    if unknown:
+        return f"the first message has fields the route does not know ({', '.join(unknown)})"
+    missing = [key for key in REQUIRED if key not in init]
+    if missing:
+        return f"the first message lacks fields ({', '.join(missing)})"
+    listed = init["mcp_servers"]
+    listed = [(item.get("name"), item.get("status")) if isinstance(item, dict) else item
+              for item in listed] if isinstance(listed, list) else None
+    bad = [key for key, check in INIT_FIELDS.items() if key in init and check is not None and not check(init[key])]
+    if not (isinstance(init["tools"], list) and sorted(map(str, init["tools"])) == sorted(tools)):
+        bad.append("tools")
+    if listed != servers:
+        bad.append("mcp_servers")
+    return f"the first message holds what it may not ({', '.join(sorted(bad))})" if bad else None
 
 
-def abnormal(child, result):
+def kind_of(event):
+    """An event's kind for a cause: its type and subtype when they are plain words, never other values."""
+    kind = event.get("type") if event.get("type") in KNOWN_EVENTS else "an unknown"
+    sub = event.get("subtype")
+    return f"{kind}/{sub}" if isinstance(sub, str) and re.fullmatch(r"[a-z_]{1,40}", sub) else kind
+
+
+def first_message(state, event, child, *, tools, servers):
+    """R10.4: the first event of the stream must be the first message, and the only one. True when ``event`` is
+    handled here (the first message, or anything that refuses the session)."""
+    state["seen"] += 1
+    is_init = event.get("type") == "system" and event.get("subtype") == "init"
+    if state["seen"] == 1:
+        state["proof"] = proof(event, tools=tools, servers=servers) if is_init else \
+            f"an event came before the first message ({kind_of(event)})"
+    elif is_init:
+        state["proof"] = state["proof"] or "the stream gave a second first message"
+    if state["proof"]:
+        child.stop()
+        return True
+    return is_init
+
+
+def _compacting(event):
+    return event.get("type") == "system" and any(
+        "compact" in str(event.get(key, "")).lower() for key in ("subtype", "status"))
+
+
+def _hook(event):
+    return any("hook" in str(event.get(key, "")).lower() for key in ("type", "subtype"))
+
+
+def abnormal(child):
     """R10.5: every end that is not a clean answer, with its cause; None for a clean one."""
     events = child.events
-    if getattr(child, "failed", None):
+    if child.crashed:
+        return f"the thread that reads the stream failed ({child.crashed})"
+    if child.failed:
         return f"the route failed on an event of the stream ({child.failed})"
+    if child.bad_bytes:
+        return f"{child.bad_bytes} lines of the stream are not UTF-8"
     if child.bad_lines:
         return f"{child.bad_lines} lines of the stream could not be read"
-    if any(e.get("type") == "system" and "compact" in str(e.get("subtype", "")).lower() for e in events):
+    if any(_compacting(e) for e in events):
         return "the command line compacted the session"
-    stops = [str(((e.get("message") or {}).get("stop_reason"))) for e in events if e.get("type") == "assistant"]
-    if result is None:
+    if any(_hook(e) for e in events):
+        return "a hook ran in the session"
+    results = [e for e in events if e.get("type") == "result"]
+    if not results:
         return "the session gave no result"
-    if result.get("stop_reason") in BAD_STOPS or any(stop in BAD_STOPS for stop in stops):
-        return f"the session stopped with {result.get('stop_reason') or 'a refusal or the output limit'}"
+    if len(results) > 1:
+        return f"the session gave {len(results)} results"
+    result = results[0]
+    stops = [result.get("stop_reason")] + [(e.get("message") or {}).get("stop_reason") for e in events
+                                           if e.get("type") == "assistant"]
+    bad = next((stop for stop in stops if stop in BAD_STOPS), None)
+    if bad:
+        return f"the session stopped with {BAD_STOPS[bad]}"
     if result.get("subtype") != "success" or result.get("is_error"):
         return f"the session ended with {result.get('subtype')}"
     return None
@@ -310,18 +434,20 @@ def abnormal(child, result):
 
 class _Claude:
     """What the reader and the judge share: the command line, the account, the folders it uses, the spacing between
-    sessions (outside every limit) and the session now running."""
+    sessions (outside every limit; one clock, the account's, for reader, control and judge) and the session now
+    running."""
 
     def __init__(self, account, *, spacing=0.0, python=None):
         self.account, self.claude, self.spacing = account, account.claude, float(spacing)
         self.home, self.temp = account.home, account.temp
         self.python = python or sys.executable
-        self.current, self.ended_at, self.last = None, None, None
+        self.current, self.last = None, None
 
     def pause(self):
-        """The spacing between two sessions; called before a session's clock starts."""
-        if self.ended_at is not None:
-            left = self.ended_at + self.spacing - time.monotonic()
+        """The spacing since the last session of any kind; called before a session's clock starts."""
+        ended_at = getattr(self.account, "ended_at", None)
+        if ended_at is not None:
+            left = ended_at + self.spacing - time.monotonic()
             if left > 0:
                 time.sleep(left)
 
@@ -356,14 +482,14 @@ class _Claude:
             kept = count_files(folder)
             init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
             auto = (init.get("memory_paths") or {}).get("auto") if isinstance(init.get("memory_paths"), dict) else None
-            if isinstance(auto, str) and auto and Path(auto).parent != folder:
-                kept += count_files(Path(auto).parent)
+            if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder):
+                kept += count_files(Path(auto))  # the memory folder only, never its parent
             if raw_path is not None:  # private, as the command line gave it (nothing is replaced, R10)
                 private_write(raw_path, "\n".join(json.dumps(e, ensure_ascii=False) for e in child.events) + "\n")
                 private_write(str(raw_path) + ".stderr", "".join(child.errors))
             return child, ended, kept, Path(cwd).name
         finally:
-            self.current, self.ended_at = None, time.monotonic()
+            self.current, self.account.ended_at = None, time.monotonic()
             _remove_empty(cwd)
             _remove_empty(tmp)
 
@@ -396,8 +522,9 @@ class ClaudeReader(_Claude, SessionRoute):
         private_write(queue, "")
         private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
                                              "definitions": tools, "log": str(log_path), "queue": str(queue)}))
-        state = {"proof": "the session gave no first message", "stop": None, "uses": {}, "results": [],
-                 "requests": [], "first": None, "read": 0, "gate": [], "queued": 0, "lost": False, "names": names}
+        state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
+                 "requests": [], "first": None, "read": 0, "gate": [], "queued": 0, "mixed": False,
+                 "request": None, "names": names}
 
         def gate_entries():
             if log_path.exists():  # whole lines only: the gate may be writing one
@@ -412,49 +539,54 @@ class ClaudeReader(_Claude, SessionRoute):
                     state["stop"] = entry["stop"]
             return state["gate"]
 
-        def refused_by_the_command_line(name, arguments):
-            """R10.6: the gate takes the call (it refuses it, counts it, charges it to the room) before the session
-            goes on; the route waits for it."""
-            state["queued"] += 1
+        def request_done():
+            """R10.6 and the coordinator's rule 1: a request is whole once another event follows its last block. Its
+            calls the command line refused go to the gate's queue (no wait: the gate takes them before the next
+            listed call, and at its end); a request that also made a listed call fails the session."""
+            request, state["request"] = state["request"], None
+            if request is None or state["mixed"] or not request["refused"]:
+                return
             with open(queue, "a", encoding="utf-8") as stream:
-                bare = name[len(PREFIX):] if isinstance(name, str) and name.startswith(PREFIX) else name
-                stream.write(json.dumps({"n": state["queued"], "name": bare, "arguments": arguments}) + "\n")
-            until = time.monotonic() + QUEUE_WAIT
-            while time.monotonic() < until:
-                if any(entry.get("queued") == state["queued"] for entry in gate_entries()):
-                    return
-                time.sleep(0.02)
-            state["lost"] = True
+                for name, arguments in request["refused"]:
+                    state["queued"] += 1
+                    bare = name[len(PREFIX):] if isinstance(name, str) and name.startswith(PREFIX) else name
+                    stream.write(json.dumps({"n": state["queued"], "name": bare, "arguments": arguments}) + "\n")
 
         def on_event(event, child):
+            if first_message(state, event, child, tools=names, servers=[(SERVER, "connected")]):
+                return
             kind = event.get("type")
-            if kind == "system" and event.get("subtype") == "init":
-                state["init"] = True
-                state["proof"] = proof(event, tools=names, servers=[(SERVER, "connected")])
-                if state["proof"]:
-                    child.stop()
-            elif kind == "assistant":
-                message = event.get("message") or {}
+            message = (event.get("message") or {}) if kind == "assistant" else {}
+            if state["request"] is not None and message.get("id") != state["request"]["id"]:
+                request_done()
+            if kind == "assistant":
                 if message.get("id") not in state["requests"]:
                     state["requests"].append(message.get("id"))
                     if state["first"] is None:
                         state["first"] = message.get("usage") or {}
                 for block in message.get("content") or []:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        name, arguments = block.get("name"), block.get("input")
-                        if block.get("id") in state["uses"]:  # the same call again in the stream: counted once
-                            continue
-                        state["uses"][block.get("id")] = (name, arguments)
-                        if name not in names and not (state["stop"] or child.stopping.is_set()):
-                            # the command line refuses it itself; the gate never sees it unless it is queued
-                            refused_by_the_command_line(name, arguments if isinstance(arguments, dict) else {})
+                    if not (isinstance(block, dict) and block.get("type") == "tool_use"):
+                        continue
+                    name, arguments = block.get("name"), block.get("input")
+                    if block.get("id") in state["uses"]:  # the same call again in the stream: counted once
+                        continue
+                    state["uses"][block.get("id")] = (name, arguments)
+                    if state["request"] is None:
+                        state["request"] = {"id": message.get("id"), "refused": [], "listed": 0}
+                    if name in names:
+                        state["request"]["listed"] += 1
+                    else:  # the command line refuses it itself; the gate sees it only through the queue
+                        state["request"]["refused"].append((name, arguments if isinstance(arguments, dict) else {}))
+                    if state["request"]["listed"] and state["request"]["refused"]:
+                        state["mixed"] = True
+                        child.stop()
             elif kind == "user":
                 for block in (event.get("message") or {}).get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
                         state["results"].append((block.get("tool_use_id"), _content_text(block.get("content")),
                                                   bool(block.get("is_error"))))
             gate_entries()
-            if state["stop"] or state["lost"]:
+            if state["stop"]:
                 child.stop()
 
         command = self.flags(self.server_config(str(spec_path), spec["home"]), prompt.system)
@@ -465,7 +597,9 @@ class ClaudeReader(_Claude, SessionRoute):
         finally:
             _remove_file(spec_path)
             _remove_file(queue)
+        request_done()
         gate_entries()
+        extra = self.untaken(state)
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         outcome, reply, cause = self.outcome(state, child, result, ended, kept, time.monotonic() - started, seconds)
@@ -488,21 +622,45 @@ class ClaudeReader(_Claude, SessionRoute):
             exchange.append(entry)
         usage["folder_quoted"] = int(isinstance(reply, str) and folder in reply)  # R10.2: counted, never replaced
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
-        gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
+        gate = {key: last.get(key, 0) + extra.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes",
+                                                                      "tool_seconds")}
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
         return SessionResult(outcome, reply, exchange, log, usage, gate, len(state["requests"]),
                              size * max(1, len(state["requests"])), cause)
 
+    @staticmethod
+    def untaken(state):
+        """Calls the route queued that the gate never took (it had already ended): charged here as ``Gate.turn``
+        would, from the gate's last counters. Each is a call and a refusal; one past the limit of calls, or after the
+        room was used up, ends the session as the scripted path does. Their answer's size and room are not charged
+        (no later call reads them). Returns the counts to add."""
+        taken = {entry.get("queued") for entry in state["gate"] if "queued" in entry}
+        left = [n for n in range(1, state["queued"] + 1) if n not in taken]
+        last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
+        full = next((e["full"] for e in reversed(state["gate"]) if "full" in e), False)
+        calls, extra = last.get("tool_calls", 0), {"tool_calls": 0, "refused": 0}
+        for _ in left:
+            if state["stop"]:
+                break
+            if calls >= LIMIT or full:
+                state["stop"] = "call limit" if calls >= LIMIT else "room used up"
+                break
+            calls += 1
+            extra["tool_calls"] += 1
+            extra["refused"] += 1
+        state["untaken"] = len(left)
+        return extra
+
     def outcome(self, state, child, result, ended, kept, took, seconds):
         """The result event decides (R9.6) once every check holds. Returns (outcome, reply, private cause)."""
-        if child.failed:
-            return "route error", None, f"the route failed on an event of the stream ({child.failed})"
-        if state["proof"] and state.get("init"):
+        if child.crashed or child.failed:
+            return "route error", None, abnormal(child)
+        if state["proof"] and state["seen"]:
             return "route error", None, state["proof"]
+        if state["mixed"]:
+            return "route error", None, MIXED
         if kept:
             return "route error", None, f"the command line kept {kept} files for the session"
-        if state["lost"]:
-            return "route error", None, "the gate did not take a call the command line refused"
         if any(text.startswith(PERSISTED) for _, text, _ in state["results"]):
             return "route error", None, "a tool answer was replaced by the command line's preview"
         if any(entry.get("stop") == "gate error" for entry in state["gate"]):
@@ -518,7 +676,7 @@ class ClaudeReader(_Claude, SessionRoute):
                 if state["uses"].get(use_id, ("",))[0] in state["names"]]
         if sorted(served) != sorted(seen):
             return "route error", None, "the tool answers the model saw are not the ones the gate gave"
-        cause = abnormal(child, result)
+        cause = abnormal(child)
         if cause:
             return "route error", None, cause
         reply = result.get("result")
@@ -537,9 +695,11 @@ def judge_text(item):
 class ClaudeJudge(_Claude, Judge):
     """The judge route ``claude-p`` (R7): one call for each reply, no tool server, its one tool the command line's
     structured-output tool, the answer bound to the list of marks by a schema. Its first message is proved as the
-    reader's is. ``last`` holds the usage and time of the latest call."""
+    reader's is. ``last`` holds the usage and time of the latest call; ``private``, when the chain sets it, is the
+    folder where each call's raw stream and error output are kept (mode 600)."""
     name = "claude-p"
     session_judge = True
+    private = None
 
     def flags(self, schema):
         return [*self.base_flags(), "--max-turns", "3", "--system-prompt", JUDGE_SYSTEM, "--json-schema", schema]
@@ -552,26 +712,26 @@ class ClaudeJudge(_Claude, Judge):
     def mark(self, item, seconds=600.0):
         schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
                              "required": ["mark"], "additionalProperties": False})
-        state = {"proof": "the judge gave no first message", "first": None}
+        state = {"proof": "the judge gave no first message", "seen": 0, "first": None}
 
         def on_event(event, child):
-            if event.get("type") == "system" and event.get("subtype") == "init":
-                state["proof"] = proof(event, tools=["StructuredOutput"], servers=[])
-                if state["proof"]:
-                    child.stop()
-            elif event.get("type") == "assistant" and state["first"] is None:
+            if first_message(state, event, child, tools=["StructuredOutput"], servers=[]):
+                return
+            if event.get("type") == "assistant" and state["first"] is None:
                 state["first"] = (event.get("message") or {}).get("usage") or {}
 
         self.pause()
         started = time.monotonic()
-        child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event)
+        raw = Path(self.private) / f"judge-stream-{secrets.token_hex(6)}.jsonl" if self.private else None
+        child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw)
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}
         answer = (result or {}).get("structured_output")
         given = answer.get("mark") if isinstance(answer, dict) else None
-        cause = state["proof"] or ("the command line kept files for the call" if kept else None) or \
-            ("the call was over its time limit" if not ended else None) or abnormal(child, result) or \
+        cause = (abnormal(child) if child.crashed or child.failed else None) or state["proof"] or \
+            ("the command line kept files for the call" if kept else None) or \
+            ("the call was over its time limit" if not ended else None) or abnormal(child) or \
             (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark")
         if cause:
             raise RouteError(cause, usage)

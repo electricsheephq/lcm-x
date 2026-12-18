@@ -89,9 +89,12 @@ class Server:
                 text = reader.NO_CALL if stop == "call limit" else reader.ROOM_UP
                 self.log({"stop": stop, "listed": listed, "sha256": digest(text), **mark, **gate.counters()})
                 return text, False
-            text = entry["result"] + (f"\n\n{entry['notice']}" if "notice" in entry else "")
+            # A refused call's answer reaches no one, nor its notice: the next answer served is the 20th call's,
+            # which carries the newer notice (no call left) itself.
+            notice = entry.get("notice")
+            text = entry["result"] + (f"\n\n{notice}" if notice else "")
             self.log({**gate.log[-1], "listed": listed,
-                      "elided": entry["name"] == reader.OMITTED, "notice": entry.get("notice"),
+                      "elided": entry["name"] == reader.OMITTED, "notice": notice,
                       "sha256": digest(text), "full": gate.full, "used": gate.used, **mark,
                       "wall": round(time.monotonic() - started, 3), **gate.counters()})
             return text, bool(entry["refused"])
@@ -181,6 +184,7 @@ def main(argv=None):
             if reply is not None:
                 out.write(json.dumps(reply) + "\n")
                 out.flush()
+        server.take()  # the command line has closed the channel: what the route queued is taken before the end
     return 0
 
 

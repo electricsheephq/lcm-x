@@ -132,8 +132,9 @@ def render(record, person=None):
                   "|---|---|---|---|---|---|---|---|"]
         for arm in ARMS:
             runs = [case["arms"][arm] for case in record["cases"] if "sessions" in case["arms"].get(arm, {})]
+            judged = [case["arms"][arm] for case in record["cases"] if arm in case["arms"]]  # any reader
             ours, theirs = (sum(run.get(key, 0) for run in runs) for key in ("prompt_tokens", "provider_prompt_tokens"))
-            judge = ", ".join(str(sum(run.get(f"judge_{key}", 0) for run in runs))
+            judge = ", ".join(str(sum(run.get(f"judge_{key}", 0) for run in judged))
                               for key in ("input_tokens", "cached_tokens", "output_tokens"))
             lines.append(f"| {arm} | {ours} | {theirs} | {theirs / ours:.2f} | " if ours else f"| {arm} | 0 | {theirs} | - | ")
             lines[-1] += (f"{sum(run.get('usage_unknown', 0) for run in runs)} | "

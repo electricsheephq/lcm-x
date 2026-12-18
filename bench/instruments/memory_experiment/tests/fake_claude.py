@@ -53,7 +53,10 @@ class Server:
         return json.loads(self.proc.stdout.readline())
 
     def close(self):
-        self.proc.stdin.close()
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
         self.proc.wait(10)
 
 
@@ -67,6 +70,14 @@ def fill(value, words):
     if isinstance(value, list):
         return [fill(v, words) for v in value]
     return value
+
+
+def answer_of(server, tools, name, arguments):
+    if name in tools:  # the command line refuses any other name itself, prefix or not
+        answer = server.ask("tools/call", {"name": name.split("__", 2)[2], "arguments": arguments})
+        return (answer.get("result", {}).get("content", [{"type": "text", "text": "error"}]),
+                answer.get("result", {}).get("isError", False))
+    return [{"type": "text", "text": f"<tool_use_error>No such tool available: {name}"}], True
 
 
 def session(args, text):
@@ -86,10 +97,14 @@ def session(args, text):
             "apiKeySource": "none", "permissionMode": option(args, "--permission-mode"), "skills": [],
             "slash_commands": [], "plugins": [{"name": "p", "path": "builtin", "source": "p@builtin"}],
             "memory_paths": {"auto": "/nonexistent/fake/memory/"}}
+    for event in rule.get("before", []):  # events before the first message
+        emit(event)
     if rule.get("init", {}) is None:  # a session that gives no first message
         init = None
     else:
         init.update(rule.get("init", {}))
+        for key in rule.get("drop", []):
+            init.pop(key, None)
         emit(init)
     stopped = {"by": None}
 
@@ -113,6 +128,29 @@ def session(args, text):
             continue
         if "event" in step:
             emit(step["event"])
+            continue
+        if "bytes" in step:  # bytes that are not UTF-8
+            sys.stdout.flush()
+            sys.stdout.buffer.write(bytes.fromhex(step["bytes"]) + b"\n")
+            sys.stdout.buffer.flush()
+            continue
+        if step.get("kill_server") and server:  # the gate ends before the route's queue reaches it
+            server.proc.kill()
+            server.proc.wait()
+            continue
+        if "calls" in step:  # one request with several calls: one event per block, then the answers
+            message = {"id": f"msg{turn}", "usage": usage(turn), "content": []}
+            uses = []
+            for i, call in enumerate(step["calls"]):
+                use = f"use{turn}-{i}"
+                uses.append((use, call))
+                emit({"type": "assistant", "message": {**message, "content": [
+                    {"type": "tool_use", "id": use, "name": call["call"], "input": call.get("arguments", {})}]}})
+            for use, call in uses:
+                content, error = answer_of(server, tools, call["call"], call.get("arguments", {}))
+                emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
+                                                               "content": content, "is_error": error}]}})
+            time.sleep(PLAN.get("round_trip", 0.3))
             continue
         if "sleep" in step:
             end = time.monotonic() + step["sleep"]

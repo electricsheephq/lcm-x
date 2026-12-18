@@ -431,6 +431,63 @@ def test_a_listed_name_without_the_prefix_is_refused_by_the_command_line_and_by_
     assert len(taken) == 1 and taken[0]["listed"] is False and taken[0]["tool"] is None
 
 
+@pytest.mark.parametrize("order", ["refused_first", "listed_first"])
+def test_a_refused_and_a_listed_call_in_one_request_fail_the_session(built, tmp_path, places, order):
+    calls = [{"call": "Bash", "arguments": {"command": "ls"}},
+             {"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}]
+    rules = [{"steps": [{"calls": calls if order == "refused_first" else calls[::-1]}, {"reply": "row 1"}]}]
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert (outcome, reply) == ("route error", None) and log[-1]["cause"] == claude_route.MIXED
+    assert counts["sessions"] == 1 and counts["requests"] >= 1  # counted, out of the pair
+
+
+def scripted_counts(built, calls, **gate):
+    from hermes_lcm.mcp_reader import StoreReader
+
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    with moment:
+        store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+        return reader.ask(Calls(calls), shown_for(moment, "A", tools), reader.Gate("A", moment, store, [], **gate))
+
+
+def test_a_request_of_refused_calls_only_keeps_parity(built, tmp_path, places):
+    calls = [("lcm_grep", {"query": "beans"}), ("Bash", {"command": "ls"}), ("search", {"query": "x"}),
+             ("lcm_grep", {"query": "row"})]
+    scripted = scripted_counts(built, calls)
+    steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
+             {"calls": [{"call": "Bash", "arguments": {"command": "ls"}},
+                        {"call": "mcp__store__search", "arguments": {"query": "x"}}]},
+             {"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}, {"reply": "done"}]
+    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    keys = ("tool_calls", "refused", "tool_bytes")
+    assert outcome == scripted[0] == "reply", log[-1]
+    assert {k: counts[k] for k in keys} == {k: scripted[3][k] for k in keys}
+
+
+@pytest.mark.parametrize("listed", [2, 20])
+def test_a_refused_call_the_ended_gate_never_took_ends_as_the_scripted_path(built, tmp_path, places, listed):
+    calls = [("lcm_grep", {"query": "beans"})] * listed + [("Bash", {"command": "ls"})]
+    scripted = scripted_counts(built, calls)
+    steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}] * listed + [
+        {"kill_server": True}, {"call": "Bash", "arguments": {"command": "ls"}}, {"reply": "done"}]
+    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    assert outcome == scripted[0] == ("reply" if listed == 2 else "call limit"), log[-1]
+    assert (counts["tool_calls"], counts["refused"]) == (scripted[3]["tool_calls"], scripted[3]["refused"])
+
+
+def test_after_a_refused_nineteenth_call_the_next_answer_says_no_call_is_left(built, tmp_path, places):
+    calls = [("lcm_grep", {"query": "beans"})] * 18 + [("Bash", {"command": "ls"}), ("lcm_grep", {"query": "row"})]
+    scripted = scripted_counts(built, calls)
+    steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}] * 18 + [
+        {"call": "Bash", "arguments": {"command": "ls"}},
+        {"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}, {"reply": "done"}]
+    (outcome, _, exchange, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    assert outcome == scripted[0] == "reply", log[-1]
+    assert exchange[-1]["result"].endswith(reader.NO_CALL) and scripted[2][-1]["notice"] == reader.NO_CALL
+    assert (counts["tool_calls"], counts["refused"]) == (20, 1) == (scripted[3]["tool_calls"], scripted[3]["refused"])
+
+
 @pytest.mark.parametrize("ending", ["room used up", "call limit"])
 def test_refused_calls_count_and_end_the_same_in_both_paths(built, tmp_path, places, ending):
     moment = prompt.Moment.from_folder(built.folder)
@@ -479,10 +536,71 @@ def test_refused_calls_count_and_end_the_same_in_both_paths(built, tmp_path, pla
     {"steps": [{"reply": "x", "result": {"subtype": "error_max_turns"}}]},
     {"steps": []},
     {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}, "preview": True}, {"reply": "x"}]},
+    {"before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "x"}]},
+    {"before": [{"type": "assistant", "message": {"id": "m0", "content": []}}], "steps": [{"reply": "x"}]},
+    {"init": {"claude_md_files": []}, "steps": [{"reply": "x"}]},
+    {"init": {"agents": [{"name": "my-agent"}]}, "steps": [{"reply": "x"}]},
+    {"init": {"plugins": ["mine@market"]}, "steps": [{"reply": "x"}]},
+    {"drop": ["apiKeySource"], "steps": [{"reply": "x"}]},
+    {"steps": [{"event": {"type": "system", "subtype": "init"}}, {"reply": "x"}]},
+    {"steps": [{"event": {"type": "system", "subtype": "hook_response"}}, {"reply": "x"}]},
+    {"steps": [{"reply": "x"}, {"bytes": "c3283a"}]},
+    {"steps": [{"reply": "x"}, {"event": {"type": "result", "subtype": "error_during_execution", "is_error": True}}]},
+    {"steps": [{"event": {"type": "result", "subtype": "error_during_execution", "is_error": True}}, {"reply": "x"}]},
+    {"steps": [{"reply": "x", "result": {"stop_reason": "pause_turn"}}]},
+    {"steps": [{"event": {"type": "system", "subtype": "status", "status": "compacting"}}, {"reply": "x"}]},
 ], ids=lambda rule: re.sub(r"\W+", "_", json.dumps(rule))[:60])
 def test_every_abnormal_session_is_a_failure_with_its_cause(built, tmp_path, places, rule):
     (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
     assert (outcome, reply) == ("route error", None) and log[-1]["cause"]
+    assert "my-agent" not in log[-1]["cause"] and "mine@market" not in log[-1]["cause"]  # fields, never values
+
+
+def test_the_causes_name_what_happened(built, tmp_path, places):
+    cases = {"refusal": {"steps": [{"reply": "x", "message": {"stop_reason": "refusal"}}]},
+             "claude_md_files": {"init": {"claude_md_files": []}, "steps": [{"reply": "x"}]},
+             "before the first message (system/hook_started)": {
+                 "before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "x"}]},
+             "not UTF-8": {"steps": [{"reply": "x"}, {"bytes": "ff"}]},
+             "2 results": {"steps": [{"reply": "x"}, {"reply": "y"}]}}
+    for i, (words, rule) in enumerate(cases.items()):
+        (tmp_path / str(i)).mkdir()
+        (outcome, _, _, _, log), _, _ = session_of(tmp_path / str(i), places, built, [rule])
+        assert outcome == "route error" and words in log[-1]["cause"], (words, log[-1])
+
+
+@pytest.mark.parametrize("init", [
+    {"agents": [{"name": "claude"}, {"name": "Plan", "description": "built in"}]},
+    {"agents": ["claude", "Explore"], "plugins": ["cc-plugin-privacy@builtin"]},
+    {"capabilities": ["interrupt_receipt_v1"], "claude_code_version": "9.9.9", "analytics_disabled": True},
+], ids=["agents_as_objects", "names_as_strings", "informational_fields"])
+def test_the_first_message_in_either_shape_passes(built, tmp_path, places, init):
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [{"init": init, "steps": [
+        {"reply": "row 1"}]}])
+    assert (outcome, reply) == ("reply", "row 1"), log[-1]
+
+
+def test_a_crash_of_the_reading_thread_is_a_failure(built, tmp_path, places, monkeypatch):
+    real = claude_route.read_event
+
+    def breaking(line):
+        event = real(line)
+        if event and event.get("type") == "result":
+            raise RuntimeError("generated")
+        return event
+
+    monkeypatch.setattr(claude_route, "read_event", breaking)
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [{"steps": [{"reply": "row 1"}]}])
+    assert (outcome, reply) == ("route error", None) and "reads the stream failed" in log[-1]["cause"]
+
+
+def test_a_memory_folder_is_looked_at_alone(built, tmp_path, places):
+    memory = tmp_path / "projects" / "memory"
+    memory.mkdir(parents=True)
+    (tmp_path / "projects" / "other.jsonl").write_text("generated")  # beside the memory folder, not in it
+    rule = {"init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "row 1"}]}
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
+    assert (outcome, reply) == ("reply", "row 1"), log[-1]
 
 
 def test_a_memory_folder_with_a_file_is_refused(built, tmp_path, places):
@@ -504,6 +622,13 @@ def test_a_memory_folder_with_a_file_is_refused(built, tmp_path, places):
     {"steps": [{"event": {"type": "system", "subtype": "compact_boundary"}}, {"reply": "right"}]},
     {"steps": []},
     {"steps": [{"reply": ""}]},
+    {"before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "right"}]},
+    {"init": {"betas": []}, "steps": [{"reply": "right"}]},
+    {"steps": [{"reply": "right"}, {"bytes": "c3283a"}]},
+    {"steps": [{"event": {"type": "result", "subtype": "error_during_execution", "is_error": True}},
+               {"reply": "right"}]},
+    {"steps": [{"reply": "right", "result": {"stop_reason": "pause_turn"}}]},
+    {"steps": [{"event": {"type": "system", "subtype": "status", "status": "compacting"}}, {"reply": "right"}]},
 ], ids=lambda rule: re.sub(r"\W+", "_", json.dumps(rule))[:60])
 def test_the_judges_first_message_and_end_are_proved_as_the_readers(tmp_path, places, rule):
     judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[rule]), places))
@@ -511,6 +636,22 @@ def test_the_judges_first_message_and_end_are_proved_as_the_readers(tmp_path, pl
             "marks": list(marks.MARKS)}
     with pytest.raises(claude_route.RouteError):
         judge.mark(item)
+
+
+def test_one_spacing_clock_for_reader_and_judge_and_the_judges_raw_files(built, tmp_path, places):
+    item = {"id": "j1", "question": "Which door?", "expected": "blue", "stale": "", "reply": "blue",
+            "marks": list(marks.MARKS)}
+    (_, _, _, counts, _), _, route = session_of(tmp_path, places, built, [{"steps": [{"reply": "row 1"}]}],
+                                                spacing=2.0, judge_rules=[{"steps": [{"reply": "right"}]}])
+    judge = claude_route.ClaudeJudge(route.account, spacing=2.0)
+    judge.private = tmp_path / "judge-private"
+    judge.private.mkdir()
+    started = time.monotonic()
+    assert judge.mark(item) == "right"
+    assert time.monotonic() - started >= 1.9 and judge.last["seconds"] < 1.9  # the pause, outside the call's time
+    files = sorted(path.name.rsplit(".", 1)[-1] for path in judge.private.iterdir())
+    assert files == ["jsonl", "stderr"]
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in judge.private.iterdir())
 
 
 def test_the_judge_marks_through_a_schema(tmp_path, places):
@@ -604,6 +745,26 @@ def test_a_reply_naming_a_tool_is_counted():
     tools = [{"name": "lcm_grep"}, {"name": "read"}]
     assert chain.names_a_tool("I used lcm_grep.", tools) == 1 and chain.names_a_tool("mcp__store__read it", tools) == 1
     assert chain.names_a_tool("The beans are in row 1.", tools) == 0 and chain.names_a_tool("lcm_grepper", tools) == 0
+    assert chain.names_a_tool("LCM_GREP found it", tools) == 1
+
+
+def test_the_login_output_keeps_four_keys():
+    text = json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": EMAIL, "orgId": "o", "orgName": "n",
+                       "subscriptionType": "max", "nested": {"email": EMAIL}})
+    assert claude_route.login_fields(text) == {"loggedIn": True, "authMethod": "claude.ai", "orgId": "o",
+                                               "subscriptionType": "max"}
+
+
+def test_the_reading_shows_a_session_judges_tokens_with_a_scripted_reader(built, tmp_path, places, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "wrong"}]}]), places))
+    scripted = reader.ScriptedReader([{"question": QUESTION, "steps": [{"reply": "row 9"}]}])
+    out = tmp_path / "run"
+    chain.chain(built.base / "built", built.path, out, scripted, judge)
+    assert "| A | " in chain.reading(out) and "103, 10, 7 |" in chain.reading(out)
 
 
 def chain_plan(built):

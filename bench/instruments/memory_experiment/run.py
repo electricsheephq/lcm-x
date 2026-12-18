@@ -57,7 +57,7 @@ def _scripted_judge(args=None):
     return ScriptedJudge()
 
 
-ACCOUNT = {}  # the login checked once for the run (R5); its email stays in memory
+ACCOUNT = {}  # the login checked once for the run (R5): its kind, and a hash of its organisation and plan
 
 
 def _account(args):

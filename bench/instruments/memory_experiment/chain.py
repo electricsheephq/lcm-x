@@ -230,7 +230,8 @@ def names_a_tool(reply, tools):
     if not isinstance(reply, str) or not tools:
         return 0
     names = "|".join(re.escape(tool["name"]) for tool in tools)
-    return int(re.search(rf"(?<![A-Za-z0-9_])(?:mcp__\w+?__)?(?:{names})(?![A-Za-z0-9_])", reply) is not None)
+    return int(re.search(rf"(?<![A-Za-z0-9_])(?:mcp__\w+?__)?(?:{names})(?![A-Za-z0-9_])", reply,
+                         re.IGNORECASE) is not None)
 
 
 def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, step_seconds, session, private,
@@ -480,6 +481,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 **{item["id"]: back[item["id"]] for item in items}}
     if load(private / "judge-key.json") != key_back:
         write(private / "judge-key.json", key_back)
+    if getattr(judge, "session_judge", False):
+        judge.private = private  # its raw streams, private (R4)
     for item in items:
         cause, judge.last = None, None
         if getattr(judge, "session_judge", False):
