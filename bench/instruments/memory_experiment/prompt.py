@@ -467,6 +467,9 @@ def export(moment, path):
     from hermes_lcm.message_content import normalize_content_value
     from hermes_lcm.store import _message_event_time_sql
 
+    from .check import fingerprint
+
+    moment_hash = fingerprint(moment.db.parent)
     path = Path(path)
     folder = moment.home / PAYLOADS
     files = sorted(folder.glob("*.json")) if folder.is_dir() else []
@@ -512,12 +515,17 @@ def export(moment, path):
         kind, key = record["order"]
         return (-when, kind, -key if kind < 2 else 0, key if kind == 2 else "")
 
+    if fingerprint(moment.db.parent) != moment_hash:
+        raise RehearsalError("the moment changed during its export")
     with whole(path) as stream:
         for record in sorted(records, key=newest):
             record.pop("order")
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
     with whole(path.with_name(path.name + ".sha256")) as stream:
-        stream.write(hashlib.sha256(path.read_bytes()).hexdigest())
+        stream.write(digest)
+    with whole(path.with_name(path.name + ".moment.json")) as stream:
+        json.dump({"moment": moment_hash, "sha256": digest}, stream, sort_keys=True)
     return path
 
 
@@ -532,7 +540,7 @@ def whole(path):
     os.replace(new, path)
 
 
-def kept_export(path):
+def kept_export(path, moment_hash=None):
     """The export at ``path`` if it is whole (its hash beside it matches), else None."""
     import hashlib
 
@@ -540,7 +548,15 @@ def kept_export(path):
     held = path.with_name(path.name + ".sha256")
     if not (path.exists() and held.exists()):
         return None
-    return path if hashlib.sha256(path.read_bytes()).hexdigest() == held.read_text(encoding="utf-8") else None
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if moment_hash is not None:
+        try:
+            bound = json.loads(path.with_name(path.name + ".moment.json").read_bytes())
+        except (OSError, ValueError):
+            return None
+        if bound != {"moment": moment_hash, "sha256": digest}:
+            return None
+    return path if digest == held.read_text(encoding="utf-8") else None
 
 
 def load_export(path):

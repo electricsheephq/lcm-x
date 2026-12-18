@@ -4,16 +4,20 @@ Everything that holds text (prompts, replies, tool answers, the judge's input, t
 exports, the run's state) is private: mode 600 under ``<out>/private``. The public record holds ids, marks, counts,
 tokens and times, checked against an allowlist. Each file is written whole or not at all (to a temporary name,
 then renamed). The results of a case are written once, in one file, when all its arms are settled; a run that
-stops is continued by running the same command again: a case with its file is kept, every other case is done
-again from the start. The run's state binds everything that can change an answer; any difference stops it."""
+stops is continued by running the same command again: completed, hash-checked cases are kept. An in-progress marker
+makes the interrupted moment's export and unfinished case run again, even if that case has a file. The run's state
+binds everything that can change an answer; any difference stops it."""
 
+import io
 import json
+import os
 import random
 import secrets
 import subprocess
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
@@ -34,7 +38,7 @@ BOUND = {"built": "stage 1 build", "cases_sha256": "case file", "reader": "reade
          "judge_fingerprint": "judge route's script or model", "counter": "token counter", "window": "window",
          "answers": "room for tool answers", "reserve": "reserve", "cap": "cap on one tool answer",
          "step_seconds": "time limit of a step", "moment_hashes": "moment files",
-         "checkout_commit": "checkout commit"}
+         "checkout_commit": "checkout commit", "checkout_source": "checkout source"}
 RUN = {
     "reader": reader.NAMES, "judge": marks.NAMES, "counter": ("exact", "estimate"), "window": int, "answers": int,
     "reserve": int, "cap": int, "step_seconds": read.number, "seed": int, "cases_sha256": read.keyed_hash,
@@ -85,9 +89,26 @@ def checkout_commit():
     root = Path(__file__).resolve().parents[3]
     if not (root / ".git").exists():
         return None
-    result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
-                            timeout=10, check=True)
+    if any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+        raise RehearsalError("cannot bind the checkout commit with Git directory overrides")
+    try:
+        result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise RehearsalError("cannot read the checkout commit; Git is unavailable or failed") from None
     return result.stdout.strip()
+
+
+def checkout_source():
+    """Private identity of Python source, including uncommitted and untracked harness/product files."""
+    root, digest = Path(__file__).resolve().parents[3], sha256()
+    paths = set(root.glob("*.py")) | set((root / "bench" / "instruments").rglob("*.py"))
+    for package in root.iterdir():
+        if package.is_dir() and (package / "__init__.py").is_file():
+            paths.update(package.rglob("*.py"))
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(root)).encode() + b"\0" + sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def write(path, value):
@@ -107,8 +128,8 @@ def checked_moments(built, cases_sha):
     from .check import fingerprint
 
     data = (built / RECORD_NAME).read_bytes()
-    record = json.loads(data)
-    read.validate(record, RECORD, RECORD_NAME)
+    snapshot = SimpleNamespace(name=RECORD_NAME, open=lambda **kwargs: io.StringIO(data.decode("utf-8")))
+    record = read.load_public(snapshot, RECORD)
     check_links(built, record)
     if record["cases_sha256"] != cases_sha:
         raise RehearsalError("the cases are not those stage 1 built")
@@ -149,10 +170,17 @@ def open_run(out, state):
     return key
 
 
-def moment_records(moment, private, turn, reuse=True):
+def moment_records(moment, private, turn, reuse=True, expected=None):
     """The moment's export, kept when whole, else built again."""
+    from .check import fingerprint
+
+    expected = expected if expected is not None else fingerprint(moment.db.parent)
     path = private / f"export-{turn}.jsonl"
-    return prompt.load_export((prompt.kept_export(path) if reuse else None) or prompt.export(moment, path))
+    if not (prompt.kept_export(path, expected) if reuse else None):
+        prompt.export(moment, path)
+    if prompt.kept_export(path, expected) is None:
+        raise RehearsalError("the export does not match its moment files")
+    return prompt.load_export(path)
 
 
 def check_moment(built, turn, expected, private):
@@ -225,7 +253,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     cases, cases_sha = case_snapshot(cases_path)
     stage1, hashes, built_sha = checked_moments(built, cases_sha)
     state = {"built": built_sha, "moment_hashes": {str(k): v for k, v in hashes.items()},
-             "checkout_commit": checkout_commit(), "cases_sha256": cases_sha, "reader": route.name,
+             "checkout_commit": checkout_commit(), "checkout_source": checkout_source(),
+             "cases_sha256": cases_sha, "reader": route.name,
              "reader_fingerprint": route.fingerprint(), "judge": judge.name, "judge_fingerprint": judge.fingerprint(),
              "counter": kind, "window": window, "answers": answers, "reserve": reserve, "cap": cap,
              "step_seconds": step_seconds}
@@ -233,8 +262,11 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     private = out / PRIVATE
     inflight = load(private / "inflight.json", {})
     interrupted = inflight.get("moment")
+    if interrupted is not None and inflight.get("sha256") != hashes.get(interrupted):
+        raise RehearsalError("the interrupted moment has another file hash")
     results = {i: load(private / CASES / f"case-{i}.json") for i in range(len(cases))}
-    results = {i: r for i, r in results.items() if isinstance(r, dict) and i != inflight.get("case")}
+    results = {i: r for i, r in results.items() if isinstance(r, dict) and i != inflight.get("case")
+               and ("moment" not in r.get("row", {}) or r.get("sha256") == hashes.get(cases[i]["turn"]))}
     tools_seen = load(private / "tools.json", {})
     for turn in dict.fromkeys(case["turn"] for case in cases):  # a missing tools.json is built again
         members = [i for i, entry in enumerate(stage1["cases"]) if entry["turn"] == turn and i not in results]
@@ -251,7 +283,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             with clock.at(moment.t_time):  # the moment's connections are opened at T
                 stack.enter_context(moment)
             store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
-            records = moment_records(moment, private, turn, reuse=turn != interrupted)
+            records = moment_records(moment, private, turn, reuse=turn != interrupted, expected=hashes[turn])
             tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
             tools_seen.update(tools)
             if load(private / "tools.json") != tools_seen:  # written whole before it is used
@@ -267,6 +299,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                     write(private / "stopped.json", {"case": i, "cause": "a route did not end after its time limit"})
                     raise RehearsalError(str(stuck)) from None
                 check_moment(built, turn, hashes[turn], private)
+                results[i]["sha256"] = hashes[turn]
                 write(private / CASES / f"case-{i}.json", results[i])
                 write(private / "inflight.json", {"moment": None})
         check_moment(built, turn, hashes[turn], private)

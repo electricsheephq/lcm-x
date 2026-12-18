@@ -314,9 +314,12 @@ and each rule of D6 to D8 and the reading.
 
 A crash before the new run folder is renamed can leave a hidden sibling named
 `.<run-name>.<random>.new`. It is unused by subsequent starts and may be kept for inspection.
-Saved state binds the Git commit of the checkout supplying the harness and product. Outside a Git
-checkout this identity is unavailable (`null`); use the same source files when continuing.
+Saved state privately binds the Git commit and the current Python source of the harness and product, including
+uncommitted and untracked files. Outside a Git checkout the commit is unavailable (`null`); the source hash still
+binds a continuation. Missing Git or Git directory overrides inside a checkout stop with a clear refusal.
 Saved work also binds the moment file hashes. An in-progress marker makes an interrupted moment rebuild
 its export and unfinished case before they can be reused; completed, hash-checked cases are kept. If the final moment check fails, the run is marked
 invalid and cannot be continued, even after the moment is restored; start in a fresh output folder.
+Saved cases and exports are checked against their moment hashes before reuse. An export records its source
+hash before reading and checks it after reading; its private binding also covers the export's bytes.
 Judge exceptions are failed runs; their causes stay in the private judged record.

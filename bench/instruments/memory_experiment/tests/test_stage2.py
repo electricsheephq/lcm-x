@@ -1710,3 +1710,97 @@ def test_interrupted_moment_rebuilds_saved_work(ran, tmp_path, monkeypatch):
                                                                export(moment, target))[1])
     record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     assert record["complete"] and len(exported) == len(ran.before)
+
+
+@pytest.mark.parametrize("relative", ["bench/instruments/memory_experiment/chain.py", "tokens.py"])
+def test_resume_binds_uncommitted_source(ran, tmp_path, monkeypatch, relative):
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    original = Path.read_bytes
+    source = REPO / relative
+    monkeypatch.setattr(Path, "read_bytes", lambda p: original(p) + (b"\n# changed\n" if p == source else b""))
+    with pytest.raises(RehearsalError, match="checkout source"):
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert "checkout_source" not in (out / chain.PUBLIC).read_text()
+
+
+def test_saved_case_checks_its_moment_hash(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    path = out / chain.PRIVATE / chain.CASES / "case-0.json"
+    saved = chain.load(path)
+    saved["sha256"] = {"store": "wrong"}
+    chain.write(path, saved)
+    settled, settle = [], chain.settle
+    monkeypatch.setattr(chain, "settle", lambda *a, **k: (settled.append(a[5]), settle(*a, **k))[1])
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert settled == [0] and marks_of(record) == marks_of(ran.record)
+
+
+def test_inflight_hash_is_checked_before_reuse(ran, tmp_path):
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    chain.write(out / chain.PRIVATE / "inflight.json", {"moment": ran.cases[0]["turn"], "sha256": {"store": "wrong"}})
+    with pytest.raises(RehearsalError, match="interrupted moment.*hash"):
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+
+def test_export_checks_source_even_when_restored_before_chain_check(ran, tmp_path, monkeypatch):
+    export = prompt.export
+    def changed(moment, path):
+        original = moment.db.read_bytes()
+        try:
+            with closing(sqlite3.connect(moment.db)) as conn, conn:
+                conn.execute("UPDATE messages SET content = 'changed export text'")
+            return export(moment, path)
+        finally:
+            moment.db.write_bytes(original)
+    monkeypatch.setattr(prompt, "export", changed)
+    with pytest.raises(RehearsalError, match="export.*moment|moment.*export"):
+        chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+
+def test_export_moment_binding_is_checked_before_reuse(main, tmp_path, monkeypatch):
+    private = tmp_path / "private"
+    private.mkdir()
+    turn = main.turn
+    with main.moment:
+        chain.moment_records(main.moment, private, turn)
+        path = private / f"export-{turn}.jsonl"
+        chain.write(path.with_name(path.name + ".moment.json"), {"store": "wrong"})
+        exported, export = [], prompt.export
+        monkeypatch.setattr(prompt, "export", lambda *a: (exported.append(1), export(*a))[1])
+        chain.moment_records(main.moment, private, turn)
+    assert exported == [1]
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "invalid"])
+def test_chain_uses_public_loader_for_invalid_stage1(ran, tmp_path, bad):
+    path = ran.base / "built" / run.RECORD_NAME
+    original = path.read_bytes()
+    try:
+        path.write_bytes(b'{"cases":[],' + original[1:] if bad == "duplicate" else b'{broken')
+        with pytest.raises(RehearsalError, match="record.json field JSON is invalid or has duplicate keys"):
+            chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
+                        marks.ScriptedJudge())
+        assert not (tmp_path / "run").exists()
+    finally:
+        path.write_bytes(original)
+
+
+@pytest.mark.parametrize("failure", ["missing", "override", "failed"])
+def test_checkout_git_failure_has_clear_refusal(monkeypatch, failure):
+    def broken(*a, **k):
+        if failure == "missing":
+            raise FileNotFoundError("git")
+        raise subprocess.CalledProcessError(128, "git")
+    if failure == "override":
+        monkeypatch.setenv("GIT_DIR", "/nonexistent-generated-git-dir")
+    monkeypatch.setattr(subprocess, "run", broken)
+    with pytest.raises(RehearsalError, match="checkout.*[Gg]it|[Gg]it.*checkout"):
+        chain.checkout_commit()
+
+
+def test_chain_docstring_names_interrupted_work():
+    assert "in-progress marker" in chain.__doc__
+    assert "export" in chain.__doc__ and "unfinished case" in chain.__doc__
