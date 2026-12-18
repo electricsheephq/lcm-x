@@ -3470,10 +3470,12 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
     db2 = h2 / "lcm.db"
     monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h2)
     monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "0")
     proto_2, ctx_2 = unload_lab.register(profile_scoped=True)
     clone_2 = proto_2.clone_for_agent()
     clone_2.on_session_start("r12-2-s", platform="cli")
     clone_2.ingest([{"role": "user", "content": "FTS_ROW"}])
+    db_bootstrap.join_background_integrity_scans(5.0)
     # Mark integrity scan due and invoke _dispatch_background_integrity_scan paused after initial check.
     entered_claim, resume_claim = threading.Event(), threading.Event()
     orig_writer = db_bootstrap.writer_connection
@@ -3486,16 +3488,16 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
 
     started_threads: list = []
     orig_thread_start = threading.Thread.start
+    spec = store_mod.build_message_fts_spec()
 
     def _spy_start(self_t):
-        if "lcm-fts-integrity-" in self_t.name:
+        if self_t.name == f"lcm-fts-integrity-{spec.table_name}":
             started_threads.append(self_t.name)
         return orig_thread_start(self_t)
 
-    spec = store_mod.build_message_fts_spec()
     with clone_2._storage_lease():
         conn2 = clone_2._store.connection
-        conn2.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity_%'")
+        conn2.execute("DELETE FROM metadata WHERE key LIKE ?", (f"fts_integrity_%{spec.table_name}%",))
         conn2.commit()
     with pytest.MonkeyPatch.context() as local_mp:
         local_mp.setattr(db_bootstrap, "writer_connection", _pausing_writer)
@@ -3514,6 +3516,7 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
         t2.join(5.0)
         assert not t2.is_alive()
     assert started_threads == []
+    monkeypatch.delenv("LCM_TEMPORAL_ROLLUPS_ENABLED", raising=False)
     db2.unlink()
 
     # 3. Relative-path pending tail is flushed by a fresh lazy sibling engine (Astra R12 #3).
@@ -3630,9 +3633,11 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
     h5b = tmp_path / "r12_fail_no_on_unload"
     h5b.mkdir()
     monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h5b)
+    kept_clones_5b: list = []
 
     def _pub_open_no_unload(eng):
         cl = eng.clone_for_agent()
+        kept_clones_5b.append(cl)
         cl.on_session_start("r12-nou-s", platform="cli")
         cl.ingest([{"role": "user", "content": "NOU_ROW"}])
 
@@ -3648,6 +3653,8 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
     )
     with pytest.raises(RuntimeError, match="cmd reg failed no unload"):
         hermes_lcm.register(ctx_5b)
+    assert len(kept_clones_5b) == 1
+    assert not kept_clones_5b[0]._has_open_physical_connections()
     (h5b / "lcm.db").unlink()
 
     # 6. Concurrent _schedule_embedding_maintenance blocked on _STATE_LOCK does not stall unload past deadline (Astra R12 #6).
@@ -3663,11 +3670,13 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
     clone_6.on_session_start("r12-emb-s", platform="cli")
     state_held, state_rel = threading.Event(), threading.Event()
     prep_entered = threading.Event()
-    orig_start_prep = embedding_maintenance.start_local_model_prepare
+    lock_observed: list[bool] = []
 
-    def _spy_start_prep(*args, **kwargs):
+    def _blocking_start_prep(*_args, **_kwargs):
+        lock_observed.append(clone_6._embedding_maintenance_lock.locked())
         prep_entered.set()
-        return orig_start_prep(*args, **kwargs)
+        with embedding_maintenance._STATE_LOCK:
+            return False
 
     def _hold_state():
         with embedding_maintenance._STATE_LOCK:
@@ -3680,7 +3689,7 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
     t_sched = None
     try:
         with pytest.MonkeyPatch.context() as local_mp:
-            local_mp.setattr(embedding_maintenance, "start_local_model_prepare", _spy_start_prep)
+            local_mp.setattr(embedding_maintenance, "start_local_model_prepare", _blocking_start_prep)
             t_sched = threading.Thread(target=clone_6._schedule_embedding_maintenance)
             t_sched.start()
             assert prep_entered.wait(3.0)
@@ -3692,9 +3701,107 @@ def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg
         t_state.join(3.0)
         if t_sched is not None:
             t_sched.join(5.0)
+    assert lock_observed and lock_observed[0] is False
     assert elapsed < 0.45, f"unload blocked behind _embedding_maintenance_lock -> _STATE_LOCK: {elapsed:.3f}s"
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "0")
     monkeypatch.delenv("LCM_EMBEDDING_PROVIDER", raising=False)
     monkeypatch.delenv("LCM_EMBEDDING_MODEL", raising=False)
     if (h6 / "lcm.db").exists():
         (h6 / "lcm.db").unlink()
+
+
+def test_round13_maintain_worker_lock_release_keeps_unload_bounded(unload_lab, tmp_path, monkeypatch):
+    """Scheduled maintain() worker releases _embedding_maintenance_lock before start_local_model_prepare."""
+    from hermes_lcm import embedding_maintenance, engine as engine_mod, maintenance_scheduler
+
+    h = tmp_path / "r13_maintain_lock"
+    h.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h)
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "1")
+    monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "fastembed")
+    monkeypatch.setenv("LCM_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    proto, ctx = unload_lab.register(profile_scoped=True)
+    clone = proto.clone_for_agent()
+    main_thread = threading.current_thread()
+    state_held, state_rel = threading.Event(), threading.Event()
+    maintain_entered = threading.Event()
+    maintain_lock_held: list[bool] = []
+
+    def _spy_prep(*_args, **_kwargs):
+        if threading.current_thread() is main_thread:
+            return False
+        maintain_lock_held.append(clone._embedding_maintenance_lock.locked())
+        maintain_entered.set()
+        with embedding_maintenance._STATE_LOCK:
+            return False
+
+    def _hold_state():
+        with embedding_maintenance._STATE_LOCK:
+            state_held.set()
+            state_rel.wait(2.0)
+
+    t_state = threading.Thread(target=_hold_state)
+    t_state.start()
+    assert state_held.wait(3.0)
+    try:
+        with pytest.MonkeyPatch.context() as local_mp:
+            local_mp.setattr(embedding_maintenance, "start_local_model_prepare", _spy_prep)
+            local_mp.setattr(engine_mod, "run_incremental_embedding_pass", lambda *a, **k: None)
+            clone.on_session_start("r13-m-s", platform="cli")
+            assert maintain_entered.wait(3.0)
+            t0 = time.monotonic()
+            ctx.unload_callbacks[0]()
+            elapsed = time.monotonic() - t0
+    finally:
+        state_rel.set()
+        t_state.join(3.0)
+        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.stop_if_idle(timeout=1.0)
+    assert maintain_lock_held == [False]
+    assert elapsed < 0.45, f"unload blocked behind maintain() -> _STATE_LOCK: {elapsed:.3f}s"
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "0")
+    monkeypatch.delenv("LCM_EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.delenv("LCM_EMBEDDING_MODEL", raising=False)
+    if (h / "lcm.db").exists():
+        (h / "lcm.db").unlink()
+
+
+def test_round13_failed_register_slot_assigned_before_raise_unloads_engine(unload_lab, tmp_path, monkeypatch):
+    """If register_context_engine assigns manager._context_engine and then raises, register() still unloads the prototype."""
+    import hermes_lcm
+    from hermes_lcm import engine_registry
+
+    h = tmp_path / "r13_slot_raise"
+    h.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h)
+    mgr = SimpleNamespace(_context_engine=None, home_path=h)
+
+    def _assign_and_raise(eng):
+        mgr._context_engine = eng
+        raise RuntimeError("boom after slot assignment")
+
+    bad_ctx = SimpleNamespace(
+        _manager=mgr,
+        _load_abandoned=False,
+        register_context_engine=_assign_and_raise,
+        register_skill=lambda *a, **k: None,
+        register_system_prompt_section=lambda *a: None,
+        register_hook=lambda *a, **k: None,
+        register_tool=lambda **k: None,
+        register_command=lambda *a, **k: None,
+        on_unload=lambda _cb: None,
+    )
+    with engine_registry._LIVE_UNLOAD_GROUPS_LOCK:
+        before = set(engine_registry._LIVE_UNLOAD_GROUPS)
+    with pytest.raises(RuntimeError, match="boom after slot assignment"):
+        hermes_lcm.register(bad_ctx)
+    assert mgr._context_engine is not None
+    assert mgr._context_engine._unloaded_from_plugin is True
+    with pytest.raises(RuntimeError, match="unloaded"):
+        mgr._context_engine.clone_for_agent()
+    mgr._context_engine.on_session_start("r13-slot-s", platform="cli")
+    mgr._context_engine.ingest([{"role": "user", "content": "EPHEMERAL_ROW"}])
+    assert not mgr._context_engine._has_open_physical_connections()
+    with engine_registry._LIVE_UNLOAD_GROUPS_LOCK:
+        assert set(engine_registry._LIVE_UNLOAD_GROUPS) == before
+    (h / "lcm.db").unlink()
