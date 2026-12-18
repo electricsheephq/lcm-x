@@ -371,6 +371,12 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
     def __init__(self, db_path: str | Path, conn: sqlite3.Connection, *, fts_usable: bool = True,
                  provenance_table: bool = True, event_time_dates: bool = True) -> None:
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._event_time_dates = event_time_dates
         self._conn = conn
         self._db_lock = threading.RLock()

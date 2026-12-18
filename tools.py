@@ -2192,7 +2192,7 @@ def _lcm_grep_full_text_with_deadline(
             from .retrieval_core import _store_resolved_db_path
 
             require_remaining("database path resolution")
-            db_path = _store_resolved_db_path(engine._store)
+            db_path = _store_resolved_db_path(engine._store).resolve()
             require_remaining("database path resolution")
             uri = f"{db_path.as_uri()}?mode=ro"
             require_remaining("database URI construction")

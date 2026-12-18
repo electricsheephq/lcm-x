@@ -271,8 +271,8 @@ class AssertionStore:
             connect_kwargs=connect_kwargs,
             before_row_factory=setup,
             row_factory=sqlite3.Row,
-            on_open=opened.append,
-            on_setup_error=_close_on_setup_error,
+            on_open=opened.append if require_existing else None,
+            on_setup_error=_close_on_setup_error if require_existing else None,
         ))
 
     def _init_db(self) -> None:
