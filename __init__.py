@@ -174,6 +174,7 @@ def _command_engine_for_current_session(
     with_resolution=False,
     registry=None,
     hermes_home: str = "",
+    unloaded_hermes_home: str = "",
 ):
     """Resolve the runtime serving the current plugin-command invocation.
 
@@ -186,9 +187,11 @@ def _command_engine_for_current_session(
     conversation_id = _session_context_value("HERMES_SESSION_KEY")
     if session_id or conversation_id:
         resolve_kwargs = {"session_id": session_id, "conversation_id": conversation_id}
-        if registry is not None or hermes_home:
+        if registry is not None or hermes_home or unloaded_hermes_home:
             resolve_kwargs["registry"] = registry
             resolve_kwargs["hermes_home"] = hermes_home
+            if unloaded_hermes_home:
+                resolve_kwargs["unloaded_hermes_home"] = unloaded_hermes_home
         active_engine = resolve_active_lcm_engine(**resolve_kwargs)
         if active_engine is not None:
             return (active_engine, True, True) if with_resolution else active_engine
@@ -212,6 +215,7 @@ def _make_command_handler(
     *,
     registry=None,
     scope_home=None,
+    unloaded_home: str = "",
 ):
     def _handler(raw_args: str):
         hermes_home = ""
@@ -228,6 +232,7 @@ def _make_command_handler(
             with_resolution=True,
             registry=registry,
             hermes_home=hermes_home,
+            unloaded_hermes_home=unloaded_home,
         )
         try:
             return handle_lcm_command(
@@ -660,10 +665,13 @@ def register(ctx):
     def _hook_profile_scope() -> tuple[bool, str]:
         manager_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
         if manager_home is None or str(manager_home).strip() == "":
-            return True, _normalize_home_path(getattr(engine, "_hermes_home", "") or registered_home)
+            return True, ""
         if _normalize_home_path(manager_home) != registered_home:
             return False, ""
         return True, registered_home
+
+    def _unloaded_hook_home() -> str:
+        return _normalize_home_path(getattr(engine, "_hermes_home", "") or registered_home)
 
     engine._hook_profile_scope = _hook_profile_scope
 
@@ -730,6 +738,7 @@ def register(ctx):
                     session_id=session_id,
                     registry=manager_registry,
                     hermes_home=scope_home,
+                    unloaded_hermes_home=_unloaded_hook_home(),
                 )
                 if resolved is None or resolved._session_id_bypasses_lcm(
                     session_id, platform=resolved._lcm_session_last_platform.get(session_id, ""),
@@ -864,6 +873,7 @@ def register(ctx):
                         conversation_id=conversation_id,
                         registry=manager_registry,
                         hermes_home=scope_home,
+                        unloaded_hermes_home=_unloaded_hook_home(),
                     )
                 except sqlite3.OperationalError as exc:
                     if getattr(exc, "_lcm_unloaded_db_missing", False):
@@ -950,6 +960,7 @@ def register(ctx):
                 resolve_active_lcm_engine,
                 registry=manager_registry,
                 scope_home=_hook_profile_scope,
+                unloaded_home=registered_home if manager_registry is not None else "",
             ),
             description="LCM status and diagnostics",
         )
@@ -1063,7 +1074,17 @@ def register(ctx):
                     getattr(engine, "_unloaded_from_plugin", False)
                     or (group is not None and group.closing.is_set())
                 )
+                unloaded_home = _unloaded_hook_home()
                 registry_kwargs = (
+                    {
+                        "registry": registry,
+                        "hermes_home": scope_home,
+                        "unloaded_hermes_home": unloaded_home,
+                    }
+                    if registry is not None
+                    else ({"registry": None, "hermes_home": scope_home} if scope_home else {})
+                )
+                cold_registry_kwargs = (
                     {"registry": registry, "hermes_home": scope_home}
                     if (registry is not None or scope_home)
                     else {}
@@ -1092,7 +1113,7 @@ def register(ctx):
                             engine,
                             _bind_and_ingest,
                             timeout=None,
-                            **registry_kwargs,
+                            **cold_registry_kwargs,
                         )
                         if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
                             # No engine of the child's own: store its rows without binding one.
@@ -1135,6 +1156,7 @@ def register(ctx):
                         timeout=0,
                         registry=manager_registry,
                         hermes_home=scope_home,
+                        unloaded_hermes_home=_unloaded_hook_home(),
                     )
 
             try:

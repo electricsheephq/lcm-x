@@ -133,6 +133,12 @@ class EntityStore:
                 self._conn.close()
                 self._conn = None
 
+    def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
+        try:
+            self.close()
+        except Exception:
+            pass
+
     @contextmanager
     def transaction(self):
         with self._lock:

@@ -2391,7 +2391,9 @@ class LCMEngine(
         db_path = self._resolve_db_path(hermes_home)
         if self._is_unloaded_or_closing():
             same_home = _normalize_home_path(self._hermes_home) == _normalize_home_path(hermes_home)
-            same_db = _normalize_home_path(self._db_path) == _normalize_home_path(db_path)
+            same_db = bool(self._config.database_path) or (
+                _normalize_home_path(self._db_path) == _normalize_home_path(db_path)
+            )
             if not (same_home and same_db):
                 raise RuntimeError("LCM engine was unloaded; cannot rebind to another profile")
             return False
@@ -4573,12 +4575,12 @@ class LCMEngine(
                 o for o in (getattr(self, "_unloading_embedding_owners", None) or ())
                 if o is not None and o is not owner
             ]
-        timeout_s = _EMBEDDING_RETIRE_TIMEOUT_S if wait else 0
+        deadline = (time.monotonic() + _EMBEDDING_RETIRE_TIMEOUT_S) if wait else None
         retire_local_model_prepare(owner)
         try:
             retired = maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
                 owner,
-                timeout=timeout_s,
+                timeout=max(0.0, deadline - time.monotonic()) if deadline is not None else 0,
             )
             if not retired:
                 with self._embedding_maintenance_lock:
@@ -4600,7 +4602,7 @@ class LCMEngine(
             try:
                 if maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
                     prev,
-                    timeout=timeout_s,
+                    timeout=max(0.0, deadline - time.monotonic()) if deadline is not None else 0,
                 ):
                     with self._embedding_maintenance_lock:
                         unloading = getattr(self, "_unloading_embedding_owners", None)
@@ -15431,8 +15433,10 @@ class LCMEngine(
         Centralized so the timestamped ``/lcm backup`` slot and the rolling
         ``/lcm rotate apply`` slot share the same directory derivation.
         """
+        from .retrieval_core import _store_resolved_db_path
+
         store = self.__dict__.get("_store")
-        db_path = Path(store.db_path) if store is not None else Path(self._db_path)
+        db_path = _store_resolved_db_path(store) if store is not None else Path(self._db_path)
         backup_root = (
             Path(self._hermes_home).expanduser()
             if getattr(self, "_hermes_home", "")
@@ -15446,8 +15450,10 @@ class LCMEngine(
         Centralized so command.py (which writes the backup) and get_status()
         (which reads its mtime to surface last_rotate_at) cannot drift.
         """
+        from .retrieval_core import _store_resolved_db_path
+
         store = self.__dict__.get("_store")
-        db_path = Path(store.db_path) if store is not None else Path(self._db_path)
+        db_path = _store_resolved_db_path(store) if store is not None else Path(self._db_path)
         return self.backup_dir() / f"{db_path.stem}-rotate-latest.sqlite3"
 
     def rotate_active_session(

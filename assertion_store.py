@@ -335,6 +335,12 @@ class AssertionStore:
                 conn.close()
                 self._conn = None  # type: ignore[assignment]
 
+    def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def commit(self) -> None:
         """Flush completed assertion work without splitting an active publish."""
         with self._write_lock:

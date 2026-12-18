@@ -6467,19 +6467,9 @@ def handle_lcm_command(
         )
         decision = authorize(invocation)
     if decision is Decision.CHECK_RESIDENT:
-        engine_dict = getattr(engine, "__dict__", None)
-        mgr_registry = engine_dict.get("_manager_registry") if isinstance(engine_dict, dict) else None
-        resident_present = (
-            has_resident_lcm_engine(
-                registry=mgr_registry,
-                hermes_home=engine_dict.get("_hermes_home", ""),
-            )
-            if mgr_registry is not None
-            else has_resident_lcm_engine()
-        )
         invocation = dataclasses.replace(
             invocation,
-            resident_engine_present=resident_present,
+            resident_engine_present=has_resident_lcm_engine(),
         )
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):

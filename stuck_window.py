@@ -103,8 +103,7 @@ def command(engine, *, apply=False):
     try:
         with _lease_for_engine(engine):
             if (
-                store.connection is None
-                and getattr(engine, "_storage_ready", False)
+                getattr(engine, "_storage_ready", False)
                 and getattr(engine, "_connections_released", False)
             ):
                 store = engine._store
@@ -154,8 +153,7 @@ def status_lines(engine):
             return ()
         with _lease_for_engine(engine):
             if (
-                store.connection is None
-                and getattr(engine, "_storage_ready", False)
+                getattr(engine, "_storage_ready", False)
                 and getattr(engine, "_connections_released", False)
             ):
                 store = engine._store
