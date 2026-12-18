@@ -309,3 +309,14 @@ only), each arm differs from A only where its name says, the tools answer the sa
 database's clocks move a year (taken out, the wall clock flips a hybrid search and moves `lcm_recall`; no answer
 on the test store depends on the database's or the calendar clock, so those two are shown set by a probe only),
 and each rule of D6 to D8 and the reading.
+
+### Interrupted creation and checkout identity
+
+A crash before the new run folder is renamed can leave a hidden sibling named
+`.<run-name>.<random>.new`. It is unused by subsequent starts and may be kept for inspection.
+Saved state binds the Git commit of the checkout supplying the harness and product. Outside a Git
+checkout this identity is unavailable (`null`); use the same source files when continuing.
+Saved work also binds the moment file hashes. An in-progress marker makes an interrupted moment rebuild
+its export and unfinished case before they can be reused; completed, hash-checked cases are kept. If the final moment check fails, the run is marked
+invalid and cannot be continued, even after the moment is restored; start in a fresh output folder.
+Judge exceptions are failed runs; their causes stay in the private judged record.

@@ -137,11 +137,13 @@ def line(row, search=False):
     product wrote names G's reader."""
     from hermes_lcm.message_content import normalize_content_value
 
-    role, content, calls, tool = row
+    role, content, calls, tool, *ids = row
+    call_id = ids[0] if ids else None
     text = normalize_content_value(content) or ""
     text = plain(text) if search else text
     if role == "tool":
-        return f"tool result ({tool or 'tool'}): {text}"
+        identity = f", call {call_id}" if call_id else ""
+        return f"tool result ({tool or 'tool'}{identity}): {text}"
     try:
         calls = json.loads(calls) if calls else []
     except ValueError:
@@ -149,7 +151,7 @@ def line(row, search=False):
     for call in calls if isinstance(calls, list) else ():
         function = call.get("function") if isinstance(call, dict) else None
         if isinstance(function, dict):
-            text += f"\n(calls {function.get('name')} with {function.get('arguments')})"
+            text += f"\n(calls {function.get('name')} with {function.get('arguments')}, call {call.get('id')})"
     return f"{role}: {text.strip()}"
 
 
@@ -341,8 +343,8 @@ class Moment:
                 f"SELECT store_id, role, content, tool_calls, tool_name, tool_call_id, session_id, conversation_id "
                 f"FROM messages WHERE session_id IN "
                 f"({', '.join('?' * len(sessions))}) ORDER BY store_id", sessions).fetchall()
-            self._tail_rows = [(row[0], line(row[1:5])) for row in rows if row[0] not in covered]
-            self._plain = {row[0]: line(row[1:5], search=True) for row in rows if row[0] not in covered}
+            self._tail_rows = [(row[0], line(row[1:6])) for row in rows if row[0] not in covered]
+            self._plain = {row[0]: line(row[1:6], search=True) for row in rows if row[0] not in covered}
             calls, results = {}, {}
             for row in rows:
                 store_id, role, _, raw, _, call_id, session, conversation = row
