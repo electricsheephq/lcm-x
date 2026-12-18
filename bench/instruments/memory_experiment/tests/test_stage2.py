@@ -441,15 +441,19 @@ def test_search_finds_every_word_in_any_order_newest_first_and_read_matches_lcm_
 
 
 def test_G_search_pages_and_bounds_time_as_lcm_grep_does(main):
-    """C3: the same most hits of a call as lcm_grep, an offset, and a from/to time filter."""
+    """C3: the same most hits of a call as lcm_grep, and a from/to time filter; like lcm_grep, no offset: it pages
+    by the time bound."""
     from hermes_lcm import tools
 
     assert reader.HITS == tools._LCM_GREP_HARD_LIMIT_CAP
     grep = next(d for d in reader.Gate("A", main.moment).definitions if d["name"] == "lcm_grep")
     assert {"limit", "time_from", "time_to"} <= set(grep["inputSchema"]["properties"])
-    assert {"limit", "offset", "time_from", "time_to"} <= set(reader.SEARCH["inputSchema"]["properties"])
+    assert set(reader.SEARCH["inputSchema"]["properties"]) == {"query", "limit", "time_from", "time_to"}
+    assert "offset" not in grep["inputSchema"]["properties"] and "offset" not in reader.SEARCH["description"]
     page = json.loads(reader.search(RECORDS, {"query": "ferry", "limit": 5, "offset": 5}))
-    assert [h.split(" ·")[0] for h in page["hits"]] == [f"message {i}" for i in range(25, 20, -1)] and page["has_more"]
+    assert [h.split(" ·")[0] for h in page["hits"]] == [f"message {i}" for i in range(30, 25, -1)] and page["has_more"]
+    page = json.loads(reader.search(RECORDS, {"query": "ferry", "limit": 5, "time_to": 1025}))  # the next page
+    assert [h.split(" ·")[0] for h in page["hits"]] == [f"message {i}" for i in range(25, 20, -1)]
     bounded = json.loads(reader.search(RECORDS, {"query": "ferry", "time_from": 1010, "time_to": 1012}))
     assert bounded["total"] == 3 and [h.split(" ·")[0] for h in bounded["hits"]] == [
         "message 12", "message 11", "message 10"]
@@ -473,7 +477,11 @@ def test_the_gate_holds_each_answer_under_the_cap_and_all_answers_under_the_set_
                                ("A", ("lcm_grep", {"query": "ferry", "limit": 200}), 80)):
             gate = reader.Gate(arm, main.moment, None if arm == "G" else StoreReaderFor(main), big, cap=cap)
             text, _ = gate.call(*call)
-            assert prompt.count(text) <= cap and text.endswith(reader.CUT.format(cap=cap)), arm
+            note = reader.cut_note(cap, next(d for d in gate.definitions if d["name"] == call[0]))
+            assert prompt.count(text) <= cap and text.endswith(note), arm
+            taken = set(next(d for d in gate.definitions if d["name"] == call[0])["inputSchema"]["properties"])
+            named = set(note.split("other ")[1].split(" for the rest")[0].split(", "))
+            assert named and named <= taken and "offset" not in named, (arm, named)
         gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
         outcome, reply, exchange, counts = reader.ask(Calls([("search", {"query": "ferry", "limit": 200})]), shown,
                                                       gate)
@@ -482,8 +490,13 @@ def test_the_gate_holds_each_answer_under_the_cap_and_all_answers_under_the_set_
         assert prompt.count(json.dumps(exchange)) <= 1000 and len(results) < reader.LIMIT
         gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
         huge = ("search", {"query": "ferry " + "word " * 2000})  # a call that alone passes the room
-        outcome, _, exchange, counts = reader.ask(Calls([huge, "seven"]), shown, gate)
-        assert (outcome, counts["requests"], exchange[-1]["result"]) == ("room used up", 1, reader.ROOM_UP)
+        outcome, reply, exchange, counts = reader.ask(Calls([huge, "seven"]), shown, gate)
+        assert (outcome, reply, counts["requests"], counts["tool_calls"]) == ("reply", "seven", 2, 1)
+        assert exchange == [{"name": "search", "arguments": {}, "result": reader.TOO_BIG, "refused": False}]
+        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+        outcome, reply, exchange, counts = reader.ask(Calls([huge, huge]), shown, gate)
+        assert (outcome, reply, counts["requests"]) == ("room used up", None, 2)
+        assert prompt.count(json.dumps(exchange)) <= 1000
         assert marks.by_code({"kind": "old fact", "expected": "x"}, outcome, reply) == marks.ROOM
         gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
 
@@ -505,6 +518,62 @@ def StoreReaderFor(main):
     from hermes_lcm.mcp_reader import StoreReader
 
     return StoreReader(main.moment.db, main.moment.home, config=main.moment.config(), environ={})
+
+
+def test_arm_0_takes_out_only_the_coverage_line_the_product_wrote():
+    """Point 1: only coverage lines by the product's own pattern, in their place after the part's header, lose
+    their dates; a line of the summary's body that starts with "Covers:" stays as it was."""
+    part = ("[Leaf Summary (d0, node 5)]\nCovers: 2026-01-01 08:00Z to 2026-01-02 09:30Z (#1 to #4).\n"
+            "Covers: cracked batteries.\nThe warranty note.\n[Expand for details: warranty]")
+    assert prompt.undated(part) == part.replace("2026-01-01 08:00Z to 2026-01-02 09:30Z ", "")
+    body = "[Leaf Summary (d0, node 6)]\nCovers: cracked batteries.\nCovers: 2026-01-01 08:00Z to x (#1 to #4).\nok"
+    assert prompt.undated(body) == body
+
+
+def imported(directory):
+    """A store with one message imported a day after it was written (its trusted host time is a day before its
+    import), a later one, and the turn after them."""
+    db, home = directory / "store.sqlite3", directory / "home"
+    home.mkdir()
+    with fixture.Clock() as clock_, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock_, stack)
+        w.say("s", "conv-x", "user", "The lighthouse key hangs by the door.", host_time=False,
+              timestamp=clock_.now - 86400)
+        w.say("s", "conv-x", "assistant", "Noted.")
+        turn = w.say("s", "conv-x", "user", "Where is the key?")
+    asof.build(db, home / asof.PAYLOADS, turn, directory / "m")
+    return prompt.Moment.from_folder(directory / "m"), fixture.BASE
+
+
+def test_G_finds_a_message_by_the_same_time_as_the_LCM_X_search_and_shows_its_source(tmp_path):
+    """Points 2 and 4: G's export and time filter use a message's event time as the LCM-X search does (its
+    trusted host time where it has one), and G shows a message's source and conversation id."""
+    from hermes_lcm.mcp_reader import StoreReader
+
+    moment, base = imported(tmp_path)
+    with clock.at(moment.t_time), moment:
+        records = prompt.load_export(prompt.export(moment, tmp_path / "export.jsonl"))
+    store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+    written = base + 1 - 86400
+    for bounds, found in (({"time_from": written - 60, "time_to": written + 60}, 1),
+                          ({"time_from": base, "time_to": base + 5}, 0)):
+        lcm = json.loads(reader.Gate("A", moment, store).call("lcm_grep", {"query": "lighthouse", **bounds})[0])
+        plain_ = json.loads(reader.Gate("G", moment, None, records).call("search", {"query": "lighthouse", **bounds})[0])
+        assert (len(lcm["results"]), plain_["total"]) == (found, found), bounds
+    record = next(r for r in records if "lighthouse" in r["text"])
+    assert abs(record["time"] - written) <= 1 and (record["conversation"], record["source"]) == ("conv-x", "chat")
+    hit = json.loads(reader.search(records, {"query": "lighthouse"}))["hits"][0]
+    assert "conversation conv-x" in hit and "source chat" in hit
+    opened = json.loads(reader.read(records, {"id": record["id"]}))
+    assert (opened["conversation"], opened["source"]) == ("conv-x", "chat")
+
+
+def test_a_cap_smaller_than_its_own_note_is_refused_at_the_start(ran, tmp_path):
+    """Point 9: a cap that cannot hold its own cut-off note stops the run before anything is built."""
+    with pytest.raises(RehearsalError, match="does not hold its own cut-off note"):
+        chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES), marks.ScriptedJudge(),
+                    cap=8)
+    assert not (tmp_path / "run").exists()
 
 
 def test_export_holds_everything_the_tools_can_return_and_nothing_else(main, tmp_path, monkeypatch):
@@ -600,7 +669,10 @@ def test_the_draw_for_the_person_follows_the_private_key_not_a_public_seed(ran):
     drawn = sorted((v["case"], v["arm"]) for v in key.values())
     held = json.loads((ran.out / chain.PRIVATE / chain.STATE).read_text())["key"]
     eligible = sorted((row["case"], arm) for row in ran.record["cases"] for arm, v in row["arms"].items()
-                      if "outcome" in v and v["mark"] != marks.FAILED)
+                      if v.get("outcome") == "reply")  # only replies: no limit, no failure
+    assert any(v.get("outcome") == "call limit" for row in ran.record["cases"] for v in row["arms"].values())
+    rows = [json.loads(line) for line in (ran.out / chain.PRIVATE / "person-sheet.jsonl").read_text().splitlines()]
+    assert all(isinstance(row["reply"], str) for row in rows)
     assert len(drawn) == ran.record["drawn_for_person"] == math.ceil(len(eligible) / 10) and len(held) == 32
     assert drawn == sorted(random_.Random(held).sample(eligible, len(drawn)))
     assert "key" not in (ran.out / chain.PUBLIC).read_text() and held not in (ran.out / chain.PUBLIC).read_text()
@@ -631,14 +703,18 @@ def test_reading_leaves_failed_runs_and_refused_arms_out_and_keeps_the_limit_apa
                                        "room A": 0, "room arm": 0}
 
 
-def test_two_runs_of_A_leave_out_every_case_where_either_run_failed():
-    """D1: a failed run of A or of A again takes the case out of that line, counted apart; no pair, no share."""
+def test_two_runs_of_A_are_compared_only_where_both_replied():
+    """D1: the two runs of A are compared only where both gave a reply; a run that failed or ended at a limit of
+    calls or of room takes the case out of that line, counted apart; with no such case, no share."""
     right, wrong, failed = {"mark": "right"}, {"mark": "wrong"}, {"mark": marks.FAILED, "outcome": "timeout"}
+    limit, room_ = {"mark": marks.LIMIT, "outcome": "call limit"}, {"mark": marks.ROOM, "outcome": "room used up"}
     text = reading.render(synthetic([{"A": right, "A2": failed}, {"A": failed, "A2": right}, {"A": right, "A2": wrong},
-                                     {"A": right, "A2": right}]), None)
-    assert "The two runs of A: 1 of 2 paired cases carry different marks; 2 cases left out because a run failed." in text
-    text = reading.render(synthetic([{"A": right, "A2": failed}]), None)
-    assert "The two runs of A: no valid pair; 1 cases left out because a run failed." in text and " of 0 " not in text
+                                     {"A": right, "A2": right}, {"A": right, "A2": limit}, {"A": room_, "A2": right}]),
+                          None)
+    assert ("The two runs of A: 1 of 2 cases where both replied carry different marks; 4 cases left out because a run "
+            "failed or ended at a limit.") in text
+    text = reading.render(synthetic([{"A": right, "A2": failed}, {"A": limit, "A2": limit}]), None)
+    assert "The two runs of A: no case where both replied; 2 cases left out" in text and " of 0 " not in text
 
 
 CASES = [
@@ -711,7 +787,7 @@ def test_chain_marks_counts_and_writes_nothing_into_the_moments(ran):
     assert rows[0]["arms"]["G"]["tool_calls"] == 1 and rows[0]["arms"]["G"]["refused"] == 0
     for turn, hashes in ran.before.items():
         assert check.fingerprint(run.folder(ran.base / "built", turn)) == hashes
-    answered = sum(1 for row in rows for v in row["arms"].values() if "outcome" in v and v["mark"] != marks.FAILED)
+    answered = sum(1 for row in rows for v in row["arms"].values() if v.get("outcome") == "reply")
     assert ran.record["complete"] and ran.record["drawn_for_person"] == math.ceil(answered / 10)
     text = chain.reading(ran.out)
     assert "| N | the run failed (route error) | 1 |" in text and "| N | old fact | 1 | 0 | 0 | 0, 0 |" in text
@@ -777,7 +853,7 @@ def test_the_person_sheet_reads_back(ran, tmp_path):
 
 def test_reading_prints_no_verdict_and_no_size(ran):
     text = chain.reading(ran.out)
-    assert "| 0 | old fact | 2 | 0 | 1 |" in text and "The two runs of A: 0 of 5" in text
+    assert "| 0 | old fact | 2 | 0 | 1 |" in text and "The two runs of A: 0 of 4 cases where both replied" in text
     assert not [word for word in reading.WORDS if word in text.lower()]
     assert [word for word in reading.WORDS if word in (text + " This arm wins.").lower()] == ["wins"]
 
@@ -872,6 +948,42 @@ def test_a_stopped_run_continues_where_it_stopped(ran, tmp_path, monkeypatch):
     again = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     after = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in out.rglob("*") if path.is_file()}
     assert again == record and after == before and calls.count(2) == total - settled
+
+
+def test_the_run_folder_appears_with_its_state_and_lost_records_are_built_again(ran, tmp_path, monkeypatch):
+    """Point 8: a kill before the state leaves no folder the same command refuses; tool definitions and the judge's
+    input are written whole before they are used, and a continued run builds them again when they are missing."""
+    out = tmp_path / "run"
+    write = chain.write
+
+    def killed(path, value):
+        if Path(path).name == chain.STATE:
+            raise KeyboardInterrupt
+        return write(path, value)
+
+    monkeypatch.setattr(chain, "write", killed)
+    with pytest.raises(KeyboardInterrupt):
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert not out.exists()
+    monkeypatch.setattr(chain, "write", write)
+    seen, judge = [], marks.ScriptedJudge()
+    mark = judge.mark
+
+    def reads(item):  # the judge's input is on disk, whole, before the judge reads an item
+        held = [json.loads(line) for line in (out / chain.PRIVATE / "judge-input.jsonl").read_text().splitlines()]
+        seen.append(item["id"] in {entry["id"] for entry in held})
+        return mark(item)
+
+    monkeypatch.setattr(judge, "mark", reads)
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), judge)
+    assert record["complete"] and seen and all(seen) and marks_of(record) == marks_of(ran.record)
+    private = out / chain.PRIVATE
+    tools, given = (private / "tools.json").read_text(), (private / "judge-input.jsonl").read_text()
+    for name in ("tools.json", "judge-input.jsonl", "judge-key.json"):
+        (private / name).rename(tmp_path / name)
+    again = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert again == record and (private / "tools.json").read_text() == tools
+    assert (private / "judge-input.jsonl").read_text() == given and (private / "judge-key.json").exists()
 
 
 def test_an_export_without_its_hash_is_built_again(ran, tmp_path, monkeypatch):

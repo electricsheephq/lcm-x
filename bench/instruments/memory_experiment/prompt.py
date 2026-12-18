@@ -39,7 +39,6 @@ SEARCH_EXPAND = 'read with id "saved R" returns it'
 # changed, whatever words it holds.
 STUB_HINT = 'read it with lcm_expand(externalized_ref="{ref}"); ref={ref}]'
 STUB_PLAIN = 'read with id "saved {ref}"; ref={ref}]'
-COVERS = re.compile(r"Covers: .*(\(#\d+ to #\d+\)\.)")
 DISK_MARGIN = 256 << 20  # bytes left free after an export
 
 
@@ -120,13 +119,15 @@ def plain(content):
 
 
 def undated(part):
-    """A summary part without the dates of its coverage lines; the source id range stays."""
+    """A summary part without the dates of the coverage lines the product wrote (by its own pattern, in their place:
+    right after the part's header); the source id range stays. A line of the summary's body is never changed, also
+    when it starts with "Covers:"."""
+    from hermes_lcm.summary_stamps import _COVERAGE_ID_RANGE, _LEADING_COVERAGE_ATTEMPT
+
     lines = part.split("\n")
     out, start = lines[:1], 1
-    while start < len(lines) and lines[start].startswith("Covers: "):
-        match = COVERS.fullmatch(lines[start])
-        if match:
-            out.append("Covers: " + match.group(1))
+    while start < len(lines) and _LEADING_COVERAGE_ATTEMPT.fullmatch(lines[start].rstrip()):
+        out.append("Covers: " + re.search(_COVERAGE_ID_RANGE, lines[start]).group(0) + ".")
         start += 1
     return "\n".join(out + lines[start:])
 
@@ -428,6 +429,7 @@ def export(moment, path):
     import hashlib
 
     from hermes_lcm.message_content import normalize_content_value
+    from hermes_lcm.store import _message_event_time_sql
 
     path = Path(path)
     folder = moment.home / PAYLOADS
@@ -437,23 +439,28 @@ def export(moment, path):
         raise RehearsalError("too little free disk for the export")
     records = []
     with closing(sqlite3.connect(moment.db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
-        # Times as lcm_grep bounds them: a message by its timestamp; a summary by the span it covers.
-        for store_id, session, conversation, written, role, content, calls, tool, call_id in conn.execute(
-                "SELECT store_id, session_id, conversation_id, timestamp, role, content, tool_calls, tool_name, "
-                "tool_call_id FROM messages"):
+        # Times as the LCM-X search bounds them: a message by the product's event time (its trusted host time where
+        # it has one, else its timestamp); a summary by the span it covers.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        when = _message_event_time_sql("", enabled=moment.config().event_time_dates,
+                                       has_observed_at="observed_at" in columns)
+        source = "source" if "source" in columns else "NULL"
+        for store_id, session, conversation, origin, written, role, content, calls, tool, call_id in conn.execute(
+                f"SELECT store_id, session_id, conversation_id, {source}, {when}, role, content, tool_calls, "
+                "tool_name, tool_call_id FROM messages"):
             text = f"{role}: {normalize_content_value(content) or ''}"
             text += f"\n(tool {tool})" if tool else ""
             text += f"\n(answers the call {call_id})" if call_id else ""
             text += f"\n(calls {calls})" if calls else ""
             records.append({"id": f"message {store_id}", "time": written, "session": session,
-                            "conversation": conversation, "text": text, "order": (0, store_id)})
+                            "conversation": conversation, "source": origin, "text": text, "order": (0, store_id)})
         for node_id, session, created, summary, depth, kind, sources, earliest, latest in conn.execute(
                 "SELECT node_id, session_id, created_at, summary, depth, source_type, source_ids, "
                 "COALESCE(earliest_at, latest_at, created_at), COALESCE(latest_at, earliest_at, created_at) "
                 "FROM summary_nodes"):
             text = f"{summary}\n(depth {depth}; sources: {kind} {sources}; covers {earliest} to {latest})"
             records.append({"id": f"summary {node_id}", "time": created, "span": [earliest, latest],
-                            "session": session, "conversation": None, "text": text, "order": (1, node_id)})
+                            "session": session, "conversation": None, "source": None, "text": text, "order": (1, node_id)})
     for payload in files:
         try:
             data = json.loads(payload.read_bytes())
@@ -461,7 +468,8 @@ def export(moment, path):
             data = {}
         data = data if isinstance(data, dict) else {}
         records.append({"id": f"saved {payload.name}", "time": data.get("created_at"), "session": data.get("session_id"),
-                        "conversation": None, "text": str(data.get("content") or ""), "order": (2, payload.name)})
+                        "conversation": None, "source": None, "text": str(data.get("content") or ""),
+                        "order": (2, payload.name)})
 
     def newest(record):  # by time, then messages before summaries before saved results, then the higher id
         when = record["time"] if type(record["time"]) in (int, float) else float("-inf")

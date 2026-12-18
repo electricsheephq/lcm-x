@@ -90,7 +90,9 @@ def checked_moments(built, cases_sha):
 
 
 def open_run(out, state):
-    """A new run folder with its private key, or the folder of the same run to continue; returns the key."""
+    """A new run folder with its private key, or the folder of the same run to continue; returns the key. A new
+    folder is built under a temporary name with its state and renamed, so that the folder and its state appear
+    together."""
     private = out / PRIVATE
     if out.exists():
         held = load(private / STATE)
@@ -101,11 +103,13 @@ def open_run(out, state):
                 raise RehearsalError(f"the run was started with another {words}")
         return held["key"]
     refuse_output(out)
-    out.mkdir(mode=0o700)
-    private.mkdir(mode=0o700)
-    (private / CASES).mkdir(mode=0o700)
+    new = out.with_name(f".{out.name}.{secrets.token_hex(4)}.new")
+    new.mkdir(mode=0o700)
+    (new / PRIVATE).mkdir(mode=0o700)
+    (new / PRIVATE / CASES).mkdir(mode=0o700)
     key = secrets.token_hex(16)  # the run's private key: the draw for the person's sheet
-    write(private / STATE, {**state, "key": key})
+    write(new / PRIVATE / STATE, {**state, "key": key})
+    new.rename(out)
     return key
 
 
@@ -163,6 +167,7 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
     if getattr(route, "name", None) not in reader.NAMES or not isinstance(route, reader.Route) or \
             getattr(judge, "name", None) not in marks.NAMES or not isinstance(judge, marks.Judge):
         raise RehearsalError("a run names its reader route and its judge route")
+    reader.check_cap(cap)
     built, out = Path(built), Path(out)
     cases, cases_sha = read_cases(cases_path), digest(cases_path)
     stage1, hashes = checked_moments(built, cases_sha)
@@ -176,13 +181,13 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
     results = {i: load(private / CASES / f"case-{i}.json") for i in range(len(cases))}
     results = {i: r for i, r in results.items() if isinstance(r, dict)}
     tools_seen = load(private / "tools.json", {})
-    for turn in dict.fromkeys(case["turn"] for case in cases):
+    for turn in dict.fromkeys(case["turn"] for case in cases):  # a missing tools.json is built again
         members = [i for i, entry in enumerate(stage1["cases"]) if entry["turn"] == turn and i not in results]
         for i in [i for i in members if "reason" in stage1["cases"][i]]:
             results[i] = {"row": {"reason": stage1["cases"][i]["reason"]}, "arms": {}}
             write(private / CASES / f"case-{i}.json", results[i])
         members = [i for i in members if i not in results]
-        if not members:
+        if not members and tools_seen:
             continue
         with ExitStack() as stack:
             moment = prompt.Moment.from_folder(folder(built, turn))
@@ -192,6 +197,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             records = moment_records(moment, private, turn)
             tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
             tools_seen.update(tools)
+            if load(private / "tools.json") != tools_seen:  # written whole before it is used
+                write(private / "tools.json", tools_seen)
             for i in members:
                 try:
                     results[i] = settle(moment, turn, tools, store, records, i, cases[i], window=window,
@@ -201,14 +208,22 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
                     write(private / "stopped.json", {"case": i, "cause": "a route did not end after its time limit"})
                     raise RehearsalError(str(stuck)) from None
                 write(private / CASES / f"case-{i}.json", results[i])
-    if load(private / "tools.json") != tools_seen:
-        write(private / "tools.json", tools_seen)
     judged = load(private / JUDGED, {})
     ids = {(i, arm): line["id"] for i, r in results.items() for arm, line in r["arms"].items()}
     pending = {(i, arm): line["reply"] or "" for i, r in results.items() for arm, line in r["arms"].items()
                if "mark" not in line["entry"] and "reason" not in line["entry"] and line["id"] not in judged}
     items = marks.judge_items(pending, cases, ids)
     back = {line_id: list(k) for k, line_id in ids.items()}
+    # Written whole before the judge reads it, in the order of the random ids.
+    given_input = sorted([entry["item"] for entry in judged.values()] + items, key=lambda item: item["id"])
+    if not (private / "judge-input.jsonl").exists() or [json.loads(line) for line in (
+            private / "judge-input.jsonl").read_text(encoding="utf-8").splitlines()] != given_input:
+        with whole(private / "judge-input.jsonl") as stream:
+            marks.write_lines(stream, given_input)
+    key_back = {**{line_id: entry["case"] for line_id, entry in judged.items()},
+                **{item["id"]: back[item["id"]] for item in items}}
+    if load(private / "judge-key.json") != key_back:
+        write(private / "judge-key.json", key_back)
     for item in items:
         try:
             given = judge.mark(dict(item))
@@ -216,11 +231,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             given = None
         judged[item["id"]] = {"case": back[item["id"]], "item": item,
                               "mark": given if given in item["marks"] else None}
-    if items:  # what the judge got, and the key back to case and arm, both private
+    if items:  # the judge's marks, private
         write(private / JUDGED, judged)
-        with whole(private / "judge-input.jsonl") as stream:
-            marks.write_lines(stream, [entry["item"] for entry in judged.values()])
-        write(private / "judge-key.json", {line_id: entry["case"] for line_id, entry in judged.items()})
     table = []
     for i, case in enumerate(cases):
         result = results.get(i, {"row": {}, "arms": {}})
@@ -237,8 +249,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
     if complete:
         sheet = private / "person-sheet.jsonl"
         if not sheet.exists():
-            replies = {(i, arm): line["reply"] or "" for i, r in results.items() for arm, line in r["arms"].items()
-                       if "outcome" in line["entry"] and table[i]["arms"][arm].get("mark") != marks.FAILED}
+            replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
+                       if line["entry"].get("outcome") == "reply"}  # only replies go onto the sheet
             marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
                       for i, row in enumerate(table) for arm, entry in row["arms"].items()}
             rows, sheet_key = marks.sheet(replies, cases, marked, key)

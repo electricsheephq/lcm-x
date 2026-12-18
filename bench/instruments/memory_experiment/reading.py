@@ -7,6 +7,8 @@ from collections import Counter
 from statistics import median
 
 from .marks import FAILED, LIMIT, ROOM, good
+
+NO_REPLY = {FAILED, LIMIT, ROOM}  # marks of a run that gave no reply
 from .prompt import ARMS
 
 SEED, DRAWS = 20261219, 10_000
@@ -86,15 +88,17 @@ def render(record, person=None):
     for arm, left in lefts.items():
         lines += [f"| {arm} | {reason} | {n} |" for reason, n in sorted(left.items())]
     both = [case for case in record["cases"] if all("mark" in case["arms"].get(a, {}) for a in ("A", "A2"))]
-    paired = [case for case in both if FAILED not in (case["arms"]["A"]["mark"], case["arms"]["A2"]["mark"])]
+    # Only where both runs gave a reply: a failed run, or one that ended at the limit of calls or of room, is apart.
+    paired = [case for case in both if not {case["arms"]["A"]["mark"], case["arms"]["A2"]["mark"]} & NO_REPLY]
     differ = sum(case["arms"]["A"]["mark"] != case["arms"]["A2"]["mark"] for case in paired)
-    failed = len(both) - len(paired)
+    apart = len(both) - len(paired)
     lines.append("")
     if paired:
-        lines.append(f"The two runs of A: {differ} of {len(paired)} paired cases carry different marks; "
-                     f"{failed} cases left out because a run failed.")
+        lines.append(f"The two runs of A: {differ} of {len(paired)} cases where both replied carry different marks; "
+                     f"{apart} cases left out because a run failed or ended at a limit.")
     else:
-        lines.append(f"The two runs of A: no valid pair; {failed} cases left out because a run failed.")
+        lines.append(f"The two runs of A: no case where both replied; {apart} cases left out because a run failed "
+                     "or ended at a limit.")
     if person is None:
         lines.append("Judge and person: the person's sheet has not been read.")
     else:

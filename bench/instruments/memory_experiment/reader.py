@@ -10,8 +10,10 @@ never an answer."""
 import json
 import threading
 import time
-from hashlib import sha256
 from dataclasses import dataclass, field
+from hashlib import sha256
+
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock
 from .prompt import ARMS
@@ -26,13 +28,13 @@ TIME = {"type": ["number", "string"], "description": "Unix seconds or ISO 8601 w
 SEARCH = {"name": "search", "description": (
     "Finds the records of a fixed export of this store (each message with its calls, each summary with its "
     "sources, each saved tool output) that hold every word of the query, in any order, ignoring case; newest "
-    f"first. limit (default 10, at most {HITS}) and offset page through them; time_from and time_to bound their "
-    "time (a summary's: the span it covers, which must overlap). Each hit starts with the record's id, time and "
-    f"session and shows up to {LINE} characters around a word; 'total' counts every record that matched."),
+    f"first, at most limit (default 10, at most {HITS}). time_from and time_to bound their time (a message's: "
+    "its event time; a summary's: the span it covers, which must overlap); page back with an earlier time_to. Each "
+    "hit starts with the record's id, time, session, conversation and source and shows up to "
+    f"{LINE} characters around a word; 'total' counts every record that matched."),
     "inputSchema": {"type": "object", "properties": {
         "query": {"type": "string", "description": "Words to find."},
         "limit": {"type": "integer", "description": f"Hits to return, 1 to {HITS} (default 10)."},
-        "offset": {"type": "integer", "description": "Matches to skip, newest first."},
         "time_from": {**TIME, "description": TIME["description"].format("after")},
         "time_to": {**TIME, "description": TIME["description"].format("before")}}, "required": ["query"]},
     "annotations": {"readOnlyHint": True}}
@@ -47,9 +49,29 @@ USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
-CUT = ("\n[cut at {cap} tokens: the answer goes on; ask again with a smaller limit, an offset, a narrower query or a "
-       "content_offset for the rest]")
+# What a cut answer names, in this order, when the tool takes it: only what that tool really takes.
+PAGING = ("query", "limit", "time_from", "time_to", "max_tokens", "content_offset", "source_offset", "source_limit",
+          "after_store_id", "cursor")
+CUT = "\n[cut at {cap} tokens: the answer goes on{how}]"
 ROOM_UP = "The room for tool answers is used up: answer now."
+TOO_BIG = "This call does not fit the room left for tool answers: answer now."
+NAME = 64  # characters of a tool name kept in the exchange of a call that did not fit
+
+
+def cut_note(cap, definition):
+    """The note of an answer cut at ``cap``: how to get the rest, naming only arguments the tool takes."""
+    taken = [name for name in PAGING if name in (definition or {}).get("inputSchema", {}).get("properties", {})]
+    return CUT.format(cap=cap, how=f"; ask again with other {', '.join(taken)} for the rest" if taken else "")
+
+
+def check_cap(cap):
+    """A cap must hold the longest cut-off note and some answer; else the run is refused at the start."""
+    from .prompt import count
+
+    longest = count(CUT.format(cap=cap, how=f"; ask again with other {', '.join(PAGING)} for the rest"))
+    if cap <= longest:
+        raise RehearsalError(f"the cap on one tool answer ({cap} tokens) does not hold its own cut-off note "
+                             f"({longest} tokens)")
 
 
 class Stuck(RuntimeError):
@@ -112,9 +134,15 @@ class Gate:
 
         self.arm, self.moment, self.reader = ARMS[arm_name], moment, reader
         self.records = records or []
+        from .prompt import count
+
+        check_cap(cap)
         self.cap, self.budget = cap, ANSWERS if budget is None else budget
         self.calls, self.refused, self.bytes, self.seconds, self.used = 0, 0, 0, 0.0, 0
-        self.full = self.spilled = False  # the room for tool answers is used up; a call itself did not fit
+        self.full = self.elided = False  # the room for tool answers is used up; a call itself did not fit
+        # Kept free until the end, so that a call that does not fit can still be answered with TOO_BIG.
+        self.margin = count(json.dumps({"name": "x" * NAME, "arguments": {}, "result": TOO_BIG, "refused": False,
+                                        "notice": LAST_CALL}))
         self.log = []  # every request and every tool call, with its size and time (private)
 
     @property
@@ -129,16 +157,17 @@ class Gate:
     def call(self, name, arguments):
         """One call; returns (text, refused). A tool the arm does not have is refused here, not only left out. The
         call itself (its name, its arguments, a notice) is charged to the room for tool answers too; a call that
-        does not fit runs no tool, and the case ends."""
+        does not fit runs no tool and is answered "answer now", its arguments left out of the exchange."""
         from .prompt import count
 
         self.calls += 1
         frame = count(json.dumps({"name": name, "arguments": arguments, "result": "", "refused": False,
                                   "notice": LAST_CALL}))
+        if self.used + frame > self.budget - self.margin:
+            self.full = self.elided = True
+            self.used += self.margin
+            return TOO_BIG, False
         self.used += frame
-        if self.used + count(json.dumps(ROOM_UP)) > self.budget:
-            self.full = self.spilled = True
-            return ROOM_UP, False
         refused = name not in self.names()
         if refused:
             self.refused += 1
@@ -151,18 +180,18 @@ class Gate:
                 else:
                     text = (search if name == "search" else read)(self.records, arguments)
             self.seconds += time.monotonic() - started
-        return self.hold(text), refused
+        return self.hold(text, name), refused
 
-    def hold(self, text):
+    def hold(self, text, name=None):
         """One answer under the cap, and all answers of the case under the room set aside for them."""
         from hermes_lcm.tools import _truncate_text_to_token_budget
 
         from .prompt import count
 
         if count(text) > self.cap:
-            note = CUT.format(cap=self.cap)
+            note = cut_note(self.cap, next((d for d in self.definitions if d["name"] == name), None))
             text = _truncate_text_to_token_budget(text, self.cap - count(note))[0] + note
-        if self.used + count(json.dumps(text)) > self.budget - count(json.dumps(ROOM_UP)):
+        if self.used + count(json.dumps(text)) > self.budget - self.margin:
             self.full, text = True, ROOM_UP
         self.used += count(json.dumps(text))
         self.bytes += len(text.encode("utf-8"))
@@ -171,7 +200,8 @@ class Gate:
 
 def _hit(record, text, at):
     start = max(0, min(at - LINE // 2, len(text) - LINE))
-    return f"{record['id']} · {record['time']} · {record['session']}: {' '.join(text[start:start + LINE].split())}"
+    return (f"{record['id']} · {record['time']} · {record['session']} · conversation {record.get('conversation')} · "
+            f"source {record.get('source')}: {' '.join(text[start:start + LINE].split())}")
 
 
 def _moment(value):
@@ -192,8 +222,8 @@ def _moment(value):
 
 
 def search(records, arguments):
-    """Arm G's search: every word of the query in a record, any order, newest first, with a limit, an offset and
-    a time window, as lcm_grep has them."""
+    """Arm G's search: every word of the query in a record, any order, newest first, with a limit and a time
+    window, as lcm_grep has them (and, like it, no offset: it pages by the time bound)."""
     query = arguments.get("query") if isinstance(arguments, dict) else None
     words = query.casefold().split() if isinstance(query, str) else []
     if not words:
@@ -203,7 +233,7 @@ def search(records, arguments):
         value = arguments.get(key, default)
         return min(high, max(low, value)) if type(value) is int else default
 
-    limit, offset = number("limit", 10, 1, HITS), number("offset", 0, 0, 10 ** 9)
+    limit = number("limit", 10, 1, HITS)
     try:
         bounds = [_moment(arguments.get(key)) for key in ("time_from", "time_to")]
     except ValueError:
@@ -220,9 +250,9 @@ def search(records, arguments):
         if not all(word in folded for word in words):
             continue
         total += 1
-        if offset < total <= offset + limit:
+        if total <= limit:
             hits.append(_hit(record, text, folded.find(words[0])))
-    return json.dumps({"hits": hits, "total": total, "offset": offset, "has_more": total > offset + len(hits)})
+    return json.dumps({"hits": hits, "total": total, "has_more": total > len(hits)})
 
 
 def read(records, arguments):
@@ -236,6 +266,7 @@ def read(records, arguments):
     max_tokens = tools._parse_positive_int(arguments.get("max_tokens", 4000), 4000)
     offset = tools._parse_non_negative_int(arguments.get("content_offset", 0), 0)
     return json.dumps({"id": record["id"], "time": record["time"], "session": record["session"],
+                       "conversation": record.get("conversation"), "source": record.get("source"),
                        **tools._slice_content_for_response(record["text"], max_tokens, offset)})
 
 
@@ -308,10 +339,9 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
         gate.log.append({"tool": step.name, "bytes": len(text.encode("utf-8")), "refused": refused,
                          "seconds": round(time.monotonic() - called, 3)})
         done = {"name": step.name, "arguments": step.arguments, "result": text, "refused": refused}
-        if gate.spilled:  # the call alone passed the room: no request may carry it
-            exchange.append(done)
-            outcome = "room used up"
-            break
+        if gate.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
+            done.update(name=step.name[:NAME], arguments={})
+            gate.elided = False
         if gate.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
             done["notice"] = NO_CALL if gate.calls >= LIMIT else LAST_CALL
         exchange.append(done)

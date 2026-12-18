@@ -174,14 +174,16 @@ recorded, checks each moment's folder against its hashes, and for each case that
    the rebuilt store covers, in what the summaries leave; a tool result whose call fell out goes too. Neither
    depends on the real size of an arm's own text: an arm whose own text passes the reserve is left out alone and
    counted, and nothing else changes. Summaries and tail messages that do not fit are counted.
-2. **The arms (D5)**, each a named change of A (`prompt.ARMS`): `0` the coverage lines lose their dates and keep
-   their source id range, stored lines included; `A` dated (the product's render-time coverage line); `N` each
+2. **The arms (D5)**, each a named change of A (`prompt.ARMS`): `0` the coverage lines the product wrote (by its
+   own pattern, right after the part's header, stored lines included) lose their dates and keep their source id
+   range, and a line of a summary's body that starts with "Covers:" stays; `A` dated (the product's render-time coverage line); `N` each
    upper summary opened into its first-level ones (a case with no upper summary is left out of N and counted);
    `G` the LCM-X tools replaced by a plain search (every word of the query, any order, newest first; at most 200
-   hits a call, default 10, as `lcm_grep`; an offset; a time window, a summary matching when the span it covers
-   overlaps) and a reader of one record in full under `lcm_expand`'s token budget and paging, over a fixed export
-   of everything the LCM-X tools can return from the rebuilt folder (each message with its calls, their ids and
-   the call it answers; each summary with its depth, sources and covered span; each saved result). Only text the
+   hits a call, default 10, as `lcm_grep`; like it no offset, it pages by a time window: a message by the
+   product's event time, its trusted host time where it has one, a summary when the span it covers overlaps)
+   and a reader of one record in full under `lcm_expand`'s token budget and paging, over a fixed export of the
+   rebuilt folder (each message with its source, conversation, calls, their ids and the call it answers; each
+   summary with its depth, sources and covered span; each saved result). Only text the
    product wrote changes in G's prompt: the fixed `[Expand for details: ...]` line of a summary part, and the
    fixed `lcm_expand` hint of a stored content that the product's own test takes for a stub, which names G's
    reader instead; what a person or the agent wrote is never changed;
@@ -192,10 +194,12 @@ recorded, checks each moment's folder against its hashes, and for each case that
    harness calls on a step over its limit and then waits for the step to end (a route that does not end within
    10 s stops the run, which the same command continues); and `fingerprint()`. The route runs outside the clock
    at T; prompt building and the gate's tool calls run inside it. The gate refuses at the call a tool the arm
-   does not have and names the ones it has; it cuts any answer over one cap (default 8,000 tokens, every arm) and
-   says how to get the rest; it charges each call and answer to the set-aside, and past it answers "the room for
-   tool answers is used up: answer now" (a case that calls again ends on its own outcome, shown apart, as does a
-   call that alone passes the room); the reader is told before its last call that it must answer; after 20 calls
+   does not have and names the ones it has; it cuts any answer over one cap (default 8,000 tokens, every arm; a
+   cap that cannot hold its own note stops the run at the start) and says how to get the rest, naming only what
+   that tool takes; it charges each call and answer to the set-aside, and past it answers "the room for tool
+   answers is used up: answer now"; a call that does not fit the room left runs no tool, keeps no arguments in
+   the exchange and is answered "this call does not fit … answer now"; after either the reader has one more step
+   to answer, and a case that calls again ends on its own outcome, shown apart; the reader is told before its last call that it must answer; after 20 calls
    the run ends. Counted per case and arm: requests and their bytes, input, cached and
    output tokens and retries as the route reports them, tool calls, refusals, bytes and seconds of the tools, the
    prompt's tokens, wall time; each request and call apart in the private log. Arms run in an order drawn per
@@ -204,16 +208,20 @@ recorded, checks each moment's folder against its hashes, and for each case that
    with the next case. A case's results are written once, whole (a temporary name, then renamed), when all its
    arms are settled; a moment's export likewise, with its hash beside it. A stopped run is continued by running
    the same command again: a case with its file is kept, every other case is done again from the start, an export
-   without its matching hash is built again, and a finished run is left as it is. The run's state binds stage 1's
+   without its matching hash is built again, and a finished run is left as it is. A new run's folder is built
+   under a temporary name with its state and renamed, so a kill before the state leaves nothing the same command
+   refuses; the tool lists and the judge's input are written whole before they are used and built again when
+   missing. The run's state binds stage 1's
    record, the case file's hash, both routes' names and fingerprints, the counter, window, set-aside, reserve, cap
    and step limit; any difference stops the run and names it.
 4. **Marks (D7).** "The run failed" (no answer: out of the pair on both sides, counted by its outcome) and "no
    reply within the limit" (an answer of its arm: in the pair, shown apart) are given by code. Code marks "right"
    only when the reply, with its surrounding spaces set aside, is exactly the expected answer: case, punctuation
    and identifiers count. For a case without an answer, "does not know, with a reason" counts as right. Every
-   other reply goes to the judge as question, expected, stale, reply and the set of marks, under a random id, in a
-   random order; the key to case and arm is a separate private file. One reply in ten (rounded up), code's marks
-   included and failed runs left out, is drawn with the run's private key onto the person's sheet, under random
+   other reply goes to the judge as question, expected, stale, reply and the set of marks, under a random id
+   from the operating system's randomness, in a random order; the key to case and arm is a separate private
+   file. One reply in ten (rounded up), code's marks included and only replies (no failed run, no limit), is
+   drawn with the run's private key onto the person's sheet, under random
    ids, in a random order, without arm or machine mark; the public record says only how many.
 5. **Records (D8).** `run.json` is public and checked against an allowlist: the two route names (from the fixed
    lists `reader.NAMES` and `marks.NAMES`), the counter, window, set-aside, reserve, cap, step limit, the case
@@ -229,7 +237,8 @@ recorded, checks each moment's folder against its hashes, and for each case that
 **Reading.** `read` prints, for each arm against A, by kind of case: paired cases, cases right only under the arm,
 right only under A, and runs that ended at the call limit or with the room for tool answers used up under each; a range for planning that resamples whole
 moments (10,000 draws, fixed seed); the cases out of each pair by reason (failed runs by their outcome); how often
-the two runs of A differ (a case where either run failed is left out of that line and counted apart); how often the person's filled sheet differs from code and from the judge; requests,
+the two runs of A differ, only where both replied (a case where either run failed or ended at a limit of calls or
+room is counted apart); how often the person's filled sheet differs from code and from the judge; requests,
 tokens, tool calls and time per arm. It prints no verdict on an arm and no size for a full run (`reading.WORDS`,
 tested).
 
@@ -264,9 +273,11 @@ arm alike, arm 0 included, through saved-result names in the tail and the tools 
 through the tools' answers (message timestamps, a summary's earliest and latest times); dates written inside a
 summary's body stay in arm 0 too. The system text carries no date of T. The tail is rebuilt from the store, not
 from the host's messages of that day. Arm G's search is a plain search in Python, not `rg`. A refused call counts
-toward the 20. Each moment's export is about a third of its store's size. A message's time in G's search is its
-`timestamp`, not the host's trusted `observed_at` that `lcm_grep` prefers when present. The room charged for a call
-counts its name, arguments, a notice and its answer as JSON; a route's own framing of the exchange is not counted.
+toward the 20. Each moment's export is about a third of its store's size. The room charged for a call counts its
+name, arguments, a notice and its answer as JSON; a route's own framing of the exchange is not counted. A killed
+case is asked again from the start and its first requests are not counted, so the cost of an interrupted run is
+understated by the repeated cases; a kill during judging repeats the pending judge calls. G's export holds no
+`lcm_describe` structure and no `observed_at` that `lcm_recall` shows beside a message's event time.
 
 ### Commands (stage 2)
 
