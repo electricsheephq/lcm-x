@@ -314,6 +314,25 @@ and only the question of today's date; the reading shows which date each arm gav
 marked). The system text of every arm also asks the model to answer the question only and not to say which tools
 it used or how it searched.
 
+**The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
+1. the session went over its time limit, or was cancelled: "timeout", whatever arrives after the limit;
+2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of the thread that reads it, a
+   compaction, a hook, more than one result, an event before the first message, a failed first-message proof, files
+   the command line kept, a failure of the gate): a failure with its cause;
+3. a call outside the list, or a call id that is missing, not a plain id (letters, digits, underscore, up to 64) or
+   twice in the stream: a failure;
+4. the gate stopped the session at the limit of calls or with the room used up: that outcome, in the pair and shown
+   apart, once the calls up to the stop match as in 5; a call after the stop's own call with no gate entry (the rest
+   of a request the harness then ended) is left out;
+5. every listed call matched with its own gate entry by id and tool name, and each answer the model saw compared by
+   hash with its own call's entry: a difference is a failure;
+6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; anything else is a failure.
+
+The judge follows the same order (its ordinary end is its structured-output call). The gate's log holds a call's
+id only as a plain id; anything else the command line sent there is logged as "invalid id". The control's date is
+read in the usual written forms (ISO, numeric, month names short or long before or after the day, with or without
+an ordinal, with or without the year).
+
 **Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm; the system
 text asks it not to, and `tool_named` counts the replies that still do, in any letter case. The count is not
 comparable for arm G, whose tool names (`search`, `read`) are ordinary words. What the command line adds (the account's

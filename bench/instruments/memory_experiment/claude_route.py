@@ -37,9 +37,11 @@ SWITCHES = {"DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
 LOCALE = "en_US.UTF-8"
 STOP_GRACE = (10.0, 5.0)  # after an interrupt, after a termination; then the child's group is killed
 PERSISTED = "<persisted-output>"  # the command line's preview in place of a long tool answer (R9.5)
+GATE_STOPS = ("call limit", "room used up")  # the gate's own ends: in the pair, shown apart
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
              "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
 OUTSIDE = "a call outside the list"
+CALL_ID = re.compile(r"[A-Za-z0-9_]{1,64}")  # a plain id of a call: letters, digits, underscore
 KNOWN_EVENTS = ("system", "assistant", "user", "result", "stream_event", "rate_limit_event")
 BUILTIN_AGENTS = {"claude", "Explore", "general-purpose", "Plan", "statusline-setup"}  # 2.1.348; no tool reaches them
 LOGIN_KEYS = ("loggedIn", "authMethod", "orgId", "subscriptionType")  # all that is read of the login check (R10.1)
@@ -191,6 +193,7 @@ class Child:
         self.events, self.errors, self.stopping = [], [], threading.Event()
         self.bad_lines = self.bad_bytes = 0
         self.failed = None  # the route's own handler failed on an event (its type name)
+        self.timed_out = self.cancelled = False  # step 1: decided at the limit, whatever arrives after it
         self.crashed = None  # the thread that reads the stream failed (its type name)
 
     def start(self, stdin_text, on_event):
@@ -263,6 +266,7 @@ class Child:
             self.proc.wait(max(0.0, deadline - time.monotonic()))
             ended = not self.stopping.is_set()
         except subprocess.TimeoutExpired:
+            self.timed_out = not self.stopping.is_set()  # the route had not stopped it before the limit
             self.stop()
             ended = False
         self.proc.wait()
@@ -409,10 +413,8 @@ def _hook(event):
     return any("hook" in str(event.get(key, "")).lower() for key in ("type", "subtype"))
 
 
-def abnormal(child, ends=("end_turn",)):
-    """R10.5, R11.3: every end that is not a clean answer, with its cause; None for a clean one. Only a stop reason
-    in ``ends`` is a clean end: the ordinary end of a turn for the reader, the structured-output call for the
-    judge."""
+def stream_fault(child):
+    """Step 2 of the order: a stream that is not sound, with its cause; None for a sound one."""
     events = child.events
     if child.crashed:
         return f"the thread that reads the stream failed ({child.crashed})"
@@ -427,10 +429,18 @@ def abnormal(child, ends=("end_turn",)):
     if any(_hook(e) for e in events):
         return "a hook ran in the session"
     results = [e for e in events if e.get("type") == "result"]
-    if not results:
-        return "the session gave no result"
     if len(results) > 1:
         return f"the session gave {len(results)} results"
+    return None
+
+
+def end_fault(child, ends=("end_turn",)):
+    """Step 6 of the order (R11.3): only a stop reason in ``ends`` is a clean end (the ordinary end of a turn for the
+    reader, the structured-output call for the judge); returns the cause of any other end, or None."""
+    events = child.events
+    results = [e for e in events if e.get("type") == "result"]
+    if not results:
+        return "the session gave no result"
     result = results[0]
     stops = [result.get("stop_reason")] + [(e.get("message") or {}).get("stop_reason") for e in events
                                            if e.get("type") == "assistant"]
@@ -443,6 +453,11 @@ def abnormal(child, ends=("end_turn",)):
     if result.get("subtype") != "success" or result.get("is_error"):
         return f"the session ended with {result.get('subtype')}"
     return None
+
+
+def abnormal(child, ends=("end_turn",)):
+    """R10.5: every end that is not a clean answer, with its cause; None for a clean one."""
+    return stream_fault(child) or end_fault(child, ends)
 
 
 class _Claude:
@@ -492,6 +507,7 @@ class _Claude:
             if current["cancelled"].is_set():
                 child.stop()
             ended = child.wait(deadline) and not current["cancelled"].is_set()
+            child.cancelled = current["cancelled"].is_set() and not child.timed_out
             kept = count_files(folder)
             init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
             auto = (init.get("memory_paths") or {}).get("auto") if isinstance(init.get("memory_paths"), dict) else None
@@ -534,7 +550,7 @@ class ClaudeReader(_Claude, SessionRoute):
         private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
                                              "definitions": tools, "log": str(log_path)}))
         state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
-                 "requests": [], "first": None, "read": 0, "gate": [], "outside": False, "twice": False,
+                 "requests": [], "first": None, "read": 0, "gate": [], "outside": False, "twice": False, "bad_id": False,
                  "names": names}
 
         def gate_entries():
@@ -563,15 +579,19 @@ class ClaudeReader(_Claude, SessionRoute):
                 for block in message.get("content") or []:
                     if not (isinstance(block, dict) and block.get("type") == "tool_use"):
                         continue
-                    name, arguments = block.get("name"), block.get("input")
-                    if block.get("id") in state["uses"]:  # R11.2: an id twice fails the session
-                        state["twice"] = True
-                        child.stop()
-                        continue
-                    state["uses"][block.get("id")] = (name, arguments)
+                    name, arguments, use_id = block.get("name"), block.get("input"), block.get("id")
                     if name not in names:  # R11.1: decided from the model's own block, not from what follows
                         state["outside"] = True
                         child.stop()
+                    if not (isinstance(use_id, str) and CALL_ID.fullmatch(use_id)):  # step 3
+                        state["bad_id"] = True
+                        child.stop()
+                        continue
+                    if use_id in state["uses"]:  # step 3: an id twice fails the session
+                        state["twice"] = True
+                        child.stop()
+                        continue
+                    state["uses"][use_id] = (name, arguments)
             elif kind == "user":
                 for block in (event.get("message") or {}).get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -610,7 +630,7 @@ class ClaudeReader(_Claude, SessionRoute):
                 entry["notice"] = gated["notice"]
             exchange.append(entry)
         usage["folder_quoted"] = int(isinstance(reply, str) and folder in reply)  # R10.2: counted, never replaced
-        usage["outside_list"] = int(cause == OUTSIDE)  # R11.1: counted for each arm
+        usage["outside_list"] = int(state["outside"])  # R11.1: counted for each arm, whatever decided the outcome
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
         gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
@@ -618,13 +638,26 @@ class ClaudeReader(_Claude, SessionRoute):
                              size * max(1, len(state["requests"])), cause)
 
     @staticmethod
-    def unmatched(state):
-        """R11.2: each listed call in the stream has its one entry in the gate's log, and each entry its call, matched
-        by the call's id and the tool's name. Every call the gate answers logs one entry with the id the command line
-        sent; a call answered with the stop at the limit of calls or at the room logs its stop entry, matched the same
-        way. Returns the cause of a difference, or None."""
-        calls = {use_id: name[len(PREFIX):] for use_id, (name, _) in state["uses"].items() if name in state["names"]}
+    def to_match(state):
+        """Step 4: the listed calls of the stream that are matched. When the gate stopped the session at the limit
+        of calls or at the room, a call that comes after the stop's own call in the stream and has no gate entry
+        (the rest of a request the harness then ended) is left out; every other listed call is matched."""
+        order = [use_id for use_id, (name, _) in state["uses"].items() if name in state["names"]]
         entries = [entry for entry in state["gate"] if "sha256" in entry or entry.get("stop")]
+        entered = {entry.get("call") for entry in entries}
+        stop = next((entry.get("call") for entry in entries if entry.get("stop") in GATE_STOPS), None)
+        if stop in order:
+            cut = order.index(stop)
+            order = [use_id for i, use_id in enumerate(order) if i <= cut or use_id in entered]
+        return order, entries
+
+    @staticmethod
+    def unmatched(state, order, entries):
+        """Step 5 (R11.2): each listed call has its one entry in the gate's log, and each entry its call, matched by
+        the call's id and the tool's name; a call answered with the stop at the limit or the room logs its stop
+        entry, matched the same way. Each answer the model saw is compared with its own call's entry by hash.
+        Returns the cause of a difference, or None."""
+        calls = {use_id: state["uses"][use_id][0][len(PREFIX):] for use_id in order}
         ids = [entry.get("call") for entry in entries]
         if len(set(ids)) != len(ids):
             return "the gate's log holds a call twice"
@@ -635,41 +668,55 @@ class ClaudeReader(_Claude, SessionRoute):
                 return "the gate ran another tool than the stream's call"
         if set(calls) - set(ids):
             return "a listed call in the stream has no entry in the gate's log"
+        seen = {use_id: text for use_id, text, _ in state["results"]}
+        for entry in entries:
+            text = seen.get(entry["call"])
+            if text is None:
+                if state["stop"] in GATE_STOPS:  # the harness ended the session before the answer was shown
+                    continue
+                return "a listed call has no answer in the stream"
+            if text.startswith(PERSISTED):
+                return "a tool answer was replaced by the command line's preview"
+            if sha256(text.encode()).hexdigest() != entry.get("sha256"):
+                return "the answer the model saw for a call is not the one the gate gave it"
         return None
 
     def outcome(self, state, child, result, ended, kept, took, seconds):
-        """The result event decides (R9.6) once every check holds. Returns (outcome, reply, private cause)."""
-        if child.crashed or child.failed:
-            return "route error", None, abnormal(child)
-        if state["proof"] and state["seen"]:
-            return "route error", None, state["proof"]
-        if state["outside"]:
+        """The one order of decisions; the first that applies decides (the README gives the same order):
+        1. the session went over its time limit (or was cancelled): "timeout", whatever arrives after the limit;
+        2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of its reader, a compaction,
+           a hook, more than one result, an event before the first message, a failed first-message proof, files the
+           command line kept, a failure of the gate): a failure with its cause;
+        3. a call outside the list, or a call id that is missing, not a plain id or twice in the stream: a failure;
+        4. the gate stopped the session at the limit of calls or with the room used up: that outcome, once the
+           calls up to the stop match as in 5 (calls after the stop with no gate entry are left out);
+        5. every listed call matched with its own gate entry by id and tool name, and each answer by hash: a
+           difference is a failure;
+        6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
+        Returns (outcome, reply, private cause)."""
+        if child.timed_out or child.cancelled:  # 1
+            return "timeout", None, "the session was over its time limit" if child.timed_out else "cancelled"
+        cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
+            stream_fault(child) or \
+            (f"the command line kept {kept} files for the session" if kept else None) or \
+            ("the gate failed" if any(entry.get("stop") == "gate error" for entry in state["gate"]) else None)
+        if cause:  # 2
+            return "route error", None, cause
+        if state["outside"]:  # 3
             return "route error", None, OUTSIDE
+        if state["bad_id"]:
+            return "route error", None, "a call id is missing or not a plain id"
         if state["twice"]:
             return "route error", None, "a call id appears twice in the stream"
-        if not ended and not state["stop"]:  # the time limit is decided before the matching
-            return "timeout", None, "the session was over its time limit" if took >= seconds else "cancelled"
-        unmatched = self.unmatched(state)
-        if unmatched:
-            return "route error", None, unmatched
-        if kept:
-            return "route error", None, f"the command line kept {kept} files for the session"
-        if any(text.startswith(PERSISTED) for _, text, _ in state["results"]):
-            return "route error", None, "a tool answer was replaced by the command line's preview"
-        if any(entry.get("stop") == "gate error" for entry in state["gate"]):
-            return "route error", None, "the gate failed"
-        if state["stop"] in ("call limit", "room used up"):
-            return state["stop"], None, None
-        if not ended:
-            return "timeout", None, "the session was over its time limit" if took >= seconds else "cancelled"
-        if state["proof"]:  # it ended in time and never gave its first message
-            return "route error", None, state["proof"]
-        served = [e["sha256"] for e in state["gate"] if e.get("listed") and "sha256" in e and "stop" not in e]
-        seen = [sha256(text.encode()).hexdigest() for use_id, text, _ in state["results"]
-                if state["uses"].get(use_id, ("",))[0] in state["names"]]
-        if sorted(served) != sorted(seen):
-            return "route error", None, "the tool answers the model saw are not the ones the gate gave"
-        cause = abnormal(child)
+        order, entries = self.to_match(state)
+        cause = self.unmatched(state, order, entries)
+        if state["stop"] in GATE_STOPS:  # 4
+            return ("route error", None, cause) if cause else (state["stop"], None, None)
+        if cause:  # 5
+            return "route error", None, cause
+        if not ended:  # the route stopped it for none of the reasons above: never a reply
+            return "route error", None, "the session was stopped"
+        cause = end_fault(child)  # 6
         if cause:
             return "route error", None, cause
         reply = result.get("result")
@@ -728,10 +775,10 @@ class ClaudeJudge(_Claude, Judge):
         self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}
         answer = (result or {}).get("structured_output")
         given = answer.get("mark") if isinstance(answer, dict) else None
-        cause = (abnormal(child) if child.crashed or child.failed else None) or state["proof"] or \
+        cause = ("the call was over its time limit" if child.timed_out or child.cancelled else None) or \
+            stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \
             (OUTSIDE if state["outside"] else None) or \
-            ("the command line kept files for the call" if kept else None) or \
-            ("the call was over its time limit" if not ended else None) or abnormal(child, ends=("tool_use",)) or \
+            ("the call was stopped" if not ended else None) or end_fault(child, ends=("tool_use",)) or \
             (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark") or \
             (None if given in item["marks"] else "the judge gave a mark outside the list")  # R11.5
         if cause:

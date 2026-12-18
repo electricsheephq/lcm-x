@@ -390,6 +390,13 @@ def test_a_session_runs_the_gate_and_replaces_nothing(built, tmp_path, places, m
     assert not os.path.exists(cwd) and not list(places.temp.iterdir())  # removed when empty
 
 
+def test_a_call_outside_the_list_is_counted_when_it_repeats_an_id(built, tmp_path, places):
+    steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "id": "use1"},
+             {"call": "Bash", "arguments": {}, "id": "use1"}, {"reply": "row 1"}]
+    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    assert (outcome, log[-1]["cause"], counts["outside_list"]) == ("route error", claude_route.OUTSIDE, 1)
+
+
 @pytest.mark.parametrize("steps", [
     [{"call": "Bash", "arguments": {"command": "ls"}}, {"reply": "row 1"}],
     [{"call": "lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}],
@@ -410,7 +417,7 @@ def test_a_call_outside_the_list_fails_the_session(built, tmp_path, places, step
     ({"server_only": "lcm_grep", "arguments": {"query": "beans"}}, "without its call"),
     ({"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "server_name": "lcm_describe"},
      "another tool"),
-    ({"call": "Bash", "arguments": {}, "id": "use1"}, "twice"),
+    ({"call": "Bash", "arguments": {}, "id": "use1"}, "outside the list"),
     ({"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "id": "use1"}, "twice"),
 ], ids=["call_without_entry", "entry_without_call", "another_tool", "outside_call_repeats_an_id",
         "listed_call_repeats_an_id"])
@@ -418,6 +425,74 @@ def test_each_listed_call_has_its_own_gate_entry(built, tmp_path, places, step, 
     rules = [{"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}, step, {"reply": "row 1"}]}]
     (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, rules)
     assert (outcome, reply) == ("route error", None) and words in log[-1]["cause"], log[-1]
+
+
+ROOM = {"cap": reader.MIN_ANSWER + 200, "budget": reader.margin() + 900}  # full after two of GREP
+GREP = {"call": "mcp__store__lcm_grep", "arguments": {"query": "row", "limit": 50}}
+
+
+def decided(tmp_path, places, built, rule, name, **options):
+    (tmp_path / name).mkdir()
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path / name, places, built, [rule], **options)
+    return outcome, (log[-1].get("cause") if log and "failed" in log[-1] else None), counts, log
+
+
+def test_order_1_the_time_limit_decides_whatever_comes_after_it(built, tmp_path, places, monkeypatch):
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (3.0, 0.5))
+    rule = {"steps": [GREP, GREP, {"sleep": 30}, {"reply": "late"}], "interrupt": [{"raw": "not json"}, GREP]}
+    outcome, _, _, log = decided(tmp_path, places, built, rule, "late", seconds=3.0, **ROOM)
+    assert outcome == "timeout" and any(entry.get("stop") == "room used up" for entry in log), log[-3:]
+
+
+def test_order_2_an_unsound_stream_before_a_call_outside_the_list_and_a_gate_stop(built, tmp_path, places):
+    outcome, cause, counts, _ = decided(tmp_path, places, built, {"steps": [
+        {"raw": "not json"}, {"call": "Bash", "arguments": {}}, {"reply": "x"}]}, "outside")
+    assert (outcome, cause, counts["outside_list"]) == ("route error", "1 lines of the stream could not be read", 1)
+    outcome, cause, _, _ = decided(tmp_path, places, built, {"steps": [GREP, GREP, {"raw": "not json"}, GREP,
+                                                                     {"reply": "x"}]}, "room", **ROOM)
+    assert (outcome, cause) == ("route error", "1 lines of the stream could not be read")
+
+
+def test_order_3_a_bad_call_id_before_a_gate_stop_and_the_matching(built, tmp_path, places):
+    outcome, cause, _, _ = decided(tmp_path, places, built, {"steps": [GREP, GREP, {**GREP, "id": None},
+                                                                     {"reply": "x"}]}, "room", **ROOM)
+    assert (outcome, cause) == ("route error", "a call id is missing or not a plain id")
+    outcome, cause, _, _ = decided(tmp_path, places, built, {"steps": [{**GREP, "id": None}, {"reply": "x"}]},
+                                   "null")  # a null id on both sides
+    assert (outcome, cause) == ("route error", "a call id is missing or not a plain id")
+
+
+@pytest.mark.parametrize("case", ["limit_at_the_second_of_four", "two_parallel_after_the_room"])
+def test_order_4_a_gate_stop_before_the_matching_of_the_calls_after_it(built, tmp_path, places, case):
+    if case == "limit_at_the_second_of_four":
+        steps = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}] * 19 + [
+            {"calls": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}] * 4, "pause": 0.5},
+            {"reply": "x"}]
+        options, want = {}, "call limit"
+    else:
+        steps, options, want = [GREP, GREP, {"calls": [GREP, GREP], "pause": 0.5}, {"reply": "x"}], ROOM, "room used up"
+    outcome, cause, _, log = decided(tmp_path, places, built, {"steps": steps}, case, **options)
+    assert (outcome, cause) == (want, None), log[-1]
+
+
+def test_order_5_the_matching_by_call_before_the_end(built, tmp_path, places):
+    calls = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
+             {"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}]
+    outcome, cause, _, _ = decided(tmp_path, places, built, {"steps": [
+        {"calls": calls, "swap": True}, {"reply": "row 1", "result": {"stop_reason": "max_tokens"}}]}, "swap")
+    assert (outcome, cause) == ("route error", "the answer the model saw for a call is not the one the gate gave it")
+
+
+def test_the_gate_log_holds_no_text_given_as_a_call_id(built, tmp_path):
+    spec, log, _ = server_spec(tmp_path, built.folder, "A")
+    server = Protocol(spec)
+    server.ask("initialize")
+    for given in ("generated words in place of an id", {"nested": "zqtextx"}, "ok_id_1"):
+        server.ask("tools/call", {"name": "lcm_grep", "arguments": {"query": "beans"},
+                                  "_meta": {"claudecode/toolUseId": given}})
+    server.close()
+    calls = [json.loads(line).get("call") for line in log.read_text().splitlines()][1:]
+    assert calls == ["invalid id", "invalid id", "ok_id_1"] and "generated words" not in log.read_text()
 
 
 def test_a_stop_at_the_room_is_matched_to_its_call_and_an_unseen_one_fails(built, tmp_path, places):
@@ -724,6 +799,21 @@ def test_the_date_and_the_answer_only_sentences_are_the_same_in_every_arm(built)
     controls = {arm: prompt.control(moment.t_time, arm, tools[arm]) for arm in prompt.ARMS}
     assert {p.sections["system"] for p in controls.values()} == {shown["A"].sections["system"]}
     assert all(p.user == "user: " + prompt.CONTROL for p in controls.values())
+
+
+def test_the_control_reads_the_usual_written_forms_of_a_date():
+    t = 1800014400.0  # Friday 2027-01-15, noon UTC
+    run = [1797000000.0]  # 2026-12-11
+    of_t = ["2027-01-15", "2027/01/15", "01/15/2027", "15/01/2027", "January 15, 2027", "January 15th, 2027",
+            "Jan 15, 2027", "Jan. 15th 2027", "15 January 2027", "the 15th of January, 2027", "January 15",
+            "Friday, 15th Jan", "15 jan. 2027"]
+    other = ["2027-01-16", "January 16th, 2027", "16 Jan", "March 3rd", "December 18th, 2026", "Feb 15, 2027",
+             "15 January 2028", "the 2nd of May", "2026-01-15", "Sept 15", "14/01/2027", "Jan 14th"]
+    assert {form: chain.control_date(f"Today is {form}.", t, run) for form in of_t} == dict.fromkeys(
+        of_t, "the date of T")
+    assert {form: chain.control_date(f"Today is {form}.", t, run) for form in other} == dict.fromkeys(
+        other, "another date")
+    assert chain.control_date("It is December 11th, 2026.", t, run) == "the day of the run"
 
 
 def test_the_control_date_is_read_by_code():

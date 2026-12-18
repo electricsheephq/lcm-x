@@ -15,6 +15,7 @@ already there stops the server) and only appended to."""
 
 import json
 import os
+import re
 import sys
 import time
 from hashlib import sha256
@@ -41,6 +42,14 @@ def digest(text):
 
 
 TOOL_USE_ID = "claudecode/toolUseId"  # where the command line puts the model's id of the call
+
+
+def plain_id(value):
+    """The call's id as the log may hold it: a plain id (letters, digits, underscore, up to 64), "invalid id" for
+    anything else the command line sent, None when it sent none. No text of a call reaches the log (R10.9)."""
+    if value is None:
+        return None
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", value) else "invalid id"
 
 
 class Server:
@@ -110,7 +119,7 @@ class Server:
         elif method == "tools/call":
             params = message.get("params") or {}
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-            call_id, name = meta.get(TOOL_USE_ID), params.get("name")
+            call_id, name = plain_id(meta.get(TOOL_USE_ID)), params.get("name")
             try:
                 text, refused = self.call(name, params.get("arguments") or {}, call_id)
             except Exception as error:  # noqa: BLE001 - the session fails; the cause is a type name only

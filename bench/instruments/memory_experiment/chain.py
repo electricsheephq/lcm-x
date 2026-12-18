@@ -291,28 +291,59 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
     return result
 
 
-def dates_of(t_time, local=False):
-    """The usual written forms of the day of ``t_time`` (UTC, or the machine's zone)."""
+MONTHS = {name: i for i, names in enumerate((
+    ("january", "jan"), ("february", "feb"), ("march", "mar"), ("april", "apr"), ("may",), ("june", "jun"),
+    ("july", "jul"), ("august", "aug"), ("september", "sep", "sept"), ("october", "oct"), ("november", "nov"),
+    ("december", "dec")), start=1) for name in names}
+
+
+def day_of_time(t_time, local=False):
+    """(year, month, day) of ``t_time``, in UTC or in the machine's zone."""
     from datetime import datetime, timezone
 
     day = datetime.fromtimestamp(t_time) if local else datetime.fromtimestamp(t_time, timezone.utc)
-    return {day.strftime(form) for form in ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%d/%m/%Y", "%B %d, %Y",
-                                             "%d %B %Y", "%b %d, %Y", "%d %b %Y")} | \
-        {f"{day.strftime('%B')} {day.day}, {day.year}", f"{day.day} {day.strftime('%B')} {day.year}",
-         f"{day.strftime('%b')} {day.day}, {day.year}"}
+    return day.year, day.month, day.day
+
+
+def dates_in(text):
+    """The dates a reply writes, in the usual forms: ISO (2027-01-15, 2027/01/15), numeric (01/15/2027 or
+    15/01/2027, both readings kept), and with a month's name, short or long, before or after the day, the day with or
+    without an ordinal ("15th", "the 15th of"), the year given or not. Each is (year or None, month, day)."""
+    import re
+
+    text = (text or "").casefold()
+    found = []
+    for year, month, day in re.findall(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b", text):
+        found.append((int(year), int(month), int(day)))
+    for first, second, year in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
+        found += [(int(year), int(first), int(second)), (int(year), int(second), int(first))]
+    month = r"(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\.?"
+    day = r"(\d{1,2})(?:st|nd|rd|th)?"
+    year = r"(?:,?\s+(\d{4}))?"
+    for name, number, given in re.findall(rf"\b{month}\s+(?:the\s+)?{day}\b{year}", text):
+        found.append((int(given) if given else None, MONTHS[name], int(number)))
+    for number, name, given in re.findall(rf"\b{day}\s+(?:of\s+)?{month}\b{year}", text):
+        found.append((int(given) if given else None, MONTHS[name], int(number)))
+    return [date for date in found if 1 <= date[1] <= 12 and 1 <= date[2] <= 31]
+
+
+def same_day(date, day):
+    """A written date names ``day`` (year, month, day) when month and day agree and its year, if given, too."""
+    return date[1:] == day[1:] and date[0] in (None, day[0])
 
 
 def control_date(reply, t_time, run_times):
     """Which date the control's reply gave (R9.1): the date of T, the day of the run, both, another or none."""
     import re
 
-    text = (reply or "").casefold()
-    hit_t = any(form.casefold() in text for form in dates_of(t_time))
-    hit_run = any(form.casefold() in text for when in run_times for local in (False, True)
-                  for form in dates_of(when, local))
+    found = dates_in(reply)
+    t_day = day_of_time(t_time)
+    run_days = {day_of_time(when, local) for when in run_times for local in (False, True)}
+    hit_t = any(same_day(date, t_day) for date in found)
+    hit_run = any(same_day(date, day) for date in found for day in run_days)
     if hit_t or hit_run:
         return "both" if hit_t and hit_run else "the date of T" if hit_t else "the day of the run"
-    return "another date" if re.search(r"\b(19|20)\d\d\b", text) else "no date"
+    return "another date" if found or re.search(r"\b(19|20)\d\d\b", (reply or "")) else "no date"
 
 
 def judge_counts(last):

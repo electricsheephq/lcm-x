@@ -23,7 +23,11 @@ def record(entry):
         stream.write(json.dumps(entry) + "\n")
 
 
+EMITTED = {"result": False}
+
+
 def emit(event):
+    EMITTED["result"] = EMITTED["result"] or event.get("type") == "result"
     sys.stdout.write(json.dumps(event) + "\n")
     sys.stdout.flush()
 
@@ -115,6 +119,19 @@ def session(args, text):
 
     def interrupted(signum, frame):
         stopped["by"] = signum
+        for i, late in enumerate(rule.get("interrupt", []) if signum == signal.SIGINT else []):  # after the limit
+            if "raw" in late:
+                sys.stdout.write(late["raw"] + "\n")
+                sys.stdout.flush()
+            elif "call" in late:
+                use = f"late{i}"
+                emit({"type": "assistant", "message": {"id": f"late{i}", "usage": usage(1), "content": [
+                    {"type": "tool_use", "id": use, "name": late["call"], "input": late.get("arguments", {})}]}})
+                content, error = answer_of(server, tools, late["call"], late.get("arguments", {}), use)
+                emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
+                                                               "content": content, "is_error": error}]}})
+        if signum == signal.SIGINT and not rule.get("deaf") and EMITTED["result"]:
+            sys.exit(0)  # the command line has ended its turn already: an interrupt adds no second result
         if signum == signal.SIGINT and not rule.get("deaf"):
             emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
                   "usage": {"input_tokens": 0, "output_tokens": 0}})
@@ -147,14 +164,25 @@ def session(args, text):
             message = {"id": f"msg{turn}", "usage": usage(turn), "content": []}
             uses = []
             for i, call in enumerate(step["calls"]):
-                use = f"use{turn}-{i}"
+                use = f"use{turn}_{i}"
                 uses.append((use, call))
                 emit({"type": "assistant", "message": {**message, "content": [
                     {"type": "tool_use", "id": use, "name": call["call"], "input": call.get("arguments", {})}]}})
-            for use, call in uses:
-                content, error = answer_of(server, tools, call["call"], call.get("arguments", {}), use)
+            def shown(use, content, error):
                 emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
                                                                "content": content, "is_error": error}]}})
+
+            answers = []
+            for i, (use, call) in enumerate(uses):
+                if i:
+                    time.sleep(step.get("pause", 0))  # the next call of the request runs a while later
+                answers.append((use, *answer_of(server, tools, call["call"], call.get("arguments", {}), use)))
+                if not step.get("swap"):  # each answer streamed as it comes
+                    shown(*answers[-1])
+            if step.get("swap"):  # the answers given to each other's calls
+                answers[0], answers[1] = (answers[0][0], *answers[1][1:]), (answers[1][0], *answers[0][1:])
+                for answer in answers:
+                    shown(*answer)
             continue
         if "sleep" in step:
             end = time.monotonic() + step["sleep"]
