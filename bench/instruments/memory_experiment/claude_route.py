@@ -27,7 +27,8 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .reader import LIMIT, OMITTED, SessionResult, SessionRoute
+from .reader import LIMIT, OMITTED, SessionResult, SessionRoute, Stuck
+from .prompt import whole
 
 MODEL = "claude-opus-5-5"
 SERVER = "store"  # one server name for every arm (R2)
@@ -110,7 +111,7 @@ class Account:
 
     def __init__(self, claude, kind, version, identity, home, temp):
         self.claude, self.kind, self.version, self.identity = claude, kind, version, identity
-        self.home, self.temp = str(home), str(temp)
+        self.home, self.temp = str(Path(home).resolve()), str(Path(temp).resolve())
         self.ended_at = None  # when the last session of any route under this login ended (the spacing's clock)
 
     def __repr__(self):
@@ -118,7 +119,7 @@ class Account:
 
     @classmethod
     def check(cls, claude, *, home=None, temp=None):
-        home, temp = home or password_home(), temp or system_temp()
+        home, temp = Path(home or password_home()).resolve(), Path(temp or system_temp()).resolve()
         if not claude or not os.path.isfile(claude) or not os.access(claude, os.X_OK):
             raise RehearsalError("the command line `claude` was not found")
         claude = os.path.abspath(claude)
@@ -194,6 +195,8 @@ class Child:
                                      stderr=subprocess.PIPE, start_new_session=True)
         self.events, self.errors, self.stopping = [], [], threading.Event()
         self.stopped = threading.Event()
+        self.stop_lock = threading.Lock()
+        self.stop_started = None
         self.raw, self.stopper = [], None
         self.artifact_error = False
         self.bad_lines = self.bad_bytes = 0
@@ -247,11 +250,14 @@ class Child:
 
     def stop(self):
         """Interrupt, then terminate, then kill the group; nothing of a stopped session is counted as a reply."""
-        if self.stopping.is_set():
-            return
-        self.stopping.set()
-        self.stopper = threading.Thread(target=self._stop, daemon=True)
-        self.stopper.start()
+        with self.stop_lock:
+            if self.stopper is not None and self.stopper.ident is not None:
+                return
+            if self.stop_started is None:
+                self.stop_started = time.monotonic()
+            self.stopping.set()
+            self.stopper = threading.Thread(target=self._stop, daemon=True)
+            self.stopper.start()
 
     def _stop(self):
         try:
@@ -285,19 +291,27 @@ class Child:
         """Wait until ``deadline`` (monotonic); True when the child ended by itself in time."""
         try:
             self.proc.wait(max(0.0, deadline - time.monotonic()))
-            ended = not self.stopping.is_set()
+            self.timed_out = self.timed_out or (time.monotonic() > deadline and
+                                               (self.stop_started is None or self.stop_started > deadline))
+            ended = not self.stopping.is_set() and not self.timed_out
+            if self.timed_out:
+                self.stop()
         except subprocess.TimeoutExpired:
-            self.timed_out = not self.stopping.is_set()  # the route had not stopped it before the limit
+            self.timed_out = self.timed_out or self.stop_started is None or self.stop_started > deadline
             self.stop()
             ended = False
-        self.proc.wait()
-        if self.stopper is not None:
-            self.stopped.wait(sum(STOP_GRACE) + 6)
+        cleanup = time.monotonic() + sum(STOP_GRACE) + 6
+        try:
+            self.proc.wait(max(0.0, cleanup - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise Stuck("the child did not exit within the cleanup budget") from None
         for thread in self.threads[:2]:
-            thread.join(10)
+            thread.join(min(10, max(0.0, cleanup - time.monotonic())))
         if any(thread.is_alive() for thread in self.threads[:2]):
             self.crashed = self.crashed or "IncompleteDrain"
             self.stop()
+        if self.stopper is not None and not self.stopped.wait(max(0.0, cleanup - time.monotonic())):
+            raise Stuck("the process group did not finish cleanup")
         return ended
 
 
@@ -476,6 +490,8 @@ def end_fault(child, ends=("end_turn",)):
     result = results[0]
     stops = [result.get("stop_reason")] + [(e.get("message") or {}).get("stop_reason") for e in events
                                            if e.get("type") == "assistant"]
+    if any(stop is not None and not isinstance(stop, str) for stop in stops):
+        return "the session gave a malformed stop reason"
     bad = next((stop for stop in stops if stop in BAD_STOPS), None)
     if bad:
         return f"the session stopped with {BAD_STOPS[bad]}"
@@ -527,18 +543,28 @@ class _Claude:
         """One child in a fresh working folder, within ``seconds`` from now, the writing of its input included.
         Returns (child, ended by itself, files the command line kept for the folder, the folder's name)."""
         deadline = time.monotonic() + seconds
-        current = self.current = {"cancelled": threading.Event(), "child": None}
+        current = self.current = self.current or {"cancelled": threading.Event(), "child": None}
         cwd = tempfile.mkdtemp(dir=self.temp)
         tmp = tempfile.mkdtemp(dir=self.temp)
         folder = session_folder(cwd, self.home)
+        marker = Path(raw_path).parent / f"child-{secrets.token_hex(6)}.process.json" if raw_path else None
+        cleaned = False
         try:
             if count_files(folder):
                 raise RouteError("the command line's session folder for a new working folder is not empty")
+            if current["cancelled"].is_set():
+                raise RouteError("cancelled before the command line started")
+            if marker:
+                private_write(marker, json.dumps({"pid": None}))  # an interrupted launch stays uncertain
             child = current["child"] = Child([self.claude, *flags], child_env(self.claude, tmp, self.home), cwd)
+            if marker:
+                with whole(marker) as stream:
+                    json.dump({"pid": child.proc.pid}, stream)
             child.start(stdin_text, on_event)
             if current["cancelled"].is_set():
                 child.stop()
             ended = child.wait(deadline) and not current["cancelled"].is_set()
+            cleaned = True
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
             kept = count_files(folder)
             init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -552,17 +578,23 @@ class _Claude:
                 except OSError:
                     child.artifact_error = True  # step 2; mapping and the timeout decision still run
             return child, ended, kept, Path(cwd).name
-        except BaseException:
+        except BaseException as error:
             if current.get("child") is not None:
-                while True:
+                cleanup = time.monotonic() + sum(STOP_GRACE) + 6
+                while time.monotonic() < cleanup:
                     try:
                         current["child"].stop()
-                        current["child"].wait(time.monotonic() + sum(STOP_GRACE) + 6)
+                        current["child"].wait(cleanup)
+                        cleaned = True
                         break
                     except KeyboardInterrupt:
                         continue
+                if not cleaned:
+                    raise Stuck("the process group did not finish interrupt cleanup") from error
             raise
         finally:
+            if marker and cleaned:
+                _remove_file(marker)
             self.current, self.account.ended_at = None, time.monotonic()
             _remove_empty(cwd)
             _remove_empty(tmp)
@@ -588,6 +620,15 @@ class ClaudeReader(_Claude, SessionRoute):
                                                    "env": {"HOME": home, "HERMES_HOME": home}}}})
 
     def session(self, prompt, tools, spec, seconds):
+        self.current = {"cancelled": threading.Event(), "child": None}
+        try:
+            return self._session(prompt, tools, spec, seconds)
+        finally:
+            self.current = None
+
+    def _session(self, prompt, tools, spec, seconds):
+        spec = {k: str(Path(v).resolve()) if k in ("private", "home", "root", "folder", "export") and v else v
+                for k, v in spec.items()}
         names = [PREFIX + tool["name"] for tool in tools]
         work = Path(spec["private"])
         tag = secrets.token_hex(6)
@@ -832,7 +873,8 @@ class ClaudeJudge(_Claude, Judge):
         try:
             child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw)
         except RouteError as error:
-            self.last = {"usage": error.usage, "seconds": round(time.monotonic() - started, 3)}
+            self.last = ({"usage": error.usage, "seconds": round(time.monotonic() - started, 3)}
+                         if error.usage.get("sessions") else None)
             raise
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])

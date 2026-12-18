@@ -5,8 +5,8 @@ closed copy of an LCM-X store, its folder of saved tool results and a file of ca
 store for each moment T (the point just before a person's message), holding what the copy held at T. Stage 2
 (D4 to D8 and "Reading", [below](#stage-2-prompt-arms-reader-marks)): on those stores it builds each arm's prompt,
 lets a reader answer with the arm's tools, marks the reply and reads the result. No product code change; every
-step opens the stores with the product's read-only classes. In this checkout the reader and the judge are
-scripted stand-ins: no model, no network.
+step opens the stores with the product's read-only classes. The scripted routes use no model and no network.
+The `claude-p` route sends the prompts and tool answers of a case to its provider.
 
 ## What it does
 
@@ -398,3 +398,9 @@ invalid and cannot be continued, even after the moment is restored; start in a f
 Saved cases and exports are checked against their moment hashes before reuse. An export records its source
 hash before reading and checks it after reading; its private binding also covers the export's bytes.
 Judge exceptions are failed runs; their causes stay in the private judged record.
+A run admits one invocation at a time. Each launched child has a private process-group receipt; a continuation
+refuses a group still present or an uncertain launch. Verify that group has stopped before retrying; remove an
+uncertain receipt only after independently establishing cleanup. No old reply is reused.
+Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
+which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
+rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.

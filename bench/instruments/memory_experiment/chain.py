@@ -9,6 +9,7 @@ makes the interrupted moment's export and unfinished case run again, even if tha
 binds everything that can change an answer; any difference stops it."""
 
 import io
+import fcntl
 import json
 import os
 import random
@@ -235,7 +236,7 @@ def names_a_tool(reply, tools):
 
 
 def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, step_seconds, session, private,
-            kind="reader"):
+            kind="reader", interval=None):
     """One arm's run on one prompt, the same for a case and for the control: the scripted loop with the gate in
     this process, or one session with the gate in its tool server. Returns outcome, reply, exchange, counts, log."""
     if isinstance(route, reader.SessionRoute):
@@ -244,7 +245,10 @@ def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, s
         if not prompt.ARMS[arm].search:
             spec.update(export=None, export_sha256=None)
         count_session(private, kind)
-        return reader.ask_session(route, shown, spec, seconds=step_seconds)
+        return reader.ask_session(route, shown, spec, seconds=step_seconds, interval=interval)
+    if interval is not None:
+        import time
+        interval.append(time.time())
     gate = reader.Gate(arm, moment, store, records, cap=cap, budget=answers)
     outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds)
     return outcome, reply, exchange, counts, gate.log
@@ -381,13 +385,13 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
         for arm in todo:
             tools = reader.Gate(arm, moment).definitions
             shown = prompt.control(moment.t_time, arm, tools)
-            asked_at = time.time()
+            asked_at = []
             outcome, reply, exchange, counts, log = run_arm(
                 route, shown, moment, arm, tools, store, records, cap=cap, answers=answers, step_seconds=step_seconds,
-                session=base, private=private, kind="control")
+                session=base, private=private, kind="control", interval=asked_at)
             counts["prompt_tokens"] = shown.tokens()
             controls[arm] = {"reply": reply, "exchange": exchange, "log": log, "t_time": moment.t_time,
-                             "asked_at": [asked_at, time.time()], "entry": {"arm": arm, "outcome": outcome, **counts}}
+                             "asked_at": [*asked_at, time.time()], "entry": {"arm": arm, "outcome": outcome, **counts}}
             if outcome == "reply":
                 controls[arm]["entry"]["date"] = control_date(reply, moment.t_time, controls[arm]["asked_at"])
             write(private / CONTROL, controls)
@@ -399,7 +403,24 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
           reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS):
     """Run every case of every built moment on every arm, mark the replies and write the records."""
     reader.check_seconds(step_seconds)
-    with fixed_counter() as kind:
+    out = Path(out).resolve()
+    refuse_output(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out.with_name(f".{out.name}.lock"), "a", encoding="utf-8") as lock, fixed_counter() as kind:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RehearsalError("another invocation owns this run") from None
+        for marker in (out / PRIVATE).rglob("*.process.json"):
+            pid = (load(marker) or {}).get("pid")
+            if type(pid) is not int or pid <= 0:
+                raise RehearsalError("a previous process launch is uncertain; verify cleanup before retrying")
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                marker.unlink()
+                continue
+            raise RehearsalError("a previous process group is not proved stopped; verify cleanup before retrying")
         try:
             return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
                           cap=cap, step_seconds=step_seconds, kind=kind)
@@ -522,10 +543,12 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             count_session(private, "judge")
         try:
             given = judge.mark(dict(item))
+        except reader.Stuck as error:
+            raise RehearsalError(f"judge cleanup incomplete: {error}") from None
         except Exception as error:  # noqa: BLE001 - private cause; public record carries only the failed outcome
             given = None
             cause = f"{type(error).__name__}: {error}"
-            if judge.last is None and isinstance(getattr(error, "usage", None), dict):
+            if judge.last is None and getattr(error, "usage", None):
                 judge.last = {"usage": error.usage}
         judged[item["id"]] = {"case": back[item["id"]], "item": item,
                               "mark": given if given in item["marks"] else None,
@@ -594,6 +617,11 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         with whole(out / PUBLIC) as stream:
             stream.write(text)
         (out / PUBLIC).chmod(0o644)  # the public record
+    from .reading import render
+    report, path = render(record), out / "reading.txt"  # reporting access survives a checkout rollback
+    if not path.exists() or path.read_text(encoding="utf-8") != report:
+        with whole(path) as stream:
+            stream.write(report)
     return record
 
 

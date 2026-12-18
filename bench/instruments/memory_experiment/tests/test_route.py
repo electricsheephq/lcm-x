@@ -1498,3 +1498,310 @@ def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built
         usage = judge.last["usage"]
     assert usage["provider_prompt_tokens"] == 0
     assert usage["usage_malformed"] == int(isinstance(first, list))
+
+
+@pytest.mark.parametrize("kind", ["reader", "judge"])
+@pytest.mark.parametrize("where", ["result", "message"])
+@pytest.mark.parametrize("stop", [[], {}, 1])
+def test_malformed_stop_keeps_launched_usage(built, tmp_path, places, kind, where, stop):
+    steps = [{"reply": "right" if kind == "judge" else "row 1", where: {"stop_reason": stop}}]
+    if kind == "reader":
+        (outcome, _, _, usage, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+        assert outcome == "route error" and "malformed stop reason" in log[-1]["cause"]
+    else:
+        judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": steps}]), places))
+        with pytest.raises(claude_route.RouteError, match="malformed stop reason"):
+            judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+        usage = judge.last["usage"]
+    assert usage["sessions"] == 1 and usage["input_tokens"] == 103
+
+
+def test_relative_route_directories_are_resolved(tmp_path, places):
+    program = fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}])
+    account = claude_route.Account.check(os.path.relpath(program), home=os.path.relpath(places.home),
+                                         temp=os.path.relpath(places.temp))
+    assert account.home == str(places.home) and account.temp == str(places.temp)
+    judge = claude_route.ClaudeJudge(account)
+    assert judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}) == "right"
+    assert all(r["env"]["HOME"] == str(places.home) for r in records_of(program))
+
+
+def test_opening_explains_provider_disclosure():
+    opening = (HERE.parent / "README.md").read_text().split("## What it does")[0]
+    assert "scripted routes use no model and no network" in opening
+    assert "claude-p" in opening and "prompts and tool answers of a case to its provider" in opening
+
+
+def test_notifications_with_invalid_params_are_silent():
+    server = object.__new__(gate_server.Server)
+    assert server.answer({"method": "ping", "params": []}) is None
+    assert server.answer({"id": 1, "method": "ping", "params": []})["error"]["code"] == -32602
+    assert server.answer({"id": 2, "method": "ping"}) == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+
+@pytest.mark.parametrize("path", ["session", "step"])
+@pytest.mark.parametrize("where", ["grace", "cancel"])
+def test_interrupt_during_timeout_cleanup_waits_for_completion(monkeypatch, path, where):
+    import threading
+
+    released, settled = threading.Event(), threading.Event()
+    real_join = threading.Thread.join
+    joins, cancels = [], []
+
+    def join(thread, timeout=None):
+        joins.append(timeout)
+        if len(joins) == 1:
+            return
+        if len(joins) == 2 and where == "grace":
+            raise KeyboardInterrupt
+        return real_join(thread, timeout)
+
+    class Waiting(reader.SessionRoute):
+        def cancel(self):
+            cancels.append(True)
+            if where == "cancel" and len(cancels) == 1:
+                raise KeyboardInterrupt
+            if len(cancels) > 1:
+                released.set()
+
+        def session(self, *args):
+            released.wait(2)
+            settled.set()
+            return reader.SessionResult("reply", "late")
+
+        step = session
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            if path == "session":
+                reader.ask_session(Waiting(), None, {"definitions": []}, seconds=0.01, grace=0.2)
+            else:
+                reader._bounded(Waiting(), None, [], [], 0.01, 0.2)
+        assert settled.is_set()
+    finally:
+        released.set()
+        assert settled.wait(3)
+
+
+def test_interrupt_cleanup_has_one_deadline(monkeypatch):
+    now, waits = [0.0], []
+
+    class NeverDone:
+        def is_set(self):
+            return False
+
+        def wait(self, seconds=None):
+            waits.append(seconds)
+            if seconds is None:
+                raise AssertionError("unbounded interrupt cleanup")
+            now[0] += 0.4
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(reader.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(reader, "GRACE", 1.0)
+    with pytest.raises(reader.Stuck, match="cleanup"):
+        reader._cancel_and_wait(SimpleNamespace(cancel=lambda: None), NeverDone())
+    assert len(waits) == 3 and waits[0] > waits[1] > waits[2]
+
+
+def synthetic_child(monkeypatch):
+    import threading
+
+    proc = SimpleNamespace(wait=lambda timeout=None: 0, poll=lambda: 0, returncode=0)
+    monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
+    child = claude_route.Child([], {}, ".")
+    child.threads = [SimpleNamespace(join=lambda seconds: None, is_alive=lambda: False)] * 2
+    return child, threading
+
+
+def test_already_exited_child_does_not_prove_deadline(monkeypatch):
+    child, _ = synthetic_child(monkeypatch)
+    child._stop_group = lambda: None
+    assert child.wait(time.monotonic() - 1) is False
+    assert child.timed_out
+
+
+def test_stop_initiation_can_be_retried(monkeypatch):
+    child, threading = synthetic_child(monkeypatch)
+    real_start, starts = threading.Thread.start, []
+    child._stop_group = lambda: None
+
+    def start(thread):
+        starts.append(True)
+        if len(starts) == 1:
+            raise KeyboardInterrupt
+        return real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(KeyboardInterrupt):
+        child.stop()
+    child.stop()
+    assert child.stopped.wait(1), "retry never started the stopper"
+
+
+@pytest.mark.parametrize("finishes", [True, False])
+def test_incomplete_drain_waits_for_new_escalation(monkeypatch, finishes):
+    child, _ = synthetic_child(monkeypatch)
+    child.threads = [SimpleNamespace(join=lambda seconds: None, is_alive=lambda: True)] * 2
+    waited = []
+    child.stop = lambda: setattr(child, "stopper", object())
+    child.stopped = SimpleNamespace(wait=lambda seconds: waited.append(seconds) or finishes)
+    if finishes:
+        child.wait(time.monotonic() + 1)
+    else:
+        with pytest.raises(reader.Stuck, match="cleanup"):
+            child.wait(time.monotonic() + 1)
+    assert waited and child.crashed == "IncompleteDrain"
+
+
+def test_cancel_during_session_prelude_prevents_launch(built, tmp_path, places, monkeypatch):
+    program = fake(tmp_path, [{"steps": [{"reply": "row 1"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    real_write = claude_route.private_write
+
+    def prelude(path, text):
+        if Path(path).name.startswith("gate-") and str(path).endswith(".json"):
+            route.cancel()
+        real_write(path, text)
+
+    monkeypatch.setattr(claude_route, "private_write", prelude)
+    (outcome, _, _, counts, _), _, _ = session_of(tmp_path, places, built,
+        [{"steps": [{"reply": "row 1"}]}], route=route)
+    assert outcome == "route error" and counts["sessions"] == 0
+    assert not [r for r in records_of(program) if "-p" in r["args"]]
+    assert route.current is None
+    monkeypatch.setattr(claude_route, "private_write", real_write)
+    got, _, _ = session_of(tmp_path, places, built, [{"steps": [{"reply": "row 1"}]}], route=route)
+    assert got[0] == "reply"
+
+
+def test_prelaunch_judge_refusal_is_not_counted(built, tmp_path, places, monkeypatch):
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path), places))
+    monkeypatch.setattr(claude_route, "count_files", lambda folder: 1)
+    scripted = reader.ScriptedReader([{"question": QUESTION, "steps": [{"reply": "row 9"}]}])
+    record = chain.chain(built.base / "built", built.path, tmp_path / "run", scripted, judge)
+    assert record["sessions_started"]["judge"] > 0
+    assert record["sessions_counted"]["judge"] == 0 and judge.last is None
+
+
+@pytest.mark.parametrize("spans_midnight", [False, True])
+def test_control_interval_starts_after_spacing(built, tmp_path, monkeypatch, spans_midnight):
+    wall = [1796947199.0]  # 2026-12-10, just before UTC midnight
+    starts = []
+
+    class Control(reader.SessionRoute):
+        def pause(self):
+            wall[0] += 2
+
+        def session(self, *args):
+            starts.append(wall[0])
+            if spans_midnight:
+                wall[0] += 86400
+            return reader.SessionResult("reply", "2026-12-10")
+
+    _, hashes, _ = chain.checked_moments(built.base / "built", chain.case_snapshot(built.path)[1])
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+    controls = chain.run_control(built.base / "built", hashes, tmp_path, {}, Control(), cap=reader.CAP,
+        answers=prompt.ANSWERS, step_seconds=2, session={"home": str(tmp_path), "private": str(tmp_path)})
+    first = controls[next(iter(prompt.ARMS))]
+    assert first["asked_at"] == [starts[0], starts[0] + (86400 if spans_midnight else 0)]
+    assert first["entry"]["date"] == "another date"
+
+
+@pytest.mark.parametrize("pid", [None, "alive", "gone"])
+def test_resume_checks_previous_process_group(built, tmp_path, monkeypatch, pid):
+    out = tmp_path / "run"
+    scripted = reader.ScriptedReader([{"question": QUESTION, "steps": [{"reply": "row 1"}]}])
+    chain.chain(built.base / "built", built.path, out, scripted, marks.ScriptedJudge())
+    marker = out / "private" / "stream-old.process.json"
+    marker.write_text(json.dumps({"pid": 987654 if pid else None}))
+
+    def probe(group, sig):
+        assert group == 987654 and sig == 0
+        if pid == "gone":
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", probe)
+    if pid == "gone":
+        chain.chain(built.base / "built", built.path, out, scripted, marks.ScriptedJudge())
+        assert not marker.exists()
+    else:
+        with pytest.raises(RehearsalError, match="previous.*process"):
+            chain.chain(built.base / "built", built.path, out, scripted, marks.ScriptedJudge())
+
+
+def test_chain_excludes_concurrent_invocations(tmp_path, monkeypatch):
+    import fcntl
+
+    out = tmp_path / "run"
+    lock = tmp_path / ".run.lock"
+    with lock.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(chain, "_chain", lambda *a, **k: pytest.fail("another invocation entered the run"))
+        with pytest.raises(RehearsalError, match="another invocation"):
+            chain.chain(None, None, out, reader.ScriptedReader([]), marks.ScriptedJudge())
+
+
+def test_completed_run_keeps_reading_across_checkout_rollback(built, tmp_path):
+    out = tmp_path / "run"
+    route = reader.ScriptedReader([{"question": QUESTION, "steps": [{"reply": "row 1"}]}])
+    chain.chain(built.base / "built", built.path, out, route, marks.ScriptedJudge())
+    assert (out / "reading.txt").read_text() == chain.reading(out)
+
+
+
+def test_session_resolves_gate_paths_before_child_cwd(built, tmp_path, places):
+    program = fake(tmp_path, [{"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
+                                         {"reply": "row 1"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    path, _, moment = server_spec(tmp_path, built.folder, "A")
+    spec = json.loads(path.read_text())
+    spec["private"] = str(tmp_path)
+    for key in ("root", "home", "folder", "private"):
+        spec[key] = os.path.relpath(spec[key])
+    got = reader.ask_session(route, shown_for(moment, "A", spec["definitions"]), spec, seconds=5)
+    assert got[0] == "reply", got[-1]
+
+
+def test_process_marker_brackets_launch_and_cleanup(tmp_path, places, monkeypatch):
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
+    judge.private = tmp_path
+    real_popen, real_start = claude_route.subprocess.Popen, claude_route.Child.start
+
+    def launch(*args, **kwargs):
+        markers = list(tmp_path.glob("*.process.json"))
+        assert len(markers) == 1 and json.loads(markers[0].read_text()) == {"pid": None}
+        return real_popen(*args, **kwargs)
+
+    def start(child, *args):
+        marker = next(tmp_path.glob("*.process.json"))
+        assert json.loads(marker.read_text()) == {"pid": child.proc.pid}
+        return real_start(child, *args)
+
+    monkeypatch.setattr(claude_route.subprocess, "Popen", launch)
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    assert judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}) == "right"
+    assert not list(tmp_path.glob("*.process.json"))
+
+
+
+def test_a_late_stop_does_not_hide_the_deadline(monkeypatch):
+    child, _ = synthetic_child(monkeypatch)
+    child._stop_group = lambda: None
+    deadline = time.monotonic() - 1
+    child.stop()
+    assert child.stopped.wait(1)
+    assert child.wait(deadline) is False
+    assert child.timed_out, "a late gate stop hid a timeout"
+
+
+def test_incomplete_judge_cleanup_stops_the_chain(built, tmp_path, places):
+    class Unsettled(claude_route.ClaudeJudge):
+        def mark(self, *args):
+            raise reader.Stuck("generated incomplete cleanup")
+
+    judge = Unsettled(login(fake(tmp_path), places))
+    route = reader.ScriptedReader([{"question": QUESTION, "steps": [{"reply": "row 9"}]}])
+    with pytest.raises(RehearsalError, match="cleanup"):
+        chain.chain(built.base / "built", built.path, tmp_path / "run", route, judge)

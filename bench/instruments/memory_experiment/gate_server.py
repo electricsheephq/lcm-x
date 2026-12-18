@@ -110,10 +110,10 @@ class Server:
         if not isinstance(message, dict):
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
         method, ident = message.get("method"), message.get("id")
+        if ident is None:  # a notification, including malformed method parameters
+            return None
         if "params" in message and not isinstance(message["params"], dict):
             return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "invalid params"}}
-        if ident is None:  # a notification
-            return None
         if method == "initialize":
             asked = (message.get("params") or {}).get("protocolVersion") or PROTOCOL
             result = {"protocolVersion": asked, "capabilities": {"tools": {}},

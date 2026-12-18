@@ -391,15 +391,17 @@ def read(records, arguments):
                        **tools._slice_content_for_response(record["text"], max_tokens, offset)})
 
 
-def _cancel_and_wait(route, done):
+def _cancel_and_wait(route, done, grace=None):
     """An interrupted join can mark a running thread stopped on Python 3.11; trust its completion event."""
-    while True:
+    deadline = time.monotonic() + (GRACE if grace is None else grace)
+    while time.monotonic() < deadline:
         try:
             route.cancel()
-            done.wait()
-            return
+            if done.wait(max(0.0, deadline - time.monotonic())):
+                return
         except KeyboardInterrupt:
             continue
+    raise Stuck("the route did not finish interrupt cleanup within its budget")
 
 
 def _bounded(route, prompt, tools, exchange, seconds, grace):
@@ -410,6 +412,8 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
     def run():
         try:
             box["step"] = route.step(prompt, tools, exchange)
+        except Stuck as error:
+            box["stuck"] = error
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
         finally:
@@ -419,13 +423,17 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
     worker.start()
     try:
         worker.join(seconds)
+        timed_out = not done.is_set()
+        if timed_out:
+            route.cancel()
+            worker.join(grace)
     except KeyboardInterrupt:
         _cancel_and_wait(route, done)
         raise
-    if worker.is_alive():
-        route.cancel()
-        worker.join(grace)
-        if worker.is_alive():
+    if "stuck" in box:
+        raise box["stuck"]
+    if timed_out:
+        if not done.is_set():
             raise Stuck("a route did not end after its time limit; run the same command again to continue")
         late = box.get("step").usage if isinstance(box.get("step"), Step) else box.get("error")
         return None, "timeout", late if isinstance(late, dict) else {}
@@ -475,17 +483,21 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
     return outcome, reply, exchange, counts
 
 
-def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
+def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, interval=None):
     """One case on one arm through a session route (R1): the same returns as ``ask``, the gate's log taken from its
     tool server. The route ends a session over ``seconds`` itself; one that has not ended ``grace`` later is
     cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
     before the clock starts: it is in no limit and in no reported time."""
     getattr(route, "pause", lambda: None)()
+    if interval is not None:
+        interval.append(time.time())
     box, started, done = {}, time.monotonic(), threading.Event()
 
     def run():
         try:
             box["result"] = route.session(prompt, spec["definitions"], spec, seconds)
+        except Stuck as error:
+            box["stuck"] = error
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
         finally:
@@ -496,15 +508,17 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
     grace = GRACE if grace is None else grace
     try:
         worker.join(seconds + grace * 3)
+        timed_out = not done.is_set()
+        if timed_out:
+            route.cancel()
+            worker.join(grace)
     except KeyboardInterrupt:
         _cancel_and_wait(route, done)
         raise
-    timed_out = worker.is_alive()
-    if timed_out:
-        route.cancel()
-        worker.join(grace)
-        if worker.is_alive():
-            raise Stuck("a route did not end after its time limit; run the same command again to continue")
+    if "stuck" in box:
+        raise box["stuck"]
+    if timed_out and not done.is_set():
+        raise Stuck("a route did not end after its time limit; run the same command again to continue")
     result = box.get("result")
     counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),
               **dict.fromkeys(SESSION_COUNTS, 0), "tool_calls": 0, "refused": 0, "tool_bytes": 0,
