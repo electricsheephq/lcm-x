@@ -821,7 +821,11 @@ def register(ctx):
             _identity=_identity,
         )
     except BaseException:
-        tracked = list(unload_group._engines) + list(unload_group._strong_engines)
+        with unload_group._lock:
+            tracked = list(unload_group._engines) + list(unload_group._strong_engines)
+        slot_holds_engine = (
+            getattr(getattr(ctx, "_manager", None), "_context_engine", None) is engine
+        )
         has_clones_or_open = len(tracked) > 1 or any(
             getattr(eng, "_active_storage_leases", 0) > 0
             or getattr(eng, "_storage_binding", False)
@@ -829,7 +833,12 @@ def register(ctx):
             or getattr(eng, "_has_open_physical_connections", lambda: False)()
             for eng in tracked
         )
-        if reg_state["unload_registered"] or reg_state["published"] or has_clones_or_open:
+        if (
+            reg_state["unload_registered"]
+            or reg_state["published"]
+            or slot_holds_engine
+            or has_clones_or_open
+        ):
             unload_group.unload()
         else:
             unload_group.detach()

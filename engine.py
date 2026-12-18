@@ -4557,11 +4557,24 @@ class LCMEngine(
             def maintain() -> None:
                 if pass_state is not None:
                     with self._embedding_maintenance_lock:
-                        if self._embedding_maintenance_retired or owner is not self._embedding_maintenance_owner:
+                        live = (
+                            not self._embedding_maintenance_retired
+                            and owner is self._embedding_maintenance_owner
+                        )
+                    if not live:
+                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner)
+                        return
+                    if slice_state is not None:
+                        start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
+                        with self._embedding_maintenance_lock:
+                            still_live = (
+                                not self._embedding_maintenance_retired
+                                and owner is self._embedding_maintenance_owner
+                            )
+                        if not still_live:
+                            retire_local_model_prepare(owner)
                             maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner)
                             return
-                        if slice_state is not None:
-                            start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
                 run_incremental_embedding_pass(database_path, config, breaker=breaker,
                                                **pass_options)
                 if pass_state is not None and pass_state.get("continue"):
