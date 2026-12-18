@@ -210,24 +210,52 @@ def room(shown):
     return {arm: p.tokens() for arm, p in shown.items()}
 
 
-def test_every_arm_gets_the_same_room(main):
-    """Window = system text, note, tool definitions, prompt and the set-aside for tool answers; the tail is fixed
-    from the costliest arm, so no arm overflows where another does not."""
+def sized(tokens):
+    """An extra text whose block costs at least ``tokens``."""
+    text = "timetable"
+    while prompt.count(prompt.EXTRA_HEAD + text) < tokens:
+        text += " timetable"
+    return text
+
+
+def tight_window(main):
+    """The prompts at the full window, the reserve that holds N's and X's own text, and a window that leaves about
+    ``spare`` tokens of tail."""
     full, shown = prompts(main.moment, main.case)
-    with main.moment:
-        costliest = max(room(shown).values()) - prompt.count("\n\n".join(full.texts))
-    assert max(room(shown).values()) > room(shown)["G"] + 3000  # the LCM-X tool definitions are counted
+    tail = prompt.count("\n\n".join(full.texts))
+    own = {arm: room(shown)[arm] - room(shown)["A"] for arm in ("N", "X")}
+    bare = max(room(shown)[arm] for arm in ("0", "A", "G", "A2")) - tail
+    reserve = max(own.values()) + 50
+    return full, shown, own, reserve, lambda spare: bare + spare + 1000 + reserve
+
+
+def test_every_arm_gets_the_same_room(main):
+    """The window holds the set-aside for tool answers, one fixed reserve for an arm's own text, the longest note,
+    the largest tool definitions, the question and the evidence. The evidence and the tail never depend on how long
+    an arm's own text really is; an arm whose own text passes the reserve is left out alone."""
+    full, shown, own, reserve, window_for = tight_window(main)
+    assert room(shown)["A"] > room(shown)["G"] + 3000 and own["N"] > 50  # tool definitions and N's text count
     for spare in (60, 20):
-        window = costliest + spare + 1000
-        found, tight = prompts(main.moment, main.case, window=window, answers=1000)
+        window = window_for(spare)
+        found, tight = prompts(main.moment, main.case, window=window, answers=1000, reserve=reserve)
         assert found.nodes == full.nodes and 0 < found.left["tail"] and set(tight) == set(shown)
         assert all(tokens <= window - 1000 for tokens in room(tight).values()), room(tight)
         assert len({p.sections["tail"] for arm, p in tight.items() if arm != "G"}) == 1
-    n_own = room(shown)["N"] - prompt.count("\n\n".join(full.texts))
-    others = max(t - prompt.count("\n\n".join(full.texts)) for arm, t in room(shown).items() if arm != "N")
-    found, tight = prompts(main.moment, main.case, window=n_own - 5 + 1000, answers=1000)
-    assert found.refused == {"N": prompt.OVER} and "N" not in tight and n_own - 5 > others
-    assert all(tokens <= n_own - 5 for tokens in room(tight).values())
+        for size, refused in ((reserve - 5, {}), (reserve, {}), (reserve + 5, {"X": prompt.OVER})):
+            case = {**main.case, "extra": {**main.case["extra"], "text": sized(size)}}
+            other, more = prompts(main.moment, case, window=window, answers=1000, reserve=reserve)
+            assert (other.nodes, other.tail, other.refused) == (found.nodes, found.tail, refused), size
+            assert all(tokens <= window - 1000 for tokens in room(more).values()), room(more)
+    found, tight = prompts(main.moment, main.case, window=window_for(60), answers=1000, reserve=own["N"] - 5)
+    assert found.refused == {"N": prompt.OVER} and set(tight) == set(shown) - {"N"}
+    for spare in range(-4, 8):  # down to a room that barely holds the summaries, or does not
+        window = window_for(spare)
+        try:
+            found, tight = prompts(main.moment, main.case, window=window, answers=1000, reserve=reserve)
+        except prompt.Refused as refused:
+            assert refused.reason == prompt.NO_ROOM
+            continue
+        assert all(tokens <= window - 1000 for tokens in room(tight).values()), (spare, room(tight))
 
 
 def test_tail_drops_a_result_whose_call_fell_out():
@@ -239,9 +267,8 @@ def test_tail_drops_a_result_whose_call_fell_out():
 
 
 def test_tail_is_the_newest_uncovered_messages_of_the_handed_over_sessions(main):
-    full, shown = prompts(main.moment, main.case)
-    window = max(room(shown).values()) - prompt.count("\n\n".join(full.texts)) + 30 + 1000
-    found, _ = prompts(main.moment, main.case, window=window, answers=1000)
+    _, _, _, reserve, window_for = tight_window(main)
+    found, _ = prompts(main.moment, main.case, window=window_for(30), answers=1000, reserve=reserve)
     with main.moment:
         assert main.moment.chain() == ["s2", "s1"]
         rows = main.moment.tail_rows()
@@ -341,6 +368,9 @@ class Calls(reader.Route):
     def __init__(self, steps, sleep=0.0):
         self.steps, self.sleep = steps, sleep
 
+    def fingerprint(self):
+        return "calls"
+
     def step(self, prompt_, tools, exchange):
         time.sleep(self.sleep)
         item = self.steps[min(len(exchange), len(self.steps) - 1)]
@@ -368,7 +398,7 @@ def test_reader_loop_refuses_with_the_tool_list_counts_and_warns_before_the_limi
             "the tools are: search, read")
         assert json.loads(exchange[1]["result"])["total"] == 1
         assert (counts["input_tokens"], counts["cached_tokens"], counts["retries"]) == (13, 2, 2)
-        assert counts["tool_bytes"] == len(exchange[1]["result"].encode())
+        assert counts["tool_bytes"] == sum(len(entry["result"].encode()) for entry in exchange)
         assert [("tool" in entry, entry.get("refused")) for entry in gate.log] == [
             (False, None), (True, True), (False, None), (True, False), (False, None)]
         gate = reader.Gate("A", main.moment, None, [])
@@ -391,13 +421,12 @@ def test_a_failing_route_is_an_outcome_not_an_answer(main, broken, outcome):
 
 def test_search_finds_every_word_in_any_order_newest_first_and_read_matches_lcm_expand(main, tmp_path):
     found = json.loads(reader.search(RECORDS, {"query": "lindholm  FERRY"}))
-    assert found["total"] == 30 and found["hits"][0].startswith("message 30 ") and found["cut"]
-    assert len(found["hits"]) == reader.HITS
+    assert found["total"] == 30 and found["hits"][0].startswith("message 30 ") and found["has_more"]
+    assert len(found["hits"]) == 10  # lcm_grep's default
     assert json.loads(reader.search(RECORDS, {"query": "boat 30 ferry"}))["total"] == 1
     assert len(json.loads(reader.search(RECORDS, {"query": "ferry", "limit": 3}))["hits"]) == 3
+    assert len(json.loads(reader.search(RECORDS * 10, {"query": "ferry", "limit": 500}))["hits"]) == reader.HITS == 200
     assert "error" in json.loads(reader.search(RECORDS, {"query": " "}))
-    long = [{"id": "x", "time": 1.0, "session": "s", "text": "ferry " + "y" * 900}] * 30
-    assert sum(len(h) for h in json.loads(reader.search(long, {"query": "ferry"}))["hits"]) <= reader.ANSWER
     from hermes_lcm.mcp_reader import StoreReader
 
     with main.moment:
@@ -409,6 +438,73 @@ def test_search_finds_every_word_in_any_order_newest_first_and_read_matches_lcm_
         product = json.loads(reader.Gate("A", main.moment, store).call(
             "lcm_expand", {"externalized_ref": saved["id"][len("saved "):], **budget})[0])
         assert (ours["content"], ours["has_more"]) == (product["content"], product["has_more"]), budget
+
+
+def test_G_search_pages_and_bounds_time_as_lcm_grep_does(main):
+    """C3: the same most hits of a call as lcm_grep, an offset, and a from/to time filter."""
+    from hermes_lcm import tools
+
+    assert reader.HITS == tools._LCM_GREP_HARD_LIMIT_CAP
+    grep = next(d for d in reader.Gate("A", main.moment).definitions if d["name"] == "lcm_grep")
+    assert {"limit", "time_from", "time_to"} <= set(grep["inputSchema"]["properties"])
+    assert {"limit", "offset", "time_from", "time_to"} <= set(reader.SEARCH["inputSchema"]["properties"])
+    page = json.loads(reader.search(RECORDS, {"query": "ferry", "limit": 5, "offset": 5}))
+    assert [h.split(" ·")[0] for h in page["hits"]] == [f"message {i}" for i in range(25, 20, -1)] and page["has_more"]
+    bounded = json.loads(reader.search(RECORDS, {"query": "ferry", "time_from": 1010, "time_to": 1012}))
+    assert bounded["total"] == 3 and [h.split(" ·")[0] for h in bounded["hits"]] == [
+        "message 12", "message 11", "message 10"]
+    assert json.loads(reader.search(RECORDS, {"query": "ferry", "time_from": "1970-01-01T00:16:50Z",
+                                              "time_to": "1012"}))["total"] == 3
+    assert "error" in json.loads(reader.search(RECORDS, {"query": "ferry", "time_from": "yesterday"}))
+    summary = [{"id": "summary 1", "time": 5000.0, "span": [900.0, 1100.0], "session": "s", "text": "ferry plan"}]
+    assert json.loads(reader.search(summary, {"query": "ferry", "time_from": 1000, "time_to": 1001}))["total"] == 1
+    assert json.loads(reader.search(summary, {"query": "ferry", "time_from": 1200}))["total"] == 0
+
+
+def test_the_gate_holds_each_answer_under_the_cap_and_all_answers_under_the_set_aside(main):
+    """A.1: one cap for a single tool answer in every arm, cut with a note on how to get the rest; a budget for all
+    answers of a case equal to the set-aside; past it the reader is told to answer, and a case that calls again
+    ends on its own outcome, shown apart."""
+    big = [{"id": f"message {i}", "time": 1000.0 + i, "session": "s", "text": "ferry " + "word " * 300}
+           for i in range(200, 0, -1)]
+    shown = SimpleNamespace(system="s", user="u")
+    with main.moment:
+        for arm, call, cap in (("G", ("search", {"query": "ferry", "limit": 200}), 300),
+                               ("A", ("lcm_grep", {"query": "ferry", "limit": 200}), 80)):
+            gate = reader.Gate(arm, main.moment, None if arm == "G" else StoreReaderFor(main), big, cap=cap)
+            text, _ = gate.call(*call)
+            assert prompt.count(text) <= cap and text.endswith(reader.CUT.format(cap=cap)), arm
+        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+        outcome, reply, exchange, counts = reader.ask(Calls([("search", {"query": "ferry", "limit": 200})]), shown,
+                                                      gate)
+        results = [entry["result"] for entry in exchange]
+        assert outcome == "room used up" and reply is None and results[-1] == reader.ROOM_UP
+        assert prompt.count(json.dumps(exchange)) <= 1000 and len(results) < reader.LIMIT
+        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+        huge = ("search", {"query": "ferry " + "word " * 2000})  # a call that alone passes the room
+        outcome, _, exchange, counts = reader.ask(Calls([huge, "seven"]), shown, gate)
+        assert (outcome, counts["requests"], exchange[-1]["result"]) == ("room used up", 1, reader.ROOM_UP)
+        assert marks.by_code({"kind": "old fact", "expected": "x"}, outcome, reply) == marks.ROOM
+        gate = reader.Gate("G", main.moment, None, big, cap=300, budget=1000)
+
+        class Heeds(Calls):  # answers once it is told that the room is used up
+            def step(self, prompt_, tools, exchange):
+                if exchange and exchange[-1]["result"] == reader.ROOM_UP:
+                    return reader.Step(reply="seven")
+                return reader.Step(name="search", arguments={"query": "ferry"})
+
+        got = reader.ask(Heeds([]), shown, gate)
+        assert got[:2] == ("reply", "seven") and got[2][-1]["result"] == reader.ROOM_UP and len(got[2]) > 1
+    record = synthetic([{"A": {"mark": "right"}, "0": {"mark": marks.ROOM}}])
+    flips, _, _ = reading.compare(record, "0")
+    assert dict(flips["old fact"])["room arm"] == 1
+    assert "no reply within the room for tool answers (arm, A)" in reading.render(record, None)
+
+
+def StoreReaderFor(main):
+    from hermes_lcm.mcp_reader import StoreReader
+
+    return StoreReader(main.moment.db, main.moment.home, config=main.moment.config(), environ={})
 
 
 def test_export_holds_everything_the_tools_can_return_and_nothing_else(main, tmp_path, monkeypatch):
@@ -423,7 +519,12 @@ def test_export_holds_everything_the_tools_can_return_and_nothing_else(main, tmp
     text = {r["id"]: r["text"] for r in records}
     for store_id, calls in messages:
         for call in json.loads(calls) if calls else []:
-            assert call["function"]["arguments"] in text[f"message {store_id}"]
+            assert call["function"]["arguments"] in text[f"message {store_id}"] and call["id"] in text[
+                f"message {store_id}"]
+    answered = check_rows(main.moment.db, "SELECT store_id, tool_call_id FROM messages WHERE tool_call_id != ''")
+    assert answered and all(f"(answers the call {call})" in text[f"message {i}"] for i, call in answered)
+    sources = check_rows(main.moment.db, "SELECT node_id, source_type, source_ids FROM summary_nodes")
+    assert all(f"sources: {kind} {ids}" in text[f"summary {n}"] for n, kind, ids in sources)
     times = [r["time"] for r in records if r["time"] is not None]
     assert times == sorted(times, reverse=True)
     assert check.contains(tmp_path / "export.jsonl", list(fixture.MARKERS.values())) == set()
@@ -431,6 +532,31 @@ def test_export_holds_everything_the_tools_can_return_and_nothing_else(main, tmp
     with main.moment, pytest.raises(RehearsalError, match="free disk"):
         prompt.export(main.moment, tmp_path / "second.jsonl")
     assert not (tmp_path / "second.jsonl").exists()
+
+
+def test_G_changes_only_the_text_the_product_wrote(main):
+    """C2: only the fixed hint of a summary and the fixed line of a stub the product wrote (a stored content that
+    the product's own test takes for a stub) change for G; text a person or the agent wrote stays as it was, also
+    when it holds lcm_expand, Expand for details, or a whole stub among other words."""
+    stub = ('[Externalized tool output: tool=web_fetch; tool_call_id=c1; chars=9; bytes=9; '
+            'read it with lcm_expand(externalized_ref="r1.json"); ref=r1.json]')
+    assert prompt.plain(stub) == stub.replace('read it with lcm_expand(externalized_ref="r1.json")',
+                                              'read with id "saved r1.json"')
+    for written in ('run lcm_expand(externalized_ref="abc") and [Expand for details: mine]',
+                    f"I saw this earlier: {stub}", f"{stub} and then {stub}"):
+        assert prompt.plain(written) == written
+    assert prompt.line(("user", f"I saw this earlier: {stub}", None, None), search=True) == \
+        f"user: I saw this earlier: {stub}"
+    assert prompt.line(("tool", stub, None, "web_fetch"), search=True) == f"tool result (web_fetch): {prompt.plain(stub)}"
+    full, shown = prompts(main.moment, main.case)
+    a_tail, g_tail = full.texts, full.plain
+    assert len(a_tail) == len(g_tail) and any(a != g for a, g in zip(a_tail, g_tail))
+    assert all(a == g or ("lcm_expand(" in a and "lcm_expand(" not in g) for a, g in zip(a_tail, g_tail))
+    with main.moment:
+        for node_id in main.moment.frontier():
+            hint = f"\n[Expand for details: {main.moment.node(node_id).expand_hint}]"
+            assert main.moment.part(node_id, "A").endswith(hint)
+            assert main.moment.part(node_id, "G") == main.moment.part(node_id, "A")[:-len(hint)]
 
 
 @pytest.mark.parametrize("reply, mark", [
@@ -456,13 +582,28 @@ def test_person_sheet():
     cases = [{"question": f"q{i}", "expected": "e", "kind": "action" if i == 3 else "rule"} for i in range(13)]
     replies = {(i, arm): f"r{i}{arm}" for i in range(13) for arm in ("A", "0")}
     marked = {key: {"mark": "right", "by": "code"} for key in replies}  # code's marks are drawn too
-    rows, key = marks.sheet(replies, cases, marked)
-    again, key2 = marks.sheet(replies, cases, marked)
+    rows, key = marks.sheet(replies, cases, marked, "a private key")
+    again, key2 = marks.sheet(replies, cases, marked, "a private key")
     assert len(rows) == 3 and sorted((v["case"], v["arm"]) for v in key.values()) == \
         sorted((v["case"], v["arm"]) for v in key2.values())
     assert not set(key) & set(key2)  # ids are random, not drawn from the public seed
-    assert all(set(row) == set(marks.SHEET) and row["person"] is None for row in rows)
-    assert all(row["reply"] == replies[key[row["id"]]["case"], key[row["id"]]["arm"]] for row in rows)
+    drawn = {tuple(sorted((v["case"], v["arm"]) for v in marks.sheet(replies, cases, marked, k)[1].values()))
+             for k in ("one key", "another key", "a third key", 20261218)}
+    assert len(drawn) > 1  # which replies go to the person follows the run's key
+
+
+def test_the_draw_for_the_person_follows_the_private_key_not_a_public_seed(ran):
+    """D2: the public record says only how many replies were drawn; which ones follows the run's private key."""
+    import random as random_
+
+    key = json.loads((ran.out / chain.PRIVATE / "person-key.json").read_text())
+    drawn = sorted((v["case"], v["arm"]) for v in key.values())
+    held = json.loads((ran.out / chain.PRIVATE / chain.STATE).read_text())["key"]
+    eligible = sorted((row["case"], arm) for row in ran.record["cases"] for arm, v in row["arms"].items()
+                      if "outcome" in v and v["mark"] != marks.FAILED)
+    assert len(drawn) == ran.record["drawn_for_person"] == math.ceil(len(eligible) / 10) and len(held) == 32
+    assert drawn == sorted(random_.Random(held).sample(eligible, len(drawn)))
+    assert "key" not in (ran.out / chain.PUBLIC).read_text() and held not in (ran.out / chain.PUBLIC).read_text()
 
 
 def test_moment_range_resamples_whole_moments():
@@ -486,7 +627,18 @@ def test_reading_leaves_failed_runs_and_refused_arms_out_and_keeps_the_limit_apa
                         {"A": right, "0": {"mark": marks.LIMIT}}, {"A": wrong, "0": right}])
     flips, left, _ = reading.compare(record, "0")
     assert left == {"the run failed (route error)": 2, prompt.OVER: 1}
-    assert dict(flips["old fact"]) == {"paired": 2, "to arm": 1, "to A": 1, "limit A": 0, "limit arm": 1}
+    assert dict(flips["old fact"]) == {"paired": 2, "to arm": 1, "to A": 1, "limit A": 0, "limit arm": 1,
+                                       "room A": 0, "room arm": 0}
+
+
+def test_two_runs_of_A_leave_out_every_case_where_either_run_failed():
+    """D1: a failed run of A or of A again takes the case out of that line, counted apart; no pair, no share."""
+    right, wrong, failed = {"mark": "right"}, {"mark": "wrong"}, {"mark": marks.FAILED, "outcome": "timeout"}
+    text = reading.render(synthetic([{"A": right, "A2": failed}, {"A": failed, "A2": right}, {"A": right, "A2": wrong},
+                                     {"A": right, "A2": right}]), None)
+    assert "The two runs of A: 1 of 2 paired cases carry different marks; 2 cases left out because a run failed." in text
+    text = reading.render(synthetic([{"A": right, "A2": failed}]), None)
+    assert "The two runs of A: no valid pair; 1 cases left out because a run failed." in text and " of 0 " not in text
 
 
 CASES = [
@@ -568,10 +720,13 @@ def test_chain_marks_counts_and_writes_nothing_into_the_moments(ran):
 def test_private_files_and_the_public_allowlist(ran):
     private = ran.out / chain.PRIVATE
     assert stat.S_IMODE(private.stat().st_mode) == 0o700
-    assert {path.name for path in private.iterdir()} >= {"prompts.jsonl", "exchanges.jsonl", "judge-input.jsonl",
+    assert {path.name for path in private.iterdir()} >= {"cases", "judge-input.jsonl", "judged.json",
                                                          "judge-key.json", "person-sheet.jsonl", "person-key.json",
-                                                         "progress.jsonl", "state.json", "tools.json"}
-    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in private.iterdir())
+                                                         "state.json", "tools.json"}
+    files = [path for path in private.rglob("*") if path.is_file()]
+    assert len(files) > 10 and all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in files)
+    assert stat.S_IMODE((private / chain.CASES).stat().st_mode) == 0o700 and not list(private.rglob("*.new"))
+    assert stat.S_IMODE((ran.out / chain.PUBLIC).stat().st_mode) == 0o644
     text = (ran.out / chain.PUBLIC).read_text(encoding="utf-8")
     words = [*fixture.MARKERS.values(), "ferry", "Lindholm", "pier", "o'clock", "Covers", "boat", "bluefinch"]
     assert not any(word.lower() in text.lower() for word in words)
@@ -589,8 +744,8 @@ def test_private_files_and_the_public_allowlist(ran):
 def test_the_judge_gets_the_case_and_the_reply_only_under_random_ids(ran, tmp_path):
     items = [json.loads(line) for line in (ran.out / chain.PRIVATE / "judge-input.jsonl").read_text().splitlines()]
     key = json.loads((ran.out / chain.PRIVATE / "judge-key.json").read_text())
-    replies = {(row["case"], row["arm"]): row["reply"] for row in map(json.loads, (
-        ran.out / chain.PRIVATE / "exchanges.jsonl").read_text().splitlines())}
+    replies = {(i, arm): line["reply"] for i, result in case_files(ran.out).items()
+               for arm, line in result["arms"].items()}
     assert len(items) == sum(1 for row in ran.record["cases"] for v in row["arms"].values() if v.get("by") == "judge")
     for item in items:
         case_index, arm = key[item["id"]]
@@ -629,10 +784,18 @@ def test_reading_prints_no_verdict_and_no_size(ran):
 
 def test_no_word_from_after_T_in_any_prompt_or_tool_answer(ran):
     words = list(fixture.MARKERS.values())
-    files = [ran.out / chain.PRIVATE / name for name in ("prompts.jsonl", "exchanges.jsonl", "judge-input.jsonl")]
-    assert all(check.contains(path, words) == set() for path in files)
-    answers_ = [entry["result"] for line in files[1].read_text().splitlines() for entry in json.loads(line)["exchange"]]
+    files = [*sorted((ran.out / chain.PRIVATE / chain.CASES).iterdir()), ran.out / chain.PRIVATE / "judge-input.jsonl"]
+    assert len(files) == len(ran.cases) + 1 and all(check.contains(path, words) == set() for path in files)
+    answers_ = [entry["result"] for result in case_files(ran.out).values() for line in result["arms"].values()
+                for entry in line.get("exchange", [])]
     assert any("Ferry note" in answer for answer in answers_)  # the tools did answer from the store
+    assert all(line["prompt"]["user"] for result in case_files(ran.out).values() for line in result["arms"].values()
+               if "prompt" in line)
+
+
+def case_files(out):
+    folder = Path(out) / chain.PRIVATE / chain.CASES
+    return {int(path.stem.split("-")[1]): json.loads(path.read_text()) for path in folder.glob("case-*.json")}
 
 
 def test_a_changed_case_file_stops_the_run(ran, tmp_path):
@@ -652,6 +815,9 @@ class Clocks(reader.Route):
 
     def __init__(self):
         self.seen = []
+
+    def fingerprint(self):
+        return "clocks"
 
     def step(self, prompt_, tools, exchange):
         with closing(sqlite3.connect(":memory:")) as conn:
@@ -676,25 +842,182 @@ def test_only_prompt_building_and_tool_calls_run_at_T(ran, tmp_path, monkeypatch
 
 
 def test_a_stopped_run_continues_where_it_stopped(ran, tmp_path, monkeypatch):
+    """B1: a case's results are written once, whole, when all its arms are settled; continuing keeps a case with
+    its file and does every other case again from the start; continuing a finished run changes nothing."""
     ask, calls = reader.ask, []
 
     def stopping(*args, **kwargs):
         calls.append(1)
-        if len(calls) == 4:
+        if len(calls) == 8:
             raise KeyboardInterrupt
         return ask(*args, **kwargs)
 
+    out = tmp_path / "run"
     monkeypatch.setattr(reader, "ask", stopping)
     with pytest.raises(KeyboardInterrupt):
-        chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES), marks.ScriptedJudge())
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    kept = case_files(out)
+    assert set(kept) == {0} and not (out / chain.PUBLIC).exists()  # case 0 settled; the case cut off left nothing
+    cases = out / chain.PRIVATE / chain.CASES
+    (cases / "case-4.json.new").write_text('{"row": {}, "arm', encoding="utf-8")  # a write cut by a kill
     monkeypatch.setattr(reader, "ask", lambda *a, **k: (calls.append(2), ask(*a, **k))[1])
-    record = chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
-                         marks.ScriptedJudge())
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     total = sum(1 for row in ran.record["cases"] for v in row["arms"].values() if "outcome" in v)
-    assert calls.count(2) == total - 3 and record["complete"] and marks_of(record) == marks_of(ran.record)
-    with pytest.raises(RehearsalError, match="another run"):
-        chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
-                    marks.ScriptedJudge(), window=100_000)
+    settled = sum(1 for line in kept[0]["arms"].values() if "exchange" in line)
+    assert settled == 6 and calls.count(2) == total - settled and record["complete"]
+    assert marks_of(record) == marks_of(ran.record) and case_files(out)[0] == kept[0]
+    before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in out.rglob("*") if path.is_file()}
+    tools = json.loads((out / chain.PRIVATE / "tools.json").read_text())
+    assert set(tools) == set(prompt.ARMS) and all(tools.values())
+    again = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    after = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in out.rglob("*") if path.is_file()}
+    assert again == record and after == before and calls.count(2) == total - settled
+
+
+def test_an_export_without_its_hash_is_built_again(ran, tmp_path, monkeypatch):
+    """B1: a moment's export is written whole with its hash beside it; a cut or unhashed export is built again."""
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    exports = sorted((out / chain.PRIVATE).glob("export-*.jsonl"))
+    assert len(exports) == 2 and all(prompt.kept_export(path) == path for path in exports)
+    good = exports[0].read_bytes()
+    exports[0].write_bytes(good[: len(good) // 2])
+    assert prompt.kept_export(exports[0]) is None
+    hashed = exports[1].with_name(exports[1].name + ".sha256")
+    hashed.rename(tmp_path / "away")
+    assert prompt.kept_export(exports[1]) is None
+    built, export = [], prompt.export
+    monkeypatch.setattr(prompt, "export", lambda moment, path: (built.append(Path(path).name), export(moment, path))[1])
+    for path in (out / chain.PRIVATE / chain.CASES).glob("case-*.json"):
+        path.rename(tmp_path / path.name)  # every case to do again
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert sorted(built) == [p.name for p in exports] and exports[0].read_bytes() == good
+
+
+@pytest.mark.parametrize("change, words", [
+    ({"window": 100_000}, "window"), ({"answers": 30_000}, "room for tool answers"), ({"reserve": 10_000}, "reserve"),
+    ({"cap": 4_000}, "cap on one tool answer"), ({"step_seconds": 60}, "time limit of a step"),
+    ({"route": "other rules"}, "reader route's script or model"), ({"counter": "exact"}, "token counter"),
+    ({"judge": "other"}, "judge route's script or model"), ({"built": "changed"}, "stage 1 build")])
+def test_a_continued_run_is_bound_to_everything_that_can_change_an_answer(ran, tmp_path, monkeypatch, change, words):
+    """B2: the run's state binds the case file, the routes and their fingerprints, the counter, the window, the
+    reserve, the set-aside, the cap and the time limit; any difference stops the run and says which."""
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    change = dict(change)
+    route = reader.ScriptedReader(RULES[:-1] if change.pop("route", None) else RULES)
+    if change.pop("counter", None):
+        monkeypatch.setattr(chain, "counter", lambda: "exact")
+    if change.pop("judge", None):
+        monkeypatch.setattr(marks.ScriptedJudge, "fingerprint", lambda self: "another judge")
+    if change.pop("built", None):
+        digest = chain.digest
+        monkeypatch.setattr(chain, "digest", lambda path: "0" * 64 if Path(path).name == run.RECORD_NAME else digest(path))
+    with pytest.raises(RehearsalError, match=f"another {re.escape(words)}$"):
+        chain.chain(ran.base / "built", ran.path, out, route, marks.ScriptedJudge(), **change)
+
+
+class Slow(reader.Route):
+    """A route whose step waits until it is cancelled (or, if ``deaf``, ignores the cancel)."""
+    name = "scripted"
+
+    def __init__(self, deaf=False, wait=5.0):
+        import threading
+
+        self.deaf, self.wait, self.stop, self.ended, self.cancelled = deaf, wait, threading.Event(), [], 0
+
+    def fingerprint(self):
+        return "slow"
+
+    def cancel(self):
+        self.cancelled += 1
+        if not self.deaf:
+            self.stop.set()
+
+    def step(self, prompt_, tools, exchange):
+        self.stop.wait(self.wait)
+        self.ended.append(time.monotonic())
+        return reader.Step(reply="late", usage={"input_tokens": 11})
+
+
+def test_a_step_over_its_time_limit_is_cancelled_and_waited_for(main, monkeypatch):
+    """B3: the harness cancels a step over its limit and waits for it to end before anything else runs at T; a
+    route that does not end within the grace time stops the run."""
+    shown = SimpleNamespace(system="s", user="u")
+    route = Slow()
+    got = reader.ask(route, shown, reader.Gate("A", main.moment), step_seconds=0.1, grace=2.0)
+    done = time.monotonic()
+    assert got[0] == "timeout" and route.cancelled == 1 and route.ended and route.ended[0] <= done
+    assert got[3]["input_tokens"] == 11  # what the cancelled request cost is counted (D3)
+    deaf = Slow(deaf=True, wait=1.0)
+    with pytest.raises(reader.Stuck):
+        reader.ask(deaf, shown, reader.Gate("A", main.moment), step_seconds=0.1, grace=0.2)
+    assert deaf.cancelled == 1
+    deaf.stop.wait(1.5)
+
+
+def test_a_route_that_does_not_end_stops_the_run_and_the_same_command_continues(ran, tmp_path, monkeypatch):
+    """B3 in the chain: the failure is recorded, the run stops, and running it again continues."""
+    monkeypatch.setattr(reader, "GRACE", 0.2)
+    out = tmp_path / "run"
+    deaf = Slow(deaf=True, wait=1.0)
+    with pytest.raises(RehearsalError, match="did not end"):
+        chain.chain(ran.base / "built", ran.path, out, deaf, marks.ScriptedJudge(), step_seconds=0.1)
+    assert json.loads((out / chain.PRIVATE / "stopped.json").read_text())["case"] == 0 and not case_files(out)
+    time.sleep(1.0)
+    quick = Slow(wait=0.0)
+    record = chain.chain(ran.base / "built", ran.path, out, quick, marks.ScriptedJudge(), step_seconds=0.1)
+    assert record["complete"] and quick.ended
+
+
+def test_a_reentered_clock_leaves_every_connection_usable(tmp_path):
+    """B4: a connection opened at one moment still reads that moment's SQL clock after the clock is left and
+    entered again."""
+    from datetime import datetime, timezone
+
+    one, two = datetime(2025, 3, 1, tzinfo=timezone.utc).timestamp(), datetime(2025, 9, 1, tzinfo=timezone.utc).timestamp()
+    with clock.at(one):
+        first = sqlite3.connect(":memory:")
+    with clock.at(two):
+        second = sqlite3.connect(":memory:")
+        assert first.execute("SELECT date('now')").fetchone()[0] == "2025-03-01"
+    assert first.execute("SELECT date('now')").fetchone()[0] == "2025-03-01"
+    assert second.execute("SELECT date('now')").fetchone()[0] == "2025-09-01"
+    first.close()
+    second.close()
+
+
+def test_a_failed_request_is_counted_with_its_tokens(main):
+    """D3: every request is counted, a failed one too, with the tokens the route reports for it."""
+    class Failing(Calls):
+        def step(self, prompt_, tools, exchange):
+            if exchange:
+                error = RuntimeError("route down")
+                error.usage = {"input_tokens": 40, "output_tokens": 2}
+                raise error
+            return reader.Step(name="lcm_describe", arguments={}, usage={"input_tokens": 7})
+
+    shown = SimpleNamespace(system="s", user="u")
+    gate = reader.Gate("A", main.moment, StoreReaderFor(main))
+    outcome, _, _, counts = reader.ask(Failing([]), shown, gate)
+    assert outcome == "route error" and counts["requests"] == 2
+    assert (counts["input_tokens"], counts["output_tokens"]) == (47, 2) and gate.log[-1]["input_tokens"] == 40
+    got = reader.ask(Calls([reader.Step(reply=None, usage={"input_tokens": 9})]), shown, reader.Gate("A", main.moment))
+    assert got[0] == "bad reply" and got[3]["input_tokens"] == 9
+
+
+def test_blind_ids_do_not_follow_a_seeded_generator(ran, tmp_path):
+    """D5: with Python's generator seeded the same and every input the same, two runs draw other ids."""
+    import random as random_
+
+    keys = []
+    for name in ("one", "two"):
+        random_.seed(7)
+        chain.chain(ran.base / "built", ran.path, tmp_path / name, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+        keys.append({kind: set(json.loads((tmp_path / name / chain.PRIVATE / f"{kind}-key.json").read_text()))
+                     for kind in ("judge", "person")})
+    assert keys[0]["judge"] and not keys[0]["judge"] & keys[1]["judge"]
+    assert keys[0]["person"] and not keys[0]["person"] & keys[1]["person"]
 
 
 def test_route_names_come_from_a_fixed_list(ran, tmp_path):

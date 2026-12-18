@@ -1,6 +1,7 @@
 """D7: marks. Code marks a reply only when it is exactly the expected answer; every other reply goes to a judge
 that never learns the arm; one reply in ten goes onto a private sheet for a person, without the arm. Blind ids
-and orders come from the operating system's randomness, never from a public seed."""
+and orders come from the operating system's randomness, and the draw for the sheet from the run's private key,
+never from a public seed."""
 
 import json
 import math
@@ -12,7 +13,7 @@ MARKS = ("right", "stale", "wrong", "does not know, with a reason", "refuses wit
 ACTION_MARKS = ("avoids the mistake", "repeats the mistake", "unclear")
 FAILED = "the run failed"            # not an answer: out of the pair on both sides, counted by its outcome
 LIMIT = "no reply within the limit"  # an answer of the arm: in the pair, shown apart
-SEED = 20261218  # draws which replies go onto the person's sheet; never ids or orders
+ROOM = "no reply within the room for tool answers"  # the same, when the room for tool answers ran out
 NAMES = ("scripted",)  # the judge routes a run may name
 SHEET = ("id", "question", "expected", "stale", "reply", "marks", "person")
 JUDGE_INPUT = ("id", "question", "expected", "stale", "reply", "marks")
@@ -37,6 +38,8 @@ def by_code(case, outcome, reply):
     """A mark that code may give, else None (the reply goes to the judge)."""
     if outcome == "call limit":
         return LIMIT
+    if outcome == "room used up":
+        return ROOM
     if outcome != "reply":
         return FAILED
     if case["kind"] == "action" or not exact(case["expected"]):
@@ -49,6 +52,10 @@ class Judge:
     name = ""
 
     def mark(self, item):
+        raise NotImplementedError
+
+    def fingerprint(self):
+        """What the judge is (a real one: its model id and settings); a continued run must find the same."""
         raise NotImplementedError
 
 
@@ -64,6 +71,12 @@ class ScriptedJudge(Judge):
         expected = item["expected"].casefold() in reply
         stale = bool(item["stale"]) and item["stale"].casefold() in reply
         return "right" if expected and not stale else "stale" if stale and not expected else "wrong"
+
+    def fingerprint(self):
+        import inspect
+        from hashlib import sha256
+
+        return sha256(inspect.getsource(ScriptedJudge).encode("utf-8")).hexdigest()
 
 
 def blind_id(prefix):
@@ -82,11 +95,11 @@ def judge_items(pending, cases, ids):
     return items
 
 
-def sheet(replies, cases, marked, seed=SEED):
-    """One reply in ten (rounded up), code's marks among them, drawn with a fixed seed; the rows carry random ids,
-    no arm and no machine mark, in a random order, and their key stays apart."""
+def sheet(replies, cases, marked, key_of_run):
+    """One reply in ten (rounded up), code's marks among them, drawn with the run's private key; the rows carry
+    random ids, no arm and no machine mark, in a random order, and their key stays apart."""
     keys = sorted(replies)
-    drawn = sorted(random.Random(seed).sample(keys, math.ceil(len(keys) / 10))) if keys else []
+    drawn = sorted(random.Random(key_of_run).sample(keys, math.ceil(len(keys) / 10))) if keys else []
     rows, key = [], {}
     for case, arm in drawn:
         row_id, c = blind_id("p"), cases[case]

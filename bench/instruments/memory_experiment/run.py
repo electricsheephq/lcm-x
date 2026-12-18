@@ -5,7 +5,7 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
     run.py verify --out OUT [--words WORDS]
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
-                 [--window TOKENS] [--answers TOKENS] [--step-seconds SECONDS]
+                 [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 
@@ -214,6 +214,8 @@ def main(argv=None):
     ask.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
     ask.add_argument("--window", type=int, default=200_000)
     ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
+    ask.add_argument("--reserve", type=int, default=20_000, help="tokens every arm sets aside for an arm's own text")
+    ask.add_argument("--cap", type=int, default=8_000, help="tokens of one tool answer")
     ask.add_argument("--step-seconds", type=float, default=600.0, help="the time a route may take for one step")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
@@ -236,7 +238,7 @@ def main(argv=None):
 
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script),
                                      JUDGES[args.judge](), window=args.window, answers=args.answers,
-                                     step_seconds=args.step_seconds)
+                                     reserve=args.reserve, cap=args.cap, step_seconds=args.step_seconds)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "read":
                 from . import chain

@@ -2,6 +2,7 @@
 path"). Product code is not changed: the process's wall clock, the ``datetime`` names of the product's modules and
 the database's own "now" on every connection opened meanwhile are swapped for clocks that read T."""
 
+import atexit
 import importlib
 import sqlite3
 import sys
@@ -16,6 +17,10 @@ SQL_CLOCKS = ("strftime", "datetime", "date", "time", "julianday", "unixepoch")
 ALL = ("wall", "calendar", "database")
 PARTS = ALL  # the clocks that ``at`` sets; the tests take each out
 LOCK = threading.RLock()
+# One private connection for the whole process that computes the database clocks; it is never closed, so that a
+# connection opened at T keeps its clock after the block ends and after the clock is entered again.
+REAL, REAL_LOCK = sqlite3.connect(":memory:", check_same_thread=False), threading.Lock()
+atexit.register(REAL.close)
 
 
 READING_PATH = ("engine", "mcp_reader", "tools", "readonly_store", "summary_prefix", "summary_stamps",
@@ -49,8 +54,6 @@ def clocks(now, parts=None):
     and ``utcnow``, and the database's "now" in every connection opened inside the block."""
     parts = PARTS if parts is None else parts
     connect = sqlite3.connect
-    real = connect(":memory:", check_same_thread=False)
-    lock = threading.Lock()
 
     class Frozen(datetime):
         frozen = True
@@ -66,7 +69,7 @@ def clocks(now, parts=None):
     def frozen_connect(*args, **kwargs):
         connection = connect(*args, **kwargs)
         for name in SQL_CLOCKS:
-            connection.create_function(name, -1, _sql_clock(name, now, real, lock))
+            connection.create_function(name, -1, _sql_clock(name, now, REAL, REAL_LOCK))
         return connection
 
     with LOCK:
@@ -90,7 +93,6 @@ def clocks(now, parts=None):
         finally:
             for module, previous in targets.items():
                 module.datetime = previous
-            real.close()
         late = sorted(module.__name__ for module in _product_modules() if id(module) not in loaded)
         if late:  # its clock was not set during the call
             raise RuntimeError("a product module was first loaded while the clocks read T: " + ", ".join(late))

@@ -6,7 +6,7 @@ import random
 from collections import Counter
 from statistics import median
 
-from .marks import FAILED, LIMIT, good
+from .marks import FAILED, LIMIT, ROOM, good
 from .prompt import ARMS
 
 SEED, DRAWS = 20261219, 10_000
@@ -56,6 +56,8 @@ def compare(record, arm):
         row["to A"] += pair == (True, False)
         row["limit A"] += a["mark"] == LIMIT
         row["limit arm"] += b["mark"] == LIMIT
+        row["room A"] += a["mark"] == ROOM
+        row["room arm"] += b["mark"] == ROOM
         pairs.setdefault(case["moment"], []).append(pair)
     return flips, left, moment_range(pairs)
 
@@ -63,9 +65,10 @@ def compare(record, arm):
 def render(record, person=None):
     """The reading as text tables. ``person``: the person's sheet against the machine's marks, by who marked."""
     lines = [f"Reader route: {record['reader']}; judge route: {record['judge']}; token counter: {record['counter']}; "
-             f"window {record['window']}, set aside for tool answers {record['answers']}.", ""]
+             f"window {record['window']}, set aside for tool answers {record['answers']}, reserve for an arm's own "
+             f"text {record.get('reserve', '-')}, cap on one tool answer {record.get('cap', '-')}.", ""]
     lines += ["| arm | kind | paired | right only under the arm | right only under A | no reply within the limit "
-              "(arm, A) |", "|---|---|---|---|---|---|"]
+              "of calls (arm, A) | no reply within the room for tool answers (arm, A) |", "|---|---|---|---|---|---|---|"]
     lefts, ranges = {}, {}
     for arm in ARMS:
         if arm == "A":
@@ -74,7 +77,7 @@ def render(record, person=None):
         lefts[arm], ranges[arm] = left, span
         for kind, row in sorted(flips.items()):
             lines.append(f"| {arm} | {kind} | {row['paired']} | {row['to arm']} | {row['to A']} | "
-                         f"{row['limit arm']}, {row['limit A']} |")
+                         f"{row['limit arm']}, {row['limit A']} | {row['room arm']}, {row['room A']} |")
     lines += ["", "Range for planning, moments resampled (arm right minus A right, share of paired cases):", ""]
     lines += ["| arm | low | high |", "|---|---|---|"]
     for arm, span in ranges.items():
@@ -82,9 +85,16 @@ def render(record, person=None):
     lines += ["", "Cases out of each pair, by reason:", "", "| arm | reason | cases |", "|---|---|---|"]
     for arm, left in lefts.items():
         lines += [f"| {arm} | {reason} | {n} |" for reason, n in sorted(left.items())]
-    paired = [case for case in record["cases"] if all("mark" in case["arms"].get(a, {}) for a in ("A", "A2"))]
+    both = [case for case in record["cases"] if all("mark" in case["arms"].get(a, {}) for a in ("A", "A2"))]
+    paired = [case for case in both if FAILED not in (case["arms"]["A"]["mark"], case["arms"]["A2"]["mark"])]
     differ = sum(case["arms"]["A"]["mark"] != case["arms"]["A2"]["mark"] for case in paired)
-    lines += ["", f"The two runs of A: {differ} of {len(paired)} paired cases carry different marks."]
+    failed = len(both) - len(paired)
+    lines.append("")
+    if paired:
+        lines.append(f"The two runs of A: {differ} of {len(paired)} paired cases carry different marks; "
+                     f"{failed} cases left out because a run failed.")
+    else:
+        lines.append(f"The two runs of A: no valid pair; {failed} cases left out because a run failed.")
     if person is None:
         lines.append("Judge and person: the person's sheet has not been read.")
     else:
