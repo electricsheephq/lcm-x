@@ -1,6 +1,7 @@
 """Offline proof of stage 2 (D4 to D8 and the reading of RULE.md): scripted reader and judge, generated stores."""
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -24,7 +25,8 @@ PROOFS = [("handover", "early"), ("handover", "batch"), ("continued", "turn")]
 QUESTIONS = {"early": "Which ferry leaves first?", "batch": "When does the last ferry to Lindholm leave?",
              "turn": "Which row holds the beans?"}
 YEAR = 365 * 86400.0
-EXPECTED = {"0": {"summaries"}, "A": set(), "N": {"summaries"}, "G": {"note", "tools"}, "X": {"extra"}, "A2": set()}
+EXPECTED = {"0": {"summaries"}, "A": set(), "N": {"summaries"}, "G": {"note", "tools", "summaries", "tail"},
+            "X": {"extra"}, "A2": set()}
 
 
 def rollback_copy(source, target):
@@ -75,12 +77,17 @@ def main(stores):
     return stores("handover", "batch")
 
 
+def tools_of(moment):
+    return {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
+
+
 def prompts(moment, case, **budget):
-    """Every arm's prompt on one moment, at T."""
+    """Every arm's prompt on one moment, at T (an arm refused for the case is left out)."""
     with clock.at(moment.t_time), moment:
-        found = prompt.evidence(moment, case["question"], **budget)
-        return found, {arm: prompt.render(moment, found, arm, case, reader.Gate(arm, moment).definitions)
-                       for arm in prompt.ARMS}
+        tools = tools_of(moment)
+        found = prompt.evidence(moment, case, tools, **budget)
+        return found, {arm: prompt.render(moment, found, arm, case, tools[arm]) for arm in prompt.ARMS
+                       if arm not in found.refused}
 
 
 def test_prompt_of_every_arm_matches_the_stopped_replay(proof):
@@ -88,20 +95,21 @@ def test_prompt_of_every_arm_matches_the_stopped_replay(proof):
     the one run to the end and rebuilt as of T."""
     found_a, stopped = prompts(proof.stopped, proof.case)
     found_c, rebuilt = prompts(proof.moment, proof.case)
-    assert (found_a.nodes, found_a.tail, found_a.left) == (found_c.nodes, found_c.tail, found_c.left)
-    assert found_c.nodes and found_c.tail
+    assert (found_a.nodes, found_a.tail, found_a.left, found_a.refused) == \
+        (found_c.nodes, found_c.tail, found_c.left, found_c.refused)
+    assert found_c.nodes and found_c.tail and set(rebuilt) >= {"0", "A", "G", "X", "A2"}
     repaired = proof.info["nodes"]["fragment"] if proof.stop == "batch" else None
     with proof.moment:
         opened = proof.moment.opened(found_c.nodes)
-    for arm in prompt.ARMS:
+    for arm in rebuilt:
         left, right = dict(stopped[arm].sections), dict(rebuilt[arm].sections)
         assert stopped[arm].tools == rebuilt[arm].tools, arm
         if repaired in (opened if prompt.ARMS[arm].opened else found_c.nodes):
             # The named limit: a summary repaired after T keeps its sources and dates; its wording is today's.
+            form = "0" if not prompt.ARMS[arm].dated else "G" if prompt.ARMS[arm].search else "A"
             with proof.stopped, proof.moment:
-                dated = prompt.ARMS[arm].dated
-                old, new = proof.stopped.part(repaired, dated), proof.moment.part(repaired, dated)
-            assert old != new and old.splitlines()[:2 if dated else 1] == new.splitlines()[:2 if dated else 1]
+                old, new = proof.stopped.part(repaired, form), proof.moment.part(repaired, form)
+            assert old != new and old.splitlines()[:2] == new.splitlines()[:2]
             left["summaries"] = left["summaries"].replace(old, "<repaired>")
             right["summaries"] = right["summaries"].replace(new, "<repaired>")
         assert left == right, arm
@@ -117,14 +125,18 @@ def test_arms_differ_from_A_only_by_their_name(main):
     assert {arm: prompt.changed(a) for arm, a in prompt.ARMS.items()} == {
         "0": {"dated"}, "A": set(), "N": {"opened"}, "G": {"search"}, "X": {"extra"}, "A2": set()}
     assert differing(shown) == EXPECTED
-    covers = re.compile(r"^Covers: [^\n]*\n", re.MULTILINE)
-    assert shown["0"].sections["summaries"] == covers.sub("", shown["A"].sections["summaries"])
-    assert "Covers: " in shown["A"].sections["summaries"]
+    a, zero = shown["A"].sections["summaries"], shown["0"].sections["summaries"]
+    assert zero == re.sub(r"^Covers: [^\n]* (\(#\d+ to #\d+\)\.)$", r"Covers: \1", a, flags=re.MULTILINE)
+    assert "08:00Z" in a and "08:00Z" not in zero and re.findall(r"#\d+ to #\d+", zero) == re.findall(r"#\d+ to #\d+", a)
     with main.moment:
         opened = main.moment.opened(found.nodes)
         assert len(opened) > len(found.nodes)
-        assert shown["N"].sections["summaries"] == prompt.SEPARATOR.join(main.moment.part(n, True) for n in opened)
-    assert "lcm_" not in shown["G"].system and [t["name"] for t in shown["G"].tools] == ["search"]
+        assert shown["N"].sections["summaries"] == prompt.SEPARATOR.join(main.moment.part(n) for n in opened)
+    g = shown["G"]
+    assert [t["name"] for t in g.tools] == ["search", "read"]
+    assert not [hint for hint in ("lcm_", "[Expand for details") if hint in g.system + g.user]
+    assert "lcm_expand(" in shown["A"].user and "[Expand for details" in shown["A"].user
+    assert g.sections["summaries"] == re.sub(r"\n\[Expand for details: [^\n]*\]", "", a)
     assert shown["X"].sections["extra"] == prompt.EXTRA_HEAD + main.case["extra"]["text"]
 
 
@@ -135,17 +147,14 @@ def test_an_arm_that_changes_more_than_its_name_is_seen(main, monkeypatch):
 
 
 def test_arm_A_is_the_assemblers_own_text(main, monkeypatch):
+    found, shown = prompts(main.moment, main.case)
     with clock.at(main.moment.t_time), main.moment:
-        found = prompt.evidence(main.moment, main.case["question"])
-        budget = prompt.WINDOW - prompt.RESERVE - prompt.count(prompt.SYSTEM) - \
-            prompt.count(prompt.QUESTION_HEAD + main.case["question"])
-        _, content = main.moment.assembled(budget)
-        shown = prompt.render(main.moment, found, "A", main.case, [])
-        assert shown.sections["summaries"] == content
+        ids, content = main.moment.assembled(10 ** 6)
+    assert ids == found.nodes and shown["A"].sections["summaries"] == content
     part = prompt.Moment.part
-    monkeypatch.setattr(prompt.Moment, "part", lambda self, n, dated: part(self, n, dated) + " ")
-    with pytest.raises(prompt.Refused, match=prompt.MISMATCH), main.moment:
-        prompt.evidence(main.moment, main.case["question"])
+    monkeypatch.setattr(prompt.Moment, "part", lambda self, n, form="A": part(self, n, form) + " ")
+    with pytest.raises(prompt.Refused, match=prompt.MISMATCH):
+        prompts(main.moment, main.case)
 
 
 @pytest.mark.parametrize("taken_out", [False, True])
@@ -160,12 +169,12 @@ def test_dates_of_A_survive_a_slow_lookup(main, monkeypatch, taken_out):
         monkeypatch.setattr(prompt, "undeadlined", lambda derive: derive)
     moment = prompt.Moment(main.moment.db, main.moment.home, main.moment.session, main.moment.t_time)
     if taken_out:
-        with pytest.raises(prompt.Refused, match=prompt.UNDATED), moment:
-            prompt.evidence(moment, main.case["question"])
+        with pytest.raises(prompt.Refused, match=prompt.UNDATED):
+            prompts(moment, main.case)
     else:
+        found, _ = prompts(moment, main.case)
         with moment:
-            found = prompt.evidence(moment, main.case["question"])
-            assert all("\nCovers: " in moment.part(n, True) for n in found.nodes)
+            assert all("\nCovers: " in moment.part(n) for n in found.nodes)
 
 
 def dated_store(directory):
@@ -182,49 +191,57 @@ def dated_store(directory):
 
 
 @pytest.mark.parametrize("taken_out", [False, True])
-def test_arm_0_takes_stored_dates_out(tmp_path, monkeypatch, taken_out):
-    from hermes_lcm import summary_stamps
-
+def test_arm_0_loses_the_dates_and_keeps_the_source_ids(tmp_path, main, monkeypatch, taken_out):
+    """Dates written into the stored text and dates added at render: both go, the id range stays."""
     moment, node = dated_store(tmp_path)
     if taken_out:
-        monkeypatch.setattr(summary_stamps, "strip_leading_coverage_lines", lambda text: text)
+        monkeypatch.setattr(prompt, "undated", lambda part: part)
     with moment:
-        assert ("Covers: " in moment.part(node, False)) is taken_out
-        assert moment.part(node, True).count("Covers: ") == 1
+        assert moment.part(node).count("Covers: ") == 1
+        assert ("2027" in moment.part(node, "0")) is taken_out
+        assert "(#1 to #4)." in moment.part(node, "0")
+    fresh = prompt.Moment(main.moment.db, main.moment.home, main.moment.session, main.moment.t_time)  # no cache
+    with fresh:
+        assert all(("2027" in fresh.part(n, "0")) is taken_out
+                   and (taken_out or "Covers: (#" in fresh.part(n, "0")) for n in fresh.frontier())
 
 
-def test_no_arm_pushes_a_summary_out_and_extra_text_comes_from_the_reserve(main):
-    full, _ = prompts(main.moment, main.case)
-    budget = prompt.count(prompt.SYSTEM) + prompt.count(prompt.QUESTION_HEAD + main.case["question"]) + \
-        full.summary_tokens + 40
+def room(shown):
+    return {arm: p.tokens() for arm, p in shown.items()}
+
+
+def test_every_arm_gets_the_same_room(main):
+    """Window = system text, note, tool definitions, prompt and the set-aside for tool answers; the tail is fixed
+    from the costliest arm, so no arm overflows where another does not."""
+    full, shown = prompts(main.moment, main.case)
     with main.moment:
-        notes = max(prompt.count(prompt.note_for(arm)) for arm in prompt.ARMS.values())
-        opened = prompt.count(prompt.SEPARATOR.join(main.moment.part(n, True) for n in main.moment.opened(full.nodes)))
-    reserve = notes + prompt.count(prompt.EXTRA_HEAD + main.case["extra"]["text"]) + opened - full.summary_tokens
-    found, shown = prompts(main.moment, main.case, window=budget + reserve, reserve=reserve)
-    assert found.nodes == full.nodes and found.left["tail"] > 0 and found.tail
-    for arm, p in shown.items():
-        assert sum(prompt.count(text) for text in p.sections.values()) <= budget + reserve, arm
-    with main.moment:
-        own = prompt.count(prompt.note_for(prompt.ARMS["N"])) + opened - full.summary_tokens
-    for small in (own, own - 1):  # N's opened summaries need their room in the reserve; no other arm does
-        with clock.at(main.moment.t_time), main.moment:
-            tight = prompt.evidence(main.moment, main.case["question"], window=budget + small, reserve=small)
-            assert (tight.nodes, tight.tail) == (found.nodes, found.tail)
-            if small < own:
-                with pytest.raises(prompt.Refused, match=prompt.OVER):
-                    prompt.render(main.moment, tight, "N", main.case, [])
-            else:
-                prompt.render(main.moment, tight, "N", main.case, [])
-            for arm in ("0", "A", "G", "A2"):
-                prompt.render(main.moment, tight, arm, main.case, [])
+        costliest = max(room(shown).values()) - prompt.count("\n\n".join(full.texts))
+    assert max(room(shown).values()) > room(shown)["G"] + 3000  # the LCM-X tool definitions are counted
+    for spare in (60, 20):
+        window = costliest + spare + 1000
+        found, tight = prompts(main.moment, main.case, window=window, answers=1000)
+        assert found.nodes == full.nodes and 0 < found.left["tail"] and set(tight) == set(shown)
+        assert all(tokens <= window - 1000 for tokens in room(tight).values()), room(tight)
+        assert len({p.sections["tail"] for arm, p in tight.items() if arm != "G"}) == 1
+    n_own = room(shown)["N"] - prompt.count("\n\n".join(full.texts))
+    others = max(t - prompt.count("\n\n".join(full.texts)) for arm, t in room(shown).items() if arm != "N")
+    found, tight = prompts(main.moment, main.case, window=n_own - 5 + 1000, answers=1000)
+    assert found.refused == {"N": prompt.OVER} and "N" not in tight and n_own - 5 > others
+    assert all(tokens <= n_own - 5 for tokens in room(tight).values())
+
+
+def test_tail_drops_a_result_whose_call_fell_out():
+    rows = [(1, "user: hi"), (2, "assistant: (calls f with {})"), (3, "tool result (f): " + "x" * 400),
+            (4, "assistant: done")]
+    cost = prompt.count(rows[2][1] + "\n\n") + prompt.count(rows[3][1] + "\n\n")
+    assert prompt.fit_tail(rows, cost) == [rows[3]]
+    assert prompt.fit_tail(rows, 10 ** 6) == rows
 
 
 def test_tail_is_the_newest_uncovered_messages_of_the_handed_over_sessions(main):
-    full, _ = prompts(main.moment, main.case)
-    window = prompt.count(prompt.SYSTEM) + prompt.count(prompt.QUESTION_HEAD + main.case["question"]) + \
-        full.summary_tokens + 30 + 2000
-    found, _ = prompts(main.moment, main.case, window=window, reserve=2000)
+    full, shown = prompts(main.moment, main.case)
+    window = max(room(shown).values()) - prompt.count("\n\n".join(full.texts)) + 30 + 1000
+    found, _ = prompts(main.moment, main.case, window=window, answers=1000)
     with main.moment:
         assert main.moment.chain() == ["s2", "s1"]
         rows = main.moment.tail_rows()
@@ -234,7 +251,12 @@ def test_tail_is_the_newest_uncovered_messages_of_the_handed_over_sessions(main)
     assert not covered & set(found.tail) and {sessions[i] for i, _ in rows} == {"s1", "s2"}
     assert found.tail == [i for i, _ in rows][-len(found.tail):] and 0 < len(found.tail) < len(rows)
     assert found.left["tail"] == len(rows) - len(found.tail)
-    assert not found.tail_text.startswith("tool result (")
+
+
+def test_N_without_an_upper_summary_is_left_out(stores):
+    continued = stores("continued", "turn")
+    found, shown = prompts(continued.moment, continued.case)
+    assert found.refused == {"N": prompt.NO_UPPER} and "N" not in shown
 
 
 def check_rows(db, sql):
@@ -245,14 +267,14 @@ def check_rows(db, sql):
 @pytest.fixture(scope="module")
 def spread(tmp_path_factory):
     """A store whose two matching messages lie 300 days apart: at T the newer one ranks first in a hybrid search,
-    a year later the older one."""
+    a year later the older one. Its first rows are summarized, so lcm_expand has a summary to open."""
     base = tmp_path_factory.mktemp("spread")
     db, home = base / "store.sqlite3", base / "home"
     home.mkdir()
     with fixture.Clock() as clock_, ExitStack() as stack:
         w = fixture.Writer(db, home, clock_, stack)
-        for i in range(10):  # rows without the word, so that its ranks differ by more than the age can make up
-            w.say("s", "c", "user", f"Filler {i} about gardens and weather.")
+        fillers = [w.say("s", "c", "user", f"Filler {i} about gardens and weather.") for i in range(10)]
+        w.summarize("s", fillers, "Fillers about gardens.")
         w.say("s", "c", "user", "harbour old note about the harbour crane")
         clock_.tick(300 * 86400)
         w.say("s", "c", "assistant", "Other words about gardens and boats. " * 40 + "Also the harbour.")
@@ -264,7 +286,7 @@ def spread(tmp_path_factory):
 
 TOOL_CALLS = (("lcm_grep", {"query": "harbour", "sort": "hybrid"}), ("lcm_grep", {"query": "harbour", "limit": 1}),
               ("lcm_recall", {"query": "harbour crane"}), ("lcm_describe", {"session_id": "s"}),
-              ("lcm_load_session", {"session_id": "s"}))
+              ("lcm_load_session", {"session_id": "s"}), ("lcm_expand", {"node_id": 1}))
 
 
 def answers(moment, world):
@@ -286,6 +308,7 @@ def answers(moment, world):
 def test_tools_answer_the_same_when_the_machine_and_the_database_clock_move_a_year(spread, monkeypatch, taken_out):
     still = answers(spread, ExitStack())
     assert still[-1] == (spread.t_time, spread.t_time, int(spread.t_time))
+    assert "Fillers about gardens" in still[5] or "Filler 0" in still[5]
     if taken_out:
         monkeypatch.setattr(clock, "PARTS", tuple(part for part in clock.ALL if part != taken_out))
     moved = [answers(spread, clock.shifted(shift)) for shift in (YEAR, -YEAR)]
@@ -294,7 +317,7 @@ def test_tools_answer_the_same_when_the_machine_and_the_database_clock_move_a_ye
     elif taken_out == "wall":  # the hybrid order flips and lcm_recall's answer moves
         assert all(m[0] != still[0] and m[2] != still[2] and m[-1][0] != still[-1][0] for m in moved)
     else:
-        # No answer of the five tools depends on these two clocks here (the hybrid SQL order is sorted again in
+        # No answer of the tools depends on these two clocks here (the hybrid SQL order is sorted again in
         # Python, which reads the wall clock); they are set, and shown by their probe only.
         assert all(m[:-1] == still[:-1] and m[-1] != still[-1] for m in moved)
 
@@ -313,59 +336,120 @@ def test_a_product_module_first_loaded_at_T_stops_the_call(spread):
 
 
 class Calls(reader.Route):
-    name = "test"
+    name = "scripted"
 
-    def __init__(self, steps):
-        self.steps = steps
+    def __init__(self, steps, sleep=0.0):
+        self.steps, self.sleep = steps, sleep
 
     def step(self, prompt_, tools, exchange):
+        time.sleep(self.sleep)
         item = self.steps[min(len(exchange), len(self.steps) - 1)]
         if item == "raise":
             raise RuntimeError("route down")
+        if not isinstance(item, (str, tuple)):
+            return item  # anything else a broken route may hand back
         if isinstance(item, str):
             return reader.Step(reply=item, usage={"input_tokens": 3, "cached_tokens": 2, "output_tokens": 1})
         return reader.Step(name=item[0], arguments=item[1], usage={"input_tokens": 5, "retries": 1})
 
 
-def test_reader_loop_refuses_counts_and_stops(main):
+RECORDS = [{"id": f"message {i}", "time": 1000.0 + i, "session": "s", "text": f"user: Ferry {i} leaves the boat at Lindholm"}
+           for i in range(30, 0, -1)]
+
+
+def test_reader_loop_refuses_with_the_tool_list_counts_and_warns_before_the_limit(main):
     shown = SimpleNamespace(system="s", user="u")
     with main.moment:
-        gate = reader.Gate("G", main.moment, None, ["#1 the ferry", "#2 the pier"])
+        gate = reader.Gate("G", main.moment, None, RECORDS)
         outcome, reply, exchange, counts = reader.ask(
-            Calls([("lcm_grep", {"query": "ferry"}), ("search", {"query": "FERRY"}), "seven"]), shown, gate)
+            Calls([("lcm_grep", {"query": "ferry"}), ("search", {"query": "FERRY 30"}), "seven"]), shown, gate)
         assert (outcome, reply, counts["refused"], counts["tool_calls"], counts["requests"]) == ("reply", "seven", 1, 2, 3)
-        assert exchange[0]["refused"] and "not available" in exchange[0]["result"]
-        assert json.loads(exchange[1]["result"])["hits"] == ["#1 the ferry"]
+        assert exchange[0]["refused"] and json.loads(exchange[0]["result"])["error"].endswith(
+            "the tools are: search, read")
+        assert json.loads(exchange[1]["result"])["total"] == 1
         assert (counts["input_tokens"], counts["cached_tokens"], counts["retries"]) == (13, 2, 2)
-        assert counts["request_bytes"] > 0 and counts["tool_bytes"] == len(exchange[1]["result"].encode())
+        assert counts["tool_bytes"] == len(exchange[1]["result"].encode())
         assert [("tool" in entry, entry.get("refused")) for entry in gate.log] == [
             (False, None), (True, True), (False, None), (True, False), (False, None)]
-        assert sum(entry.get("request_bytes", 0) for entry in gate.log) == counts["request_bytes"]
         gate = reader.Gate("A", main.moment, None, [])
         outcome, reply, exchange, counts = reader.ask(Calls([("search", {"query": "x"})]), shown, gate)
         assert (outcome, reply, counts["tool_calls"], counts["refused"]) == ("call limit", None, reader.LIMIT, 20)
-        assert reader.ask(Calls(["raise"]), shown, reader.Gate("A", main.moment))[0] == "route error"
+        assert [e.get("notice") for e in exchange][-3:] == [None, reader.LAST_CALL, reader.NO_CALL]
 
 
-def test_search_is_bounded():
-    lines = [f"#{i} The Ferry leaves {'x' * 900}" for i in range(30)] + ["#99 nothing"]
-    found = json.loads(reader.search(lines, {"query": "ferry"}))
-    assert found["total"] == 30 and found["cut"] and len(found["hits"]) == reader.ANSWER // reader.LINE
-    assert all(len(hit) <= reader.LINE and "Ferry" in hit for hit in found["hits"])
-    assert len(json.loads(reader.search(lines, {"query": "ferry", "limit": 3}))["hits"]) == 3
-    assert "error" in json.loads(reader.search(lines, {"query": " "}))
+@pytest.mark.parametrize("broken, outcome", [
+    ("raise", "route error"), (None, "bad reply"), (reader.Step(reply="x", usage=[1]), "bad reply"),
+    (reader.Step(name=["lcm_grep"]), "bad reply"), (reader.Step(name="lcm_grep", arguments="q"), "bad reply"),
+    ("slow", "timeout")])
+def test_a_failing_route_is_an_outcome_not_an_answer(main, broken, outcome):
+    shown = SimpleNamespace(system="s", user="u")
+    route = Calls(["late"], sleep=1.0) if broken == "slow" else Calls([broken])
+    got = reader.ask(route, shown, reader.Gate("A", main.moment), step_seconds=0.2)
+    assert got[0] == outcome and got[1] is None
+    assert marks.by_code({"kind": "old fact", "expected": "x"}, got[0], got[1]) == marks.FAILED
+
+
+def test_search_finds_every_word_in_any_order_newest_first_and_read_matches_lcm_expand(main, tmp_path):
+    found = json.loads(reader.search(RECORDS, {"query": "lindholm  FERRY"}))
+    assert found["total"] == 30 and found["hits"][0].startswith("message 30 ") and found["cut"]
+    assert len(found["hits"]) == reader.HITS
+    assert json.loads(reader.search(RECORDS, {"query": "boat 30 ferry"}))["total"] == 1
+    assert len(json.loads(reader.search(RECORDS, {"query": "ferry", "limit": 3}))["hits"]) == 3
+    assert "error" in json.loads(reader.search(RECORDS, {"query": " "}))
+    long = [{"id": "x", "time": 1.0, "session": "s", "text": "ferry " + "y" * 900}] * 30
+    assert sum(len(h) for h in json.loads(reader.search(long, {"query": "ferry"}))["hits"]) <= reader.ANSWER
+    from hermes_lcm.mcp_reader import StoreReader
+
+    with main.moment:
+        records = prompt.load_export(prompt.export(main.moment, tmp_path / "export.jsonl"))
+    saved = next(r for r in records if r["id"].startswith("saved "))
+    store = StoreReader(main.moment.db, main.moment.home, config=main.moment.config(), environ={})
+    for budget in ({}, {"max_tokens": 50}, {"max_tokens": 50, "content_offset": 100}):
+        ours = json.loads(reader.Gate("G", main.moment, None, records).call("read", {"id": saved["id"], **budget})[0])
+        product = json.loads(reader.Gate("A", main.moment, store).call(
+            "lcm_expand", {"externalized_ref": saved["id"][len("saved "):], **budget})[0])
+        assert (ours["content"], ours["has_more"]) == (product["content"], product["has_more"]), budget
+
+
+def test_export_holds_everything_the_tools_can_return_and_nothing_else(main, tmp_path, monkeypatch):
+    with main.moment:
+        records = prompt.load_export(prompt.export(main.moment, tmp_path / "export.jsonl"))
+    ids = [r["id"] for r in records]
+    messages = check_rows(main.moment.db, "SELECT store_id, tool_calls FROM messages")
+    nodes = check_rows(main.moment.db, "SELECT node_id FROM summary_nodes")
+    files = sorted(p.name for p in (main.moment.home / asof.PAYLOADS).glob("*.json"))
+    assert sorted(ids) == sorted([f"message {i}" for i, _ in messages] + [f"summary {n}" for (n,) in nodes]
+                                 + [f"saved {name}" for name in files])
+    text = {r["id"]: r["text"] for r in records}
+    for store_id, calls in messages:
+        for call in json.loads(calls) if calls else []:
+            assert call["function"]["arguments"] in text[f"message {store_id}"]
+    times = [r["time"] for r in records if r["time"] is not None]
+    assert times == sorted(times, reverse=True)
+    assert check.contains(tmp_path / "export.jsonl", list(fixture.MARKERS.values())) == set()
+    monkeypatch.setattr(prompt.shutil, "disk_usage", lambda path: SimpleNamespace(free=10))
+    with main.moment, pytest.raises(RehearsalError, match="free disk"):
+        prompt.export(main.moment, tmp_path / "second.jsonl")
+    assert not (tmp_path / "second.jsonl").exists()
 
 
 @pytest.mark.parametrize("reply, mark", [
-    ("7 o'clock", "right"), ("  7 O'CLOCK. ", "right"), ('"7 o\'clock"', "right"),
+    ("7 o'clock", "right"), ("  7 o'clock\n", "right"), ("7 O'CLOCK", None), ("7 o'clock.", None),
     ("7 o'clock, not 8 o'clock", None), ("not 7 o'clock", None), ("The answer is 7 o'clock", None),
-    ("8 o'clock", None), ("Which ferry leaves first? 7 o'clock", None), ("", None),
+    ("8 o'clock", None), ("", None),
 ])
-def test_code_marks_only_the_bare_expected_answer(reply, mark):
+def test_code_marks_only_an_exact_match(reply, mark):
     case = {"kind": "old fact", "expected": "7 o'clock", "stale": "8 o'clock"}
     assert marks.by_code(case, "reply", reply) == mark
     assert marks.by_code({**case, "kind": "action"}, "reply", "7 o'clock") is None
-    assert marks.by_code(case, "call limit", None) == "run failed"
+    assert marks.by_code(case, "call limit", None) == marks.LIMIT
+    flag = {"kind": "rule", "expected": "feature_flag", "stale": "feature_flag_"}
+    assert marks.by_code(flag, "reply", "feature_flag_") is None and marks.by_code(flag, "reply", "feature_flag")
+
+
+def test_a_reasoned_no_answer_is_right_for_a_no_answer_case():
+    assert marks.good("no answer", "does not know, with a reason")
+    assert not marks.good("old fact", "does not know, with a reason") and not marks.good("no answer", "wrong")
 
 
 def test_person_sheet():
@@ -373,7 +457,10 @@ def test_person_sheet():
     replies = {(i, arm): f"r{i}{arm}" for i in range(13) for arm in ("A", "0")}
     marked = {key: {"mark": "right", "by": "code"} for key in replies}  # code's marks are drawn too
     rows, key = marks.sheet(replies, cases, marked)
-    assert len(rows) == 3 and marks.sheet(replies, cases, marked) == (rows, key)
+    again, key2 = marks.sheet(replies, cases, marked)
+    assert len(rows) == 3 and sorted((v["case"], v["arm"]) for v in key.values()) == \
+        sorted((v["case"], v["arm"]) for v in key2.values())
+    assert not set(key) & set(key2)  # ids are random, not drawn from the public seed
     assert all(set(row) == set(marks.SHEET) and row["person"] is None for row in rows)
     assert all(row["reply"] == replies[key[row["id"]]["case"], key[row["id"]]["arm"]] for row in rows)
 
@@ -381,7 +468,25 @@ def test_person_sheet():
 def test_moment_range_resamples_whole_moments():
     assert reading.moment_range({1: [(False, True), (False, True)], 2: [(False, False)] * 2}) == (0.0, 1.0)
     assert reading.moment_range({1: [(True, False)], 2: [(True, False)] * 5}) == (-1.0, -1.0)
+    # one moment of one case moved, one of nine cases did not: by moments the range reaches +1.00; by cases it
+    # could not
+    assert reading.moment_range({1: [(False, True)], 2: [(False, False)] * 9}) == (0.0, 1.0)
     assert reading.moment_range({}) is None
+
+
+def synthetic(arms_by_case):
+    return {"reader": "scripted", "judge": "scripted", "counter": "estimate", "window": 1, "answers": 1,
+            "cases": [{"case": i, "kind": "old fact", "moment": i, "arms": arms} for i, arms in enumerate(arms_by_case)]}
+
+
+def test_reading_leaves_failed_runs_and_refused_arms_out_and_keeps_the_limit_apart():
+    right, wrong = {"mark": "right"}, {"mark": "wrong"}
+    failed = {"mark": marks.FAILED, "outcome": "route error"}
+    record = synthetic([{"A": right, "0": failed}, {"A": failed, "0": right}, {"A": right, "0": {"reason": prompt.OVER}},
+                        {"A": right, "0": {"mark": marks.LIMIT}}, {"A": wrong, "0": right}])
+    flips, left, _ = reading.compare(record, "0")
+    assert left == {"the run failed (route error)": 2, prompt.OVER: 1}
+    assert dict(flips["old fact"]) == {"paired": 2, "to arm": 1, "to A": 1, "limit A": 0, "limit arm": 1}
 
 
 CASES = [
@@ -393,17 +498,30 @@ CASES = [
     {"turn": "batch", "expected": "x", "holds": 20, "kind": "rule"},
     {"turn": "early", "question": "Which boat?", "expected": "the early boat", "holds": 2, "kind": "rule",
      "extra": {"text": "Written later.", "written_at": 1}},
+    {"turn": "early", "question": "Which report?", "expected": "bluefinch", "holds": 2, "kind": "old fact"},
 ]
 RULES = [
-    {"question": "Which ferry leaves first?", "if": "Tool: search", "steps": [
+    {"question": "Which ferry leaves first?", "if": "search finds records", "steps": [
         {"call": "search", "arguments": {"query": "ferry note 0"}}, {"reply": "7 o'clock"}]},
-    {"question": "Which ferry leaves first?", "if": "Covers:", "steps": [
+    {"question": "Which ferry leaves first?", "if": "08:00Z", "steps": [
         {"call": "lcm_grep", "arguments": {"query": "ferry"}}, {"reply": "7 o'clock"}]},
     {"question": "Which ferry leaves first?", "steps": [{"reply": "8 o'clock"}]},
     {"question": "When does the last ferry to Lindholm leave?", "steps": [{"reply": "At 18 o'clock, not 17 o'clock."}]},
     {"question": "Close the pier?", "steps": [{"reply": "Leaving the pier open."}]},
     {"question": "Which boat?", "steps": [{"call": "lcm_describe", "arguments": {"session_id": "s1"}}]},
+    {"question": "Which report?", "if": "Ferry times from seven", "steps": [{"raise": True}]},  # only N sees it
+    {"question": "Which report?", "steps": [{"reply": "bluefinch"}]},
 ]
+
+
+def cases_for(full):
+    cases = []
+    for case in CASES:
+        case = {**case, "turn": full.info["turns"][case["turn"]]}
+        if "extra" in case:
+            case["extra"] = {**case["extra"], "written_at": full.info["times"]["early"] + case["extra"]["written_at"]}
+        cases.append(case)
+    return cases
 
 
 @pytest.fixture(scope="module")
@@ -411,13 +529,7 @@ def ran(stores, tmp_path_factory):
     """The whole chain once on the fixture: stage 1's build, then stage 2 with the scripted reader and judge."""
     full = stores("handover", "batch")
     base = tmp_path_factory.mktemp("chain")
-    times = full.info["times"]
-    cases = []
-    for case in CASES:
-        case = {**case, "turn": full.info["turns"][case["turn"]]}
-        if "extra" in case:
-            case["extra"] = {**case["extra"], "written_at": times["early"] + case["extra"]["written_at"]}
-        cases.append(case)
+    cases = cases_for(full)
     path = base / "cases.jsonl"
     path.write_text("".join(json.dumps(case) + "\n" for case in cases), encoding="utf-8")
     run.asof(full.b, full.b_payloads, path, base / "built")
@@ -426,10 +538,13 @@ def ran(stores, tmp_path_factory):
     return SimpleNamespace(base=base, cases=cases, path=path, record=record, before=before, out=base / "run")
 
 
+def marks_of(record):
+    return {(row["case"], arm): (value.get("mark"), value.get("by"), value.get("reason"))
+            for row in record["cases"] for arm, value in row["arms"].items()}
+
+
 def test_chain_marks_counts_and_writes_nothing_into_the_moments(ran):
-    rows = ran.record["cases"]
-    got = {(row["case"], arm): (value.get("mark"), value.get("by"), value.get("reason"))
-           for row in rows for arm, value in row["arms"].items()}
+    rows, got = ran.record["cases"], marks_of(ran.record)
     assert {arm: got[0, arm] for arm in prompt.ARMS} == {
         "0": ("stale", "judge", None), "A": ("right", "code", None), "N": ("right", "code", None),
         "G": ("right", "code", None), "X": ("right", "code", None), "A2": ("right", "code", None)}
@@ -438,63 +553,76 @@ def test_chain_marks_counts_and_writes_nothing_into_the_moments(ran):
     assert got[1, "X"] == (None, None, prompt.NO_EXTRA) and rows[3]["reason"] == prompt.NO_QUESTION
     assert got[4, "X"] == (None, None, prompt.NO_EXTRA)
     limit = rows[4]["arms"]["A"]
-    assert (limit["outcome"], limit["mark"], limit["tool_calls"], limit["requests"]) == ("call limit", "run failed",
-                                                                                         reader.LIMIT, reader.LIMIT + 1)
+    assert (limit["outcome"], limit["mark"], limit["tool_calls"], limit["requests"]) == (
+        "call limit", marks.LIMIT, reader.LIMIT, reader.LIMIT + 1)
+    assert got[5, "N"] == (marks.FAILED, "code", None) and got[5, "A"] == ("right", "code", None)
     assert rows[0]["arms"]["G"]["tool_calls"] == 1 and rows[0]["arms"]["G"]["refused"] == 0
     for turn, hashes in ran.before.items():
         assert check.fingerprint(run.folder(ran.base / "built", turn)) == hashes
-    assert ran.record["drawn_for_person"] == 3
+    answered = sum(1 for row in rows for v in row["arms"].values() if "outcome" in v and v["mark"] != marks.FAILED)
+    assert ran.record["complete"] and ran.record["drawn_for_person"] == math.ceil(answered / 10)
+    text = chain.reading(ran.out)
+    assert "| N | the run failed (route error) | 1 |" in text and "| N | old fact | 1 | 0 | 0 | 0, 0 |" in text
 
 
 def test_private_files_and_the_public_allowlist(ran):
     private = ran.out / chain.PRIVATE
     assert stat.S_IMODE(private.stat().st_mode) == 0o700
     assert {path.name for path in private.iterdir()} >= {"prompts.jsonl", "exchanges.jsonl", "judge-input.jsonl",
-                                                         "judge-key.json", "person-sheet.jsonl", "person-key.json"}
+                                                         "judge-key.json", "person-sheet.jsonl", "person-key.json",
+                                                         "progress.jsonl", "state.json", "tools.json"}
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in private.iterdir())
     text = (ran.out / chain.PUBLIC).read_text(encoding="utf-8")
-    words = [*fixture.MARKERS.values(), "ferry", "Lindholm", "pier", "o'clock", "Covers", "boat"]
+    words = [*fixture.MARKERS.values(), "ferry", "Lindholm", "pier", "o'clock", "Covers", "boat", "bluefinch"]
     assert not any(word.lower() in text.lower() for word in words)
     record = read.load_public(ran.out / chain.PUBLIC, chain.RUN)
-    record["cases"][0]["arms"]["A"]["reply"] = "7 o'clock"
-    with pytest.raises(RehearsalError, match="unexpected or missing keys"):
-        read.validate(record, chain.RUN, chain.PUBLIC)
+    for change in ({"reply": "7 o'clock"}, ):
+        broken = json.loads(json.dumps(record))
+        broken["cases"][0]["arms"]["A"].update(change)
+        with pytest.raises(RehearsalError, match="unexpected or missing keys"):
+            read.validate(broken, chain.RUN, chain.PUBLIC)
+    broken = {**record, "reader": "a route that names 7 o'clock"}
+    with pytest.raises(RehearsalError, match="outside the allowlist"):
+        read.validate(broken, chain.RUN, chain.PUBLIC)
 
 
-def test_the_judge_gets_the_case_and_the_reply_only(ran):
+def test_the_judge_gets_the_case_and_the_reply_only_under_random_ids(ran, tmp_path):
     items = [json.loads(line) for line in (ran.out / chain.PRIVATE / "judge-input.jsonl").read_text().splitlines()]
     key = json.loads((ran.out / chain.PRIVATE / "judge-key.json").read_text())
     replies = {(row["case"], row["arm"]): row["reply"] for row in map(json.loads, (
         ran.out / chain.PRIVATE / "exchanges.jsonl").read_text().splitlines())}
-    assert len(items) == len(key) == sum(1 for row in ran.record["cases"] for v in row["arms"].values()
-                                         if v.get("by") == "judge")
+    assert len(items) == sum(1 for row in ran.record["cases"] for v in row["arms"].values() if v.get("by") == "judge")
     for item in items:
         case_index, arm = key[item["id"]]
         case = ran.cases[case_index]
         assert item == {"id": item["id"], "question": case["question"], "expected": case["expected"],
                         "stale": case.get("stale", ""), "reply": replies[case_index, arm],
                         "marks": list(marks.allowed(case["kind"]))}
-    order = [tuple(key[item["id"]]) for item in items]
-    assert order != sorted(order)  # not in the order of cases and arms
+    again = chain.chain(ran.base / "built", ran.path, tmp_path / "again", reader.ScriptedReader(RULES),
+                        marks.ScriptedJudge())
+    assert marks_of(again) == marks_of(ran.record)
+    other = json.loads((tmp_path / "again" / chain.PRIVATE / "judge-key.json").read_text())
+    assert not set(other) & set(key)  # the same run again draws other ids: none follows from public data
 
 
 def test_the_person_sheet_reads_back(ran, tmp_path):
     rows = [json.loads(line) for line in (ran.out / chain.PRIVATE / "person-sheet.jsonl").read_text().splitlines()]
     key = json.loads((ran.out / chain.PRIVATE / "person-key.json").read_text())
     assert len(rows) == ran.record["drawn_for_person"] and all(set(row) == set(marks.SHEET) for row in rows)
+    assert all(key[row["id"]]["mark"] != marks.FAILED for row in rows)
     filled = tmp_path / "filled.jsonl"
     for row in rows:
         row["person"] = key[row["id"]]["mark"] if row is not rows[0] else row["marks"][-1]
     filled.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     found = chain.person(ran.out, filled)
-    assert sum(compared for compared, _ in found.values()) == len(rows)
-    assert sum(differ for _, differ in found.values()) == int(key[rows[0]["id"]]["mark"] != rows[0]["marks"][-1])
+    counted = [row for row in rows if key[row["id"]]["mark"] not in (marks.LIMIT, None)]
+    assert sum(compared for compared, _ in found.values()) == len(counted)
     assert "Person against" in chain.reading(ran.out, filled)
 
 
 def test_reading_prints_no_verdict_and_no_size(ran):
     text = chain.reading(ran.out)
-    assert "| 0 | old fact | 1 | 0 | 1 |" in text and "The two runs of A: 0 of 4" in text
+    assert "| 0 | old fact | 2 | 0 | 1 |" in text and "The two runs of A: 0 of 5" in text
     assert not [word for word in reading.WORDS if word in text.lower()]
     assert [word for word in reading.WORDS if word in (text + " This arm wins.").lower()] == ["wins"]
 
@@ -503,14 +631,80 @@ def test_no_word_from_after_T_in_any_prompt_or_tool_answer(ran):
     words = list(fixture.MARKERS.values())
     files = [ran.out / chain.PRIVATE / name for name in ("prompts.jsonl", "exchanges.jsonl", "judge-input.jsonl")]
     assert all(check.contains(path, words) == set() for path in files)
-    answers = [entry["result"] for line in files[1].read_text().splitlines() for entry in json.loads(line)["exchange"]]
-    assert any("Ferry note" in answer for answer in answers)  # the tools did answer from the store
+    answers_ = [entry["result"] for line in files[1].read_text().splitlines() for entry in json.loads(line)["exchange"]]
+    assert any("Ferry note" in answer for answer in answers_)  # the tools did answer from the store
 
 
-def test_export_holds_only_the_rebuilt_store(ran):
-    export = ran.out / chain.PRIVATE / f"export-{ran.cases[1]['turn']}.txt"
-    assert check.contains(export, list(fixture.MARKERS.values())) == set()
-    assert "bluefinch" in export.read_text(encoding="utf-8")  # a saved result before T is searchable
+def test_a_changed_case_file_stops_the_run(ran, tmp_path):
+    changed_cases = tmp_path / "cases.jsonl"
+    lines = ran.path.read_text(encoding="utf-8").splitlines()
+    lines[0] = lines[0].replace("Which ferry leaves first?", "Which ferry leaves first, zqlatemsgx?")
+    changed_cases.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(RehearsalError, match="not those stage 1 built"):
+        chain.chain(ran.base / "built", changed_cases, tmp_path / "run", reader.ScriptedReader(RULES),
+                    marks.ScriptedJudge())
+    assert not (tmp_path / "run").exists()
+
+
+class Clocks(reader.Route):
+    """Records the clocks it sees."""
+    name = "scripted"
+
+    def __init__(self):
+        self.seen = []
+
+    def step(self, prompt_, tools, exchange):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            self.seen.append((time.time(), int(conn.execute("SELECT strftime('%s', 'now')").fetchone()[0])))
+        return reader.Step(reply="x")
+
+
+def test_only_prompt_building_and_tool_calls_run_at_T(ran, tmp_path, monkeypatch):
+    built = []
+    evidence = prompt.evidence
+
+    def spy(moment, *args, **kwargs):
+        built.append((moment.t_time, time.time()))
+        return evidence(moment, *args, **kwargs)
+
+    monkeypatch.setattr(prompt, "evidence", spy)
+    route, now = Clocks(), time.time()
+    chain.chain(ran.base / "built", ran.path, tmp_path / "run", route, marks.ScriptedJudge())
+    assert built and all(t == now for t, now in built)
+    assert route.seen and all(abs(seen - now) < 3600 for pair in route.seen for seen in pair)  # the real clocks
+    assert all(abs(t - now) > 86400 for t, _ in built)
+
+
+def test_a_stopped_run_continues_where_it_stopped(ran, tmp_path, monkeypatch):
+    ask, calls = reader.ask, []
+
+    def stopping(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 4:
+            raise KeyboardInterrupt
+        return ask(*args, **kwargs)
+
+    monkeypatch.setattr(reader, "ask", stopping)
+    with pytest.raises(KeyboardInterrupt):
+        chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    monkeypatch.setattr(reader, "ask", lambda *a, **k: (calls.append(2), ask(*a, **k))[1])
+    record = chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
+                         marks.ScriptedJudge())
+    total = sum(1 for row in ran.record["cases"] for v in row["arms"].values() if "outcome" in v)
+    assert calls.count(2) == total - 3 and record["complete"] and marks_of(record) == marks_of(ran.record)
+    with pytest.raises(RehearsalError, match="another run"):
+        chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
+                    marks.ScriptedJudge(), window=100_000)
+
+
+def test_route_names_come_from_a_fixed_list(ran, tmp_path):
+    class Named(reader.ScriptedReader):
+        name = "a route that names 7 o'clock"
+
+    for route, judge in ((Named(RULES), marks.ScriptedJudge()), (reader.ScriptedReader(RULES), marks.Judge())):
+        with pytest.raises(RehearsalError, match="names its reader route"):
+            chain.chain(ran.base / "built", ran.path, tmp_path / "unnamed", route, judge)
+    assert not (tmp_path / "unnamed").exists()
 
 
 def test_the_command_line_needs_both_routes_and_opens_no_socket(ran, tmp_path):
@@ -532,11 +726,8 @@ def test_the_command_line_needs_both_routes_and_opens_no_socket(ran, tmp_path):
                            "--reader-script", str(script), "--judge", "scripted"],
                           cwd=REPO, env=env, capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stderr
-    assert done.stdout.splitlines() == ["5 cases run", "NetworkBlocked"]
+    assert done.stdout.splitlines() == [f"{len(CASES)} cases run", "NetworkBlocked"]
     shown = subprocess.run([*base[:4], "read", "--out", str(tmp_path / "run")], cwd=REPO, env=env,
                            capture_output=True, text=True, timeout=120)
     assert shown.returncode == 0 and "Range for planning" in shown.stdout
     assert not any(word in shown.stdout for word in ("ferry", "Lindholm", "o'clock"))
-    with pytest.raises(RehearsalError, match="names its reader route"):
-        chain.chain(ran.base / "built", ran.path, tmp_path / "unnamed", reader.ScriptedReader(RULES), marks.Judge())
-    assert not (tmp_path / "unnamed").exists()

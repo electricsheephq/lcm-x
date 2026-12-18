@@ -42,7 +42,7 @@ scripted stand-ins: no model, no network.
   and the store is closed in rollback-journal mode and opened once with `probe_capabilities`.
 
 Each case left out gets one fixed reason (`asof.REASONS`). `record.json` is public: ids, counts and reasons only,
-checked against an allowlist; it also holds, per moment, the SHA-256 of the store, of the moment file and of the
+checked against an allowlist; it also holds the SHA-256 of the case file and, per moment, the SHA-256 of the store, of the moment file and of the
 folder of saved results (names, bytes, file times), and a hash of the moment's own counts. `verify` refuses a
 folder that does not match them, an entry whose counts do not match their hash, and counts that differ from what
 the rebuilt store shows by itself; a copy of the output must keep the file times.
@@ -161,45 +161,61 @@ symlinked saved result, a ref holding a path, and the build's own index check (t
 
 ## Stage 2: prompt, arms, reader, marks
 
-**The chain.** `chain` reads stage 1's `record.json`, checks each moment's folder against its hashes, and for
-each case that stage 1 kept:
+**The chain.** `chain` reads stage 1's `record.json`, refuses a case file whose hash is not the one stage 1
+recorded, checks each moment's folder against its hashes, and for each case that stage 1 kept:
 
-1. **Evidence, once for the case (D4).** The product's assembler (`LCMEngine._assemble_context`, `persist=False`,
-   over the read-only classes, the case's session) places the summaries under a budget of the window (default
-   200,000 tokens) less a reserve (default 20,000), the fixed system text and the question, all counted with the
-   product's counter. Its text is checked byte for byte against the parts arm A renders. The tail is the newest
-   messages, without a gap, of the case's session and the sessions handed over to it that no summary of the
-   rebuilt store covers, in the room the summaries leave; a tool result whose call fell out goes too. Summaries
-   and tail messages that do not fit are counted.
-2. **The arms (D5)**, each a named change of A (`prompt.ARMS`): `0` summaries without any coverage line (a stored
-   one is taken out too), `A` dated (the product's render-time coverage line), `N` each upper summary opened into
-   its first-level ones, `G` the LCM-X tools replaced by one bounded search over a text export of the rebuilt
-   folder, `X` A plus the case's `extra` text, which must carry `written_at` before T, `A2` A again. An arm's own
-   text (its note, its extra block, N's opened text beyond A's) must fit the reserve, or the case is refused for
-   that arm and counted; no arm moves the evidence or the tail. The note is the product's own; G's names its
-   search instead of the LCM-X tools.
+1. **Evidence, once for the case (D4).** Every arm gets the same room: the window (default 200,000 tokens) less a
+   set-aside for tool answers (default 32,000) must hold the system text, the note, the tool definitions and the
+   prompt, all counted with the product's counter. The product's assembler (`LCMEngine._assemble_context`,
+   `persist=False`, over the read-only classes, the case's session) places the summaries in the room the
+   costliest arm's fixed text leaves; its text is checked byte for byte against the parts arm A renders. The tail
+   is the newest messages, without a gap, of the case's session and the sessions handed over to it that no
+   summary of the rebuilt store covers, in the room the costliest arm leaves after its summaries; a tool result
+   whose call fell out goes too. An arm whose own text does not fit even with no tail is refused for the case and
+   counted, and the tail is fixed from the others. Summaries and tail messages that do not fit are counted.
+2. **The arms (D5)**, each a named change of A (`prompt.ARMS`): `0` the coverage lines lose their dates and keep
+   their source id range, stored lines included; `A` dated (the product's render-time coverage line); `N` each
+   upper summary opened into its first-level ones (a case with no upper summary is left out of N and counted);
+   `G` the LCM-X tools replaced by a plain search (every word of the query, any order, newest first, bounded) and
+   a reader of one record in full under `lcm_expand`'s token budget and paging, over a fixed export of everything
+   the LCM-X tools can return from the rebuilt folder (each message with its calls' arguments, each summary, each
+   saved result), with the LCM-X hints (`lcm_expand(...)`, `[Expand for details: ...]`) taken out of its prompt;
+   `X` A plus the case's `extra` text, which must carry `written_at` before T; `A2` A again. The note is the
+   product's own; G's names its two tools instead of the LCM-X tools. Before an export the free disk is checked.
 3. **The reader (D6)** is a route with one stateless method, `step(prompt, tools, exchange)`, returning one tool
-   call or the reply with the usage it reports. The gate serves the arm's tools at T, refuses at the call a tool
-   the arm does not have (and counts it), and stops at 20 calls. Counted per case and arm: requests and their
-   bytes, input, cached and output tokens and retries as the route reports them, tool calls, refusals, bytes and
-   seconds of the tools, the prompt's tokens, wall time. Arms run in an order drawn per case with a fixed seed.
-4. **Marks (D7).** Code marks "right" only when the reply, after case, spaces, quotes around it and one closing
-   punctuation mark are set aside, is the expected answer; a run that gave no reply is "run failed". Every other
-   reply goes to the judge as question, expected, stale, reply and the set of marks, under an opaque id, in a
-   shuffled order; the key to case and arm is a separate private file. One reply in ten (rounded up), code's
-   marks included, is drawn with a fixed seed onto the person's sheet, without arm or machine mark.
-5. **Records (D8).** `run.json` is public and checked against an allowlist: the two route names, the counter,
-   window, reserve, seed, and per case its kind, moment, reason left out, counts of what did not fit, and per arm
-   the mark, who gave it, the reason refused and the counts and times. Everything else is private (`private/`,
-   mode 700, files 600): every prompt and its tool list, every reply and exchange with the tools' answers, each
-   moment's export, the judge's input and its key, the person's sheet and its key. After the run each moment's
-   folder must still match its hashes.
+   call or the reply with the usage it reports, within a time limit per step (default 600 s). The route runs
+   outside the clock at T; prompt building and the gate's tool calls run inside it. The gate refuses at the call
+   a tool the arm does not have and names the ones it has; the reader is told before its last call that it must
+   answer; after 20 calls the run ends. Counted per case and arm: requests and their bytes, input, cached and
+   output tokens and retries as the route reports them, tool calls, refusals, bytes and seconds of the tools, the
+   prompt's tokens, wall time; each request and call apart in the private log. Arms run in an order drawn per
+   case with a fixed seed. A route error, a reply that is not a step, or a step over its time limit is the run's
+   outcome, not an answer; the run goes on with the next case. A stopped run is continued by running the same
+   command again: settled cases and arms are kept (`private/progress.jsonl`), and a folder of another run is
+   refused.
+4. **Marks (D7).** "The run failed" (no answer: out of the pair on both sides, counted by its outcome) and "no
+   reply within the limit" (an answer of its arm: in the pair, shown apart) are given by code. Code marks "right"
+   only when the reply, with its surrounding spaces set aside, is exactly the expected answer: case, punctuation
+   and identifiers count. For a case without an answer, "does not know, with a reason" counts as right. Every
+   other reply goes to the judge as question, expected, stale, reply and the set of marks, under a random id, in a
+   random order; the key to case and arm is a separate private file. One reply in ten (rounded up), code's marks
+   included and failed runs left out, is drawn with a fixed seed onto the person's sheet, under random ids, in a
+   random order, without arm or machine mark.
+5. **Records (D8).** `run.json` is public and checked against an allowlist: the two route names (from the fixed
+   lists `reader.NAMES` and `marks.NAMES`), the counter, window, set-aside, step limit, the case file's hash,
+   whether the run is complete, and per case its kind, moment, reason left out, counts of what did not fit, and
+   per arm the mark, who gave it, the outcome, the reason refused and the counts and times. Everything else is
+   private (`private/`, mode 700, files 600): every prompt with its tool names, the tool lists once, every reply
+   and exchange with the tools' answers and its log, each moment's export, the judge's input and its key, the
+   person's sheet and its key, the run's state and progress. After the run each moment's folder must still match
+   its hashes.
 
 **Reading.** `read` prints, for each arm against A, by kind of case: paired cases, cases right only under the arm,
-right only under A; a range for planning that resamples whole moments (10,000 draws, fixed seed); the cases out
-of each pair by reason; how often the two runs of A differ; how often the person's filled sheet differs from code
-and from the judge; requests, tokens, tool calls and time per arm. It prints no verdict on an arm and no size for
-a full run (`reading.WORDS`, tested).
+right only under A, and runs that ended at the call limit under each; a range for planning that resamples whole
+moments (10,000 draws, fixed seed); the cases out of each pair by reason (failed runs by their outcome); how often
+the two runs of A differ; how often the person's filled sheet differs from code and from the judge; requests,
+tokens, tool calls and time per arm. It prints no verdict on an arm and no size for a full run (`reading.WORDS`,
+tested).
 
 **The clocks of the list.** During every tool call, and while a prompt is built, `clock.at(T)` sets the process's
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
@@ -218,14 +234,21 @@ wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every produc
   arm A, is lifted, and a case whose A summary lacks its date is left out.
 
 **What a real route needs** that this checkout does not give: a reader route that starts `claude -p` (or another
-model) in a fresh session for each case with no session saved, turning `step` into one request and its result
-into a `Step`, with the tool list as text or through an MCP shim around the gate; its usage taken from the
-route's own result; a judge route the same way. Each must be named for the run (`run.READERS`, `run.JUDGES`);
-there is no default, and a run without both stops before anything is built.
+model) for each case with no session saved, turning `step` into one request and its result into a `Step`, with
+the tool list as text or through an MCP shim around the gate; its usage taken from the route's own result; a
+judge route the same way. Each must be added to the fixed name lists and named for the run; there is no default,
+and a run without both stops before anything is built. The command line installs a socket block for the whole
+process and an isolated home without credentials, so a real route needs its own process with network access and a
+home that holds its credentials, outside the store's folders; this interface replays the whole exchange on each
+step, so one session per case needs the loop turned around an MCP shim on the gate.
 
-**Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm. Dates written
-inside a summary's body stay in arm 0. The system text carries no date of T. The tail is rebuilt from the store,
-not from the host's messages of that day. Arm G's search is a case-insensitive phrase search in Python, not `rg`.
+**Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm. Dates reach every
+arm alike, arm 0 included, through saved-result names in the tail and the tools (`ref=20270115_080018_...`) and
+through the tools' answers (message timestamps, a summary's earliest and latest times); dates written inside a
+summary's body stay in arm 0 too. The system text carries no date of T. The tail is rebuilt from the store, not
+from the host's messages of that day. Arm G's search is a plain search in Python, not `rg`. A refused call counts
+toward the 20. A route step over its time limit is abandoned, not killed. Each moment's export is about a third of
+its store's size.
 
 ### Commands (stage 2)
 
@@ -234,7 +257,8 @@ private rules:
 
 ```bash
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run chain \
-  --built "$OUT" --cases "$CASES" --out "$RUN" --reader scripted --reader-script "$RULES" --judge scripted
+  --built "$OUT" --cases "$CASES" --out "$RUN" --reader scripted --reader-script "$RULES" --judge scripted \
+  [--window TOKENS] [--answers TOKENS] [--step-seconds SECONDS]
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run read \
   --out "$RUN" [--person FILLED_SHEET]
 ```

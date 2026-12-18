@@ -5,7 +5,7 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
     run.py verify --out OUT [--words WORDS]
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
-                 [--window TOKENS] [--reserve TOKENS]
+                 [--window TOKENS] [--answers TOKENS] [--step-seconds SECONDS]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 
@@ -31,6 +31,7 @@ COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "pay
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
 RECORD = {
+    "cases_sha256": read.keyed_hash,  # binds the case file to the build; stage 2 refuses another
     "cases": [{"case": int, "turn": int, "moment?": int, "reason?": REASONS}],
     "moments": [{"moment": int, "cases": [int], "seconds": read.number, "left_out": LEFT_OUT, "sha256": SHA256,
                  **dict.fromkeys(COUNTS, int)}],
@@ -55,7 +56,8 @@ def _scripted_judge():
     return ScriptedJudge()
 
 
-# The routes a run may name. No real route exists yet; a run names both, and there is no default.
+# The routes a run may name (reader.NAMES, marks.NAMES). No real route exists yet; a run names both, and there is
+# no default.
 READERS = {"scripted": _scripted_reader}
 JUDGES = {"scripted": _scripted_judge}
 
@@ -133,7 +135,7 @@ def asof(store, payloads, cases_path, out):
             except LeftOut as left:
                 for i in members:
                     entries[i]["reason"] = left.reason
-    record = {"cases": entries, "moments": moments}
+    record = {"cases_sha256": sha256(cases_path.read_bytes()).hexdigest(), "cases": entries, "moments": moments}
     read.validate(record, RECORD, RECORD_NAME)
     (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
     return record
@@ -211,7 +213,8 @@ def main(argv=None):
     ask.add_argument("--reader-script", type=Path, help="private file of the scripted reader's rules")
     ask.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
     ask.add_argument("--window", type=int, default=200_000)
-    ask.add_argument("--reserve", type=int, default=20_000)
+    ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
+    ask.add_argument("--step-seconds", type=float, default=600.0, help="the time a route may take for one step")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -232,7 +235,8 @@ def main(argv=None):
                 from . import chain
 
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script),
-                                     JUDGES[args.judge](), window=args.window, reserve=args.reserve)
+                                     JUDGES[args.judge](), window=args.window, answers=args.answers,
+                                     step_seconds=args.step_seconds)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "read":
                 from . import chain

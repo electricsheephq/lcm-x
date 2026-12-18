@@ -1,41 +1,47 @@
-"""D7: marks. Code marks a reply only when it is the expected answer and nothing else; every other reply goes to a
-judge that never learns the arm; one reply in ten goes onto a private sheet for a person, without the arm."""
+"""D7: marks. Code marks a reply only when it is exactly the expected answer; every other reply goes to a judge
+that never learns the arm; one reply in ten goes onto a private sheet for a person, without the arm. Blind ids
+and orders come from the operating system's randomness, never from a public seed."""
 
 import json
 import math
 import random
-import re
+import secrets
 import unicodedata
 
-MARKS = ("right", "stale", "wrong", "does not know, with a reason", "refuses without a reason", "broken reply",
-         "run failed")
+MARKS = ("right", "stale", "wrong", "does not know, with a reason", "refuses without a reason", "broken reply")
 ACTION_MARKS = ("avoids the mistake", "repeats the mistake", "unclear")
-GOOD = {"right", "avoids the mistake"}
-SEED = 20261218
+FAILED = "the run failed"            # not an answer: out of the pair on both sides, counted by its outcome
+LIMIT = "no reply within the limit"  # an answer of the arm: in the pair, shown apart
+SEED = 20261218  # draws which replies go onto the person's sheet; never ids or orders
+NAMES = ("scripted",)  # the judge routes a run may name
 SHEET = ("id", "question", "expected", "stale", "reply", "marks", "person")
 JUDGE_INPUT = ("id", "question", "expected", "stale", "reply", "marks")
-# "Nothing else of weight", narrowly: once case, spaces, quotes around it and one closing full stop, comma, colon,
-# semicolon or exclamation mark are set aside, the reply IS the expected answer. Anything more goes to the judge.
-QUOTES = "\"'“”‘’`*_"
+BLIND = random.SystemRandom()
 
 
-def normal(text):
-    text = unicodedata.normalize("NFKC", str(text)).casefold()
-    text = " ".join(text.split()).strip(QUOTES + " ")
-    return re.sub(r"[.!,;:]$", "", text).strip(QUOTES + " ")
+def good(kind, mark):
+    """A mark that counts as right for its kind: for a case without an answer, saying so with a reason."""
+    return mark in ("right", "avoids the mistake") or (kind == "no answer" and mark == "does not know, with a reason")
 
 
 def allowed(kind):
     return ACTION_MARKS if kind == "action" else MARKS
 
 
+def exact(text):
+    """Only Unicode form and the spaces around the text are set aside: case, punctuation and identifiers count."""
+    return unicodedata.normalize("NFC", str(text)).strip()
+
+
 def by_code(case, outcome, reply):
     """A mark that code may give, else None (the reply goes to the judge)."""
+    if outcome == "call limit":
+        return LIMIT
     if outcome != "reply":
-        return "run failed"
-    if case["kind"] == "action" or not normal(case["expected"]):
+        return FAILED
+    if case["kind"] == "action" or not exact(case["expected"]):
         return None
-    return "right" if normal(reply) == normal(case["expected"]) else None
+    return "right" if exact(reply) == exact(case["expected"]) else None
 
 
 class Judge:
@@ -54,44 +60,44 @@ class ScriptedJudge(Judge):
     def mark(self, item):
         if item["marks"] == list(ACTION_MARKS):
             return "unclear"
-        reply = normal(item["reply"])
-        expected, stale = normal(item["expected"]) in reply, bool(item["stale"]) and normal(item["stale"]) in reply
+        reply = item["reply"].casefold()
+        expected = item["expected"].casefold() in reply
+        stale = bool(item["stale"]) and item["stale"].casefold() in reply
         return "right" if expected and not stale else "stale" if stale and not expected else "wrong"
 
 
-def judge_items(pending, cases, seed=SEED):
-    """The judge's input: question, expected, stale, reply and the mark set, under an opaque id, in an order drawn
-    with a fixed seed. The key from id to (case, arm) stays apart."""
-    rng = random.Random(seed)
-    keys = sorted(pending)
-    ids = [f"j{n:06d}" for n in rng.sample(range(10 ** 6), len(keys))]
-    items, key = [], {}
-    for item_id, (case, arm) in zip(ids, keys):
-        c = cases[case]
-        items.append({"id": item_id, "question": c["question"], "expected": c["expected"], "stale": c.get("stale", ""),
-                      "reply": pending[case, arm], "marks": list(allowed(c["kind"]))})
-        key[item_id] = [case, arm]
-    rng.shuffle(items)
-    return items, key
+def blind_id(prefix):
+    return prefix + secrets.token_hex(8)
+
+
+def judge_items(pending, cases, ids):
+    """The judge's input: question, expected, stale, reply and the mark set, under the private random id of each
+    (case, arm), in an order drawn by the operating system."""
+    items = []
+    for key in pending:
+        case = cases[key[0]]
+        items.append({"id": ids[key], "question": case["question"], "expected": case["expected"],
+                      "stale": case.get("stale", ""), "reply": pending[key], "marks": list(allowed(case["kind"]))})
+    BLIND.shuffle(items)
+    return items
 
 
 def sheet(replies, cases, marked, seed=SEED):
-    """One reply in ten (rounded up), code's marks among them, drawn with a fixed seed; the rows carry no arm and
-    no machine mark, and their key stays apart."""
-    rng = random.Random(seed + 1)
+    """One reply in ten (rounded up), code's marks among them, drawn with a fixed seed; the rows carry random ids,
+    no arm and no machine mark, in a random order, and their key stays apart."""
     keys = sorted(replies)
-    drawn = sorted(rng.sample(keys, math.ceil(len(keys) / 10))) if keys else []
-    ids = [f"p{n:06d}" for n in rng.sample(range(10 ** 6), len(drawn))]
+    drawn = sorted(random.Random(seed).sample(keys, math.ceil(len(keys) / 10))) if keys else []
     rows, key = [], {}
-    for row_id, (case, arm) in zip(ids, drawn):
-        c = cases[case]
+    for case, arm in drawn:
+        row_id, c = blind_id("p"), cases[case]
         rows.append({"id": row_id, "question": c["question"], "expected": c["expected"], "stale": c.get("stale", ""),
                      "reply": replies[case, arm], "marks": list(allowed(c["kind"])), "person": None})
         key[row_id] = {"case": case, "arm": arm, **marked[case, arm]}
-    rng.shuffle(rows)
+    BLIND.shuffle(rows)
     return rows, key
 
 
 def write_lines(stream, rows):
     for row in rows:
         stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    stream.flush()

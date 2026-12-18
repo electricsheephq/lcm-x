@@ -1,14 +1,16 @@
 """D4 and D5: the prompt of each arm at T, from one rebuilt moment, read with the product's read-only classes.
 
 The evidence (the summaries the product's assembler places, in its order) and the tail (the messages no summary
-covered at T) are fixed once for a case; each arm then only renders them. An arm's own text (its note, its extra
-block, its opened summaries beyond A's) comes out of a reserve that every arm sets aside."""
+covered at T) are fixed once for a case; each arm then only renders them. Every arm gets the same room: the window
+less a set-aside for tool answers holds the system text, the note, the tool definitions and the prompt of the
+costliest arm, and the tail fills what that arm leaves."""
 
 import json
+import re
+import shutil
 import sqlite3
 import time
 from contextlib import ExitStack, closing
-from copy import copy
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,19 +19,25 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .asof import HOME, MOMENT, PAYLOADS, STORE
 
-WINDOW, RESERVE = 200_000, 20_000
+WINDOW, ANSWERS = 200_000, 32_000  # tokens: the whole request, and the part of it set aside for tool answers
 SYSTEM = ("You are the assistant of the conversation below, at the moment of the person's last message. Answer that "
           "message as briefly as you can. Use a tool when what you see does not hold what you need.")
 SEPARATOR = "\n\n---\n\n"  # the assembler's, between summary parts
 EXTRA_HEAD = "[Given with this moment, written before it]\n"
 QUESTION_HEAD = "user: "
 # The product's note (LCMEngine._append_lcm_note_to_content) names four of the reader's tools; arm G has none of
-# them, so its note names its own tool instead. A changed product note stops the run here.
+# them, so its note names its own two instead. A changed product note stops the run here.
 NOTE_TOOLS = ("Tools: lcm_recall find facts from any earlier session, lcm_grep search, lcm_describe inspect DAG, "
               "lcm_expand recover details. ")
 NOTE_EXPAND = 'lcm_expand(externalized_ref="R") returns it'
-SEARCH_TOOLS = "Tool: search finds lines of a fixed text export of this store. "
-SEARCH_EXPAND = 'search for R finds it'
+SEARCH_TOOLS = "Tools: search finds records of a fixed export of this store, read returns one record in full. "
+SEARCH_EXPAND = 'read with id "saved R" returns it'
+# The LCM-X hints that the product writes into summaries and stubs; arm G's prompt holds none of them.
+EXPAND_LINE = re.compile(r"\n\[Expand for details: [^\n]*\]$")
+EXPAND_HINT = re.compile(r"read it with lcm_expand\([^)]*\);\s*")
+EXPAND_CALL = re.compile(r'lcm_expand\(externalized_ref="([^"]*)"\)')
+COVERS = re.compile(r"Covers: .*(\(#\d+ to #\d+\)\.)")
+DISK_MARGIN = 256 << 20  # bytes left free after an export
 
 
 @dataclass(frozen=True)
@@ -38,15 +46,15 @@ class Arm:
     differs: str
     dated: bool = True       # the summaries say which days they cover
     opened: bool = False     # upper summaries opened into their first-level ones, for the prompt only
-    search: bool = False     # one bounded search over a text export instead of the LCM-X tools
+    search: bool = False     # a plain search and a reader over a text export instead of the LCM-X tools
     extra: bool = False      # a text given with the case, dated before T
 
 
 ARMS = {
-    "0": Arm("the summaries carry no dates", dated=False),
+    "0": Arm("the summaries' coverage lines carry no dates", dated=False),
     "A": Arm("the base: dated summaries and the LCM-X tools"),
     "N": Arm("the upper summaries are opened into their first-level ones for the prompt", opened=True),
-    "G": Arm("one bounded search over a fixed text export of the same store, no LCM-X tools", search=True),
+    "G": Arm("a plain search and a reader over a fixed text export of the same store, no LCM-X tools", search=True),
     "X": Arm("A plus a text given with the case and dated before T", extra=True),
     "A2": Arm("A a second time"),
 }
@@ -54,9 +62,11 @@ BASE = Arm(ARMS["A"].differs)
 # Why a case is left out for every arm, or for one arm.
 NO_QUESTION, NO_ROOM = "the case has no question", "the window holds no evidence"
 MISMATCH, UNDATED = "the assembler's text does not match its parts", "a summary of arm A carries no date"
-CASE_REASONS = (NO_QUESTION, NO_ROOM, MISMATCH, UNDATED)
-NO_EXTRA, OVER = "no text given with the case dated before T", "the arm's own text does not fit the reserve"
-ARM_REASONS = (NO_EXTRA, OVER)
+BROKEN = "the prompt could not be built"
+CASE_REASONS = (NO_QUESTION, NO_ROOM, MISMATCH, UNDATED, BROKEN)
+NO_EXTRA, OVER = "no text given with the case dated before T", "the arm's own text does not fit the window"
+NO_UPPER, OPENED_UNDATED = "no upper summary to open", "a first-level summary carries no date"
+ARM_REASONS = (NO_EXTRA, OVER, NO_UPPER, OPENED_UNDATED)
 
 
 class Refused(RehearsalError):
@@ -92,6 +102,24 @@ def note_for(arm):
     return note
 
 
+def plain(text):
+    """Text without the LCM-X hints, for arm G: a stub's lcm_expand call and a summary's expand line."""
+    text = EXPAND_HINT.sub("", text)
+    return EXPAND_LINE.sub("", EXPAND_CALL.sub(r'read with id "saved \1"', text))
+
+
+def undated(part):
+    """A summary part without the dates of its coverage lines; the source id range stays."""
+    lines = part.split("\n")
+    out, start = lines[:1], 1
+    while start < len(lines) and lines[start].startswith("Covers: "):
+        match = COVERS.fullmatch(lines[start])
+        if match:
+            out.append("Covers: " + match.group(1))
+        start += 1
+    return "\n".join(out + lines[start:])
+
+
 def line(row):
     """One stored message as the tail shows it: its role and its text, with the calls it made."""
     from hermes_lcm.message_content import normalize_content_value
@@ -111,15 +139,28 @@ def line(row):
     return f"{role}: {text.strip()}"
 
 
+def extra_text(arm, case, t_time):
+    if not arm.extra:
+        return ""
+    given = case.get("extra")
+    if not isinstance(given, dict) or not given.get("text") or not given.get("written_at", t_time) < t_time:
+        raise Refused(NO_EXTRA)
+    return EXTRA_HEAD + given["text"]
+
+
 @dataclass
 class Evidence:
     question: str
     nodes: list        # the summaries the assembler placed, in its order
-    summary_tokens: int  # arm A's rendering of them
     tail: list         # store ids of the tail, in store order
-    tail_text: str
-    reserve: int
-    left: dict = field(default_factory=dict)  # summaries and tail messages that did not fit, counted
+    texts: list        # their text as arm A shows it
+    window: int
+    answers: int
+    refused: dict = field(default_factory=dict)  # arm -> why it has no prompt for this case
+    left: dict = field(default_factory=dict)     # summaries and tail messages that did not fit, counted
+
+    def tail_text(self, arm):
+        return "\n\n".join(plain(text) if arm.search else text for text in self.texts)
 
 
 @dataclass
@@ -134,6 +175,10 @@ class Prompt:
     @property
     def user(self):
         return "\n\n".join(self.sections[k] for k in ("summaries", "extra", "tail", "question") if self.sections[k])
+
+    def tokens(self):
+        """What the request costs before any tool answer: system text, note, tool definitions and prompt."""
+        return count(self.system) + count(json.dumps(self.tools)) + count(self.user)
 
 
 def undeadlined(derive):
@@ -196,21 +241,16 @@ class Moment:
     def node(self, node_id):
         return self.engine._dag.get_node(node_id)
 
-    def part(self, node_id, dated):
-        """One summary as the assembler renders it: dated as A, or without any coverage line."""
-        from hermes_lcm.summary_prefix import _summary_part_text
-        from hermes_lcm.summary_stamps import strip_leading_coverage_lines
-
-        if (node_id, dated) not in self._parts:
-            node = self.node(node_id)
-            if dated:
-                text = self.engine._render_summary_part(node, persist=False, trial_lines={})
+    def part(self, node_id, form="A"):
+        """One summary as the assembler renders it, dated (A); without the dates of its coverage lines (0); or
+        dated without the LCM-X expand hint (G)."""
+        if (node_id, form) not in self._parts:
+            if form == "A":
+                text = self.engine._render_summary_part(self.node(node_id), persist=False, trial_lines={})
             else:
-                plain = copy(node)
-                plain.summary = strip_leading_coverage_lines(node.summary)
-                text = _summary_part_text(plain, include_legacy=False)
-            self._parts[node_id, dated] = text
-        return self._parts[node_id, dated]
+                text = undated(self.part(node_id)) if form == "0" else plain(self.part(node_id))
+            self._parts[node_id, form] = text
+        return self._parts[node_id, form]
 
     def opened(self, node_ids):
         """Each upper summary replaced by its first-level ones, in source order; no summary twice."""
@@ -244,7 +284,7 @@ class Moment:
             if header is None:
                 raise Refused(MISMATCH)
             node_id = int(header.group(2))
-            part = self.part(node_id, True)
+            part = self.part(node_id)
             if not content.startswith(part, position):
                 raise Refused(MISMATCH)
             ids.append(node_id)
@@ -286,79 +326,122 @@ class Moment:
         return self._tail_rows
 
 
-def evidence(moment, question, *, window=WINDOW, reserve=RESERVE):
-    """The summaries and the tail of a case, fixed once for every arm."""
-    if not question:
-        raise Refused(NO_QUESTION)
-    budget = window - reserve - count(SYSTEM) - count(QUESTION_HEAD + question)
-    if budget <= 0:
-        raise Refused(NO_ROOM)
-    nodes, content = moment.assembled(budget)
-    for node_id in nodes:
-        if moment.node(node_id).source_ids and "\nCovers: " not in moment.part(node_id, True):
-            raise Refused(UNDATED)
-    used = count(content)
-    tail, room = [], budget - used
-    rows = moment.tail_rows()
-    for store_id, text in reversed(rows):  # the newest messages that fit, without a gap
+def fit_tail(rows, room):
+    """The newest rows that fit ``room`` tokens, without a gap; a tool result whose call fell out goes with it."""
+    kept = []
+    for store_id, text in reversed(rows):
         cost = count(text + "\n\n")
         if cost > room:
             break
-        tail.insert(0, (store_id, text))
+        kept.insert(0, (store_id, text))
         room -= cost
-    while tail and tail[0][1].startswith("tool result ("):  # a result whose call fell out goes with it
-        tail.pop(0)
+    while kept and kept[0][1].startswith("tool result ("):
+        kept.pop(0)
+    return kept
+
+
+def summaries(moment, nodes, arm):
+    form = "0" if not arm.dated else "G" if arm.search else "A"
+    return SEPARATOR.join(moment.part(node_id, form) for node_id in (moment.opened(nodes) if arm.opened else nodes))
+
+
+def sourced_undated(moment, nodes):
+    return any(moment.node(n).source_ids and "\nCovers: " not in moment.part(n) for n in nodes)
+
+
+def evidence(moment, case, tools, *, window=WINDOW, answers=ANSWERS):
+    """The summaries and the tail of a case, fixed once for every arm. ``tools`` maps each arm to its tool list.
+    The summaries get the room the costliest arm leaves; the tail gets what the costliest arm leaves after its
+    summaries. An arm whose own text does not fit even then is refused for the case and counted."""
+    question = case.get("question")
+    if not question:
+        raise Refused(NO_QUESTION)
+    room, fixed, refused = window - answers, {}, {}
+    for name, arm in ARMS.items():
+        try:
+            extra = extra_text(arm, case, moment.t_time)
+        except Refused as error:
+            refused[name] = error.reason
+            continue
+        fixed[name] = count(SYSTEM + "\n\n" + note_for(arm)) + count(json.dumps(tools[name])) + count(extra) + \
+            count(QUESTION_HEAD + question)
+    budget = room - max(fixed.values())
+    if budget <= 0:
+        raise Refused(NO_ROOM)
+    nodes, _ = moment.assembled(budget)
+    if sourced_undated(moment, nodes):
+        raise Refused(UNDATED)
+    need = {}
+    for name in fixed:
+        arm = ARMS[name]
+        if arm.opened and moment.opened(nodes) == nodes:
+            refused[name] = NO_UPPER
+        elif arm.opened and sourced_undated(moment, moment.opened(nodes)):
+            refused[name] = OPENED_UNDATED
+        elif fixed[name] + count(summaries(moment, nodes, arm)) + 2 > room:
+            refused[name] = OVER
+        else:
+            need[name] = fixed[name] + count(summaries(moment, nodes, arm)) + 2
+    if "A" not in need:
+        raise Refused(NO_ROOM)
+    rows = moment.tail_rows()
+    tail = fit_tail(rows, room - max(need.values()))
     left = {"summaries": len(set(moment.frontier()) - set(nodes)), "tail": len(rows) - len(tail)}
-    return Evidence(question, nodes, used, [i for i, _ in tail], "\n\n".join(t for _, t in tail), reserve, left)
+    return Evidence(question, nodes, [i for i, _ in tail], [t for _, t in tail], window, answers, refused, left)
 
 
 def render(moment, found, arm_name, case, tools):
-    """The prompt of one arm: A's evidence and tail, changed only where the arm's name says."""
+    """The prompt of one arm: the case's evidence and tail, changed only where the arm's name says."""
+    if arm_name in found.refused:
+        raise Refused(found.refused[arm_name])
     arm = ARMS[arm_name]
-    note = note_for(arm)
-    nodes = moment.opened(found.nodes) if arm.opened else found.nodes
-    summaries = SEPARATOR.join(moment.part(node_id, arm.dated) for node_id in nodes)
-    extra = ""
-    if arm.extra:
-        given = case.get("extra")
-        if not isinstance(given, dict) or not given.get("text") or not given.get("written_at", moment.t_time) < \
-                moment.t_time:
-            raise Refused(NO_EXTRA)
-        extra = EXTRA_HEAD + given["text"]
-    if count(note) + count(extra) + max(0, count(summaries) - found.summary_tokens) > found.reserve:
-        raise Refused(OVER)
-    sections = {"system": SYSTEM, "note": note, "summaries": summaries, "extra": extra, "tail": found.tail_text,
+    sections = {"system": SYSTEM, "note": note_for(arm), "summaries": summaries(moment, found.nodes, arm),
+                "extra": extra_text(arm, case, moment.t_time), "tail": found.tail_text(arm),
                 "question": QUESTION_HEAD + found.question}
     return Prompt(sections, tools)
 
 
 def export(moment, path):
-    """The fixed text export that arm G searches: every message, summary and saved result of the rebuilt store,
-    one per line, in store order. Written once per moment, private."""
-    from datetime import datetime, timezone
-
+    """The fixed export that arm G searches and reads: every message (with the calls it made), summary and saved
+    result of the rebuilt folder, one JSON record per line, newest first. Written once per moment, private."""
     from bench.instruments.exact_rerun_rehearsal.safety import private_file
-    from hermes_lcm.message_content import normalize_content_value
 
-    def flat(text):
-        return " ".join(str(text or "").split())
-
-    with private_file(path) as stream, closing(sqlite3.connect(moment.db.resolve().as_uri() + "?mode=ro&immutable=1",
-                                                                uri=True)) as conn:
-        for store_id, session, role, content, written in conn.execute(
-                "SELECT store_id, session_id, role, content, ingested_at FROM messages ORDER BY store_id"):
-            when = datetime.fromtimestamp(written, timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ") \
-                if type(written) in (int, float) else "time unknown"
-            stream.write(f"#{store_id} {when} {session} {role}: {flat(normalize_content_value(content))}\n")
-        for node_id, depth, session, summary in conn.execute(
-                "SELECT node_id, depth, session_id, summary FROM summary_nodes ORDER BY node_id"):
-            stream.write(f"summary {node_id} d{depth} {session}: {flat(summary)}\n")
     folder = moment.home / PAYLOADS
-    with open(path, "a", encoding="utf-8") as stream:
-        for payload in sorted(folder.glob("*.json")) if folder.is_dir() else ():
-            try:
-                content = json.loads(payload.read_bytes()).get("content")
-            except (OSError, ValueError, AttributeError):
-                content = None
-            stream.write(f"saved {payload.name}: {flat(content)}\n")
+    files = sorted(folder.glob("*.json")) if folder.is_dir() else []
+    needed = moment.db.stat().st_size + sum(f.stat().st_size for f in files) + DISK_MARGIN
+    if shutil.disk_usage(Path(path).parent).free < needed:
+        raise RehearsalError("too little free disk for the export")
+    records = []
+    with closing(sqlite3.connect(moment.db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        for store_id, session, written, *row in conn.execute(
+                "SELECT store_id, session_id, ingested_at, role, content, tool_calls, tool_name FROM messages"):
+            records.append({"id": f"message {store_id}", "time": written, "session": session, "text": line(row),
+                            "order": (0, store_id)})
+        for node_id, session, created, summary in conn.execute(
+                "SELECT node_id, session_id, created_at, summary FROM summary_nodes"):
+            records.append({"id": f"summary {node_id}", "time": created, "session": session, "text": summary,
+                            "order": (1, node_id)})
+    for payload in files:
+        try:
+            data = json.loads(payload.read_bytes())
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        records.append({"id": f"saved {payload.name}", "time": data.get("created_at"), "session": data.get("session_id"),
+                        "text": str(data.get("content") or ""), "order": (2, payload.name)})
+
+    def newest(record):  # by time, then messages before summaries before saved results, then the higher id
+        when = record["time"] if type(record["time"]) in (int, float) else float("-inf")
+        kind, key = record["order"]
+        return (-when, kind, -key if kind < 2 else 0, key if kind == 2 else "")
+
+    with private_file(path) as stream:
+        for record in sorted(records, key=newest):
+            record.pop("order")
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
     return path
+
+
+def load_export(path):
+    with open(path, encoding="utf-8") as stream:
+        return [json.loads(text) for text in stream]
