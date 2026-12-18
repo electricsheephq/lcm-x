@@ -1,5 +1,6 @@
-"""The real route (R1 to R9) without a model: the gate's tool server driven over its protocol, a fake `claude`
-program for the sessions, the judge, the account check and the scan; and one live run, off by default."""
+"""The real route (R1 to R10) without a model: the gate's tool server driven over its protocol, a fake `claude`
+program for the sessions, the judge and the login check; and one live run, off by default. Hermetic: no test but the
+live one reaches the real temp folder or anything under the real home; the route's folders are injected."""
 
 import json
 import os
@@ -25,6 +26,31 @@ HERE = Path(__file__).resolve().parent
 EMAIL = "reader.test@example.invalid"  # invented; the real account's email never reaches a test
 OS = f"{platform.system()} {platform.release()}"
 QUESTION = "Which row holds the beans?"
+
+
+@pytest.fixture(autouse=True)
+def hermetic(request, monkeypatch):
+    """A test that reaches for the real home or the real temp folder fails (the live test excepted)."""
+    if request.node.name.startswith("test_live"):
+        return
+
+    def refuse():
+        raise AssertionError("a test reached for a real folder")
+
+    monkeypatch.setattr(claude_route, "password_home", refuse)
+    monkeypatch.setattr(claude_route, "system_temp", refuse)
+
+
+@pytest.fixture
+def places(tmp_path):
+    found = SimpleNamespace(home=tmp_path / "claude-home", temp=tmp_path / "claude-temp")
+    found.home.mkdir()
+    found.temp.mkdir()
+    return found
+
+
+def login(program, places):
+    return claude_route.Account.check(program, home=places.home, temp=places.temp)
 
 
 @pytest.fixture(scope="module")
@@ -220,15 +246,19 @@ def test_the_command_line_runs_the_route_with_its_guards(built, tmp_path):
     program = fake(tmp_path, rules, [{"steps": [{"reply": "right"}]}], **plan)
     home = tmp_path / "home"
     home.mkdir()
+    (tmp_path / "claude-home").mkdir()
+    (tmp_path / "claude-temp").mkdir()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "HERMES_HOME": str(home), "LANG": "C.UTF-8"}
     done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "chain", "--built",
                            str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
-                           "--reader", "claude-p", "--judge", "claude-p", "--claude", program, "--spacing", "0"],
+                           "--reader", "claude-p", "--judge", "claude-p", "--claude", program, "--spacing", "0",
+                           "--claude-home", str(tmp_path / "claude-home"), "--claude-temp", str(tmp_path / "claude-temp")],
                           cwd=REPO, env=env, capture_output=True, text=True, timeout=600)
     assert done.returncode == 0 and done.stdout == "1 cases run\n", done.stderr
     record = read.load_public(tmp_path / "run" / chain.PUBLIC, chain.RUN)
     assert record["reader"] == record["judge"] == "claude-p" and record["step_seconds"] == reader.SESSION_SECONDS
-    assert record["complete"] and record["subscription_login"] and EMAIL not in written(tmp_path / "run")
+    assert record["complete"] and record["subscription_login"]
+    assert record["sessions_started"] == record["sessions_counted"] == {"reader": 4, "control": 6, "judge": 3}
 
 
 def test_the_server_cuts_at_the_cap_and_holds_the_room(built, tmp_path):
@@ -257,20 +287,33 @@ def test_the_server_refuses_tools_it_was_not_given(built, tmp_path):
                                                                                    "stop": "gate error"}
 
 
+
+def test_the_gate_log_holds_no_refused_name(built, tmp_path):
+    spec, log, _ = server_spec(tmp_path, built.folder, "A")
+    server = Protocol(spec)
+    server.ask("initialize")
+    for name in ("Bash", "zqinventedtoolx", "search"):
+        assert server.call(name, {"query": "zqargumentx"})[1] is True
+    server.close()
+    text = log.read_text()
+    assert not [word for word in ("Bash", "zqinventedtoolx", '"search"', "zqargumentx") if word in text]
+    assert [json.loads(line).get("listed") for line in text.splitlines()][1:] == [False] * 3
+
+
 def test_the_child_environment_is_built_from_nothing(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-invented")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "invented")
-    monkeypatch.setenv("HOME", str(tmp_path))
-    env = claude_route.child_env("/opt/x/claude", tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "surrounding"))
+    env = claude_route.child_env("/opt/x/claude", tmp_path, tmp_path / "given")
     assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", *claude_route.SWITCHES}
-    assert env["HOME"] == claude_route.real_home() != str(tmp_path)  # the real home, never a surrounding variable
-    assert all(env[key] == value for key, value in claude_route.SWITCHES.items())
+    assert env["HOME"] == str(tmp_path / "given")  # the home given, never a surrounding variable
     assert {"DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "CLAUDE_CODE_SKIP_PROMPT_HISTORY"} == set(claude_route.SWITCHES)
+    assert all(env[key] == value for key, value in claude_route.SWITCHES.items())
 
 
-def test_the_command_carries_every_switch(tmp_path):
-    account = claude_route.Account.check(fake(tmp_path))
+def test_the_command_carries_every_switch(tmp_path, places):
+    account = login(fake(tmp_path), places)
     flags = claude_route.ClaudeReader(account).flags("CONFIG", "SYSTEM")
     for pair in (["--model", "claude-opus-5-5"], ["--tools", ""], ["--mcp-config", "CONFIG"],
                  ["--allowedTools", "mcp__store__*"], ["--permission-mode", "dontAsk"],
@@ -283,131 +326,264 @@ def test_the_command_carries_every_switch(tmp_path):
     assert judge[judge.index("--tools") + 1] == ""
 
 
-@pytest.mark.parametrize("plan, works", [({}, True), ({"auth": "api_key"}, False), ({"logged_in": False}, False)])
-def test_the_account_check(tmp_path, plan, works):
+@pytest.mark.parametrize("plan, works", [({}, True), ({"auth": "api_key"}, False), ({"logged_in": False}, False),
+                                         ({"org": None}, False), ({"plan": None}, False), ({"org": ""}, False)])
+def test_the_login_check_reads_the_kind_the_organisation_and_the_plan_only(tmp_path, places, plan, works):
     program = fake(tmp_path, **plan)
     if not works:
-        with pytest.raises(RehearsalError, match="subscription login") as error:
-            claude_route.Account.check(program)
-        assert EMAIL not in str(error.value)
+        with pytest.raises(RehearsalError, match="subscription login|no organisation or no plan"):
+            login(program, places)
         return
-    account = claude_route.Account.check(program)
-    assert (account.kind, account.version) == ("claude.ai", "9.9.9 (Fake)") and EMAIL not in repr(account)
-    assert len(account.identity) == 64 and EMAIL not in account.identity
-    again = claude_route.Account.check(program)
-    assert again.identity == account.identity
-    reader_ = claude_route.ClaudeReader(account)
-    assert reader_.fingerprint() == claude_route.ClaudeReader(again).fingerprint() and EMAIL not in reader_.fingerprint()
-    assert "auth" in records_of(program)[0]["args"]
+    account = login(program, places)
+    assert (account.kind, account.version) == ("claude.ai", "9.9.9 (Fake)") and len(account.identity) == 64
+    assert EMAIL not in json.dumps(vars(account), default=str) and EMAIL not in repr(account)  # R10.1: never read
+    (tmp_path / "other").mkdir()
+    other = login(fake(tmp_path / "other", plan="pro"), places)
+    assert other.identity != account.identity == login(program, places).identity  # bound to organisation and plan
+    assert claude_route.ClaudeReader(account).fingerprint() != claude_route.ClaudeReader(other).fingerprint()
     with pytest.raises(RehearsalError, match="not found"):
-        claude_route.Account.check(str(tmp_path / "missing"))
+        claude_route.Account.check(str(tmp_path / "missing"), home=places.home, temp=places.temp)
 
 
-def session_of(tmp_path, built, rules, *, arm="A", seconds=60.0, **plan):
+class Calls(reader.Route):
+    """A scripted route that makes the given calls, then answers."""
+    name = "scripted"
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def step(self, prompt_, tools, exchange):
+        if len(exchange) < len(self.calls):
+            name, arguments = self.calls[len(exchange)]
+            return reader.Step(name=name, arguments=arguments, usage={})
+        return reader.Step(reply="done", usage={})
+
+    def fingerprint(self):
+        return "calls"
+
+
+def shown_for(moment, arm, tools):
+    return prompt.Prompt({"system": prompt.system_text(moment.t_time), "note": prompt.note_for(prompt.ARMS[arm]),
+                          "summaries": "", "extra": "", "tail": "", "question": "user: " + QUESTION}, tools)
+
+
+def session_of(tmp_path, places, built, rules, *, arm="A", seconds=60.0, cap=reader.CAP, budget=prompt.ANSWERS,
+               spacing=0.0, judge_rules=(), route=None, **plan):
     """One session of the reader through the fake command line and the real gate."""
-    program = fake(tmp_path, rules, **plan)
-    route = claude_route.ClaudeReader(claude_route.Account.check(program))
+    program = fake(tmp_path, rules, judge_rules, **plan)
+    route = route or claude_route.ClaudeReader(login(program, places), spacing=spacing)
     moment = prompt.Moment.from_folder(built.folder)
     tools = reader.Gate(arm, moment).definitions
-    shown = prompt.Prompt({"system": prompt.system_text(moment.t_time), "note": prompt.note_for(prompt.ARMS[arm]),
-                           "summaries": "", "extra": "", "tail": "", "question": "user: " + QUESTION}, tools)
     (tmp_path / "private").mkdir(exist_ok=True)
     (tmp_path / "home").mkdir(exist_ok=True)
     spec = {"root": str(REPO), "home": str(tmp_path / "home"), "counter": chain.counter(),
-            "private": str(tmp_path / "private"), "folder": str(built.folder), "arm": arm, "cap": reader.CAP,
-            "budget": prompt.ANSWERS, "definitions": tools, "export": None, "export_sha256": None}
-    got = reader.ask_session(route, shown, spec, seconds=seconds, grace=2.0)
-    return got, program
+            "private": str(tmp_path / "private"), "folder": str(built.folder), "arm": arm, "cap": cap,
+            "budget": budget, "definitions": tools, "export": None, "export_sha256": None}
+    got = reader.ask_session(route, shown_for(moment, arm, tools), spec, seconds=seconds, grace=2.0)
+    return got, program, route
 
 
 def written(folder):
     return "\n".join(path.read_text(errors="replace") for path in Path(folder).rglob("*") if path.is_file())
 
 
-def test_a_session_runs_the_gate_scans_and_counts(built, tmp_path, monkeypatch):
+def test_a_session_runs_the_gate_and_replaces_nothing(built, tmp_path, places, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-invented")
-    rules = [{"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans {email} {cwd} {os}"}},
+    rules = [{"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
                         {"call": "Bash", "arguments": {"command": "ls"}},
                         {"reply": "Row 1. Mail {email}, folder {cwd}, system {os}."}]}]
-    (outcome, reply, exchange, counts, log), program = session_of(tmp_path, built, rules)
-    assert outcome == "reply" and reply == f"Row 1. Mail {claude_route.MARK}, folder {claude_route.MARK}, " \
-                                          f"system {claude_route.MARK}."
-    # R9.3: three in the reply, three in the call's arguments, three where the tool's answer repeats its query
-    assert counts["hidden"] == 9 and not [t for t in (EMAIL, OS) if t in json.dumps(exchange) + reply]
-    assert (counts["tool_calls"], counts["refused"], counts["requests"]) == (2, 1, 3)  # the Bash call: refused
+    (outcome, reply, exchange, counts, log), program, _ = session_of(tmp_path, places, built, rules)
+    assert outcome == "reply", log[-1]
+    seen = [entry for entry in records_of(program) if "-p" in entry["args"]][0]
+    cwd = seen["cwd"]
+    assert outcome == "reply" and reply == f"Row 1. Mail {EMAIL}, folder {cwd}, system {OS}."  # R10: nothing replaced
+    assert counts["folder_quoted"] == 1  # R10.2: counted, never replaced
+    assert (counts["tool_calls"], counts["refused"], counts["requests"]) == (2, 1, 3)  # Bash: refused by the CLI
     assert counts["input_tokens"] == 3 + 300 and counts["cached_tokens"] == 30 and counts["output_tokens"] == 7
     assert counts["provider_prompt_tokens"] == 3 + 100 + 10 and counts["sessions"] == 1
-    assert exchange[0]["name"] == "lcm_grep" and claude_route.MARK in exchange[0]["arguments"]["query"]
-    assert exchange[1]["refused"] and any("tool" in entry for entry in log)
-    seen = [entry for entry in records_of(program) if "-p" in entry["args"]][0]
+    assert exchange[0]["name"] == "lcm_grep" and exchange[1]["refused"] and any("tool" in entry for entry in log)
     assert not [key for key in seen["env"] if key.startswith(("ANTHROPIC_", "CLAUDE_"))
                 and key not in claude_route.SWITCHES]
-    cwd = seen["cwd"]
-    assert os.path.realpath(cwd).startswith(os.path.realpath(claude_route.system_temp()))  # R9.2
-    assert not os.path.exists(cwd) and Path(cwd).name.startswith("tmp")  # a random name, removed when empty
-    text = written(tmp_path / "private")
-    assert EMAIL not in text and cwd not in text and Path(cwd).name not in text and OS not in text
+    assert seen["env"]["HOME"] == str(places.home) and Path(cwd).parent == places.temp.resolve()
+    assert not os.path.exists(cwd) and not list(places.temp.iterdir())  # removed when empty
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in (tmp_path / "private").iterdir())
 
 
-@pytest.mark.parametrize("rule, outcome", [
-    ({"init": {"tools": ["Bash", "mcp__store__lcm_grep"]}, "steps": [{"reply": "x"}]}, "route error"),
-    ({"init": {"apiKeySource": "ANTHROPIC_API_KEY"}, "steps": [{"reply": "x"}]}, "route error"),
-    ({"init": {"mcp_servers": [{"name": "store", "status": "connected"}, {"name": "other", "status": "connected"}]},
-      "steps": [{"reply": "x"}]}, "route error"),
-    ({"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}, "preview": True}, {"reply": "x"}]},
-     "route error"),
-    ({"steps": [{"reply": "x", "result": {"is_error": True}}]}, "route error"),
-    ({"steps": [{"reply": "x", "result": {"subtype": "error_max_turns"}}]}, "route error"),
-    ({"steps": []}, "route error"),
-    ({"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}] * 22 + [{"reply": "x"}]}, "call limit"),
-])
-def test_a_session_that_is_not_clean_is_refused(built, tmp_path, rule, outcome):
-    (got, reply, _, counts, _), _ = session_of(tmp_path, built, [rule])
-    assert got == outcome and reply is None and marks.by_code({"kind": "old fact", "expected": "x"}, got, reply) != \
-        "right"
+def steps(names, arm_tools):
+    """The same calls as the session's model makes them: a listed tool with the server's prefix; another name as
+    given (``search`` in arm A gets the prefix too: refused by the command line all the same)."""
+    out = []
+    for name, arguments in names:
+        out.append({"call": claude_route.PREFIX + name if name in arm_tools or name == "search" else name,
+                    "arguments": arguments})
+    return out + [{"reply": "done"}]
 
 
-def test_a_stuck_child_is_interrupted_then_terminated_then_killed(built, tmp_path, monkeypatch):
-    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.3, 0.3))
-    rule = {"deaf": True, "steps": [{"sleep": 30}, {"reply": "late"}]}
-    started = time.monotonic()
-    (outcome, reply, _, counts, _), _ = session_of(tmp_path, built, [rule], seconds=1.0)
-    assert outcome == "timeout" and reply is None and time.monotonic() - started < 15
-    assert counts["usage_unknown"] == 1
+def test_a_listed_name_without_the_prefix_is_refused_by_the_command_line_and_by_the_gate(built, tmp_path, places):
+    """The command line refuses ``lcm_grep`` without its server's prefix; the gate counts it as a call and a
+    refusal, charges it, and runs nothing."""
+    rules = [{"steps": [{"call": "lcm_grep", "arguments": {"query": "beans"}},
+                        {"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}]}]
+    (outcome, reply, exchange, counts, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert (outcome, reply) == ("reply", "row 1"), log[-1]
+    assert (counts["tool_calls"], counts["refused"]) == (2, 1) and exchange[0]["refused"]
+    taken = [e for e in log if "queued" in e]
+    assert len(taken) == 1 and taken[0]["listed"] is False and taken[0]["tool"] is None
 
 
-def test_an_interrupt_ends_the_session_without_a_reply(built, tmp_path, monkeypatch):
-    rule = {"steps": [{"sleep": 30}, {"reply": "late"}]}
-    (outcome, reply, _, counts, _), _ = session_of(tmp_path, built, [rule], seconds=1.0)
-    assert (outcome, reply, counts["usage_unknown"], counts["input_tokens"]) == ("timeout", None, 1, 0)
+@pytest.mark.parametrize("ending", ["room used up", "call limit"])
+def test_refused_calls_count_and_end_the_same_in_both_paths(built, tmp_path, places, ending):
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    arm_tools = {t["name"] for t in tools}
+    if ending == "room used up":
+        gate = {"cap": reader.MIN_ANSWER + 200, "budget": reader.margin() + 900}
+        calls = [("Bash", {"command": "x" * 3000}), ("lcm_grep", {"query": "row", "limit": 50}),
+                 ("search", {"query": "beans"}), ("lcm_grep", {"query": "beans"})] * 3
+    else:
+        gate = {"cap": reader.CAP, "budget": prompt.ANSWERS}
+        calls = [("Bash", {"command": "ls"}), ("lcm_grep", {"query": "beans"}), ("search", {"query": "x"})] * 8
+    from hermes_lcm.mcp_reader import StoreReader
+
+    with moment:
+        store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+        scripted = reader.ask(Calls(calls), shown_for(moment, "A", tools),
+                              reader.Gate("A", moment, store, [], **gate))
+    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps(calls, arm_tools)}],
+                                                  **gate)
+    assert scripted[0] == outcome == ending, log[-1]
+    keys = ("tool_calls", "refused", "tool_bytes")
+    assert {k: counts[k] for k in keys} == {k: scripted[3][k] for k in keys}, (
+        [(e.get("tool"), e.get("refused"), e.get("bytes")) for e in log if "bytes" in e], [(e["name"], e["refused"]) for e in scripted[2]])
 
 
-def test_the_judge_marks_through_a_schema_and_scans_its_answer(tmp_path):
-    program = fake(tmp_path, judge_rules=[{"if": "Reply: blue", "steps": [{"reply": "right"}]},
-                                          {"steps": [{"reply": "right {email}"}]}])
-    judge = claude_route.ClaudeJudge(claude_route.Account.check(program))
+@pytest.mark.parametrize("rule", [
+    {"init": None, "steps": [{"reply": "x"}]},
+    {"init": {"tools": ["Bash", "mcp__store__lcm_grep"]}, "steps": [{"reply": "x"}]},
+    {"init": {"apiKeySource": "ANTHROPIC_API_KEY"}, "steps": [{"reply": "x"}]},
+    {"init": {"mcp_servers": [{"name": "store", "status": "connected"}, {"name": "o", "status": "connected"}]},
+     "steps": [{"reply": "x"}]},
+    {"init": {"plugins": ["loose"]}, "steps": [{"reply": "x"}]},
+    {"init": {"plugins": [{"name": "u", "path": "/u", "source": "u@market"}]}, "steps": [{"reply": "x"}]},
+    {"init": {"agents": ["claude", "my-agent"]}, "steps": [{"reply": "x"}]},
+    {"init": {"hooks": {"PreToolUse": ["x"]}}, "steps": [{"reply": "x"}]},
+    {"init": {"additional_directories": ["/x"]}, "steps": [{"reply": "x"}]},
+    {"init": {"permissionMode": "default"}, "steps": [{"reply": "x"}]},
+    {"steps": [{"raw": "not json"}, {"reply": "x"}]},
+    {"steps": [{"event": {"type": "system", "subtype": "compact_boundary"}}, {"reply": "x"}]},
+    {"steps": [{"reply": "x", "result": {"stop_reason": "refusal"}}]},
+    {"steps": [{"reply": "x", "result": {"stop_reason": "max_tokens"}}]},
+    {"steps": [{"reply": "x", "message": {"stop_reason": "refusal"}}]},
+    {"steps": [{"reply": ""}]},
+    {"steps": [{"reply": "x", "result": {"is_error": True}}]},
+    {"steps": [{"reply": "x", "result": {"subtype": "error_max_turns"}}]},
+    {"steps": []},
+    {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}, "preview": True}, {"reply": "x"}]},
+], ids=lambda rule: re.sub(r"\W+", "_", json.dumps(rule))[:60])
+def test_every_abnormal_session_is_a_failure_with_its_cause(built, tmp_path, places, rule):
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
+    assert (outcome, reply) == ("route error", None) and log[-1]["cause"]
+
+
+def test_a_memory_folder_with_a_file_is_refused(built, tmp_path, places):
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    (memory / "MEMORY.md").write_text("generated")
+    rule = {"init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "x"}]}
+    (outcome, _, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
+    assert outcome == "route error" and "memory" in log[-1]["cause"]
+
+
+@pytest.mark.parametrize("rule", [
+    {"init": None, "steps": [{"reply": "right"}]},
+    {"init": {"plugins": [{"name": "u", "path": "/u", "source": "u@market"}]}, "steps": [{"reply": "right"}]},
+    {"init": {"permissionMode": "acceptEdits"}, "steps": [{"reply": "right"}]},
+    {"init": {"tools": ["StructuredOutput", "Read"]}, "steps": [{"reply": "right"}]},
+    {"steps": [{"reply": "right", "result": {"stop_reason": "refusal"}}]},
+    {"steps": [{"raw": "{"}, {"reply": "right"}]},
+    {"steps": [{"event": {"type": "system", "subtype": "compact_boundary"}}, {"reply": "right"}]},
+    {"steps": []},
+    {"steps": [{"reply": ""}]},
+], ids=lambda rule: re.sub(r"\W+", "_", json.dumps(rule))[:60])
+def test_the_judges_first_message_and_end_are_proved_as_the_readers(tmp_path, places, rule):
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[rule]), places))
+    item = {"id": "j1", "question": "Which door?", "expected": "blue", "stale": "", "reply": "blue",
+            "marks": list(marks.MARKS)}
+    with pytest.raises(claude_route.RouteError):
+        judge.mark(item)
+
+
+def test_the_judge_marks_through_a_schema(tmp_path, places):
+    program = fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}])
+    judge = claude_route.ClaudeJudge(login(program, places))
     item = {"id": "j1", "question": "Which door?", "expected": "blue", "stale": "", "reply": "blue",
             "marks": list(marks.MARKS)}
     assert judge.mark(item) == "right" and judge.last["usage"]["output_tokens"] == 7
     seen = [entry for entry in records_of(program) if "-p" in entry["args"]][-1]["args"]
     schema = json.loads(seen[seen.index("--json-schema") + 1])
     assert schema["properties"]["mark"]["enum"] == list(marks.MARKS) and "--mcp-config" not in seen
-    assert judge.mark({**item, "reply": "red"}) == f"right {claude_route.MARK}" and judge.last["hidden"] == 1
-    assert claude_route.judge_text(item).index("Question") < claude_route.judge_text(item).index("Reply")
+    text = claude_route.judge_text(item)
+    assert text.index("Question") < text.index("Expected") < text.index("Stale") < text.index("Reply")
 
 
-def test_the_date_sentence_is_the_same_in_every_arm(built):
+def test_a_stuck_child_is_interrupted_then_terminated_then_killed(built, tmp_path, places, monkeypatch):
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.3, 0.3))
+    rule = {"deaf": True, "steps": [{"sleep": 30}, {"reply": "late"}]}
+    started = time.monotonic()
+    (outcome, reply, _, counts, _), _, _ = session_of(tmp_path, places, built, [rule], seconds=1.0)
+    assert outcome == "timeout" and reply is None and time.monotonic() - started < 15
+    assert counts["usage_unknown"] == 1
+
+
+def test_the_limit_covers_the_writing_of_the_prompt(built, tmp_path, places, monkeypatch):
+    """A child that does not read its input: the prompt (larger than a pipe holds) is written by a thread, the child
+    is recorded first, and the limit stops it."""
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.3, 0.3))
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    program = fake(tmp_path, [{"steps": [{"reply": "late"}]}], no_read=20)
+    route = claude_route.ClaudeReader(login(program, places))
+    big = prompt.Prompt({**shown_for(moment, "A", tools).sections, "tail": "generated words " * 30_000}, tools)
+    (tmp_path / "private").mkdir()
+    spec = {"root": str(REPO), "home": str(tmp_path), "counter": chain.counter(), "private": str(tmp_path / "private"),
+            "folder": str(built.folder), "arm": "A", "cap": reader.CAP, "budget": prompt.ANSWERS,
+            "definitions": tools, "export": None, "export_sha256": None}
+    started = time.monotonic()
+    outcome, reply, _, _, log = reader.ask_session(route, big, spec, seconds=1.0, grace=2.0)
+    assert (outcome, reply) == ("timeout", None), log[-1:]
+    assert time.monotonic() - started < 4.5  # the limit (1 s) and the stop, not the outer grace (7 s)
+
+
+def test_a_cancel_ends_one_session_only_and_the_pause_is_outside_the_limit(built, tmp_path, places):
+    import threading
+
+    rules = [{"if": "SLOW", "steps": [{"sleep": 20}, {"reply": "late"}]}, {"steps": [{"reply": "row 1"}]}]
+    program = fake(tmp_path, rules)
+    route = claude_route.ClaudeReader(login(program, places), spacing=2.5)
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    (tmp_path / "private").mkdir()
+    spec = {"root": str(REPO), "home": str(tmp_path), "counter": chain.counter(), "private": str(tmp_path / "private"),
+            "folder": str(built.folder), "arm": "A", "cap": reader.CAP, "budget": prompt.ANSWERS,
+            "definitions": tools, "export": None, "export_sha256": None}
+    slow = prompt.Prompt({**shown_for(moment, "A", tools).sections, "question": "user: SLOW"}, tools)
+    threading.Timer(1.0, route.cancel).start()
+    assert reader.ask_session(route, slow, spec, seconds=30.0, grace=2.0)[0] == "timeout"
+    outcome, reply, _, counts, _ = reader.ask_session(route, shown_for(moment, "A", tools), spec, seconds=2.0)
+    assert (outcome, reply) == ("reply", "row 1") and counts["seconds"] < 2.0  # the 2.5 s pause came before
+
+
+def test_the_date_and_the_answer_only_sentences_are_the_same_in_every_arm(built):
     moment = prompt.Moment.from_folder(built.folder)
     with clock.at(moment.t_time), moment:
         tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
         found = prompt.evidence(moment, built.case, tools)
         shown = {arm: prompt.render(moment, found, arm, built.case, tools[arm]) for arm in prompt.ARMS
                  if arm not in found.refused}
-    day = prompt.day_of(moment.t_time)
-    sentence = prompt.TODAY.format(date=day)
+    sentence = prompt.TODAY.format(date=prompt.day_of(moment.t_time))
     assert len({p.sections["system"] for p in shown.values()}) == 1 and len(shown) == 4
-    assert all(p.system.count(sentence) == 1 for p in shown.values())
+    assert all(p.system.count(sentence) == 1 and p.system.count("do not say which tools you used") == 1
+               for p in shown.values())
     controls = {arm: prompt.control(moment.t_time, arm, tools[arm]) for arm in prompt.ARMS}
     assert {p.sections["system"] for p in controls.values()} == {shown["A"].sections["system"]}
     assert all(p.user == "user: " + prompt.CONTROL for p in controls.values())
@@ -424,85 +600,107 @@ def test_the_control_date_is_read_by_code():
     assert chain.control_date("I cannot tell.", t, run_day) == "no date"
 
 
+def test_a_reply_naming_a_tool_is_counted():
+    tools = [{"name": "lcm_grep"}, {"name": "read"}]
+    assert chain.names_a_tool("I used lcm_grep.", tools) == 1 and chain.names_a_tool("mcp__store__read it", tools) == 1
+    assert chain.names_a_tool("The beans are in row 1.", tools) == 0 and chain.names_a_tool("lcm_grepper", tools) == 0
+
+
 def chain_plan(built):
     moment = prompt.Moment.from_folder(built.folder)
     return {"today": prompt.day_of(moment.t_time)}, [
         {"if": prompt.CONTROL, "steps": [{"reply": "{today}"}]},
         {"if": "search finds records", "steps": [{"call": "mcp__store__search", "arguments": {"query": "beans"}},
                                                   {"reply": "row 1"}]},
-        {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans {email}"}},
-                   {"reply": "The beans are in row 1, as {email} noted in {cwd} on {os}."}]}]
+        {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
+                   {"reply": "The beans are in row 1, by lcm_grep, as {email} noted in {cwd} on {os}."}]}]
 
 
-def test_the_whole_chain_through_the_fake_command_line(built, tmp_path, monkeypatch):
+class Interrupting(claude_route.ClaudeJudge):
+    """Stops the run at its second call, before the call starts."""
+    calls = 0
+
+    def mark(self, item, seconds=600.0):
+        Interrupting.calls += 1
+        if Interrupting.calls == 2:
+            raise KeyboardInterrupt
+        return super().mark(item, seconds)
+
+
+def test_the_whole_chain_through_the_fake_command_line(built, tmp_path, places, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
     plan, rules = chain_plan(built)
-    program = fake(tmp_path, rules, [{"steps": [{"reply": "right {email}"}]}], **plan)
-    account = claude_route.Account.check(program)
+    program = fake(tmp_path, rules, [{"steps": [{"reply": "wrong"}]}], **plan)
+    account = login(program, places)
     out = tmp_path / "run"
+    with pytest.raises(KeyboardInterrupt):  # the judging is cut after its first call
+        chain.chain(built.base / "built", built.path, out, claude_route.ClaudeReader(account), Interrupting(account))
     record = chain.chain(built.base / "built", built.path, out, claude_route.ClaudeReader(account),
                          claude_route.ClaudeJudge(account))
     read.validate(record, chain.RUN, chain.PUBLIC)
     arms = record["cases"][0]["arms"]
     assert set(arms) == set(prompt.ARMS) and arms["N"]["reason"] == prompt.NO_UPPER
-    assert arms["G"]["mark"] == "right" and arms["G"]["by"] == "code"
-    assert {arms[a]["reason"] for a in ("0", "A", "A2")} == {chain.NO_MARK}  # the judge's mark held the email
-    # the reply's three, the argument's one and its echo in the tool's answer; the judge's mark its one
-    assert {(arms[a]["hidden"], arms[a]["judge_hidden"]) for a in ("0", "A", "A2")} == {(5, 1)}
-    assert arms["G"]["hidden"] == 0
+    assert arms["G"]["mark"] == "right" and arms["G"]["by"] == "code" and arms["G"]["tool_named"] == 0
+    assert {(arms[a]["mark"], arms[a]["tool_named"], arms[a]["folder_quoted"]) for a in ("0", "A", "A2")} == {
+        ("wrong", 1, 1)}
     assert all(arms[a]["provider_prompt_tokens"] == 113 and arms[a]["prompt_tokens"] > 0 for a in ("0", "A", "G"))
-    assert [(c["arm"], c["date"]) for c in record["control"]] == [(a, "the date of T") for a in ("0", "A", "G", "A2")]
-    assert record["sessions_started"] == record["sessions_counted"] == 8 and record["subscription_login"] is True
-    cwds = {entry["cwd"] for entry in records_of(program) if "-p" in entry["args"]}
-    assert len(cwds) == 11 and not any(os.path.exists(c) for c in cwds)  # 8 sessions, 3 judge calls
-    text = written(out)
-    assert EMAIL not in text and OS not in text and not any(Path(c).name in text for c in cwds)
+    assert [(c["arm"], c["date"]) for c in record["control"]] == [(a, "the date of T") for a in prompt.ARMS]
+    # the first judge call was kept whole; the second was started and cut; the rest run once
+    assert record["sessions_started"] == {"reader": 4, "control": 6, "judge": 4}
+    assert record["sessions_counted"] == {"reader": 4, "control": 6, "judge": 3} and record["subscription_login"]
+    judged = [e for e in records_of(program) if "--json-schema" in e["args"]]
+    assert len(judged) == 3
+    replies = json.loads((out / chain.PRIVATE / chain.CASES / "case-0.json").read_text())
+    assert EMAIL in replies["arms"]["A"]["reply"]  # R10: nothing replaced
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in (out / chain.PRIVATE).rglob("*") if p.is_file())
+    public = (out / chain.PUBLIC).read_text()
+    assert EMAIL not in public and OS not in public
     reading_ = chain.reading(out)
     assert "Control case" in reading_ and "| A | reply | the date of T |" in reading_
-    assert "subscription login: yes" in reading_
+    assert "subscription login: yes" in reading_ and "judge 4, 3" in reading_
     again = chain.chain(built.base / "built", built.path, out, claude_route.ClaudeReader(account),
                         claude_route.ClaudeJudge(account))
-    assert again == record and len({e["cwd"] for e in records_of(program) if "-p" in e["args"]}) == 11
+    assert again == record and not list(places.temp.iterdir())
 
 
 @pytest.mark.skipif(os.environ.get("LCMX_MEMORY_LIVE") != "1", reason="live model run: set LCMX_MEMORY_LIVE=1")
 def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch):
-    """With the model: the fixture's one case through reader, control and judge (4 + 4 sessions, at most 2 judge
-    calls; a third judge call is refused here and counted as a judge error). Generated text only."""
+    """With the model, within 8 sessions: the fixture's one case through the reader on arm A only, the control on
+    every arm (six) and one judge call; the reader on arms 0, A2 and G and any other judge call are refused here
+    before they start (recorded as route errors, counted as started by the chain, never run). Generated text only."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
     account = claude_route.Account.check(os.environ.get("LCMX_MEMORY_CLAUDE") or shutil.which("claude")
-                                         or os.path.join(claude_route.real_home(), ".local", "bin", "claude"))
+                                         or os.path.join(claude_route.password_home(), ".local", "bin", "claude"))
+    ran = {"reader": 0, "control": 0, "judge": 0}
 
-    class Capped(claude_route.ClaudeJudge):
-        calls = 0
-
-        def mark(self, item, seconds=600.0):
-            Capped.calls += 1
-            if Capped.calls > 2:
-                raise claude_route.RouteError("the live test's budget of judge calls is spent")
-            return super().mark(item, seconds)
-
-    class FailFast(claude_route.ClaudeReader):
-        """After a session that is not an answer of the model, no further session starts (the budget is fixed)."""
+    class Live(claude_route.ClaudeReader):
         failed = False
 
         def session(self, prompt_, tools, spec, seconds):
-            if FailFast.failed:
-                raise claude_route.RouteError("stopped after an earlier failed session")
+            kind = "control" if prompt_.user == "user: " + prompt.CONTROL else "reader"
+            if Live.failed or (kind == "reader" and spec["arm"] != "A"):
+                raise claude_route.RouteError("not started: the live test's budget")
+            ran[kind] += 1
             result = super().session(prompt_, tools, spec, seconds)
-            FailFast.failed = result.outcome in ("route error", "bad reply", "timeout")
+            Live.failed = result.outcome in ("route error", "bad reply", "timeout")
             return result
 
+    class Capped(claude_route.ClaudeJudge):
+        def mark(self, item, seconds=600.0):
+            if ran["judge"] >= 1:
+                raise claude_route.RouteError("not started: the live test's budget")
+            ran["judge"] += 1
+            return super().mark(item, seconds)
+
     out = Path(os.environ.get("LCMX_MEMORY_LIVE_OUT") or tmp_path / "run")
-    record = chain.chain(built.base / "built", built.path, out, FailFast(account, spacing=2.0),
+    record = chain.chain(built.base / "built", built.path, out, Live(account, spacing=2.0),
                          Capped(account, spacing=2.0), step_seconds=600.0)
-    assert record["complete"] and record["sessions_started"] == record["sessions_counted"] == 8
-    assert all(entry["outcome"] == "reply" for entry in record["control"])
-    assert re.search(r"[\w.+-]+@[\w-]+\.[A-Za-z]{2,}", written(out)) is None  # no address in any written file
+    (out.parent / "live-sessions-run.json").write_text(json.dumps(ran))
+    assert record["complete"] and sum(ran.values()) <= 8 and ran["control"] == 6
+    assert [c["outcome"] for c in record["control"]] == ["reply"] * 6

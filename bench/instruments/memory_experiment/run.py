@@ -6,7 +6,7 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py verify --out OUT [--words WORDS]
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
-                 [--claude PATH] [--spacing SECONDS]
+                 [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 
@@ -67,7 +67,7 @@ def _account(args):
 
     path = args.claude or shutil.which("claude")
     if path not in ACCOUNT:
-        ACCOUNT[path] = Account.check(path)
+        ACCOUNT[path] = Account.check(path, home=args.claude_home, temp=args.claude_temp)
     return ACCOUNT[path]
 
 
@@ -282,6 +282,9 @@ def main(argv=None):
                      help="the time a route may take for one step (600), or for one session of claude-p (1200)")
     ask.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
     ask.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
+    ask.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the account's "
+                                           "home from the password database; never a surrounding HOME)")
+    ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the system's temp)")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")

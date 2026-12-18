@@ -23,7 +23,8 @@ from .asof import HOME, MOMENT, PAYLOADS, STORE
 # fixed reserve every arm sets aside for an arm's own added text (N's opened summaries, X's text).
 WINDOW, ANSWERS, RESERVE = 200_000, 32_000, 20_000
 SYSTEM = ("You are the assistant of the conversation below, at the moment of the person's last message. Answer that "
-          "message as briefly as you can. Use a tool when what you see does not hold what you need.")
+          "message as briefly as you can. Use a tool when what you see does not hold what you need. Answer the "
+          "question only; do not say which tools you used or how you searched.")  # the last sentence: R10.3
 # R9.1: a real route's command line adds the real date of the run; the system text names the date of T, the same
 # words in every arm, and says whose any other date is.
 TODAY = ("Today's date is {date} (UTC). Any other date given as today's date outside the conversation below "

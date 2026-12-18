@@ -51,9 +51,9 @@ READ = {"name": "read", "description": (
     "annotations": {"readOnlyHint": True}}
 USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 # What a session route reports besides USAGE: the provider's count of the first request (R8, beside the harness's own
-# count of the prompt), the marks put in place of the account, the folder and the OS (R9), a session whose provider
-# gave no usage, and the sessions it took.
-SESSION_COUNTS = ("provider_prompt_tokens", "hidden", "usage_unknown", "sessions")
+# count of the prompt), a session whose provider gave no usage, the sessions it took, and a reply that quotes the
+# working folder's random name, which only the command line's own added text holds (R10.2; counted, never replaced).
+SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "sessions", "folder_quoted")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
@@ -241,8 +241,9 @@ class Gate:
     def names(self):
         return [tool["name"] for tool in self.definitions]
 
-    def call(self, name, arguments):
-        """One call; returns (text, refused). A tool the arm does not have is refused here, not only left out. The
+    def call(self, name, arguments, refuse=False):
+        """One call; returns (text, refused). A tool the arm does not have is refused here, not only left out, and so
+        is any call with ``refuse`` (one the command line refused itself, whatever its name). The
         call itself (its name, its arguments, a notice) is charged to the room for tool answers too; a call that
         does not fit runs no tool and is answered "answer now", its arguments left out of the exchange."""
         from .prompt import count
@@ -250,7 +251,7 @@ class Gate:
         self.calls += 1
         frame = count(json.dumps({"name": name, "arguments": arguments, "result": "", "refused": False,
                                   "notice": LAST_CALL}))
-        refused = name not in self.names()
+        refused = refuse or name not in self.names()
         if self.used + frame > self.budget - self.margin:
             self.full = self.elided = True
             self.used += self.margin
@@ -287,17 +288,18 @@ class Gate:
         self.bytes += len(text.encode("utf-8"))
         return text
 
-    def turn(self, name, arguments):
+    def turn(self, name, arguments, refuse=False):
         """One call as the reader makes it, the same in both routes (the scripted loop and the gate's tool server):
         ``(entry, None)`` with the exchange entry, or ``(None, outcome)`` when the call ends the case: past the
-        limit of calls, or after the reader was told that the room is used up. Each call run is logged."""
+        limit of calls, or after the reader was told that the room is used up. Each call run is logged; of a name not in
+        the list, only that it was refused (R10.9)."""
         if self.calls >= LIMIT:
             return None, "call limit"
         if self.full:  # it was told that the room for tool answers is used up, and called again
             return None, "room used up"
         called = time.monotonic()
-        text, refused = self.call(name, arguments)
-        self.log.append({"tool": name, "bytes": len(text.encode("utf-8")), "refused": refused,
+        text, refused = self.call(name, arguments, refuse)
+        self.log.append({"tool": None if refused else name, "bytes": len(text.encode("utf-8")), "refused": refused,
                          "seconds": round(time.monotonic() - called, 3)})
         done = {"name": name, "arguments": arguments, "result": text, "refused": refused}
         if self.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
@@ -398,7 +400,7 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
         try:
             box["step"] = route.step(prompt, tools, exchange)
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
-            box["error"] = getattr(error, "usage", None)
+            box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
@@ -459,14 +461,16 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
 def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
     """One case on one arm through a session route (R1): the same returns as ``ask``, the gate's log taken from its
     tool server. The route ends a session over ``seconds`` itself; one that has not ended ``grace`` later is
-    cancelled, and one that still does not end stops the run (``Stuck``)."""
+    cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
+    before the clock starts: it is in no limit and in no reported time."""
+    getattr(route, "pause", lambda: None)()
     box, started = {}, time.monotonic()
 
     def run():
         try:
             box["result"] = route.session(prompt, spec["definitions"], spec, seconds)
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
-            box["error"] = getattr(error, "usage", None)
+            box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
@@ -485,7 +489,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
         counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                        if type(value := reported.get(key, 0)) is int and value >= 0})
         counts.update(requests=1, seconds=round(time.monotonic() - started, 3))
-        return ("route error" if "error" in box or result is None else "bad reply"), None, [], counts, []
+        outcome = "route error" if "error" in box or result is None else "bad reply"
+        return outcome, None, [], counts, [{"failed": outcome, "cause": box.get("cause", "no result")}]
     counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                    if type(value := result.usage.get(key, 0)) is int and value >= 0})
     counts.update({key: value for key, value in result.gate.items() if key in counts})

@@ -32,9 +32,11 @@ PUBLIC, PRIVATE, STATE, CASES, JUDGED = "run.json", "private", "state.json", "ca
 SEED = 20261218  # the order of the arms within a case
 COUNT = ("requests", "request_bytes", *reader.USAGE, "tool_calls", "refused", "tool_bytes", "prompt_tokens")
 TIMES = ("seconds", "tool_seconds")
-# A session route's counts beside them (R8, R9.3) and the judge's for the arm's reply (R7); public, optional.
-SESSION = (*reader.SESSION_COUNTS, "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
-           "judge_hidden", "judge_usage_unknown")
+# A session route's counts beside them (R8, R10.2), a reply that names one of its arm's tools (R10.3), and the
+# judge's counts for the arm's reply (R7); public, optional.
+SESSION = (*reader.SESSION_COUNTS, "tool_named", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
+           "judge_usage_unknown")
+KINDS_OF_SESSION = ("reader", "control", "judge")
 JUDGE_TIMES = ("judge_seconds",)
 CONTROL_DATES = ("the date of T", "the day of the run", "both", "another date", "no date")
 CONTROL, SESSIONS = "control.json", "sessions.json"
@@ -61,7 +63,8 @@ RUN = {
     # R9.1: the control case, once for each arm that ran; R8: sessions started beside those counted; R5.
     "control?": [{"arm": tuple(prompt.ARMS), "outcome": reader.OUTCOMES, "date?": CONTROL_DATES,
                   **{f"{k}?": int for k in (*COUNT, *reader.SESSION_COUNTS)}, **{f"{k}?": read.number for k in TIMES}}],
-    "sessions_started?": int, "sessions_counted?": int, "subscription_login?": bool,
+    "sessions_started?": {kind: int for kind in KINDS_OF_SESSION},
+    "sessions_counted?": {kind: int for kind in KINDS_OF_SESSION}, "subscription_login?": bool,
 }
 
 
@@ -211,14 +214,27 @@ def check_moment(built, turn, expected, private):
         raise RehearsalError("a moment changed during the run")
 
 
-def count_session(private):
-    """R8: every session a session route starts is counted before it starts, so that a case interrupted and done
-    again is paid twice ("sessions started" beside "sessions counted")."""
+def count_session(private, kind):
+    """R8: every session a real route starts is counted by its kind before it starts, so that a case interrupted and
+    done again is paid twice ("sessions started" beside "sessions counted")."""
     held = load(private / SESSIONS, {})
-    write(private / SESSIONS, {"started": (held.get("started", 0) if isinstance(held, dict) else 0) + 1})
+    held = {k: held.get(k, 0) if isinstance(held, dict) and type(held.get(k)) is int else 0 for k in KINDS_OF_SESSION}
+    held[kind] += 1
+    write(private / SESSIONS, held)
 
 
-def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, step_seconds, session, private):
+def names_a_tool(reply, tools):
+    """R10.3: the reply holds one of its arm's tool names, as a word (with the server's prefix or without)."""
+    import re
+
+    if not isinstance(reply, str) or not tools:
+        return 0
+    names = "|".join(re.escape(tool["name"]) for tool in tools)
+    return int(re.search(rf"(?<![A-Za-z0-9_])(?:mcp__\w+?__)?(?:{names})(?![A-Za-z0-9_])", reply) is not None)
+
+
+def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, step_seconds, session, private,
+            kind="reader"):
     """One arm's run on one prompt, the same for a case and for the control: the scripted loop with the gate in
     this process, or one session with the gate in its tool server. Returns outcome, reply, exchange, counts, log."""
     if isinstance(route, reader.SessionRoute):
@@ -226,7 +242,7 @@ def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, s
                 "definitions": tools}
         if not prompt.ARMS[arm].search:
             spec.update(export=None, export_sha256=None)
-        count_session(private)
+        count_session(private, kind)
         return reader.ask_session(route, shown, spec, seconds=step_seconds)
     gate = reader.Gate(arm, moment, store, records, cap=cap, budget=answers)
     outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds)
@@ -263,6 +279,7 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
                 route, shown, moment, arm, tools[arm], store, records, cap=cap, answers=answers,
                 step_seconds=step_seconds, session=session, private=private)
             counts["prompt_tokens"] = shown.tokens()
+            counts["tool_named"] = names_a_tool(reply, tools[arm])
             line.update(reply=reply, prompt={"system": shown.system, "user": shown.user,
                                              "tools": [t["name"] for t in shown.tools]},
                         exchange=exchange, log=log, entry={"outcome": outcome, **counts})
@@ -298,26 +315,24 @@ def control_date(reply, t_time, run_times):
 
 
 def judge_counts(last):
-    """A real judge's usage, time and marks hidden for one reply, as the public record counts them (R7)."""
+    """A real judge's usage and time for one reply, as the public record counts them (R7)."""
     usage = last.get("usage") or {}
     found = {f"judge_{key}": usage[key] for key in ("input_tokens", "cached_tokens", "output_tokens", "usage_unknown")
              if type(usage.get(key)) is int}
-    if type(last.get("hidden")) is int:
-        found["judge_hidden"] = last["hidden"]
     if type(last.get("seconds")) in (int, float):
         found["judge_seconds"] = last["seconds"]
     return found
 
 
 def run_control(built, hashes, private, results, route, *, cap, answers, step_seconds, session):
-    """R9.1: the control case, once for each arm that ran a case, on the first moment: its system text, the arm's
-    note and tools and only the question of today's date. Not paired and not marked; each arm written as it ends."""
+    """R9.1, R10.7: the control case, once for every arm of the run, on the run's first moment: its system text, the
+    arm's note and tools and only the question of today's date. Not paired and not marked; each arm written as it
+    ends."""
     import time
     from hermes_lcm.mcp_reader import StoreReader
 
-    ran = {arm for r in results.values() for arm, line in r["arms"].items() if "outcome" in line["entry"]}
     controls = load(private / CONTROL, {})
-    todo = [arm for arm in prompt.ARMS if arm in ran and arm not in controls]
+    todo = [arm for arm in prompt.ARMS if arm not in controls]
     if not todo:
         return controls
     turn = min(hashes)
@@ -335,7 +350,7 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
             shown = prompt.control(moment.t_time, arm, tools)
             outcome, reply, exchange, counts, log = run_arm(
                 route, shown, moment, arm, tools, store, records, cap=cap, answers=answers, step_seconds=step_seconds,
-                session=base, private=private)
+                session=base, private=private, kind="control")
             counts["prompt_tokens"] = shown.tokens()
             controls[arm] = {"reply": reply, "exchange": exchange, "log": log, "t_time": moment.t_time,
                              "asked_at": [time.time()], "entry": {"arm": arm, "outcome": outcome, **counts}}
@@ -465,22 +480,22 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 **{item["id"]: back[item["id"]] for item in items}}
     if load(private / "judge-key.json") != key_back:
         write(private / "judge-key.json", key_back)
-    scan = getattr(judge, "scrub", lambda text: text)  # R9.3: a real judge's error text is scanned too
     for item in items:
         cause, judge.last = None, None
+        if getattr(judge, "session_judge", False):
+            count_session(private, "judge")
         try:
             given = judge.mark(dict(item))
         except Exception as error:  # noqa: BLE001 - private cause; public record carries only the failed outcome
             given = None
-            cause = scan(f"{type(error).__name__}: {error}")
+            cause = f"{type(error).__name__}: {error}"
             if judge.last is None and isinstance(getattr(error, "usage", None), dict):
                 judge.last = {"usage": error.usage}
         judged[item["id"]] = {"case": back[item["id"]], "item": item,
                               "mark": given if given in item["marks"] else None,
                               **({"cause": cause} if cause else {}),
                               **({"usage": judge_counts(judge.last)} if judge.last else {})}
-    if items:  # the judge's marks, private
-        write(private / JUDGED, judged)
+        write(private / JUDGED, judged)  # whole after each call: an interrupted judging pays only what is left
     table = []
     for i, case in enumerate(cases):
         result = results.get(i, {"row": {}, "arms": {}})
@@ -527,13 +542,16 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
               "complete": complete, "drawn_for_person": drawn, "cases": table}
     if controls:
         record["control"] = [controls[arm]["entry"] for arm in prompt.ARMS if arm in controls]
-    if session is not None:
-        counted = [entry.get("sessions", 0) for row in table for entry in row["arms"].values()] + \
-            [entry.get("sessions", 0) for entry in record.get("control", [])]
+    if session is not None or getattr(judge, "session_judge", False):
         started = load(private / SESSIONS, {})
-        record.update(sessions_started=started.get("started", 0) if isinstance(started, dict) else 0,
-                      sessions_counted=sum(counted),
-                      subscription_login=getattr(getattr(route, "account", None), "kind", None) == "claude.ai")
+        record.update(
+            sessions_started={k: started.get(k, 0) if isinstance(started, dict) else 0 for k in KINDS_OF_SESSION},
+            sessions_counted={
+                "reader": sum(entry.get("sessions", 0) for row in table for entry in row["arms"].values()),
+                "control": sum(entry.get("sessions", 0) for entry in record.get("control", [])),
+                "judge": sum(1 for entry in judged.values() if entry.get("usage"))},
+            subscription_login=any(getattr(getattr(r, "account", None), "kind", None) == "claude.ai"
+                                   for r in (route, judge)))
     read.validate(record, RUN, PUBLIC)
     text = json.dumps(record, sort_keys=True, indent=1) + "\n"
     if not (out / PUBLIC).exists() or (out / PUBLIC).read_text(encoding="utf-8") != text:

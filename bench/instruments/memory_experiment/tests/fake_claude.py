@@ -2,7 +2,8 @@
 ``fake_claude.plan.json`` beside itself, answers ``auth status`` and ``--version``, and for ``-p`` starts the tool
 server of ``--mcp-config`` (the real gate) and drives it over the tool protocol as its plan says, printing the
 stream the real command line prints. It records its arguments, environment and folders in
-``fake_claude.record.jsonl`` beside itself. The account it reports is invented."""
+``fake_claude.record.jsonl`` beside itself. The account it reports is invented; the harness must not read its
+address."""
 
 import json
 import os
@@ -83,10 +84,13 @@ def session(args, text):
     init = {"type": "system", "subtype": "init", "tools": tools, "model": option(args, "--model"),
             "mcp_servers": [{"name": server.name, "status": "connected"}] if server else [],
             "apiKeySource": "none", "permissionMode": option(args, "--permission-mode"), "skills": [],
-            "slash_commands": [], "plugins": [{"name": "p", "source": "p@builtin"}],
+            "slash_commands": [], "plugins": [{"name": "p", "path": "builtin", "source": "p@builtin"}],
             "memory_paths": {"auto": "/nonexistent/fake/memory/"}}
-    init.update(rule.get("init", {}))
-    emit(init)
+    if rule.get("init", {}) is None:  # a session that gives no first message
+        init = None
+    else:
+        init.update(rule.get("init", {}))
+        emit(init)
     stopped = {"by": None}
 
     def interrupted(signum, frame):
@@ -103,6 +107,13 @@ def session(args, text):
     turn = 0
     for step in steps:
         turn += 1
+        if "raw" in step:  # a line that is not JSON
+            sys.stdout.write(step["raw"] + "\n")
+            sys.stdout.flush()
+            continue
+        if "event" in step:
+            emit(step["event"])
+            continue
         if "sleep" in step:
             end = time.monotonic() + step["sleep"]
             while time.monotonic() < end:
@@ -115,7 +126,7 @@ def session(args, text):
                                    "input": step.get("arguments", {})}]
             emit({"type": "assistant", "message": message})
             name = step["call"]
-            if server and name.startswith(f"mcp__{server.name}__"):
+            if name in tools:  # the command line refuses any other name itself, prefix or not
                 answer = server.ask("tools/call", {"name": name.split("__", 2)[2], "arguments": step.get("arguments", {})})
                 content = answer.get("result", {}).get("content", [{"type": "text", "text": "error"}])
                 if step.get("preview"):
@@ -125,9 +136,12 @@ def session(args, text):
                 content, error = [{"type": "text", "text": f"<tool_use_error>No such tool available: {name}"}], True
             emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
                                                            "content": content, "is_error": error}]}})
+            if name not in tools:
+                time.sleep(PLAN.get("round_trip", 0.3))  # the model's next request takes a while
             continue
         if "reply" in step:
             message["content"] = [{"type": "text", "text": step["reply"]}]
+            message.update(step.get("message", {}))
             emit({"type": "assistant", "message": message})
             result = {"type": "result", "subtype": "success", "is_error": False, "result": step["reply"],
                       "stop_reason": "end_turn", "num_turns": turn, "usage": usage(turn)}
@@ -144,12 +158,16 @@ def main():
     args = sys.argv[1:]
     record({"args": args, "env": dict(os.environ), "cwd": os.getcwd()})
     if args[:2] == ["auth", "status"]:
-        print(json.dumps({"loggedIn": PLAN.get("logged_in", True), "authMethod": PLAN.get("auth", "claude.ai"),
-                          "email": EMAIL, "orgId": "org-invented", "orgName": "Invented"}))
+        found = {"loggedIn": PLAN.get("logged_in", True), "authMethod": PLAN.get("auth", "claude.ai"),
+                 "email": EMAIL, "orgId": PLAN.get("org", "org-invented"), "orgName": "Invented",
+                 "subscriptionType": PLAN.get("plan", "max")}
+        print(json.dumps({k: v for k, v in found.items() if v is not None}))
         return 0
     if args == ["--version"]:
         print("9.9.9 (Fake)")
         return 0
+    if PLAN.get("no_read"):  # a child that does not read its input for a while
+        time.sleep(PLAN["no_read"])
     text = sys.stdin.read()
     if "-p" in args and not text:
         print("Error: Input must be provided", file=sys.stderr)

@@ -122,12 +122,14 @@ def render(record, person=None):
         lines += ["", "Control case (today's date only, once for each arm that ran):", "",
                   "| arm | outcome | date given |", "|---|---|---|"]
         lines += [f"| {entry['arm']} | {entry['outcome']} | {entry.get('date', '-')} |" for entry in record["control"]]
-    if "sessions_started" in record:  # R8: the provider's counts beside the harness's, and what the route hid (R9.3)
-        lines += ["", f"Sessions started {record['sessions_started']}, counted {record['sessions_counted']}; "
-                  f"subscription login: {'yes' if record.get('subscription_login') else 'no'}.", "",
+    if "sessions_started" in record:  # R8: the provider's counts beside the harness's; R10.2, R10.3
+        started, counted = record["sessions_started"], record["sessions_counted"]
+        lines += ["", "Sessions (started, counted): " + "; ".join(f"{kind} {started[kind]}, {counted[kind]}"
+                                                                   for kind in started) +
+                  f"; subscription login: {'yes' if record.get('subscription_login') else 'no'}.", "",
                   "| arm | prompt tokens (harness) | first request (provider) | ratio | sessions with usage unknown "
-                  "| marks put in place of the account, folder or OS | judge input, cached, output tokens |",
-                  "|---|---|---|---|---|---|---|"]
+                  "| replies quoting the working folder | replies naming a tool | judge input, cached, output tokens |",
+                  "|---|---|---|---|---|---|---|---|"]
         for arm in ARMS:
             runs = [case["arms"][arm] for case in record["cases"] if "sessions" in case["arms"].get(arm, {})]
             ours, theirs = (sum(run.get(key, 0) for run in runs) for key in ("prompt_tokens", "provider_prompt_tokens"))
@@ -135,5 +137,6 @@ def render(record, person=None):
                               for key in ("input_tokens", "cached_tokens", "output_tokens"))
             lines.append(f"| {arm} | {ours} | {theirs} | {theirs / ours:.2f} | " if ours else f"| {arm} | 0 | {theirs} | - | ")
             lines[-1] += (f"{sum(run.get('usage_unknown', 0) for run in runs)} | "
-                          f"{sum(run.get('hidden', 0) + run.get('judge_hidden', 0) for run in runs)} | {judge} |")
+                          f"{sum(run.get('folder_quoted', 0) for run in runs)} | "
+                          f"{sum(run.get('tool_named', 0) for run in runs)} | {judge} |")
     return "\n".join(lines) + "\n"
