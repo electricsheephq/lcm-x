@@ -7,8 +7,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from .asof import HOME, MOMENT, PAYLOADS, REF, STORE, AsofError, attached_when_stored, check_indexes, open_check, \
-    quote, stamp
+from .asof import HOME, MOMENT, PAYLOADS, REF, RELATIONS, ROTATION, STORE, AsofError, attached_when_stored, \
+    check_indexes, open_check, quote, stamp
 
 PRESENT = "(EXISTS (SELECT 1 FROM messages m WHERE m.session_id = {0}) OR {0} = :session)"
 PARENT = "(CASE WHEN json_valid(k.value) THEN json_extract(k.value, '$') END)"
@@ -17,6 +17,7 @@ LATER = (
     ("a message from T or later", "SELECT 1 FROM messages WHERE store_id >= :turn OR ingested_at IS NULL "
      "OR ingested_at > :t"),
     ("a summary created at T or later", "SELECT 1 FROM summary_nodes WHERE created_at IS NULL OR created_at >= :t"),
+    ("a summary published at T or later", "SELECT 1 FROM summary_node_provenance WHERE created_at >= :t"),
     ("a summary whose source is not kept",
      "SELECT 1 FROM summary_nodes n, json_each(n.source_ids) j WHERE NOT EXISTS ("
      "SELECT 1 FROM messages m WHERE n.source_type = 'messages' AND m.store_id = j.value) AND NOT EXISTS ("
@@ -71,14 +72,36 @@ def fingerprint(folder):
     return {"store": digest(folder / STORE), "moment": digest(folder / MOMENT), "saved_results": files.hexdigest()}
 
 
-def verify(folder, words=(), expected=None):
+def kept_counts(folder):
+    """The public counts that the rebuilt store and its folder show by themselves."""
+    from hermes_lcm.readonly_store import open_readonly_connection
+
+    folder = Path(folder)
+    payloads = folder / HOME / PAYLOADS
+    with closing(open_readonly_connection(folder / STORE)) as conn:
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+        def count(table, where=""):
+            return conn.execute(f"SELECT count(*) FROM {table} {where}").fetchone()[0] if table in tables else 0
+
+        return {"messages": count("messages"), "summaries": count("summary_nodes"),
+                "links": count("metadata", f"WHERE substr(key, 1, {len(ROTATION)}) = '{ROTATION}'") +
+                count("session_lineage"), "relations": sum(count(table) for table in RELATIONS),
+                "payloads": len(list(payloads.iterdir())) if payloads.is_dir() else 0,
+                "bytes": (folder / STORE).stat().st_size}
+
+
+def verify(folder, words=(), expected=None, counts=None):
     """Return the problems found in one moment's folder (empty when it passes). With ``expected`` (the public
-    record's hashes), a folder that does not match is refused before anything else is read."""
+    record's hashes), a folder that does not match is refused before anything else is read; with ``counts`` (the
+    record's), the counts the store shows by itself must equal them."""
     from hermes_lcm.readonly_store import open_readonly_connection
 
     folder = Path(folder)
     if expected is not None and fingerprint(folder) != expected:
         return ["the artifact does not match its record"]
+    if counts is not None and any(counts[key] != value for key, value in kept_counts(folder).items()):
+        return ["a count in the record does not match the store"]
     moment = json.loads((folder / MOMENT).read_text(encoding="utf-8"))
     db, payloads = folder / STORE, folder / HOME / PAYLOADS
     problems = []

@@ -1,5 +1,6 @@
 """Stage 1 of the memory experiment: build one store as of each moment of a case file, then check them.
 
+    run.py survey --store STORE [--cases CASES]
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
     run.py verify --out OUT [--words WORDS]
 """
@@ -24,14 +25,16 @@ CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is 
         "stale?": str, "kind": KINDS}
 COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
-SHA256 = {"store": str, "moment": str, "saved_results": str}
+SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
 RECORD = {
     "cases": [{"case": int, "turn": int, "moment?": int, "reason?": REASONS}],
     "moments": [{"moment": int, "cases": [int], "seconds": read.number, "left_out": LEFT_OUT, "sha256": SHA256,
                  **dict.fromkeys(COUNTS, int)}],
 }
 RECORD_NAME = "record.json"
-RULE_HASH = "d181d18ebc54ccaaa2f91ef1a8d8e5c8bb2bcbe6ae36d7d707b27a5ed5ae624e"
+# The count in advance: from ids, roles, times and import records only, no text.
+SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
+RULE_HASH = "efe0eb81a053fac1fe5c4808a4fd726a8fd9a654a7ae3e961a32d03665ff8748"
 
 
 def rule_hash(path):
@@ -99,9 +102,9 @@ def asof(store, payloads, cases_path, out):
                 if not members:
                     continue
                 counts = build(store, payloads, turn, folder(out, turn), index=index, decided=decided)
-                moments.append({"moment": turn, "cases": members, "seconds": round(time.monotonic() - started, 3),
-                                "left_out": counts["left_out"], "sha256": fingerprint(folder(out, turn)),
-                                **{key: counts[key] for key in COUNTS}})
+                entry = {"moment": turn, "cases": members, "seconds": round(time.monotonic() - started, 3),
+                         "left_out": counts["left_out"], **{key: counts[key] for key in COUNTS}}
+                moments.append({**entry, "sha256": {**fingerprint(folder(out, turn)), "record": entry_hash(entry)}})
                 for i in members:
                     entries[i]["moment"] = turn
             except LeftOut as left:
@@ -113,6 +116,36 @@ def asof(store, payloads, cases_path, out):
     return record
 
 
+def survey(store, cases_path=None):
+    """How many of the person's turns (or of the cases' turns) have a row placed after them, not imported, dated
+    more than the step earlier: the moments this store would lose to the clock rule."""
+    from .asof import LATE, STEP, imports, stamp
+
+    wanted = {case["turn"] for case in read_cases(cases_path)} if cases_path else None
+    with source_store(store) as (conn, _):
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        imported = imports(conn, tables, "lcm_imported_messages", "target_store_id")
+        rows = conn.execute("SELECT store_id, role, ingested_at FROM messages ORDER BY store_id").fetchall()
+    after = [LATE] * (len(rows) + 1)
+    for k in range(len(rows) - 1, -1, -1):
+        after[k] = min(after[k + 1], imported.get(rows[k][0], stamp(rows[k][2])))
+    turns = lost = 0
+    for k, (store_id, role, written) in enumerate(rows):
+        if role == "user" and (wanted is None or store_id in wanted):
+            turns += 1
+            t_time = imported.get(store_id, stamp(written))
+            lost += t_time != LATE and after[k + 1] < t_time - STEP
+    record = {"messages": len(rows), "imported": len(imported), "turns": turns, "lost_to_clock": lost,
+              "step_seconds": STEP}
+    read.validate(record, SURVEY, "survey")
+    return record
+
+
+def entry_hash(entry):
+    """Binds a moment's public counts, so that an edit of the record is seen."""
+    return sha256(json.dumps({k: v for k, v in entry.items() if k != "sha256"}, sort_keys=True).encode()).hexdigest()
+
+
 def verify(out, words_path=None):
     from .check import verify as check
 
@@ -120,7 +153,12 @@ def verify(out, words_path=None):
     words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
     lines, failed = [], False
     for moment in record["moments"]:
-        problems = check(folder(out, moment["moment"]), words, expected=moment["sha256"])
+        hashes = dict(moment["sha256"])
+        if hashes.pop("record") != entry_hash(moment):
+            problems = ["the record's counts do not match their hash"]
+        else:
+            problems = check(folder(out, moment["moment"]), words, expected=hashes,
+                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"})
         failed |= bool(problems)
         lines.append(f"moment {moment['moment']}: " + ("; ".join(sorted(set(problems))) or "ok"))
     left = sum("reason" in entry for entry in record["cases"])
@@ -136,6 +174,9 @@ def main(argv=None):
     build = commands.add_parser("asof")
     for name in ("store", "payloads", "cases", "out", "rule"):
         build.add_argument(f"--{name}", required=True, type=Path)
+    count = commands.add_parser("survey")
+    count.add_argument("--store", required=True, type=Path)
+    count.add_argument("--cases", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("--out", required=True, type=Path)
     check.add_argument("--words", type=Path, help="private file of marker words that must not appear")
@@ -150,7 +191,9 @@ def main(argv=None):
             from bench.instruments.history_card.run import load_cells
 
             load_cells()
-            if args.command == "asof":
+            if args.command == "survey":
+                report, failed = json.dumps(survey(args.store, args.cases), sort_keys=True) + "\n", False
+            elif args.command == "asof":
                 rule_hash(args.rule)
                 record = asof(args.store, args.payloads, args.cases, args.out)
                 report, failed = f"{len(record['moments'])} moments built\n", False

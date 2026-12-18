@@ -40,20 +40,26 @@ no network, no product code change; every later stage opens these stores with th
 
 Each case left out gets one fixed reason (`asof.REASONS`). `record.json` is public: ids, counts and reasons only,
 checked against an allowlist; it also holds, per moment, the SHA-256 of the store, of the moment file and of the
-folder of saved results (names, bytes, file times), and `verify` refuses a folder that does not match them;
-a copy of the output must keep the file times.
+folder of saved results (names, bytes, file times), and a hash of the moment's own counts. `verify` refuses a
+folder that does not match them, an entry whose counts do not match their hash, and counts that differ from what
+the rebuilt store shows by itself; a copy of the output must keep the file times.
 Everything else in the output folder is private (mode 600/700). The output folder may not lie inside a live
 profile or inside this repository.
 
 ## What a store cannot show (today's state, limited to what existed before T)
 
 - A summary repaired after T keeps today's wording, size and producer (`summary_node_provenance`).
+- "Created before T" is read as "published before T where the store records it": a summary's time is the later
+  of its creation and its provenance row's time. A summary prepared before T and published after it, with no
+  provenance row (the product writes one only with an escalation level), keeps its creation time and is kept.
 - Who owned a summary at T, where no rotation link records the handover (a carry-over without a link): the
   session of its newest source.
 - When a rotation link was made: kept if both sessions had messages before T.
 - A message changed after T (a host time, sender or source filled in later, a move to another session or
   conversation) keeps today's row; a transcript collection after T makes its file missing.
 - A row deleted after T (a session purge or reset) is gone; summaries over it cannot be shown and are left out.
+  A deleted summary is counted (reason "deleted after T") only where its provenance row remains; a deleted
+  message or a summary without one leaves no trace to count.
 - **What a clock can still hide.** A clock set back after T is seen only through a message stored after the
   turn. Summaries, saved results and links written after a step back, but dated before T, stay hidden in two
   cases. The step is no more than `STEP` (5 seconds). Or no message is stored after the turn while the clock is
@@ -61,9 +67,10 @@ profile or inside this repository.
   the order rule sees a step only when a summary over a row after the turn has the lower number. A summary or file
   whose own time is wrong while every message around it is right is not seen at all.
 - **The cost on real stores.** A row with an old store time and no import record reads as a clock set back, and
-  leaves out every earlier moment whose T is more than `STEP` after that row's time: rows imported without a
-  record in the import tables, and rows given their host time by the store's one-time backfill
-  (`ingested_at = timestamp`) when the host time ran behind. `record.json` shows such moments by their reason.
+  leaves out every earlier moment whose T is more than `STEP` after that row's time. The store's one-time
+  backfill copies the store's own write time, and every version of the import script records its rows, so what
+  remains is a clock stepped back by more than `STEP`, or rows written from outside the product. `survey` gives
+  the count before any build.
 - Store order is taken as the order of writing: the product only ever adds rows with higher ids.
 - A saved result's owner session and metadata merged into it after T are today's; files found only by call id
   (no message names them) are not copied.
@@ -104,6 +111,8 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 
 ```bash
 sqlite3 -readonly "$STORE" "PRAGMA integrity_check; SELECT value FROM metadata WHERE key='schema_version';"
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
+  --store "$STORE" [--cases "$CASES"]
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
   --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/out" \
   --rule bench/instruments/memory_experiment/RULE.md
@@ -113,7 +122,9 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 
 Each moment's store is `out/moment-<turn>/store.sqlite3`; open it with `home` beside it as the Hermes home so the
 reader finds the saved results. `verify` checks each store again: nothing from T or later, whole indexes, the
-product's read-only open, and optionally that none of the given words appears anywhere.
+product's read-only open, and optionally that none of the given words appears anywhere. `survey` reads only
+ids, roles, times and import records and prints, through an allowlist, how many messages are imports and how
+many of the person's turns (or of the cases' turns) this store would lose to the clock rule.
 
 ## Disk and time
 

@@ -27,7 +27,8 @@ STEP = 5.0  # seconds a row after the turn may be dated before T (two writers) b
 AFTER, DISAGREE, SOURCE, SESSION = "after T", "place and time disagree", "a source is missing", \
     "its session had no message before T"
 MISSING, UNNAMED, RELATED = "saved result missing", "no kept message names it", "made at or after T or an end left out"
-LEFT = {"messages": (AFTER, DISAGREE), "summaries": (AFTER, DISAGREE, SOURCE), "links": (AFTER, SESSION),
+DELETED = "deleted after T"  # a summary whose provenance row outlived it (a session reset)
+LEFT = {"messages": (AFTER, DISAGREE), "summaries": (AFTER, DISAGREE, SOURCE, DELETED), "links": (AFTER, SESSION),
         "relations": (RELATED,), "saved_results": (DISAGREE, MISSING, UNNAMED)}
 RELATIONS = ("message_relations", "host_uid_bindings", "lcm_message_copy")
 # The design review's table of every table of the schema ("D2 table disposition").
@@ -89,6 +90,14 @@ def refuse_output(out):
         raise AsofError("the output folder is inside the repository")
 
 
+def imports(conn, tables, table, column):
+    """The import script's record of when each row was imported (scripts/import_lossless_claw.py)."""
+    if table not in tables:
+        return {}
+    return {target: stamp(at) for target, at in conn.execute(
+        f"SELECT {column}, max(imported_at) FROM {table} GROUP BY {column}")}
+
+
 class Index:
     """Everything the builds of one run need from the source, read once for all moments."""
 
@@ -109,11 +118,11 @@ class Index:
                 self.links[key[len(ROTATION):]] = parent
         # An import puts old messages and summaries at the end of the store with their old dates; they are judged
         # by the time of their import, which the import script records (scripts/import_lossless_claw.py).
-        self.imported = self._imports(conn, "lcm_imported_messages", "target_store_id")
-        self.imported_nodes = self._imports(conn, "lcm_imported_summaries", "target_node_id")
+        self.imported = imports(conn, self.tables, "lcm_imported_messages", "target_store_id")
+        self.imported_nodes = imports(conn, self.tables, "lcm_imported_summaries", "target_node_id")
         self._read_messages(conn)
-        self._read_nodes(conn)
         self.provenance = self._rows(conn, "summary_node_provenance")
+        self._read_nodes(conn)
         self.migrations = self._rows(conn, "lcm_migration_state")
         self.lineage = conn.execute("SELECT child_session_id, parent_session_id, created_at FROM session_lineage"
                                     ).fetchall() if "session_lineage" in self.tables else []
@@ -130,12 +139,6 @@ class Index:
                         self.refs.setdefault(ref, []).append((store_id, session, conversation,
                                                               self.time(store_id, written), opener.startswith("GC'd")))
         self.written = {}
-
-    def _imports(self, conn, table, column):
-        if table not in self.tables:
-            return {}
-        return {target: stamp(at) for target, at in conn.execute(
-            f"SELECT {column}, max(imported_at) FROM {table} GROUP BY {column}")}
 
     def time(self, store_id, written):
         """A message's time: when it was imported, else its store time; a missing time is later than any T."""
@@ -181,7 +184,12 @@ class Index:
     def _read_nodes(self, conn):
         self.node_columns, rows = self._rows(conn, "summary_nodes")
         self.node_rows = {row[0]: row for row in rows}
-        self.nodes = {node_id: [session, kind, self.imported_nodes.get(node_id, stamp(created)), [], []]
+        # A summary counts from its publication: the later of its creation and the time its provenance row was
+        # written, where the store records one (a summary prepared before T and published after it is after T).
+        names, rows_ = self.provenance
+        published = {row[0]: stamp(row[names.index("created_at")]) for row in rows_} if names else {}
+        self.nodes = {node_id: [session, kind, self.imported_nodes.get(
+                          node_id, max(stamp(created), published.get(node_id, -LATE))), [], []]
                       for node_id, session, kind, created in
                       conn.execute("SELECT node_id, session_id, source_type, created_at FROM summary_nodes")}
         for node_id, value, store_id, session, conversation, written in conn.execute(
@@ -196,6 +204,7 @@ class Index:
             else:
                 entry[4].append(value)
         self.order = sorted(self.nodes)
+        self.deleted = sorted(time for node_id, time in published.items() if node_id not in self.nodes)
         self.info = {}
         for node_id in self.order:
             self._info(node_id, set())
@@ -380,6 +389,8 @@ def plan(index, turn, session, conversation, t_time):
             moved += nodes[node_id] != today
         else:
             left["summaries"][AFTER if own >= t_time else DISAGREE] += 1
+    deleted = bisect_left(index.deleted, t_time)  # published before T, gone today
+    left["summaries"][DELETED], left["summaries"][AFTER] = deleted, left["summaries"][AFTER] + len(index.deleted) - deleted
     copy, namers, named = [], set(), set()
     for ref, kept in candidates(index, turn, t_time).items():
         named.add(ref)

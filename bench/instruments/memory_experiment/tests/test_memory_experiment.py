@@ -138,7 +138,9 @@ def test_owner_follows_handovers_back(stores):
 def test_every_row_left_out_is_counted(proof):
     """No loss without a count: what is kept and what is left out, by reason, add up to the source."""
     left = proof.counts["left_out"]
-    total = {"messages": "SELECT count(*) FROM messages", "summaries": "SELECT count(*) FROM summary_nodes",
+    total = {"messages": "SELECT count(*) FROM messages",
+             "summaries": "SELECT (SELECT count(*) FROM summary_nodes) + (SELECT count(*) FROM summary_node_provenance "
+                          "WHERE node_id NOT IN (SELECT node_id FROM summary_nodes))",
              "links": "SELECT count(*) FROM metadata WHERE key LIKE 'rotation_predecessor_session:%'"}
     for kind, sql in total.items():
         extra = len(table_rows(proof.view, "session_lineage")) if kind == "links" else 0
@@ -515,6 +517,46 @@ def test_summary_carried_without_a_handover_link(tmp_path, conversation):
     assert check.verify(tmp_path / "out") == []
 
 
+@pytest.mark.parametrize("recorded", [True, False])
+def test_summary_counts_from_its_publication(tmp_path, recorded):
+    """Prepared before T and published after it, on a clock that only moves forward: where the store records the
+    publication (its provenance row) the summary is after T; where it does not, the creation time stands."""
+    from hermes_lcm.dag import SummaryNode
+
+    db, home = small_store(tmp_path / "s")
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        early = w.say("a", "a", "user", "prior fact")
+        clock.tick()
+        node = SummaryNode(session_id="a", summary="zqdelayedx", token_count=1, source_ids=[early],
+                           source_type="messages", created_at=clock.now)
+        clock.tick()
+        turn = w.say("b", "b", "user", "cut")
+        clock.tick()
+        w.dag.add_node(node, escalation_level=1 if recorded else None, model="scripted")
+        w.say("b", "b", "assistant", "after cut")
+    counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "c")
+    assert counts["summaries"] == (0 if recorded else 1)  # the second: the named limit
+    if recorded:
+        assert counts["left_out"]["summaries"][asof.AFTER] == 1
+        assert check.verify(tmp_path / "c", ["zqdelayedx"]) == []
+
+
+def test_summary_deleted_after_t_is_counted(tmp_path):
+    """A session reset after T deletes a summary from before T; its provenance row remains and is counted."""
+    db, home = small_store(tmp_path / "s")
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        early = w.say("a", "a", "user", "early fact")
+        w.summarize("a", [early], "early summary", level=1)
+        turn = w.say("b", "b", "user", "cut")
+        clock.tick()
+        w.dag.delete_session_nodes("a")
+        w.say("b", "b", "assistant", "after cut")
+    counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "c")
+    assert counts["summaries"] == 0 and counts["left_out"]["summaries"][asof.DELETED] == 1
+
+
 def test_deleted_sources_leave_their_summaries_out(tmp_path):
     """A child summary or a source session deleted after T: what was built on it cannot be shown."""
     db, home = small_store(tmp_path / "s")
@@ -639,6 +681,33 @@ def test_verify_refuses_an_artifact_that_does_not_match_its_record(main, tmp_pat
     assert check.verify(folder) == []  # without the record, the changed moment hides the added row
     report, failed = run.verify(out)
     assert failed and "the artifact does not match its record" in report
+    for name, change, problem in (  # an edited record: a kept count, a count left out
+            ("kept", lambda entry: entry.update(messages=999), "the record's counts do not match their hash"),
+            ("left", lambda entry: entry["left_out"]["messages"].update({asof.DISAGREE: 999}),
+             "the record's counts do not match their hash"),
+            ("both", lambda entry: (entry.update(messages=999), entry["sha256"].update(record=run.entry_hash(entry))),
+             "a count in the record does not match the store")):
+        out = tmp_path / name
+        run.asof(main.b, main.b_payloads, write_cases(tmp_path / f"{name}.jsonl", [{"turn": main.turn}]), out)
+        record = json.loads((out / run.RECORD_NAME).read_text())
+        change(record["moments"][0])
+        (out / run.RECORD_NAME).write_text(json.dumps(record))
+        report, failed = run.verify(out)
+        assert failed and problem in report, name
+
+
+def test_survey_counts_the_moments_the_clock_rule_takes(main, tmp_path):
+    """From ids, roles, times and import records only: the moments a store would lose, before any build."""
+    turns = [store_id for (store_id,) in rows(main.b, "SELECT store_id FROM messages WHERE role = 'user'")]
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": turn} for turn in turns])
+    assert run.survey(main.b) == {"messages": rows(main.b, "SELECT count(*) FROM messages")[0][0], "imported": 0,
+                                  "turns": len(turns), "lost_to_clock": 0, "step_seconds": asof.STEP}
+    for imported in (True, False):
+        db, after = appended(main, tmp_path / str(imported), 3, 365 * 86400, imported=imported)
+        record = run.asof(db, main.b_payloads, cases, tmp_path / f"out-{imported}")
+        lost = sum(entry.get("reason") == asof.CLOCK for entry in record["cases"])
+        assert run.survey(db, cases)["lost_to_clock"] == lost == (0 if imported else len(turns))
+        assert run.survey(db)["imported"] == (3 if imported else 0)
 
 
 def test_rule_hash(tmp_path):
@@ -669,13 +738,16 @@ def test_public_output_holds_no_content_and_no_network_is_used(main, tmp_path):
     module = ["-m", "bench.instruments.memory_experiment.run"]  # the README's form
     for command, arguments in ((["-c", script], ["asof", "--store", main.b, "--payloads", main.b_payloads,
                                                  "--cases", cases, "--out", out, "--rule", rule]),
-                               (module, ["verify", "--out", out, "--words", words])):
+                               (module, ["verify", "--out", out, "--words", words]),
+                               (module, ["survey", "--store", main.b, "--cases", cases])):
         done = subprocess.run([sys.executable, "-B", *command, *map(str, arguments)], cwd=REPO, env=env,
                               capture_output=True, text=True, timeout=120)
         assert done.returncode == 0, done.stderr
         assert command == module or done.stdout.splitlines()[-1] == "NetworkBlocked"
         assert not any(word in done.stdout + done.stderr for word in [*WORDS, *secret])
-    assert "moment " + str(main.turn) + ": ok" in done.stdout
+        if arguments[0] == "verify":
+            assert "moment " + str(main.turn) + ": ok" in done.stdout
+    assert read.validate(json.loads(done.stdout), run.SURVEY, "survey") is None
     text = (out / run.RECORD_NAME).read_text(encoding="utf-8")
     assert not any(word in text for word in [*WORDS, *secret, "ferry", "Lindholm"])
     record = read.load_public(out / run.RECORD_NAME, run.RECORD)
