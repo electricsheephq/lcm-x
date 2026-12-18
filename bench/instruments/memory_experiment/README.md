@@ -295,11 +295,13 @@ private rules:
 
 ```bash
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run chain \
-  --built "$OUT" --cases "$CASES" --out "$RUN" --reader scripted --reader-script "$RULES" --judge scripted \
-  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
+  --built "$OUT" --cases "$CASES" --out "$RUN" --reader scripted --reader-script "$RULES" --judge scripted
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run read \
-  --out "$RUN" [--person FILLED_SHEET]
+  --out "$RUN"
 ```
+
+Optional chain settings are `--window TOKENS`, `--answers TOKENS`, `--reserve TOKENS`, `--cap TOKENS` and
+`--step-seconds SECONDS`; read accepts `--person FILLED_SHEET` for a completed private sheet.
 
 `tests/test_stage2.py` proves it on the generated conversations: every arm's prompt is the same for the
 conversation stopped at T and for the one rebuilt as of T (a summary repaired after T differs in its wording

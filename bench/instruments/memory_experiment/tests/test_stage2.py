@@ -492,7 +492,9 @@ def test_the_gate_holds_each_answer_under_the_cap_and_all_answers_under_the_set_
         huge = ("search", {"query": "ferry " + "word " * 2000})  # a call that alone passes the room
         outcome, reply, exchange, counts = reader.ask(Calls([huge, "seven"]), shown, gate)
         assert (outcome, reply, counts["requests"], counts["tool_calls"]) == ("reply", "seven", 2, 1)
-        assert exchange == [{"name": "search", "arguments": {}, "result": reader.TOO_BIG, "refused": False}]
+        assert exchange == [{"name": "[omitted]", "arguments": {},
+                             "result": reader.TOO_BIG + " The tools are: " + ", ".join(gate.names()), "refused": False}]
+        assert all(name in exchange[0]["result"] for name in gate.names())
         gate = reader.Gate("G", main.moment, None, big, cap=450, budget=1000)
         outcome, reply, exchange, counts = reader.ask(Calls([huge, huge]), shown, gate)
         assert (outcome, reply, counts["requests"]) == ("room used up", None, 2)
@@ -643,8 +645,9 @@ def test_an_oversized_call_to_a_missing_tool_is_a_refusal(main):
     shown = SimpleNamespace(system="s", user="u")
     gate = reader.Gate("G", main.moment, None, [], budget=200)
     outcome, _, exchange, counts = reader.ask(Calls([("lcm_grep", {"query": "x " * 2000}), "seven"]), shown, gate)
-    assert outcome == "reply" and exchange[0]["refused"] and exchange[0]["result"] == reader.TOO_BIG
-    assert (counts["refused"], counts["tool_bytes"]) == (1, len(reader.TOO_BIG.encode()))
+    assert outcome == "reply" and exchange[0]["refused"] and exchange[0]["result"].startswith(reader.TOO_BIG)
+    assert all(name in exchange[0]["result"] for name in gate.names())
+    assert (counts["refused"], counts["tool_bytes"]) == (1, len(exchange[0]["result"].encode()))
 
 
 def test_a_moment_stage_1_left_out_leaves_its_cases_out_and_the_run_goes_on(stores, tmp_path):
@@ -1006,11 +1009,12 @@ def test_only_prompt_building_and_tool_calls_run_at_T(ran, tmp_path, monkeypatch
         return evidence(moment, *args, **kwargs)
 
     monkeypatch.setattr(prompt, "evidence", spy)
-    route, now = Clocks(), time.time()
-    chain.chain(ran.base / "built", ran.path, tmp_path / "run", route, marks.ScriptedJudge())
+    route, now = Clocks(), 1800014400.0  # January 15, 2027, noon UTC
+    with clock.clocks(lambda: now):
+        chain.chain(ran.base / "built", ran.path, tmp_path / "run", route, marks.ScriptedJudge())
     assert built and all(t == now for t, now in built)
-    assert route.seen and all(abs(seen - now) < 3600 for pair in route.seen for seen in pair)  # the real clocks
-    assert all(abs(t - now) > 86400 for t, _ in built)
+    assert route.seen and all(seen == now for pair in route.seen for seen in pair)  # the real clocks
+    assert all(t != now for t, _ in built)
 
 
 def test_a_stopped_run_continues_where_it_stopped(ran, tmp_path, monkeypatch):
@@ -1262,3 +1266,176 @@ def test_the_command_line_needs_both_routes_and_opens_no_socket(ran, tmp_path):
                            capture_output=True, text=True, timeout=120)
     assert shown.returncode == 0 and "Range for planning" in shown.stdout
     assert not any(word in shown.stdout for word in ("ferry", "Lindholm", "o'clock"))
+
+
+@pytest.mark.parametrize("arm", ["A", "G"])
+@pytest.mark.parametrize("name", ["lcm_grep", "😀" * 64])
+def test_refusal_fits_the_smallest_accepted_room(main, arm, name):
+    budget = reader.margin() + 1
+    gate = reader.Gate(arm, main.moment, budget=budget)
+    shown = SimpleNamespace(system="s", user="u")
+    outcome, reply, exchange, _ = reader.ask(Calls([(name, {"query": "x " * 4000}), "answer"]), shown, gate)
+    assert outcome == "reply" and reply == "answer"
+    assert prompt.count(json.dumps(exchange[0])) <= budget
+    assert all(tool in exchange[0]["result"] for tool in gate.names())
+
+
+def test_casefold_hit_uses_original_offsets():
+    record = {"id": "message 1", "time": 1, "session": "s", "text": "ß" * 400 + "needle" + "x" * 500}
+    result = json.loads(reader.search([record], {"query": "NEEDLE"}))
+    assert result["total"] == 1 and "needle" in result["hits"][0]
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_only_the_product_coverage_line_is_undated(tmp_path, stored):
+    moment, node = dated_store(tmp_path)
+    coverage = "Covers: 2027-01-15 08:00Z to 2027-01-15 08:00Z (#1 to #4)."
+    body = coverage + "\nFerry notes."
+    with closing(sqlite3.connect(moment.db)) as conn:
+        conn.execute("UPDATE summary_nodes SET summary = ? WHERE node_id = ?",
+                     ((coverage + "\n" if stored else "Body first.\n") + body, node))
+        conn.commit()
+    with moment:
+        text = moment.part(node, "0")
+        assert body in text and text.splitlines()[1] == "Covers: (#1 to #4)."
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_time_unknown_is_not_dated_coverage(main, monkeypatch, opened):
+    part = prompt.Moment.part
+    with main.moment:
+        leaves = set(main.moment.opened(main.moment.frontier())) - set(main.moment.frontier())
+    def unknown(self, n, form="A"):
+        text = part(self, n, form)
+        if form == "A" and (not opened or n in leaves):
+            text = re.sub(r"Covers: [^\n]* (\(#\d+ to #\d+\)\.)", r"Covers: time unknown \1", text)
+        return text
+    monkeypatch.setattr(prompt.Moment, "part", unknown)
+    # Avoid changing the assembler verification: use its already selected frontier.
+    monkeypatch.setattr(prompt.Moment, "assembled", lambda self, budget: (self.frontier(), ""))
+    if opened:
+        found, _ = prompts(main.moment, main.case)
+        assert found.refused["N"] == prompt.OPENED_UNDATED
+    else:
+        with pytest.raises(prompt.Refused, match=prompt.UNDATED):
+            prompts(main.moment, main.case)
+
+
+def test_interleaved_tail_results_keep_their_own_calls(tmp_path):
+    db, home = tmp_path / "store.sqlite3", tmp_path / "home"
+    home.mkdir()
+    with fixture.Clock() as c, ExitStack() as stack:
+        w = fixture.Writer(db, home, c, stack)
+        for call in ("a", "b"):
+            w.say("s", "c", "assistant", "call " + call, tool_calls=[
+                {"id": call, "type": "function", "function": {"name": "f", "arguments": "{}"}}])
+        for call in ("b", "a"):
+            w.say("s", "c", "tool", "result " + call, tool_call_id=call, tool_name="f")
+        turn = w.say("s", "c", "user", "Question?")
+    asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "built")
+    moment = prompt.Moment.from_folder(tmp_path / "built")
+    with moment:
+        rows = moment.tail_rows()
+        tools = tools_of(moment)
+        original = prompt.fit_tail
+        # Drive the actual evidence path with a room fitting exactly call b and both results.
+        from unittest.mock import patch
+        room = sum(prompt.count(text + "\n\n") for _, text in rows[1:])
+        with patch.object(prompt, "fit_tail", lambda rows, _, *a, **k: original(rows, room, *a, **k)):
+            found = prompt.evidence(moment, {"question": "Question?"}, tools)
+        assert found.tail == [rows[1][0], rows[2][0]]
+        assert original(rows, 10 ** 6) == rows
+
+
+def test_run_counter_survives_late_encoder_adoption(ran, tmp_path, monkeypatch):
+    from hermes_lcm import engine, tokens
+    tokens._count_tokens_cached.cache_clear()
+    monkeypatch.setattr(tokens, "_encoder_ready", False)
+    monkeypatch.setattr(tokens, "_encoder", None)
+    monkeypatch.setattr(tokens, "_encoder_thread", SimpleNamespace(join=lambda **kw: None))
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: tokens._encoder)
+    before, after = [], []
+    settle = chain.settle
+    def adopt(*args, **kwargs):
+        before.append((prompt.count("sample text"), engine.count_tokens("sample text")))
+        monkeypatch.setattr(tokens, "_encoder", SimpleNamespace(encode=lambda text, **kw: list(text)))
+        monkeypatch.setattr(tokens, "_encoder_ready", True)
+        tokens._count_tokens_cached.cache_clear()
+        after.append((prompt.count("sample text"), engine.count_tokens("sample text")))
+        return settle(*args, **kwargs)
+    monkeypatch.setattr(chain, "settle", adopt)
+    try:
+        record = chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
+                             marks.ScriptedJudge())
+        assert record["counter"] == "estimate" and before == after
+        assert all(pair == before[0] for pair in before)
+    finally:
+        tokens._count_tokens_cached.cache_clear()
+
+
+@pytest.mark.parametrize("stage", ["asof", "chain"])
+def test_cases_are_parsed_and_hashed_from_one_snapshot(ran, tmp_path, monkeypatch, stage):
+    import hashlib
+    path = tmp_path / "cases.jsonl"
+    original = ran.path.read_bytes()
+    replacement = original.replace(b"Which ferry leaves first?", b"Which other ferry leaves first?")
+    path.write_bytes(original)
+    read_bytes, open_ = Path.read_bytes, Path.open
+    seen = []
+    # Both the old text reader and the fixed byte reader see the replacement immediately after reading.
+    class Snapshot:
+        def __enter__(self):
+            import io
+            return io.StringIO(original.decode())
+        def __exit__(self, *exc):
+            path.write_bytes(replacement)
+    def opening(self, *args, **kwargs):
+        if self == path and (args[0] if args else kwargs.get("mode", "r")) == "r" and not seen:
+            seen.append(1)
+            return Snapshot()
+        return open_(self, *args, **kwargs)
+    def reading_bytes(self):
+        data = read_bytes(self)
+        if self == path and not seen:
+            seen.append(1)
+            path.write_bytes(replacement)
+        return data
+    monkeypatch.setattr(Path, "open", opening)
+    monkeypatch.setattr(Path, "read_bytes", reading_bytes)
+    if stage == "asof":
+        record = run.asof(ran.base / "built" / f"moment-{ran.cases[0]['turn']}" / asof.STORE,
+                          ran.base / "built" / f"moment-{ran.cases[0]['turn']}" / asof.HOME / asof.PAYLOADS,
+                          path, tmp_path / "built")
+    else:
+        record = chain.chain(ran.base / "built", path, tmp_path / "run", reader.ScriptedReader(RULES),
+                             marks.ScriptedJudge())
+    assert seen and record["cases_sha256"] == hashlib.sha256(original).hexdigest()
+
+
+@pytest.mark.parametrize("seconds", [float("inf"), float("nan"), 0, -1, 1e30])
+def test_invalid_step_limit_leaves_no_run(ran, tmp_path, seconds):
+    out = tmp_path / "run"
+    with pytest.raises(RehearsalError, match="time limit"):
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge(),
+                    step_seconds=seconds)
+    assert not out.exists()
+
+
+def test_stage2_readme_examples_run(ran, tmp_path):
+    import shlex
+    readme = Path(run.__file__).with_name("README.md").read_text()
+    commands = readme.split("### Commands (stage 2)")[1].split("```bash\n")[1].split("```")[0].replace("\\\n", "")
+    home = tmp_path / "home"
+    home.mkdir()
+    script = tmp_path / "rules.json"
+    script.write_text(json.dumps(RULES))
+    env = {**os.environ, "SCRATCH": str(tmp_path), "HOME": str(home), "HERMES_HOME": str(home),
+           "OUT": str(ran.base / "built"), "CASES": str(ran.path), "RUN": str(tmp_path / "run"),
+           "RULES": str(script)}
+    for i, line in enumerate(commands.strip().splitlines()):
+        process_home = tmp_path / f"process-{i}"
+        process_home.mkdir()
+        env.update(SCRATCH=str(process_home), HOME=str(process_home), HERMES_HOME=str(process_home))
+        line = line.replace("python -B", shlex.quote(sys.executable) + " -B")
+        done = subprocess.run(["/bin/bash", "-c", line], cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, done.stderr

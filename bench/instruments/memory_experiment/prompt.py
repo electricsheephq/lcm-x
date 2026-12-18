@@ -122,11 +122,11 @@ def undated(part):
     """A summary part without the dates of the coverage lines the product wrote (by its own pattern, in their place:
     right after the part's header); the source id range stays. A line of the summary's body is never changed, also
     when it starts with "Covers:"."""
-    from hermes_lcm.summary_stamps import _COVERAGE_ID_RANGE, _LEADING_COVERAGE_ATTEMPT
+    from hermes_lcm.summary_stamps import _COVERAGE_ID_RANGE, _COVERAGE_LINE
 
     lines = part.split("\n")
     out, start = lines[:1], 1
-    while start < len(lines) and _LEADING_COVERAGE_ATTEMPT.fullmatch(lines[start].rstrip()):
+    if start < len(lines) and _COVERAGE_LINE.fullmatch(lines[start].rstrip()):
         out.append("Covers: " + re.search(_COVERAGE_ID_RANGE, lines[start]).group(0) + ".")
         start += 1
     return "\n".join(out + lines[start:])
@@ -338,14 +338,31 @@ class Moment:
                 "ELSE '[]' END) j WHERE n.source_type = 'messages'")}
             sessions = self.chain()
             rows = self.conn.execute(
-                f"SELECT store_id, role, content, tool_calls, tool_name FROM messages WHERE session_id IN "
+                f"SELECT store_id, role, content, tool_calls, tool_name, tool_call_id, session_id, conversation_id "
+                f"FROM messages WHERE session_id IN "
                 f"({', '.join('?' * len(sessions))}) ORDER BY store_id", sessions).fetchall()
-            self._tail_rows = [(row[0], line(row[1:])) for row in rows if row[0] not in covered]
-            self._plain = {row[0]: line(row[1:], search=True) for row in rows if row[0] not in covered}
+            self._tail_rows = [(row[0], line(row[1:5])) for row in rows if row[0] not in covered]
+            self._plain = {row[0]: line(row[1:5], search=True) for row in rows if row[0] not in covered}
+            calls, results = {}, {}
+            for row in rows:
+                store_id, role, _, raw, _, call_id, session, conversation = row
+                scope = (session, conversation)
+                if role == "tool":
+                    results[store_id] = calls.get((*scope, call_id)) if call_id else None
+                else:
+                    try:
+                        parsed = json.loads(raw or "[]")
+                    except ValueError:
+                        parsed = []
+                    for call in parsed if isinstance(parsed, list) else ():
+                        if isinstance(call, dict) and call.get("id"):
+                            calls[*scope, call["id"]] = store_id
+            self._result_calls = results
+
         return self._tail_rows
 
 
-def fit_tail(rows, room):
+def fit_tail(rows, room, result_calls=None):
     """The newest rows that fit ``room`` tokens, without a gap; a tool result whose call fell out goes with it."""
     kept = []
     for store_id, text in reversed(rows):
@@ -354,8 +371,12 @@ def fit_tail(rows, room):
             break
         kept.insert(0, (store_id, text))
         room -= cost
-    while kept and kept[0][1].startswith("tool result ("):
-        kept.pop(0)
+    if result_calls is not None:
+        ids = {i for i, _ in kept}
+        kept = [(i, text) for i, text in kept if i not in result_calls or result_calls[i] in ids]
+    else:
+        while kept and kept[0][1].startswith("tool result ("):
+            kept.pop(0)
     return kept
 
 
@@ -365,7 +386,20 @@ def summaries(moment, nodes, arm):
 
 
 def sourced_undated(moment, nodes):
-    return any(moment.node(n).source_ids and "\nCovers: " not in moment.part(n) for n in nodes)
+    from datetime import datetime
+
+    from hermes_lcm.summary_stamps import _COVERAGE_LINE
+
+    def dated(n):
+        line_ = moment.part(n).split("\n")[1]
+        if not _COVERAGE_LINE.fullmatch(line_) or "time unknown" in line_:
+            return False
+        endpoints = line_[len("Covers: "):].split(" (#", 1)[0].split(" to ")
+        try:
+            return all(datetime.fromisoformat(t.lstrip("~").replace("Z", "+00:00")).tzinfo for t in endpoints)
+        except ValueError:
+            return False
+    return any(moment.node(n).source_ids and not dated(n) for n in nodes)
 
 
 def evidence(moment, case, tools, *, window=WINDOW, answers=ANSWERS, reserve=RESERVE):
@@ -401,7 +435,7 @@ def evidence(moment, case, tools, *, window=WINDOW, answers=ANSWERS, reserve=RES
         elif own + (max(0, count(summaries(moment, nodes, arm)) - used) if arm.opened else 0) > reserve:
             refused[name] = OVER
     rows = moment.tail_rows()
-    tail = fit_tail(rows, room - used)
+    tail = fit_tail(rows, room - used, moment._result_calls)
     left = {"summaries": len(set(moment.frontier()) - set(nodes)), "tail": len(rows) - len(tail)}
     return Evidence(question, nodes, [i for i, _ in tail], [t for _, t in tail], window, answers, refused, left,
                     [moment._plain[i] for i, _ in tail])

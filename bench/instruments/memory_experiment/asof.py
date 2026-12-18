@@ -126,6 +126,8 @@ class Index:
         self.tables = set(tables)
         self.unknown = [name for name in tables if name not in KNOWN and not name.startswith("sqlite_")
                         and conn.execute(f"SELECT 1 FROM {quote(name)} LIMIT 1").fetchone()]
+        if self.unknown:
+            raise AsofError("a table the builder does not know holds rows")
         self.links = {}
         for key, value in conn.execute("SELECT key, value FROM metadata WHERE substr(key, 1, ?) = ?",
                                        (len(ROTATION), ROTATION)):
@@ -379,8 +381,6 @@ def link_kept(child, parent, sessions):
 def plan(index, turn, session, conversation, t_time):
     """Decide every kept summary, its owner at T, every saved result and every link, before writing, and count
     every row left out under the reason that caused it."""
-    if index.unknown:  # the rule: the run stops (not one moment left out)
-        raise AsofError("a table the builder does not know holds rows")
     if index.clock_back(turn, t_time):
         raise LeftOut(CLOCK)
     left = {kind: dict.fromkeys(reasons, 0) for kind, reasons in LEFT.items()}

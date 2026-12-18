@@ -1192,3 +1192,15 @@ def test_undated_links_and_relations_are_excluded(main, tmp_path):
                      "VALUES (3, 'reply_to', 1, 0, NULL)")
     problems = check.verify(tmp_path / "out")
     assert {"a link made at T or later", "a relation made at T or later", "a binding made at T or later"} <= set(problems)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_unknown_rows_stop_before_an_invalid_turn(main, tmp_path, batch):
+    db = altered_copy(main.b, tmp_path / "unknown", "CREATE TABLE mystery AS SELECT 1 AS x")
+    with pytest.raises(asof.AsofError, match="does not know holds rows"):
+        if batch:
+            cases = write_cases(tmp_path / "cases.jsonl", [{"turn": 999999}])
+            run.asof(db, main.b_payloads, cases, tmp_path / "out")
+        else:
+            asof.build(db, main.b_payloads, 999999, tmp_path / "out")
+    assert not (tmp_path / "out").exists()

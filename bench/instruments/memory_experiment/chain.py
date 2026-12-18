@@ -10,7 +10,7 @@ again from the start. The run's state binds everything that can change an answer
 import json
 import random
 import secrets
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
 
@@ -20,7 +20,7 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 from . import clock, marks, prompt, reader
 from .asof import REASONS, refuse_output
 from .prompt import whole
-from .run import KINDS, RECORD, RECORD_NAME, folder, read_cases
+from .run import KINDS, RECORD, RECORD_NAME, case_snapshot, folder
 
 PUBLIC, PRIVATE, STATE, CASES, JUDGED = "run.json", "private", "state.json", "cases", "judged.json"
 SEED = 20261218  # the order of the arms within a case
@@ -55,6 +55,27 @@ def counter():
     if tokens._encoder_thread is not None:
         tokens._encoder_thread.join(timeout=30)
     return "exact" if tokens._encoder_ready and tokens._encoder is not None else "estimate"
+
+
+@contextmanager
+def fixed_counter():
+    """Pin every product counting path, including imported aliases, for the whole run."""
+    from functools import lru_cache, partial
+    from unittest.mock import patch
+
+    from hermes_lcm import tokens
+
+    kind = counter()
+    encoder = tokens._encoder if kind == "exact" else None
+    fixed = partial(tokens.count_tokens_with_encoder, encoder=encoder)
+    @lru_cache(maxsize=2048)
+    def cached(text, generation):
+        return fixed(text)
+
+    with patch.object(tokens, "_get_encoder", lambda: encoder), \
+            patch.object(tokens, "_count_tokens_core", fixed), \
+            patch.object(tokens, "_count_tokens_cached", cached):
+        yield kind
 
 
 def digest(path):
@@ -160,6 +181,13 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
 def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers=prompt.ANSWERS,
           reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS):
     """Run every case of every built moment on every arm, mark the replies and write the records."""
+    reader.check_seconds(step_seconds)
+    with fixed_counter() as kind:
+        return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
+                      cap=cap, step_seconds=step_seconds, kind=kind)
+
+
+def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, cap, step_seconds, kind):
     from hermes_lcm.mcp_reader import StoreReader
 
     from .check import fingerprint
@@ -170,9 +198,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
     reader.check_cap(cap)
     reader.check_room(answers)
     built, out = Path(built).resolve(), Path(out).resolve()
-    cases, cases_sha = read_cases(cases_path), digest(cases_path)
+    cases, cases_sha = case_snapshot(cases_path)
     stage1, hashes = checked_moments(built, cases_sha)
-    kind = counter()
     state = {"built": digest(built / RECORD_NAME), "cases_sha256": cases_sha, "reader": route.name,
              "reader_fingerprint": route.fingerprint(), "judge": judge.name, "judge_fingerprint": judge.fingerprint(),
              "counter": kind, "window": window, "answers": answers, "reserve": reserve, "cap": cap,

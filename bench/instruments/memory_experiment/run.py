@@ -74,19 +74,24 @@ def folder(out, turn):
 
 
 def read_cases(path):
+    return case_snapshot(path)[0]
+
+
+def case_snapshot(path):
+    """Parse and identify exactly one read of the case file."""
+    data = Path(path).read_bytes()
     cases = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if line.strip():
-                try:
-                    case = json.loads(line)
-                except ValueError:
-                    raise RehearsalError("cases: a line is not JSON") from None
-                read.validate(case, CASE, "cases")
-                cases.append(case)
+    for line in data.decode("utf-8").splitlines():
+        if line.strip():
+            try:
+                case = json.loads(line)
+            except ValueError:
+                raise RehearsalError("cases: a line is not JSON") from None
+            read.validate(case, CASE, "cases")
+            cases.append(case)
     if not cases:
         raise RehearsalError("cases: the file holds no case")
-    return cases
+    return cases, sha256(data).hexdigest()
 
 
 def answer(conn, case, turn, decided):
@@ -109,7 +114,7 @@ def asof(store, payloads, cases_path, out):
     from .asof import Index, LeftOut, build, new_output, prepare, refuse_output
     from .check import fingerprint
 
-    cases = read_cases(cases_path)
+    cases, cases_sha = case_snapshot(cases_path)
     out = Path(out).resolve()
     refuse_output(out)
     payloads = Path(payloads).resolve()
@@ -137,7 +142,7 @@ def asof(store, payloads, cases_path, out):
             except LeftOut as left:
                 for i in members:
                     entries[i]["reason"] = left.reason
-        record = {"cases_sha256": sha256(cases_path.read_bytes()).hexdigest(), "cases": entries,
+        record = {"cases_sha256": cases_sha, "cases": entries,
                   "moments": moments}
         read.validate(record, RECORD, RECORD_NAME)
         (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")

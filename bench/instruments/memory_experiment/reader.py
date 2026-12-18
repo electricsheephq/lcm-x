@@ -8,6 +8,7 @@ failure of the route (an error, a reply that is not a step, a step over its time
 never an answer."""
 
 import json
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -55,7 +56,7 @@ PAGING = ("query", "limit", "time_from", "time_to", "max_tokens", "content_offse
 CUT = "\n[cut at {cap} tokens: the answer goes on{how}]"
 ROOM_UP = "The room for tool answers is used up: answer now."
 TOO_BIG = "This call does not fit the room left for tool answers: answer now."
-NAME = 64  # characters of a tool name kept in the exchange of a call that did not fit
+OMITTED = "[omitted]"  # fixed serialized cost, independent of an arbitrary refused tool name
 MIN_ANSWER = 400  # tokens a cap must leave beside its note: a tool's own fields, then some content
 
 
@@ -76,12 +77,27 @@ def check_cap(cap):
                              f"({longest} tokens) and {MIN_ANSWER} tokens of answer")
 
 
+def refusal_text(names):
+    return TOO_BIG + " The tools are: " + ", ".join(names)
+
+
 def margin():
-    """The room kept free until the end of a case: the entry of a call that did not fit, with its notice."""
+    """Reserve the real serialized cost of the longest possible refused exchange."""
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.mcp_reader import tool_definitions
+
     from .prompt import count
 
-    return count(json.dumps({"name": "x" * NAME, "arguments": {}, "result": TOO_BIG, "refused": True,
-                             "notice": LAST_CALL}))
+    choices = ([SEARCH, READ], tool_definitions(set(), LCMConfig()))
+    return max(count(json.dumps({"name": OMITTED, "arguments": {},
+                                 "result": refusal_text([d["name"] for d in definitions]), "refused": refused,
+                                 "notice": notice}))
+               for definitions in choices for refused in (False, True) for notice in (NO_CALL, LAST_CALL))
+
+
+def check_seconds(seconds):
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 0 < seconds <= threading.TIMEOUT_MAX:
+        raise RehearsalError("the time limit of a step must be finite, positive and supported by threading")
 
 
 def check_room(answers):
@@ -205,8 +221,9 @@ class Gate:
             self.full = self.elided = True
             self.used += self.margin
             self.refused += refused
-            self.bytes += len(TOO_BIG.encode("utf-8"))
-            return TOO_BIG, refused
+            text = refusal_text(self.names())
+            self.bytes += len(text.encode("utf-8"))
+            return text, refused
         self.used += frame
         if refused:
             self.refused += 1
@@ -290,7 +307,12 @@ def search(records, arguments):
             continue
         total += 1
         if total <= limit:
-            hits.append(_hit(record, text, folded.find(words[0])))
+            at, original = folded.find(words[0]), 0
+            for original, char in enumerate(text):
+                at -= len(char.casefold())
+                if at < 0:
+                    break
+            hits.append(_hit(record, text, original))
     return json.dumps({"hits": hits, "total": total, "has_more": total > len(hits)})
 
 
@@ -379,7 +401,7 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
                          "seconds": round(time.monotonic() - called, 3)})
         done = {"name": step.name, "arguments": step.arguments, "result": text, "refused": refused}
         if gate.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
-            done.update(name=step.name[:NAME], arguments={})
+            done.update(name=OMITTED, arguments={})
             gate.elided = False
         if gate.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
             done["notice"] = NO_CALL if gate.calls >= LIMIT else LAST_CALL
