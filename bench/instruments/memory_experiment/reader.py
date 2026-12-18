@@ -408,7 +408,7 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
         worker.join(seconds)
     except KeyboardInterrupt:
         route.cancel()
-        worker.join(grace)
+        worker.join()  # cancellation must finish the child's whole stop sequence before the harness exits
         raise
     if worker.is_alive():
         route.cancel()
@@ -484,7 +484,7 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
         worker.join(seconds + grace * 3)
     except KeyboardInterrupt:
         route.cancel()
-        worker.join(grace)
+        worker.join()  # cancellation must finish the child's whole stop sequence before the harness exits
         raise
     timed_out = worker.is_alive()
     if timed_out:

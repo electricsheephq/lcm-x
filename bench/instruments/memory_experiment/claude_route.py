@@ -696,7 +696,8 @@ class ClaudeReader(_Claude, SessionRoute):
     def unmatched(state, order, entries):
         """Step 5 (R11.2): each listed call has its one entry in the gate's log, and each entry its call, matched by
         the call's id and the tool's name; a call answered with the stop at the limit or the room logs its stop
-        entry, matched the same way. Each answer the model saw is compared with its own call's entry by hash.
+        entry, matched the same way. Every answer needs a unique call in the stream; answers for matched calls
+        are compared with their own gate entries by hash. Calls left out after a gate stop need no entry.
         Returns the cause of a difference, or None."""
         calls = {use_id: state["uses"][use_id][0][len(PREFIX):] for use_id in order}
         ids = [entry.get("call") for entry in entries]
@@ -711,7 +712,7 @@ class ClaudeReader(_Claude, SessionRoute):
             return "a listed call in the stream has no entry in the gate's log"
         seen = {}
         for use_id, text, _ in state["results"]:
-            if not isinstance(use_id, str) or use_id not in calls:
+            if not isinstance(use_id, str) or use_id not in state["uses"]:
                 return "the stream holds an answer without its matched call"
             if use_id in seen:
                 return "an answer for a call appears twice in the stream"

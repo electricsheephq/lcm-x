@@ -120,7 +120,9 @@ def session(args, text):
     def interrupted(signum, frame):
         stopped["by"] = signum
         for i, late in enumerate(rule.get("interrupt", []) if signum == signal.SIGINT else []):  # after the limit
-            if "raw" in late:
+            if "event" in late:
+                emit(late["event"])
+            elif "raw" in late:
                 sys.stdout.write(late["raw"] + "\n")
                 sys.stdout.flush()
             elif "call" in late:

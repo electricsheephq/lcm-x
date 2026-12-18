@@ -1360,6 +1360,88 @@ def test_unknown_answer_ids_fail_at_matching_not_during_accounting(built, tmp_pa
     assert log[-1]["cause"] == "the stream holds an answer without its matched call"
 
 
+@pytest.mark.parametrize("stop", ["call limit", "room used up"])
+@pytest.mark.parametrize("answer", ["pending", "unknown", "twice"])
+def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, stop, answer):
+    before = [GREP] * (reader.LIMIT - 2) if stop == "call limit" else []
+    request = len(before) + 1
+    pending = f"use{request}_3"
+    event = {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "unknown" if answer == "unknown" else pending,
+         "content": "interrupted", "is_error": True}]}}
+    late = [{"event": event}] * (2 if answer == "twice" else 1)
+    rule = {"steps": before + [{"calls": [GREP] * 4, "pause": 0.1}], "interrupt": late}
+    (outcome, reply, exchange, _, log), _, _ = session_of(
+        tmp_path, places, built, [rule], **({} if stop == "call limit" else ROOM))
+    assert any(entry.get("stop") == stop and entry.get("call") == f"use{request}_2" for entry in log), log
+    assert not any(entry.get("call") == pending for entry in log)
+    assert reply is None
+    if answer == "pending":
+        assert exchange[-1]["result"] == "interrupted"
+        assert outcome == stop, log[-1]
+    else:
+        assert outcome == "route error"
+        assert log[-1]["cause"] == ("the stream holds an answer without its matched call" if answer == "unknown"
+                                    else "an answer for a call appears twice in the stream")
+
+
+@pytest.mark.parametrize("path", ["session", "step"])
+def test_interrupt_waits_for_an_unresponsive_child_group(tmp_path, places, monkeypatch, path):
+    import signal
+    import threading
+
+    ready = tmp_path / "ready"
+    code = ("import os, signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"open({str(ready)!r}, 'w').write(str(os.getpid())); time.sleep(30)")
+    children, joins = [], []
+    real_start, real_join = claude_route.Child.start, threading.Thread.join
+
+    def started(child, *args):
+        children.append(child)
+        return real_start(child, *args)
+
+    def interrupted(thread, timeout=None):
+        if threading.current_thread() is threading.main_thread() and not joins:
+            joins.append(thread)
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), "stand-in child did not become ready"
+            raise KeyboardInterrupt
+        return real_join(thread, timeout)
+
+    class Waiting(claude_route.ClaudeReader):
+        def session(self, *args):
+            self.run_child(["-c", code], "", 30, lambda *a: None)
+            return reader.SessionResult("reply", "late")
+
+        step = session
+
+    route = Waiting(claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp))
+    monkeypatch.setattr(claude_route.Child, "start", started)
+    monkeypatch.setattr(threading.Thread, "join", interrupted)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            if path == "session":
+                reader.ask_session(route, None, {"definitions": []}, seconds=30, grace=0.01)
+            else:
+                reader._bounded(route, None, [], [], 30, 0.01)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(children[0].proc.pid, 0)
+        assert route.current is None and not joins[0].is_alive()
+    finally:
+        for child in children:
+            try:
+                os.killpg(child.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(time.monotonic() + 3)
+        for thread in joins:
+            real_join(thread, 3)
+
+
 @pytest.mark.parametrize("first", [None, [], [1]])
 @pytest.mark.parametrize("kind", ["reader", "judge"])
 def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built, tmp_path, places, first, kind):
