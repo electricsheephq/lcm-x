@@ -16,7 +16,7 @@ then this module only measures. Nothing runs automatically.
 There is no supported way to reset a store: ``/lcm rotate`` previews a tail-preserving
 in-place compact but is read-only, and its apply is refused on Hermes (#1141). Deleted-
 then-vacuumed pages on a live holder-blocked database also do not shrink the file; growth
-control must be designed with those two facts in mind (see docs/operator-guide.md).
+control must be designed with those two facts in mind (see the operator guide in the repository docs).
 """
 
 from __future__ import annotations
