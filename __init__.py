@@ -215,7 +215,7 @@ def _make_command_handler(
     *,
     registry=None,
     scope_home=None,
-    unloaded_home: str = "",
+    unloaded_home="",
 ):
     def _handler(raw_args: str):
         hermes_home = ""
@@ -226,13 +226,14 @@ def _make_command_handler(
 
                 return Decision.PROFILE_MISMATCH.value
             hermes_home = scoped
+        unloaded_value = unloaded_home() if callable(unloaded_home) else str(unloaded_home or "")
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine,
             resolve_active_lcm_engine,
             with_resolution=True,
             registry=registry,
             hermes_home=hermes_home,
-            unloaded_hermes_home=unloaded_home,
+            unloaded_hermes_home=unloaded_value,
         )
         try:
             return handle_lcm_command(
@@ -673,6 +674,7 @@ def register(ctx):
     def _unloaded_hook_home() -> str:
         return _normalize_home_path(getattr(engine, "_hermes_home", "") or registered_home)
 
+    _hook_profile_scope.unloaded_home = _unloaded_hook_home
     engine._hook_profile_scope = _hook_profile_scope
 
     if _env_flag_enabled("LCM_RECORDER_ENABLED", default=False):  # #2243: off imports and installs nothing
@@ -960,7 +962,7 @@ def register(ctx):
                 resolve_active_lcm_engine,
                 registry=manager_registry,
                 scope_home=_hook_profile_scope,
-                unloaded_home=registered_home if manager_registry is not None else "",
+                unloaded_home=_unloaded_hook_home,
             ),
             description="LCM status and diagnostics",
         )
@@ -1074,15 +1076,16 @@ def register(ctx):
                     getattr(engine, "_unloaded_from_plugin", False)
                     or (group is not None and group.closing.is_set())
                 )
-                unloaded_home = _unloaded_hook_home()
+                unloaded_fn = getattr(scope_fn, "unloaded_home", None)
+                unloaded_home = unloaded_fn() if callable(unloaded_fn) else ""
                 registry_kwargs = (
                     {
                         "registry": registry,
                         "hermes_home": scope_home,
                         "unloaded_hermes_home": unloaded_home,
                     }
-                    if registry is not None
-                    else ({"registry": None, "hermes_home": scope_home} if scope_home else {})
+                    if (registry is not None or scope_home or unloaded_home)
+                    else {}
                 )
                 cold_registry_kwargs = (
                     {"registry": registry, "hermes_home": scope_home}

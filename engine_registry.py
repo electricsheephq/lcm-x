@@ -91,10 +91,7 @@ def _all_manager_registries_store() -> tuple[threading.RLock, "weakref.WeakSet[_
 
 
 def _manager_registry_store() -> tuple[threading.RLock, "weakref.WeakKeyDictionary[Any, dict[str, _ManagerEngineRegistry]]"]:
-    lock = getattr(sqlite3, "_lcm_x_manager_registries_rlock", None)
-    if lock is None:
-        lock = threading.RLock()
-        sqlite3._lcm_x_manager_registries_rlock = lock
+    lock = sqlite3.__dict__.setdefault("_lcm_x_manager_registries_rlock", threading.RLock())
     with lock:
         store = getattr(sqlite3, "_lcm_x_manager_registries", None)
         if store is None:
@@ -585,7 +582,7 @@ def _remove_registry_entries_for_engine(
 def register_engine_binding(engine: Any, session_id: str, conversation_id: str) -> None:
     """Register ``engine`` in the module registry and its cross-generation manager registry."""
     home_key = _engine_home_key(engine)
-    mgr = getattr(engine, "_manager_registry", None)
+    mgr = engine_manager_registry(engine)
     if mgr is not None:
         # Global lock DAG: mgr.cold_start_lock -> _ACTIVE_ENGINE_COLD_START_LOCK
         # -> mgr.lock -> _ACTIVE_ENGINE_REGISTRY_LOCK (matches use_cold_lcm_engine).
@@ -637,7 +634,7 @@ def register_engine_binding(engine: Any, session_id: str, conversation_id: str) 
 
 def unregister_engine_binding(engine: Any) -> None:
     """Remove ``engine`` from the module registry and its cross-generation manager registry."""
-    mgr = getattr(engine, "_manager_registry", None)
+    mgr = engine_manager_registry(engine)
     if mgr is not None:
         with mgr.lock, _ACTIVE_ENGINE_REGISTRY_LOCK:
             _remove_entries_from_maps(
@@ -831,20 +828,18 @@ def _maps_have_resident(
             return engine_manager_registry(engine) is None
         return _engine_visible_to_registry(engine, registry)
 
+    candidates = (
+        list(by_home_session.values())
+        + list(by_home_conversation.values())
+        + list(by_session.values())
+        + list(by_conversation.values())
+    )
     if home_key:
         return any(
             _is_active_resident(engine) and _engine_matches_home(engine, home_key)
-            for engine in (
-                list(by_home_session.values())
-                + list(by_home_conversation.values())
-                + list(by_session.values())
-                + list(by_conversation.values())
-            )
+            for engine in candidates
         )
-    return any(
-        _is_active_resident(engine)
-        for engine in (list(by_session.values()) + list(by_conversation.values()))
-    )
+    return any(_is_active_resident(engine) for engine in candidates)
 
 
 def has_resident_lcm_engine(
