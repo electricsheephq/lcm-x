@@ -294,7 +294,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         with ExitStack() as stack:
             try:
                 moment = prompt.Moment.from_folder(folder(built, turn))
-            except OSError:
+            except (OSError, ValueError, TypeError, KeyError):
                 raise MomentChanged("a moment changed during the run") from None
             with clock.at(moment.t_time):  # the moment's connections are opened at T
                 stack.enter_context(moment)
@@ -379,6 +379,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                                          for arm, line in sorted(r["arms"].items())], sort_keys=True).encode()).hexdigest()
         binding = private / "person-source.json"
         if not sheet.exists() or not (private / "person-key.json").exists() or load(binding) != sample_hash:
+            write(binding, None)  # invalidate before either member of the pair can change
             rows, sheet_key = marks.sheet(replies, cases, marked, key)
             write(private / "person-key.json", sheet_key)
             with whole(sheet) as stream:
@@ -408,7 +409,9 @@ def person(out, filled):
             if line.strip():
                 row = json.loads(line)
                 entry = key.get(row.get("id"))
-                if entry is None or row.get("person") not in row.get("marks", ()) or entry["mark"] is None \
+                if entry is None:
+                    raise RehearsalError("the person's sheet has a row absent from this run's key")
+                if row.get("person") not in row.get("marks", ()) or entry["mark"] is None \
                         or entry["mark"] in (marks.FAILED, marks.LIMIT, marks.ROOM):
                     continue
                 compared, differ = found.get(entry["by"], (0, 0))

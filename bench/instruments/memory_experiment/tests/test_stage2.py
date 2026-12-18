@@ -2007,3 +2007,69 @@ def test_moment_content_read_failure_invalidates(ran, tmp_path, monkeypatch, sou
     assert chain.load(out / chain.PRIVATE / "invalid.json")
     with pytest.raises(RehearsalError, match="invalid"):
         chain.chain(built, ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+
+@pytest.mark.parametrize("target", ["person-key.json", "person-sheet.jsonl", "person-source.json"])
+@pytest.mark.parametrize("after", [False, True])
+def test_missing_person_key_rebuild_survives_each_replacement(ran, tmp_path, monkeypatch, target, after):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    invoke()
+    private = out / chain.PRIVATE
+    (private / "person-key.json").unlink()
+    replace = os.replace
+    fired = []
+    def interrupted(src, dst):
+        stop = Path(dst).name == target and not fired
+        # Invalidating the binding is allowed to finish; stop at publication instead.
+        if target == "person-source.json" and chain.load(src) is None:
+            stop = False
+        if stop and not after:
+            fired.append(1)
+            raise RuntimeError("interrupted replacement")
+        replace(src, dst)
+        if stop and after:
+            fired.append(1)
+            raise RuntimeError("interrupted replacement")
+    monkeypatch.setattr("os.replace", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted replacement"):
+        invoke()
+    assert fired
+    def matching():
+        sheet = [json.loads(line) for line in (private / "person-sheet.jsonl").read_text().splitlines()]
+        key = chain.load(private / "person-key.json", {})
+        return {row["id"] for row in sheet} == set(key)
+    assert chain.load(private / "person-source.json") is None or matching()
+    monkeypatch.setattr("os.replace", replace)
+    assert invoke()["complete"] and matching()
+
+
+def test_person_rejects_rows_missing_from_key(ran, tmp_path):
+    row = json.loads((ran.out / chain.PRIVATE / "person-sheet.jsonl").read_text().splitlines()[0])
+    row.update(id="unknown-row", person=row["marks"][0])
+    filled = tmp_path / "filled.jsonl"
+    filled.write_text(json.dumps(row) + "\n")
+    with pytest.raises(RehearsalError, match="row.*key"):
+        chain.person(ran.out, filled)
+
+
+@pytest.mark.parametrize("content", ["{", "[]", "null", "{}", '{"session":"s"}', b"\xff"])
+def test_malformed_moment_read_invalidates_even_after_restoration(ran, tmp_path, monkeypatch, content):
+    out = tmp_path / "run"
+    reading = Path.read_text
+    fired = []
+    def read_text(path, *args, **kwargs):
+        if path.name == asof.MOMENT and not fired:
+            fired.append(1)
+            return content.decode("utf-8") if isinstance(content, bytes) else content
+        return reading(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    with pytest.raises(RehearsalError, match="moment changed"):
+        invoke()
+    assert fired and chain.load(out / chain.PRIVATE / "invalid.json")
+    monkeypatch.setattr(Path, "read_text", reading)
+    with pytest.raises(RehearsalError, match="invalid"):
+        invoke()
