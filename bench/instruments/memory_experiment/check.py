@@ -14,10 +14,6 @@ PRESENT = "(EXISTS (SELECT 1 FROM messages m WHERE m.session_id = {0}) OR {0} = 
 PARENT = "(CASE WHEN json_valid(k.value) THEN json_extract(k.value, '$') END)"
 KEPT = "EXISTS (SELECT 1 FROM messages m WHERE m.store_id = {})"
 LATER = (
-    ("a message from T or later", "SELECT 1 FROM messages WHERE store_id >= :turn OR ingested_at IS NULL "
-     "OR ingested_at > :t"),
-    ("a summary created at T or later", "SELECT 1 FROM summary_nodes WHERE created_at IS NULL OR created_at >= :t"),
-    ("a summary published at T or later", "SELECT 1 FROM summary_node_provenance WHERE created_at >= :t"),
     ("a summary whose source is not kept",
      "SELECT 1 FROM summary_nodes n, json_each(n.source_ids) j WHERE NOT EXISTS ("
      "SELECT 1 FROM messages m WHERE n.source_type = 'messages' AND m.store_id = j.value) AND NOT EXISTS ("
@@ -34,7 +30,8 @@ LATER = (
      f"{KEPT.format('s.store_id')} OR (s.related_store_id IS NOT NULL AND NOT {KEPT.format('s.related_store_id')})"),
     ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')}"),
-    ("a copy marker made at T or later", f"SELECT 1 FROM lcm_message_copy s WHERE s.marked_at >= :t OR NOT "
+    ("a copy marker made at T or later", "SELECT 1 FROM lcm_message_copy s WHERE s.marked_at IS NULL "
+     "OR s.marked_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')} OR (s.copy_of IS NOT NULL AND NOT {KEPT.format('s.copy_of')})"),
 )
 
@@ -103,6 +100,15 @@ def verify(folder, words=(), expected=None, counts=None):
     if counts is not None and any(counts[key] != value for key, value in kept_counts(folder).items()):
         return ["a count in the record does not match the store"]
     moment = json.loads((folder / MOMENT).read_text(encoding="utf-8"))
+    imported_messages = dict(moment.get("imported_messages", []))
+    imported_summaries = dict(moment.get("imported_summaries", []))
+
+    def message_time(store_id, written):
+        return imported_messages.get(store_id, stamp(written))
+
+    def summary_time(node_id, written):
+        return imported_summaries.get(node_id, stamp(written))
+
     db, payloads = folder / STORE, folder / HOME / PAYLOADS
     problems = []
     try:
@@ -115,6 +121,14 @@ def verify(folder, words=(), expected=None, counts=None):
     with closing(open_readonly_connection(db)) as conn:
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         arguments = {"turn": moment["turn"], "t": moment["t_time"], "session": moment["session"]}
+        if any(store_id >= moment["turn"] or message_time(store_id, written) > moment["t_time"]
+               for store_id, written in conn.execute("SELECT store_id, ingested_at FROM messages")):
+            problems.append("a message from T or later")
+        for table, problem in (("summary_nodes", "a summary created at T or later"),
+                               ("summary_node_provenance", "a summary published at T or later")):
+            if table in tables and any(summary_time(node_id, written) >= moment["t_time"]
+                                       for node_id, written in conn.execute(f"SELECT node_id, created_at FROM {table}")):
+                problems.append(problem)
         for problem, sql in LATER:
             table = sql.split(" FROM ", 1)[1].split()[0]
             if table in tables and conn.execute(sql, arguments).fetchone():
@@ -124,7 +138,7 @@ def verify(folder, words=(), expected=None, counts=None):
                 "WHERE instr(content, 'ref=') > 0 OR instr(tool_calls, 'ref=') > 0"):
             for text in texts:
                 for opener, ref in REF.findall(text) if isinstance(text, str) else ():
-                    namings.setdefault(ref, []).append((store_id, None, None, stamp(written),
+                    namings.setdefault(ref, []).append((store_id, None, None, message_time(store_id, written),
                                                         opener.startswith("GC'd")))
     for path in sorted(payloads.iterdir()) if payloads.is_dir() else ():
         try:

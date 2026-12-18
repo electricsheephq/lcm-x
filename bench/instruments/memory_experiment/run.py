@@ -81,15 +81,15 @@ def answer(conn, case, turn, decided):
 
 
 def asof(store, payloads, cases_path, out):
-    from .asof import Index, LeftOut, build, prepare, refuse_output
+    from .asof import Index, LeftOut, build, new_output, prepare, refuse_output
     from .check import fingerprint
 
     cases = read_cases(cases_path)
+    out = Path(out).resolve()
     refuse_output(out)
-    out.mkdir(mode=0o700)
     entries = [{"case": i, "turn": case["turn"]} for i, case in enumerate(cases)]
     moments = []
-    with source_store(store) as (conn, _):
+    with new_output(out), source_store(store) as (conn, _):
         index = Index(conn, payloads)
         for turn in dict.fromkeys(case["turn"] for case in cases):
             members = [i for i, case in enumerate(cases) if case["turn"] == turn]
@@ -110,9 +110,9 @@ def asof(store, payloads, cases_path, out):
             except LeftOut as left:
                 for i in members:
                     entries[i]["reason"] = left.reason
-    record = {"cases": entries, "moments": moments}
-    read.validate(record, RECORD, RECORD_NAME)
-    (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+        record = {"cases": entries, "moments": moments}
+        read.validate(record, RECORD, RECORD_NAME)
+        (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
     return record
 
 

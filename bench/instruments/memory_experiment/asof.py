@@ -10,7 +10,7 @@ import re
 import shutil
 import sqlite3
 from bisect import bisect_left, bisect_right
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file, refuse_live, source_store
@@ -90,12 +90,31 @@ def refuse_output(out):
         raise AsofError("the output folder is inside the repository")
 
 
+@contextmanager
+def new_output(out):
+    """Remove only the folder this attempt created if the build fails."""
+    out.mkdir(mode=0o700)
+    try:
+        yield
+    except BaseException:
+        shutil.rmtree(out)
+        raise
+
+
 def imports(conn, tables, table, column):
     """The import script's record of when each row was imported (scripts/import_lossless_claw.py)."""
     if table not in tables:
         return {}
     return {target: stamp(at) for target, at in conn.execute(
         f"SELECT {column}, max(imported_at) FROM {table} GROUP BY {column}")}
+
+
+def kept_imports(conn, imported, table, column):
+    """The import clocks of the rows actually copied, with no source identifiers or text."""
+    if not imported:
+        return []
+    return [(row_id, imported[row_id]) for (row_id,) in conn.execute(f"SELECT {column} FROM {table} ORDER BY {column}")
+            if row_id in imported]
 
 
 class Index:
@@ -537,14 +556,14 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
-    source, payloads, out = Path(source).resolve(), Path(payloads), Path(out)
+    source, payloads, out = Path(source).resolve(), Path(payloads), Path(out).resolve()
     refuse_live(payloads / "-")
     refuse_output(out)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
-    with holder as (conn, _):
+    with ExitStack() as stack, holder as (conn, _):
         index = index or Index(conn, payloads)
         decided = decided or prepare(index, turn)
-        out.mkdir(mode=0o700)
+        stack.enter_context(new_output(out))
         (out / HOME).mkdir(mode=0o700)
         (out / HOME / PAYLOADS).mkdir(mode=0o700)
         db = out / STORE
@@ -558,6 +577,8 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
             target.execute("COMMIT")
             target.execute("DETACH DATABASE src")
             check_indexes(target)
+            imported = {"imported_messages": kept_imports(target, index.imported, "messages", "store_id"),
+                        "imported_summaries": kept_imports(target, index.imported_nodes, "summary_nodes", "node_id")}
         if any(db.with_name(db.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
             raise AsofError("the new store kept a sidecar")
         for ref in decided["copy"]:  # with its file times: the product orders old-style names by them
@@ -566,5 +587,6 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         db.chmod(0o600)
         open_check(db, out / HOME)
         with private_file(out / MOMENT) as stream:
-            stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"]}))
-    return {**counts, "payloads": len(decided["copy"]), "left_out": decided["left"], "bytes": db.stat().st_size}
+            stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"],
+                                     **imported}))
+        return {**counts, "payloads": len(decided["copy"]), "left_out": decided["left"], "bytes": db.stat().st_size}

@@ -378,6 +378,62 @@ def test_imported_rows_are_judged_by_the_time_of_their_import(main, tmp_path, co
         asof.build(db, main.b_payloads, main.turn, tmp_path / "plain-c")
 
 
+def test_imported_saved_result_uses_import_clock(tmp_path):
+    db, home = small_store(tmp_path / "s")
+    payloads = home / asof.PAYLOADS
+    marker = "zqimportedresultx"
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        w.say("case", "case", "user", "Earlier fact")
+        before = w.say("case", "case", "user", "Before import")
+        result = w.tool("old", "old", "imported-call", (marker + " ") * 60)
+        imported_at = clock.now
+        node = w.summarize("old", [result], "Imported summary", level=1)
+        node_at = clock.now
+        after = w.say("case", "case", "user", "After import")
+        after_time = clock.now
+        with w.store.connection as conn:
+            conn.execute(IMPORT)
+            conn.execute(IMPORT_NODES)
+            for store_id in (result - 1, result):
+                conn.execute("UPDATE messages SET ingested_at = ?, timestamp = ? WHERE store_id = ?",
+                             (imported_at - 3600, imported_at - 3600, store_id))
+                conn.execute("INSERT INTO lcm_imported_messages VALUES ('run', ?, NULL, 1, 'old', ?, ?)",
+                             (store_id, store_id, imported_at))
+            conn.execute("UPDATE summary_nodes SET created_at = ? WHERE node_id = ?", (node_at - 3600, node))
+            conn.execute("INSERT INTO lcm_imported_summaries VALUES ('run', 'n1', 1, 'old', ?, ?)",
+                         (node, node_at))
+    (saved,) = payloads.glob("*.json")
+    assert json.loads(saved.read_bytes())["created_at"] == imported_at
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": before}, {"turn": after, "kind": "old fact", "holds": result}])
+    out = tmp_path / "out"
+    record = run.asof(db, payloads, cases, out)
+    early, late = record["moments"]
+    assert early["payloads"] == 0 and early["left_out"]["saved_results"][asof.UNNAMED] == 1
+    assert early["messages"] == 1 and early["left_out"]["messages"][asof.AFTER] == 4
+    assert late["payloads"] == 1 and late["summaries"] == 1
+    assert check.marker_hits(run.folder(out, before) / asof.STORE, run.folder(out, before) / asof.HOME / asof.PAYLOADS,
+                             [marker]) == []
+    assert (run.folder(out, after) / asof.HOME / asof.PAYLOADS / saved.name).read_bytes() == saved.read_bytes()
+    assert run.verify(out) == (f"moment {before}: ok\nmoment {after}: ok\n2 moments checked, 0 cases left out\n", False)
+
+    # Import time overrides even a source clock ahead of the import, for messages, summary creation and publication.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE messages SET ingested_at = ? WHERE store_id = ?", (after_time + 10, result - 1))
+        conn.execute("UPDATE summary_nodes SET created_at = ? WHERE node_id = ?", (after_time + 10, node))
+        conn.execute("UPDATE summary_node_provenance SET created_at = ? WHERE node_id = ?", (after_time + 10, node))
+    out = tmp_path / "ahead"
+    run.asof(db, payloads, cases, out)
+    assert run.verify(out)[1] is False
+    moment = run.folder(out, after) / asof.MOMENT
+    evidence = json.loads(moment.read_text())
+    assert evidence["imported_messages"] == [[result - 1, imported_at], [result, imported_at]]
+    assert evidence["imported_summaries"] == [[node, node_at]]
+    assert json.loads((run.folder(out, before) / asof.MOMENT).read_text())["imported_messages"] == []
+    moment.write_text(json.dumps({**evidence, "imported_messages": []}))
+    assert "the artifact does not match its record" in run.verify(out)[0]
+
+
 def lower_slot(directory):
     """A row put in later, into a lower slot than the turn (an id rewrite; the product never does this)."""
     db, home = small_store(directory)
@@ -621,6 +677,46 @@ def test_newer_schema_refused(main, tmp_path):
     db = altered_copy(main.b, tmp_path, "UPDATE metadata SET value = '999' WHERE key = 'schema_version'")
     with pytest.raises(asof.AsofError, match="newer"):
         asof.build(db, main.b_payloads, main.turn, tmp_path / "c")
+
+
+def test_relative_output_and_failed_build_retry(main, tmp_path, monkeypatch):
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])
+    caller, scratch = tmp_path / "caller", tmp_path / "scratch"
+    caller.mkdir()
+    scratch.mkdir()
+    out = scratch / "out"
+    rule = Path(run.__file__).with_name("RULE.md")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(REPO), os.environ.get("PYTHONPATH", "")))}
+    env.setdefault("HERMES_HOME", env["HOME"])
+    done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "asof",
+                           "--store", str(main.b), "--payloads", str(main.b_payloads), "--cases", str(cases),
+                           "--out", "../scratch/out", "--rule", str(rule)], cwd=caller, env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert run.verify(out)[1] is False
+    before = snapshot(out)
+    with pytest.raises(FileExistsError):
+        run.asof(main.b, main.b_payloads, cases, out)
+    assert snapshot(out) == before
+
+    retry, direct = scratch / "retry", scratch / "direct"
+    with monkeypatch.context() as patcher:
+        def fail(*args):
+            raise asof.AsofError("injected build failure")
+
+        patcher.setattr(asof, "open_check", fail)
+        with pytest.raises(asof.AsofError, match="injected build failure"):
+            run.asof(main.b, main.b_payloads, cases, retry)
+        with pytest.raises(asof.AsofError, match="injected build failure"):
+            asof.build(main.b, main.b_payloads, main.turn, direct)
+        assert not retry.exists() and not direct.exists()
+    run.asof(main.b, main.b_payloads, cases, retry)
+    asof.build(main.b, main.b_payloads, main.turn, direct)
+    assert run.verify(retry)[1] is False and check.verify(direct) == []
+    before = snapshot(direct)
+    with pytest.raises(FileExistsError):
+        asof.build(main.b, main.b_payloads, main.turn, direct)
+    assert snapshot(direct) == before
 
 
 def test_store_with_a_wal_beside_it_is_refused(main, tmp_path):
