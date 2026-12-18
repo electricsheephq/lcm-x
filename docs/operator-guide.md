@@ -421,6 +421,10 @@ provenance through upgrade, rollback and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
+- **v0.33.0.** It changes no tables or columns; keep the database. v0.32.1 ignores the profile stamp, so the guard
+  against a store stamped for another profile is off again. It treats rollups that v0.33.0 set aside as out of date
+  and builds them again: in a session with more than 4,096 summaries those fail on its old limit, and rollups that
+  every summary route refused for their size can trip its rollup stop, as before (#3634).
 - **v0.32.1.** The store's format is the same as in v0.32.0; keep the database. On an SQLite that needs the damage guard (older than 3.51.3, other than 3.44.6 to 3.44.x and 3.50.7 to 3.50.x, which have SQLite's own fix) the guard is gone again after going back (#1085). A reply in a chat that is not the current one, whose
   long command output v0.32.1 stored in full, is stored only with that chat's next message (#3602); nothing stored
   is lost.
