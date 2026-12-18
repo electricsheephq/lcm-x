@@ -1,1 +1,0 @@
-- New: Set `LCM_SUMMARY_COVERAGE_LINE_LEGACY=true` to show a dated `Covers:` line for summaries that lack one when LCM-X assembles the prompt. The line uses the summary's stored source messages and the configured time zone. The feature defaults to off.
