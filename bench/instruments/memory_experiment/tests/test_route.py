@@ -1492,14 +1492,20 @@ def test_interrupt_waits_for_an_unresponsive_child_group(tmp_path, places, monke
             waiting.set()
         return real_wait(child, deadline)
 
+    def server_id():
+        try:
+            return int(ready.read_text())  # its tool-server stand-in belongs to the same group
+        except (OSError, ValueError):
+            return 0
+
     def interrupt():
         try:
             deadline = time.monotonic() + 5
-            while not (waiting.is_set() and ready.exists()) and time.monotonic() < deadline:
+            while not (waiting.is_set() and server_id() > 0) and time.monotonic() < deadline:
                 if finished.wait(0.01):
                     return
-            assert waiting.is_set() and ready.exists(), "stand-in child did not become ready"
-            assert int(ready.read_text()) > 0  # its tool-server stand-in belongs to the same group
+            # the file exists before its content does: go on only once the id can be read
+            assert waiting.is_set() and server_id() > 0, "stand-in child did not become ready"
             if finished.wait(0.05):
                 return
             sent.append(signal.SIGINT)
