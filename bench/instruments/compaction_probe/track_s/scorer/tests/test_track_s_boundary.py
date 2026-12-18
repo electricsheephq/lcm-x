@@ -92,6 +92,35 @@ def test_explicit_bounds_follow_dst():
     )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def deterministic_boundary_clock():
+    from bench.instruments.compaction_probe.track_s.boundary import cell
+
+    cell._load_checkout()
+    from hermes_lcm import recent, rollup_builder
+
+    build = cell._build
+
+    def flushed_build(engine, *args):
+        result = build(engine, *args)
+        # Raw builds do not drain in the instrument before reading UTC arms.
+        assert engine.drain_rollup_maintenance(30), "boundary rollup maintenance did not drain before reading arms"
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        # At this instant UTC and Tokyo have different local dates. Both arms
+        # must nevertheless read the very same instant from the fixture clock.
+        patch.setattr(cell, "READ_TIME", datetime(2026, 12, 5, 18, 44, tzinfo=UTC))
+        # This test compares content/coverage, not the maintenance time budget.
+        # Under load, a partially completed pass can leave one arm stale.
+        patch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+        # lcm_recent gives each read a 0.5 s deadline on the same clock; a slow read
+        # under load records "deadline" in one arm's reasons and not the other's.
+        patch.setattr(recent, "monotonic", lambda: 0.0)
+        patch.setattr(cell, "_build", flushed_build)
+        yield
+
+
 @pytest.fixture(scope="module")
 def report(tmp_path_factory):
     from bench.instruments.compaction_probe.track_s.boundary.cell import main
