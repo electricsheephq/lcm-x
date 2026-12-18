@@ -7,7 +7,6 @@ session-file capture off until its own proof.
 from __future__ import annotations
 
 import fcntl
-import gc
 import hashlib
 import importlib.util
 import io
@@ -1630,6 +1629,8 @@ def test_a_failed_fork_leaks_no_handshake_descriptor(hook, env, tmp_path, monkey
                 continue
             descriptors.add((fd, info.st_dev, info.st_ino, info.st_mode))
         return descriptors
+
+    import gc
 
     gc.collect()
     before = open_descriptors()
