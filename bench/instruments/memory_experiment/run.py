@@ -17,21 +17,21 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, source_store
 
-from .asof import DISAGREE, REASONS
+from .asof import LEFT, REASONS
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
         "stale?": str, "kind": KINDS}
-COUNTS = ("messages", "summaries", "summaries_left_out", "summaries_moved", "links", "relations", "payloads",
-          "payloads_missing", "bytes")
-LEFT_OUT = {DISAGREE: {"messages": int, "summaries": int, "saved_results": int}}  # rows counted by fixed reason
+COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "bytes")
+LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
+SHA256 = {"store": str, "moment": str, "saved_results": str}
 RECORD = {
     "cases": [{"case": int, "turn": int, "moment?": int, "reason?": REASONS}],
-    "moments": [{"moment": int, "cases": [int], "seconds": read.number, "rows_left_out": LEFT_OUT,
+    "moments": [{"moment": int, "cases": [int], "seconds": read.number, "left_out": LEFT_OUT, "sha256": SHA256,
                  **dict.fromkeys(COUNTS, int)}],
 }
 RECORD_NAME = "record.json"
-RULE_HASH = "3170efeb32bcecba67ac6162aada444babc633ad6543254f58eb604b364040c8"
+RULE_HASH = "d181d18ebc54ccaaa2f91ef1a8d8e5c8bb2bcbe6ae36d7d707b27a5ed5ae624e"
 
 
 def rule_hash(path):
@@ -66,11 +66,11 @@ def answer(conn, case, turn, decided):
     holds = case["holds"]
     if case["kind"] == "no answer" and holds is None:
         return {}
-    row = conn.execute("SELECT ingested_at FROM messages WHERE store_id = ?", (holds,)).fetchone() \
+    row = conn.execute("SELECT 1 FROM messages WHERE store_id = ?", (holds,)).fetchone() \
         if type(holds) is int else None
     if row is None or holds >= turn:
         return {"reason": "the answer's message is not before the turn"}
-    if type(row[0]) not in (int, float) or row[0] > decided["cut"]:
+    if holds in decided["dropped"]:  # the same rule as every message
         return {"reason": "the answer's place and time disagree"}
     if holds in decided["namers"]:
         return {"reason": "saved result missing"}
@@ -79,6 +79,7 @@ def answer(conn, case, turn, decided):
 
 def asof(store, payloads, cases_path, out):
     from .asof import Index, LeftOut, build, prepare, refuse_output
+    from .check import fingerprint
 
     cases = read_cases(cases_path)
     refuse_output(out)
@@ -99,7 +100,7 @@ def asof(store, payloads, cases_path, out):
                     continue
                 counts = build(store, payloads, turn, folder(out, turn), index=index, decided=decided)
                 moments.append({"moment": turn, "cases": members, "seconds": round(time.monotonic() - started, 3),
-                                "rows_left_out": {DISAGREE: counts["disagree"]},
+                                "left_out": counts["left_out"], "sha256": fingerprint(folder(out, turn)),
                                 **{key: counts[key] for key in COUNTS}})
                 for i in members:
                     entries[i]["moment"] = turn
@@ -119,7 +120,7 @@ def verify(out, words_path=None):
     words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
     lines, failed = [], False
     for moment in record["moments"]:
-        problems = check(folder(out, moment["moment"]), words)
+        problems = check(folder(out, moment["moment"]), words, expected=moment["sha256"])
         failed |= bool(problems)
         lines.append(f"moment {moment['moment']}: " + ("; ".join(sorted(set(problems))) or "ok"))
     left = sum("reason" in entry for entry in record["cases"])

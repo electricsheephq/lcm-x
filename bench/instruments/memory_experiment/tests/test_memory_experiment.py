@@ -116,6 +116,8 @@ def test_saved_results_byte_for_byte(proof):
     stopped = {p.name: p.read_bytes() for p in proof.a_payloads.glob("*.json")}
     rebuilt = {p.name: p.read_bytes() for p in proof.c_payloads.glob("*.json")}
     assert rebuilt.items() <= stopped.items()
+    for path in proof.c_payloads.glob("*.json"):  # copied with its file times
+        assert path.stat().st_mtime_ns == (proof.b_payloads / path.name).stat().st_mtime_ns
     # The replay's folder also holds a file no message before T names; D2 copies only named files.
     assert all(fixture.MARKERS["unnamed_file"].encode() in stopped[name] for name in stopped.keys() - rebuilt.keys())
 
@@ -130,8 +132,22 @@ def test_owner_follows_handovers_back(stores):
     assert rows(early.c, "SELECT count(*) FROM messages WHERE conversation_id IS NULL OR conversation_id = ''") != [(0,)]
     sql = "SELECT node_id, session_id FROM summary_nodes ORDER BY node_id"
     assert rows(continued.c, sql) == rows(continued.a, sql) == [(continued.nodes["p0"], "p"), (continued.nodes["q0"], "q")]
-    assert batch.counts["summaries_moved"] == 7 and batch.counts["disagree"] == {
-        "messages": 0, "summaries": 2, "saved_results": 0}
+    assert batch.counts["summaries_moved"] == 7
+
+
+def test_every_row_left_out_is_counted(proof):
+    """No loss without a count: what is kept and what is left out, by reason, add up to the source."""
+    left = proof.counts["left_out"]
+    total = {"messages": "SELECT count(*) FROM messages", "summaries": "SELECT count(*) FROM summary_nodes",
+             "links": "SELECT count(*) FROM metadata WHERE key LIKE 'rotation_predecessor_session:%'"}
+    for kind, sql in total.items():
+        extra = len(table_rows(proof.view, "session_lineage")) if kind == "links" else 0
+        assert proof.counts[kind] + sum(left[kind].values()) == rows(proof.view, sql)[0][0] + extra, kind
+    relations = sum(len(table_rows(proof.view, table)) for table in asof.RELATIONS)
+    assert proof.counts["relations"] + left["relations"][asof.RELATED] == relations
+    assert proof.counts["payloads"] + sum(left["saved_results"].values()) == len(list(proof.b_payloads.glob("*.json")))
+    if proof.stop == "batch":  # the backdated summaries: over a later source, or after a later lower-numbered one
+        assert left["summaries"][asof.DISAGREE] == 3 and left["summaries"][asof.SOURCE] == 0
 
 
 def test_batch_stored_at_once_keeps_only_rows_before_the_turn(main):
@@ -214,13 +230,13 @@ def other_rule(name):
     """The rule of D2 taken out, one at a time."""
     kept = asof.candidates
     return {
-        "MESSAGES:place": "WHERE ? > 0 AND s.ingested_at <= ? ORDER BY s.store_id",
-        "MESSAGES:time": "WHERE s.store_id < ? AND ? > 0 ORDER BY s.store_id",
-        "MESSAGES:both": "WHERE ? > 0 AND ? > 0 ORDER BY s.store_id",
-        "node_kept:order": lambda node_id, first, latest, newest, leaf, turn, cut, t: latest < cut and newest < turn
-        and leaf <= t,
-        "node_kept:created": lambda node_id, first, latest, newest, leaf, turn, cut, t: newest < turn and leaf <= t,
-        "node_kept:sources": lambda node_id, first, latest, newest, leaf, turn, cut, t: node_id < first and latest < cut,
+        "MESSAGES:place": "WHERE ? > 0 AND s.store_id NOT IN temp.dropped ORDER BY s.store_id",
+        "MESSAGES:time": "WHERE s.store_id < ? ORDER BY s.store_id",
+        "MESSAGES:both": "WHERE ? > 0 ORDER BY s.store_id",
+        "node_kept:order": lambda top, first, latest, newest, leaf, turn, t: latest < t and newest < turn and leaf <= t,
+        "node_kept:created": lambda top, first, latest, newest, leaf, turn, t: newest < turn and leaf <= t,
+        # The order rule also reads a summary's sources, so both go out together here.
+        "node_kept:sources": lambda top, first, latest, newest, leaf, turn, t: latest < t,
         "candidates": lambda index, turn, cut: {p.name: [] for p in index.payloads.glob("*.json")} | kept(index, turn, cut),
         "file_kept": lambda written, cut: written is not None,
         "attached_when_stored": lambda written, namings: True,
@@ -260,7 +276,8 @@ def small_store(directory):
 
 
 def test_clock_set_back_after_t(tmp_path):
-    """Summaries written after a clock was set back, over an early message, are not before T."""
+    """A row after the turn dated more than STEP before T: text written after T can carry a time before T, so the
+    moment is left out with its own reason, and its cases with it (the single rollback)."""
     db, home = small_store(tmp_path / "s")
     with fixture.Clock() as clock, ExitStack() as stack:
         w = fixture.Writer(db, home, clock, stack)
@@ -269,16 +286,94 @@ def test_clock_set_back_after_t(tmp_path):
         clock.tick(-10)
         late = w.say("a", "a", "assistant", "zqaftercutmessage")
         leaf = w.summarize("a", [early], "zqaftercutsummary")
-        parent = w.summarize("a", [leaf], "zqaftercutparent", depth=1, kind="nodes")
-        w.summarize("a", [parent], "zqaftercutgrandparent", depth=2, kind="nodes")
-        w.summarize("a", [late], "zqaftercutbadleaf")
+        w.summarize("a", [leaf, late], "zqaftercutparent", depth=1, kind="nodes")
+    with pytest.raises(asof.LeftOut, match=asof.CLOCK):
+        asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "c")
+    assert not (tmp_path / "c").exists()
+    record = run.asof(db, home / asof.PAYLOADS, write_cases(tmp_path / "cases.jsonl", [{"turn": turn}]), tmp_path / "out")
+    assert [entry.get("reason") for entry in record["cases"]] == [asof.CLOCK] and not record["moments"]
+
+
+@pytest.mark.parametrize("back", [6, 2])  # outside and inside STEP
+def test_two_rollbacks(tmp_path, back):
+    """A summary over a row after the turn, dated before T, is known to be later: no summary with a higher number
+    counts as before T, even one over early rows and dated before T."""
+    db, home = small_store(tmp_path / "s")
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        early = w.say("a", "a", "user", "early fact")
+        clock.tick(20)
+        turn = w.say("a", "a", "user", "cut")
+        clock.tick(-back - 1)
+        late = w.say("b", "b", "assistant", "late fact")
+        clock.tick(-2)
+        w.summarize("b", [late], "zqknownlate")
+        w.summarize("a", [early], "zqafterwitness")
+        clock.tick(20)
+        w.say("b", "b", "assistant", "clock recovered")
+    if back > asof.STEP:
+        with pytest.raises(asof.LeftOut, match=asof.CLOCK):
+            asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "c")
+        return
     counts = asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "c")
-    words = ["zqaftercutmessage", "zqaftercutsummary", "zqaftercutparent", "zqaftercutgrandparent", "zqaftercutbadleaf"]
-    assert rows(tmp_path / "c" / asof.STORE, "SELECT store_id FROM messages") == [(early,)]
-    assert counts["summaries"] == 0 and counts["disagree"]["messages"] == 1
-    assert json.loads((tmp_path / "c" / asof.MOMENT).read_text())["cut"] < rows(db, "SELECT ingested_at FROM messages "
-                                                                             "WHERE store_id = ?", (turn,))[0][0]
-    assert check.verify(tmp_path / "c", words) == []
+    assert counts["summaries"] == 0 and counts["left_out"]["summaries"][asof.DISAGREE] == 2
+    assert check.verify(tmp_path / "c", ["zqknownlate", "zqafterwitness"]) == []
+
+
+IMPORT = ("CREATE TABLE lcm_imported_messages (import_id TEXT NOT NULL, source_message_id INTEGER NOT NULL, "
+          "source_message_key TEXT, source_conversation_id INTEGER NOT NULL, source_session TEXT NOT NULL, "
+          "target_store_id INTEGER NOT NULL, imported_at REAL NOT NULL, PRIMARY KEY (import_id, source_message_id))")
+IMPORT_NODES = ("CREATE TABLE lcm_imported_summaries (import_id TEXT NOT NULL, source_summary_id TEXT NOT NULL, "
+                "source_conversation_id INTEGER NOT NULL, source_session TEXT NOT NULL, target_node_id INTEGER NOT NULL, "
+                "imported_at REAL NOT NULL, PRIMARY KEY (import_id, source_summary_id))")
+
+
+def appended(main, directory, count, age, *, imported):
+    """The shape the import script writes: old messages added after every row, each with its old date as its store
+    time, and, for an import, its record with the time of the import."""
+    db = altered_copy(main.b, directory, IMPORT)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(IMPORT_NODES)
+        now = conn.execute("SELECT max(ingested_at) FROM messages").fetchone()[0] + 100
+        ids = []
+        for i in range(count):
+            ids.append(conn.execute(
+                "INSERT INTO messages (session_id, source, conversation_id, role, content, timestamp, ingested_at) "
+                "VALUES ('old', 'openclaw-lcm:old', 'old', 'user', ?, ?, ?)",
+                (f"imported line {i}", main.t_time - age, main.t_time - age)).lastrowid)
+            if imported:
+                conn.execute("INSERT INTO lcm_imported_messages VALUES ('run', ?, ?, 1, 'old', ?, ?)",
+                             (i, str(i), ids[-1], now))
+        if imported:  # and an imported summary of them, with its old date
+            node = conn.execute(
+                "INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, "
+                "source_type, created_at, earliest_at, latest_at, expand_hint) VALUES ('old', 0, 'imported summary', "
+                "2, 2, ?, 'messages', ?, ?, ?, '')", (json.dumps(ids), main.t_time - age, main.t_time - age,
+                                                      main.t_time - age)).lastrowid
+            conn.execute("INSERT INTO lcm_imported_summaries VALUES ('run', 'n1', 1, 'old', ?, ?)", (node, now))
+        turn = conn.execute("INSERT INTO messages (session_id, conversation_id, role, content, timestamp, ingested_at) "
+                            "VALUES ('old', 'old', 'user', 'after the import', ?, ?)", (now + 1, now + 1)).lastrowid
+    return db, turn
+
+
+@pytest.mark.parametrize("count, age", [(1, 3600), (3, 365 * 86400)])
+def test_imported_rows_are_judged_by_the_time_of_their_import(main, tmp_path, count, age):
+    db, after = appended(main, tmp_path / "imported", count, age, imported=True)
+    left = asof.build(db, main.b_payloads, main.turn, tmp_path / "c")["left_out"]["summaries"]
+    assert left == {**main.counts["left_out"]["summaries"],
+                    asof.AFTER: main.counts["left_out"]["summaries"][asof.AFTER] + 1}  # the imported summary
+    built = tmp_path / "c" / asof.STORE
+    for sql in ("SELECT * FROM summary_nodes ORDER BY node_id", "SELECT * FROM messages ORDER BY store_id",
+                "SELECT * FROM session_lineage ORDER BY 1, 2", "SELECT * FROM metadata WHERE key LIKE 'rotation%'"):
+        assert rows(built, sql) == rows(main.c, sql), sql
+    assert snapshot(tmp_path / "c" / asof.HOME) == snapshot(main.c_home)
+    counts = asof.build(db, main.b_payloads, after, tmp_path / "after")  # a moment after the import keeps them
+    assert rows(tmp_path / "after" / asof.STORE, "SELECT count(*) FROM messages WHERE session_id = 'old'") == [(count,)]
+    assert rows(tmp_path / "after" / asof.STORE, "SELECT count(*) FROM summary_nodes WHERE session_id = 'old'") == [(1,)]
+    assert counts["left_out"]["messages"][asof.DISAGREE] == 0 and check.verify(tmp_path / "after") == []
+    db, _ = appended(main, tmp_path / "plain", count, age, imported=False)
+    with pytest.raises(asof.LeftOut, match=asof.CLOCK):  # the same rows, not imported: a clock set back
+        asof.build(db, main.b_payloads, main.turn, tmp_path / "plain-c")
 
 
 def lower_slot(directory):
@@ -291,9 +386,13 @@ def lower_slot(directory):
         with w.store.connection:
             w.store.connection.execute("UPDATE sqlite_sequence SET seq = 4 WHERE name = 'messages'")
         turn = w.say("a", "a", "user", "cut")
+        t_time = clock.now
         late = w.say("a", "a", "assistant", "zqlowslotx")
         with w.store.connection:
             w.store.connection.execute("UPDATE messages SET store_id = 2 WHERE store_id = ?", (late,))
+        # Dated before T: one over the later row, then one over the early row (known later by its source's time).
+        w.summarize("a", [2], "zqlowslotsum", created_at=t_time - 0.5)
+        w.summarize("a", [early], "zqlowslotafter", created_at=t_time - 0.4)
     return db, home, early, turn
 
 
@@ -303,9 +402,10 @@ def test_later_row_in_a_lower_slot(tmp_path, monkeypatch):
                                                    {"turn": turn, "kind": "old fact", "holds": early}])
     record = run.asof(db, home / asof.PAYLOADS, cases, tmp_path / "out")
     assert [entry.get("reason") for entry in record["cases"]] == ["the answer's place and time disagree", None]
-    assert record["moments"][0]["rows_left_out"][asof.DISAGREE]["messages"] == 1
+    left = record["moments"][0]["left_out"]
+    assert left["messages"][asof.DISAGREE] == 1 and left["summaries"][asof.DISAGREE] == 2
     folder = run.folder(tmp_path / "out", turn)
-    assert check.verify(folder, ["zqlowslotx"]) == []
+    assert check.verify(folder, ["zqlowslotx", "zqlowslotsum", "zqlowslotafter"]) == []
     monkeypatch.setattr(asof, "MESSAGES", other_rule("MESSAGES:time"))
     asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "c")
     problems = check.verify(tmp_path / "c", ["zqlowslotx"])
@@ -345,7 +445,7 @@ def test_saved_result_written_after_t_is_missing(tmp_path, monkeypatch):
         asof.build(db, payloads, turn, tmp_path / "c1")
     db, payloads, turn, _ = gc_store(tmp_path / "other", "other")
     counts = asof.build(db, payloads, turn, tmp_path / "c2")
-    assert (counts["payloads"], counts["payloads_missing"]) == (0, 1)
+    assert (counts["payloads"], counts["left_out"]["saved_results"][asof.MISSING]) == (0, 1)
     assert check.verify(tmp_path / "c2", [GC_WORD]) == []
     monkeypatch.setattr(asof, "file_kept", other_rule("file_kept"))
     assert asof.build(db, payloads, turn, tmp_path / "c3")["payloads"] == 0  # a collected file is never attached
@@ -362,7 +462,7 @@ def test_file_attached_to_an_early_row_by_a_later_update(tmp_path, monkeypatch, 
         asof.build(db, payloads, turn, tmp_path / "c1")
     db, payloads, turn, _ = gc_store(tmp_path / "other", "other", set_back=set_back)
     counts = asof.build(db, payloads, turn, tmp_path / "c2")
-    assert counts["payloads_missing"] == 1 and counts["disagree"]["saved_results"] == 1
+    assert counts["left_out"]["saved_results"] == {asof.DISAGREE: 1, asof.MISSING: 0, asof.UNNAMED: 0}
     assert check.verify(tmp_path / "c2", [GC_WORD]) == []
     monkeypatch.setattr(asof, "attached_when_stored", other_rule("attached_when_stored"))
     asof.build(db, payloads, turn, tmp_path / "c3")
@@ -472,7 +572,7 @@ def test_every_reason(main, tmp_path):
     db, payloads, turn, _ = gc_store(tmp_path / "gc", "case")
     record = run.asof(db, payloads, write_cases(tmp_path / "gc" / "cases.jsonl", [{"turn": turn}]), tmp_path / "gc" / "out")
     assert [entry.get("reason") for entry in record["cases"]] == ["saved result missing"]
-    assert len(asof.REASONS) == 8  # the other two: test_later_row_in_a_lower_slot and the missing-result tests
+    assert len(asof.REASONS) == 9  # the others: the lower-slot, missing-result and clock tests
 
 
 def test_newer_schema_refused(main, tmp_path):
@@ -523,6 +623,22 @@ def test_verify_checks_a_stored_artifact_itself(main, tmp_path):
     named = artifact("named", "CREATE TABLE zqconsoleword AS SELECT 'zqconsoleword' AS zqconsoleword")
     problems = check.verify(named, ["zqconsoleword"])
     assert problems == ["marker 0 in a table", "marker 0 in the store's bytes"]
+
+
+def test_verify_refuses_an_artifact_that_does_not_match_its_record(main, tmp_path):
+    out = tmp_path / "out"
+    run.asof(main.b, main.b_payloads, write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}]), out)
+    folder = run.folder(out, main.turn)
+    call_all(folder / asof.STORE, folder / asof.HOME, main.t_time, CALLS["handover"])  # reading leaves it unchanged
+    assert run.verify(out)[1] is False
+    with closing(sqlite3.connect(folder / asof.STORE)) as conn, conn:  # a later message added
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, ingested_at) "
+                     "VALUES ('s2', 'user', 'zqaddedlater', ?, ?)", (main.t_time + 50, main.t_time + 50))
+    moment = json.loads((folder / asof.MOMENT).read_text())
+    (folder / asof.MOMENT).write_text(json.dumps({**moment, "turn": main.turn + 100, "t_time": main.t_time + 100}))
+    assert check.verify(folder) == []  # without the record, the changed moment hides the added row
+    report, failed = run.verify(out)
+    assert failed and "the artifact does not match its record" in report
 
 
 def test_rule_hash(tmp_path):

@@ -1,6 +1,7 @@
 """Check a built store again: nothing from T or later, word indexes match their rows, product read-only open,
 marker words. Every message is a fixed string; nothing taken from the store is ever printed."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -15,24 +16,24 @@ KEPT = "EXISTS (SELECT 1 FROM messages m WHERE m.store_id = {})"
 LATER = (
     ("a message from T or later", "SELECT 1 FROM messages WHERE store_id >= :turn OR ingested_at IS NULL "
      "OR ingested_at > :t"),
-    ("a summary created at T or later", "SELECT 1 FROM summary_nodes WHERE created_at IS NULL OR created_at >= :cut"),
+    ("a summary created at T or later", "SELECT 1 FROM summary_nodes WHERE created_at IS NULL OR created_at >= :t"),
     ("a summary whose source is not kept",
      "SELECT 1 FROM summary_nodes n, json_each(n.source_ids) j WHERE NOT EXISTS ("
      "SELECT 1 FROM messages m WHERE n.source_type = 'messages' AND m.store_id = j.value) AND NOT EXISTS ("
      "SELECT 1 FROM summary_nodes c WHERE n.source_type = 'nodes' AND c.node_id = j.value)"),
     ("a summary in a session with no message before T",
      f"SELECT 1 FROM summary_nodes n WHERE NOT {PRESENT.format('n.session_id')}"),
-    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at >= :cut"),
+    ("a link made at T or later", "SELECT 1 FROM session_lineage WHERE created_at >= :t"),
     ("a link to a session with no message before T", "SELECT 1 FROM session_lineage s WHERE NOT "
      f"{PRESENT.format('s.child_session_id')} OR NOT {PRESENT.format('s.parent_session_id')}"),
     ("a rotation link to a session with no message before T",
      "SELECT 1 FROM metadata k WHERE substr(k.key, 1, 29) = 'rotation_predecessor_session:' AND (NOT "
      f"{PRESENT.format('substr(k.key, 30)')} OR NOT {PRESENT.format(PARENT)})"),
-    ("a relation made at T or later", f"SELECT 1 FROM message_relations s WHERE s.created_at >= :cut OR NOT "
+    ("a relation made at T or later", f"SELECT 1 FROM message_relations s WHERE s.created_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')} OR (s.related_store_id IS NOT NULL AND NOT {KEPT.format('s.related_store_id')})"),
-    ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at >= :cut OR NOT "
+    ("a binding made at T or later", f"SELECT 1 FROM host_uid_bindings s WHERE s.created_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')}"),
-    ("a copy marker made at T or later", f"SELECT 1 FROM lcm_message_copy s WHERE s.marked_at >= :cut OR NOT "
+    ("a copy marker made at T or later", f"SELECT 1 FROM lcm_message_copy s WHERE s.marked_at >= :t OR NOT "
      f"{KEPT.format('s.store_id')} OR (s.copy_of IS NOT NULL AND NOT {KEPT.format('s.copy_of')})"),
 )
 
@@ -51,11 +52,33 @@ def indexes_match(db):
             conn.execute("ROLLBACK")
 
 
-def verify(folder, words=()):
-    """Return the problems found in one moment's folder (empty when it passes)."""
+def digest(path, size=1 << 20):
+    value = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while block := stream.read(size):
+            value.update(block)
+    return value.hexdigest()
+
+
+def fingerprint(folder):
+    """Hashes that bind a built moment to the public record: its store, its moment file, and its folder of saved
+    results (names, bytes and file times, which the product reads)."""
+    folder = Path(folder)
+    payloads = folder / HOME / PAYLOADS
+    files = hashlib.sha256()
+    for path in sorted(payloads.iterdir()) if payloads.is_dir() else ():
+        files.update(json.dumps([path.name, digest(path), path.stat().st_mtime_ns]).encode() + b"\n")
+    return {"store": digest(folder / STORE), "moment": digest(folder / MOMENT), "saved_results": files.hexdigest()}
+
+
+def verify(folder, words=(), expected=None):
+    """Return the problems found in one moment's folder (empty when it passes). With ``expected`` (the public
+    record's hashes), a folder that does not match is refused before anything else is read."""
     from hermes_lcm.readonly_store import open_readonly_connection
 
     folder = Path(folder)
+    if expected is not None and fingerprint(folder) != expected:
+        return ["the artifact does not match its record"]
     moment = json.loads((folder / MOMENT).read_text(encoding="utf-8"))
     db, payloads = folder / STORE, folder / HOME / PAYLOADS
     problems = []
@@ -68,8 +91,7 @@ def verify(folder, words=()):
     namings = {}
     with closing(open_readonly_connection(db)) as conn:
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        cut = moment.get("cut", moment["t_time"])  # summaries, files and links: T moved back by a later clock step
-        arguments = {"turn": moment["turn"], "t": moment["t_time"], "cut": cut, "session": moment["session"]}
+        arguments = {"turn": moment["turn"], "t": moment["t_time"], "session": moment["session"]}
         for problem, sql in LATER:
             table = sql.split(" FROM ", 1)[1].split()[0]
             if table in tables and conn.execute(sql, arguments).fetchone():
@@ -86,7 +108,7 @@ def verify(folder, words=()):
             written = json.loads(path.read_bytes()).get("created_at")
         except (OSError, ValueError, AttributeError):
             written = None
-        if type(written) not in (int, float) or written >= cut:
+        if type(written) not in (int, float) or written >= moment["t_time"]:
             problems.append("a saved result written at T or later")
         elif path.name in namings and not attached_when_stored(written, namings[path.name]):
             problems.append("a saved result attached after its row was stored")
