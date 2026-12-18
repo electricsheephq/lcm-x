@@ -276,10 +276,6 @@ def _make_command_handler(
                 context_conversation_id=conversation_id,
             )
 
-        is_stuck_window_apply = (
-            tuple(part.strip().lower() for part in (raw_args or "").strip().split() if part.strip())
-            == ("doctor", "repair", "stuck-window", "apply")
-        )
         try:
             if not callable(scope_home):
                 return _dispatch(active_engine, resolved)
@@ -312,7 +308,7 @@ def _make_command_handler(
                     active_engine, resolved = engine, False
 
                 run_stably = getattr(active_engine, "_run_stably", None)
-                if resolved and not is_stuck_window_apply and callable(run_stably):
+                if resolved and callable(run_stably):
                     mismatch_hit = [False]
 
                     def _validate_selected(selected, _scoped=scoped_now):
@@ -747,16 +743,6 @@ def _engine_took_slot(ctx, engine, hermes_home: str) -> bool:
 
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
-    unload_groups: list = []
-    try:
-        _register_plugin(ctx, unload_groups)
-    except BaseException:
-        for group in unload_groups:
-            group.detach()
-        raise
-
-
-def _register_plugin(ctx, _unload_groups: list):
     from . import engine_registry, leaf_prep
     from .config import LCMConfig
     from .engine import LCMEngine
@@ -812,7 +798,63 @@ def _register_plugin(ctx, _unload_groups: list):
     manager_registry = manager_engine_registry(ctx)
     bind_engine_manager_registry(engine, manager_registry)
     unload_group = EngineUnloadGroup()
-    _unload_groups.append(unload_group)
+    reg_state = {"published": False, "unload_registered": False}
+    try:
+        _finish_register_plugin(
+            ctx,
+            config=config,
+            hermes_home=hermes_home,
+            engine=engine,
+            manager_registry=manager_registry,
+            unload_group=unload_group,
+            reg_state=reg_state,
+            engine_registry=engine_registry,
+            leaf_prep=leaf_prep,
+            ActiveEngineUseStatus=ActiveEngineUseStatus,
+            EngineUnloadGroup=EngineUnloadGroup,
+            _normalize_home_path=_normalize_home_path,
+            resolve_active_lcm_engine=resolve_active_lcm_engine,
+            use_active_lcm_engine=use_active_lcm_engine,
+            use_cold_lcm_engine=use_cold_lcm_engine,
+            use_lcm_engine=use_lcm_engine,
+            TOOL_REGISTRY=TOOL_REGISTRY,
+            _identity=_identity,
+        )
+    except BaseException:
+        tracked = list(unload_group._engines) + list(unload_group._strong_engines)
+        has_open = any(
+            getattr(eng, "_storage_ready", False)
+            or getattr(eng, "_has_open_physical_connections", lambda: False)()
+            for eng in tracked
+        )
+        if reg_state["unload_registered"] or reg_state["published"] or has_open:
+            unload_group.unload()
+        else:
+            unload_group.detach()
+        raise
+
+
+def _finish_register_plugin(
+    ctx,
+    *,
+    config,
+    hermes_home: str,
+    engine,
+    manager_registry,
+    unload_group,
+    reg_state: dict,
+    engine_registry,
+    leaf_prep,
+    ActiveEngineUseStatus,
+    EngineUnloadGroup,
+    _normalize_home_path,
+    resolve_active_lcm_engine,
+    use_active_lcm_engine,
+    use_cold_lcm_engine,
+    use_lcm_engine,
+    TOOL_REGISTRY,
+    _identity,
+):
     unload_group.register_engine(engine)
     registered_home = _normalize_home_path(hermes_home)
 
@@ -844,6 +886,7 @@ def _register_plugin(ctx, _unload_groups: list):
 
     # Register as the context engine (replaces ContextCompressor)
     ctx.register_context_engine(engine)
+    reg_state["published"] = True
     active = _engine_took_slot(ctx, engine, hermes_home)
 
     # Register the plugin unload hook when the host supports it (#2230).
@@ -853,6 +896,7 @@ def _register_plugin(ctx, _unload_groups: list):
     if callable(register_unload):
         try:
             register_unload(unload_group.unload)
+            reg_state["unload_registered"] = True
         except Exception as exc:
             logger.warning(
                 "LCM could not register plugin unload callback; keeping legacy registration: %s",

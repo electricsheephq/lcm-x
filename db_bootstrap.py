@@ -24,7 +24,7 @@ import weakref
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 from urllib.parse import unquote
 
 try:
@@ -466,21 +466,30 @@ def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     return conn
 
 
-_REQUIRE_EXISTING_DB: ContextVar[bool] = ContextVar("lcm_require_existing_db", default=False)
-_SUPPRESS_BACKGROUND_DB_WORKERS: ContextVar[bool] = ContextVar(
+_REQUIRE_EXISTING_DB: ContextVar[bool | Callable[[], bool]] = ContextVar(
+    "lcm_require_existing_db", default=False,
+)
+_SUPPRESS_BACKGROUND_DB_WORKERS: ContextVar[bool | Callable[[], bool]] = ContextVar(
     "lcm_suppress_background_db_workers", default=False,
 )
 
 
 def require_existing_db() -> bool:
     """True inside a bounded existing-only first-open scope (e.g., unloaded lazy clone)."""
-    return bool(_REQUIRE_EXISTING_DB.get())
+    val = _REQUIRE_EXISTING_DB.get()
+    return bool(val()) if callable(val) else bool(val)
+
+
+def background_db_workers_suppressed() -> bool:
+    """True inside a bounded scope that must not spawn detached FTS/stem daemon threads."""
+    val = _SUPPRESS_BACKGROUND_DB_WORKERS.get()
+    return bool(val()) if callable(val) else bool(val)
 
 
 @contextmanager
-def existing_db_only():
+def existing_db_only(predicate: Callable[[], bool] | None = None):
     """Force SQLite opens in this context to fail atomically if the target file is absent."""
-    token = _REQUIRE_EXISTING_DB.set(True)
+    token = _REQUIRE_EXISTING_DB.set(predicate if callable(predicate) else True)
     try:
         yield
     finally:
@@ -488,9 +497,9 @@ def existing_db_only():
 
 
 @contextmanager
-def suppress_background_db_workers():
+def suppress_background_db_workers(predicate: Callable[[], bool] | None = None):
     """Skip spawning detached FTS integrity/stem daemon threads during unloaded ephemeral opens."""
-    token = _SUPPRESS_BACKGROUND_DB_WORKERS.set(True)
+    token = _SUPPRESS_BACKGROUND_DB_WORKERS.set(predicate if callable(predicate) else True)
     try:
         yield
     finally:
@@ -3536,7 +3545,7 @@ def _dispatch_background_integrity_scan(
     Returns ``False`` to fall back to the synchronous check (e.g. an in-memory or
     anonymous DB that cannot be reopened from another thread).
     """
-    if _SUPPRESS_BACKGROUND_DB_WORKERS.get():
+    if background_db_workers_suppressed():
         return True
     db_path = _database_path_for_connection(conn)
     if not db_path or db_path == ":memory:":
@@ -3901,7 +3910,7 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
 
 
 def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
-    if _SUPPRESS_BACKGROUND_DB_WORKERS.get():
+    if background_db_workers_suppressed():
         return
     db_path = _database_path_for_connection(conn)
     if not db_path or db_path == ":memory:":

@@ -15,6 +15,7 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 import uuid
@@ -6481,11 +6482,21 @@ def handle_lcm_command(
             return Decision.OWNERSHIP_UNPROVEN.value
     if tuple(part.lower() for part in tokens) == ("doctor", "repair", "stuck-window", "apply"):
         binding = engine._compaction_refusal_binding()
+
+        def _validate_stuck(active):
+            return (
+                active._compaction_refusal_binding() == binding
+                and (not context_session_id or context_session_id == active._session_id)
+                and (not context_conversation_id or context_conversation_id == active._conversation_id)
+            )
+
+        if getattr(engine, "_stable_use_owner_thread", None) == threading.get_ident():
+            if not _validate_stuck(engine):
+                return Decision.OWNERSHIP_UNPROVEN.value
+            return route(tokens[0], tokens[1:], engine, globals())
         result = engine._run_stably(
             lambda active: route(tokens[0], tokens[1:], active, globals()),
-            validate=lambda active: (active._compaction_refusal_binding() == binding
-                                     and (not context_session_id or context_session_id == active._session_id)
-                                     and (not context_conversation_id or context_conversation_id == active._conversation_id)),
+            validate=_validate_stuck,
         )
         return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
     lease_method = getattr(type(engine), "_storage_lease", None)
@@ -6500,5 +6511,7 @@ def handle_lcm_command(
             if not tokens:
                 return _status_text(engine)
             return route(tokens[0], tokens[1:], engine, globals())
-    except StoreOwnerRefused as exc:
-        return str(exc)
+    except Exception as exc:
+        if isinstance(exc, StoreOwnerRefused) or type(exc).__name__ == "StoreOwnerRefused":
+            return str(exc)
+        raise

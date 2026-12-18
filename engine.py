@@ -1224,6 +1224,7 @@ class LCMEngine(
         self._unloaded_from_plugin = False
         self._db_existed_before_unload = False
         self._db_seen_existing = False
+        self._pinned_unload_db_path: Path | None = None
         self._unload_group = None
         self._manager_registry = None
 
@@ -2018,9 +2019,11 @@ class LCMEngine(
                 self._storage_lock.release()
         elif not self._storage_ready and str(self._db_path) != ":memory:":
             try:
-                if self._db_seen_existing or self._db_path.is_file():
+                pinned = self._db_path.resolve()
+                self._pinned_unload_db_path = pinned
+                if self._db_seen_existing or pinned.is_file():
                     self._db_existed_before_unload = True
-            except OSError:
+            except (OSError, RuntimeError, ValueError):
                 pass
         for tail in list(self._pending_session_tails):
             tail_store = tail.get("store")
@@ -2036,7 +2039,7 @@ class LCMEngine(
                 self._unloading_embedding_owners = unloading
             if emb_owner is not None and not any(o is emb_owner for o in unloading):
                 unloading.append(emb_owner)
-        retire_local_model_prepare(emb_owner)
+        retire_local_model_prepare(emb_owner, deadline=deadline)
         return opened_paths
 
     def _unload_release_connections(self, *, deadline: float) -> bool:
@@ -2108,13 +2111,23 @@ class LCMEngine(
                 return
             if self._stable_use_closed:
                 raise RuntimeError("LCM engine is closed")
-            unloaded_or_closing = self._is_unloaded_or_closing()
-            require_existing = bool(
-                self._unloaded_from_plugin
-                and (self._db_existed_before_unload or self._db_seen_existing)
-                and str(self._db_path) != ":memory:"
-            )
-            if require_existing and not self._db_path.is_file():
+            if str(self._db_path) != ":memory:":
+                if self._pinned_unload_db_path is not None:
+                    self._db_path = self._pinned_unload_db_path
+                elif not self._db_path.is_absolute():
+                    try:
+                        self._db_path = self._db_path.resolve()
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+
+            def _require_existing_now() -> bool:
+                return bool(
+                    self._unloaded_from_plugin
+                    and (self._db_existed_before_unload or self._db_seen_existing)
+                    and str(self._db_path) != ":memory:"
+                )
+
+            if _require_existing_now() and not self._db_path.is_file():
                 raise _UnloadedDatabaseMissingError(f"unable to open database file: {self._db_path}")
             if not self._db_seen_existing and str(self._db_path) != ":memory:":
                 try:
@@ -2130,8 +2143,16 @@ class LCMEngine(
                 owner.raise_refusal()
             self._storage_binding = True
             try:
-                bind_ctx = existing_db_only() if require_existing else contextlib.nullcontext()
-                bg_ctx = suppress_background_db_workers() if unloaded_or_closing else contextlib.nullcontext()
+                bind_ctx = (
+                    existing_db_only()
+                    if _require_existing_now()
+                    else existing_db_only(_require_existing_now)
+                )
+                bg_ctx = (
+                    suppress_background_db_workers()
+                    if self._is_unloaded_or_closing()
+                    else suppress_background_db_workers(self._is_unloaded_or_closing)
+                )
                 with bind_ctx, bg_ctx:
                     self._bind_storage(self._db_path, self._hermes_home)
                 self._storage_ready = True
@@ -2141,7 +2162,7 @@ class LCMEngine(
                 self._warn_storage_refusal(self._storage_owner)
                 raise
             except sqlite3.OperationalError as exc:
-                if require_existing and not self._db_path.is_file():
+                if _require_existing_now() and not self._db_path.is_file():
                     raise _UnloadedDatabaseMissingError(str(exc)) from exc
                 if not self._storage_open_warning_logged:
                     self._storage_open_warning_logged = True
@@ -2288,6 +2309,7 @@ class LCMEngine(
             self._detach_storage()
             self._hermes_home, self._db_path = home, db_path
             self._db_seen_existing = False
+            self._pinned_unload_db_path = None
             self._storage_ready = False
             self._storage_owner = owner
             self._warn_storage_refusal(owner)
@@ -2418,6 +2440,7 @@ class LCMEngine(
             self._hermes_home = hermes_home
             self._db_path = db_path
             self._db_seen_existing = False
+            self._pinned_unload_db_path = None
             self._reset_profile_runtime_state()
             return True
         if self._config.database_path:
@@ -2446,6 +2469,7 @@ class LCMEngine(
         self._hermes_home = hermes_home
         self._db_path = db_path
         self._db_seen_existing = False
+        self._pinned_unload_db_path = None
         self._storage_ready = False
         self._ensure_storage()
         logger.info("LCM rebound storage for Hermes home %s", hermes_home)

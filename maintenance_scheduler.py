@@ -435,7 +435,10 @@ class _RollupMaintenanceScheduler:
             key = None
             job = None
         if self is _EMBEDDING_MAINTENANCE_SCHEDULER:
-            from .engine_registry import has_completed_unload_and_no_live_groups
+            try:
+                from .engine_registry import has_completed_unload_and_no_live_groups
+            except ImportError:
+                return
 
             if not _PENDING_TAIL_ENGINES and has_completed_unload_and_no_live_groups():
                 _unregister_exit_hooks_if_idle()
