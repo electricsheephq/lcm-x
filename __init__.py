@@ -822,12 +822,14 @@ def register(ctx):
         )
     except BaseException:
         tracked = list(unload_group._engines) + list(unload_group._strong_engines)
-        has_open = any(
-            getattr(eng, "_storage_ready", False)
+        has_clones_or_open = len(tracked) > 1 or any(
+            getattr(eng, "_active_storage_leases", 0) > 0
+            or getattr(eng, "_storage_binding", False)
+            or getattr(eng, "_storage_ready", False)
             or getattr(eng, "_has_open_physical_connections", lambda: False)()
             for eng in tracked
         )
-        if reg_state["unload_registered"] or reg_state["published"] or has_open:
+        if reg_state["unload_registered"] or reg_state["published"] or has_clones_or_open:
             unload_group.unload()
         else:
             unload_group.detach()
@@ -902,9 +904,6 @@ def _finish_register_plugin(
                 "LCM could not register plugin unload callback; keeping legacy registration: %s",
                 exc,
             )
-            unload_group.detach()
-    else:
-        unload_group.detach()
 
     # Ship the same recall contract through both Hermes plugin skill
     # registration (explicit qualified loads) and the installer's ordinary
@@ -1412,3 +1411,5 @@ def _finish_register_plugin(
         # abandonment after this check, before register() returns, cannot be
         # seen from inside the plugin.
         active = _engine_took_slot(ctx, engine, hermes_home)
+    if not reg_state["unload_registered"]:
+        unload_group.detach()

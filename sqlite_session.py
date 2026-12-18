@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import logging
 
-from .db_bootstrap import writer_connection
+from .db_bootstrap import existing_sqlite_target, require_existing_db, writer_connection
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,12 @@ def open_connection(policy: ConnectionPolicy) -> sqlite3.Connection:
     """Run exactly the supplied recipe, preserving caller-owned error cleanup."""
     kwargs = dict(policy.connect_kwargs)
     read_only = kwargs.get("uri") and "mode=ro" in policy.database
-    conn = (sqlite3.connect if read_only else writer_connection)(policy.database, **kwargs)
+    database = policy.database
+    if not read_only and not kwargs.get("uri") and database != ":memory:" and require_existing_db():
+        database, use_uri = existing_sqlite_target(database)
+        if use_uri:
+            kwargs["uri"] = True
+    conn = (sqlite3.connect if read_only else writer_connection)(database, **kwargs)
     tracked = _OPENED_CONNS_ON_ERROR.get()
     if tracked is not None:
         tracked.append(conn)

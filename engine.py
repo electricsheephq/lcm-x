@@ -4590,8 +4590,19 @@ class LCMEngine(
 
             bound_enqueue = profile_bound(enqueue)
             with self._embedding_maintenance_lock:
-                if not self._embedding_maintenance_retired and owner is self._embedding_maintenance_owner:
-                    start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
+                should_prepare = (
+                    not self._embedding_maintenance_retired
+                    and owner is self._embedding_maintenance_owner
+                )
+            if should_prepare:
+                start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
+                with self._embedding_maintenance_lock:
+                    still_live = (
+                        not self._embedding_maintenance_retired
+                        and owner is self._embedding_maintenance_owner
+                    )
+                if not still_live:
+                    retire_local_model_prepare(owner)
             bound_enqueue()
         except Exception:
             logger.warning(
@@ -15694,10 +15705,25 @@ class LCMEngine(
                 if id(engine) not in seen_ids:
                     siblings.append(engine)
                     seen_ids.add(id(engine))
+        self_db_key = (
+            ":memory:"
+            if str(self._db_path) == ":memory:"
+            else _normalize_home_path(self._db_path)
+        )
         for engine in siblings:
             if engine is self or time.monotonic() >= deadline:
                 continue
-            if not any(t["store"].db_path == self._db_path for t in engine._pending_session_tails):
+            if not any(
+                (
+                    ":memory:"
+                    if str(t["store"].db_path) == ":memory:"
+                    else _normalize_home_path(
+                        getattr(t["store"], "db_identity", None) or t["store"].db_path
+                    )
+                )
+                == self_db_key
+                for t in engine._pending_session_tails
+            ):
                 continue
             # Never wait for a sibling lifecycle (or invert its lock ordering).
             if engine._stable_use_lock.acquire(blocking=False):

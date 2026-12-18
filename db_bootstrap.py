@@ -3553,6 +3553,8 @@ def _dispatch_background_integrity_scan(
     current = time.time() if now is None else now
     key = (db_path, spec.table_name)
     with _integrity_scan_lock:
+        if background_db_workers_suppressed():
+            return True
         existing = _integrity_scan_threads.get(key)
         if existing is not None and existing.is_alive():
             return True
@@ -3590,6 +3592,8 @@ def _dispatch_background_integrity_scan(
         except sqlite3.DatabaseError:
             return True
 
+        if background_db_workers_suppressed():
+            return True
         thread = threading.Thread(
             target=_run_background_integrity_scan,
             args=(db_path, spec, current),
@@ -3916,6 +3920,8 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
     if not db_path or db_path == ":memory:":
         return
     with _stem_lock:
+        if background_db_workers_suppressed():
+            return
         if db_path in _stem_threads and _stem_threads[db_path].is_alive():
             return
         stamp = str(time.time())
@@ -3929,6 +3935,8 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
                 claim.commit()
         except sqlite3.Error:
             logger.warning("Stem backfill claim locked; skipped for this open")
+            return
+        if background_db_workers_suppressed():
             return
         thread = threading.Thread(target=_run_stem_backfill, args=(db_path, spec, stamp), daemon=True)
         _stem_threads[db_path] = thread
@@ -3957,18 +3965,29 @@ def join_background_db_workers_for_paths(db_paths: Iterable[str | Path], timeout
         return True
     deadline = time.monotonic() + max(0.0, float(timeout))
     threads: list[threading.Thread] = []
-    with _integrity_scan_lock:
-        for (scan_path, _table), thread in _integrity_scan_threads.items():
-            if scan_path in targets and thread.is_alive():
-                threads.append(thread)
-    with _stem_lock:
-        for stem_path, thread in _stem_threads.items():
-            if stem_path in targets and thread.is_alive():
-                threads.append(thread)
+    all_checked = True
+    if _integrity_scan_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        try:
+            for (scan_path, _table), thread in _integrity_scan_threads.items():
+                if scan_path in targets and thread.is_alive():
+                    threads.append(thread)
+        finally:
+            _integrity_scan_lock.release()
+    else:
+        all_checked = False
+    if _stem_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        try:
+            for stem_path, thread in _stem_threads.items():
+                if stem_path in targets and thread.is_alive():
+                    threads.append(thread)
+        finally:
+            _stem_lock.release()
+    else:
+        all_checked = False
     for thread in threads:
         remaining = max(0.0, deadline - time.monotonic())
         thread.join(remaining)
-    return all(not thread.is_alive() for thread in threads)
+    return all_checked and all(not thread.is_alive() for thread in threads)
 
 
 def stem_index_status(conn: sqlite3.Connection | None) -> str:

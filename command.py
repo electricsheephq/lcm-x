@@ -6480,6 +6480,13 @@ def handle_lcm_command(
                 or (context_session_id and context_session_id != engine._session_id)
                 or (context_conversation_id and context_conversation_id != engine._conversation_id)):
             return Decision.OWNERSHIP_UNPROVEN.value
+    def _is_store_owner_refused(exc: BaseException) -> bool:
+        return (
+            isinstance(exc, StoreOwnerRefused)
+            or bool(getattr(exc, "_lcm_store_owner_refused", False))
+            or any(cls.__name__ == "StoreOwnerRefused" for cls in type(exc).__mro__)
+        )
+
     if tuple(part.lower() for part in tokens) == ("doctor", "repair", "stuck-window", "apply"):
         binding = engine._compaction_refusal_binding()
 
@@ -6490,15 +6497,20 @@ def handle_lcm_command(
                 and (not context_conversation_id or context_conversation_id == active._conversation_id)
             )
 
-        if getattr(engine, "_stable_use_owner_thread", None) == threading.get_ident():
-            if not _validate_stuck(engine):
-                return Decision.OWNERSHIP_UNPROVEN.value
-            return route(tokens[0], tokens[1:], engine, globals())
-        result = engine._run_stably(
-            lambda active: route(tokens[0], tokens[1:], active, globals()),
-            validate=_validate_stuck,
-        )
-        return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+        try:
+            if getattr(engine, "_stable_use_owner_thread", None) == threading.get_ident():
+                if not _validate_stuck(engine):
+                    return Decision.OWNERSHIP_UNPROVEN.value
+                return route(tokens[0], tokens[1:], engine, globals())
+            result = engine._run_stably(
+                lambda active: route(tokens[0], tokens[1:], active, globals()),
+                validate=_validate_stuck,
+            )
+            return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+        except Exception as exc:
+            if _is_store_owner_refused(exc):
+                return str(exc)
+            raise
     lease_method = getattr(type(engine), "_storage_lease", None)
     lease = lease_method(engine) if callable(lease_method) else nullcontext()
     try:
@@ -6512,6 +6524,6 @@ def handle_lcm_command(
                 return _status_text(engine)
             return route(tokens[0], tokens[1:], engine, globals())
     except Exception as exc:
-        if isinstance(exc, StoreOwnerRefused) or type(exc).__name__ == "StoreOwnerRefused":
+        if _is_store_owner_refused(exc):
             return str(exc)
         raise
