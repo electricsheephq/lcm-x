@@ -1169,7 +1169,7 @@ def test_interrupted_reader_cancels_and_waits(monkeypatch, path):
                 reader.ask_session(Waiting(), None, {"definitions": []}, seconds=1, grace=0.2)
             else:
                 reader._bounded(Waiting(), None, [], [], 1, 0.2)
-        assert done.is_set() and settled.is_set() and len(joins) == 2
+        assert done.is_set() and settled.is_set() and len(joins) == 1
     finally:
         done.set()
 
@@ -1385,61 +1385,102 @@ def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, st
                                     else "an answer for a call appears twice in the stream")
 
 
-@pytest.mark.parametrize("path", ["session", "step"])
-def test_interrupt_waits_for_an_unresponsive_child_group(tmp_path, places, monkeypatch, path):
+@pytest.mark.parametrize("path", ["session", "step", "judge"])
+@pytest.mark.parametrize("again", [False, True])
+def test_interrupt_waits_for_an_unresponsive_child_group(tmp_path, places, monkeypatch, path, again):
     import signal
     import threading
 
     ready = tmp_path / "ready"
     code = ("import os, signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            f"open({str(ready)!r}, 'w').write(str(os.getpid())); time.sleep(30)")
-    children, joins = [], []
-    real_start, real_join = claude_route.Child.start, threading.Thread.join
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
+            "server = os.fork(); "
+            f"open({str(ready)!r}, 'w').write(str(server)) if server else None; time.sleep(30)")
+    children, sent, errors = [], [], []
+    waiting, finished, settled = threading.Event(), threading.Event(), threading.Event()
+    real_start, real_join, real_wait = claude_route.Child.start, threading.Thread.join, claude_route.Child.wait
 
     def started(child, *args):
         children.append(child)
         return real_start(child, *args)
 
-    def interrupted(thread, timeout=None):
-        if threading.current_thread() is threading.main_thread() and not joins:
-            joins.append(thread)
-            deadline = time.monotonic() + 5
-            while not ready.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert ready.exists(), "stand-in child did not become ready"
-            raise KeyboardInterrupt
+    def joined(thread, timeout=None):
+        if threading.current_thread() is threading.main_thread():
+            waiting.set()
         return real_join(thread, timeout)
+
+    def waited(child, deadline):
+        if threading.current_thread() is threading.main_thread():
+            waiting.set()
+        return real_wait(child, deadline)
+
+    def interrupt():
+        try:
+            deadline = time.monotonic() + 5
+            while not (waiting.is_set() and ready.exists()) and time.monotonic() < deadline:
+                if finished.wait(0.01):
+                    return
+            assert waiting.is_set() and ready.exists(), "stand-in child did not become ready"
+            assert int(ready.read_text()) > 0  # its tool-server stand-in belongs to the same group
+            if finished.wait(0.05):
+                return
+            sent.append(signal.SIGINT)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            if again:
+                while not children[0].stopping.is_set() and time.monotonic() < deadline:
+                    if finished.wait(0.01):
+                        return
+                assert children[0].stopping.is_set()
+                if not finished.wait(0.05):
+                    sent.append(signal.SIGINT)
+                    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        except Exception as error:
+            errors.append(error)
 
     class Waiting(claude_route.ClaudeReader):
         def session(self, *args):
-            self.run_child(["-c", code], "", 30, lambda *a: None)
-            return reader.SessionResult("reply", "late")
+            try:
+                self.run_child(["-c", code], "", 30, lambda *a: None)
+                return reader.SessionResult("reply", "late")
+            finally:
+                settled.set()
 
         step = session
 
-    route = Waiting(claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp))
+    account = claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp)
+    route = claude_route.ClaudeJudge(account) if path == "judge" else Waiting(account)
+    if path == "judge":
+        monkeypatch.setattr(route, "flags", lambda schema: ["-c", code])
     monkeypatch.setattr(claude_route.Child, "start", started)
-    monkeypatch.setattr(threading.Thread, "join", interrupted)
+    monkeypatch.setattr(claude_route.Child, "wait", waited)
+    monkeypatch.setattr(threading.Thread, "join", joined)
     monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    sender = threading.Thread(target=interrupt)
+    sender.start()
     try:
         with pytest.raises(KeyboardInterrupt):
             if path == "session":
                 reader.ask_session(route, None, {"definitions": []}, seconds=30, grace=0.01)
-            else:
+            elif path == "step":
                 reader._bounded(route, None, [], [], 30, 0.01)
+            else:
+                route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
+                            "marks": list(marks.MARKS)})
         with pytest.raises(ProcessLookupError):
             os.killpg(children[0].proc.pid, 0)
-        assert route.current is None and not joins[0].is_alive()
+        assert route.current is None and (path == "judge" or settled.is_set())
+        assert not errors and len(sent) == 1 + again
     finally:
+        finished.set()
+        real_join(sender, 6)
         for child in children:
             try:
                 os.killpg(child.proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            child.wait(time.monotonic() + 3)
-        for thread in joins:
-            real_join(thread, 3)
+            real_wait(child, time.monotonic() + 3)
+        if path != "judge":
+            assert settled.wait(3), "route worker did not finish cleanup"
 
 
 @pytest.mark.parametrize("first", [None, [], [1]])

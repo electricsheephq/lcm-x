@@ -391,24 +391,36 @@ def read(records, arguments):
                        **tools._slice_content_for_response(record["text"], max_tokens, offset)})
 
 
+def _cancel_and_wait(route, done):
+    """An interrupted join can mark a running thread stopped on Python 3.11; trust its completion event."""
+    while True:
+        try:
+            route.cancel()
+            done.wait()
+            return
+        except KeyboardInterrupt:
+            continue
+
+
 def _bounded(route, prompt, tools, exchange, seconds, grace):
     """One step within ``seconds``: (step, outcome, usage). On time out the route is cancelled and the step must end
     within ``grace``, before anything else runs at T; else ``Stuck``."""
-    box = {}
+    box, done = {}, threading.Event()
 
     def run():
         try:
             box["step"] = route.step(prompt, tools, exchange)
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+        finally:
+            done.set()
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
     try:
         worker.join(seconds)
     except KeyboardInterrupt:
-        route.cancel()
-        worker.join()  # cancellation must finish the child's whole stop sequence before the harness exits
+        _cancel_and_wait(route, done)
         raise
     if worker.is_alive():
         route.cancel()
@@ -469,13 +481,15 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
     cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
     before the clock starts: it is in no limit and in no reported time."""
     getattr(route, "pause", lambda: None)()
-    box, started = {}, time.monotonic()
+    box, started, done = {}, time.monotonic(), threading.Event()
 
     def run():
         try:
             box["result"] = route.session(prompt, spec["definitions"], spec, seconds)
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+        finally:
+            done.set()
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
@@ -483,8 +497,7 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None):
     try:
         worker.join(seconds + grace * 3)
     except KeyboardInterrupt:
-        route.cancel()
-        worker.join()  # cancellation must finish the child's whole stop sequence before the harness exits
+        _cancel_and_wait(route, done)
         raise
     timed_out = worker.is_alive()
     if timed_out:

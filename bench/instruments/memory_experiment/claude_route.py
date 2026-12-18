@@ -193,6 +193,7 @@ class Child:
         self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True)
         self.events, self.errors, self.stopping = [], [], threading.Event()
+        self.stopped = threading.Event()
         self.raw, self.stopper = [], None
         self.artifact_error = False
         self.bad_lines = self.bad_bytes = 0
@@ -253,6 +254,12 @@ class Child:
         self.stopper.start()
 
     def _stop(self):
+        try:
+            self._stop_group()
+        finally:
+            self.stopped.set()
+
+    def _stop_group(self):
         for sig, wait in ((signal.SIGINT, STOP_GRACE[0]), (signal.SIGTERM, STOP_GRACE[1]), (signal.SIGKILL, 5.0)):
             try:
                 self.proc.poll()  # reap the leader before testing the group's lifetime
@@ -285,7 +292,7 @@ class Child:
             ended = False
         self.proc.wait()
         if self.stopper is not None:
-            self.stopper.join(sum(STOP_GRACE) + 6)
+            self.stopped.wait(sum(STOP_GRACE) + 6)
         for thread in self.threads[:2]:
             thread.join(10)
         if any(thread.is_alive() for thread in self.threads[:2]):
@@ -547,8 +554,13 @@ class _Claude:
             return child, ended, kept, Path(cwd).name
         except BaseException:
             if current.get("child") is not None:
-                current["child"].stop()
-                current["child"].wait(time.monotonic() + sum(STOP_GRACE) + 6)
+                while True:
+                    try:
+                        current["child"].stop()
+                        current["child"].wait(time.monotonic() + sum(STOP_GRACE) + 6)
+                        break
+                    except KeyboardInterrupt:
+                        continue
             raise
         finally:
             self.current, self.account.ended_at = None, time.monotonic()
