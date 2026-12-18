@@ -1,4 +1,4 @@
-# The memory experiment, stage 1: the design's rule, copied unchanged from its version of 2026-12-18, 01:16 UTC
+# The memory experiment: the design's rule, copied unchanged (stage 1 from its version of 2026-12-18, 01:16 UTC; the sections "Stage 2" and "Reading" added for stage 2)
 
 ## What it can and cannot be
 **It is a reconstruction, not a replay.** A repair can overwrite a summary without changing its date, a rollup that was rebuilt has lost its older form, and the system prompt and the agent's files of that day are not in the store. So the harness compares set-ups on the same reconstructed moment. It does not say how Eva answered that day.
@@ -22,3 +22,28 @@
 - **Clocks:** every "now" that a tool or a ranking reads is T. Stage 1 lists each place where the product reads a clock, the database's own included; stage 2, where the tools run, shows that each is set to T or switched off in every arm.
 
 **D3. Proof, on generated stores.** One conversation with compactions, repairs and rotations runs twice: stopped at T, and to the end and then rebuilt as of T. Compared, at more than one T and for more than one shape of conversation (one handed over, one whose id goes on in a new session without a handover): every summary that can be reached, with all its stored fields and its sources; the links between messages; the saved results byte for byte; the answers of each tool to a fixed set of calls. The rendered prompt of every arm is compared in stage 2. Marker words that exist only after T are put into the test conversation's messages, summaries and saved results; none may appear anywhere in the rebuilt store. For a summary that was repaired after T, the sources must be equal and the text may differ; the test names it as the known limit.
+
+## Stage 2: prompt, arms, reader, marks
+**D4. The prompt at T:** a fixed system text, the product's note with only the tools that the arm has, the summaries as the product's assembler orders them (writing nothing), then the messages that no summary covered at T, up to the window. The same evidence and the same tail are fixed first and used by every arm; an arm that adds text gets its room from a reserve, not from the others' summaries.
+
+**D5. The arms.** Each is compared with A.
+
+| Arm | What differs from A |
+|---|---|
+| **0, undated** | the summaries carry no dates |
+| **A, dated** | the base: every summary says which days it covers, with the LCM-X tools |
+| **N, first level only** | the upper summaries are opened into their first-level ones for the prompt; the store that is searched stays the same |
+| **G, plain search** | only a bounded `rg` over a fixed text export of the same store |
+| **X, an extra block** | a text given with the case and dated before T (a project snapshot, live state) |
+| **A again** | the same arm a second time, on all cases: how far two runs differ |
+
+Left for later: **R**, rollups in the prompt (the rollups of that day cannot be restored; it needs rollups built from the store as of T), and **S**, one briefed searcher (it calls a second model; see D8).
+
+**D6. The reader:** one model on one route, a fresh session for each case, at most 20 tool calls, and a tool that the arm does not have is refused at the call, not only left out of the list. Counted: every request with its tokens, cached ones apart, retries, time.
+
+**D7. Marks.** Code marks only a reply that is the expected answer and nothing else of weight. Every other reply goes to a judge model that sees the question, the expected answer, the stale answer and the reply, never the arm. Marks: right; stale; wrong; says with reason that it does not know; refuses without reason; broken reply; the run failed. For "action": avoids the mistake and does the right thing; repeats it; unclear. One in ten, code's marks included, goes to a person without the arm.
+
+**D8. Private.** Stores, prompts, replies and the judge's input stay on the machine, mode 600. What leaves: ids, marks, counts, tokens, times. **Every model that gets text is named for the run:** the reader and the judge, and any helper model a tool would call. There is no default. A run starts only with routes that Eva has named for her store. Tests use a scripted reader and judge.
+
+## Reading
+The pilot (20 moments, 40 cases) gives **no verdict on an arm and no exact size for the full run**. It reports, for each arm against A: the cases that flipped each way, by kind; how many cases were left out and why; how often the two runs of A disagree; how often the judge and the person disagree; requests, tokens and time. Intervals count moments, not cases, and are ranges for planning.

@@ -1,8 +1,12 @@
-"""Stage 1 of the memory experiment: build one store as of each moment of a case file, then check them.
+"""The memory experiment: build one store as of each moment of a case file and check them (stage 1); on them,
+build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2).
 
     run.py survey --store STORE [--cases CASES]
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
     run.py verify --out OUT [--words WORDS]
+    run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
+                 [--window TOKENS] [--reserve TOKENS]
+    run.py read --out RUN [--person FILLED_SHEET]
 """
 
 import argparse
@@ -22,7 +26,7 @@ from .asof import LEFT, REASONS
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
-        "stale?": str, "kind": KINDS}
+        "stale?": str, "kind": KINDS, "extra?": {"text": str, "written_at": read.number}}  # extra: arm X's text
 COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
@@ -34,7 +38,26 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "efe0eb81a053fac1fe5c4808a4fd726a8fd9a654a7ae3e961a32d03665ff8748"
+RULE_HASH = "290d29305741de80dabebdd2020e6b4bd02753e1c033941eed131fac6c583c78"
+
+
+def _scripted_reader(path):
+    from .reader import ScriptedReader
+
+    if path is None:
+        raise RehearsalError("the scripted reader needs its script")
+    return ScriptedReader(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _scripted_judge():
+    from .marks import ScriptedJudge
+
+    return ScriptedJudge()
+
+
+# The routes a run may name. No real route exists yet; a run names both, and there is no default.
+READERS = {"scripted": _scripted_reader}
+JUDGES = {"scripted": _scripted_judge}
 
 
 def rule_hash(path):
@@ -181,6 +204,17 @@ def main(argv=None):
     check = commands.add_parser("verify")
     check.add_argument("--out", required=True, type=Path)
     check.add_argument("--words", type=Path, help="private file of marker words that must not appear")
+    ask = commands.add_parser("chain")
+    for name in ("built", "cases", "out"):
+        ask.add_argument(f"--{name}", required=True, type=Path)
+    ask.add_argument("--reader", required=True, choices=sorted(READERS), help="the reader route; no default")
+    ask.add_argument("--reader-script", type=Path, help="private file of the scripted reader's rules")
+    ask.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
+    ask.add_argument("--window", type=int, default=200_000)
+    ask.add_argument("--reserve", type=int, default=20_000)
+    reading = commands.add_parser("read")
+    reading.add_argument("--out", required=True, type=Path)
+    reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
     guard = None
     try:
@@ -194,6 +228,16 @@ def main(argv=None):
             load_cells()
             if args.command == "survey":
                 report, failed = json.dumps(survey(args.store, args.cases), sort_keys=True) + "\n", False
+            elif args.command == "chain":
+                from . import chain
+
+                record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script),
+                                     JUDGES[args.judge](), window=args.window, reserve=args.reserve)
+                report, failed = f"{len(record['cases'])} cases run\n", False
+            elif args.command == "read":
+                from . import chain
+
+                report, failed = chain.reading(args.out, args.person), False
             elif args.command == "asof":
                 rule_hash(args.rule)
                 record = asof(args.store, args.payloads, args.cases, args.out)
