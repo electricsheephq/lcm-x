@@ -17,7 +17,18 @@ is made by content rules built up release by release since #111:
 An inventory at commit `9afb80d0` counts **460 rules in nine systems**.
 
 A host that stamps a `message_uid` on each message answers most of those questions directly. v0.26.0 records the
-uids in shadow mode only: it counts agreement and decides nothing.
+uids in shadow mode only: it counts agreement and decides nothing. (Since #1674 it decides two things right before the
+write: a row whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is not stored again, and LCM-X's own
+summary block that comes back as a user message under the id LCM-X gave it is not stored at all. Neither applies while
+`LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The limit:
+if a finished compaction never reaches the host, old messages can stay out of the model's sight for longer than before,
+until the next summary is saved. They stay in the store.)
+
+With `LCM_HOST_MESSAGE_UID=on`, a tool result that comes back under the same message id with text equal to
+Hermes' saved form of the stored image result is kept once. Editing an earlier message in Hermes' terminal
+interface can give a new tool result the id of an older one. If the new result has exactly the same text,
+LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user
+message with pictures and changed content under the same id, LCM-X stores it again, as before.
 
 This ledger records two things:
 - for every rule, what happens to it once a uid decides identity (`LCM_HOST_MESSAGE_UID=on`, "slice C");
@@ -161,7 +172,8 @@ A session-end pass deferred under contention is absent from the durable host-uid
   existing version, carrier, composite and rollback cases, and the shadow window reports the generated, carrier and
   composite outcomes next to the counted bindings. Any disagreement that would lose, duplicate or reorder a row is
   fixed, or that case stays on the content rules. #891 (fork-child anchor scope) is fixed.
-- **A deployed host carries uids.** Today no managed runtime sends them.
+- **A deployed host carries uids.** Every supported Hermes (1.0.3 and later) mints `message_uid` and lists it as
+  persistence-only (`agent/message_metadata.py`).
 - **Persistence-only probe.** The host declares `message_uid` persistence-only. The probe runs once per process
   and fails closed.
 - **Default stays `shadow`.** `on` ships as an opt-in value, and the default stays `shadow` for at least one minor.

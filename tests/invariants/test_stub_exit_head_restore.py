@@ -21,16 +21,16 @@ from tests.test_issue_1116_stub_first_exit_commit_proof import (
 from tests.test_refused_compaction_rollback import _drain_session_end_maintenance
 
 
-@pytest.fixture(params=["unset", "on"])
+@pytest.fixture(params=["unset", "on", "off"])
 def uid_mode(request, monkeypatch):
-    if request.param == "on":
-        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
-    else:
+    if request.param == "unset":
         monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    else:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", request.param)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
-    # On main, explicit on and default shadow both enable UID emission.
-    assert host_message_uid_mode() == ("on" if request.param == "on" else "shadow")
-    assert host_uid_emit.identity_emit_enabled()
+    assert host_message_uid_mode() == ("shadow" if request.param == "unset" else request.param)
+    assert host_uid_emit.identity_emit_enabled() == (request.param != "off")
+    return request.param
 
 
 @pytest.fixture

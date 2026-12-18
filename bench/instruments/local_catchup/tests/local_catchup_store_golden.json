@@ -1,5 +1,5 @@
 {
-  "digest": "010db8c10f19b4c466867d9d182e09177e31260f9630facfcc141f56c8551285",
+  "digest": "d841957b6423c0defc91c7eea1d85165134b78c87c86e5bac078f3697f58304e",
   "objects": {
     "idx_lcm_chunk_meta_identity_embedded_at": {
       "digest": "c8877e89d3f3d13676f5d3f9f635d01429723b2248b05975a93868e1f107f512",
@@ -63,6 +63,11 @@
     },
     "idx_nodes_session_depth_node": {
       "digest": "2b4d7acc22de47cc574a6928e46f093bd295000a3ade8fad9dab3e89594dd5de",
+      "table": "summary_nodes",
+      "type": "index"
+    },
+    "idx_nodes_session_event_latest": {
+      "digest": "a7866a5fc1ee9f81b26a587c2e56b257f91cba7d32502657394ced588769265b",
       "table": "summary_nodes",
       "type": "index"
     },
@@ -322,7 +327,7 @@
       "type": "table"
     },
     "summary_nodes": {
-      "digest": "82c1aad72c471acd67dd20a55a6ae5a87f1d344c2932df16e1c69f62cf05dd6f",
+      "digest": "5387e2c592f0bd25c59849a01e19fd7f8290597b9b5b7c3e869a963c0745812f",
       "table": "summary_nodes",
       "type": "table"
     }
@@ -611,6 +616,9 @@
         "created_at": "f00d63d6208e724e8aa5d5c1e25dfb712a7ea59c91e1665b15ad280b5f55669b",
         "depth": "c14196f132c1e9be0508ae80ab52fcb3e1d3fc05880415f3dc980971df207c9e",
         "earliest_at": "f00d63d6208e724e8aa5d5c1e25dfb712a7ea59c91e1665b15ad280b5f55669b",
+        "event_earliest_at": "f00d63d6208e724e8aa5d5c1e25dfb712a7ea59c91e1665b15ad280b5f55669b",
+        "event_latest_at": "493dd10a9b49babf9102846182317e8915ed615fc373b6c1906637ac63d0e60e",
+        "event_span_state": "c4487e0dd63c106c99ba9d43eaaa185d3ff8622879aaed942b2b33d5b9770912",
         "expand_hint": "7c077ca2308714493d07163e1033c4282bd869ff6d477b3e77408587f95e2930",
         "latest_at": "493dd10a9b49babf9102846182317e8915ed615fc373b6c1906637ac63d0e60e",
         "node_id": "acc07b62f23f458923737c4cd4a66bd05d1e71eb4f384003baaf2dcc760d6349",
@@ -621,7 +629,7 @@
         "summary": "740d7c47582e3559f4b281cbb98937a5b0f55bfad4dad0913e75ea850339b6b4",
         "token_count": "6d670524520c9341de963fa0e5b13a0f44a1dfb2ec1712ce9cb7e588060576eb"
       },
-      "digest": "f2556e814c3472397c4d6b66bef7b14c78544ef9dd9111697a15c16af382b773",
+      "digest": "cd1b0bf5186a060db3b28f184b2dbe95d32029281bb326ad6eb79ca82834355c",
       "rows": 1
     }
   }

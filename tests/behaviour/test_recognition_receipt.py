@@ -164,9 +164,12 @@ def fitted(tmp_path, monkeypatch):
     host = survival.host.__wrapped__(monkeypatch)
 
     def factory(path, window=24_000):
-        return make_engine(path, window=window, platform="telegram", conversation_id="conv",
-                           embeddings_enabled=False, fresh_tail_count=4, leaf_chunk_tokens=1600,
-                           context_threshold=0.75, threshold_full_sweep_enabled=True)
+        engine = make_engine(path, window=window, platform="telegram", conversation_id="conv",
+                             embeddings_enabled=False, fresh_tail_count=4, leaf_chunk_tokens=1600,
+                             context_threshold=0.75, threshold_full_sweep_enabled=True)
+        # A larger leaf can leave too little history for the held call to trim.
+        monkeypatch.setattr(engine, "_larger_hidden_leaf_tokens", lambda budget: 0)
+        return engine
 
     monkeypatch.setattr(survival, "_engine", factory)
     engine, view, rest = survival._held_fit_after_inplace_boundary(tmp_path, host, monkeypatch)

@@ -30,7 +30,9 @@ def test_symlinked_in_repository_test_is_audited(tmp_path, monkeypatch):
 @pytest.mark.parametrize('threaded', [False, True])
 @pytest.mark.parametrize('profiled', [False, True])
 @pytest.mark.parametrize('method', ['set_authorizer', 'set_trace_callback', 'set_progress_handler', 'create_function'])
-def test_raw_store_callback_is_detected_without_path_resolution(tmp_path, monkeypatch, method, threaded, profiled, trace):
+def test_raw_store_callback_is_detected_without_path_resolution(
+    tmp_path, monkeypatch, method, threaded, profiled, trace, fixed_sqlite,  # it swaps the connection's class (#1085)
+):
     from hermes_lcm.store import MessageStore
     from tests.message_store_callback_audit import CALLS, ROOT
     from tests.behaviour.ingest_trace_harness import TraceConnection

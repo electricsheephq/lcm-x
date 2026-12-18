@@ -81,6 +81,8 @@ def issue_status(rows: list[dict], capability: str, bars: tuple) -> tuple[str, s
     if not live:
         why = "; ".join(sorted({str(r.get("reason"))[:90] for r in rows})) if rows else capability
         return f"NOT COVERED ({why or 'no targeting cell'})", ""
+    if not bars:  # an issue kept without bars has nothing a live cell could pass (#3586)
+        return "no bars declared" + (" (some ERROR/UNSUPPORTED)" if len(live) < len(rows) else ""), ""
     unapplied = [b for b in bars if not any(b in (r.get("applicable_bars") or ()) for r in live)]
     if unapplied:  # a bar no targeting cell evaluated is not a pass
         return f"NOT COVERED on {'/'.join(unapplied)} (no targeting cell applies it)", ""
@@ -104,6 +106,8 @@ def write(out: Path, results: list[dict], wall: float, lcm_env: dict | None = No
     transports = sorted({r["transport"] for r in results if r.get("transport")})
     boundary = BOUNDARY_R2.format(t="/".join(transports)) if transports else BOUNDARY
     lines = ["# Reliability matrix", "", boundary, "", env, f"Wall clock: {wall:.0f} s for {len(results)} cells.", ""]
+    if retries := sum(r.get("host_start_retries", 0) for r in results):
+        lines += [f"Retried host starts: {retries}.", ""]
     for ref, sha in refs:
         rs = [r for r in results if r["plugin_ref"] == ref and r["plugin_sha"][:12] == sha]
         by = {(r["cell"], r["host"]): r for r in rs}

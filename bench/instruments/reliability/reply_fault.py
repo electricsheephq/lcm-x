@@ -16,7 +16,7 @@ def readonly(path):
 def invalid_verdict(rec, reason):
     earlier = rec.get("reason") if rec.get("verdict") == "ERROR" else None
     rec.update(verdict="ERROR", reason="reply-held fault INVALID: " + reason +
-               ("; earlier: " + earlier[:300] if earlier else ""))
+               ("; earlier: " + earlier[:1500] if earlier else ""))
 
 
 class HeldReply:
@@ -47,7 +47,7 @@ class HeldReply:
             self.record["reservation_result"] = "ok"
         except Exception as exc:
             self.record["reservation_result"] = type(exc).__name__
-            self.invalid("reservation: " + type(exc).__name__)
+            self.invalid(f"reservation: {type(exc).__name__}: {exc}")
             self.finish()
         self.record["release_wall"] = time.time()
 
@@ -174,6 +174,9 @@ class HeldReply:
                 break
             current = row[0]
         r.update(root=current[:12], depth=len(seen) - 1)
+        # How often the host compresses before the turn depends on prompt and tool-description sizes. A cell about a
+        # later turn also accepts a deeper child; rotation-turn needs the first child, and the controls the root.
+        expected, deeper = self.fault["depth"], self.fault.get("deeper", False)
         if self.ids:
             marks = ','.join('?' for _ in self.ids)
             rows = self.host.execute("SELECT id, session_id, tool_call_id FROM messages WHERE id > ? AND role = 'tool' "
@@ -203,8 +206,8 @@ class HeldReply:
             store.close()
         if current != self.run.sid:
             self.invalid("wrong root")
-        elif r["depth"] != self.fault["depth"]:
-            self.invalid("depth mismatch")
+        elif r["depth"] < expected or (r["depth"] > expected and not deeper):
+            self.invalid(f"depth mismatch: found {r['depth']}, expected {expected}{' or more' if deeper else ''}")
         elif not r["host_has_row"] or r["store_has_row"]:
             self.invalid("post-kill host/store check")
         elif not r["invalid_reason"]:

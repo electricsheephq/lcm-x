@@ -135,3 +135,33 @@ def test_a3_empty_entity_tables(tmp_path):
 def sql_hidden(database):
     with closing(sqlite3.connect(database)) as conn:
         return conn.execute('SELECT 1 FROM messages WHERE session_id=?', (HIDDEN,)).fetchall()
+
+
+def test_a3_table_map_copy_markers(tmp_path):
+    # #3259: the doctor's copy-marker table is mapped, so a forget does not stop view builds.
+    from hermes_lcm.store import ensure_message_copy_table
+    database, _ = capture_store(tmp_path)
+    with closing(sqlite3.connect(database)) as conn:
+        ensure_message_copy_table(conn)
+        conn.commit()
+    assert_mapped(database)
+    assert cloud_view.TABLES['lcm_message_copy'] == 'message'
+
+
+def test_view_plan_drops_orphan_copy_markers():
+    # Review (#3259): a marker whose own row is gone is removed from the view, even with no session forgotten.
+    import sqlite3 as _sqlite3
+    conn = _sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE messages (store_id INTEGER PRIMARY KEY)')
+    from hermes_lcm.store import ensure_message_copy_table
+    ensure_message_copy_table(conn)
+    conn.executemany('INSERT INTO messages VALUES (?)', [(1,), (2,)])
+    conn.executemany("INSERT INTO lcm_message_copy VALUES (?, 'h', 'k', ?, 0)", [(1, None), (2, 1), (3, 1)])
+    conn.execute('CREATE TEMP TABLE M(id PRIMARY KEY)')
+    conn.execute('CREATE TEMP TABLE R(id PRIMARY KEY)')
+    predicate = cloud_view.COPY_MARKER_CONDITION
+    # Nothing forgotten: orphans alone do not match, so the build stays unfiltered.
+    assert not conn.execute(f'SELECT 1 FROM lcm_message_copy WHERE {predicate}').fetchone()
+    conn.execute("INSERT INTO R VALUES ('forgotten-session')")
+    conn.execute(f'DELETE FROM lcm_message_copy WHERE {predicate}')
+    assert [row[0] for row in conn.execute('SELECT store_id FROM lcm_message_copy ORDER BY store_id')] == [1, 2]

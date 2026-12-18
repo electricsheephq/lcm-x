@@ -3,6 +3,7 @@
 
 import logging
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -102,6 +103,36 @@ def test_conflict_child_store_failure_keeps_skipped_ingest_warning(host, monkeyp
     assert any(r.levelno == logging.WARNING and "skipped ingest" in r.message
                and "resident_engine_conflict" in r.message for r in caplog.records)
     assert not any("rows stored without binding an engine" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_conflict_child_enqueue_failure_preserves_success(host, monkeypatch, caplog, enabled):
+    load, clone = host
+    ctx, module = load()
+    parent = clone(ctx)
+    parent.on_session_start("parent", platform="cli", context_length=200_000)
+    config = ctx.offered._config
+    with closing(module("vector_store").VectorStore(ctx.offered._store.db_path, config=config)) as store:
+        store.register_profile("voyage-4-lite", "voyage", 1024, task="summary")
+        store.register_profile("voyage-context-4", "voyage", 1024, task="chunk")
+    monkeypatch.setattr(config, "embeddings_enabled", True)
+    monkeypatch.setattr(config, "embedding_provider", "voyage")
+    monkeypatch.setattr(config, "embedding_auto_catchup_enabled", enabled)
+    calls = []
+
+    def fail_schedule():
+        calls.append(True)
+        raise RuntimeError("synthetic enqueue error")
+
+    monkeypatch.setattr(ctx.offered, "_schedule_embedding_maintenance", fail_schedule)
+    with caplog.at_level(logging.DEBUG):
+        child = Agent("child", **DELEGATE)
+        child.turn(ctx, child_view())
+        child.turn(ctx, child_view())
+    assert len(calls) == int(enabled)
+    assert any("rows stored without binding an engine" in r.message for r in caplog.records)
+    assert not any(r.levelno >= logging.WARNING and "skipped ingest" in r.message for r in caplog.records)
+    assert [r["content"] for r in child_rows(parent)] == [r["content"] for r in child_view()]
 
 
 def test_conflict_child_link_failure_keeps_fallback_and_skipped_ingest_warning(host, monkeypatch, caplog):

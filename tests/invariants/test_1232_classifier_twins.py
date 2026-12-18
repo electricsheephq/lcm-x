@@ -105,6 +105,7 @@ def cases(live):
     }
 
 
+# The design defines M2 on the incoming row (§5a); this helper is narrower.
 def m2(row, target, snap, mode, unreliable):
     """Evaluate the fixture's keys independently of the returned evidence label."""
     if target not in snap.bindings:
@@ -333,3 +334,17 @@ def test_2259_and_bs_twelve_named_cells(factory, mode, kind, case, expected):
                                            expected=expected, module=count, base=base_count)))
     assert verdicts(result) == ["new"] * len(fresh)
     assert count == expected
+
+
+@pytest.mark.parametrize("shape", ["replay", "fresh-stamped", "fresh-displaced"])
+def test_rank5_single_stamped_occurrence_twins(factory, shape):
+    first = list(enumerate([U("question"), A(), T(), D("answer")], 1))
+    tails = {
+        "replay": [(4, dict(D("answer"), _nowit=1)), (5, U("next"))],
+        "fresh-stamped": [(5, D("answer"))],
+        "fresh-displaced": [(5, dict(D("fresh"), _nowit=1)), (6, dict(D("answer"), _nowit=1))],
+    }
+    result, *_ = check_cell(factory, first, first[:3] + tails[shape], kind="stamp", mode="off",
+                            label=f"RANK5/{shape}")
+    reply = result.rows[4 if shape == "fresh-displaced" else 3]
+    assert (reply.verdict, reply.evidence) == (("replay", "rank5") if shape == "replay" else ("new", None))

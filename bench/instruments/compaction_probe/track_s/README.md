@@ -7,6 +7,11 @@ Related work: [#898](https://github.com/electricsheephq/lcm-x/issues/898),
 [#659](https://github.com/electricsheephq/lcm-x/issues/659).
 No product behavior changes. Keep this work draft until the v0.26.0 GA.
 
+## Day-boundary cell
+
+The [offline day-boundary cell](boundary/README.md) compares UTC dates with
+explicit local-day bounds through the real tools on raw and compacted stores.
+
 ## C1 deep continuity
 
 Generate each seed with `gen_material.py --seed N --out-dir DIR --deep`, then
@@ -18,8 +23,8 @@ remaining checkpoints are 600/900/1023, all zero-based and inclusive.
 `s2/run_c1.py --help` describes the explicit scratch, product, material, host
 and evidence roots. It pins v0.28.1 and uses `gpt-6.1-sol` low through
 `codex exec` for summary and reader calls. The shared C1 budget serializes calls,
-reads weekly counters every 50 calls, pauses ten minutes at 85% or on 429,
-and stops after three consecutive blocks. Completed matching runs are skipped.
+pauses ten minutes after a 429 or a usage-limit or rate-limit message,
+and stops after three consecutive blocks. It never reads the weekly share. Completed matching runs are skipped.
 Post-compaction probes require exact request/constraint/host quotes and an
 allowed audit action. Re-score retained snapshots with
 `decision/score_deep.py --run-root RUNS --material MATERIAL --logs LOGS --out OUT
@@ -38,6 +43,166 @@ commit or tracked modifications. `TRACK_S_OUT` is required for driver output;
 `TRACK_S_MATERIAL` points to generated material. Both should be outside the repo.
 `GLM_API_KEY` comes only from the caller's environment. No key files are read by GLM.
 Runs, stores, material, logs, credentials, and receipts are never source artifacts.
+
+## Paired views
+
+`run_views.py` scores C0, C1, LCMX-fleet-rc3, and its open view from the same
+checkpoints. In paired mode the seam requires the exact pinned HEAD and checks
+Git status for tracked and untracked changes outside `bench/` and `tests/`.
+Each paired open view starts from the plain answers and re-asks only exact
+abstentions, ignoring case, punctuation, and whitespace. The reader receives
+one question per prompt. Compare paired open results with runs using this protocol.
+The open view offers ten tools named by the product's tool descriptions and
+recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
+`lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,
+`lcm_compile_evidence`, `lcm_evidence_pack`, and `lcm_compute`. The expanded
+tool list sets a new baseline. Compare open-view scores only with runs that
+offer the same tools. This also applies to standalone `-open` arms.
+
+The fake-route oracle searches using the last word of the question and checks for
+literal matches using the answer key. It uses `lcm_expand` to open clipped search
+hits and follow externalized payload references. The smoke checks replay, tool
+wiring, and scoring. C1 and plain score 0 of 60 by construction because the
+planted facts precede the tail and fake summaries contain none.
+
+With the product and material environment set as above, run a synthetic smoke
+into a fresh output directory:
+
+```bash
+KIT=bench/instruments/compaction_probe/track_s
+python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_OUT" --lane fake --reader oracle
+```
+
+Repeat `--guidance-file PATH` or `--guidance-file LABEL=PATH` to test several
+UTF-8 texts of up to 16,000 characters each. Labels default to the filename
+stem and must be unique, using only letters, digits, dashes and underscores.
+`--default-guidance` adds the product's recall policy under the reserved label
+`policy`. With no files, the product policy is used under the original open
+view name, with or without the flag.
+
+Each file adds an `<arm>-open@<label>` view in `views.json`,
+`views.md` and the scorecard filenames. The label also applies when using a
+single file, which changes the name used by the earlier single-file driver.
+One replay freezes each checkpoint. Each re-asked probe gets a fresh clone
+and its own tool budget, shared with its retry. C0, C1 and plain run once
+per checkpoint. The report records each variant's tools, guidance source,
+SHA-256 and character count, rejected and refused call totals per checkpoint,
+and score flips against plain. The second-pass table shows how many probes
+were re-asked, searched, and recovered, along with trap abstention and reader
+usage. An open view
+and its named baseline must have matching tool lists and guidance hashes.
+For paired output, plain baseline eligibility uses the reader, summary lane
+and material.
+
+```bash
+python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_GUIDANCE_OUT" --lane fake --reader oracle \
+  --guidance-file "$GUIDANCE_DIR/short.txt" --guidance-file detailed="$GUIDANCE_DIR/long.txt" \
+  --default-guidance
+```
+
+### Deep-compaction arms on v3 material
+
+Choose an arm with `--arm` and give each arm a fresh `--out` directory. The
+default is `LCMX-fleet-rc3`. Run C0 and C1 with one arm per seed, then pass
+`--no-controls` for the other arms. All arms use v3 rows 176 and 304.
+
+| Arm | Preferred max depth | Fan-in | Prefix target (tokens) |
+| --- | ---: | ---: | ---: |
+| `LCMX-deep-d0` | 0 | 4 | 50,000 |
+| `LCMX-deep-d1` | 1 | 4 | 11,000 |
+| `LCMX-deep-d2` (pressure arm) | 2 (not a cap) | 4 | 2,500 |
+
+These arms inherit fleet-rc3 and use a 900-second foreground soft budget. The
+shared leaf chunk is 12,000 tokens and both leaf targets are 1,000 tokens,
+for a configured ratio of 12:1. The depth setting caps the incremental path,
+but the threshold sweep's fallback merges any depth that holds two or more
+nodes while the frontier stays above the prefix target (system map S2-D05).
+d0 and d1 keep the frontier below that point, so their merges are groups of
+four and they stop at their depth. `LCMX-deep-d2` is the pressure arm: under
+its 2,500-token target the sweep merges leftover groups of two or three and can
+pass depth 2, so read it by the depth it reached. A d3 arm with fan-in 2 was
+dropped after the first bench smoke.
+
+The product asks each merge for `max(1000, 40% of its input)` tokens. A
+summariser that writes to that budget compresses about 2.5 to 1 per merge,
+where production stores show about 4 to 1, so these arms keep more per merge:
+read what survives in them as an upper bound. Each merge row reports its
+children, the budget, and output over budget (`budget_fill`); each depth
+reports `children_counts` and `budget_fill_median`.
+The depth contrast is at row 304 only: in the deep arms the product's first
+event before row 176 only stubs large outputs, so row 176 is uncompacted (no
+summary node). Each checkpoint reports the facts by the depth of the node that
+covers them (`facts_by_frontier_depth`; a covered fact counts under its node's
+depth, `raw` when no node covers it and its value is still in a raw row, `none`
+when neither). A coverage or loss-map fault is recorded (`coverage.json`
+`error`, `loss_error` in `views.json`) and never discards the scored views.
+Use the same non-secret summary settings across arms by passing a JSON object
+in `S2_DEEP_EXTRA_ENV`.
+The engine receives only `LCM_*` entries from this object, and the run summary
+records the selected values.
+
+Use `--lane codex:<model>[:<effort>]` or `--lane claude:<model>` with
+`--reader sol-low`. Codex effort defaults to low and accepts low, medium, or
+high. An effort written in the route (`codex:<model>:<effort>`) is used for every
+summary call; without one, a compression request's own effort takes precedence
+over the low default. Set `S2_READER_EFFORT` for the plain reader and
+`S2_SECOND_PASS_READER_EFFORT` for re-asks. Both accept low or medium, and re-asks
+inherit the plain effort by default.
+
+```bash
+S2_FAKE_SUMMARY_FILL=1 python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_DEEP_OUT" \
+  --arm LCMX-deep-d2 --no-controls --lane fake --reader oracle
+```
+
+Each checkpoint also reports, per store-backed view, `fact_outcomes` (one row
+per planted fact: its covering depth, the depth of the deepest summary that
+covers it; whether it was answered; the miss kind) and
+`loss_by_covering_depth` (the loss columns grouped by that depth).
+
+`--rerender-from OUT` scores a previous run's stored outputs (its `--out`
+directory, stores included) under this driver without replaying. It refuses
+unless the stored arm settings, summary route, material and reader equal this
+run's, and records the previous `views.json` hash and product head as
+`rerendered_from`. It also checks the lane string and both reader efforts
+against the stored read-backs, and takes no guidance options: it re-scores the
+stored product-policy tool view only.
+
+With an explicit arm, the report includes fact loss by class, strict
+recoveries relative to the plain view, and compression by checkpoint and depth.
+Ratios use each leaf's source tokens or the sum of each merge's child tokens
+divided by its stored summary size. The report shows the ratio median, range,
+count, and median node size, alongside per-merge token counts.
+Pass `--reference-compression PATH` to add "reference store" medians to the
+Markdown table. The JSON file has a `leaf` object and a `merge` object keyed by
+positive depth strings. Each stats object accepts finite numeric `ratio_median`
+and `node_tokens_median` fields. The flag also enables compression reporting
+for the default fleet-rc3 arm.
+
+An answered fact goes in the answered column even when a tool recovered
+it from outside the assembled context. The absent column counts unanswered
+facts whose current value is in no visible summary and whose source is
+outside the raw view. Keep the per-view `coverage.json` files and the arm's
+`frozen-summaries.json` at each checkpoint alongside the scorecards. These
+preserve the coverage inputs for inspection after the store is gone.
+
+At seed 1's checkpoints, C0 is about 281,000 and 622,000 tokens by the character
+estimate. Both exceed the pinned reader's 272,000-token window minus its
+16,000-token answer reserve. The first checkpoint is close to the limit, and
+whether it fits depends on the tokenizer loaded by the real lane. The report
+marks C0 `UNAVAILABLE` where the fit check fails and omits its score columns
+when neither checkpoint fits.
+
+A `PARTIAL` cell uses facts from answered batches, with the excluded fact count
+and failed batches shown alongside it. Its unfiltered scorer diagnostics are
+available as `scores/cp-<row>-<view>.raw.json`. An `OK` cell publishes the normal
+scorecard. Each scored cell gives the kit's strict count first, then the
+right-value count, which also credits the current value without its reason or
+with backticks when the stale value is absent. “Right value given” reads the
+reader's raw answer and can be lower than the strict count when an otherwise
+strictly correct answer also names the stale value. It bypasses the kit's
+duplicate-row and timeout rules.
+Those cases do not arise in paired mode. The plain/open comparison uses facts
+scored in both views.
 
 ## 1096-H hang cell (opt-in)
 
@@ -233,9 +398,11 @@ caller's frozen `report-unit-notes.md/json` inputs. Scoring external runs uses
 
 [S1](s1/README.md) runs the actual pinned lossless-claw checkout supplied by the caller;
 [S4](s4/README.md) uses the installed CLI with caller-supplied authentication.
-External arms are reported, never used as the per-release gate. The optional harness
-Claude adapter uses a caller-selected/PATH CLI and the existing macOS Keychain login;
-its configuration and scratch directories live under `TRACK_S_OUT`.
+External arms are reported, never used as the per-release gate.
+
+The Claude lane refuses to run on a host with managed Claude Code configuration because managed hooks and instructions apply even in safe mode.
+
+The Claude summary lane uses the selected CLI (`CLAUDE_BIN` or `PATH`). Because the lane moves `HOME`, it reads the account's keychain search list from the account's own preferences and searches those keychains in order for macOS sign-in. It passes the product's exact system text with `--system-prompt` and sends the transcript on stdin. The config stays isolated under `TRACK_S_OUT`, with settings sources, memory, tools, MCP and session persistence disabled. Each call uses a fresh empty directory under `TRACK_S_CLAUDE_CWD_BASE` (default: the system temporary directory), attempts to remove it afterward, and reports whether it was removed. The lane refuses bases with `CLAUDE.md`, `AGENTS.md` or a `.claude` directory in their ancestry. On a host whose home directory contains `.claude`, set `TRACK_S_CLAUDE_CWD_BASE` to a directory outside home, such as the per-user temporary directory. The checkpoint route bar rejects missing frozen-summary artifacts and scans present summaries for working-directory paths, machine paths, and operator markers absent from the covered source rows. Run `run_views.py --route-smoke --lane claude:<model> --out <fresh-directory>` with the replay's product pin and arm to make one synthetic call and print its route metadata, full reply, and verdict. The smoke accepts paraphrases with the required nonce envelope and details line, and checks for route markers and CLI persona phrases absent from the input.
 
 ```bash
 python3 -m pytest "$KIT/scorer/tests" -q -p no:xdist

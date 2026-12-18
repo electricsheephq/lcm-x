@@ -10,7 +10,8 @@ import logging
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple, Optional, Sequence
@@ -18,14 +19,17 @@ from typing import Iterator, NamedTuple, Optional, Sequence
 from .db_bootstrap import (
     configure_connection,
     ensure_temporal_rollup_tables,
+    held_checkpoint,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
     run_versioned_migrations,
     verify_temporal_rollup_schema,
 )
 from .message_content import canonical_text
+from .rollup_periods import ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, stored_rollup_zone
 from .sqlite_session import ConnectionPolicy, open_connection
-from .sqlite_util import _is_sqlite_locked_error
+from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
+from .store import register_session_purge
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +39,31 @@ logger = logging.getLogger(__name__)
 # if the original builder returns late, so a generous lease only costs a
 # possible redundant rebuild, never a wrong publish.
 _BUILD_LEASE_SECONDS = 900
+# Store the one post-compaction retry alongside the opaque source digest.
+CATCHUP_FINGERPRINT_PREFIX = "catchup:"
+CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
+
+
+def read_rollup_retry(error):
+    header = (error or "").partition("\n")[0]
+    return header.split()[1:] if header.startswith("rollup-retry ") else ("0", "", "")
+
+
+@dataclass
+class _RetryState:
+    policy: str
+    previous_error: str | None
+    fingerprint: str = ""
+    automatic: bool = True
+
+    def encode(self, reason, generation, *, failed=False):
+        if not (failed or self.fingerprint):
+            return f"rollup-wait {generation} {self.policy}\n{reason}" if self.automatic else reason
+        count, _, previous = read_rollup_retry(self.previous_error)
+        fingerprint = f"{self.fingerprint or '-'}|{self.policy}"
+        count = min(int(count) + 1, 6) if previous == fingerprint else 1
+        due = datetime.now(timezone.utc) + timedelta(hours=min(2 ** (count - 1), 24))
+        return f"rollup-retry {count} {due.isoformat()} {fingerprint}\n{reason}; next attempt {due.isoformat()}"
 
 
 class RollupBuildToken(NamedTuple):
@@ -49,16 +78,24 @@ class RollupBuildToken(NamedTuple):
     rollup_id: int
     generation: int
     nonce: str = ""
+    summary: str | None = None
+    token_count: int | None = None
+    source_fingerprint: str | None = None
+    retry: _RetryState | None = None
 
 
 class RollupStore:
     """SQLite-backed store for temporal rollups and their source nodes."""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, calendar: RollupCalendar = UTC_CALENDAR, *, moves_zone: bool = True):
         self.db_path = Path(db_path)
+        self.calendar = calendar
+        # A follow-up opens its store with moves_zone off: on another zone's note it does nothing.
+        self.moves_zone, self.zone_moved, self.zone_lost, self.noted = moves_zone, False, False, False
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._write_lock = threading.RLock()
+        self.published_parents: set[tuple[str, str]] = set()
         self._init_db()
 
     def _init_db(self) -> None:
@@ -110,6 +147,104 @@ class RollupStore:
                 logger.warning("Temporal rollup write blocked by SQLite lock contention")
             raise
 
+    @contextmanager
+    def _zone_checked_write(self) -> Iterator[bool]:
+        """A write transaction that reports whether the store's rollups are of this calendar."""
+        with self._write_transaction():
+            if not self._conn.in_transaction:
+                # Take the writer before reading the zone note, so another
+                # process cannot move the zone between this check and the write.
+                self._conn.execute("BEGIN IMMEDIATE")
+            matches = (stored_rollup_zone(self._conn) or "UTC") == self.calendar.name
+            self.zone_lost |= not matches
+            yield matches
+
+    def _calendar_settled(self, noted: str | None) -> bool:
+        # No note means UTC days. A store gets a note only once local days are on.
+        return (noted or "UTC") == self.calendar.name and (noted is not None or not self.calendar.enabled)
+
+    def reconcile_calendar(self) -> bool:
+        """Move the store's rollups to this calendar; report whether the store has a zone note."""
+        noted = stored_rollup_zone(self._conn)
+        self.noted = noted is not None
+        if self._calendar_settled(noted) or not self.moves_zone:
+            self.zone_lost |= not self._calendar_settled(noted)
+            return noted is not None
+        with self._write_transaction():
+            self._conn.execute("BEGIN IMMEDIATE")
+            noted = stored_rollup_zone(self._conn)
+            if self._calendar_settled(noted):
+                return noted is not None
+            old = noted or "UTC"
+            if old != self.calendar.name:
+                self._reset_calendar_rows(RollupCalendar(old))
+                self.zone_moved = True
+            self._conn.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+                (ROLLUP_ZONE_KEY, self.calendar.name),
+            )
+        if old != self.calendar.name:
+            logger.warning(
+                "Temporal rollups move from time zone %s to %s and rebuild; one store has one zone",
+                old, self.calendar.name,
+            )
+        return True
+
+    def _reset_calendar_rows(self, previous: RollupCalendar) -> None:
+        conn = self._conn
+        stamped = all(
+            any(row[1] == "access_scope" for row in conn.execute(f"PRAGMA table_info({table})"))
+            for table in ("lcm_rollups", "lcm_rollup_state", "messages", "summary_nodes")
+        )
+        if stamped:
+            # Removing empty periods later must not change who owns a session.
+            # Note each owner that only the session's rollups carry.
+            conn.execute("""
+                INSERT OR IGNORE INTO lcm_rollup_state(period_kind, scope, access_scope)
+                SELECT 'owner:' || r.access_scope, r.scope, r.access_scope
+                FROM (SELECT DISTINCT scope, access_scope FROM lcm_rollups WHERE access_scope IS NOT NULL) r
+                WHERE NOT EXISTS (SELECT 1 FROM messages m
+                    WHERE m.session_id = r.scope AND m.access_scope = r.access_scope)
+                AND NOT EXISTS (SELECT 1 FROM summary_nodes n
+                    WHERE n.session_id = r.scope AND n.access_scope = r.access_scope)
+            """)
+        # Reset in place: a row can be a session's only owner record. The new
+        # generation and the cleared lease stop a build under way from publishing.
+        conn.execute("""
+            UPDATE lcm_rollups SET status='stale', generation=generation+1, lease_expires_at=NULL,
+                lease_nonce='', source_fingerprint=NULL, error=NULL, failed_at=NULL, built_at=NULL
+        """)
+        # A half-drained invalidation resumes at a date of the old zone; start it again.
+        conn.execute("UPDATE lcm_rollup_invalidations SET next_day=NULL WHERE next_day IS NOT NULL")
+        try:
+            previous.zone
+        except (KeyError, ValueError):
+            previous = None  # A zone this machine does not know: seed the old date and two on either side.
+        owners = ", access_scope" if stamped else ""
+        insert = ("INSERT OR IGNORE INTO lcm_rollups(period_kind, period_start, scope, status"
+                  f"{owners}) VALUES (?, ?, ?, 'stale'{', ?' if stamped else ''})")
+        # Content on an old day can fall on other dates in the new zone, and
+        # so in other weeks and months. Seed every new day the old window touches.
+        for key, scope, *owner in conn.execute(
+            f"SELECT period_start, scope{owners} FROM lcm_rollups WHERE period_kind='day'"
+        ).fetchall():
+            try:
+                old, day = date.fromisoformat(key), timedelta(days=2)
+                start, end = previous.bounds("day", old) if previous else (
+                    self.calendar.bounds("day", old - day)[0], self.calendar.bounds("day", old + day)[1])
+            except (ValueError, OverflowError):
+                continue
+            if start == end:
+                continue
+            current, last = self.calendar.day(start), self.calendar.day(end - timedelta(microseconds=1))
+            while current <= last:
+                if self.calendar.has_day(current):
+                    conn.executemany(insert, (
+                        (kind, period_start, scope, *owner)
+                        for kind, period_start in zip(("day", "week", "month"), self._period_starts_for_day(current))
+                    ))
+                current += timedelta(days=1)
+
     @property
     def connection(self) -> sqlite3.Connection | None:
         """The live connection for read-only diagnostics, or ``None`` after close."""
@@ -125,14 +260,33 @@ class RollupStore:
             datetime.now(timezone.utc) + timedelta(seconds=_BUILD_LEASE_SECONDS)
         ).isoformat()
 
-    def _row_to_rollup(self, row: sqlite3.Row | None) -> dict[str, object] | None:
+    def _row_to_rollup(
+        self, row: sqlite3.Row | None, *, page_size: int | None = None,
+    ) -> dict[str, object] | None:
         if row is None:
             return None
         rollup_id = int(row["rollup_id"])
-        source_rows = self._conn.execute(
-            "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ? ORDER BY node_id",
-            (rollup_id,),
-        ).fetchall()
+        if page_size is None:
+            source_rows = self._conn.execute(
+                "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ? ORDER BY node_id",
+                (rollup_id,),
+            ).fetchall()
+        else:
+            # get_rollup holds the lock and snapshot from before the parent SELECT.
+            if page_size < 1:
+                raise ValueError("rollup page_size must be positive")
+            source_rows = []
+            after = float("-inf")
+            while True:
+                page = self._conn.execute(
+                    "SELECT node_id FROM lcm_rollup_sources WHERE rollup_id = ? AND node_id > ? "
+                    "ORDER BY node_id LIMIT ?",
+                    (rollup_id, after, page_size),
+                ).fetchall()
+                source_rows.extend(page)
+                if len(page) < page_size:
+                    break
+                after = page[-1]["node_id"]
         return {
             "rollup_id": rollup_id,
             "period_kind": row["period_kind"],
@@ -142,7 +296,7 @@ class RollupStore:
             "token_count": row["token_count"],
             "status": row["status"],
             "built_at": row["built_at"],
-            "source_fingerprint": row["source_fingerprint"],
+            "source_fingerprint": (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX) or None,
             "error": row["error"],
             "generation": int(row["generation"] or 0),
             "source_node_ids": [int(source_row["node_id"]) for source_row in source_rows],
@@ -153,20 +307,31 @@ class RollupStore:
         period_kind: str,
         period_start: str,
         scope: str,
+        *,
+        page_size: int | None = None,
     ) -> dict[str, object] | None:
-        row = self._conn.execute(
-            """
-            SELECT *
-            FROM lcm_rollups
-            WHERE period_kind = ? AND period_start = ? AND scope = ?
-            """,
-            (period_kind, period_start, scope),
-        ).fetchone()
-        return self._row_to_rollup(row)
+        with ExitStack() as stack:
+            if page_size is not None:
+                stack.enter_context(self._write_lock)
+                stack.enter_context(_sqlite_savepoint(self._conn))
+            row = self._conn.execute(
+                """
+                SELECT *
+                FROM lcm_rollups
+                WHERE period_kind = ? AND period_start = ? AND scope = ?
+                """,
+                (period_kind, period_start, scope),
+            ).fetchone()
+            if page_size is None:
+                return self._row_to_rollup(row)
+            return self._row_to_rollup(row, page_size=page_size)
 
     def upsert_building(
-        self, period_kind: str, period_start: str, scope: str
-    ) -> RollupBuildToken:
+        self, period_kind: str, period_start: str, scope: str, *,
+        attempt_cutoff: str | None = None,
+        catchup: bool = False,
+        retry_policy: str = "",
+    ) -> RollupBuildToken | None:
         """Claim a build lease, returning the row id and its NEW generation.
 
         The claim is itself a compare-and-set: re-claiming an existing row
@@ -177,16 +342,26 @@ class RollupStore:
         ``lease_expires_at`` is stamped so a crashed builder's row can later be
         reclaimed by :meth:`reclaim_stale_building`.
 
-        The claim deliberately does NOT clear ``lcm_rollup_sources``: the prior
-        last-known-good lineage stays queryable until :meth:`mark_ready` swaps it
+        Automatic claims supply a cutoff. A regular claim reserves one
+        post-compaction retry if later publication stales it inside the
+        cooldown. The operator claims without a cutoff.
+
+        The claim keeps the published text, fingerprint and lineage. The prior
+        lineage stays queryable until :meth:`mark_ready` swaps it
         (sources-replace + ``status = 'ready'`` in one transaction). Clearing at
         claim once opened a purge/deletion race: the purge-by-node path (since removed) queried
         the affected rollups, found ZERO sources (lineage already cleared) and so
         did not re-stale, letting the in-flight build publish deleted-node
         content as ``ready`` (maintainer #387 A2).
         """
-        with self._write_transaction():
-            self._conn.execute(
+        with self._zone_checked_write() as matches:
+            if not matches:
+                return None
+            previous = self._conn.execute(
+                "SELECT error FROM lcm_rollups WHERE period_kind=? AND period_start=? AND scope=?",
+                (period_kind, period_start, scope),
+            ).fetchone() if retry_policy and attempt_cutoff is not None else None
+            claim = self._conn.execute(
                 """
                 INSERT INTO lcm_rollups(
                     period_kind, period_start, scope, status, built_at,
@@ -200,25 +375,49 @@ class RollupStore:
                     lease_expires_at = excluded.lease_expires_at,
                     lease_nonce = excluded.lease_nonce,
                     failed_at = NULL,
-                    source_fingerprint = NULL,
                     error = NULL
+                WHERE ? IS NULL OR (
+                    lcm_rollups.status IN ('stale', 'failed')
+                    AND (
+                        (? = 0 AND (lcm_rollups.built_at IS NULL OR lcm_rollups.built_at <= ?))
+                        OR (? AND lcm_rollups.status = 'stale' AND lcm_rollups.failed_at IS NULL
+                            AND lcm_rollups.built_at > ? AND lcm_rollups.source_fingerprint GLOB ?)
+                    )
+                )
                 """,
                 (
                     period_kind, period_start, scope, self._now(),
                     self._lease_deadline(), uuid.uuid4().hex,
+                    attempt_cutoff, catchup, attempt_cutoff,
+                    catchup, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB,
                 ),
             )
+            if claim.rowcount == 0:
+                return None
             row = self._conn.execute(
                 """
-                SELECT rollup_id, generation, lease_nonce
+                SELECT rollup_id, generation, lease_nonce, summary, token_count,
+                       source_fingerprint
                 FROM lcm_rollups
                 WHERE period_kind = ? AND period_start = ? AND scope = ?
                 """,
                 (period_kind, period_start, scope),
             ).fetchone()
             rollup_id = int(row["rollup_id"])
+            digest = (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
+            catchup_available = attempt_cutoff is not None and not catchup
+            fingerprint = CATCHUP_FINGERPRINT_PREFIX + digest if catchup_available else (digest or None)
+            # Consume an early retry in the transaction that takes the lease.
+            if fingerprint != row["source_fingerprint"]:
+                self._conn.execute(
+                    "UPDATE lcm_rollups SET source_fingerprint = ? WHERE rollup_id = ?",
+                    (fingerprint, rollup_id),
+                )
         return RollupBuildToken(
-            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or "")
+            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
+            row["summary"], row["token_count"], digest or None,
+            _RetryState(retry_policy, previous[0] if previous else None, automatic=attempt_cutoff is not None)
+            if retry_policy else None,
         )
 
     def mark_ready(
@@ -228,6 +427,9 @@ class RollupStore:
         token_count: int,
         source_node_ids: Sequence[int],
         fingerprint: str,
+        *,
+        validate=None,
+        parents: Sequence[tuple[str, str]] = (),
     ) -> bool:
         """Publish a completed build iff it was not superseded.
 
@@ -248,6 +450,9 @@ class RollupStore:
             # Reserve the main database writer before source validation opens a
             # read snapshot. A deferred read-to-write upgrade can skip the busy timeout.
             self._conn.execute("BEGIN IMMEDIATE")
+            # A change of zone has already advanced this row's generation; the note is a second check.
+            if (stored_rollup_zone(self._conn) or "UTC") != self.calendar.name:
+                return False
             owned = self._conn.execute(
                 """
                 SELECT period_kind, period_start, scope FROM lcm_rollups
@@ -278,10 +483,10 @@ class RollupStore:
                 )
                 end_day = next_month - timedelta(days=1)
             window_start = datetime.combine(
-                start_day, datetime.min.time(), tzinfo=timezone.utc
+                start_day, datetime.min.time(), tzinfo=self.calendar.zone
             ).timestamp()
             window_end = datetime.combine(
-                end_day + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
+                end_day + timedelta(days=1), datetime.min.time(), tzinfo=self.calendar.zone
             ).timestamp()
             pending_mutation = self._conn.execute(
                 """
@@ -308,6 +513,10 @@ class RollupStore:
                         str(token.nonce),
                     ),
                 )
+                return False
+
+            if validate is not None and not validate(self._conn):
+                self.defer_incomplete(token, "incomplete: input changed during build")
                 return False
 
             # A first build has no prior lcm_rollup_sources lineage for deletion
@@ -356,7 +565,8 @@ class RollupStore:
                 """
                 UPDATE lcm_rollups
                 SET summary = ?, token_count = ?, status = 'ready', built_at = ?,
-                    source_fingerprint = ?, error = NULL, failed_at = NULL,
+                    source_fingerprint = CASE WHEN source_fingerprint GLOB ? THEN ? ELSE ? END,
+                    error = NULL, failed_at = NULL,
                     lease_expires_at = NULL, lease_nonce = ''
                 WHERE rollup_id = ? AND generation = ? AND lease_nonce = ?
                   AND status = 'building'
@@ -365,7 +575,7 @@ class RollupStore:
                     canonical_text(summary),
                     int(token_count),
                     self._now(),
-                    fingerprint,
+                    CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX + fingerprint, fingerprint,
                     int(token.rollup_id),
                     int(token.generation),
                     str(token.nonce),
@@ -388,10 +598,24 @@ class RollupStore:
                 "INSERT INTO lcm_rollup_sources(rollup_id, node_id) VALUES(?, ?)",
                 ((int(token.rollup_id), node_id) for node_id in unique_source_ids),
             )
+            if parents:
+                self._conn.executemany(
+                    """
+                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
+                    VALUES (?, ?, ?, 'stale')
+                    ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
+                        status='stale', generation=lcm_rollups.generation + 1,
+                        lease_expires_at=NULL, lease_nonce=''
+                    """,
+                    ((kind, start, owned["scope"]) for kind, start in parents),
+                )
+                self.published_parents.update(parents)
         return True
 
     def mark_failed(self, token: RollupBuildToken, error: str) -> bool:
         """Record a build failure only while the caller owns the build lease."""
+        if token.retry:
+            error = token.retry.encode(error, token.generation, failed=True)
         with self._write_transaction():
             now = self._now()
             cur = self._conn.execute(
@@ -494,7 +718,7 @@ class RollupStore:
         return expanded
 
     def upsert_stale_many(
-        self, targets: Sequence[tuple[str, str, str]]
+        self, targets: Sequence[tuple[str, str, str]], *, reset_retry: bool = False,
     ) -> int:
         """Durably seed several ``stale`` rows in ONE transaction (all-or-nothing).
 
@@ -506,13 +730,18 @@ class RollupStore:
         is left half-queued (maintainer #391 D2). For each target, a
         currently-``building`` row is left untouched; any other existing row is
         re-staled with ``generation`` advanced, which invalidates any older
-        build token for that row.
+        build token for that row. Explicitly requested periods also lose their
+        fingerprint so a later maintenance pass rebuilds them with the current
+        summarizer. Implicit week and month targets retain their fingerprints.
         """
         rows = self._expand_stale_targets(targets)
         if not rows:
             return 0
+        requested = set(targets)
         affected = 0
-        with self._write_transaction():
+        with self._zone_checked_write() as matches:
+            if not matches:
+                return 0
             for period_kind, period_start, scope in rows:
                 cur = self._conn.execute(
                     """
@@ -521,16 +750,42 @@ class RollupStore:
                     ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
                         status = 'stale',
                         generation = lcm_rollups.generation + 1,
+                        source_fingerprint = CASE WHEN ? THEN NULL
+                            ELSE lcm_rollups.source_fingerprint END,
+                        error = CASE WHEN ? THEN NULL ELSE lcm_rollups.error END,
                         lease_expires_at = NULL,
                         lease_nonce = ''
                     WHERE lcm_rollups.status != 'building'
                     """,
-                    (period_kind, period_start, scope),
+                    (period_kind, period_start, scope, (period_kind, period_start, scope) in requested,
+                     reset_retry and (period_kind, period_start, scope) in requested),
                 )
                 affected += int(cur.rowcount or 0)
+                if reset_retry and cur.rowcount and period_kind == "week":
+                    self._conn.execute(
+                        """UPDATE lcm_rollups SET status='stale', generation=generation + 1,
+                               lease_expires_at=NULL, lease_nonce=''
+                           WHERE period_kind='month' AND period_start=date(?, 'start of month') AND scope=?
+                             AND period_start=date(?, '+6 days', 'start of month')
+                             AND (source_fingerprint GLOB 'first:*' OR source_fingerprint GLOB 'catchup:first:*')""",
+                        (period_start, scope, period_start),
+                    )
         return affected
 
-    def defer_incomplete(self, token: RollupBuildToken, reason: str) -> bool:
+    def seed_missing(self, targets: Sequence[tuple[str, str, str]]) -> None:
+        """Create only absent requested periods, preserving concurrent builds."""
+        if targets:
+            with self._write_transaction():
+                self._conn.executemany(
+                    """
+                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
+                    VALUES(?, ?, ?, 'stale')
+                    ON CONFLICT(period_kind, period_start, scope) DO NOTHING
+                    """,
+                    targets,
+                )
+
+    def defer_incomplete(self, token: RollupBuildToken, reason: str, *, wait_for_change: bool = True) -> bool:
         """Release a claimed aggregate build back to ``stale`` with a reason.
 
         Called when a claimed aggregate cannot be published because a constituent
@@ -541,6 +796,8 @@ class RollupStore:
         unchanged (a deferral is not an input change). Returns ``True`` when the
         owned ``building`` row was released, ``False`` when superseded.
         """
+        if token.retry and wait_for_change:
+            reason = token.retry.encode(reason, token.generation)
         with self._write_transaction():
             cur = self._conn.execute(
                 """
@@ -553,6 +810,28 @@ class RollupStore:
                 (
                     canonical_text(reason), int(token.rollup_id), int(token.generation),
                     str(token.nonce),
+                ),
+            )
+        return int(cur.rowcount or 0) > 0
+
+    def park_refused(self, token: RollupBuildToken, reason: str, park_key: str) -> bool:
+        """Release an owned build and remember the input its model chain refused."""
+        if token.retry:
+            token.retry.fingerprint = ""
+            reason = token.retry.encode(reason, token.generation)
+        with self._write_transaction():
+            cur = self._conn.execute(
+                """
+                UPDATE lcm_rollups
+                SET status = 'stale', error = ?, lease_expires_at = NULL, lease_nonce = '',
+                    source_fingerprint = CASE WHEN source_fingerprint GLOB ? THEN ? ELSE ? END
+                WHERE rollup_id = ? AND generation = ? AND lease_nonce = ?
+                  AND status = 'building'
+                """,
+                (
+                    canonical_text(reason), CATCHUP_FINGERPRINT_GLOB,
+                    CATCHUP_FINGERPRINT_PREFIX + park_key, park_key,
+                    int(token.rollup_id), int(token.generation), str(token.nonce),
                 ),
             )
         return int(cur.rowcount or 0) > 0
@@ -630,7 +909,7 @@ class RollupStore:
     def drain_invalidations(
         self, *, event_limit: int = 256, day_budget: int = 256
     ) -> int:
-        """Apply a bounded number of invalidated UTC days, resuming durably.
+        """Apply a bounded number of invalidated calendar days, resuming durably.
 
         ``event_limit`` caps event-row enumeration while ``day_budget`` caps the
         total calendar expansion across those events. A long-span event stores
@@ -640,7 +919,14 @@ class RollupStore:
         remaining_days = max(0, int(day_budget))
         if bounded_events == 0 or remaining_days == 0:
             return 0
-        with self._write_transaction():
+        # Every drain, from any caller, first moves the store to this calendar.
+        # An empty outbox then still takes no writer lock.
+        self.reconcile_calendar()
+        if not self.has_pending_invalidations():
+            return 0
+        with self._zone_checked_write() as matches:
+            if not matches:
+                return 0
             rows = self._conn.execute(
                 """
                 SELECT event_id, scope, covered_start, covered_end, next_day
@@ -654,12 +940,8 @@ class RollupStore:
                 return 0
             processed_days = 0
             for row in rows:
-                start = datetime.fromtimestamp(
-                    float(row["covered_start"]), tz=timezone.utc
-                ).date()
-                end = datetime.fromtimestamp(
-                    float(row["covered_end"]), tz=timezone.utc
-                ).date()
+                start = self.calendar.day(float(row["covered_start"]))
+                end = self.calendar.day(float(row["covered_end"]))
                 if end < start:
                     start, end = end, start
                 current = (
@@ -733,7 +1015,7 @@ class RollupStore:
         conn = getattr(self, "_conn", None)
         if conn is not None:
             try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                held_checkpoint(conn)
             except sqlite3.Error:
                 pass
             conn.close()
@@ -744,3 +1026,14 @@ class RollupStore:
             self.close()
         except Exception:
             pass
+
+
+def _purge_owner_notes(conn, sessions_sql, args):
+    """A removed session takes the owner notes of a time zone change with it."""
+    if stored_rollup_zone(conn) is not None:  # Owner notes come only with a change of zone.
+        conn.execute(
+            f"DELETE FROM lcm_rollup_state WHERE period_kind GLOB 'owner:*' AND scope IN ({sessions_sql})", args,
+        )
+
+
+register_session_purge("rollup_owner_notes", _purge_owner_notes)

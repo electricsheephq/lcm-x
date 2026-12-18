@@ -56,6 +56,7 @@ jobs:
             ingest_content.py
             ingest_integrity.py
             ingest_ledger.py
+            sidecar_ingest.py
             ingest_pem_model.py
             ingest_pem_scan.py
             ingest_persisted.py
@@ -86,9 +87,13 @@ jobs:
             sqlite_util.py
             store.py
             store_complete.py
+            store_owner.py
+            stuck_window.py
             summary_attempt.py
             summary_input_clip.py
             summary_outcome.py
+            summary_prefix.py
+            summary_stamps.py
             survival_codec.py
             survival_fit.py
             tokens.py
@@ -172,11 +177,26 @@ jobs:
               def should_compress_info(self, prompt_tokens=None):
                   return self.should_compress(prompt_tokens), None
 
+              def prune_tool_results_only(self, messages, current_tokens=None, *, cold_cache=False, turn_start=None):
+                  return messages, 0
+
+              def select_context(self, request_messages, *, conversation_messages=None, incoming_message=None, budget_tokens=0):
+                  return None
+
+              def on_turn_complete(self, messages, usage=None, **kwargs):
+                  return
+
               def should_compress_preflight(self, messages):
+                  return False
+
+              def should_defer_preflight_to_real_usage(self, rough_tokens):
                   return False
 
               def get_automatic_compaction_status_message(self, *, phase, default_message, **context):
                   return default_message if self.emit_automatic_compaction_status else None
+
+              def has_content_to_compress(self, messages):
+                  return True
 
               def on_session_start(self, session_id, **kwargs):
                   pass
@@ -214,7 +234,7 @@ jobs:
                   # unit-test fallback dependency-free. LCMEngine overrides it.
                   self.context_length = context_length
           STUB
-      - run: git fetch --no-tags --depth=1 origin 709099b3a397a7893a7abae8802ebe7bf605f79e c67d7633d963a2ffd24cf90995189ee58e2f88c7 6800cf45ad05280e6cf6fa9e1ad96c62b7132646
+      - run: git fetch --no-tags --depth=1 origin 709099b3a397a7893a7abae8802ebe7bf605f79e c67d7633d963a2ffd24cf90995189ee58e2f88c7 6800cf45ad05280e6cf6fa9e1ad96c62b7132646 1c9ef0aed4923a07b5df2d5bba024918f79da781 4d73a51d1893e60a31714605f745199ab4012509 4508e0dd582a884f2eaea9a64434c7dc7b9a1c9c d18b04269cb91cc24a801ee8bc420b46e32481f9
         if: steps.relevance.outputs.relevant == 'true'
       - name: Run and report differential
         if: steps.relevance.outputs.relevant == 'true'
@@ -234,6 +254,6 @@ jobs:
             done < <(find "$RUNNER_TEMP/differential" -name summary.md -type f | sort)
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.relevance.outputs.relevant == 'true'
         with: {name: differential, path: '${{ runner.temp }}/differential', retention-days: 14}

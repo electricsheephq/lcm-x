@@ -11,6 +11,7 @@ import importlib.util
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -201,14 +202,22 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine)
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine, resolve_active_lcm_engine, with_resolution=True,
         )
-        return handle_lcm_command(
-            raw_args, active_engine,
-            session_engine_resolved=resolved, session_context_present=context_present,
-            session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-            engine_profile=_command_engine_profile(active_engine),
-            context_session_id=_session_context_value("HERMES_SESSION_ID"),
-            context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
-        )
+        try:
+            return handle_lcm_command(
+                raw_args, active_engine,
+                session_engine_resolved=resolved, session_context_present=context_present,
+                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
+                engine_profile=_command_engine_profile(active_engine),
+                context_session_id=_session_context_value("HERMES_SESSION_ID"),
+                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+            )
+        except sqlite3.DatabaseError as exc:
+            from .diagnostics import damaged_store_answer
+
+            answer = damaged_store_answer(active_engine, exc)
+            if answer is None:
+                raise
+            return answer
 
     return _handler
 def _hook_question_date(payload: dict) -> object:
@@ -239,13 +248,38 @@ def _hook_question_date(payload: dict) -> object:
     return None
 
 
+_SIDECAR_SESSION_PREFIX = "lcm-sidecar:"  # sidecar_ingest.SIDECAR_SESSION_PREFIX, pinned by test_records_sidecar
+
+
+def _preanswer_recall(active_engine, recall_args):
+    if __package__ in sys.modules:
+        from .sidecar_ingest import SIDECAR_SESSION_PREFIX
+    else:  # Standalone plugin inspection has no package context.
+        SIDECAR_SESSION_PREFIX = _SIDECAR_SESSION_PREFIX
+
+    raw = active_engine.handle_tool_call(
+        "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False,
+        later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
+        summary_event_time=False, exact_rerun=False,
+    )
+    payload = json.loads(raw) if isinstance(raw, str) else raw
+    hits = payload.get("hits") if isinstance(payload, dict) else None
+    if isinstance(hits, list):
+        surviving = [hit for hit in hits if not (
+            isinstance(hit, dict) and str(hit.get("session_id") or "").startswith(SIDECAR_SESSION_PREFIX)
+        )]
+        if len(surviving) != len(hits):
+            return {**payload, "hits": surviving}
+    return raw
+
+
 def _answer_ready_baseline(active_engine, question: str, payload: dict):
     """Return caller-supplied exact refs or create one bounded product baseline."""
     baseline_refs = payload.get("baseline_refs")
     if isinstance(baseline_refs, (list, tuple)):
         return tuple(baseline_refs)
-    raw = active_engine.handle_tool_call(
-        "lcm_recall",
+    raw = _preanswer_recall(
+        active_engine,
         {
             "query": question,
             "include": "verbatim",
@@ -254,9 +288,6 @@ def _answer_ready_baseline(active_engine, question: str, payload: dict):
             "scope_bias": 0.0,
             "include_occurrence_time": True,
         },
-        delivery_unit="hits",
-        delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-        summary_event_time=False,
     )
     recalled = json.loads(raw) if isinstance(raw, str) else raw
     hits = recalled.get("hits") if isinstance(recalled, dict) else None
@@ -338,10 +369,7 @@ def _pre_llm_context(active_engine, payload: dict) -> dict | None:
                 engine=active_engine,
                 baseline_refs=baseline_refs,
                 question_as_of=question_date,
-                retrieve=lambda recall_args: active_engine.handle_tool_call(
-                    "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-                    summary_event_time=False,
-                ),
+                retrieve=lambda recall_args: _preanswer_recall(active_engine, recall_args),
                 enabled=True,
                 render_baseline_context=baseline_was_internal,
             )
@@ -542,7 +570,7 @@ def _engine_took_slot(ctx, engine, hermes_home: str) -> bool:
 
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
-    from . import engine_registry
+    from . import engine_registry, leaf_prep
     from .config import LCMConfig
     from .engine import LCMEngine
     from .engine_registry import (
@@ -606,26 +634,23 @@ def register(ctx):
 
     # Ship the same recall contract through both Hermes plugin skill
     # registration (explicit qualified loads) and the installer's ordinary
-    # profile skill link (normal discovery). Older hosts simply lack this
-    # capability and keep their existing schema-driven behavior.
+    # profile skill link (normal discovery).
     skill_root = Path(__file__).resolve().parent / "skills" / "hermes-lcm"
-    register_skill = getattr(ctx, "register_skill", None)
-    if callable(register_skill):
-        try:
-            register_skill(
-                "hermes-lcm",
-                skill_root / "SKILL.md",
-                description=(
-                    "Use, configure, diagnose, and recall exact evidence "
-                    "with the Hermes-LCM lossless context plugin."
-                ),
-            )
-        except Exception as exc:
-            logger.warning(
-                "LCM bundled skill registration did not complete; normal "
-                "profile skill discovery may still be available: %s",
-                exc,
-            )
+    try:
+        ctx.register_skill(
+            "hermes-lcm",
+            skill_root / "SKILL.md",
+            description=(
+                "Use, configure, diagnose, and recall exact evidence "
+                "with the Hermes-LCM lossless context plugin."
+            ),
+        )
+    except Exception as exc:
+        logger.warning(
+            "LCM bundled skill registration did not complete; normal "
+            "profile skill discovery may still be available: %s",
+            exc,
+        )
 
     if active:
         def _lcm_prompt_section(info):
@@ -642,13 +667,9 @@ def register(ctx):
             except Exception:
                 return ""
 
-        register_section = getattr(ctx, "register_system_prompt_section", None)
-        if callable(register_section):
-            try:
-                register_section("lcm-x", _lcm_prompt_section)
-            except (TypeError, ValueError):
-                logger.info("LCM system-prompt section unavailable on this Hermes host; continuing")
-        else:
+        try:
+            ctx.register_system_prompt_section("lcm-x", _lcm_prompt_section)
+        except (AttributeError, TypeError, ValueError):
             logger.info("LCM system-prompt section unavailable on this Hermes host; continuing")
 
     # Subscribe to the host's explicit subagent lifecycle events when available.
@@ -730,8 +751,10 @@ def register(ctx):
             def _on_pre_llm_call(**payload):
                 from .sender_capture import create_pending
 
-                _on_live_delegate_child_list(**payload)  # #2482; returns None, never raises
                 session_id = str(payload.get("session_id") or "")
+                if active and config.background_leaf_prep_enabled and session_id:
+                    leaf_prep._LEAF_PREP.mark_turn(session_id, str(payload.get("turn_id") or ""), active=True)
+                _on_live_delegate_child_list(**payload)  # #2482; returns None, never raises
                 conversation_id = str(
                     payload.get("conversation_id")
                     or payload.get("gateway_session_key")
@@ -769,8 +792,10 @@ def register(ctx):
     if getattr(engine._config, "recall_delivery_unit", "hits") == "session":
         from .recall_session import session_schema
         _TOOLS = [(name, session_schema(schema), emoji) for name, schema, emoji in _TOOLS]
-    from .schemas import recall_guidance_schemas
+    from .rollup_periods import RollupCalendar
+    from .schemas import local_day_schemas, recall_guidance_schemas
     selected = recall_guidance_schemas([s for _, s, _ in _TOOLS], getattr(engine._config, "recall_guidance", "v1"))
+    selected = local_day_schemas(selected, RollupCalendar.from_config(engine._config))
     _TOOLS = [(name, schema, emoji) for (name, _, emoji), schema in zip(_TOOLS, selected)]
     # Share the loaded-config filter with the native context-engine path:
     # explicitly disabled and flag-dormant tools cost no schema tokens.
@@ -841,9 +866,20 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
+        from .embedding_maintenance import _cloud_embedding_catchup_active
+
+        def _cloud_turn_catchup_ready(active_engine):
+            try:
+                return _cloud_embedding_catchup_active(active_engine._config, lambda: active_engine._store.connection)
+            except Exception:
+                return False
+
         def _on_post_llm_call(**kwargs):
             if not active:
                 return
+            session_id = str(kwargs.get("session_id") or "")
+            if config.background_leaf_prep_enabled and session_id:
+                leaf_prep._LEAF_PREP.mark_turn(session_id, str(kwargs.get("turn_id") or ""))
             history = kwargs.get("conversation_history")
             if not history:
                 return
@@ -851,7 +887,6 @@ def register(ctx):
             if not _identity.is_lcm_engine_name(getattr(host_engine, "name", None)):
                 host_engine = None
 
-            session_id = str(kwargs.get("session_id") or "")
             conversation_id = str(
                 kwargs.get("conversation_id")
                 or kwargs.get("gateway_session_key")
@@ -861,6 +896,7 @@ def register(ctx):
 
             def _ingest_and_note(active_engine):
                 # The turn ended whether or not its ingest succeeded (#597).
+                prior_ingest = getattr(active_engine, "_last_ingest_attribution", None)
                 try:
                     with getattr(active_engine, "_attribution_span", lambda *_: nullcontext())("post_llm_call", len(history)):
                         ingested = active_engine.ingest(history)
@@ -872,10 +908,21 @@ def register(ctx):
                             note()
                     except Exception as exc:
                         logger.debug("LCM post_llm_call turn-complete notification error: %s", exc)
+                turn_ingest = getattr(active_engine, "_last_ingest_attribution", None)
+                if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
+                        and _cloud_turn_catchup_ready(active_engine)):
+                    active_engine._schedule_embedding_maintenance()
                 # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
                 if callable(prepare) and not kwargs.get("interrupted"):
                     prepare(history)
+                if not kwargs.get("interrupted"):
+                    try:
+                        schedule_rollups = getattr(active_engine, "_schedule_rollups_after_turn", None)
+                        if callable(schedule_rollups):
+                            schedule_rollups()
+                    except Exception:
+                        logger.debug("LCM could not schedule rollup maintenance after turn", exc_info=True)
                 return ingested
 
             def _store_delegate_child(active_engine, **flags):
@@ -884,6 +931,12 @@ def register(ctx):
                 if session_id and callable(store_child):
                     outcome = {}
                     stored = store_child(session_id, history, platform=platform, outcome=outcome, **flags)
+                    try:
+                        if (isinstance(stored, int) and stored > 0
+                                and _cloud_turn_catchup_ready(active_engine)):
+                            active_engine._schedule_embedding_maintenance()
+                    except Exception:
+                        logger.debug("LCM could not schedule delegated-child embedding maintenance", exc_info=True)
                     return isinstance(stored, int) and bool(outcome.get("linked"))
                 return False
 
@@ -941,35 +994,28 @@ def register(ctx):
             except Exception as exc:
                 logger.debug("LCM post_llm_call ingest error: %s", exc)
 
-        register_hook = getattr(ctx, "register_hook", None)
-        if callable(register_hook):
-            register_hook("post_llm_call", _on_post_llm_call)
-            logger.debug("LCM registered post_llm_call hook for per-turn ingest")
-            try:
-                register_hook("pre_api_request", _on_live_delegate_child_list)
-            except Exception as exc:
-                logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
-            if active and config.turn_start_defer_ceiling:
-                # Hermes can report a normalized stop reason separately from usage.
-                def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
-                    if active and session_id and turn_id:
-                        use_active_lcm_engine(
-                            lambda active_engine: active_engine._note_turn_start_defer_response(
-                                finish_reason, turn_id=turn_id,
-                            ),
-                            session_id=session_id,
-                            timeout=0,
-                        )
+        ctx.register_hook("post_llm_call", _on_post_llm_call)
+        logger.debug("LCM registered post_llm_call hook for per-turn ingest")
+        try:
+            ctx.register_hook("pre_api_request", _on_live_delegate_child_list)
+        except Exception as exc:
+            logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
+        if active and config.turn_start_defer_ceiling:
+            # Hermes reports the normalized finish reason only through this hook; its usage never carries one.
+            def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
+                if active and session_id and turn_id:
+                    use_active_lcm_engine(
+                        lambda active_engine: active_engine._note_turn_start_defer_response(
+                            finish_reason, turn_id=turn_id,
+                        ),
+                        session_id=session_id,
+                        timeout=0,
+                    )
 
-                try:
-                    register_hook("post_api_request", _on_post_api_request)
-                except Exception as exc:
-                    logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
-        else:
-            logger.warning(
-                "LCM-X: this Hermes host has no plugin register_hook (below the supported floor); "
-                "the per-turn ingest hook is not registered. Upgrade Hermes."
-            )
+            try:
+                ctx.register_hook("post_api_request", _on_post_api_request)
+            except Exception as exc:
+                logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 

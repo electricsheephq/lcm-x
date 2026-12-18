@@ -1,5 +1,10 @@
 """Tool schemas for LCM — what the LLM sees."""
 
+_MESSAGE_TIME_BOUNDS_DESCRIPTION = (
+    "Uses the message's own time when the host gave a trustworthy one "
+    "(not before 2000 and not more than 5 minutes after LCM stored it), else its stored time."
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -125,15 +130,21 @@ LCM_GREP = {
             "time_from": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    "Optional inclusive minimum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; "
-                    "naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
+                    f"Optional inclusive minimum message time. {_MESSAGE_TIME_BOUNDS_DESCRIPTION} "
+                    "Accepts Unix seconds (number or numeric "
+                    "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
+                    "summaries whose covered span overlaps the window. Role or conversation filters return raw "
+                    "message hits only."
                 ),
             },
             "time_to": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    "Optional inclusive maximum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; "
-                    "naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
+                    f"Optional inclusive maximum message time. {_MESSAGE_TIME_BOUNDS_DESCRIPTION} "
+                    "Accepts Unix seconds (number or numeric "
+                    "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
+                    "summaries whose covered span overlaps the window. Role or conversation filters return raw "
+                    "message hits only."
                 ),
             },
         },
@@ -153,8 +164,9 @@ LCM_RECALL = {
         "Not for retrieving exact/verbatim text within a known time range — "
         "use lcm_grep(mode='full_text') for that. Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft "
-        "ranking boosts, not filters; explicit session exclusions are hard filters. For hard time bounds "
-        "use lcm_grep time_from/time_to. "
+        "ranking boosts, not filters; explicit session exclusions are hard filters. "
+        "Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or "
+        "timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. "
         "Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact "
         "refs into answer-ready evidence windows without running another search."
     ),
@@ -232,6 +244,22 @@ LCM_RECALL = {
                     "Opt in to source-backed occurrence-time fields on exact message "
                     "evidence. Unknown remains valid and observation time is never "
                     "silently used as event time."
+                ),
+            },
+            "time_from": {
+                "anyOf": [{"type": "number"}, {"type": "string"}],
+                "description": (
+                    "Optional inclusive lower bound in Unix seconds (number or numeric string) or timezone-aware "
+                    f"ISO 8601 (Z or offset). {_MESSAGE_TIME_BOUNDS_DESCRIPTION} Matches summaries whose covered span "
+                    "reaches this bound."
+                ),
+            },
+            "time_to": {
+                "anyOf": [{"type": "number"}, {"type": "string"}],
+                "description": (
+                    "Optional inclusive upper bound in Unix seconds (number or numeric string) or timezone-aware "
+                    f"ISO 8601 (Z or offset). {_MESSAGE_TIME_BOUNDS_DESCRIPTION} Matches summaries whose covered span "
+                    "starts by this bound."
                 ),
             },
         },
@@ -906,9 +934,11 @@ LCM_RETRIEVE = {
 LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
-        "Retrieve recent conversation summaries by a natural UTC time period. "
-        "Ready temporal rollups are served when available; otherwise the tool "
-        "transparently falls back to existing leaf summaries in the same window."
+        "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
+        "The open day uses summaries and uncovered message handles. Newly composed sections name their "
+        "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
+        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
+        "coverage result."
     ),
     "parameters": {
         "type": "object",
@@ -917,7 +947,8 @@ LCM_RECENT = {
                 "type": "string",
                 "description": (
                     "UTC period: today, yesterday, Nd (for example 7d), week, "
-                    "month, date:YYYY-MM-DD, or last Nh (for example last 6h)."
+                    "month, date:YYYY-MM-DD, month:YYYY-MM, week:YYYY-Www (ISO week), "
+                    "or last Nh (an exact rolling interval, for example last 6h)."
                 ),
             },
             "scope": {
@@ -987,11 +1018,15 @@ LCM_LOAD_SESSION = {
             },
             "time_from": {
                 "type": "number",
-                "description": "Optional inclusive minimum message timestamp (Unix seconds).",
+                "description": (
+                    f"Optional inclusive minimum message time (Unix seconds). {_MESSAGE_TIME_BOUNDS_DESCRIPTION}"
+                ),
             },
             "time_to": {
                 "type": "number",
-                "description": "Optional inclusive maximum message timestamp (Unix seconds).",
+                "description": (
+                    f"Optional inclusive maximum message time (Unix seconds). {_MESSAGE_TIME_BOUNDS_DESCRIPTION}"
+                ),
             },
             "include_exact_ref": {
                 "type": "boolean",
@@ -1313,5 +1348,39 @@ def recall_guidance_schemas(schemas, variant):
                     **{key: {"type": "integer", "default": default, "description":
                              f"Rows {key} the anchor, clamped to 0..40; used only with anchor_store_id."}
                        for key, default in (("before", 6), ("after", 12))}}}}
+        selected.append(schema)
+    return selected
+
+
+def local_day_schemas(schemas, calendar):
+    """Advertise calendar dates in the configured zone when local days are on."""
+    if not calendar.enabled:
+        return schemas
+    selected = []
+    for schema in schemas:
+        if schema.get("name") == "lcm_recent":
+            params = schema["parameters"]
+            period = params["properties"]["period"]
+            schema = {
+                **schema,
+                "description": schema["description"].replace(
+                    "composed by UTC day", f"composed by day in the {calendar.name} time zone"),
+                "parameters": {**params, "properties": {**params["properties"], "period": {
+                    **period,
+                    "description": period["description"].replace("UTC period:", f"Period in {calendar.name} days:")
+                    + f" Dates, today and yesterday are {calendar.name} dates; window instants stay in UTC.",
+                }}},
+            }
+        elif schema.get("name") in {"lcm_grep", "lcm_recall"}:
+            params = schema["parameters"]
+            properties = dict(params["properties"])
+            for name, edge in (("time_from", "start"), ("time_to", "end")):
+                bound = properties[name]
+                properties[name] = {
+                    **bound,
+                    "description": bound["description"]
+                    + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
+                }
+            schema = {**schema, "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected

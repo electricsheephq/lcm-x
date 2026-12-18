@@ -23,6 +23,10 @@ class _ClosedBeforeQuery(AssertionError):
     pass
 
 
+# Liveness bounds only: a passing run never waits. One second was too short for a loaded runner to open a store.
+_PROBE_WAIT_S = 30.0
+
+
 @pytest.mark.parametrize("action", ["third-key-eviction", "reset"])
 def test_handed_out_vector_store_survives_until_query(tmp_path, monkeypatch, action):
     # Isolate this pool so cleanup never closes stores owned by another test.
@@ -40,7 +44,7 @@ def test_handed_out_vector_store_survives_until_query(tmp_path, monkeypatch, act
         result = original(engine, **kwargs)
         if engine is engines[0]:
             acquired.set()
-            if not proceed.wait(1):
+            if not proceed.wait(_PROBE_WAIT_S):
                 raise RuntimeError("probe did not release the query")
         return result
 
@@ -76,15 +80,15 @@ def test_handed_out_vector_store_survives_until_query(tmp_path, monkeypatch, act
     evictor = threading.Thread(target=evict, daemon=True)
     reader.start()
     try:
-        assert acquired.wait(1), "requester did not acquire its store"
+        assert acquired.wait(_PROBE_WAIT_S), "requester did not acquire its store"
         evictor.start()
-        evictor.join(1)
+        evictor.join(_PROBE_WAIT_S)
         assert not evictor.is_alive(), "eviction did not complete"
     finally:
         proceed.set()
-        reader.join(1)
+        reader.join(_PROBE_WAIT_S)
         if evictor.ident is not None:
-            evictor.join(0.5)
+            evictor.join(_PROBE_WAIT_S)
         assert not reader.is_alive() and not evictor.is_alive(), "probe leaked a worker"
         retrieval_core._reset_vector_store_pool()
     assert len(outcomes) == 1, outcomes

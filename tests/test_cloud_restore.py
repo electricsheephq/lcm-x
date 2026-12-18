@@ -17,6 +17,9 @@ from tests.test_cloud_copy import (COPY, PREFIX, ROOT, capture_store, checked, e
                                   fingerprint, fixture as capture_fixture, grow, pub)
 
 
+V2_DIGEST = 'sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0'
+
+
 @pytest.fixture
 def fixture(tmp_path):
     return capture_fixture.__wrapped__(tmp_path)
@@ -63,6 +66,8 @@ def test_A1_rebuild(fixture, tmp_path):
 
 
 def test_v2_restores_v1_replica(fixture, tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, 'CONTRACT_VERSION', 2)
+    monkeypatch.setattr(cp, 'CONTRACT_DIGEST', V2_DIGEST)
     with closing(sqlite3.connect(fixture[0] / 'lcm.db')) as conn, conn:
         conn.execute('DROP INDEX idx_msg_session_tool_call')
     with monkeypatch.context() as old:
@@ -77,6 +82,8 @@ def test_v2_restores_v1_replica(fixture, tmp_path, monkeypatch):
 
 
 def test_v1_refuses_v2_replica(fixture, tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, 'CONTRACT_VERSION', 2)
+    monkeypatch.setattr(cp, 'CONTRACT_DIGEST', V2_DIGEST)
     assert pub(fixture)['stamp']['contract']['version'] == 2
     monkeypatch.setattr(cp, 'CONTRACT_VERSION', 1)
     fixture[1].calls.clear()
@@ -315,6 +322,16 @@ def test_A4_isolation(fixture, tmp_path):
     assert (tmp_path / 'restored/lcm.db').read_bytes() == checked(fixture).read_bytes()
     assert (tmp_path / 'restored/manifest.json').read_bytes() == head_path(fixture, 1).read_bytes()
     assert fingerprint(fixture[0]) == before
+    custom_home = tmp_path / 'custom-host-home'
+    custom_home.mkdir()
+    isolated_env = {k: v for k, v in env.items() if k != 'HERMES_HOME'}
+    refused = subprocess.run([sys.executable, '-I', '-S', '-B', str(ROOT / 'scripts/lcm_x_cloud.py'),
+                              'restore', '--copy-id', COPY, '--bucket-dir', str(fixture[1].inner.root),
+                              '--prefix', 'copies', '--generation', '1',
+                              '--hermes-home', str(custom_home), '--to', str(custom_home / 'restored')],
+                             capture_output=True, text=True, env=isolated_env, timeout=90)
+    assert refused.returncode == 2, refused.stderr + refused.stdout
+    assert json.loads(refused.stdout)['code'] == 'restore_target_is_home'
 
 
 @pytest.mark.parametrize('force_copy', [False, True])

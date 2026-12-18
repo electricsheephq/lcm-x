@@ -144,6 +144,10 @@ def doctor_engine(
     tmp_path: Path, case: str, patch: pytest.MonkeyPatch, *, trace: bool = False
 ) -> Iterator[Any]:
     # No session bind: no background work, host calls, or provider loads.
+    affected = case == "wal_affected"
+    patch.setattr(sqlite3, "sqlite_version_info", (3, 46, 1) if affected else (3, 53, 1))
+    if affected:
+        patch.setattr(sqlite3, "sqlite_version", "3.46.1")
     patch.setattr(tokens, "token_counter_status", lambda: {
         "counter": "char_estimate", "encoding": "", "state": "unavailable",
     })
@@ -249,9 +253,6 @@ def doctor_engine(
             owner._conn = replacement
             old.close()
         if not trace:
-            patch.setattr(
-                command, "sqlite_wal_reset_affected", lambda: case == "wal_affected"
-            )
             patch.setattr(
                 command, "stem_index_status", lambda conn: "fixture stem ready"
             )
@@ -472,6 +473,23 @@ def test_doctor_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     expected = json.loads((FIXTURES / "lcm_doctor.json").read_text())["cases"][case]
+    monkeypatch.setattr("hermes_lcm.store_owner.opener_profile", lambda _home: None)
+    identity_fields = list(expected["runtime_identity"].items())
+    owner_index = list(expected["runtime_identity"]).index("database_path_source") + 1
+    identity_fields.insert(owner_index, ("database_owner", {
+        "decision": "new", "stamp": None, "stamp_status": "none", "profile": None,
+        "path_owner": False, "shared_allowed": False, "refusal": "",
+    }))
+    expected["runtime_identity"] = dict(identity_fields)
+    # The existing cases have no two-window sessions. Keep their recorded
+    # output intact and assert the new check in its exact position.
+    checks = expected["checks"]
+    lifecycle = next(i for i, item in enumerate(checks) if item["check"] == "lifecycle_fragmentation")
+    checks.insert(lifecycle + 1, {
+        "check": "two_window_replay_copies",
+        "status": "pass",
+        "detail": {"row_count": 0, "unstamped": 0, "stamped_exact": 0, "session_count": 0, "sessions": []},
+    })
     with doctor_engine(tmp_path, case, monkeypatch) as engine:
         identity = observe_identity(engine, monkeypatch)
         actual = tools.lcm_doctor({}, engine=engine)
@@ -499,13 +517,10 @@ def test_doctor_read_order(
             assert events.index(save) < events.index(insert) < events.index(rollback)
         if surface == "text":
             guidance = events.index("call: doctor_guidance_for_checks")
+            assert events.index("call: sqlite_wal_reset_affected") < guidance
             assert all(
                 events.index("call: " + name) > guidance
-                for name in (
-                    "sqlite_wal_reset_affected",
-                    "stem_index_status",
-                    "host_uid_doctor_lines",
-                )
+                for name in ("stem_index_status", "host_uid_doctor_lines")
             )
 
 
@@ -662,8 +677,8 @@ def test_doctor_fresh_integrity(tmp_path, monkeypatch, scenario):
                 assert "long-lived connection" in detail and "unconfirmed" in detail
                 assert "only if" in guidance and "fresh" in guidance
                 assert guidance in text
-            else:
-                assert "restore from backup" in guidance
+            else:  # only the search index is damaged
+                assert "`/lcm doctor repair apply`" in guidance
                 assert guidance in text
 
 
@@ -687,11 +702,11 @@ def test_doctor_fresh_corruption_error(tmp_path, damage):
             for name in ("database_integrity", "sqlite_storage"):
                 assert checks[name]["status"] == "fail", checks[name]
                 assert "unconfirmed" not in str(checks[name]["detail"]), checks[name]
-                assert "restore from backup" in next(g["operator_action"] for g in payload["guidance"] if g["check"] == name)
+                assert "recover-damaged-store.md" in next(g["operator_action"] for g in payload["guidance"] if g["check"] == name)
             assert "status: issues-found" in text
             for prefix in ("sqlite_integrity: error:", "quick_check: error:"):
                 assert any(line.startswith(prefix) and "unconfirmed" not in line for line in text.splitlines()), text
-            assert "restore from backup" in text
+            assert "recover-damaged-store.md" in text
         finally:
             db.write_bytes(original)
 

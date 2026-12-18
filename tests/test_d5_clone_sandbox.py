@@ -23,8 +23,11 @@ def test_positive_control():
         provider.stop()
 
 
-def test_profile_allows_only_named_ports_and_socket_roots():
-    run_dir = Path.home() / "d5-clone-synthetic-run"  # Never created; outside every refused tree on macOS and Linux.
+def test_profile_allows_only_named_ports_and_socket_roots(monkeypatch):
+    # The suite's per-test home lies under pytest's base temp, which is /tmp on Linux, a refused tree. Use a home
+    # outside every refused tree on macOS and Linux; it is never created.
+    monkeypatch.setenv("HOME", "/nonexistent-d5-home")
+    run_dir = Path.home() / "d5-clone-synthetic-run"
     text = sandbox.profile([8123], [run_dir])
     assert "(deny network-outbound)" in text
     assert '(remote ip "localhost:8123")' in text

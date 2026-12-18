@@ -46,6 +46,7 @@ dag: Any = importlib.import_module("hermes_lcm.dag")
 tokens: Any = importlib.import_module("hermes_lcm.tokens")
 leaf_prep: Any = importlib.import_module("hermes_lcm.leaf_prep")
 host_uid_emit: Any = importlib.import_module("hermes_lcm.host_uid_emit")
+config: Any = importlib.import_module("hermes_lcm.config")
 harness: Any = importlib.import_module("tests.harness")
 GOLDEN = Path(__file__).parents[1] / "fixtures" / "compress_trace.json"
 Trace = list[str]
@@ -419,7 +420,13 @@ OBSERVED_ATTRIBUTES = (
     "_compress_host_rows_consumed",
     "_compress_lcm_bypassed_session",
     "_compress_occurrences",
+    "_compress_owner_depth",
     "_compress_run",
+    "_compression_attempt_generation",
+    "_compression_boundary_ingest_pending",
+    "_compression_cancelled_check_owner",
+    "_compression_telemetry_seed",
+    "_compression_working_attempt_generation",
     "_config",
     "_context_aware_leaf_cap",
     "_conversation_id",
@@ -462,6 +469,7 @@ OBSERVED_ATTRIBUTES = (
     "_last_compression_noop_reason",
     "_last_compression_status",
     "_last_condensation_suppressed_reason",
+    "_last_deadline_yield",
     "_last_gate_tokens",
     "_last_hidden_backlog",
     "_last_leaf_content_filter_error",
@@ -498,12 +506,14 @@ OBSERVED_ATTRIBUTES = (
     "_overflow_recovery_assembly_cap",
     "_pending_context_anchor_messages",
     "_pending_emission_candidates",
+    "_pending_host_session_id",
     "_prepare_retained_user_anchor",
     "_pressure_yield_invocation_verdict",
     "_pressure_yield_tail_token_limit",
     "_primary_summary_route",
     "_rebind_after_unadopted_compaction_commit",
     "_record_successful_compaction_telemetry",
+    "_recovery_streak",
     "_refresh_raw_backlog_debt",
     "_remember_generated_ignored_dependent_reply",
     "_replay_occurrences",
@@ -515,6 +525,8 @@ OBSERVED_ATTRIBUTES = (
     "_select_oldest_leaf_chunk",
     "_serialize_messages_with_clip",
     "_session_id",
+    "_session_owner_backoff",
+    "_session_owner_warning_keys",
     "_should_force_overflow_recovery",
     "_should_run_deferred_maintenance",
     "_start_sweep_budget_hold",
@@ -527,10 +539,14 @@ OBSERVED_ATTRIBUTES = (
     "_store_complete_escaped",
     "_store_complete_excluded",
     "_store_complete_hole",
+    "_store_complete_larger",
+    "_store_complete_larger_stamp_charge",
     "_store_complete_order",
+    "_store_complete_substitutes",
     "_stored_publication_filter_exclusions",
     "_stub_first_exit",
     "_stub_first_exit_now",
+    "_stuck_window_reset_enabled",
     "_summarize_leaf_chunk_with_rescue",
     "_summary_frontier_tokens",
     "_summary_route_available",
@@ -546,6 +562,8 @@ OBSERVED_ATTRIBUTES = (
     "_thread_context",
     "_thread_context_session_id",
     "_unattributed_leaf_warned",
+    "_walk_reruns",
+    "_walk_seconds",
     "_working_leaf_chunk_tokens",
     "_write_generated_ignored_placeholder_hash_counts",
     "_write_generated_ignored_placeholder_hash_ordinals",
@@ -592,11 +610,16 @@ class Canonical:
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             return {f.name: self.value(getattr(value, f.name), f"{path}.{f.name}")
                     for f in dataclasses.fields(value)}
-        if isinstance(value, (escalation.ForegroundBudget, escalation.ForegroundEstimates)):
+        if isinstance(value, escalation.ForegroundEstimates):
+            # #3081: the larger-leaf pace has its own regressions. Keep the legacy budget counters in the trace.
+            return self.value({k: v for k, v in vars(value).items() if k != "leaf_seconds_per_token"}, path)
+        if isinstance(value, escalation.ForegroundBudget):
             return self.value(vars(value), path)
         if isinstance(value, dict):
             # These keys are Python object identities, not durable store IDs.
-            identity_keys = path.endswith(("store_ids_by_message_id", "_compress_occurrences", "_no_progress_public_rows"))
+            identity_keys = path.endswith(("store_ids_by_message_id", "_compress_occurrences", "_no_progress_public_rows",
+                                           "_store_complete_substitutes")) or (
+                path.endswith("_store_complete_order") and value != {"absent": True})
             return {(f"<message-{i}>" if identity_keys else str(k)): self.value(v, f"{path}.{k}")
                     for i, (k, v) in enumerate(value.items(), 1)}
         if isinstance(value, (list, tuple)):
@@ -865,9 +888,19 @@ def prepared_state(engine: Any, canonical: Canonical) -> Any:
 def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for name in OBSERVED_ATTRIBUTES:
+        if name == "_store_complete_substitutes" and not config.host_uid_recognition_enabled():
+            continue  # Only UID-recognition passes can populate this scratch map.
         if name in THREAD_LOCAL_ATTRIBUTES:
             continue
+        if name == "_recovery_streak" and not getattr(engine, name, None):
+            continue
+        if name in {"_store_complete_larger", "_store_complete_larger_stamp_charge"}:
+            continue  # #3081: scratch of one choice. The larger leaf has its own regressions.
         value = observed_attribute(engine, name)
+        if name == "_stuck_window_reset_enabled" and value is True:
+            continue  # The trace records changes from the default switch position.
+        if name in {"_pending_host_session_id", "_session_owner_backoff", "_session_owner_warning_keys"} and not value:
+            continue
         if name == REFUSED_INPUT and value is None:
             continue
         if name == "_store":
@@ -968,8 +1001,9 @@ def leaf_selection_probe(engine: Any, case: Scenario, provider: Any, events: Tra
     if case.setup == "prepared-split":
         assert "host_unit_split" in rejections
     if case.setup == "prepared-input-price-change":
-        assert counts["split_input"] == counts["rerun"] == 1
-        assert not pending_rerun and rejections == ["host_unit_split"]
+        assert counts["matched"] == counts["matched_input"] > 0
+        assert counts["split_input"] == counts["rerun"] == 0
+        assert not pending_rerun and not rejections
     events.append("selection probes " + encoded(counts) + " rejections=" + encoded(rejections))
 
 
@@ -1019,8 +1053,8 @@ def observe(case: Scenario, root: Path) -> Trace:
                     while frame is not None:
                         names.add(frame.f_code.co_name)
                         frame = frame.f_back
-                    # The host reprices one image after matching. Real input
-                    # budgeting then cuts the prepared unit and reruns the pass.
+                    # The host reprices one image after matching. The prepared
+                    # recheck still accepts the same covered rows.
                     if (not changed and "_store_complete_input" in names and "_compress_impl" in names
                             and "_match_prepared_leaf" not in names):
                         changed = True

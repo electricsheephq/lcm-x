@@ -82,7 +82,7 @@ def store(tmp_path, monkeypatch):
         "VALUES(?,?,?,?,?,?,?)",
         [(f"session-{i % 3}", "telegram" if i % 2 else "unknown", f"conv-{i % 2}",
           ("user", "assistant", "tool")[i % 3], "needle alpha beta filler", float(i // 3),
-          1700000000.1234567) for i in range(400)],
+          float(i // 3)) for i in range(400)],
     )
     result._conn.commit()
     yield result

@@ -8,6 +8,7 @@ import fnmatch
 import os
 import sys
 import importlib.util
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tests.phase0_hygiene import product_env_keys
@@ -22,6 +23,15 @@ _OPTIONAL_HOST_IMPORTS = {"hermes_lcm.engine": {"agent", "agent.context_engine"}
 repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)
 if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
+
+# Hermes has a tools package. This checkout's tools.py would hide it.
+if _host_src := os.environ.get("LCM_REAL_HERMES_SRC"):
+    _host_tools = Path(_host_src) / "tools" / "__init__.py"
+    if _host_tools.is_file() and "tools" not in sys.modules:
+        _host_spec = importlib.util.spec_from_file_location(
+            "tools", _host_tools, submodule_search_locations=[str(_host_tools.parent)])
+        sys.modules["tools"] = importlib.util.module_from_spec(_host_spec)
+        _host_spec.loader.exec_module(sys.modules["tools"])
 
 # Register the plugin directory as a proper package
 plugin_dir = Path(__file__).resolve().parent.parent
@@ -90,6 +100,35 @@ def _check_real_host_environment(request):
         pytest.fail(f"{request.node.nodeid} leaked host environment: {', '.join(changes)}")
 
 
+@pytest.fixture
+def fixed_sqlite(monkeypatch):
+    """Run as on an SQLite without the WAL-reset bug (#1085), whatever this Python links.
+
+    For tests that replace ``sqlite3.connect``, look at the connection's class or compare its statements.
+    test_issue_1085_held_checkpoints.py covers the other case.
+    """
+    from hermes_lcm import db_bootstrap
+
+    monkeypatch.setattr(db_bootstrap, "sqlite_wal_reset_affected", lambda: False)
+
+
+@pytest.fixture
+def rollup_clock(monkeypatch):
+    from hermes_lcm import rollup_builder, rollup_store
+
+    # Friday: three- and four-day-old leaves are in the still-open ISO week.
+    clock = [datetime(2026, 7, 17, 12, tzinfo=timezone.utc)]
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(rollup_builder, "datetime", FrozenDateTime)
+    monkeypatch.setattr(rollup_store, "datetime", FrozenDateTime)
+    return clock
+
+
 @pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.latency, id="latency")], ids=["correctness", "latency"])
 def latency_check(request):
     """Keep correctness in PR CI; enable elapsed bounds only in the nightly cell."""
@@ -123,7 +162,11 @@ def _isolate_product_environment(monkeypatch, request, tmp_path_factory):
         monkeypatch.delenv(key, raising=False)
     # A unique, not-yet-created home per test; requesting tmp_path here would create ~7,600 directories.
     test_id = hashlib.sha1(request.node.nodeid.encode()).hexdigest()[:16]
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path_factory.getbasetemp() / "hermes-home" / test_id))
+    base = tmp_path_factory.getbasetemp()
+    monkeypatch.setenv("HERMES_HOME", str(base / "hermes-home" / test_id))
+    # HOME as well: a fallback to ~ (Path.home(), expanduser) must never reach the runner's real home. Not created,
+    # like HERMES_HOME; a test that needs a real home directory sets its own.
+    monkeypatch.setenv("HOME", str(base / "home" / test_id))
 
 
 @pytest.fixture(autouse=True)
@@ -135,6 +178,14 @@ def _host_aux_client_resolves_through_sys_modules(monkeypatch):
     package = sys.modules.get("agent")
     if package is not None:
         monkeypatch.delattr(package, "auxiliary_client", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_pause_of_larger_summaries():
+    """#3081: a larger summary request that fails pauses them for the whole process, so for later tests too."""
+    escalation = sys.modules.get("hermes_lcm.escalation")
+    if escalation is not None:
+        escalation.larger_input_paused_until.clear()
 
 
 _MAINTENANCE_SCHEDULERS = ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER")
@@ -179,6 +230,23 @@ def _isolate_embedding_process_state(request):
             patch.setattr(provider, "_FASTEMBED_MODELS", {})
             patch.setattr(provider, "_FASTEMBED_BUILD_LOCKS", {})
         if maintenance is not None:
+            # Keep the original objects so imports and other retained references
+            # see the reset even when a test temporarily patches a module attribute.
+            registration_state = (
+                maintenance._CLOUD_REGISTRATION_HOLDS,
+                maintenance._CLOUD_REGISTRATION_SUMMARY_FAILED,
+                maintenance._CLOUD_ACTIVE_SETUPS,
+                maintenance._CLOUD_SETUP_CHANGE_WARNED,
+                maintenance._LAST_PASS,
+                maintenance._FAILURES,
+                maintenance._FAILURE_WARNED,
+                maintenance._CLOUD_NO_PROGRESS_UNTIL,
+                maintenance._CLOUD_UNCERTAIN_RETRY_AT,
+                maintenance._CLOUD_REJECTED_UNTIL,
+            )
+            with maintenance._STATE_LOCK:
+                for state in registration_state:
+                    state.clear()
             patch.setattr(maintenance, "_PREPARE", {})
             patch.setattr(maintenance, "_PREPARE_RETRY", {}, raising=False)
             patch.setattr(maintenance, "_PREPARE_READY", {})
@@ -186,10 +254,16 @@ def _isolate_embedding_process_state(request):
             if request.node.path.name != "test_issue_1586_local_precursor.py":
                 patch.setattr(maintenance, "start_local_model_prepare", lambda *_a, **_k: False)
         yield
-        thread = getattr(maintenance, "_PREPARE_THREAD", None)
-        if thread is not None:
-            thread.join(5)
-            assert not thread.is_alive(), "model preparation outlived its test"
+        try:
+            thread = getattr(maintenance, "_PREPARE_THREAD", None)
+            if thread is not None:
+                thread.join(5)
+                assert not thread.is_alive(), "model preparation outlived its test"
+        finally:
+            if maintenance is not None:
+                with maintenance._STATE_LOCK:
+                    for state in registration_state:
+                        state.clear()
 
 
 @pytest.fixture(autouse=True)

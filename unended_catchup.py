@@ -10,6 +10,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
+from .db_bootstrap import writer_connection
 from .engine_registry import live_bound_session_ids
 from .host_row_recovery import _valid_suffix
 from .host_uid import _is_fork_child
@@ -98,12 +99,14 @@ def _store_candidate(engine_cls, config, home, db_path, row, messages, window):
         det._close_storage()
 
 
-def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, window, handle, profile, bind_time):
+def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, window, handle, profile, bind_time,
+              *, marker_home=None):
     try:
-        with closing(sqlite3.connect(db_path, timeout=1.0)) as store, closing(sqlite3.connect(
+        with closing(writer_connection(db_path, timeout=1.0)) as store, closing(sqlite3.connect(
                 Path(state_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)) as host:
-            marker_key = 'unended_catchup_since:' + hashlib.sha256(home.encode()).hexdigest()[:16]
-            key = (str(Path(db_path).resolve()), home)
+            marker_home = home if marker_home is None else marker_home
+            marker_key = 'unended_catchup_since:' + hashlib.sha256(marker_home.encode()).hexdigest()[:16]
+            key = (str(Path(db_path).resolve()), marker_home)
             with _LOCK:
                 since = _MARKERS.get(key)
             if since is None:  # idempotent write and read outside _LOCK, which the session-start enqueue also takes
@@ -180,8 +183,10 @@ class UnendedCatchupMixin:
                     or self._thread_context_stateless() or self._thread_context_has_auxiliary_session(self._session_id)
                     or getattr(self, '_host_session_db', None) is None):
                 return
-            home, now = str(Path(self._hermes_home).resolve()), _now()
-            key = (self._store.db_identity, home)
+            marker_home, now = str(Path(self._hermes_home).resolve()), _now()
+            # Keep the existing activation marker and cadence for empty-home engines.
+            home = marker_home if self._hermes_home else self._hermes_home
+            key = (self._store.db_identity, marker_home)
             with _LOCK:
                 if now - _SEEN.get(key, float('-inf')) < 600:
                     return
@@ -190,7 +195,7 @@ class UnendedCatchupMixin:
                 args = (type(self), config, home, db_path, str(self._state_db_path()), session_id,
                         self._session_platform, self.context_length, self._host_session_db, self._entity_profile_key(db_path), now)
                 scheduler_key = tuple('unended-catchup:' + hashlib.sha256(k.encode()).hexdigest()[:16] for k in key)
-                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(scheduler_key, lambda: _catch_up(*args)):
+                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(scheduler_key, lambda: _catch_up(*args, marker_home=marker_home)):
                     _SEEN[key] = now
         except Exception:
             logger.debug('LCM unended catch-up enqueue unavailable')

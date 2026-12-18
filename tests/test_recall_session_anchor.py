@@ -49,9 +49,10 @@ def test_anchor_window_clamps_ownership_and_cursor(orchard, monkeypatch):
     e = orchard
     ids = []
     for i in range(100):
-        # load_session filters write time; host timestamps are stored as observed_at.
-        monkeypatch.setattr(tools.time, 'time', lambda i=i: float(i))
-        ids.append(e._store.append('window', {'role': 'user', 'content': f'row {i}', 'timestamp': i + 1000}))
+        # Host timestamps within the trusted range drive the time filter.
+        monkeypatch.setattr(tools.time, 'time', lambda i=i: float(1_700_000_000 + i))
+        ids.append(e._store.append('window', {'role': 'user', 'content': f'row {i}',
+                                              'timestamp': 1_700_000_000 + i - 1000}))
     changes = e._store.connection.total_changes
     def load(**kw):
         return json.loads(tools.lcm_load_session({'session_id': 'window', **kw}, engine=e))
@@ -64,7 +65,8 @@ def test_anchor_window_clamps_ownership_and_cursor(orchard, monkeypatch):
     assert row_ids(load(anchor_store_id=ids[50], before=99, after=99)) == ids[10:91]
     assert row_ids(load(anchor_store_id=ids[50], before=-1, after=0)) == ids[50:51]
     assert row_ids(load(anchor_store_id=ids[50], before=2, after=2,
-                        roles=['user'], time_from=50, time_to=51)) == ids[50:52]
+                        roles=['user'], time_from=1_700_000_000 + 50 - 1000,
+                        time_to=1_700_000_000 + 51 - 1000)) == ids[50:52]
     assert row_ids(load(anchor_store_id=ids[50], before=2, after=2, limit=2)) == ids[48:50]
     for bad in (1, 99999, True, 'bad', None):
         rejected = load(anchor_store_id=bad)
@@ -371,13 +373,13 @@ def test_rollover_hint_uses_anchor_owner(orchard, monkeypatch, kind):
     def summary(*args, **kw):
         if kind == 'summary':
             return [{'kind': 'summary', 'node_id': node_id, 'session_id': 'rollover',
-                     'store_id': store_id, 'snippet': 'orchard', 'timestamp': 1}], 'full', 1, 1, []
+                     'store_id': store_id, 'snippet': 'orchard', 'timestamp': 1}], 'full', 1, 1, [], None
         hits, leads = tools._lcm_recall_summary_source_hits(
             e, [(e._dag.get_node(node_id), 1.0)], current='session-cur',
             candidate_limit=kw['candidate_limit'], lead_limit=kw['lead_limit'], deadline=kw['deadline'])
         if kind == 'excerpt':
             hits[0]['session_id'] = 'rollover'
-        return hits, 'full', 1, 1, leads
+        return hits, 'full', 1, 1, leads, None
     monkeypatch.setattr(tools, '_lcm_recall_summary_arm', summary)
     result = json.loads(tools.lcm_recall({'query': 'orchard', 'detail': 'answer_ready',
                                        'include': 'summaries'}, engine=e))

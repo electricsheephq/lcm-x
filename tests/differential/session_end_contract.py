@@ -31,6 +31,15 @@ TOOL_CALL_INDEX = (
 )
 
 
+EVENT_SPAN_COLUMNS = ('event_earliest_at REAL', 'event_latest_at REAL', 'event_span_state TEXT')
+EVENT_SPAN_NAMES = tuple(column.split()[0] for column in EVENT_SPAN_COLUMNS)
+EVENT_SPAN_SUFFIX = ', ' + ', '.join(EVENT_SPAN_COLUMNS)
+EVENT_SPAN_INDEX = (
+    'index', 'idx_nodes_session_event_latest', 'summary_nodes',
+    'CREATE INDEX idx_nodes_session_event_latest ON summary_nodes(session_id, event_latest_at)',
+)
+
+
 def _b64(n):
     return base64.b64encode(bytes((i * 37 + 11) % 256 for i in range(n))).decode("ascii")
 
@@ -274,19 +283,40 @@ def _schema_matches(main, candidate):
     if main.keys() != candidate.keys():
         return False
     for path, baseline in main.items():
-        observed = candidate[path]
-        if TOOL_CALL_INDEX in observed and TOOL_CALL_INDEX not in baseline:
-            observed = list(observed)
-            observed.remove(TOOL_CALL_INDEX)
+        observed = list(candidate[path])
+        for index in (TOOL_CALL_INDEX, EVENT_SPAN_INDEX):
+            if index in observed and index not in baseline:
+                observed.remove(index)
+        for obj in baseline:
+            if obj[:3] != ('table', 'summary_nodes', 'summary_nodes'):
+                continue
+            body, close, tail = obj[3].rpartition(')')
+            expanded = (*obj[:3], body + EVENT_SPAN_SUFFIX + close + tail)
+            if obj not in observed and expanded in observed:
+                observed[observed.index(expanded)] = obj
         if observed != baseline:
             return False
     return True
+
+
+def _without_null_event_spans(baseline, observed):
+    result = observed.copy()
+    for path, before in baseline.items():
+        old = before.get('summary_nodes')
+        current = observed.get(path, {}).get('summary_nodes')
+        if old is None or current is None:
+            continue
+        columns, rows = current
+        if columns == old[0] + EVENT_SPAN_NAMES and all(row[-3:] == (None, None, None) for row in rows):
+            result[path] = dict(observed[path], summary_nodes=(old[0], [row[:-3] for row in rows]))
+    return result
 
 
 def judge(main, candidate, stage, *, case=None, mode=None, seen=None):
     for key in ('canonical', 'schema', 'tables', 'payload', 'pending', 'ledger', 'lifecycle'):
         if key == 'schema':
             assert _schema_matches(main[key], candidate[key]), f'{stage}: schema changed'
+            candidate = dict(candidate, tables=_without_null_event_spans(main['tables'], candidate['tables']))
             continue
         entries = [entry for entry in INTENDED_DIFFERENCES
                    if entry[0] == case and entry[1] in ('*', mode) and entry[2:4] == (stage, key)]

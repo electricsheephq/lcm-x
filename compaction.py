@@ -18,18 +18,22 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import sqlite3
 import sys
 import time
 from collections import Counter
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import lru_cache, partial, wraps
 from inspect import signature
-from threading import get_ident
+from itertools import zip_longest
+from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
+from .config import uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
 from .escalation import (
@@ -39,18 +43,35 @@ from .escalation import (
     SweepBudgetExhausted,
     UnattributedRescueRefused,
     _summary_call,
+    larger_input_paused_until,
+    pause_larger_input,
 )
-from .externalize import ingest_payload_writes, is_externalized_placeholder, payload_lookup_scope
+from .externalize import (
+    _is_standalone_externalized_placeholder,
+    extract_externalized_ref,
+    ingest_payload_writes,
+    is_externalized_placeholder,
+    payload_lookup_scope,
+)
 from .fresh_tail import tool_group_safe_end
+from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
-from .lifecycle_state import LifecycleBindingChangedError, LifecyclePublicationConflictError
-from .message_analysis import _is_codex_interim
-from .message_content import text_content_for_pattern_matching
+from .stuck_window import ResetPass
+from .lifecycle_state import (
+    LifecycleBindingChangedError,
+    LifecycleOtherWindowConflictError,
+    LifecyclePublicationConflictError,
+    provisional_publication_owners,
+    select_unpublished_provisional_rows,
+)
+from .message_analysis import _is_codex_interim, _tool_call_id
+from .message_content import _TEXT_PART_TYPES, _part_type, normalize_content_value, text_content_for_pattern_matching
 from .reconcile import (
     _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
     _COMPACTION_COMMIT_PROOF_VERSION,
     _COMPACTION_COMMIT_PROOF_WIRE_VERSION,
+    _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
     _carrier_emission_key,
     _commit_proof_identity_digest,
     _emitted_user_replay_digest,
@@ -61,20 +82,44 @@ from .reconcile import (
     _project_emitted_occurrences,
     _proof_user_identity,
 )
-from .sanitize import _contains_sensitive_redaction
+from .sanitize import _clean_active_assistant_message, _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
+from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, summary_part_renderings
+from .summary_stamps import (
+    DateAudit,
+    SenderOrigins,
+    citation_dates_enabled,
+    committed_stamp_times,
+    merge_append_source_ids,
+    message_stamps,
+    origin_tags_enabled,
+    record_summary_dates,
+    stamped_leaf_cost,
+    stamped_leaf_transcript_cap,
+    summary_policy_context,
+    warn_summary_annotation,
+    with_coverage_line,
+)
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 _UNPROVEN_FILTER_EXCLUSION = object()
 _RETAINED_NOOP_REASON = "leaf would end before an unresolved retained occurrence"  # #581; #1162 names the row
+_NO_LEAF_ASSEMBLY_SELECTION_ROOM = sys.maxsize
 
 logger = logging.getLogger(__name__)
+_strict_reset_attribution = ContextVar("_strict_reset_attribution", default=None)
 _compaction_binding_check = ContextVar("_compaction_binding_check", default=(None, None))
+_stamped_leaf_selection = ContextVar("_stamped_leaf_selection", default=(None, None))
+_leaf_budget_scope = ContextVar("_leaf_budget_scope", default=(None, None))
+_hidden_leaf_sizing = ContextVar("_hidden_leaf_sizing", default=None)
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
 _EXTRACTION_HEADROOM_SECONDS = 2.0  # overhead between the extraction timeout and the next admit
+_HIDDEN_LEAF_MAX_TOKENS = 80_000  # Upper target for a leaf made entirely of hidden rows.
+_LARGER_INPUT_PAUSE_LOCK = Lock()
 _DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE = 0.25
 # Bound host row savings between the local count and four times that count.
 _DEPTH_TOKEN_SCALE_MIN = 1.0
@@ -93,6 +138,19 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
     "source_wrong_depth",
     "source_already_claimed",
 })
+
+
+def _has_embedded_payload_marker(content):
+    # Replay identity extracts the ref from the whole serialized content.
+    replay_text = content if isinstance(content, str) else normalize_content_value(content)
+    if not extract_externalized_ref(replay_text or ""):
+        return False
+    if isinstance(content, list) and len(content) == 1:
+        content = content[0]
+        if (isinstance(content, dict) and content.keys() <= {"type", "text", "cache_control"}
+                and _part_type(content) in _TEXT_PART_TYPES):
+            content = content.get("text")
+    return not (isinstance(content, str) and _is_standalone_externalized_placeholder(content))
 
 
 _PROGRESS_FIELDS = ("role", "content", "tool_call_id", "tool_calls")
@@ -153,6 +211,26 @@ def _reports_progress(operation):
 
 
 @dataclass
+class _CompactionUidDropState(_UidDropState):
+    adopt_before_stop: bool = False
+    drop_stage_reached: bool = False
+
+
+@dataclass
+class _LeafBudgetCache:
+    rows: dict = field(default_factory=dict)
+    labels: dict = field(default_factory=dict)
+    quotes: dict = field(default_factory=dict)
+    selection: dict = field(default_factory=dict)
+    ancestry: dict = field(default_factory=dict)
+    merge_bases: dict[int, int] = field(default_factory=dict)
+    merge_checked: set[int] = field(default_factory=set)
+    focus_topic: str | None = None
+    frontier: int = 0
+    failed: bool = False
+
+
+@dataclass
 class _CompressionState:
     """Per-invocation phase results; engine-owned state stays on the engine."""
 
@@ -166,16 +244,24 @@ class _CompressionState:
     force_overflow: bool = False
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
+    replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
+    synthesized_head_ids: set[int] = field(default_factory=set)
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
+    window_reset_input: tuple = ()
+    window_reset: ResetPass | None = None
+    replay_messages: List[Dict[str, Any]] = field(default_factory=list)  # #2819: the full post-ingest view
     pressure_messages: List[Dict[str, Any]] = field(default_factory=list)
     estimated_active_tokens: int = 0
     threshold_full_sweep_active: bool = False
     budget: Optional[ForegroundBudget] = None
     sweep_deadline: float = 0.0
+    deadline_eligible: bool = False  # #2924: an automatic pre-API pass may yield at the ingest deadline
+    walk_before: tuple = (0.0, 0)  # #2924: restart-walk seconds and reruns before this pass's ingest
     sweep_target_tokens: int = 0
     sweep_summary_prefix_before: int = 0
+    started_oversized: bool = False
     depth_target_tokens: int = 0
     depth_load_addend: int = 0
     depth_token_scale: float = 1.0
@@ -184,14 +270,19 @@ class _CompressionState:
     deferred_maintenance_active: bool = False
     max_leaf_passes: int = 0
     pre_leaf_condensation_passes: int = 0
+    pre_leaf_cached_condensation_passes: int = 0
     pre_leaf_condensation_reason: str = ""
     dropped_replayed_scaffold_messages: bool = False
+    skipped_unprojected_summary_head: bool = False
+    head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
     sweep_stop_reason: str = ""
     sweep_raw_drained: bool = False
     no_call_only: bool = False
+    sender_origins: SenderOrigins | None = None
+    larger_leaf_tried: bool = False  # #3081: this pass asked for a larger leaf, or had no time left to ask
     refused_input: Optional[tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]] = None
 
     leaf_passes: int = 0
@@ -201,6 +292,9 @@ class _CompressionState:
 
     level3_leaves: int = 0
     promoted_leaves: int = 0
+    slow_leaf: float = 0.0  # #3450: the usual time of one call, when two do not fit into this pass
+    merge_waits: bool = False  # #3450: the merge left this pass to a leaf
+    slow_merge_asked: bool = False  # #3450: a merge used time of this pass
 
     leaf_compacted_this_turn: bool = False
     prep_freed: int = 0
@@ -213,6 +307,17 @@ class _CompressionState:
     focus_topic: Optional[str] = None
     explicit_focus_topic: bool = False
     prep_enabled: bool = False
+    preparing_promotion: bool = False
+
+
+def _should_condense_before_foreground(
+    *, leaf_prep_enabled: bool, merge_prep_enabled: bool, sweep_active: bool,
+    started_oversized: bool, still_oversized: bool,
+) -> bool:
+    """Reserve time for foreground prefix repair when the pass needs it."""
+    return sweep_active and still_oversized and (
+        not (leaf_prep_enabled and merge_prep_enabled) or started_oversized
+    )
 
 
 @dataclass
@@ -223,12 +328,16 @@ class _LeafState:
     leading_anchor_count: int = 0
     publication_excluded_store_ids: List[int] = field(default_factory=list)
     filter_exclusion_proofs: Dict[int, Any] = field(default_factory=dict)
+    can_be_stored: Any = None  # #3548: set for the second choice; asked before every call
     hidden_backlog: Any = False
     copy_lookup: List[Any] = field(default_factory=list)
     candidate_start: int = 0
     premapped_store_ids: Optional[Dict[int, int]] = None
+    stamped_budget: int | None = None
 
     summary_input_chunk: List[Dict[str, Any]] = field(default_factory=list)
+    hidden_summary_budget: int | None = None
+    hidden_summary_route: str | None = None
     summary_order: Optional[Dict[int, int]] = None  # #2007: id(summary input row) -> store-order rank
     selected_raw_chunk: List[Dict[str, Any]] = field(default_factory=list)
     prepared: Any = None
@@ -240,6 +349,7 @@ class _LeafState:
     summary_text: str = ""
     level: int = 0
     rescue_attempts: int = 0
+    date_audit: DateAudit | None = None
 
     summary_tokens: int = 0
     anchored_input: Any = None
@@ -257,22 +367,77 @@ class _LeafState:
     to_compact: List[Dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass
+class _PreparedLeafProbe:
+    """Local log evidence from one prepared-leaf input check."""
+
+    consumption: tuple[list[int], list[int]] | None = None
+    none_reason: str = ""
+    walk_empty_reason: str = ""
+    blocked_row: tuple | None = None
+    excluded: int = 0
+    hole: int | Literal["na"] | None = None
+
+
+@dataclass
+class _PreparedLeafRefusal:
+    tried: list[tuple[int, str]] = field(default_factory=list)
+    probe: _PreparedLeafProbe | None = None
+    error: str | None = None
+
+    @contextmanager
+    def guard(self, *, report_failure: bool = False):
+        """Protect capture and emission, reporting only if the chain is refused."""
+        try:
+            yield self.error is None
+        except Exception as exc:
+            self.error = type(exc).__name__
+        if report_failure and self.error is not None:
+            with suppress(Exception):
+                logger.debug("LCM prepared leaf refusal detail unavailable: %s", self.error)
+
+
+def _format_prepared_leaf_tried(tried: list[tuple[int, str]]) -> str:
+    entries = [f"{k}:{reason}" for k, reason in tried[:16]]
+    if len(tried) > 16:
+        entries.append(f"+{len(tried) - 16}more")
+    return ",".join(entries) or "na"
+
+
 def select_oldest_leaf_chunk(
     candidate_raw: List[Dict[str, Any]],
     working_leaf_chunk_tokens: int,
     carrier_remainder: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
+    def cost(msg):
+        # #2901: charge a generated carrier at the row the summarizer reads.
+        remainder = carrier_remainder(msg) if carrier_remainder is not None else None
+        return count_message_tokens(msg if remainder is None else {**msg, "content": remainder})
+
+    return select_leaf_by_cost(candidate_raw, working_leaf_chunk_tokens, cost)
+
+
+def select_leaf_by_cost(candidate_raw, budget, row_cost):
     selected: list[Dict[str, Any]] = []
     used = 0
     for msg in candidate_raw:
-        # #2901: a generated summary carrier is charged at the row the summariser reads (_leaf_summary_input)
-        remainder = carrier_remainder(msg) if carrier_remainder is not None else None
-        msg_tokens = count_message_tokens(msg if remainder is None else {**msg, "content": remainder})
-        if used + msg_tokens > working_leaf_chunk_tokens and selected:
+        msg_tokens = row_cost(msg)
+        if used + msg_tokens > budget and selected:
             break
         selected.append(msg)
         used += msg_tokens
     return list(candidate_raw[: tool_group_safe_end(candidate_raw, len(selected))])
+
+
+# #3450: after so many passes a merge that waits is tried beside the leaf again, whatever the last one took.
+_MERGE_RETRY_PASSES = 5
+
+# The host kinds a refusal log line may print; any other value prints "other" (the field is host data).
+_REFUSAL_LOG_DISPLAY_KINDS = frozenset({
+    "internal_notification", "process_complete", "async_delegation_complete", "background_result", "steer",
+    "failed_turn", "auto_continue", "model_switch", "personality_switch", "skill_invocation", "plugin_card",
+    "compaction_summary", "content_refused", "hidden", "note", "synthesized",
+})
 
 
 class CompactionMixin:
@@ -345,8 +510,12 @@ class CompactionMixin:
                 ceiling_tokens = self._turn_start_defer_ceiling_tokens(ceiling, self.context_length)
                 if tokens < ceiling_tokens:
                     with self._compaction_gate:
-                        level = logging.DEBUG if self._turn_start_defer_logged else logging.INFO
+                        # A turn that ended without a completion callback must not lend its logged flag to the next.
+                        armed = self._turn_start_defer_mid_turn_id
+                        same_turn = getattr(self, "_turn_start_defer_logged_turn_id", None) == armed
+                        level = logging.DEBUG if self._turn_start_defer_logged and same_turn else logging.INFO
                         self._turn_start_defer_logged = True
+                        self._turn_start_defer_logged_turn_id = armed
                         self._turn_start_deferred_checks += 1
                     try:
                         logger.log(
@@ -722,7 +891,11 @@ class CompactionMixin:
         so the pressure-yield gate judges tail blockage from the numbers the
         compaction pass would actually see.
         """
-        messages = self._without_known_head_copies(messages)
+        replayed_head_parts, carrier_sources, recovered_sources = [], {}, []
+        messages = self._without_known_head_copies(
+            messages, resolve_uids=True, rebuilt_heads=replayed_head_parts,
+            carrier_sources=carrier_sources, recovered_sources=recovered_sources,
+        )
         if not messages:
             return False, "empty message list", 0
         fresh_tail_start = self._fresh_tail_start(messages)
@@ -730,7 +903,33 @@ class CompactionMixin:
         if fresh_tail_start <= leading_anchor_count:
             return False, "no eligible raw backlog outside fresh tail", 0
 
-        candidate_raw = messages[leading_anchor_count:fresh_tail_start]
+        candidate_start = leading_anchor_count
+        if carrier_sources:
+            # Compress skips only the leading scaffold before selecting a leaf.
+            head_ids = {id(head) for head in replayed_head_parts}
+            while candidate_start < fresh_tail_start:
+                row = messages[candidate_start]
+                if id(row) not in head_ids and not self._is_replayed_context_scaffold_message(row):
+                    break
+                candidate_start += 1
+        candidate_indexes = list(range(candidate_start, fresh_tail_start))
+        if carrier_sources:
+            # The carrier proves whose text to replay, but that predecessor row
+            # can enter a leaf only through the usual raw store lineage.
+            restored_ids = {id(row) for _, row in recovered_sources}
+            addresses = {
+                (source["store_id"], source["session_id"]): source["content"] for source in carrier_sources.values()
+            }
+            needs_lineage = {
+                i for i in candidate_indexes if id(messages[i]) in restored_ids
+                or (type(messages[i].get("store_id")) is int and isinstance(messages[i].get("session_id"), str)
+                    and addresses.get((messages[i]["store_id"], messages[i]["session_id"])) ==
+                    (normalize_content_value(messages[i].get("content")) or ""))
+            }
+            if needs_lineage:
+                mapped = self._get_store_id_map_for_messages([messages[i] for i in candidate_indexes])
+                candidate_indexes = [i for i in candidate_indexes if i not in needs_lineage or id(messages[i]) in mapped]
+        candidate_raw = [messages[i] for i in candidate_indexes]
         if not candidate_raw:
             return False, "no eligible raw backlog outside fresh tail", 0
         generated_placeholder_hashes = self._load_generated_ignored_placeholder_hashes()
@@ -738,7 +937,7 @@ class CompactionMixin:
             store_id_scope = self._compress_run.preserve_store_ids()
             occurrences, v4 = self._replay_occurrences(messages)  # the complete list, sliced (A2, F5)
             self._compress_run.store_ids_by_message_id = self._get_store_id_map_for_messages(
-                candidate_raw, occurrences[leading_anchor_count:fresh_tail_start] if v4 else None
+                candidate_raw, [occurrences[i] for i in candidate_indexes] if v4 else None,
             )
             with store_id_scope:
                 filtered_candidate_raw: list[Dict[str, Any]] = []
@@ -804,6 +1003,12 @@ class CompactionMixin:
     def _working_leaf_chunk_tokens(self, raw_tokens_outside_tail: int) -> int:
         base = max(1, self._config.leaf_chunk_tokens)
         ctx_cap = self._context_aware_leaf_cap()
+        if (ctx_cap is not None and getattr(self._config, "summary_input_stamps", False)
+                and self._stamp_budget_enabled()):
+            cache = self._active_leaf_budget_cache()
+            ctx_cap = stamped_leaf_transcript_cap(
+                self._config, ctx_cap, focus_topic=cache.focus_topic if cache is not None else None,
+            )
         if ctx_cap is not None and base > ctx_cap:
             base = ctx_cap
         if not self._config.dynamic_leaf_chunk_enabled:
@@ -821,7 +1026,66 @@ class CompactionMixin:
         candidate_raw: List[Dict[str, Any]],
         working_leaf_chunk_tokens: int,
     ) -> List[Dict[str, Any]]:
+        if self._stamp_budget_enabled():
+            owner, cost = _stamped_leaf_selection.get()
+            if owner is not self:
+                cost = self._stamped_selection_cost(candidate_raw)
+            if cost is not None:
+                return select_leaf_by_cost(candidate_raw, working_leaf_chunk_tokens, cost)
         return select_oldest_leaf_chunk(candidate_raw, working_leaf_chunk_tokens, self._generated_context_carrier_remainder)
+
+    def _active_leaf_budget_cache(self):
+        owner, cache = _leaf_budget_scope.get()
+        return cache if owner is self else None
+
+    def _stamp_budget_enabled(self):
+        if not getattr(self._config, "summary_input_stamps", False):
+            return False
+        cache = self._active_leaf_budget_cache()
+        return cache is None or not cache.failed
+
+    def _stamped_selection_cost(self, messages):
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        direct = {id(message): full_map.get(id(message)) for message in messages}
+        return self._stamped_budget_cost(direct, selection=True)
+
+    def _stamped_budget_cost(self, direct, claims=None, *, selection=False):
+        cache = self._active_leaf_budget_cache()
+        if cache is not None and cache.failed:
+            return None
+        charges = cache.selection if selection and cache is not None else {}
+        try:
+            groups = self._leaf_source_groups(direct, claims or {})
+            pending = {identity: ids for identity, ids in groups.items() if (identity, ids) not in charges}
+            stamps = {}
+            if pending:
+                stamps = message_stamps(
+                    self._store.connection, pending,
+                    **({"row_cache": cache.rows, "include_sender": origin_tags_enabled(self._config)} if cache else {}),
+                )
+        except Exception as exc:
+            warn_summary_annotation("selected leaf stamps", exc)
+            if cache is not None:
+                cache.failed = True
+            return None
+        cost = stamped_leaf_cost(self._config, stamps, reserve_user_tag=True,
+                                 label_charges=cache.labels if cache else None,
+                                 quote_charges=cache.quotes if cache else None)
+        if not selection:
+            return cost
+
+        def charge(message):
+            key = (id(message), groups[id(message)])
+            if key not in charges:
+                remainder = self._generated_context_carrier_remainder(message)
+                charged = None if remainder is None else {**message, "content": remainder}
+                # Retain the object so its id cannot be reused during the pass.
+                tokens = cost(message, charged)
+                charges[key] = (message, tokens)
+                return tokens
+            return charges[key][1]
+
+        return charge
 
     def _stop_pass_for_shutdown(self) -> None:
         """#2101: a pass that stops for shutdown leaves the state of an identity no-op."""
@@ -855,9 +1119,15 @@ class CompactionMixin:
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
                  force: bool = False,
-                 bypass_cooldown: bool = False, *, host_pairs=(), caller_messages=None) -> List[Dict[str, Any]]:
+                 bypass_cooldown: bool = False, *, host_pairs=(), caller_messages=None, _lcm_admission=None) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure. ``bypass_cooldown`` is the
         host's mark of a recovery attempt (#608): the returned list fits under the compaction threshold."""
+        if self._pending_host_session_id and not self._session_id and not self._bypasses_lcm_context_management():
+            if reason := self._bind_cold_compress_session():
+                self._last_compression_status = "noop"
+                self._last_compression_noop_reason = reason
+                logger.info('LCM compaction stop: reason=noop leaves=0 progress=none refused="%s"', reason)
+                return messages
         caller = get_ident()
         # Bypass detection can inspect the auxiliary registry. Keep it outside the compaction gate.
         owned = not self._bypasses_lcm_context_management()
@@ -870,12 +1140,15 @@ class CompactionMixin:
         try:
             self._maybe_reclassify_late_auxiliary_before_compaction_write()
             with self._bypass_compression_binding() as bypassed:
+                if _lcm_admission is not None:
+                    _lcm_admission.append(bypassed)
                 if not bypassed:
                     if not owned:  # A bypass may have ended while the call was preparing.
                         with self._compaction_gate:
                             owned = self._claim_compress_owner(caller)
                             if not owned:
                                 return messages
+                    self._pending_after_pass_prompt = None
                     # Clear at foreground pass entry so even an early exit drops deferral for the host's overflow recheck.
                     self._turn_start_defer_mid_turn_id = None
                     self._end_turn_start_defer_episode()
@@ -910,6 +1183,23 @@ class CompactionMixin:
                 self._compaction_inflight -= 1
                 self._compaction_gate.notify_all()
 
+    def _recovery_store_mark(self):
+        try:
+            return self._commit_proof_last_store_id()
+        except sqlite3.Error:
+            return None
+
+    def _recovery_attempt(self, messages, bypass_cooldown):
+        previous = getattr(self, "_recovery_streak", None)
+        same_conversation = previous and previous[0] == self._conversation_id
+        if not self._session_id or not (bypass_cooldown or same_conversation):
+            return None, None
+        mark = self._recovery_store_mark()
+        if same_conversation and mark is not None and mark == previous[1] and len(messages) <= previous[2]:
+            return previous[3] + 1, mark
+        return (1 if bypass_cooldown else None), mark
+
+    @_uid_recognition_pass
     def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
                         host_pairs, caller_messages):
         handle = self._emission_handle
@@ -934,12 +1224,23 @@ class CompactionMixin:
         if thread_context is not None:
             thread_context.foreground_budget = budget
         returned = None
+        attempt, mark = None, None
         exit_capture = None
         # #2344: the pass maps id() of its own working copies to store ids; those copies die with the pass, so the
         # map must too, or a later ingest can match a reused address and store a carried ignored placeholder.
         store_id_scope = self._compress_run.preserve_store_ids()
         store_id_scope.__enter__()
+        uid_binding = self._uid_recognition_binding() if uid_recognition_enabled(self) else None
         binding_scope = _compaction_binding_check.set((self, binding_changed))
+        uid_drop_scope = _UID_DROP_INPUT.set(
+            _CompactionUidDropState(self, [], uid_binding) if uid_binding is not None else None
+        )
+        copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
+        leaf_budget_scope = None
+        if getattr(self._config, "summary_input_stamps", False):
+            leaf_budget_cache = _LeafBudgetCache()
+            leaf_budget_cache.focus_topic = focus_topic
+            leaf_budget_scope = _leaf_budget_scope.set((self, leaf_budget_cache))
         try:
             budget.pre_leaf = PhaseSqlTrace()  # #1127: timed until the first leaf call, or the stop before one
             budget.pre_leaf.install([(self._store, "_conn"), (self._store, "_write_lock"), (self._dag, "_conn"),
@@ -981,21 +1282,64 @@ class CompactionMixin:
             self._compaction_request.hold_fit_only_requested = bool(not force and not bypass_cooldown and self._hold_fit_only_applies(
                 current_tokens if current_tokens is not None else count_messages_tokens(messages)))
             with self._fresh_tail_pressure_yield_invocation(binding_changed):
-                result = self._compress_impl(
-                    messages,
-                    current_tokens=current_tokens,
-                    focus_topic=focus_topic,
-                    force=force,
-                    recovery_attempt=bypass_cooldown,
-                    **({"host_pairs": host_pairs} if host_pairs else {}),
-                )
-            if binding_changed():
+                strict_scope = _strict_reset_attribution.set(None)
+                try:
+                    result = self._compress_impl(
+                        messages,
+                        current_tokens=current_tokens,
+                        focus_topic=focus_topic,
+                        force=force,
+                        recovery_attempt=bypass_cooldown,
+                        **({"host_pairs": host_pairs} if host_pairs else {}),
+                    )
+                    reset = getattr(budget, "window_reset", None)
+                    if reset is not None and reset.masked and not (reset.published or reset.retry):
+                        self._ingest_cursor = len(reset.view)
+                        result = messages if reset.view == messages else self._sanitize_active_context_messages(reset.view)
+                finally:
+                    _strict_reset_attribution.reset(strict_scope)
+                    reset = getattr(budget, "window_reset", None)
+                    if reset is not None:
+                        reset.finish()
+            if uid_binding is None and binding_changed():  # #2851: main's place when the uid mode is not active
                 return caller_messages
             if self._compaction_is_closing():
                 self._stop_pass_for_shutdown()
                 returned = messages
                 return messages
+            occurrences = self._compress_occurrences
             self._compress_occurrences = None
+            scope = _UID_DROP_INPUT.get()
+            guarded_restore = stubbed_guard_restore = None
+            if scope is not None and scope.matches_binding():
+                restore_trimmed = False
+                if budget.leaves:
+                    guarded = self._guard_uid_covered_drop(result)
+                    restore_trimmed = scope.uid_trimmed and guarded is not result
+                    if restore_trimmed:
+                        guarded_restore = guarded
+                    result = guarded
+                    if binding_changed():
+                        return caller_messages
+                # The stub-first fallback assembles from pre-trim rows, as the ratio-0 immediate exit does.
+                elif scope.uid_trimmed and result is not messages and not self._stub_first_exit_now:
+                    restore_trimmed = True
+                if restore_trimmed:
+                    result = self._sanitize_active_context_messages(
+                        scope.before,
+                        insert_missing_tool_stubs=guarded_restore is not None or self._uid_restore_needs_tool_stubs(
+                            scope, adopt_before_stop=False, occurrences=occurrences,
+                        ),
+                    )
+                    if binding_changed():
+                        return caller_messages
+                    if guarded_restore is not None:
+                        stubbed_guard_restore = result
+                    if scope.matches_binding():
+                        self._ingest_cursor = len(result)
+                        self._compress_host_rows_consumed = 0
+            if uid_binding is not None and binding_changed():  # #2851: under the uid mode, after its block above
+                return caller_messages
             if (
                 isinstance(result, list)
                 and result is not messages
@@ -1007,28 +1351,66 @@ class CompactionMixin:
                 )
             ):
                 result = messages
+            if not force:
+                attempt, mark = self._recovery_attempt(caller_messages, bypass_cooldown)
             reason = self._survival_fit_reason or str(self._last_compression_status or "unknown")
-            result = self._survival_fit(messages, result, current_tokens,
-                                        summary_failure=budget.summary_failure if not self._survival_fit_reason else "",
-                                        fit_cause=self._last_compression_noop_reason if not self._survival_fit_reason else "",
-                                        **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown,
-                                                                  automatic=not force and not self._compress_forced_overflow
-                                                                  and self._last_compression_status != "error"))
+            def restore_escape_leaves(rows):
+                if not binding_changed() and (omission := getattr(budget, "escape_omission", None)):
+                    witnesses, render_escape_leaves = omission
+                    # Check the host restoration in LCMEngine.compress as well as this fit.
+                    if not self._escape_witnesses_remain(witnesses, self._keep_host_compress_rows(messages, rows)):
+                        restored = render_escape_leaves()
+                        if budget.leaves and (guarded := self._guard_uid_covered_drop(restored)) is not restored:
+                            restored = self._sanitize_active_context_messages(scope.before) if scope.uid_trimmed else guarded
+                        self._ingest_cursor = len(restored)
+                        self._survival_fit_emission = None
+                        return restored
+                return None
+
+            def fit(candidate, **kwargs):
+                return self._survival_fit(messages, candidate, current_tokens,
+                    summary_failure=budget.summary_failure if not self._survival_fit_reason else "",
+                    fit_cause=self._last_compression_noop_reason if not self._survival_fit_reason else "",
+                    **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown or attempt is not None,
+                                             attempt=attempt,
+                                             automatic=not force and not self._compress_forced_overflow
+                                             and self._last_compression_status != "error"), **kwargs)
+
+            def refit_without_omission(rows):
+                restored = restore_escape_leaves(rows)
+                return fit(restored) if restored is not None else None
+
+            before_survival_fit = result
+            result = fit(result, **({"refit_without_omission": refit_without_omission}
+                                   if getattr(budget, "escape_omission", None) else {}))
             if binding_changed():
                 return caller_messages
+            comparison = guarded_restore if guarded_restore is not None and result is stubbed_guard_restore else result
             hidden_only = (budget.leaves >= 1 and self._compress_host_rows_consumed == 0
-                           and len(result) >= len(messages)
-                           and count_messages_tokens(result) >= count_messages_tokens(messages))
+                           and len(comparison) >= len(messages)
+                           and count_messages_tokens(comparison) >= count_messages_tokens(messages))
             if hidden_only:
                 # #904: published hidden leaves advance the frontier, not the host-visible list.
+                budget.hidden_only = True
                 sanitized = self._sanitize_active_context_messages(messages)
                 result = messages if sanitized == messages else sanitized
                 self._ingest_cursor = len(result)
                 if not force and not bypass_cooldown and not self._compress_forced_overflow:
                     self._start_no_progress_hold("hidden_only")
-                logger.info("LCM hidden-only compaction kept host list unchanged: leaves=%d hidden_rows=%d",
-                            budget.leaves, self._compress_hidden_rows_consumed)
+            restore_no_progress_host_rows = (
+                budget.leaves == 0 and not budget.progress and not force and not bypass_cooldown
+                and not self._compress_forced_overflow and self._last_compression_status in {"sanitized", "noop"}
+                and not self._stub_first_exit_now and result is before_survival_fit
+                and getattr(self, "_compress_host_rows_consumed", 0) == 0
+            )
+            result = self._keep_host_compress_rows(messages, result, no_progress=restore_no_progress_host_rows)
+            if restore_no_progress_host_rows:
+                self._ingest_cursor = len(result)
+            if not hidden_only and (restored := restore_escape_leaves(result)) is not None:
+                result = self._keep_host_compress_rows(messages, fit(restored))
+            # #2924 (T1-674): a deadline yield arms no hold; the host's next attempt resumes from committed ingest.
             pending_no_progress = (self._no_progress_candidate and not bypass_cooldown
+                    and not getattr(budget, "deadline_yield", False)
                     and self._last_compression_status != "error" and len(result) >= len(messages)) and (
                     count_messages_tokens(result) >= count_messages_tokens(messages))
             if binding_changed():
@@ -1050,6 +1432,15 @@ class CompactionMixin:
                 self._start_no_progress_hold("objective_only" if self._objective_only_noop else "no_progress",
                                              persist=self._no_progress_proof_complete)
             try:
+                if hidden_only:
+                    hidden_rows_left = self._count_hidden_rows_left(
+                        self._last_compacted_store_id, getattr(budget, "hidden_visible_ids", {}),
+                        getattr(budget, "hidden_count_ownership", None),
+                    )
+                    logger.info("LCM hidden-only compaction kept host list unchanged: "
+                                "leaves=%d hidden_rows=%d hidden_rows_left=%s",
+                                budget.leaves, self._compress_hidden_rows_consumed,
+                                "unknown" if hidden_rows_left is None else hidden_rows_left)
                 if budget.leaves:
                     streaks, key = self.__dict__.setdefault("_hidden_only_streaks", {}), self._hold_conversation_key()
                     if hidden_only:
@@ -1059,6 +1450,7 @@ class CompactionMixin:
                             "frontier_store_id": self._last_compacted_store_id,
                             "leaves": budget.leaves,
                             "hidden_rows": self._compress_hidden_rows_consumed,
+                            "hidden_rows_left": hidden_rows_left,
                         }
                     elif self._compress_host_rows_consumed > 0:
                         streaks.pop(key, None)
@@ -1090,11 +1482,14 @@ class CompactionMixin:
                 try:
                     self._store.rollback_pending_write()
                     rolled_back = True
+                    if not force and attempt is None:
+                        attempt, mark = self._recovery_attempt(caller_messages, bypass_cooldown)
                     reason = self._survival_fit_reason
                     fitted = self._survival_fit(messages, messages, current_tokens, after_exception=True,
                                                 summary_failure=budget.summary_failure,
                                                 **self._survival_fit_args(messages, current_tokens, reason,
-                                                                          bypass_cooldown))
+                                                                          bypass_cooldown or attempt is not None,
+                                                                          attempt=attempt))
                 except Exception:
                     logger.debug("LCM survival fit after a compress exception failed", exc_info=True)
                     fitted = messages
@@ -1140,6 +1535,11 @@ class CompactionMixin:
                     self._ingest_cursor_needs_reconcile = True
                     logger.info("LCM compaction stopped because the session binding changed")
                 else:
+                    if not force:
+                        self._recovery_streak = (
+                            (self._conversation_id, mark, len(returned), attempt)
+                            if mark is not None and attempt is not None and returned is not None else None
+                        )
                     self._last_compress_leaves = (self._hold_conversation_key(), budget.leaves)
                     automatic = not force and not bypass_cooldown and not self._compress_forced_overflow
                     self._compress_forced_overflow = False
@@ -1156,9 +1556,11 @@ class CompactionMixin:
                             sweep = self._last_threshold_full_sweep
                             whole_prompt = self._survival_measure(returned) + sweep["fixed_load_tokens"]
                             sweep["whole_prompt_tokens_after"] = whole_prompt
+                            sweep["provider_prompt_tokens_next_request"] = None
+                            self._pending_after_pass_prompt = (sweep, whole_prompt, sweep["depth_target_tokens"])
                             if not sweep["depth_target_met"]:
                                 logger.info(
-                                    "LCM depth target missed: target=%d whole_prompt_after=%d leaves=%d reason=%s",
+                                    "LCM depth target missed: target=%d whole_prompt_after=%d leaves=%d reason=%s figure=estimate",
                                     sweep["depth_target_tokens"], whole_prompt, sweep["leaf_passes"], sweep["stop_reason"],
                                 )
                         self._finish_foreground_budget(budget, returned, current_tokens if (current_tokens or 0) > 0 else messages,
@@ -1166,7 +1568,11 @@ class CompactionMixin:
             finally:
                 if thread_context is not None:
                     thread_context.compress_refusal = outer_refusal
+                _UID_COPY_SOURCES.reset(copy_sources_scope)
+                _UID_DROP_INPUT.reset(uid_drop_scope)
                 _compaction_binding_check.reset(binding_scope)
+                if leaf_budget_scope is not None:
+                    _leaf_budget_scope.reset(leaf_budget_scope)
                 store_id_scope.__exit__(None, None, None)  # #2344: last, even if the cleanup above raises
 
     def _compress_bypassed(self, messages, current_tokens, focus_topic, force):
@@ -1264,13 +1670,19 @@ class CompactionMixin:
 
     def _new_foreground_budget(self) -> ForegroundBudget:
         soft, hard = self._foreground_budget_seconds()
-        return ForegroundBudget(soft=soft, hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
-                                estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()))
+        idle = self._config.hermes_context_timeout_seconds
+        host_hard = float("inf")
+        if idle > 0:  # a short host limit keeps half of itself rather than a non-positive bound (#2924 review)
+            host_hard = max(idle - max(30.0, 0.1 * idle), 0.5 * idle)
+            hard = min(hard, host_hard)
+        return ForegroundBudget(soft=min(soft, hard), hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
+                                estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()),
+                                host_hard=host_hard)
 
     def _finish_foreground_budget(self, budget: ForegroundBudget, result, observed=None, *, automatic=False) -> None:
         """#605 K8: one INFO stop line per compaction, its seconds adding up to the elapsed time; a compaction
         that made a summariser call records its finalize wall (last call end to return) for the next reserve."""
-        reason = ""
+        reason, yielded = "", False
         try:
             ended = time.monotonic()
             elapsed = ended - budget.t0
@@ -1312,20 +1724,35 @@ class CompactionMixin:
             escaped = getattr(self, "_compress_escaped", []) if not bypassed else []
             if exited:  # #671: the free cuts reached the target before any model call
                 reason = "stub_first_exit"
+            # #2924 (T1-674): the pass reached its deadline after ingest and took the ordinary no-leaf exit.
+            yielded = bool(getattr(budget, "deadline_yield", False)) and not budget.leaves and reason != "error"
+            if yielded:
+                reason = self._last_compression_status = "deadline_yield"
+            progress = "leaf" if getattr(budget, "prioritized_leaf_first", False) else budget.progress or "none"
+            refused = ""
+            if budget.selected and not budget.leaves and not bypassed and reason != "error":
+                noop_reason = self._last_compression_noop_reason
+                # The pass starts with this text. It is false here, because a chunk was chosen.
+                untouched = noop_reason == "no eligible raw backlog outside fresh tail"
+                if noop_reason and noop_reason not in reason and not untouched:
+                    refused = f" refused={json.dumps(noop_reason, ensure_ascii=False)}"
             logger.info("LCM compaction stop: reason=%s leaves=%d progress=%s elapsed=%.1fs pre=%.1fs calls=%.1fs "
-                        "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s", reason, budget.leaves, budget.progress or "none", elapsed,
+                        "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s%s", reason, budget.leaves, progress, elapsed,
                         pre, calls, finalize,
                         self._raw_backlog_tokens(result) if isinstance(result, list) and not bypassed else 0,
                         f" host={budget.host:.1f}s" if budget.host > 0 else "",
                         " tokens_before={tokens_before} tokens_after={tokens_after} target={target_tokens} "
                         "backlog_rows={backlog_rows}".format(**exited) if exited else "",
+                        # T1-671: the walk sits before the #1162 tail fields, which readers take as the line's end.
+                        " walk=%.2fs reruns=%d" % walk if (walk := getattr(budget, "walk", None)) else "",
                         " blocked=store_id:%d,role:%s,kind:%s" % blocked[:3] if blocked else empty_input,  # #1162
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
-                        " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
+                        (" escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped))
+                         if escaped else "") + refused)
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
-        if self._bypasses_lcm_context_management():
-            return  # B5: a bypassed pass owns a local budget; the bound conversation's zero-leaf streak is never its own
+        if yielded or self._bypasses_lcm_context_management():
+            return  # A yield or a bypass adds no observation to the conversation's zero-leaf streak.
         try:  # #1162: consecutive over-threshold passes that ran a leaf selection and stored no leaf (in memory)
             streaks, key = self.__dict__.setdefault("_zero_leaf_streaks", {}), self._hold_conversation_key()
             if budget.leaves or (observed if isinstance(observed, (int, float)) else count_messages_tokens(
@@ -1400,7 +1827,18 @@ class CompactionMixin:
             self._carry_prior_emissions(messages, result, emissions, emission_binding)
             # The output's rows map through THIS proof's emissions (A3), never a DAG-shaped strip (F1).
             occurrences, _v4 = self._replay_occurrences(result, {"version": 4, **emission_binding, "emissions": emissions})
-            store_ids = self._get_store_id_map_for_messages(result, occurrences)
+            recognize = uid_recognition_enabled(self)
+            held = getattr(self._compress_run.store_ids_by_message_id, "held", {}) if recognize else {}
+            store_ids = self._get_store_id_map_for_messages(
+                result, occurrences, **({"uid_first": False} if recognize else {}),
+                **({"exclude_store_ids": held} if held else {}))
+            budget = getattr(getattr(self, "_thread_context", None), "foreground_budget", None)
+            if getattr(budget, "hidden_only", False):
+                budget.hidden_visible_ids = store_ids
+                if recognize:  # the count below finds a visible row the way the leaf selection does, by message id first
+                    budget.hidden_visible_ids = None  # unknown, unless the mapping by id succeeds
+                    with suppress(Exception):
+                        budget.hidden_visible_ids = self._get_store_id_map_for_messages(result, occurrences)
             carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in result if id(m) in store_ids}))
             proof = {
                 "version": _COMPACTION_COMMIT_PROOF_VERSION,
@@ -1499,7 +1937,7 @@ class CompactionMixin:
                 **emission_binding,
                 "emissions": copy.deepcopy(emissions),
             }
-            self._compress_commit_proof = proof
+            self._compress_commit_proof, self._compress_commit_call = proof, self._compress_calls
             self._prepare_compress_commit_proof(proof, result)
             if any(d.get("kind") == "recovery" for d in getattr(self, "_pending_emission_candidates", ())):
                 self._identity_anchor_record_recovery(result, emissions, messages)
@@ -1664,7 +2102,8 @@ class CompactionMixin:
         emissions: list = []
         self._carry_prior_emissions(messages, messages, emissions, emission_binding)
         occurrences, _v4 = self._replay_occurrences(messages, {"version": 4, **emission_binding, "emissions": emissions})
-        store_ids = self._get_store_id_map_for_messages(messages, occurrences)
+        store_ids = self._get_store_id_map_for_messages(
+            messages, occurrences, **({"uid_first": False} if uid_recognition_enabled(self) else {}))
         carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in messages if id(m) in store_ids}))
         output = [self._proof_replay_identity(m, strip_carrier=False) for m in messages]
         for item in emissions:
@@ -1822,12 +2261,15 @@ class CompactionMixin:
         publication_excluded_store_ids: List[int],
         filter_exclusion_proofs: Dict[int, Any],
         carried_ranges: List[tuple[str, int, int]],
+        store_complete: bool,
         before_publication=None,
+        window_reset=None,
     ) -> None:
         """Write one leaf and stage its fenced frontier advance in one transaction (lifecycle_state.py
         ``stage_compaction_publication``). ``before_publication(conn)`` (#787 promotion) re-validates first, in
         that transaction; it raises to reject."""
         before_commit = None
+        reowned_store_ids: list[int] = []
         if self._session_id and self._conversation_id:
             publication_session_id = self._session_id
             publication_conversation_id = self._conversation_id
@@ -1845,7 +2287,14 @@ class CompactionMixin:
                     filter_exclusion_proofs,
                     carried_ranges,
                     copy_exclusion_proofs=self._store_complete_copy_exclusion_proofs,
+                    reowned_store_ids=reowned_store_ids,
+                    publisher_is_delegate=self._current_binding_is_delegate,
+                    store_complete=store_complete,
+                    **({"copy_matches": self._store_complete_uid_copy_publication_match}
+                       if uid_recognition_enabled(self) else {}),
                 )
+                if window_reset is not None:
+                    window_reset.stage_publication(conn, node_id, max(consumed_store_ids))
             before_commit = stage_frontier
         self._dag.add_node(
             node,
@@ -1853,12 +2302,36 @@ class CompactionMixin:
             escalation_level=level or None,  # #441; 0 = placeholder, no model call
             model=model,
         )
+        if window_reset is not None:
+            window_reset.publication_committed(node.node_id, max(consumed_store_ids))
+        self._session_owner_backoff = None
+        self._session_owner_warning_keys.clear()
+        if reowned_store_ids:
+            logger.info(
+                "LCM publication re-owned provisional rows: conversation=%s session=%s count=%d store_ids=%d-%d",
+                publication_conversation_id, publication_session_id, len(reowned_store_ids),
+                reowned_store_ids[0], reowned_store_ids[-1],
+            )
+
+    def _leaf_leaves_a_gap(self, leaf: _LeafState, consumed_store_ids: List[int]) -> bool:
+        """#1555: True when a stored row above the frontier and below the last consumed row is neither consumed nor
+        left out on purpose. ``stage_compaction_publication`` refuses such a leaf, so it never could be stored."""
+        if not (consumed_store_ids and self._session_id and self._conversation_id):
+            return False
+        accounted = {*consumed_store_ids, *leaf.publication_excluded_store_ids}
+        rows, _truncated = self._store_complete_owned_rows(
+            self._store_complete_frontier(), max(consumed_store_ids), self._load_compression_carry_ranges(),
+            excluded_ids=accounted,
+        )
+        return any(int(row["store_id"]) not in accounted and not self._matches_ignore_message_patterns(row, stored_row=True)
+                   for row in rows)
 
     def _leaf_consumption(self, selected_raw_chunk, compacted_chunk, sources, anchored_input, anchor_claims,
-                          dependent_reply_message_ids):
+                          dependent_reply_message_ids, *, placed_only: bool = False):
         """What a leaf summarised from ``compacted_chunk`` consumes (the leaf loop's derivation; #787 promotion
         matches a prepared leaf with it): the compacted rows as host rows, their positions in the selected chunk,
-        the consumed host prefix, the summary lineage ids and the consumed store ids."""
+        the consumed host prefix, the summary lineage ids and the consumed store ids. ``placed_only`` matches
+        without the messages that the whole list leaves unplaced (#1555)."""
         anchor_claimed_ids = sorted({  # #436 R4: only claims whose text the summarizer actually read
             store_id for message in compacted_chunk for store_id in anchor_claims.get(id(message), ())
         })
@@ -1885,9 +2358,13 @@ class CompactionMixin:
             message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
         ]
         full_map = self._compress_run.store_ids_by_message_id  # #535: the pass maps the whole list
+        consumed_chunk = source_lookup_chunk
+        if placed_only:
+            source_lineage_chunk, consumed_chunk = (
+                [message for message in rows if id(message) in full_map] for rows in (source_lineage_chunk, consumed_chunk))
         source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk, full_map)
         source_store_ids = sorted(dict.fromkeys(source_store_ids + anchor_claimed_ids))
-        consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk, full_map)
+        consumed_store_ids = self._get_store_ids_for_messages(consumed_chunk, full_map)
         consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids + anchor_claimed_ids))
         return compacted_chunk, compacted_positions, source_lookup_chunk, source_store_ids, consumed_store_ids
 
@@ -1896,8 +2373,12 @@ class CompactionMixin:
         input row id). A carrier row is read as the real row glued behind its summary prefix."""
         summary_input_chunk, sources = [], {}
         anchor_claims: dict[int, list[int]] = {}  # #436 R4: id(input row) -> the store ids its text covers
+        substitutes = getattr(self, "_store_complete_substitutes", {}) if uid_recognition_enabled(self) else {}
         for message, claims in anchored_input or [(message, []) for message in selected_input]:
             remainder = self._generated_context_carrier_remainder(message)
+            substitute = substitutes.get(id(message))
+            if substitute is not None:
+                remainder = substitute.get("content", "")
             if remainder is not None:
                 original = message
                 message = {**message, "content": remainder}
@@ -1907,10 +2388,18 @@ class CompactionMixin:
             summary_input_chunk.append(message)
         return summary_input_chunk, sources, anchor_claims
 
+    @staticmethod
+    def _prepared_leaf_prefix_bounds(mapped, last):
+        # End before the first mapping past the slice, or just after the last mapping inside it.
+        k_high = next((i for i, store_id in enumerate(mapped) if store_id is not None and store_id > last),
+                      len(mapped))
+        k_low = 1 + max((i for i, store_id in enumerate(mapped[:k_high]) if store_id is not None), default=-1)
+        return k_high, k_low
+
     def _match_prepared_leaf(self, candidate_raw, working_messages, accounted_ids, dependent_reply_message_ids,
                              estimated_active_tokens: int, raw_tokens_outside_tail: int, *,
                              depth_target_tokens: int = 0, depth_load_addend: int = 0,
-                             depth_recall_reserve: int = 0):
+                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None):
         """#787 (amendment M-1): the prepared leaf at the durable frontier and the host range ``candidate_raw[:k]``
         whose consumption, derived exactly as the leaf loop derives it (claims included), equals the leaf's covered
         rows at a tool-group-safe end: (leaf, chunk, L). None when nothing is ready, the conversation is at or
@@ -1920,13 +2409,15 @@ class CompactionMixin:
         db_path, conversation_id = str(self._store.db_path), self._conversation_id
         state = self._lifecycle.get_by_conversation(conversation_id)
         chain = leaf_prep.ready_chain(db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0))
-        bounds = leaf_prep.levels(self.threshold_tokens, self.context_length,
-                                  self._working_leaf_chunk_tokens(raw_tokens_outside_tail))
+        bounds = leaf_prep.levels(
+            self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail),
+        )
         if not chain or bounds is None:
             return None
         if depth_target_tokens:
             estimated_active_tokens += depth_recall_reserve
-        if estimated_active_tokens + depth_load_addend <= (depth_target_tokens or bounds[1]):
+        promotion_target = depth_target_tokens or bounds[1]
+        if estimated_active_tokens + depth_load_addend <= promotion_target:
             return None
         leaf = chain[0]
         if leaf.session_id != self._session_id:
@@ -1936,43 +2427,159 @@ class CompactionMixin:
         else:
             full_map, last = self._compress_run.store_ids_by_message_id or {}, leaf.covered_store_ids[-1]
             mapped = [full_map.get(id(message)) for message in candidate_raw]
-            # The range ends before the first host row mapped past the leaf, or right after the last one inside it.
-            k_high = next((i for i, store_id in enumerate(mapped) if store_id is not None and store_id > last),
-                          len(candidate_raw))
-            k_low = 1 + max((i for i, store_id in enumerate(mapped[:k_high]) if store_id is not None), default=-1)
+            k_high, k_low = self._prepared_leaf_prefix_bounds(mapped, last)
+            detail = _PreparedLeafRefusal()
             for k in dict.fromkeys((k_high, k_low)):
                 if k <= 0 or tool_group_safe_end(candidate_raw, k) != k:
+                    with detail.guard() as capture:
+                        if capture and logger.isEnabledFor(logging.INFO):
+                            detail.tried.append((k, "k<=0" if k <= 0 else "tool_group"))
                     continue
                 chunk = self._identity_anchor_extend_chunk(list(candidate_raw[:k]), candidate_raw)
                 covered = list(leaf.covered_store_ids)  # review r1 F1: the summary's text and the consumption
-                if self._prepared_chunk_consumption(chunk, working_messages, accounted_ids,
-                                                    dependent_reply_message_ids) == (covered, covered):
-                    return leaf, chunk, bounds[1]
-            reason = "host_unit_split"
+                if self._prepared_chunk_consumption(
+                    chunk, working_messages, accounted_ids, dependent_reply_message_ids,
+                    prepared_end=last, fresh_tail_start=fresh_tail_start, detail=detail, k=k,
+                ) == (covered, covered):
+                    return leaf, chunk, promotion_target
+            self._reject_prepared_chain(leaf, "host_unit_split")
+            with detail.guard(report_failure=True) as emit:
+                if emit and logger.isEnabledFor(logging.INFO):
+                    self._log_prepared_leaf_refusal(
+                        "match", leaf, working_messages, candidate_raw, mapped, fresh_tail_start, (k_high, k_low), detail,
+                    )
+            return None
         self._reject_prepared_chain(leaf, reason)
         return None
 
-    def _prepared_chunk_consumption(self, chunk, working_messages, accounted_ids, dependent_reply_message_ids):
+    @staticmethod
+    def _prepared_host_group_intact(removed, working_messages, anchored_input=None):
+        """Check tool pairs across the prefix the prepared leaf reads or removes."""
+        if not removed:
+            return True
+        rows = removed
+        host_positions = None
+        if anchored_input:
+            # The anchor walk keeps the host rows in order and inserts stored rows.
+            # Merge in unread removals at their positions among the host rows.
+            host_positions = {id(row): i for i, row in enumerate(removed)}
+            rows, host_start = [], 0
+            for row, _ in anchored_input:
+                if (host_position := host_positions.get(id(row))) is not None:
+                    rows.extend(removed[host_start:host_position])
+                    host_start = host_position + 1
+                rows.append(row)
+            rows.extend(removed[host_start:])
+
+        open_calls, closed_calls, orphan_results = set(), set(), set()
+        for row in rows:
+            role = row.get("role")
+            if role in ("user", "system") and (host_positions is None or id(row) in host_positions):
+                open_calls.clear()
+                closed_calls.clear()
+                orphan_results.clear()
+            elif role == "assistant":
+                opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
+                open_calls.update(opens)
+                closed_calls.difference_update(opens)
+                orphan_results.difference_update(opens)
+            elif role == "tool":
+                result = str(row.get("tool_call_id") or "").strip()
+                if result in open_calls:
+                    open_calls.remove(result)
+                    closed_calls.add(result)
+                elif result and result not in closed_calls:
+                    orphan_results.add(result)
+        if not open_calls and not orphan_results:
+            return True
+        end = next(i + 1 for i, row in enumerate(working_messages) if row is removed[-1])
+        pending_calls = set()
+        for row in working_messages[end:]:
+            role = row.get("role")
+            if role in ("user", "system"):
+                break
+            if role == "assistant":
+                opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
+                if opens & pending_calls:
+                    return False
+                # The first retained caller takes the orphan's ID until its own result arrives.
+                pending_calls.update(opens & orphan_results)
+                orphan_results.difference_update(opens)
+                open_calls.difference_update(opens)  # a reused ID belongs to the newer caller
+            elif role == "tool":
+                result = str(row.get("tool_call_id") or "").strip()
+                if result in open_calls:
+                    return False
+                pending_calls.discard(result)
+        return not pending_calls
+
+    def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
+        """Check each removed host row against the prepared leaf's sources."""
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        represented = set(coverage)
+        claimed = {id(row): ids for row, ids in anchored or () if ids}
+        for row in removed:
+            row_id = id(row)
+            if row_id in dependents:
+                continue
+            # Replay identity can replace the whole row with the marker's payload.
+            if _has_embedded_payload_marker(row.get("content")):
+                return False
+            witness = witnesses.get(row_id, ())
+            if witness is None or not represented.issuperset(witness):
+                return False
+            if full_map.get(row_id) in represented:
+                continue
+            if (ids := claimed.get(row_id)) and represented.issuperset(ids):
+                continue
+            if not self._retained_escape_covered_view(row):
+                return False
+        return True
+
+    def _prepared_chunk_consumption(self, chunk, working_messages, accounted_ids, dependent_reply_message_ids, *,
+                                    prepared_end: int | None = None, fresh_tail_start: int | None = None,
+                                    detail: _PreparedLeafRefusal | None = None, k: int = 0):
         """(summary lineage ids, consumed ids) of a leaf over ``chunk``, built as the leaf loop builds its input and
         claims; None when no leaf can start there. The loop's store-complete state is restored afterwards."""
         saved = getattr(self, "_store_complete_excluded", []), getattr(self, "_store_complete_cut", False)
         saved_diagnostics = (getattr(self, "_store_complete_blocked", None),
                              getattr(self, "_store_complete_empty_reason", ""), getattr(self, "_store_complete_escaped", []),
                              getattr(self, "_store_complete_order", {}), getattr(self, "_store_complete_hole", None))
+        recognize = uid_recognition_enabled(self)
+        saved_substitutes = getattr(self, "_store_complete_substitutes", {}) if recognize else None
         selected_input = [message for message in chunk if id(message) not in dependent_reply_message_ids]
-        self._store_complete_excluded, self._store_complete_cut = [], False
+        initial_exclusions = []
+        self._store_complete_excluded, self._store_complete_cut = initial_exclusions, False
+        if recognize:
+            self._store_complete_substitutes = {}
+        consumption = None
+        none_reason = "empty_input"
         try:
+            witnesses = {}
             anchored_input = self._identity_anchor_summary_input(
                 selected_input, self._compress_run.store_ids_by_message_id, working_messages, chunk,
                 budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=list(accounted_ids),
+                prepared_witnesses=witnesses, prepared_end=prepared_end, fresh_tail_start=fresh_tail_start,
             )
             if anchored_input == []:
                 return None
             summary_input_chunk, sources, anchor_claims = self._leaf_summary_input(anchored_input, selected_input)
             if not summary_input_chunk:
+                none_reason = "empty_summary_input"
                 return None
-            consumption = tuple(self._leaf_consumption(chunk, summary_input_chunk, sources, anchored_input, anchor_claims,
-                                                       dependent_reply_message_ids)[3:])
+            _, _, removed, lineage, consumed = self._leaf_consumption(
+                chunk, summary_input_chunk, sources, anchored_input, anchor_claims, dependent_reply_message_ids,
+            )
+            if prepared_end is not None and not self._prepared_host_group_intact(
+                removed, working_messages, anchored_input,
+            ):
+                none_reason = "removed_tool_group"
+                return None
+            if not self._prepared_rows_represented(
+                removed, anchored_input, dependent_reply_message_ids, lineage, witnesses,
+            ):
+                none_reason = "row_unrepresented"
+                return None
             # #1142 r3/r4: an unmapped start must resolve to durable rows the prepared leaf read.
             full_map = self._compress_run.store_ids_by_message_id or {}
             claiming = {id(m) for m, claims in anchored_input or () if claims}
@@ -1983,13 +2590,163 @@ class CompactionMixin:
                     first_ids = [store_id for message in summary_input_chunk
                                  if self._message_replay_identity(message) == first_identity
                                  for store_id in anchor_claims.get(id(message), ())]
-                if not first_ids or not set(first_ids).issubset(consumption[1]):
+                if not first_ids or not set(first_ids).issubset(consumed):
+                    none_reason = "first_row_unclaimed"
                     return None
+            consumption = lineage, consumed
             return consumption
         finally:
+            if detail is not None:
+                with detail.guard() as capture:
+                    if capture and logger.isEnabledFor(logging.INFO):
+                        # A completed consumption appears in the log only if it failed the match.
+                        detail.tried.append((k, "unequal" if consumption is not None else f"none:{none_reason}"))
+                        if detail.probe is None or (detail.probe.consumption is None and consumption is not None):
+                            probe = _PreparedLeafProbe(consumption, none_reason if consumption is None else "")
+                            # The walk replaces the exclusions list on entry. If it was bypassed, its
+                            # diagnostics can still refer to the preceding probe or leaf.
+                            if self._store_complete_excluded is not initial_exclusions:
+                                self._capture_prepared_leaf_walk(probe)
+                                if probe.hole is not None and probe.hole == saved_diagnostics[-1]:
+                                    # The walk does not say whether it wrote the same hole id again.
+                                    probe.hole = "na"
+                            detail.probe = probe
             self._store_complete_excluded, self._store_complete_cut = saved
             (self._store_complete_blocked, self._store_complete_empty_reason, self._store_complete_escaped,
              self._store_complete_order, self._store_complete_hole) = saved_diagnostics
+            if recognize:
+                self._store_complete_substitutes = saved_substitutes
+
+    def _capture_prepared_leaf_walk(self, probe: _PreparedLeafProbe) -> None:
+        probe.blocked_row = getattr(self, "_store_complete_blocked", None)
+        probe.excluded = len(self._store_complete_excluded)
+        probe.walk_empty_reason = getattr(self, "_store_complete_empty_reason", "")
+        probe.hole = getattr(self, "_store_complete_hole", None)
+
+    def _log_prepared_leaf_refusal(self, site, leaf, working_messages, candidate_raw, mapped, fresh_tail_start, bounds,
+                                   detail: _PreparedLeafRefusal) -> None:
+        probe = detail.probe or _PreparedLeafProbe()
+        covered = leaf.covered_store_ids
+        k_high, k_low = bounds
+        high_id = mapped[k_high] if k_high < len(mapped) else None
+        high_has_uid = k_high < len(candidate_raw) and bool(candidate_raw[k_high].get("message_uid"))
+        lineage, consumed = probe.consumption if probe.consumption is not None else ((), None)
+        first_diff, diff_side = None, "none"
+        if consumed is not None:
+            for slice_id, consumed_id in zip_longest(covered, consumed):
+                if slice_id == consumed_id:
+                    continue
+                if slice_id is not None and slice_id not in consumed:
+                    first_diff, diff_side = slice_id, "slice_only"
+                elif consumed_id is not None and consumed_id not in covered:
+                    first_diff, diff_side = consumed_id, "consumed_only"
+                else:
+                    first_diff, diff_side = slice_id, "order"
+                break
+
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        host_store_ids = [full_map.get(id(message)) for message in working_messages]
+        diff_index, diff_has_uid, role = None, False, "na"
+        if first_diff is not None:
+            if first_diff in host_store_ids:
+                diff_index = host_store_ids.index(first_diff)
+                diff_row = working_messages[diff_index]
+                role = diff_row.get("role")
+                diff_has_uid = bool(diff_row.get("message_uid"))
+            elif probe.blocked_row and probe.blocked_row[0] == first_diff:
+                role = probe.blocked_row[1]
+            else:
+                row = self._store.connection.execute(
+                    "SELECT role FROM messages WHERE store_id = ?", (first_diff,),
+                ).fetchone()
+                if row is not None:
+                    role = row[0]
+            if role not in ("user", "assistant", "tool", "system", "developer", "function"):
+                role = "na"
+
+        empty_reason = probe.none_reason or "none"
+        if probe.walk_empty_reason == "leaf input cannot form a contiguous stored prefix":
+            empty_reason = "contiguity"
+        elif probe.walk_empty_reason.startswith("leaf input has no stored source rows"):
+            empty_reason = "no_stored_sources"
+        elif probe.walk_empty_reason:
+            empty_reason = "na"
+
+        def span(ids):
+            return f"{ids[0]}..{ids[-1]}/{len(ids)}" if ids else "none"
+
+        hidden_ids = set(covered).difference(host_store_ids)
+        prefix = mapped[:k_high]
+        unmapped_count = prefix.count(None)
+        logger.info(
+            "LCM prepared leaf refusal detail: site=%s slice=%s frontier=%d candidate_rows=%d fresh_tail_start=%s "
+            "k_high=%d k_low=%d k_high_mapped_id=%s k_high_has_uid=%d tried=%s consumed=%s lineage_n=%s first_diff=%s "
+            "diff_side=%s diff_role=%s diff_host_index=%s diff_mapped=%d diff_has_uid=%d unmapped_in_prefix=%d "
+            "mapped_above_slice_in_prefix=%d hidden_in_slice=%d blocked=%d excluded=%d empty_reason=%s hole=%s",
+            site, span(covered), leaf.start_frontier, len(mapped),
+            fresh_tail_start if fresh_tail_start is not None else "na",
+            k_high, k_low, high_id if high_id is not None else "none", high_has_uid,
+            _format_prepared_leaf_tried(detail.tried), span(consumed), len(lineage) if consumed is not None else "na",
+            first_diff if first_diff is not None else "none", diff_side, role,
+            diff_index if diff_index is not None else "none", diff_index is not None, diff_has_uid,
+            unmapped_count,
+            # Include the boundary row. Strictly before k_high there are no above-slice mappings.
+            sum(store_id is not None and store_id > covered[-1] for store_id in mapped[:k_high + 1]),
+            len(hidden_ids), bool(probe.blocked_row), probe.excluded, empty_reason,
+            probe.hole if probe.hole is not None else "none",
+        )
+        if unmapped_count:
+            self._log_prepared_leaf_unmapped_rows(site, span(covered), candidate_raw, prefix, unmapped_count, hidden_ids)
+
+    def _log_prepared_leaf_unmapped_rows(self, site, slice_span, candidate_raw, prefix, unmapped_count, hidden_ids):
+        limited = len(hidden_ids) > 64
+        hidden = []
+        if hidden_ids and not limited:
+            hidden = self._store.connection.execute(
+                "SELECT store_id, role, content FROM messages WHERE store_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(hidden_ids)),),
+            ).fetchall()
+
+        emitted = 0
+        for index, mapped_id in enumerate(prefix):
+            if mapped_id is not None:
+                continue
+            row = candidate_raw[index]
+            row_role, content, api_content = row.get("role"), row.get("content"), row.get("api_content")
+            role = row_role if row_role in ("user", "assistant", "tool", "system", "developer", "function") else "na"
+            is_text = isinstance(content, str)
+            content_kind = "str" if is_text else "list" if isinstance(content, list) else "other"
+            display_kind = row.get("display_kind")
+            if display_kind is None:
+                display_kind = "none"
+            elif not isinstance(display_kind, str) or display_kind not in _REFUSAL_LOG_DISPLAY_KINDS:
+                display_kind = "other"  # only a known host kind is printed: the field is host data
+
+            prefixes = []
+            equal_count = -1 if limited else 0
+            if is_text:
+                for store_id, stored_role, stored_text in hidden:
+                    if stored_role != row_role or not isinstance(stored_text, str):
+                        continue
+                    if stored_text == content:
+                        equal_count += 1
+                    elif 0 < len(stored_text) < len(content) and content.startswith(stored_text):
+                        prefixes.append(store_id)
+            logger.info(
+                "LCM prepared leaf refusal unmapped row: site=%s slice=%s prefix_index=%d role=%s "
+                "content_kind=%s content_len=%d has_uid=%d has_api_content=%d api_len=%d display_kind=%s "
+                "hidden_prefix_n=%d hidden_prefix_id=%s hidden_equal_n=%d",
+                site, slice_span, index, role, content_kind, len(content) if is_text else -1,
+                bool(row.get("message_uid")), "api_content" in row,
+                len(api_content) if isinstance(api_content, str) else -1, display_kind,
+                -1 if limited else len(prefixes), prefixes[0] if len(prefixes) == 1 else "none", equal_count,
+            )
+            emitted += 1
+            if emitted == 8:
+                break
+        if unmapped_count > emitted:
+            logger.info("LCM prepared leaf refusal unmapped rows omitted: site=%s slice=%s omitted=%d",
+                        site, slice_span, unmapped_count - emitted)
 
     def _reject_prepared_chain(self, leaf, reason: str) -> None:
         """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""
@@ -2006,14 +2763,84 @@ class CompactionMixin:
             return chunk, count_messages_tokens(chunk), leaf.summary, leaf.level, 0
         return summarize
 
+    def _prepared_leaf_for_publication(self, selected):
+        prepared = selected.prepared
+        if origin_tags_enabled(self._config) and isinstance(prepared, leaf_prep._AnnotatedPreparedLeaf):
+            try:
+                groups = self._selected_leaf_source_ids(selected)
+                user_groups = {
+                    id(message): groups[id(message)] for message in selected.summary_input_chunk
+                    if message.get("role") == "user"
+                } if any(groups.values()) else {}
+                return replace(prepared, promotion_user_groups=user_groups)
+            except Exception as exc:
+                warn_summary_annotation("selected leaf stamps", exc)
+        return prepared
+
     def _prepared_leaf_revalidation(self, leaf):
-        """#787 (D-4): inside the publication transaction the covered rows and the route must be unchanged."""
+        """#787 (D-4): check covered rows, route, sender tags and times in the publication transaction."""
         def revalidate(conn) -> None:
             if leaf_prep.route_fingerprint(self._config) != leaf.route_fingerprint:
                 raise leaf_prep.PromotionRejected("route_fingerprint_mismatch")
             if leaf_prep.committed_coverage_digest(conn, leaf.covered_store_ids) != leaf.coverage_digest:
                 raise leaf_prep.PromotionRejected("coverage_digest_mismatch")
+            if origin_tags_enabled(self._config):
+                user_groups = getattr(leaf, "promotion_user_groups", None)
+                if user_groups is None:
+                    raise leaf_prep.PromotionRejected("origin_changed")
+                try:
+                    database = str(self._store.db_path)
+                    origins = SenderOrigins(
+                        conn if database == ":memory:" else database, leaf.conversation_id,
+                        platforms=self._config.summary_sender_platforms,
+                    )
+                    current_origins = leaf_prep.committed_user_origins(conn, user_groups, origins)
+                    if current_origins and not summary_policy_context(self._config, merge=False):
+                        current_origins = ()
+                except Exception as exc:
+                    warn_summary_annotation("selected leaf stamps", exc)
+                    raise leaf_prep.PromotionRejected("origin_changed") from exc
+                if current_origins != getattr(leaf, "user_origins", ()):
+                    raise leaf_prep.PromotionRejected("origin_changed")
+            if getattr(self._config, "summary_input_stamps", False):
+                prepared_times = getattr(leaf, "stamp_times", None)
+                if prepared_times is not None:
+                    try:
+                        source_ids = [store_id for store_id, _, _ in prepared_times]
+                        current_times = committed_stamp_times(conn, source_ids)
+                    except Exception as exc:
+                        warn_summary_annotation("prepared stamp revalidation", exc)
+                        raise leaf_prep.PromotionRejected("stamps_changed") from exc
+                    if current_times != prepared_times:
+                        raise leaf_prep.PromotionRejected("stamps_changed")
         return revalidate
+
+    def _other_window_publication_backoff(
+        self, working_messages: List[Dict[str, Any]],
+    ) -> LifecycleOtherWindowConflictError | None:
+        """Skip only while the current view still maps to rows from the ownership refusal."""
+        if self._session_owner_backoff is None:
+            return None
+        session, conversation, other_conversation, store_ids = self._session_owner_backoff
+        if (session, conversation) == (self._session_id, self._conversation_id):
+            try:
+                provisional_sessions = [session, *self._rotation_predecessor_session_ids(session)]
+                conflict_sessions = provisional_sessions if conversation in provisional_sessions else [session]
+                if not self._current_binding_is_delegate():
+                    mapped = store_ids.intersection(self._get_store_id_map_for_messages(working_messages).values())
+                    if mapped and self._store.connection.execute(
+                        "SELECT 1 FROM json_each(?) AS source CROSS JOIN messages AS m "
+                        "WHERE m.store_id = source.value AND m.session_id IN (SELECT value FROM json_each(?)) "
+                        "AND m.conversation_id = ? "
+                        "AND EXISTS (SELECT 1 FROM lcm_lifecycle_state WHERE conversation_id = m.conversation_id) "
+                        "LIMIT 1",
+                        (json.dumps(sorted(mapped)), json.dumps(conflict_sessions), other_conversation),
+                    ).fetchone():
+                        return LifecycleOtherWindowConflictError(other_conversation, store_ids)
+            except sqlite3.Error:
+                logger.debug("LCM could not recheck the competing conversation's publication conflict", exc_info=True)
+        self._session_owner_backoff = None
+        return None
 
     def _fail_open_after_publication_failure(
         self,
@@ -2046,12 +2873,36 @@ class CompactionMixin:
                 ),
             )
         self._last_compression_status = "error"
+        warn = True
         binding_changed = isinstance(exc, LifecycleBindingChangedError)
         if binding_changed:
             failure_reason, noop_reason = (
                 "lifecycle_binding_changed",
                 "summary publication lost its lifecycle binding"
             )
+        elif isinstance(exc, LifecycleOtherWindowConflictError):
+            failure_reason = exc.reason
+            noop_reason = (
+                "Rows of this session are owned by another conversation. "
+                "This window cannot summarize those rows. "
+                "Only one window should compact a session (issue 1250)."
+            )
+            other = exc.other_conversation_id
+            backoff = (self._session_id, self._conversation_id, other, exc.store_ids)
+            if backoff != self._session_owner_backoff:
+                try:
+                    if not self._current_binding_is_delegate():
+                        self._session_owner_backoff = backoff
+                except sqlite3.Error:
+                    logger.debug("LCM could not check delegate identity for publication back-off", exc_info=True)
+            warning_key = (self._session_id, other)
+            if warning_key not in self._session_owner_warning_keys:
+                self._session_owner_warning_keys.add(warning_key)
+                logger.warning("LCM summary publication refused (failure=publication_invariant_conflict "
+                               "reason=%s, session=%s, "
+                               "other_conversation=%s, rows=%d). %s",
+                               failure_reason, self._session_id, other, exc.row_count, noop_reason)
+            warn = False
         elif isinstance(exc, LifecyclePublicationConflictError):
             failure_reason, noop_reason = (
                 "publication_invariant_conflict",
@@ -2083,14 +2934,15 @@ class CompactionMixin:
                 "duration_ms": round(self._last_compaction_duration_ms, 3),
                 "stop_reason": failure_reason,
             }
-        logger.warning(
-            "LCM summary publication could not finish; preserving replay-safe "
-            "context (reason=%s, code=%s, name=%s, detail=%s)",
-            failure_reason,
-            getattr(exc, "sqlite_errorcode", None),
-            getattr(exc, "sqlite_errorname", None),
-            str(exc)[:500],  # #519: the raise site's ids (never message content)
-        )
+        if warn:
+            logger.warning(
+                "LCM summary publication could not finish; preserving replay-safe "
+                "context (reason=%s, code=%s, name=%s, detail=%s)",
+                failure_reason,
+                getattr(exc, "sqlite_errorcode", None),
+                getattr(exc, "sqlite_errorname", None),
+                str(exc)[:500],  # #519: the raise site's ids (never message content)
+            )
         return fallback
 
     def _assemble_committed_compaction_context(
@@ -2238,11 +3090,19 @@ class CompactionMixin:
             rows, anchor_source_messages, override, persist=False,
             choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, trial_target, recall),
         )
-        trial_tokens = self._survival_measure(candidate) + overhead + recall
+        candidate_tokens = trial_tokens = self._survival_measure(candidate) + overhead + recall
+        if trial_target < target and trial_tokens > target:
+            # The depth chooser may have rejected a host splice that fits the ordinary target.
+            candidate = self._assemble_committed_compaction_context(
+                rows, anchor_source_messages, override, persist=False,
+                choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target, recall),
+            )
+            candidate_tokens = self._survival_measure(candidate) + overhead + recall
         if (
-            trial_tokens > target
+            candidate_tokens > target
             or (cap is not None and count_messages_tokens(candidate) + recall > cap)
-            or self._committed_replay_drops(working_messages, start)[0]  # #457: a resumed prefix takes today's path
+            or self._committed_replay_drops(working_messages, start, **(
+                {"uid_first": False} if uid_recognition_enabled(self) else {}))[0]  # #457
         ):
             return None
         if fallback_state is not None and depth_target_tokens < target:
@@ -2314,8 +3174,11 @@ class CompactionMixin:
             stub_first_sweep.update(
                 status="partial", stop_reason="stub_first_exit", tokens_after=count_messages_tokens(exited),
                 duration_ms=round((time.perf_counter() - state._compress_started) * 1000.0, 3),
-                summary_prefix_tokens_after=self._summary_frontier_tokens(),
             )
+            try:  # the exit is committed: a failed status read must not turn it into a fail-open
+                stub_first_sweep["summary_prefix_tokens_after"] = self._summary_frontier_tokens()
+            except Exception:
+                logger.debug("LCM stub-first exit: summary prefix read failed", exc_info=True)
             self._last_threshold_full_sweep = stub_first_sweep
         return exited
 
@@ -2326,6 +3189,8 @@ class CompactionMixin:
         already_proven_store_ids: List[int],
         initial_proofs: Dict[int, Any],
         carried_ranges: List[tuple[str, int, int]] | None = None,
+        *,
+        store_complete: bool = True,
     ) -> Dict[int, Any]:
         proven = {int(store_id) for store_id in already_proven_store_ids}
         proofs = dict(initial_proofs)
@@ -2334,7 +3199,16 @@ class CompactionMixin:
             (source, max(expected_frontier, start), min(covered_end, end))
             for source, start, end in (carried_ranges or [])
         )
+        conn = self._store.connection
+        provisional_owners = (provisional_publication_owners(
+            conn, self._conversation_id, self._session_id, store_complete=store_complete,
+        ) if self._config.ignore_message_patterns else {})
         for source_session_id, range_start, range_end in scan_ranges:
+            provisional_ids = set()
+            if (owners := provisional_owners.get(source_session_id)) and range_start < range_end:
+                provisional_ids = {row[0] for row in select_unpublished_provisional_rows(
+                    conn, "store_id", source_session_id, owners, range_start, range_end,
+                )}
             after_store_id = range_start
             while after_store_id < range_end:
                 rows = self._store.get_session_messages_after(
@@ -2350,7 +3224,8 @@ class CompactionMixin:
                     if (
                         store_id not in proven
                         and store_id not in proofs
-                        and str(row.get("conversation_id") or "").strip() in ("", str(self._conversation_id or ""))
+                        and (store_id in provisional_ids
+                             or str(row.get("conversation_id") or "").strip() in ("", str(self._conversation_id or "")))
                         and self._matches_ignore_message_patterns(row, stored_row=True)
                     ):
                         proofs[store_id] = row.get("content")
@@ -2361,24 +3236,63 @@ class CompactionMixin:
     def _plain_assistant_replay_text(row, *, stored_row=False):
         content = row.get("content")
         if (row.get("role") != "assistant" or not isinstance(content, str)
-                or row.get("tool_calls") or row.get("tool_call_id") or _is_codex_interim(row)):
-            return ""
+                or (not stored_row and row.get("tool_calls")) or row.get("tool_call_id") or _is_codex_interim(row)):
+            return None
         text = content.strip()
         if _contains_sensitive_redaction(text):
-            return ""
+            return None
         # The store serializes structured content as JSON.
         if stored_row and text.startswith(("[", "{")):
             try:
                 if isinstance(json.loads(text), (list, dict)):
-                    return ""
+                    return None
             except json.JSONDecodeError:
                 pass
             except (ValueError, RecursionError):
-                return ""
+                return None
+        if stored_row:
+            cleaned = _clean_active_assistant_message(row)
+            if cleaned is None and row.get("api_content"):
+                return None
+            return cleaned["content"].strip() if cleaned is not None else ""
         return text
 
+    def _refused_assistant_run_start(self, text, raw_tail, upper):
+        """Walk the assembly join backwards, retaining its contiguous raw span."""
+        remaining = len(text)
+        tool_results = set()
+        seen_text = False
+        for lower in range(upper - 1, -1, -1):
+            row = raw_tail[lower]
+            if row.get("role") == "tool":
+                tool_results.add(str(row.get("tool_call_id") or "").strip())
+                continue
+            part = self._plain_assistant_replay_text(row, stored_row=True)
+            calls = row.get("tool_calls") or ()
+            # A stripped call must be part of a dropped tool group. At the end
+            # of the run, tool results must belong to its last assistant row.
+            if part is None or (calls and (not isinstance(calls, list) or any(
+                not (call_id := _tool_call_id(call)) or call_id not in tool_results for call in calls
+            ))) or (not seen_text and tool_results and not calls):
+                break
+            tool_results.clear()
+            if not part and seen_text:
+                continue
+            if not part or not text.endswith(part, 0, remaining):
+                break
+            remaining -= len(part)
+            if not remaining:
+                return lower if seen_text else None
+            # _merge_adjacent_assistant_messages joins the stripped nonempty
+            # parts with a single newline. Empty parts add no separator.
+            if text[remaining - 1] != "\n":
+                break
+            remaining -= 1
+            seen_text = True
+        return None
+
     def _match_refused_assistant_replay(self, working, raw_tail, *, carrier):
-        """Match the suffix through the frontier, retaining both ids for each merged reply."""
+        """Match the suffix through the frontier, retaining every id a reply absorbed."""
         self._load_host_rewrite_overrides(raw_tail)
         upper = len(raw_tail)
         merged_ids = set()
@@ -2393,14 +3307,12 @@ class CompactionMixin:
                 return [], set()
             if exact:
                 upper -= 1
-            elif upper >= 2 and self._plain_assistant_replay_text(message):
-                base = raw_tail[upper - 2]
-                left = self._plain_assistant_replay_text(base, stored_row=True)
-                right = self._plain_assistant_replay_text(row, stored_row=True)
-                if not (left and right and message["content"] == left + "\n" + right):
+            elif self._plain_assistant_replay_text(message):
+                lower = self._refused_assistant_run_start(message["content"], raw_tail, upper)
+                if lower is None:
                     return [], set()
-                merged_ids.update((int(base["store_id"]), int(row["store_id"])))
-                upper -= 2
+                merged_ids.update(int(source["store_id"]) for source in raw_tail[lower:upper])
+                upper = lower
             else:
                 return [], set()
             matched.append(row)
@@ -2410,6 +3322,7 @@ class CompactionMixin:
         # The existing emission mark survives a clean restart. It gates only
         # this compaction fallback and never changes cold ingest's proof.
         try:
+            self._retry_refused_emissions()
             if ingest_ledger_mode() == "off" or self._store.ingest_ledger_state() != "ready":
                 return False
             conn = self._store._conn
@@ -2427,6 +3340,9 @@ class CompactionMixin:
         self,
         working: List[Dict[str, Any]],
         start: int,
+        *,
+        uid_first: bool = True,
+        exclude_store_ids=(),
     ) -> tuple[list[int], Optional[dict[int, int]], int, int]:
         """(#457) Positions of the replayed run at ``start`` that committed lineage accounts
         for, the store-id map of ``working[start:]`` when computed, the token cost of the
@@ -2449,7 +3365,9 @@ class CompactionMixin:
             or int(self._last_compacted_store_id or 0) != frontier
         ):
             return [], None, 0, 0
-        ids = self._get_store_id_map_for_messages(working[start:])
+        ids = (self._get_store_id_map_for_messages(
+            working[start:], uid_first=False, **({"exclude_store_ids": exclude_store_ids} if exclude_store_ids else {}))
+            if not uid_first else self._get_store_id_map_for_messages(working[start:]))
         # #524: LCM scaffold heading a superseded emission drops with the run it heads.
         scaffold, (start, carrier) = start, self._replay_head(working, start, frontier)
         end = next(
@@ -2457,6 +3375,7 @@ class CompactionMixin:
             len(working),
         )
         merged_ids: set[int] = set()
+        refused_replay = False
         for collapse in (False, True):  # #535: raw rows first, then a stored merge-append pair as one row
             raw_tail = rows = self._store.get_session_rows_through(self._session_id, frontier, (1 + collapse) * (end - start))
             rows = self._collapse_merge_append_bases(rows)[-(end - start):] if collapse and end > start else rows
@@ -2486,14 +3405,20 @@ class CompactionMixin:
             )
             if not has_joined_reply or not self._latest_compaction_was_refused():
                 return [], ids, 0, 0
-            rows, merged_ids = self._match_refused_assistant_replay(replay, raw_tail, carrier=carrier)
-            if not merged_ids:
-                return [], ids, 0, 0
+            refused_replay = True
         after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
         if [int(row["store_id"]) for row in after] != ([ids[id(working[end])]] if end < len(working) else []):
             return [], ids, 0, 0
         leaf_sources = self._dag.get_leaf_sources_through(self._session_id, frontier)
         lineage = {store_id for _node, _tokens, store_id in leaf_sources}
+        if refused_replay:
+            # Extra rows are admissible only inside a fully covered merge.
+            limit = len(replay) + len(lineage)
+            if limit > 2 * len(replay):
+                raw_tail = self._store.get_session_rows_through(self._session_id, frontier, limit)
+            rows, merged_ids = self._match_refused_assistant_replay(replay, raw_tail, carrier=carrier)
+            if not merged_ids:
+                return [], ids, 0, 0
         replies = {"assistant", "tool"}
         low, high = (min(lineage), max(lineage)) if lineage else (0, 0)
         if not lineage or not merged_ids <= lineage or any(
@@ -2505,7 +3430,8 @@ class CompactionMixin:
             start + offset: int(row["store_id"])
             for offset, row in enumerate(rows)
             if int(row["store_id"]) in lineage
-            or (int(row["store_id"]) > low and str(row.get("role") or "") in replies)
+            # After a refusal, consume only rows leaf lineage covers (#3006), never an uncovered reply.
+            or (not refused_replay and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
         }
         dropped_ids = set(dropped.values()) | merged_ids
         covering = {node: tokens for node, tokens, store_id in leaf_sources if store_id in dropped_ids}
@@ -2608,8 +3534,48 @@ class CompactionMixin:
             if state.force_overflow
             else None
         )
-
         return "next", None
+
+    def _is_host_pre_api_compression(self) -> bool:
+        # Hermes sets the seed under its compression lease, then sets the dispatch generation
+        # for the worker's call to compress(). A seed can outlive its attempt or be replaced
+        # by a retry, so require the active dispatch and its generation on this engine.
+        seed = getattr(self, "_compression_telemetry_seed", None)
+        if self._compress_owner_depth != 1 or not isinstance(seed, dict) or seed.get("trigger_source") != "pre_api":
+            return False
+        host = sys.modules.get("agent.conversation_compression")
+        dispatch = getattr(host, "_COMPRESSOR_ATTEMPT_GENERATION", None)
+        if not isinstance(dispatch, ContextVar):
+            return False
+        generation = dispatch.get(None)
+        return bool(generation and generation == getattr(self, "_compression_cancelled_check_owner", None)
+                    == getattr(self, "_compression_working_attempt_generation", None)
+                    == getattr(self, "_compression_attempt_generation", None))
+
+    def _deadline_yield_eligible(self, state: _CompressionState, messages, force: bool, recovery_attempt: bool) -> bool:
+        """#2924: decided before ingest from what _begin_compression set. A held or over-window request keeps the
+        ordinary exit fit; post-tool unchanged output spends a host attempt, so only automatic pre-API passes yield."""
+        if force or recovery_attempt or state.force_overflow or state.hold_fit_only_requested:
+            return False
+        if not self._is_host_pre_api_compression():
+            return False
+        if self._config.survival_fit and (ceiling := self._survival_ceiling()) is not None and (
+                (state.observed_prompt_tokens or 0) >= ceiling or self._survival_measure(messages) >= ceiling):
+            return False  # the host's estimate or the list itself is at the ceiling: the exit fit runs
+        return True
+
+    def _note_deadline_after_ingest(self, state: _CompressionState) -> None:
+        """#2924 (T1-674): an eligible pass past its deadline after ingest takes the ordinary no-leaf exit (the budget
+        admits no summary call); the finish reports it as a deadline yield and adds nothing to the zero-leaf streak."""
+        now = time.monotonic()
+        if not state.deadline_eligible or now < state.sweep_deadline:
+            return
+        state.budget.deadline_yield = True
+        self._pressure_yield_invocation_verdict = "neutral"  # unless the rest of the pass observes the tail
+        walk_seconds, walk_reruns = getattr(state.budget, "walk", (0.0, 0))
+        self._last_deadline_yield = {"walk_seconds": walk_seconds, "walk_reruns": walk_reruns}
+        logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs walk=%.2fs reruns=%d",
+                    now - state.budget.t0, walk_seconds, walk_reruns)
 
     def _ingest_compression_view(self, state: _CompressionState,
                                  messages: List[Dict[str, Any]],
@@ -2619,19 +3585,64 @@ class CompactionMixin:
         """Ingest the replay view and honor cleanup-only or held requests."""
         if self._compaction_is_closing():
             return "return", messages
+        # #2924: the same clock governs the post-ingest check and summary admission.
+        state.budget = self._foreground_budget or self._new_foreground_budget()
+        state.sweep_deadline = state.budget.t0 + state.budget.hard
+        state.deadline_eligible = self._deadline_yield_eligible(state, messages, force, recovery_attempt)
+        state.walk_before = (getattr(self, "_walk_seconds", 0.0), getattr(self, "_walk_reruns", 0))
         # Step 1: Ingest new messages into the immutable store. Work from a
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
         span_started = time.monotonic()
+        prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
+            state.replay_messages = state.working_messages
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
             self._pre_leaf_span("ingest", span_started)
+            # T1-671: this pass's restart-walk cost, for the stop line of every pass that ingested.
+            state.budget.walk = (getattr(self, "_walk_seconds", 0.0) - state.walk_before[0],
+                                 getattr(self, "_walk_reruns", 0) - state.walk_before[1])
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
-        state.working_messages = self._without_known_head_copies(state.working_messages)
+        self._note_deadline_after_ingest(state)
+        replay_messages = state.working_messages
+        recovered_sources = []
+        state.working_messages = self._without_known_head_copies(
+            replay_messages, resolve_uids=True, rebuilt_heads=state.replayed_head_parts,
+            recovered_sources=recovered_sources,
+        )
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None)
+        if recovered_rows is not None:
+            recovered_rows.update((id(original), original) for _, original in recovered_sources)
+        if prior_carry and recovered_sources:
+            # Empty-child ingest can trim the original from carry when the host only
+            # showed its copy. The copy proof restores that occurrence's prior coverage.
+            self._register_identity_anchor_carry(
+                source for source, _ in recovered_sources
+                if source["session_id"] != self._session_id and self._identity_anchor_owned(source, prior_carry)
+            )
+        if state.replayed_head_parts:
+            budget = getattr(self._thread_context, "foreground_budget", None)
+            if budget is not None:
+                budget.replayed_head_parts = state.replayed_head_parts
+            replay_ids = {id(row) for row in replay_messages}
+            state.synthesized_head_ids = {id(row) for row in state.replayed_head_parts} - replay_ids
+            # A cleanup-only return can emit the reconstructed head without
+            # assembly. Bind that exact occurrence for the next host replay.
+            self._pending_emission_candidates = [
+                *getattr(self, "_pending_emission_candidates", ()),
+                *({"kind": "summary", "span": row["content"], "full_identity": _emission_identity(row), "row": row}
+                  for row in state.replayed_head_parts),
+            ]
+        if self._stuck_window_reset_enabled:
+            state.window_reset_input = (state.working_messages, messages, host_pairs)
+            if _compaction_binding_check.get()[0] is self:
+                state.window_reset = ResetPass.after_ingest(self, *state.window_reset_input)
+                if state.window_reset is not None:
+                    state.budget.window_reset = state.window_reset
         retained_hold = (not force and not recovery_attempt and not state.force_overflow
                          and self._retained_stop_hold_active())
         if (not force and not recovery_attempt and not state.force_overflow
@@ -2794,7 +3805,10 @@ class CompactionMixin:
             and state.observed_prompt_tokens >= self.threshold_tokens
         )
         state.anchor_source_messages = list(state.working_messages)
-        state.pressure_messages = messages if len(messages) == len(state.working_messages) else state.working_messages
+        state.pressure_messages = (
+            messages if not state.replayed_head_parts and len(messages) == len(state.working_messages)
+            else state.working_messages
+        )
         state.estimated_active_tokens = (
             state.observed_prompt_tokens
             if state.observed_prompt_tokens is not None and state.observed_prompt_tokens > 0
@@ -2825,27 +3839,16 @@ class CompactionMixin:
                 "depth_target_met": False,
                 "depth_token_scale": round(state.depth_token_scale, 4),
             }
-        # #605: one clock from compress() entry; the hard bound keeps today's step checks.
-        state.budget = self._foreground_budget or self._new_foreground_budget()
+        # #605: one clock from compress() entry (set before ingest, #2924); the hard bound keeps today's step checks.
         state.budget.sweep_active = state.threshold_full_sweep_active
         if force or state.force_overflow:  # #605: the soft target is for automatic compactions; these keep the hard bound
             state.budget.soft = 0.0
         self._update_depth_catchup(state)
-        state.sweep_deadline = state.budget.t0 + state.budget.hard
-        configured_sweep_target = int(self._config.summary_prefix_target_tokens)
-        if configured_sweep_target > 0:
-            state.sweep_target_tokens = configured_sweep_target
-        elif self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
-            state.sweep_target_tokens = int(self._config.summary_prefix_target_ratio * self.context_length)
-        else:
-            state.sweep_target_tokens = int(self._config.leaf_chunk_tokens)
-            if self.threshold_tokens > 0:
-                # Default to one leaf budget capped at a quarter of the threshold, so a small window's prefix cannot fill it (rc3 compacted on every 32K call).
-                state.sweep_target_tokens = min(state.sweep_target_tokens, int(self.threshold_tokens * _DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
-        state.sweep_target_tokens = max(1, state.sweep_target_tokens)
+        state.sweep_target_tokens = self._summary_sweep_target_tokens()
         state.sweep_summary_prefix_before = (
             self._summary_frontier_tokens() if state.threshold_full_sweep_active else 0
         )
+        state.started_oversized = state.sweep_summary_prefix_before > state.sweep_target_tokens
         if state.threshold_full_sweep_active:
             self._last_threshold_full_sweep = {
                 "status": "running",
@@ -2906,42 +3909,140 @@ class CompactionMixin:
             state.max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
         return "next", None
 
-    def _condense_before_leaves(self, state: _CompressionState,
-                               focus_topic: Optional[str] = None) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
-        """Condense the oversized prefix while preserving the leaf reservation scope."""
+    def _time_kept_for_leaf(self, state: _CompressionState) -> float:
+        """#909: what a merge before the leaves must leave: the usual time of one call. #3450: on a slow route the rest
+        can be too short for a merge. Once one was cut there, or when none can start, the two take turns: the leaf goes
+        first, because it frees several times as much. A merge that waited gets a whole pass when it is due, or at once
+        in a pass that asked for no leaf; after some passes it is tried beside the leaf again."""
+        budget = state.budget
+        estimate, left = budget.estimate(self._primary_summary_route()), budget.usable_deadline - time.monotonic()
+        if 2 * estimate <= left or budget.progress or state.promoted_leaves:
+            return estimate
+        estimates, conversation, state.slow_leaf = budget.estimates, self._hold_conversation_key(), estimate
+        estimates.merges_waiting = waiting = estimates.merges_waiting or {}
+        waited = waiting.pop(conversation, 0)
+        if state.merge_waits or (waited and self._merge_is_due(state)):
+            state.merge_waits = False
+            return 0.0
+        needs = _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS
+        if waited < _MERGE_RETRY_PASSES:
+            needs = max(needs, estimates.merge_wall)
+        if needs <= left - estimate:
+            return estimate
+        state.merge_waits, waiting[conversation] = True, waited + 1
+        return max(estimate, left)
+
+    def _merge_is_due(self, state: _CompressionState) -> bool:
+        """#3450: half a leaf is enough to get under the threshold, or less than a full one waits and would free little."""
+        leaf, waiting = self._working_leaf_chunk_tokens(0), 0
+        if 2 * (state.estimated_active_tokens - self.threshold_tokens) < leaf:
+            return True
+        for row in self._raw_backlog_messages(state.working_messages):
+            if (rest := self._generated_context_carrier_remainder(row)) is not None:
+                row = {**row, "content": rest}  # the host joined a message to the old summaries
+            elif self._is_replayed_context_scaffold_message(row):
+                continue
+            if (waiting := waiting + count_message_tokens(row)) >= leaf:
+                return False
+        return True
+
+    @staticmethod
+    def _note_merge_time(state: _CompressionState, merges: int) -> None:
+        """#3450: what a merge takes on a slow route. One that brought nothing counts at least as a usual call."""
+        budget = state.budget
+        if state.slow_leaf and budget.first_call_started is not None:
+            state.slow_merge_asked = True
+            took = budget.last_call_ended - budget.first_call_started
+            budget.estimates.merge_wall = took / merges if merges > 0 else max(took, state.slow_leaf)
+
+    def _condense_before_leaves(
+        self, state: _CompressionState, focus_topic: Optional[str] = None, *,
+        pre_promotion_messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
+        """Publish prepared merges and decide whether to reserve time for prefix repair."""
         if self._compaction_is_closing():
             return "return", state.host_messages
         state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = 0, ""
-        if (
-            state.threshold_full_sweep_active
-            and state.sweep_summary_prefix_before > state.sweep_target_tokens
+        cached_passes = 0
+        leaf_prep_enabled = self._config.background_leaf_prep_enabled
+        merge_prep_enabled = self._config.background_merge_prep_enabled
+        prepared_first = leaf_prep_enabled and merge_prep_enabled and state.threshold_full_sweep_active
+        legacy_admitted = (
+            not prepared_first and state.threshold_full_sweep_active
+            and (state.promoted_leaves or state.sweep_summary_prefix_before > state.sweep_target_tokens)
             and self._summary_route_available()
-        ):
-            state.budget.leaf_reserve = state.budget.estimate(self._primary_summary_route())
-            frontier_after = state.sweep_summary_prefix_before
+        )
+        if prepared_first or legacy_admitted:
+            if legacy_admitted:
+                state.budget.leaf_reserve = self._time_kept_for_leaf(state)
 
             def record_frontier(_before: int, after: int) -> None:
                 nonlocal frontier_after
                 frontier_after = after
 
+            def record_cached_merge() -> None:
+                nonlocal cached_passes
+                cached_passes += 1
+
             span_started = time.monotonic()
             try:
-                state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = (
-                    self._run_threshold_sweep_condensation(
+                frontier_before = (
+                    self._summary_frontier_tokens()
+                    if state.promoted_leaves and (legacy_admitted or state.depth_target_tokens)
+                    else state.sweep_summary_prefix_before
+                )
+                frontier_after = frontier_before
+                if prepared_first:
+                    state.pre_leaf_condensation_passes, _ = self._run_threshold_sweep_condensation(
                         target_tokens=state.sweep_target_tokens,
-                        pass_budget=_THRESHOLD_FULL_SWEEP_MAX_PASSES - 1,
+                        pass_budget=0,
                         deadline=state.sweep_deadline,
                         focus_topic=focus_topic,
-                        **({"on_stored": record_frontier} if state.depth_target_tokens else {}),
+                        on_cached_merge=record_cached_merge,
+                        cached_only=True,
+                        count_as_progress=state.started_oversized,
                     )
-                )
+                    if self._compress_binding_changed() or self._compaction_is_closing():
+                        return "return", state.host_messages
+                    frontier_after = self._summary_frontier_tokens()
+                if _should_condense_before_foreground(
+                    leaf_prep_enabled=leaf_prep_enabled, merge_prep_enabled=merge_prep_enabled,
+                    sweep_active=state.threshold_full_sweep_active,
+                    started_oversized=state.started_oversized, still_oversized=frontier_after > state.sweep_target_tokens,
+                ) and (legacy_admitted or self._summary_route_available()):
+                    if prepared_first:
+                        state.budget.leaf_reserve = self._time_kept_for_leaf(state)
+                    passes, state.pre_leaf_condensation_reason = (
+                        self._run_threshold_sweep_condensation(
+                            target_tokens=state.sweep_target_tokens,
+                            pass_budget=_THRESHOLD_FULL_SWEEP_MAX_PASSES - 1,
+                            deadline=state.sweep_deadline,
+                            focus_topic=focus_topic,
+                            on_cached_merge=record_cached_merge,
+                            **({"on_stored": record_frontier} if state.depth_target_tokens else {}),
+                        )
+                    )
+                    state.pre_leaf_condensation_passes += passes
+                    self._note_merge_time(state, state.pre_leaf_condensation_passes - cached_passes)
             except Exception as exc:
                 if self._compress_binding_changed():
                     return "return", state.host_messages
                 if not _is_sqlite_locked_error(exc):
                     raise
-                passes = state.pre_leaf_condensation_passes = int(getattr(exc, "lcm_completed_condensation_passes", 0))
-                if state.stub_first_fallback:
+                state.pre_leaf_condensation_passes += int(getattr(exc, "lcm_completed_condensation_passes", 0))
+                if prepared_first:
+                    state.pre_leaf_condensation_passes = max(state.pre_leaf_condensation_passes, cached_passes)
+                    state.pre_leaf_cached_condensation_passes = cached_passes
+                passes = state.pre_leaf_condensation_passes
+                if passes and cached_passes:
+                    state.max_leaf_passes -= passes - cached_passes
+                if prepared_first and passes:
+                    self._last_threshold_full_sweep["pre_leaf_condensation_passes"] = passes
+                fallback = state.working_messages if pre_promotion_messages is None else pre_promotion_messages
+                if not state.leaf_passes and pre_promotion_messages is not None:
+                    state.budget.selected = False
+                    _UID_DROP_INPUT.set(None)  # The deferred lock exits before the base UID/replay stages.
+                if not state.leaf_passes and state.stub_first_fallback:
                     self._last_threshold_full_sweep.update(
                         condensation_passes=passes, total_passes=passes, pre_leaf_condensation_passes=passes,
                         pre_leaf_condensation_stop_reason="sqlite_publication_locked",
@@ -2956,43 +4057,41 @@ class CompactionMixin:
                     else:
                         if exited is not None:
                             return "return", exited
+                if state.leaf_passes:
+                    self._store.rollback_pending_write()
+                    fallback = self._assemble_committed_compaction_context(
+                        fallback, state.anchor_source_messages, state.recovery_assembly_cap,
+                    )
                 return "return", self._fail_open_after_publication_failure(
-                    state.working_messages,
+                    fallback,
                     exc,
                     compress_started=state._compress_started,
                     threshold_full_sweep_active=state.threshold_full_sweep_active,
                     recovery_assembly_cap=state.recovery_assembly_cap,
-                    leaf_passes=0,
+                    leaf_passes=state.leaf_passes,
                     condensation_passes=passes,
+                    context_is_assembled=bool(state.leaf_passes),
                 )
             finally:
                 state.budget.leaf_reserve = 0.0
                 self._pre_leaf_span("condensation", span_started)
-            state.max_leaf_passes -= state.pre_leaf_condensation_passes
+            if state.pre_leaf_condensation_passes:
+                state.max_leaf_passes -= state.pre_leaf_condensation_passes - cached_passes
             if state.depth_target_tokens and state.pre_leaf_condensation_passes:
-                self._credit_condensation_saving(state, state.sweep_summary_prefix_before, frontier_after)
+                self._credit_condensation_saving(state, frontier_before, frontier_after)
+        state.pre_leaf_cached_condensation_passes = cached_passes
         if self._compress_binding_changed() or self._compaction_is_closing():
             return "return", state.host_messages
         if state.threshold_full_sweep_active:
             self._last_threshold_full_sweep.update(
                 condensation_passes=state.pre_leaf_condensation_passes,
-                total_passes=state.pre_leaf_condensation_passes,
+                total_passes=state.leaf_passes + state.pre_leaf_condensation_passes,
                 pre_leaf_condensation_passes=state.pre_leaf_condensation_passes,
                 pre_leaf_condensation_stop_reason=state.pre_leaf_condensation_reason,
             )
         return "next", None
 
-    def _admit_leaf_and_adopt_replay(
-        self, state: _CompressionState, leaf: _LeafState,
-        leaf_passes: int, sweep_step_done: Callable[[str, float], float],
-    ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
-        """Admit one leaf pass and adopt already committed replay."""
-        if self._compaction_is_closing():
-            return "return", state.host_messages
-        self._update_depth_catchup(state)
-        if state.threshold_full_sweep_active and time.monotonic() >= state.budget.step_deadline:
-            state.sweep_stop_reason = "time_budget_exhausted"
-            return "break", None
+    def _admit_foreground_leaf_call(self, state: _CompressionState, leaf_passes: int) -> bool:
         if state.budget.progress:
             try:  # #605: no pass work for a later leaf whose call could not start (sweep on or off)
                 state.budget.admit(self._primary_summary_route())
@@ -3000,10 +4099,27 @@ class CompactionMixin:
                 state.sweep_stop_reason = exc.reason
                 if leaf_passes == 0:
                     state.noop_reason = f"foreground budget stop before a leaf ({exc.reason})"
-                return "break", None
+                return False
+        return True
+
+    def _admit_leaf_and_adopt_replay(
+        self, state: _CompressionState, leaf: _LeafState,
+        leaf_passes: int, sweep_step_done: Callable[[str, float], float],
+    ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
+        """Admit one leaf pass and adopt already committed replay."""
+        if self._compaction_is_closing() or (state.preparing_promotion and self._compress_binding_changed()):
+            return "return", state.host_messages
+        self._update_depth_catchup(state)
+        if state.threshold_full_sweep_active and time.monotonic() >= state.budget.step_deadline:
+            state.sweep_stop_reason = "time_budget_exhausted"
+            return "break", None
+        if not state.preparing_promotion and not self._admit_foreground_leaf_call(state, leaf_passes):
+            return "break", None
         route_stop = self._summary_route_stop_applies(state.force_overflow)
         # #640: the first pass adopts a committed summary (#457) before the route stop; adoption needs no route.
         adopt_before_stop = route_stop and leaf_passes == 0 and not state.resumed_prefix
+        if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self:
+            scope.adopt_before_stop = adopt_before_stop
         # #628: no level 3 leaf while every route is refused; a source stored whole with no call (#605 F2)
         # needs no route, so the stop is decided at the selected source.
         state.no_call_only = route_stop and not adopt_before_stop
@@ -3012,13 +4128,16 @@ class CompactionMixin:
                                            state.dropped_replayed_scaffold_messages)) if route_stop else None
         # #1013: the tail's token cap measures what the active context replays (a quarantined
         # row as its placeholder), not the raw host text; pressure stays on the raw view.
-        leaf.fresh_tail_start = self._fresh_tail_start(state.working_messages)
+        reset = state.window_reset
+        masked = reset is not None and reset.masked
+        leaf.fresh_tail_start = (reset.fresh_tail_start(state.working_messages) if masked
+                                 else self._fresh_tail_start(state.working_messages))
 
         # Keep only a real system prompt anchored. Gateway sessions may
         # pass only conversation messages, so index 0 can be an old user
         # turn; that must remain eligible for compaction instead of being
         # replayed forever as fresh-looking intent.
-        leaf.leading_anchor_count = self._leading_anchor_count(state.working_messages)
+        leaf.leading_anchor_count = reset.start if masked else self._leading_anchor_count(state.working_messages)
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
         leaf.publication_excluded_store_ids = self._get_store_ids_for_messages(
             state.working_messages[:leaf.leading_anchor_count]
@@ -3026,6 +4145,8 @@ class CompactionMixin:
         if state.threshold_full_sweep_active and sweep_step_done("anchor_ids", step_started) >= state.budget.step_deadline:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
+        if leaf_passes == 0 and scope is not None and scope.owner is self:
+            scope.drop_stage_reached = True
         leaf.filter_exclusion_proofs: Dict[int, Any] = {}
         leaf.hidden_backlog = False
         leaf.copy_lookup = []  # per-leaf only: backlog and input share one bounded twin read
@@ -3042,7 +4163,10 @@ class CompactionMixin:
             ):
                 return "continue", None
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
-            leaf.hidden_backlog = self._store_complete_backlog(state.working_messages, leaf.leading_anchor_count, leaf.copy_lookup)
+            leaf.hidden_backlog = self._store_complete_backlog(
+                state.working_messages, leaf.leading_anchor_count, leaf.copy_lookup,
+                **({"full_map": reset.direct_map(state.working_messages)} if masked else {}),
+            )
             if state.threshold_full_sweep_active and sweep_step_done("store_complete", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
                 return "break", None
@@ -3054,10 +4178,12 @@ class CompactionMixin:
             return "break", None
 
         leaf.candidate_start = leaf.leading_anchor_count
+        replayed_head_ids = {id(row) for row in state.replayed_head_parts}
         while leaf.candidate_start < leaf.fresh_tail_start and (
-            self._is_replayed_context_scaffold_message(state.working_messages[leaf.candidate_start])
-            if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
-            else self._compress_occurrences.get(id(state.working_messages[leaf.candidate_start]), (None, ()))[1] is None
+            id(row := state.working_messages[leaf.candidate_start]) in replayed_head_ids
+            or (self._is_replayed_context_scaffold_message(row)
+                if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
+                else self._compress_occurrences.get(id(row), (None, ()))[1] is None)
         ):
             leaf.candidate_start += 1
         # #457: a retry replays rows a cancelled attempt already committed; drop
@@ -3072,7 +4198,27 @@ class CompactionMixin:
             )
             if state.threshold_full_sweep_active and sweep_step_done("replay_drops", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
+                if scope is not None and scope.owner is self:
+                    scope.drop_stage_reached = False
                 return "break", None
+            if ((scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self and scope.before
+                    and scope.matches_binding() and not self._compress_binding_changed()):
+                working, start = state.working_messages, leaf.candidate_start
+                scaffold = {i for i in resumed if leaf.leading_anchor_count <= i < leaf.fresh_tail_start
+                            and self._host_uid_whole_scaffold(working[i], allow_task_list=False)}
+                replay = {i: None if i in scaffold else (store_ids or {}).get(id(working[i])) for i in resumed}
+                held = getattr(store_ids, "held", {})
+                base = (self._committed_replay_drops(
+                    working, start, uid_first=False, **({"exclude_store_ids": held} if held else {}))[0]
+                        if None in replay.values() or (not scope.uid_trimmed and hasattr(store_ids, "legacy_id")) else resumed)
+                exempt = set(base) | scaffold
+                scope.removed.update((id(working[i]), (sid, False, sid is None and i in exempt)) for i, sid in replay.items())
+                if scope.uid_trimmed and scope.legacy_replay is None:
+                    scope.legacy_replay = self._uid_trimmed_base_replay(scope.before, adopt_before_stop)
+                elif not scope.uid_trimmed and base != resumed:
+                    base_drops = set() if adopt_before_stop and not base else drops.union(base)
+                    scope.legacy_replay = ([row for i, row in enumerate(working) if i not in base_drops],
+                                           bool(base_drops), bool(base), base[0] - start if base else 0)
             state.resumed_prefix = bool(resumed)
             state.resumed_ahead = resumed[0] - leaf.candidate_start if resumed else 0  # kept rows before lineage
             leaf.premapped_store_ids = None if drops or resumed else store_ids
@@ -3092,20 +4238,23 @@ class CompactionMixin:
                 return "break", None
             state.no_call_only, adopt_before_stop = True, False
         if drops:
-            leaf.publication_excluded_store_ids.extend(
-                self._get_store_ids_for_messages(
-                    state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
-                )
-            )
+            scaffold = state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
+            if state.synthesized_head_ids:
+                # Only a synthesized head has no durable row to exclude.
+                scaffold = [row for row in scaffold if id(row) not in state.synthesized_head_ids]
+            if scaffold or not replayed_head_ids:
+                leaf.publication_excluded_store_ids.extend(self._get_store_ids_for_messages(scaffold))
             state.dropped_replayed_scaffold_messages = True
             state.working_messages = [message for index, message in enumerate(state.working_messages) if index not in drops]
             state.pressure_messages = [message for index, message in enumerate(state.pressure_messages) if index not in drops]
             leaf.candidate_start = leaf.leading_anchor_count
-            leaf.fresh_tail_start = self._fresh_tail_start(state.working_messages)
+            leaf.fresh_tail_start = (reset.fresh_tail_start(state.working_messages) if masked
+                                     else self._fresh_tail_start(state.working_messages))
             # A kept row at or below F has no raw store lineage for a new leaf: return it
             # raw after the committed summary instead of a pass that cannot publish.
             if leaf.fresh_tail_start <= leaf.leading_anchor_count or (state.resumed_prefix and kept):
                 state.noop_reason = "selected leaf chunk lacks raw store lineage"
+                self._remember_stuck_window_refusal(state)
                 return "break", None
         if adopt_before_stop:  # #640: the committed summary is adopted; no new leaf while every route is refused
             state.sweep_stop_reason = "summary_route_unavailable"
@@ -3124,9 +4273,13 @@ class CompactionMixin:
         if leaf.candidate_start < leaf.fresh_tail_start:
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
             self._compress_run.store_ids_by_message_id = (
-                leaf.premapped_store_ids
-                if leaf.premapped_store_ids is not None
-                else self._get_store_id_map_for_messages(state.working_messages[leaf.leading_anchor_count:])
+                state.window_reset.direct_map(state.working_messages)
+                if state.window_reset is not None and state.window_reset.masked
+                else leaf.premapped_store_ids
+                if leaf.premapped_store_ids is not None and not state.head_in_order
+                else self._get_store_id_map_for_messages(
+                    state.working_messages[leaf.leading_anchor_count:],
+                    **({"head_in_order": True} if state.head_in_order else {}))
             )
             if state.threshold_full_sweep_active and sweep_step_done("store_id_map", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
@@ -3212,7 +4365,10 @@ class CompactionMixin:
                     + kept_pressure
                     + state.pressure_messages[leaf.fresh_tail_start:]
                 )
-                leaf.fresh_tail_start = self._fresh_tail_start(state.working_messages)
+                reset = state.window_reset
+                leaf.fresh_tail_start = (reset.fresh_tail_start(state.working_messages)
+                                         if reset is not None and reset.masked
+                                         else self._fresh_tail_start(state.working_messages))
             if drop_dependent_reply_into_tail:
                 tail_scan_start = max(leaf.fresh_tail_start, leaf.leading_anchor_count)
                 pending_tail_dependents: list[tuple[Dict[str, Any], str]] = []
@@ -3233,6 +4389,7 @@ class CompactionMixin:
                         dependent_reply_message_ids.add(id(tail_msg))
             if dropped_ignored_backlog and leaf.fresh_tail_start <= leaf.leading_anchor_count:
                 state.noop_reason = "selected leaf chunk lacks raw store lineage"
+                self._remember_stuck_window_refusal(state)
                 return "break", None
         return "next", None
 
@@ -3241,8 +4398,11 @@ class CompactionMixin:
     ) -> None:
         """Settle the leaf stop without changing a committed partial result."""
         if state.promoted_leaves:
+            estimated_prompt = state.estimated_active_tokens + state.depth_load_addend
+            if state.depth_target_tokens and self._config.proactive_recall_enabled:
+                estimated_prompt += int(self._config.proactive_recall_budget_tokens)
             logger.info("LCM promoted %d prepared leaves: tokens_freed=%d low_water=%d at_low_water=%s",
-                        state.promoted_leaves, state.prep_freed, int(state.prep_low_water), state.estimated_active_tokens <= state.prep_low_water)
+                        state.promoted_leaves, state.prep_freed, int(state.prep_low_water), estimated_prompt <= state.prep_low_water)
         self._end_pre_leaf_phase(state.budget, "leaf" if state.leaf_compacted_this_turn else "stopped")
         if state.no_call_only:  # #628: this pass stored no leaf while every route is refused
             state.sweep_stop_reason, state.sweep_raw_drained = "summary_route_unavailable", False
@@ -3275,7 +4435,7 @@ class CompactionMixin:
         elif state.sweep_stop_reason == "summary_result_rejected":
             warn_rejected()
             if not state.leaf_compacted_this_turn:
-                state.noop_reason = "summary result rejected"
+                state.noop_reason = state.budget.summary_rejection_reason()
 
         if state.budget.hung_route is not None:
             first_hang = (
@@ -3299,9 +4459,61 @@ class CompactionMixin:
                     self._start_sweep_budget_hold(turn_paced=first_hang)
 
 
-    def _replayed_head_covers_frontier(self, state: _CompressionState) -> bool:
-        from .engine import _summary_part_text
+    def _uid_pretrim_replay_drops(
+        self, before: List[Dict[str, Any]], adopt_before_stop: bool, occurrences=None,
+    ) -> tuple[set[int], int, int, list[int]]:
+        """Return the mode-unset replay drops and the indexes used for adoption."""
+        leading, tail = self._leading_anchor_count(before), self._fresh_tail_start(before)
+        if tail <= leading:
+            return set(), leading, leading, []
+        start = leading
+        if occurrences is None:
+            occurrences = self._compress_occurrences
+        while start < tail and (
+            self._is_replayed_context_scaffold_message(before[start])
+            if occurrences is None
+            else occurrences.get(id(before[start]), (None, ()))[1] is None
+        ):
+            start += 1
+        resumed = self._committed_replay_drops(before, start, uid_first=False)[0]
+        drops = set() if adopt_before_stop and not resumed else set(range(leading, start)).union(resumed)
+        return drops, leading, start, resumed
 
+    def _uid_restore_needs_tool_stubs(
+        self, scope: _CompactionUidDropState, *, adopt_before_stop: bool, occurrences=None,
+    ) -> bool:
+        if scope.legacy_replay is not None:
+            return True
+        return scope.drop_stage_reached and bool(
+            self._uid_pretrim_replay_drops(scope.before, adopt_before_stop, occurrences=occurrences)[0]
+        )
+
+    def _uid_trimmed_base_replay(
+        self, before: List[Dict[str, Any]], adopt_before_stop: bool,
+    ) -> Optional[tuple[List[Dict[str, Any]], bool, bool, int]]:
+        """Reconstruct the mode-unset replay decision from the pre-trim view."""
+        drops, leading, start, resumed = self._uid_pretrim_replay_drops(before, adopt_before_stop)
+        if not drops:
+            return None
+        working = [row for index, row in enumerate(before) if index not in drops]
+        if leading < len(working) and (remainder := self._generated_context_carrier_remainder(working[leading])) is not None:
+            row = working[leading]
+            own = row.get("message_uid")
+            absorbed = row.get("_absorbed_message_uids", ())
+            if not isinstance(own, str) or not own or not isinstance(absorbed, (list, tuple)) or len(absorbed) > 1:
+                return None
+            if absorbed and (not isinstance(absorbed[0], str) or not absorbed[0] or absorbed[0] == own):
+                return None
+            if self._host_uid_engine_uids({own, *absorbed}) != {own}:
+                return None
+            working[leading] = {"role": "user", "content": remainder}
+            if absorbed:
+                # Deliberately differ from survival fit: the opening user's
+                # stored row can lack a UID binding until the next cold bind.
+                working[leading]["message_uid"] = absorbed[0]
+        return working, True, bool(resumed), resumed[0] - start if resumed else 0
+
+    def _replayed_head_covers_frontier(self, state: _CompressionState) -> bool:
         occurrences = getattr(self, "_compress_occurrences", None)
         if not occurrences or not self._emission_proof_matches_binding(
             self._active_emission_proof(), self._emission_binding(),
@@ -3318,10 +4530,16 @@ class CompactionMixin:
                     or entry.kind not in {"summary", "objective"}):
                 return False
             spans.append(separator + entry.generated_span + separator)
-        return all(
-            any(separator + part + separator in span for span in spans)
-            for part in map(_summary_part_text, self._summary_frontier_nodes())
-        )
+        load_coverage = getattr(self, "_load_legacy_coverage_line", None)
+        if load_coverage is not None and not any("\nCovers: " in span for span in spans):
+            load_coverage = None
+        for node in self._summary_frontier_nodes():
+            if load_coverage is not None:
+                node = load_coverage(node)
+            if not any(separator + part + separator in span
+                       for part in summary_part_renderings(node) for span in spans):
+                return False
+        return True
 
     def _finish_without_leaf(
         self, state: _CompressionState, messages: List[Dict[str, Any]],
@@ -3331,6 +4549,38 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         if not state.leaf_compacted_this_turn:
+            keep_host_view = state.skipped_unprojected_summary_head
+            if state.window_reset is not None and state.window_reset.masked:
+                state.working_messages = state.window_reset.view
+                state.pressure_messages = messages
+                state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+            uid_base = restored_uid_trim = False
+            if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is not self:
+                scope = None
+            if keep_host_view:
+                # The retry never published a leaf. Clean the ingest replay
+                # with its summary head still attached.
+                state.working_messages = state.pressure_messages = state.replay_messages
+                state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+            elif scope is not None and scope.uid_trimmed:
+                if scope.legacy_replay is not None and scope.matches_binding() and not state.force_overflow:
+                    (state.working_messages, state.dropped_replayed_scaffold_messages,
+                     state.resumed_prefix, state.resumed_ahead) = scope.legacy_replay
+                    state.pressure_messages = state.working_messages
+                    uid_base = True
+                else:
+                    state.working_messages = scope.before
+                    state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+                    restored_uid_trim = True
+                if scope.matches_binding():
+                    self._compress_host_rows_consumed = 0
+                    if state.sweep_stop_reason == "time_budget_exhausted":
+                        self._no_progress_candidate = False
+                if not uid_base:
+                    _UID_DROP_INPUT.set(None)
+            elif scope is not None and scope.legacy_replay is not None:
+                (state.working_messages, state.dropped_replayed_scaffold_messages,
+                 state.resumed_prefix, state.resumed_ahead) = scope.legacy_replay
             if state.pre_leaf_condensation_reason == "summary_result_rejected":
                 warn_rejected()
             if state.sweep_stop_reason == "time_budget_exhausted":
@@ -3342,13 +4592,18 @@ class CompactionMixin:
                     ", ".join(f"{step}={seconds:.1f}s" for step, seconds in state.sweep_step_seconds.items()),
                 )
                 if (not state.force_overflow and state.pre_leaf_condensation_passes == 0
-                        and state.budget.hung_route is None):  # #909: stored condensation is progress
-                    self._start_sweep_budget_hold()
+                        and state.budget.hung_route is None  # #909: stored condensation is progress
+                        and not getattr(state.budget, "deadline_yield", False)):  # #2924: a yield arms no hold
+                    # #3450: the next pass keeps its time for a leaf. #3081: it asks for a leaf of the usual size.
+                    if state.slow_merge_asked or state.larger_leaf_tried:
+                        self._no_progress_candidate = False
+                    else:
+                        self._start_sweep_budget_hold()
             self._refresh_raw_backlog_debt(
                 state.working_messages,
                 observed_tokens=state.observed_prompt_tokens,
             )
-            if state.force_overflow and len(messages) >= 1:
+            if not keep_host_view and state.force_overflow and len(messages) >= 1:
                 leading_anchor_count = self._leading_anchor_count(state.working_messages)
                 compressed = self._assemble_overflow_recovery_context(
                     state.working_messages[0] if leading_anchor_count else None,
@@ -3369,9 +4624,12 @@ class CompactionMixin:
             active_context_messages = self._drop_preexisting_generated_ignored_dependent_eof_replies(
                 state.working_messages,
                 state.preexisting_dependent_reply_records,
+                **({"paired_host_view": messages} if keep_host_view else {}),
             )
-            kept_replayed_head = (
-                state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
+            adopted_assembly_cap = None
+            kept_host_view = (  # #2854; under the uid mode the base's replay decision below stays
+                (not uid_recognition_enabled(self) or uid_base)
+                and state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
                 and not (state.resumed_prefix or state.ingest_cleanup_changed_active_context
                          or self._compress_dropped_ignored_rows or self._ingest_cursor_needs_reconcile)
                 and self._ingest_cursor == len(messages)
@@ -3384,19 +4642,27 @@ class CompactionMixin:
                 and (active_tail := active_context_messages[self._leading_anchor_count(active_context_messages):])
                 == self._stub_large_tool_results_for_active_replay(active_tail, write=False)
             )
-            if kept_replayed_head:
+            leading_anchor_count = (
+                self._leading_anchor_count(active_context_messages)
+                if uid_base or (not kept_host_view and state.dropped_replayed_scaffold_messages) else 0
+            )
+            if kept_host_view:
                 sanitized_messages = messages
             elif state.dropped_replayed_scaffold_messages:
-                leading_anchor_count = self._leading_anchor_count(active_context_messages)
                 if state.resumed_ahead == 1 and leading_anchor_count == 1 and active_context_messages[1].get("role") == "user":
                     leading_anchor_count = 2  # #457: attempt 1's retained anchor, kept, goes back ahead of its summary
                 anchor_leading_count = self._leading_anchor_count(state.anchor_source_messages)
                 self._pending_context_anchor_messages = state.anchor_source_messages[anchor_leading_count:]
                 try:
+                    if uid_base:
+                        adopted_assembly_cap = self._effective_assembly_token_cap()
                     sanitized_messages = self._assemble_context(
                         active_context_messages[0] if leading_anchor_count else None,
                         active_context_messages[leading_anchor_count:],
-                        assembly_cap_override=state.recovery_assembly_cap,
+                        assembly_cap_override=(
+                            _NO_LEAF_ASSEMBLY_SELECTION_ROOM if adopted_assembly_cap is not None
+                            else state.recovery_assembly_cap
+                        ),
                         **(
                             {"retained_user_message": active_context_messages[1]}
                             if leading_anchor_count == 2
@@ -3408,10 +4674,35 @@ class CompactionMixin:
             else:
                 sanitized_messages = self._sanitize_active_context_messages(
                     active_context_messages,
-                    insert_missing_tool_stubs=False,
+                    insert_missing_tool_stubs=restored_uid_trim and self._uid_restore_needs_tool_stubs(
+                        scope, adopt_before_stop=scope.adopt_before_stop,
+                    ),
                 )
-            if not kept_replayed_head and (sanitized_messages != state.working_messages
-                                           or state.ingest_cleanup_changed_active_context):
+                if keep_host_view and sanitized_messages == messages:
+                    sanitized_messages = messages
+                if restored_uid_trim and scope.matches_binding():
+                    self._ingest_cursor = len(sanitized_messages)
+            if uid_base:
+                if not kept_host_view:
+                    guarded = self._guard_uid_covered_drop(sanitized_messages)
+                    # The assembly cap cannot drop uncovered tail rows in a no-leaf pass.
+                    tail_uids = {uid for row in state.working_messages[leading_anchor_count:]
+                                 if isinstance(uid := row.get("message_uid"), str) and uid}
+                    emitted_uids = {uid for row in sanitized_messages
+                                    for uid in (row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))
+                                    if isinstance(uid, str) and uid}
+                    if (guarded is not sanitized_messages or not tail_uids <= emitted_uids
+                            or (adopted_assembly_cap is not None
+                                and count_messages_tokens(sanitized_messages) > adopted_assembly_cap)):
+                        sanitized_messages = self._sanitize_active_context_messages(
+                            scope.before, insert_missing_tool_stubs=True,
+                        )
+                        self._ingest_cursor = len(sanitized_messages)
+                        state.working_messages = scope.before
+                        state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+                _UID_DROP_INPUT.set(None)
+            if not kept_host_view and (sanitized_messages != state.working_messages
+                                       or state.ingest_cleanup_changed_active_context):
                 # _ingest_messages() already advanced the cursor to the original
                 # active-context length. If the host continues from a sanitized
                 # or reassembled context, keeping the old cursor could make the
@@ -3503,10 +4794,15 @@ class CompactionMixin:
                     state.post_drain_condensation_skipped = "pre_leaf_rejected"
                     state.sweep_stop_reason = "summary_result_rejected"
                 elif post_leaf_condensation:
+                    cached_passes = state.pre_leaf_cached_condensation_passes
+                    foreground_pre_leaf_passes = state.pre_leaf_condensation_passes - cached_passes
                     remaining_passes = max(
                         0,
-                        _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - state.pre_leaf_condensation_passes,
+                        _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - foreground_pre_leaf_passes,
                     )
+                    if (self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+                            and not state.started_oversized and cached_passes and not state.budget.progress):
+                        state.budget.progress = "condensation"
                     self._update_depth_catchup(state)
 
                     def credit_group(before: int, after: int) -> None:
@@ -3515,12 +4811,17 @@ class CompactionMixin:
                         if self._depth_target_reached(state):
                             self._last_threshold_full_sweep["depth_target_met"] = True
 
+                    def record_cached_merge() -> None:
+                        nonlocal cached_passes
+                        cached_passes += 1
+
                     state.condensation_passes, condensation_reason = (
                         self._run_threshold_sweep_condensation(
                             target_tokens=state.sweep_target_tokens,
                             pass_budget=remaining_passes,
                             deadline=state.budget.step_deadline,
                             focus_topic=focus_topic,
+                            on_cached_merge=record_cached_merge,
                             **({"on_stored": credit_group} if state.depth_target_tokens else {}),
                         )
                     )
@@ -3674,6 +4975,65 @@ class CompactionMixin:
 
         return compressed
 
+    def _selected_leaf_source_ids(self, leaf: _LeafState) -> dict[int, tuple[int, ...]]:
+        """Return the durable source IDs for each input object, including merged rows."""
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        direct = {
+            id(message): full_map.get(id(leaf.sources.get(id(message), message)))
+            for message in leaf.summary_input_chunk
+        }
+        return self._leaf_source_groups(direct, leaf.anchor_claims)
+
+    def _leaf_source_groups(self, direct, claims):
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        bases = {}
+        ancestry = {}
+        frontier = int(self._last_compacted_store_id or 0)
+        if _strict_reset_attribution.get() is not self:
+            claimed = [store_id for row_ids in claims.values() for store_id in row_ids]
+            candidates = dict.fromkeys([*(source_id for source_id in direct.values() if source_id is not None), *claimed])
+            cache = self._active_leaf_budget_cache()
+            if cache is not None:
+                if frontier < cache.frontier:
+                    cache.ancestry.clear()
+                    cache.merge_bases.clear()
+                    cache.merge_checked.clear()
+                cache.frontier = frontier
+                ancestry = cache.ancestry
+                bases = cache.merge_bases
+            missing = [sid for sid in candidates if sid not in ancestry]
+            if missing:
+                self._with_merge_append_bases(
+                    missing, set(full_map.values()), bases=bases,
+                    **({"checked": cache.merge_checked} if cache is not None else {}),
+                )
+                ancestry.update((sid, merge_append_source_ids(sid, bases)) for sid in missing)
+        groups = {}
+        for identity, source_id in direct.items():
+            ids = set(claims.get(identity, ()))
+            if source_id is not None:
+                ids.add(source_id)
+            groups[identity] = tuple(sorted({
+                ancestor for row_id in ids for ancestor in ancestry.get(row_id, (row_id,))
+                if ancestor == row_id or ancestor > frontier
+            }))
+        return groups
+
+    def _selected_leaf_stamps(self, leaf: _LeafState, *, user_origins: SenderOrigins | None = None):
+        """Keep stamps with the input objects through sorting and rescue."""
+        cache = self._active_leaf_budget_cache()
+        if cache is not None and cache.failed:
+            return {}
+        ids_by_message = self._selected_leaf_source_ids(leaf)
+        rows = {"row_cache": cache.rows} if cache is not None else {}
+        if user_origins is None:
+            return message_stamps(self._store.connection, ids_by_message, **rows)
+        return message_stamps(
+            self._store.connection, ids_by_message, user_origins=user_origins,
+            user_messages={id(message) for message in leaf.summary_input_chunk if message.get("role") == "user"},
+            **rows,
+        )
+
     def _summarize_selected_leaf(
         self, state: _CompressionState, leaf: _LeafState,
         sweep_step_done: Callable[[str, float], float],
@@ -3690,11 +5050,39 @@ class CompactionMixin:
             leaf.level = 0
             leaf.rescue_attempts = 0
         else:
+            stamps = None
+            policy_context = ""
+            if getattr(self._config, "summary_input_stamps", False):
+                try:
+                    if origin_tags_enabled(self._config):
+                        if state.sender_origins is None:
+                            database = str(self._store.db_path)
+                            if database == ":memory:":
+                                database = self._store.connection
+                            state.sender_origins = SenderOrigins(
+                                database, self._conversation_id, platforms=self._config.summary_sender_platforms,
+                            )
+                        stamps = self._selected_leaf_stamps(leaf, user_origins=state.sender_origins)
+                    else:
+                        stamps = self._selected_leaf_stamps(leaf)
+                except Exception as exc:
+                    warn_summary_annotation("selected leaf stamps", exc)
+                if stamps:
+                    policy_context = summary_policy_context(self._config, merge=False)
+                    if not policy_context:
+                        stamps = None
             if state.no_call_only:
-                serialized, clipped = self._serialize_messages_with_clip(leaf.summary_input_chunk)
+                batch = leaf.summary_input_chunk
+                order = leaf.summary_order
+                if stamps and order and all(id(message) in order for message in batch):
+                    batch = sorted(batch, key=lambda message: order[id(message)])
+                serialized, clipped = self._serialize_messages_with_clip(
+                    batch, **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                )
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
+            promoting = state.preparing_promotion and leaf.prepared is not None
             # Pre-compaction extraction: best-effort, never blocks compaction.
             # Use the same dependency-filtered view as summarization so ignored
             # turns cannot leak through derived assistant/tool replies.
@@ -3725,18 +5113,35 @@ class CompactionMixin:
             ):
                 self._schedule_pre_compaction_assertions(leaf.summary_input_chunk)
 
-            self._end_pre_leaf_phase(state.budget, "first_leaf")
+            if not promoting:
+                self._end_pre_leaf_phase(state.budget, "first_leaf")
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
             self._last_leaf_level_3_verbatim = False
             self._last_leaf_content_filter_error = False
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
-                self._leaf_rescue_admit = lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
-                    self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
+                # A retry writes large results to files under the session of the moment: not after the chat has changed.
+                def admit_rescue(chunk):
+                    if self._compress_binding_changed():
+                        return False
+                    if leaf.can_be_stored is not None:
+                        return leaf.can_be_stored(chunk)
+                    return any(anchor_claims.get(id(m)) for m in chunk) or bool(
+                        self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
+
+                self._leaf_rescue_admit = admit_rescue
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
+                if leaf.prepared is None and stamps and policy_context:
+                    summary_kwargs.update(stamps=stamps, policy_context=policy_context)
+                if leaf.hidden_summary_budget is not None:
+                    summary_kwargs["hidden_summary_budget"] = leaf.hidden_summary_budget
+                    summary_kwargs["hidden_summary_route"] = leaf.hidden_summary_route
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
+                date_audits: list[DateAudit] = []
+                if leaf.prepared is None and getattr(self._config, "summary_prompt_version", 1) == 5:
+                    summary_kwargs["date_audit_out"] = date_audits
                 (
                     leaf.compacted_chunk,
                     leaf.source_tokens,
@@ -3748,6 +5153,7 @@ class CompactionMixin:
                     leaf.summary_input_chunk,
                     **summary_kwargs,
                 )
+                leaf.date_audit = date_audits[0] if date_audits else getattr(leaf.prepared, "date_audit", None)
             except Exception as exc:
                 if self._compress_binding_changed():
                     return "return", state.host_messages
@@ -3757,6 +5163,7 @@ class CompactionMixin:
                 if isinstance(exc, UnattributedRescueRefused):  # #1147 r1: a safe no-op, before another call.
                     self._warn_unattributed_leaf(leaf.summary_input_chunk)
                     state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
+                    self._remember_stuck_window_refusal(state)
                     return "break", None
                 if state.threshold_full_sweep_active and state.leaf_compacted_this_turn:
                     state.sweep_stop_reason = "leaf_summary_error"
@@ -3781,22 +5188,67 @@ class CompactionMixin:
                 return "break", None
         return "next", None
 
+    def _matched_leaf_consumption(self, leaf: _LeafState, compacted_chunk, dependents: set[int]):
+        """What the leaf consumes, and whether it was matched a second time without the unplaced messages."""
+        arguments = (leaf.selected_raw_chunk, compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims, dependents)
+        consumption = self._leaf_consumption(*arguments)
+        placed = self._compress_run.store_ids_by_message_id or {}
+        rematched = (leaf.prepared is None and bool(leaf.summary_input_chunk)
+                     and any(id(message) not in placed for message in consumption[2])
+                     and self._leaf_leaves_a_gap(leaf, consumption[4]))
+        if rematched:
+            # #1555: the chunk alone is matched a second time, and a copy that a summary already covers can take the row of
+            # a later message with the same text. The rows behind it are then skipped, and the publication refuses the leaf.
+            consumption = self._leaf_consumption(*arguments, placed_only=True)
+        return consumption, rematched
+
+    def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
+        """Ask before a call what the publication asks after it."""
+        (_, _, _, sources, consumed), rematched = self._matched_leaf_consumption(leaf, chunk, dependents)
+        return bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
+
     def _build_leaf_publication(
         self, state: _CompressionState, leaf: _LeafState,
         dependent_reply_message_ids: set[int],
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Build publication inputs only after confirming durable leaf coverage."""
-        leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = (
-            self._leaf_consumption(leaf.selected_raw_chunk, leaf.compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims,
-                                   dependent_reply_message_ids))
+        consumption, rematched = self._matched_leaf_consumption(leaf, leaf.compacted_chunk, dependent_reply_message_ids)
+        leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = consumption
         leaf.selected_raw_len = len(leaf.source_lookup_chunk)
-        leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         leaf.source_tokens = count_messages_tokens(leaf.source_lookup_chunk)
-        if not leaf.consumed_store_ids:  # #1141: oldest-prefix rescue can discard the last durable source.
+        if not leaf.consumed_store_ids or (rematched and not leaf.source_store_ids):
+            # #1141: oldest-prefix rescue can discard the last durable source.
             self._warn_unattributed_leaf(leaf.compacted_chunk)  # #1147 r1: keep the publication backstop.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
+            self._remember_stuck_window_refusal(state)
             return "break", None
+        if state.window_reset is not None and state.window_reset.masked:
+            # Strict attribution can leave a mixed chunk with valid sources and a raw
+            # row the walk did not tie to any stored occurrence. Keep that row (and
+            # the rest of its host prefix) live even when the summary can publish.
+            direct = self._compress_run.store_ids_by_message_id or {}
+            proved = {id(leaf.sources.get(id(row), row)) for row in leaf.summary_input_chunk
+                      if leaf.anchor_claims.get(id(row))}
+            consumed = set(leaf.consumed_store_ids)
+            first_unproved = next((i for i, row in enumerate(leaf.source_lookup_chunk)
+                                   if direct.get(id(row)) not in consumed and id(row) not in proved),
+                                  leaf.selected_raw_len)
+            if first_unproved < leaf.selected_raw_len:
+                end = tool_group_safe_end(leaf.selected_raw_chunk, first_unproved)
+                leaf.selected_raw_len = end if end <= first_unproved else 0
+        leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = self._store.get_time_bounds(leaf.source_store_ids)
+        unannotated_summary = leaf.summary_text
+        if getattr(self._config, "summary_coverage_line", False) and leaf.summary_input_chunk:
+            try:
+                leaf.summary_text = with_coverage_line(
+                    self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
+                    getattr(self._config, "summary_time_zone", "UTC"),
+                    **({"deterministic": True} if leaf.level == 3 else {}),
+                    **({"citation_dates": True} if citation_dates_enabled(self._config) else {}),
+                )
+            except Exception as exc:
+                warn_summary_annotation("leaf coverage line", exc)
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(
@@ -3810,7 +5262,7 @@ class CompactionMixin:
             created_at=time.time(),
             earliest_at=earliest_at,
             latest_at=latest_at,
-            expand_hint=self._extract_expand_hint(leaf.summary_text),
+            expand_hint=self._extract_expand_hint(unannotated_summary),
         )
         leaf.published_frontier = (
             max(leaf.consumed_store_ids) if leaf.consumed_store_ids else 0
@@ -3822,12 +5274,14 @@ class CompactionMixin:
             getattr(publication_state, "current_frontier_store_id", 0)
         )
         leaf.carried_ranges = self._load_compression_carry_ranges()
+        # An ignored-reply placeholder has no summary input and never scans hidden rows.
         leaf.filter_exclusion_proofs = self._stored_publication_filter_exclusions(
             leaf.expected_frontier,
             leaf.published_frontier,
             leaf.consumed_store_ids,
             leaf.filter_exclusion_proofs,
             leaf.carried_ranges,
+            store_complete=bool(leaf.summary_input_chunk),
         )
         leaf.publication_excluded_store_ids.extend(leaf.filter_exclusion_proofs)
         return "next", None
@@ -3848,7 +5302,10 @@ class CompactionMixin:
                 publication_excluded_store_ids=leaf.publication_excluded_store_ids,
                 filter_exclusion_proofs=leaf.filter_exclusion_proofs,
                 carried_ranges=leaf.carried_ranges,
-                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(leaf.prepared),
+                store_complete=bool(leaf.summary_input_chunk),
+                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(
+                    self._prepared_leaf_for_publication(leaf)),
+                **({"window_reset": state.window_reset} if state.window_reset is not None else {}),
             )
         except Exception as exc:
             if self._compress_binding_changed():
@@ -3897,6 +5354,11 @@ class CompactionMixin:
                 condensation_passes=state.pre_leaf_condensation_passes,  # #653: completed pre-leaf passes
                 context_is_assembled=context_is_assembled,
             )
+        if leaf.date_audit is not None:
+            record_summary_dates(
+                leaf.date_audit, depth=leaf.node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
+                earliest_at=leaf.node.earliest_at, latest_at=leaf.node.latest_at,
+            )
         return "next", None
 
 
@@ -3907,10 +5369,13 @@ class CompactionMixin:
         """Advance the committed leaf and choose the next loop transfer."""
         if self._compress_binding_changed():
             return "return", state.host_messages
+        state.head_in_order = False  # #3548: the second choice was for this leaf only
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
-        self._record_retained_escape(escaped)
+        # #2819: copies in view keep coverage. Selection reads the replay view, which ingest may rewrite
+        # (redaction, placeholders); the host list covers forms it does not.
+        self._record_retained_escape(escaped, [*state.host_messages, *state.replay_messages])
         if escaped and not self._compress_escaped:
             sid, role, kind = escaped[0]
             more = ", +%d more: %s" % (len(escaped) - 1, ",".join(str(s[0]) for s in escaped[1:])) if len(escaped) > 1 else ""
@@ -3928,19 +5393,30 @@ class CompactionMixin:
         state.working_messages = state.working_messages[:leaf.leading_anchor_count] + leaf.remaining_messages
         state.pressure_messages = state.pressure_messages[:leaf.leading_anchor_count] + pressure_remaining_messages
         state.leaf_compacted_this_turn, state.no_call_only, state.refused_input = True, False, None
-        state.budget.progress, state.budget.leaves = state.budget.progress or "leaf", state.budget.leaves + 1
+        state.budget.leaves += 1
+        if state.preparing_promotion and leaf.prepared is not None:
+            # Preserve first-publication telemetry without advancing call admission.
+            if not state.budget.progress:
+                state.budget.prioritized_leaf_first = True
+        else:
+            state.budget.progress = state.budget.progress or "leaf"
         self._sweep_budget_hold_until = 0.0  # #608: a stored leaf ends the hold
         self._hung_summary_strike, self._sweep_budget_hold_turn_paced = None, False
         self._no_progress_hold, self._no_progress_candidate = None, False  # #651: hidden-only leaves too
         self._clear_persisted_no_progress_hold()
         state.leaf_passes += 1
+        # A carrier's summary prefix is rendered again after the leaf.
+        credited_rows = []
+        for row in leaf.source_lookup_chunk:
+            remainder = self._generated_context_carrier_remainder(row)
+            credited_rows.append(row if remainder is None else {**row, "content": remainder})
+        freed = count_messages_tokens(credited_rows) - leaf.summary_tokens
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
-            state.prep_freed += count_messages_tokens(leaf.source_lookup_chunk) - count_tokens(leaf.summary_text)
+            state.prep_freed += freed
         state.level3_leaves += leaf.level == 3
         if state.depth_target_tokens:
-            freed = leaf.source_tokens - leaf.summary_tokens
             if freed > 0:
                 freed = int(round(freed * state.depth_token_scale))
             state.estimated_active_tokens = max(0, state.estimated_active_tokens - freed)
@@ -3949,16 +5425,19 @@ class CompactionMixin:
                 self._last_threshold_full_sweep["depth_target_met"] = True
                 return "break", None
         else:
-            state.estimated_active_tokens = max(0, state.estimated_active_tokens - leaf.source_tokens + leaf.summary_tokens)
+            state.estimated_active_tokens = max(0, state.estimated_active_tokens - freed)
         if leaf.prepared is not None:
             if not state.depth_target_tokens and state.estimated_active_tokens <= state.prep_low_water:
                 state.sweep_stop_reason = "prepared_leaves_promoted"
                 return "break", None
             if not state.threshold_full_sweep_active:
                 return "continue", None  # the next prepared leaf, else the leaf path's own pass
+        reset = state.window_reset
+        masked = reset is not None and reset.masked
         if state.threshold_full_sweep_active:
             leaf.leading_anchor_count = self._leading_anchor_count(state.working_messages)
-            remaining_fresh_tail_start = self._fresh_tail_start(state.working_messages)
+            remaining_fresh_tail_start = (reset.fresh_tail_start(state.working_messages) if masked
+                                          else self._fresh_tail_start(state.working_messages))
             remaining_raw = state.working_messages[
                 leaf.leading_anchor_count:remaining_fresh_tail_start
             ]
@@ -3966,7 +5445,10 @@ class CompactionMixin:
                 # #597: owned hidden backlog left above the frontier is not drained; the next pass takes it
                 # (the loop's admission, deadline and pass budget still bound it).
                 step_started = time.monotonic()
-                hidden_left = self._store_complete_backlog(state.working_messages, leaf.leading_anchor_count)
+                hidden_left = self._store_complete_backlog(
+                    state.working_messages, leaf.leading_anchor_count,
+                    **({"full_map": reset.direct_map(state.working_messages)} if masked else {}),
+                )
                 sweep_step_done("store_complete", step_started)
                 if hidden_left:
                     return "continue", None
@@ -3982,7 +5464,8 @@ class CompactionMixin:
             if (not state.deferred_maintenance_active) and self.threshold_tokens > 0 and state.estimated_active_tokens < self.threshold_tokens:
                 return "break", None
             leaf.leading_anchor_count = self._leading_anchor_count(state.working_messages)
-            remaining_fresh_tail_start = self._fresh_tail_start(state.working_messages)
+            remaining_fresh_tail_start = (reset.fresh_tail_start(state.working_messages) if masked
+                                          else self._fresh_tail_start(state.working_messages))
             remaining_raw = state.working_messages[
                 leaf.leading_anchor_count:remaining_fresh_tail_start
             ]
@@ -3992,6 +5475,10 @@ class CompactionMixin:
                 leaf.leading_anchor_count:remaining_fresh_tail_start
             ]
             remaining_raw_tokens = count_messages_tokens(pressure_remaining_raw)
+            if self._stamp_budget_enabled():
+                cost = self._stamped_selection_cost(remaining_raw)
+                if cost is not None:
+                    remaining_raw_tokens = sum(cost(row) for row in remaining_raw)
             remaining_threshold = self._working_leaf_chunk_tokens(remaining_raw_tokens)
             if remaining_raw_tokens < remaining_threshold:
                 if not (state.deferred_maintenance_active and state.critical_budget_pressure):
@@ -4055,23 +5542,50 @@ class CompactionMixin:
 
         pressure_candidate_raw = state.pressure_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
         raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
+        stamped = self._stamp_budget_enabled()
+        if stamped and (cache := self._active_leaf_budget_cache()) is not None:
+            cache.focus_topic = state.focus_topic
+        leaf_tokens = raw_tokens_outside_tail
+        select = self._select_oldest_leaf_chunk
+        cost = self._stamped_selection_cost(candidate_raw) if stamped and not leaf.hidden_backlog else None
+        stamped = stamped and (leaf.hidden_backlog or cost is not None)
+        if cost is not None:
+            if self._config.dynamic_leaf_chunk_enabled or leaf_tokens < self._working_leaf_chunk_tokens(leaf_tokens):
+                leaf_tokens = sum(cost(row) for row in candidate_raw)
+
+            def select(rows, budget):
+                leaf.stamped_budget = budget
+                scope = _stamped_leaf_selection.set((self, cost))
+                try:
+                    selected = self._select_oldest_leaf_chunk(rows, budget)
+                finally:
+                    _stamped_leaf_selection.reset(scope)
+                if not selected or len(selected) == len(rows):
+                    return selected
+
+                # Defer a split merge-append pair to the next leaf unless it starts this one.
+                end = len(selected)
+                while end and self._merged_pair_row(rows[end - 1], rows[end]):
+                    end -= 1
+                if end:
+                    return selected[:end]
+                end = len(selected) + 1
+                while end < len(rows) and self._merged_pair_row(rows[end - 1], rows[end]):
+                    end += 1
+                leaf.stamped_budget = max(budget, sum(cost(row) for row in rows[:end]))
+                return list(rows[:end])
+
         if leaf.hidden_backlog:
             leaf.to_compact = []
         elif state.threshold_full_sweep_active:
-            working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(
-                raw_tokens_outside_tail
-            )
-            leaf.to_compact = self._select_oldest_leaf_chunk(
-                candidate_raw,
-                working_leaf_chunk_tokens,
-            )
+            leaf.to_compact = select(candidate_raw, self._working_leaf_chunk_tokens(leaf_tokens))
         elif self._config.dynamic_leaf_chunk_enabled:
-            working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
+            working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(leaf_tokens)
             # An armed pressure yield waives the leaf-chunk minimum: the
             # whole point of the yield is progress, and the freed backlog
             # can legitimately be smaller than one configured chunk.
             if (
-                raw_tokens_outside_tail < working_leaf_chunk_tokens
+                leaf_tokens < working_leaf_chunk_tokens
                 and not state.force_overflow
                 and self._pressure_yield_tail_token_limit <= 0
                 and not state.fit_would_strand
@@ -4090,10 +5604,10 @@ class CompactionMixin:
             if state.force_overflow:
                 leaf.to_compact = candidate_raw
             else:
-                leaf.to_compact = self._select_oldest_leaf_chunk(candidate_raw, working_leaf_chunk_tokens)
+                leaf.to_compact = select(candidate_raw, working_leaf_chunk_tokens)
         else:
             if (
-                raw_tokens_outside_tail < self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
+                leaf_tokens < self._working_leaf_chunk_tokens(leaf_tokens)
                 and not state.force_overflow
                 and self._pressure_yield_tail_token_limit <= 0
                 and not state.fit_would_strand
@@ -4111,17 +5625,27 @@ class CompactionMixin:
                     return "break", None
             if state.force_overflow:
                 leaf.to_compact = candidate_raw
+            elif stamped:
+                budget = (
+                    self._working_leaf_chunk_tokens(leaf_tokens) if self._pressure_yield_tail_token_limit > 0
+                    else leaf_prep.stamped_static_leaf_ceiling(
+                        self._config, self._context_aware_leaf_cap(), focus_topic=state.focus_topic,
+                    )
+                )
+                leaf.to_compact = select(candidate_raw, budget)
             elif self._pressure_yield_tail_token_limit > 0:
-                leaf.to_compact = self._select_oldest_leaf_chunk(
+                leaf.to_compact = select(
                     candidate_raw,
                     max(1, int(self._config.leaf_chunk_tokens)),
                 )
             else:  # #605 D2: one leaf is bounded, so its call fits the time budget (40% of a known window at most)
                 ceiling = max(int(self._config.leaf_chunk_tokens), int(self._config.dynamic_leaf_chunk_max))
                 window_cap = self._context_aware_leaf_cap()
-                leaf.to_compact = self._select_oldest_leaf_chunk(
+                leaf.to_compact = select(
                     candidate_raw, max(1, min(ceiling, window_cap) if window_cap else ceiling))
 
+        if state.force_overflow and leaf.to_compact is candidate_raw and cost is not None:
+            leaf.stamped_budget = sum(cost(row) for row in candidate_raw)
         if not leaf.to_compact and not leaf.hidden_backlog:
             state.noop_reason = "no eligible leaf chunk selected"
             return "break", None
@@ -4135,12 +5659,88 @@ class CompactionMixin:
             )
             match = self._match_prepared_leaf(candidate_raw, state.working_messages, leaf.publication_excluded_store_ids,
                                               dependent_reply_message_ids, state.estimated_active_tokens,
-                                              raw_tokens_outside_tail, depth_target_tokens=state.depth_target_tokens,
-                                              depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve)
+                                              leaf_tokens, depth_target_tokens=state.depth_target_tokens,
+                                              depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
+                                              fresh_tail_start=leaf.fresh_tail_start)
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
         return "next", None
 
+
+    def _skip_unprojected_summary_head(self, head: dict) -> bool:
+        """Recognize a durable engine summary for this pass's candidate selection."""
+        registry = self._compress_occurrences
+        entry, identity = (registry or {}).get(id(head), (None, None))
+        uid, content = head.get("message_uid"), head.get("content")
+        if (entry is None or entry.generated_span is not None or identity is None
+                or not isinstance(uid, str) or not uid
+                or head.get("role") != "user"
+                or any(head.get(key) for key in (
+                    "api_content", "name", "tool_calls", "tool_call_id", "store_id", "_absorbed_message_uids",
+                ))):
+            return False
+        if isinstance(content, list) and all(_part_type(part) in _TEXT_PART_TYPES for part in content):
+            content = text_content_for_pattern_matching(content)
+        if not isinstance(content, str) or not self._conversation_id or self._is_registered_folded_tail_message(head):
+            return False
+        frontier = self._store_complete_frontier()
+        objective_prefix = _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"
+        if content.startswith(objective_prefix):
+            separator = "\n\n---\n\n"
+            for header in _LCM_SUMMARY_PART_HEADER_RE.finditer(content, len(objective_prefix) + len(separator)):
+                cut = header.start() - len(separator)
+                if not content.startswith(separator, cut):
+                    continue
+                objective = {"role": "user", "content": content[len(objective_prefix):cut]}
+                suffix = content[header.start():]
+                end, nodes = self._verified_lcm_summary_prefix(suffix)
+                if end == len(suffix) and self._matches_stored_objective_source(objective, frontier):
+                    break
+            else:
+                return False
+        else:
+            end, nodes = self._verified_lcm_summary_prefix(content)
+            if end != len(content):
+                return False
+        covered = self._dag.coverage_end(
+            nodes, conversation_id=self._conversation_id, session_id=self._session_id,
+        )
+        if not covered or covered > frontier:
+            return False
+        bindings = {}
+        self._host_uid_engine_uids({uid}, bound_uids=bindings)
+        if bindings.get(uid) != [(0, "engine")]:
+            return False
+        registry[id(head)] = (entry, None)
+        logger.info("LCM skipped a DAG-verified summary head without an emission descriptor")
+        return True
+
+    def _larger_hidden_leaf_tokens(self, budget: int) -> int:
+        """#3081: four fifths of the remaining time at the slowest recent leaf pace of the route that is asked next. 0: no
+        larger leaf, because the pace is not known or a larger one brought no summary on this route lately."""
+        run = self._foreground_call_budget()
+        if run is None or not run.estimates.leaf_seconds_per_token:
+            return 0
+        route = self._primary_summary_route()
+        if (not (samples := run.estimates.leaf_seconds_per_token.get(route))
+                or larger_input_paused_until.get(route, 0.0) > time.monotonic()):
+            return 0
+        left = min(run.configured_timeout, run.usable_deadline - time.monotonic())
+        if left <= 0:
+            return 0
+        cap = min(_HIDDEN_LEAF_MAX_TOKENS, budget * 10 // 3)
+        pace = max(samples)
+        if (leaf := _hidden_leaf_sizing.get()) is not None:
+            leaf.hidden_summary_route = route
+        return int(min(cap, 0.8 * left / pace)) if pace else cap
+
+    def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
+        whole list waits for that row."""
+        working = state.working_messages[leaf.leading_anchor_count:]
+        late = (self._compress_run.store_ids_by_message_id or {}).get(id(working[0])) if working else None
+        return (late is not None and self._generated_context_carrier_remainder(working[0]) is not None
+                and self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) != late)
 
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
@@ -4149,22 +5749,70 @@ class CompactionMixin:
         """Build attributed summary input and reject a changed prepared chunk."""
         leaf.selected_raw_chunk = leaf.to_compact
         selected_input = [message for message in leaf.selected_raw_chunk if id(message) not in dependent_reply_message_ids]
-        self._store_complete_excluded, self._store_complete_cut, self._store_complete_blocked = [], False, None
-        self._store_complete_copy_exclusion_proofs = {}
-        self._store_complete_empty_reason = ""
-        self._store_complete_hole = None  # Refs #2815: this leaf's diagnostic, including nested escape walks.
-        self._store_complete_escaped = []
-        self._store_complete_order = {}  # #2007: also when identity anchoring is off (a stale id() could recur)
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
-        leaf.anchored_input = self._identity_anchor_summary_input(
-            selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
-            budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=leaf.publication_excluded_store_ids,
-            copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
-        )
+        witnesses = {} if leaf.prepared is not None else None
+        budget = leaf.stamped_budget
+        if budget is None:
+            budget = (self._working_leaf_chunk_tokens(0) if self._stamp_budget_enabled()
+                      else max(1, int(self._config.leaf_chunk_tokens)))
+        hidden_budget = None
+        if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
+                and not (self._config.extraction_enabled or self._config.assertion_extraction_enabled)):
+            sizing = _hidden_leaf_sizing.set(leaf)
+            try:
+                target = self._larger_hidden_leaf_tokens(budget)
+            finally:
+                _hidden_leaf_sizing.reset(sizing)
+            if window := getattr(self, "context_length", 0):
+                cap = int(window * 0.4)
+                if self._stamp_budget_enabled():
+                    cap = stamped_leaf_transcript_cap(self._config, cap, focus_topic=state.focus_topic)
+                target = min(target, cap)
+            if target > budget and leaf.hidden_summary_route is not None and self._summary_route_available():
+                hidden_budget = target
+
+        larger = False
+        for limit in (hidden_budget, None):
+            self._store_complete_excluded, self._store_complete_cut, self._store_complete_blocked = [], False, None
+            self._store_complete_copy_exclusion_proofs = {}
+            self._store_complete_empty_reason = ""
+            self._store_complete_hole = None  # Refs #2815: this leaf's diagnostic, including nested escape walks.
+            self._store_complete_escaped = []
+            self._store_complete_order = {}  # #2007: also when identity anchoring is off (a stale id() could recur)
+            self._store_complete_larger = False  # #3081: a row went in that only the larger limit allows
+            self._store_complete_larger_stamp_charge = None
+            if uid_recognition_enabled(self):
+                self._store_complete_substitutes = {}
+            leaf.anchored_input = self._identity_anchor_summary_input(
+                selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
+                budget=budget, accounted_ids=leaf.publication_excluded_store_ids, hidden_budget=limit,
+                copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
+                **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
+                    "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
+            )
+            tokens = 0
+            if self._store_complete_larger and leaf.anchored_input:
+                tokens = self._store_complete_larger_stamp_charge
+                if tokens is None:
+                    tokens = count_messages_tokens([row for row, _ in leaf.anchored_input])
+            larger = tokens > budget
+            if not larger or tokens <= limit:
+                break  # #3081: no limit stops an unanswered tool result. What cannot be sent whole is chosen again as usual.
+            with _LARGER_INPUT_PAUSE_LOCK:  # #3081: an overshoot is this model's larger try for the day
+                pause_larger_input(leaf.hidden_summary_route)
+        if larger:
+            leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
+        # Charge the entire selection, including both walks if the first overshot.
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
+            if larger:
+                with _LARGER_INPUT_PAUSE_LOCK:
+                    pause_larger_input(leaf.hidden_summary_route)
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
+            if leaf.prepared is None and not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
+                state.head_in_order = True
+                return "continue", None
             blocked = self._store_complete_blocked
             state.noop_reason = (_RETAINED_NOOP_REASON + " (store_id=%d role=%s kind=%s)" % blocked[:3]
                                  if blocked else self._store_complete_empty_reason or "leaf input is empty")
@@ -4175,20 +5823,76 @@ class CompactionMixin:
         if not any(claims for _message, claims in leaf.anchored_input or ()) and not any(
             id(message) in leaf_map for message in leaf.selected_raw_chunk
         ) and not self._get_store_ids_for_messages(leaf.selected_raw_chunk, leaf_map):
+            # #3248: retry selection only when the old head fills a leaf by itself.
+            if (len(leaf.selected_raw_chunk) == 1
+                    and leaf.leading_anchor_count + 1 < leaf.fresh_tail_start
+                    and (head := leaf.selected_raw_chunk[0]) is state.working_messages[leaf.leading_anchor_count]
+                    and self._skip_unprojected_summary_head(head)):
+                state.skipped_unprojected_summary_head = True
+                return "continue", None
             self._warn_unattributed_leaf(leaf.selected_raw_chunk)  # #1147 r1: refuse before the first call.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
+            self._remember_stuck_window_refusal(state)
             return "break", None
         leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(leaf.anchored_input, selected_input)
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
         leaf.summary_order = order if rank and None not in order.values() else None
-        if leaf.prepared is not None and (not leaf.summary_input_chunk or tuple(self._leaf_consumption(
-                leaf.selected_raw_chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims,
-                dependent_reply_message_ids)[3:]) != (list(leaf.prepared.covered_store_ids),) * 2):
+        if leaf.prepared is not None:
+            consumption = None
+            reason = "empty_summary_input"
+            if leaf.summary_input_chunk:
+                _, _, removed, lineage, consumed = self._leaf_consumption(
+                    leaf.selected_raw_chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input,
+                    leaf.anchor_claims, dependent_reply_message_ids,
+                )
+                covered = list(leaf.prepared.covered_store_ids)
+                consumption = lineage, consumed
+                reason = ""
+                if lineage == consumed == covered:
+                    if not self._prepared_host_group_intact(removed, state.working_messages, leaf.anchored_input):
+                        reason = "removed_tool_group"
+                    elif self._prepared_rows_represented(
+                        removed, leaf.anchored_input, dependent_reply_message_ids, covered, witnesses,
+                    ):
+                        return "next", None
             self._reject_prepared_chain(leaf.prepared, "host_unit_split")  # the pass reruns on its own chunk
+            detail = _PreparedLeafRefusal()
+            with detail.guard(report_failure=True) as emit:
+                if emit and logger.isEnabledFor(logging.INFO):
+                    probe = _PreparedLeafProbe(consumption, reason)
+                    self._capture_prepared_leaf_walk(probe)
+                    detail.probe = probe
+                    candidate = state.working_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
+                    mapped = [leaf_map.get(id(message)) for message in candidate]
+                    bounds = self._prepared_leaf_prefix_bounds(mapped, leaf.prepared.covered_store_ids[-1])
+                    self._log_prepared_leaf_refusal(
+                        "input", leaf.prepared, state.working_messages, candidate, mapped, leaf.fresh_tail_start, bounds,
+                        detail,
+                    )
             return "continue", None
+        if state.head_in_order:
+            # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
+            leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
+            if not leaf.can_be_stored(leaf.summary_input_chunk):
+                state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
+                self._remember_stuck_window_refusal(state)
+                return "break", None
         return "next", None
 
+
+    def _remember_stuck_window_refusal(self, state):
+        if not state.window_reset_input:
+            return
+        if state.window_reset is None:
+            state.window_reset = ResetPass.for_view(self, *state.window_reset_input)
+        if state.window_reset is not None:
+            try:
+                backlog_tokens = self._raw_backlog_tokens(state.working_messages)
+            except Exception:
+                logger.debug("LCM stuck-window backlog size unavailable", exc_info=True)
+                backlog_tokens = None
+            state.window_reset.remember_refusal(backlog_tokens=backlog_tokens)
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
@@ -4213,11 +5917,38 @@ class CompactionMixin:
         recovery_assembly_cap = state.recovery_assembly_cap
 
         action, result = self._ingest_compression_view(state, messages, current_tokens, force, recovery_attempt, host_pairs=host_pairs)
+        reset = state.window_reset
         if action == "return":
+            if reset is not None:
+                reset.validate(select=False)
             return result
         working_messages = state.working_messages
         ingest_cleanup_changed_active_context = state.ingest_cleanup_changed_active_context
+        # Recheck on the ingested view even if the stub-first exit takes the pass.
+        other_window_conflict = (
+            self._other_window_publication_backoff(working_messages)
+            if recovery_assembly_cap is None else None
+        )
         action, result = self._prepare_compression_sweep(state, messages, force, recovery_attempt)
+        if reset is not None:
+            reset.validate(select=action != "return" and other_window_conflict is None)
+            if reset.masked:
+                state.working_messages = working_messages = working_messages[:reset.start] + working_messages[reset.boundary:]
+                state.pressure_messages = state.pressure_messages[:reset.start] + state.pressure_messages[reset.boundary:]
+                if reset.retry:
+                    # The verified carrier stays before the replayed run at B.
+                    replay, _, _, _ = self._committed_replay_drops(working_messages, reset.start)
+                    tail = reset.fresh_tail_start(working_messages)
+                    drops = {index for index in replay if index < tail}
+                    working_messages = [row for index, row in enumerate(working_messages) if index not in drops]
+                    result = self._assemble_committed_compaction_context(
+                        working_messages, state.anchor_source_messages, recovery_assembly_cap,
+                    )
+                    self._ingest_cursor = len(result)
+                    self._last_compression_status = "sanitized"
+                    return result
+                _strict_reset_attribution.set(self)
+                self._compress_run.store_ids_by_message_id = reset.full_map
         if action == "return":
             return result
         anchor_source_messages = state.anchor_source_messages
@@ -4259,30 +5990,143 @@ class CompactionMixin:
             nonlocal rejection_warned
             if not rejection_warned:
                 rejection_warned = True
-                logger.warning(
-                    "LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept",
-                    leaf_passes,
-                )
+                if budget.summary_failure:
+                    logger.warning("LCM compaction stopped: %s; %d leaves written, backlog kept",
+                                   budget.summary_rejection_reason(), leaf_passes)
+                else:
+                    logger.warning(
+                        "LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept",
+                        leaf_passes,
+                    )
 
-        # #653: a sweep stopped by its budget never reaches the post-drain condensation, so an oversized
-        # summary prefix is condensed first. #605: its first pass is the compaction's progress call (admitted while
-        # usable time is left); later passes and the leaves need the soft target; the leaves use the passes left.
-        action, result = self._condense_before_leaves(state, focus_topic)
-        if action == "return":
-            return result
+        # #3240: with both switches on, finish the prepared leaf chain before trying prepared merges.
+        prep_enabled = bool(getattr(self._config, "background_leaf_prep_enabled", False)) and not (
+            reset is not None and reset.masked
+        )
+        prepared_first = self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+        condensation_topic = focus_topic
+        promotion_frontier = None
+        prepared_key = None
+        if (prep_enabled and not self._config.extraction_enabled
+                and threshold_full_sweep_active and other_window_conflict is None
+                and self._session_id and self._conversation_id):
+            prepared_key = (self._store.db_path, self._conversation_id)
+            if leaf_prep.has_cached_leaf(*prepared_key):
+                try:
+                    binding = self._lifecycle.get_by_conversation(self._conversation_id)
+                except sqlite3.Error as exc:
+                    if not _is_sqlite_locked_error(exc):
+                        raise
+                    # Keep the ordinary schedule if the probe cannot establish readiness.
+                else:
+                    frontier = int(getattr(binding, "current_frontier_store_id", 0) or 0)
+                    if leaf_prep.has_cached_leaf(*prepared_key, frontier):
+                        promotion_frontier = frontier
+        condensation_pending = promotion_frontier is not None and (prepared_first or state.started_oversized)
+        if not condensation_pending:
+            action, result = self._condense_before_leaves(state, focus_topic)
+            if action == "return":
+                return result
+        # Back off the conflicting leaf after the independent stub and condensation work.
+        if other_window_conflict is not None:
+            # A depth target staged the validated free cuts instead of exiting; apply them before backing off.
+            if state.stub_first_fallback:
+                try:
+                    exited = self._use_stub_first_fallback(state)
+                except Exception as fallback_exc:
+                    logger.warning("LCM stub-first fallback failed before the other-window back-off (%s)",
+                                   type(fallback_exc).__name__)
+                    self._store.rollback_pending_write()
+                else:
+                    if exited is not None:
+                        return exited
+            return self._fail_open_after_publication_failure(
+                working_messages,
+                other_window_conflict,
+                compress_started=_compress_started,
+                threshold_full_sweep_active=threshold_full_sweep_active,
+                recovery_assembly_cap=recovery_assembly_cap,
+                leaf_passes=0,
+                condensation_passes=state.pre_leaf_condensation_passes,
+            )
         estimated_active_tokens = state.estimated_active_tokens
         pre_leaf_condensation_passes = state.pre_leaf_condensation_passes
         pre_leaf_condensation_reason = state.pre_leaf_condensation_reason
+        pre_promotion_messages = working_messages
+
+        def condense_before_foreground():
+            nonlocal condensation_pending, estimated_active_tokens, max_leaf_passes
+            nonlocal pre_leaf_condensation_passes, pre_leaf_condensation_reason
+            condensation_pending = False
+            if self._compress_binding_changed():
+                return "return", state.host_messages
+            started = time.monotonic()
+            action, result = self._condense_before_leaves(
+                state, condensation_topic, pre_promotion_messages=pre_promotion_messages,
+            )
+            self._pre_leaf_span("pre_loop", started)
+            estimated_active_tokens = state.estimated_active_tokens
+            max_leaf_passes = state.max_leaf_passes
+            pre_leaf_condensation_passes = state.pre_leaf_condensation_passes
+            pre_leaf_condensation_reason = state.pre_leaf_condensation_reason
+            return action, result
+
+        if ((scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self and scope.matches_binding()
+                and not self._compress_binding_changed() and uid_recognition_enabled(self)
+                and not (reset is not None and reset.masked)):
+            scope.before = working_messages
+            trimmed = self._drop_uid_covered_live_rows(working_messages)
+            if trimmed is not working_messages:
+                scope.uid_trimmed = True
+                working_messages = pressure_messages = trimmed
+                dropped_replayed_scaffold_messages = True
         max_leaf_passes = state.max_leaf_passes
 
+        if condensation_pending:
+            # A refused first promotion has no publication to carry into the foreground pass.
+            promotion_view = working_messages, pressure_messages, dropped_replayed_scaffold_messages
+            promotion_estimate, selected_before_promotion = estimated_active_tokens, budget.selected
+            ignored_before_promotion = self._compress_dropped_ignored_rows
+            promotion_scope = copy.copy(scope) if scope is not None and scope.owner is self else None
+            if promotion_scope is not None:
+                promotion_scope.removed = promotion_scope.removed.copy()
+                promotion_scope.scaffold_ids = promotion_scope.scaffold_ids.copy()
+
+        def restore_first_promotion():
+            nonlocal working_messages, pressure_messages, dropped_replayed_scaffold_messages
+            nonlocal resumed_prefix, resumed_ahead, noop_reason, sweep_stop_reason
+            nonlocal no_call_only, refused_input, sweep_raw_drained, focus_topic
+            working_messages, pressure_messages, dropped_replayed_scaffold_messages = promotion_view
+            budget.selected = selected_before_promotion
+            self._compress_dropped_ignored_rows = ignored_before_promotion
+            dependent_reply_message_ids.clear()
+            _UID_DROP_INPUT.set(promotion_scope)
+            resumed_prefix, resumed_ahead = False, 0
+            noop_reason, sweep_stop_reason = "no eligible raw backlog outside fresh tail", ""
+            no_call_only, refused_input, sweep_raw_drained = False, None, False
+            focus_topic = condensation_topic
+
         # #787 (amendment M-1): a leaf pass whose chunk matches a prepared leaf publishes it without the call
-        prep_enabled = bool(getattr(self._config, "background_leaf_prep_enabled", False))
         promoted_leaves = prep_freed = prep_low_water = 0
         no_call_only, refused_input, unattributed_leaf_refused = False, None, False
         self._pre_leaf_span("pre_loop", budget.t0)
         if budget.pre_leaf is not None:
             budget.pre_leaf.steps = sweep_step_seconds
         while leaf_passes < max_leaf_passes:
+            if promotion_frontier is not None and not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier):
+                promotion_frontier = None
+            if promotion_frontier is None and condensation_pending:
+                if not leaf_passes:
+                    state.estimated_active_tokens = promotion_estimate
+                    if prepared_first:
+                        restore_first_promotion()
+                action, result = condense_before_foreground()
+                if action == "return":
+                    return result
+                if not leaf_passes and not prepared_first:
+                    restore_first_promotion()
+                if leaf_passes >= max_leaf_passes:
+                    break
             try:
                 leaf = _LeafState()
                 state.working_messages = working_messages
@@ -4296,6 +6140,9 @@ class CompactionMixin:
                 state.sweep_raw_drained = sweep_raw_drained
                 state.no_call_only = no_call_only
                 state.refused_input = refused_input
+                state.preparing_promotion = promotion_frontier is not None
+                if state.preparing_promotion:
+                    prior_no_call_only = no_call_only
                 action, result = self._admit_leaf_and_adopt_replay(
                     state, leaf, leaf_passes, sweep_step_done,
                 )
@@ -4355,6 +6202,18 @@ class CompactionMixin:
                 if action == "return":
                     return result
                 prepared = leaf.prepared
+                if state.preparing_promotion and prepared is None:
+                    promotion_frontier = None
+                    if condensation_pending:
+                        continue  # Condense first, then resume through the standard leaf admission.
+                    if time.monotonic() >= state.budget.step_deadline:
+                        sweep_stop_reason = "time_budget_exhausted"
+                        no_call_only = prior_no_call_only
+                        break
+                    if not self._admit_foreground_leaf_call(state, leaf_passes):
+                        sweep_stop_reason, noop_reason = state.sweep_stop_reason, state.noop_reason
+                        no_call_only = prior_no_call_only
+                        break
 
                 state.unattributed_leaf_refused = unattributed_leaf_refused
                 action, result = self._prepare_leaf_input(state, leaf, dependent_reply_message_ids, sweep_step_done)
@@ -4408,6 +6267,9 @@ class CompactionMixin:
                 # The frontier consumes every durable row removed from the active
                 # prefix, including trailing dependent replies. Summary lineage
                 # excludes those replies; their durable ledger drives replay cleanup.
+                if prepared is not None and state.preparing_promotion and time.monotonic() >= budget.step_deadline:
+                    sweep_stop_reason = "time_budget_exhausted"
+                    break
                 state._compress_started = _compress_started
                 state.anchor_source_messages = anchor_source_messages
                 state.dropped_replayed_scaffold_messages = dropped_replayed_scaffold_messages
@@ -4481,10 +6343,22 @@ class CompactionMixin:
             sweep_raw_drained = state.sweep_raw_drained
             sweep_stop_reason = state.sweep_stop_reason
             working_messages = state.working_messages
+            if prepared is not None and promotion_frontier is not None:
+                promotion_frontier = leaf.published_frontier
+                pre_promotion_messages = working_messages
             if action == "break":
                 break
             if action == "continue":
                 continue
+            if action == "return":
+                return result
+
+        if (condensation_pending and (
+            state.started_oversized or promotion_frontier is None
+            or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
+        )) or (state.merge_waits and not (leaf_passes or pre_leaf_condensation_passes)
+               and budget.first_call_started is None):
+            action, result = condense_before_foreground()
             if action == "return":
                 return result
 
@@ -4558,6 +6432,10 @@ class CompactionMixin:
         state.threshold_full_sweep_active = threshold_full_sweep_active
         state.working_messages = working_messages
         transfer, returned = self._condense_after_leaves(state, focus_topic, warn_rejected)
+        if getattr(budget, "prioritized_leaf_first", False):
+            # Admission is finished. Expose the first stored progress to diagnostics.
+            budget.progress = "leaf"
+            del budget.prioritized_leaf_first
         if transfer == "return":
             return returned
 

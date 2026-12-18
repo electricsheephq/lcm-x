@@ -124,18 +124,15 @@ class BypassMixin:
 
     @staticmethod
     def _dispose_host_fallback_compressor(compressor: Any, session_id: str) -> None:
-        on_session_end = getattr(compressor, "on_session_end", None)
-        if callable(on_session_end) and session_id:
+        if session_id:
             try:
-                on_session_end(session_id, [])
+                compressor.on_session_end(session_id, [])
             except Exception:
                 logger.debug("LCM host fallback compressor session-end reset failed", exc_info=True)
-        on_session_reset = getattr(compressor, "on_session_reset", None)
-        if callable(on_session_reset):
-            try:
-                on_session_reset()
-            except Exception:
-                logger.debug("LCM host fallback compressor reset failed", exc_info=True)
+        try:
+            compressor.on_session_reset()
+        except Exception:
+            logger.debug("LCM host fallback compressor reset failed", exc_info=True)
 
     @property
     def _last_compress_aborted(self):
@@ -247,18 +244,15 @@ class BypassMixin:
                 or fallback_session_id == session_id
             ):
                 fallback_session_id = fallback_session_id or session_id
-                on_session_end = getattr(compressor, "on_session_end", None)
-                if callable(on_session_end) and fallback_session_id:
+                if fallback_session_id:
                     try:
-                        on_session_end(fallback_session_id, messages)
+                        compressor.on_session_end(fallback_session_id, messages)
                     except Exception:
                         logger.debug("LCM host fallback compressor session-end reset failed", exc_info=True)
-                on_session_reset = getattr(compressor, "on_session_reset", None)
-                if callable(on_session_reset):
-                    try:
-                        on_session_reset()
-                    except Exception:
-                        logger.debug("LCM host fallback compressor reset failed", exc_info=True)
+                try:
+                    compressor.on_session_reset()
+                except Exception:
+                    logger.debug("LCM host fallback compressor reset failed", exc_info=True)
                 self._clear_host_fallback_state(state)
 
     def _get_host_fallback_compressor(self) -> Any:
@@ -309,24 +303,6 @@ class BypassMixin:
         }
         try:
             compressor = ContextCompressor(**kwargs)
-        except TypeError:
-            # Older Hermes hosts may not expose all constructor kwargs. Keep the
-            # fallback deliberately conservative rather than failing open to an
-            # unbounded ignored/stateless transcript.
-            try:
-                compressor = ContextCompressor(
-                    route_model,
-                    threshold_percent=self.context_threshold or self.threshold_percent or 0.50,
-                    protect_first_n=self.protect_first_n,
-                    protect_last_n=self.protect_last_n,
-                    quiet_mode=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "LCM could not initialize Hermes native ContextCompressor for bypassed session fallback; using deterministic trim: %s",
-                    exc,
-                )
-                return None
         except Exception as exc:
             logger.warning(
                 "LCM could not initialize Hermes native ContextCompressor for bypassed session fallback; using deterministic trim: %s",
@@ -353,13 +329,6 @@ class BypassMixin:
                     provider=self.provider,
                     api_mode=self.api_mode,
                 )
-            except TypeError:
-                try:
-                    update_model(route_model, context_length, self.base_url, self.api_key)
-                except TypeError:
-                    pass
-                except Exception:
-                    logger.debug("LCM host fallback compressor model sync failed", exc_info=True)
             except Exception:
                 logger.debug("LCM host fallback compressor model sync failed", exc_info=True)
         for attr, value in (

@@ -41,7 +41,7 @@
   ],
   [
     "host_uid_emit.py",
-    "import_module('agent.message_metadata').PERSISTENCE_ONLY_MESSAGE_FIELDS"
+    "import_module('agent.message_metadata')"
   ],
   [
     "recorder.py",

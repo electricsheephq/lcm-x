@@ -769,6 +769,158 @@ def test_throttled_startup_with_missing_triggers_still_dispatches_background_sca
     conn.close()
 
 
+def _hold_background_worker(monkeypatch):
+    """Hold the real scan worker until ``release`` is set; ``waited`` records each wait."""
+    release = threading.Event()
+    waited = []
+    real_worker = db_bootstrap._run_background_integrity_scan
+
+    def held(*args):
+        ok = release.wait(30)
+        waited.append(ok)
+        if ok:
+            real_worker(*args)
+
+    monkeypatch.setattr(db_bootstrap, "_run_background_integrity_scan", held)
+    return release, waited
+
+
+def test_repair_clearing_the_claim_before_the_worker_runs_still_flags_drift(
+    tmp_path, monkeypatch
+):
+    """#3330 follow-up: a repair that clears the scan claim must not make the scan skip.
+
+    The startup repair dispatches the scan, then recreates the triggers and
+    clears the claim. A worker that runs only after that claims again, scans
+    the store and publishes the drift it finds.
+    """
+    from hermes_lcm.store import build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "0")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)  # default: on
+    conn = _make_conn(tmp_path)
+    spec = build_message_fts_spec()
+    _drift_index_behind_missing_triggers(conn, spec)
+
+    release, waited = _hold_background_worker(monkeypatch)
+    try:
+        repaired = db_bootstrap.repair_external_content_fts(conn, spec, throttle=True)
+    finally:
+        release.set()
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+
+    assert waited == [True]
+    assert repaired["triggers_recreated"] is True
+    verify = sqlite3.connect(_db_file(tmp_path))
+    try:
+        assert db_bootstrap.load_integrity_failed(verify, spec) is not None
+    finally:
+        verify.close()
+    conn.close()
+
+
+def test_scan_dispatched_by_a_trigger_repair_publishes_its_pass(tmp_path, monkeypatch):
+    """#3330 follow-up: after a trigger-only startup repair the scan still records its pass.
+
+    The repair dispatches the scan, recreates the triggers and clears the claim.
+    A worker that runs only after that claims again, scans the repaired store
+    and publishes the pass, as before #3330. Without that the marker stays unset
+    and the next open runs the full deep scan again.
+    """
+    from hermes_lcm.store import build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "0")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)  # default: on
+    conn = _make_conn(tmp_path)
+    spec = build_message_fts_spec()
+    ensure_external_content_fts(conn, spec)
+    for trigger_sql in spec.trigger_sqls:
+        trigger_name = db_bootstrap._extract_trigger_name(trigger_sql)
+        assert trigger_name is not None
+        conn.execute(f"DROP TRIGGER {db_bootstrap.quote_sql_identifier(trigger_name)}")
+    conn.commit()
+    assert db_bootstrap.check_external_content_fts_integrity(conn, spec)["status"] == "pass"
+
+    release, waited = _hold_background_worker(monkeypatch)
+    try:
+        repaired = db_bootstrap.repair_external_content_fts(conn, spec, throttle=True)
+        # The repair invalidated the marker and cleared the dispatched claim.
+        assert _marker(conn) is None
+        assert conn.execute(
+            "SELECT value FROM metadata WHERE key = ?",
+            (db_bootstrap._integrity_scan_started_key(spec),),
+        ).fetchone() is None
+    finally:
+        release.set()
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+
+    assert waited == [True]
+    assert repaired["triggers_recreated"] is True
+    verify = sqlite3.connect(_db_file(tmp_path))
+    try:
+        assert _marker(verify) is not None
+        assert db_bootstrap.load_integrity_failed(verify, spec) is None
+        stamp = verify.execute(
+            "SELECT value FROM metadata WHERE key = ?",
+            (db_bootstrap._integrity_scan_started_key(spec),),
+        ).fetchone()
+        assert stamp is None
+    finally:
+        verify.close()
+    conn.close()
+
+
+def test_a_fail_publishes_when_a_repair_clears_the_claim_during_the_scan(
+    tmp_path, monkeypatch
+):
+    """The publish fence lets a 'fail' through after a repair cleared the claim mid-scan.
+
+    The worker claims again and reaches the check; a repair then clears the
+    claim. The pass branch would drop the result, but drift evidence must
+    survive the repair, so the flag still publishes.
+    """
+    from hermes_lcm.store import build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "0")
+    monkeypatch.delenv("LCM_FTS_INTEGRITY_BACKGROUND", raising=False)  # default: on
+    conn = _make_conn(tmp_path)
+    spec = build_message_fts_spec()
+    _drift_index_behind_missing_triggers(conn, spec)
+    marker_before = _marker(conn)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_check = db_bootstrap.check_external_content_fts_integrity
+
+    def held_check(conn_arg, spec_arg):
+        reached.set()
+        if not release.wait(30):
+            return {"status": "unchecked", "detail": "test hold timed out"}
+        return real_check(conn_arg, spec_arg)
+
+    monkeypatch.setattr(db_bootstrap, "check_external_content_fts_integrity", held_check)
+    try:
+        assert db_bootstrap._dispatch_background_integrity_scan(conn, spec) is True
+        assert reached.wait(30)
+        # The worker holds its claim at the check; a repair now clears it.
+        assert db_bootstrap._load_scan_started_at(conn, spec) is not None
+        db_bootstrap._clear_scan_started(conn, spec)
+        conn.commit()
+        assert db_bootstrap._load_scan_started_at(conn, spec) is None
+    finally:
+        release.set()
+    db_bootstrap.join_background_integrity_scans(timeout=30)
+
+    verify = sqlite3.connect(_db_file(tmp_path))
+    try:
+        assert db_bootstrap.load_integrity_failed(verify, spec) is not None
+        # A fail never stamps the pass marker.
+        assert _marker(verify) == marker_before
+    finally:
+        verify.close()
+    conn.close()
+
+
 def test_repair_without_rebuild_still_clears_integrity_failed_flag(tmp_path, monkeypatch):
     """An UNTHROTTLED no-op repair clears a stale corruption flag.
 

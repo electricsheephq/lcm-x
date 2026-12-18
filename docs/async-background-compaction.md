@@ -76,11 +76,15 @@ leaves right after the turn is rejected for five reasons:
 - Stub-first exits promote before they return.
 
 **What a prepared leaf carries.**
-- The summary route the foreground uses (prompt v1 today, #660). The route fingerprint covers every setting the
+- The summary route the foreground uses (prompt version `1` by default, #660). The route fingerprint covers every setting the
   foreground leaf call reads: model and fallbacks, `summary_prompt_version`, `summary_reasoning_effort`, and the leaf
   output budget (`leaf_target_ratio`, `leaf_target_min_tokens`, `leaf_target_max_tokens`). A batch prepared under any
   other value is rejected at promotion. S3's test derives the list from the config fields
   `_summarize_leaf_chunk_with_rescue` reads, so a new setting cannot be missed.
+  Opt-in prompt version `3` uses version `1` for leaves. At merge depths it asks the summarizer to keep each name with
+  its value, treat different names separately and prefer the newer value for the same name, and omit whole pairs only
+  when needed and list their names on the closing line. It has been measured only on synthetic conversations with a
+  stand-in model.
 - No previous-summary continuity context, because the foreground leaf passes none. This replaces preparation step 4.
   The worker records the `focus_topic` it used on the batch; a mismatch with the live list is not a rejection reason.
   Track S at the v0.28.0 rc1 judges any quality effect.

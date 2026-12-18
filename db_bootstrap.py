@@ -6,6 +6,7 @@ same schema-version marker, PRAGMA settings, and FTS repair behavior.
 
 from __future__ import annotations
 
+import errno
 import json
 from functools import lru_cache
 import logging
@@ -14,17 +15,65 @@ import os
 import re
 import shutil
 import sqlite3
+import struct
+import sys
 import threading
 import time
 import uuid
-from contextlib import closing, contextmanager
+import weakref
+from contextlib import closing, contextmanager, suppress
+from pathlib import Path
 from typing import Iterable, Sequence
+from urllib.parse import unquote
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 from .config import _parse_bool_env, lcm_env_get, sqlite_mmap_size
 from .schema_families import SchemaFinding
 
 logger = logging.getLogger(__name__)
 _wal_reset_warned = False  # no lock: a rare duplicate warning beats a lock a forked child could inherit held
+_stores_on_host_list: set[tuple[int, str]] = set()  # no lock either: an entry made twice does no harm
+LEGACY_COVERAGE_LINE_PREFIX = "legacy_coverage_line:"
+SQLITE_WAL_RESET_ACTION = (
+    "Upgrade to a Python whose SQLite is 3.51.3 or newer "
+    "(or 3.50.7+ on the 3.50 branch, 3.44.6+ on the 3.44 branch)."
+)
+
+
+def rotation_predecessor_metadata_key(session_id: str) -> str:
+    return f"rotation_predecessor_session:{session_id}"
+
+
+def rotation_predecessor_session_ids(
+    conn: sqlite3.Connection, session_id: str, max_hops: int = 32,
+) -> list[str]:
+    """Read the recorded compression-boundary chain, nearest predecessor first."""
+    def read_metadata(key):
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key = ?", (key,),
+        ).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
+    return walk_rotation_predecessors(read_metadata, session_id, max_hops)
+
+
+def walk_rotation_predecessors(read_metadata, session_id: str, max_hops: int) -> list[str]:
+    predecessors = []
+    current = session_id
+    for _ in range(max_hops):
+        try:
+            predecessor = read_metadata(rotation_predecessor_metadata_key(current))
+        except Exception:
+            break
+        if not isinstance(predecessor, str) or not predecessor or predecessor == session_id or predecessor in predecessors:
+            break
+        predecessors.append(predecessor)
+        current = predecessor
+    return predecessors
 
 
 def sqlite_wal_reset_affected(version_info=None) -> bool:
@@ -33,6 +82,14 @@ def sqlite_wal_reset_affected(version_info=None) -> bool:
     return ((3, 7, 0) <= v < (3, 51, 3)
             and not (3, 50, 7) <= v < (3, 51, 0)
             and not (3, 44, 6) <= v < (3, 45, 0))
+
+
+def sqlite_wal_reset_warning(version: str) -> str:
+    return (
+        f"Linked SQLite {version} has the WAL-reset bug (#1085). "
+        "In WAL mode with several connections, whole recently committed transactions can vanish. "
+        "Fixed in SQLite 3.51.3."
+    )
 
 
 class SchemaVersionTooNewError(RuntimeError):
@@ -53,6 +110,7 @@ class SchemaVersionTooNewError(RuntimeError):
 # counter free for the temporal train so neither collides on a v6.
 SCHEMA_VERSION = 5
 SQLITE_BUSY_TIMEOUT_MS = 30_000
+WAL_AUTOCHECKPOINT_PAGES = 500  # about 2 MB
 _MIN_DISK_SPACE_BYTES = 50 * 1024 * 1024
 REQUIRED_CORE_TABLES = (
     "messages",
@@ -110,6 +168,327 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return False
 
 
+class HeldCheckpointConnection(sqlite3.Connection):
+    """A writer on an SQLite with the WAL-reset bug (#1085).
+
+    There, a checkpoint that starts while another connection commits can skip part of the WAL, and the
+    database is damaged. So SQLite's automatic checkpoint is off for this connection. A commit that leaves
+    a large WAL behind runs the checkpoint here, at the same size and in the same thread, but only while
+    nobody can commit: see ``held_checkpoint``.
+    """
+
+    _lcm_path = ""
+
+    def commit(self) -> None:
+        super().commit()
+        self._checkpoint_large_wal()
+
+    def __exit__(self, *exc_info):
+        result = super().__exit__(*exc_info)
+        self._checkpoint_large_wal()
+        return result
+
+    def execute(self, sql, *args):
+        cursor = super().execute(sql, *args)
+        # Releasing the outermost savepoint commits too.
+        if sql.startswith(("COMMIT", "RELEASE")) and not self.in_transaction:
+            self._checkpoint_large_wal()
+        return cursor
+
+    def _checkpoint_large_wal(self) -> None:
+        try:
+            if self._lcm_path and _wal_holds(self._lcm_path + "-wal", WAL_AUTOCHECKPOINT_PAGES):
+                held_checkpoint(self, wait=0)
+        except (OSError, sqlite3.Error):
+            pass  # No WAL file yet, or no checkpoint possible now. The next commit or close tries again.
+
+
+def _wal_holds(wal: str, pages: int) -> bool:
+    """Whether at least ``pages`` pages were written since the WAL last started over.
+
+    That is when SQLite's automatic checkpoint runs. The file size cannot tell, because a checkpoint does not
+    shorten the file. Pages written since the last start carry the two salts of the file's header.
+    SQLite never locks this file. Do not read the -shm file or the database this way: closing them here
+    would drop the locks that SQLite holds on them for this process.
+    """
+    with open(wal, "rb", buffering=0) as file:
+        header = file.read(32)
+        file.seek(32 + (pages - 1) * (24 + int.from_bytes(header[8:12], "big")))
+        page = file.read(24)
+    return len(page) == 24 and page[8:16] == header[16:24]
+
+
+def put_store_on_host_list(path: str) -> None:
+    """Enter this store in Hermes' list of databases that are open in its process, once per process (#3534).
+
+    SQLite's locks on a file belong to the whole process. When any code in it opens the file directly and closes it
+    again, they are all gone, and SQLite does not notice: another process can write at the same time, and the store is
+    damaged. Hermes reads files in this process for ``@folder:``, ``@file:`` and its file browser, but leaves the files
+    of a database on this list alone.
+
+    The entry stays until the process ends. One entry too many costs the user a message, one too few can cost the store.
+    A thread makes it: Hermes holds the list's lock while it reads a file, and opening a store must not wait for that.
+    When it fails, the next opening tries again.
+    """
+    entry = (os.getpid(), path)  # a forked process has the parent's entries, but not its threads
+    if entry in _stores_on_host_list or "hermes_cli" not in sys.modules or not os.path.isfile(path):
+        return
+    _stores_on_host_list.add(entry)
+
+    def failed(exc: Exception) -> None:
+        _stores_on_host_list.discard(entry)
+        logger.debug("LCM store is not on Hermes' list of open databases: %s", exc)
+
+    def enter() -> None:
+        try:
+            from hermes_cli.sqlite_safe_read import track_connection
+
+            track_connection(path)
+        except Exception as exc:
+            failed(exc)
+
+    try:
+        threading.Thread(target=enter, name="lcm-host-list", daemon=True).start()
+    except RuntimeError as exc:  # no thread left, or the process is ending
+        failed(exc)
+
+
+# The two shared locks that SQLite keeps while a connection in WAL mode is open (os_unix.c): the byte of -shm that says
+# "somebody uses this file", and the shared range of the database.
+_STORE_LOCKS = {"-shm": (128, 1), "": (0x40000000 + 2, 510)}
+
+_File = tuple[int, int]  # device and inode
+_StoreLocks = dict[_File, tuple[int, int]]  # a store's files, each with the place to lock
+_store_locks: list[_StoreLocks] = []  # one entry for each store that this process has open
+_store_locks_guard = threading.RLock()  # reentrant: a garbage collection while it is held can close a store
+_inherited_files: set[_File] = set()  # in a forked process: the files that its parent had locked
+
+
+def _forget_inherited_store_locks() -> None:
+    """In a forked process: SQLite's handles are its parent's too, and an unlock here would unlock them for the parent."""
+    global _store_locks_guard
+    _store_locks_guard = threading.RLock()  # another thread may have held it at that moment
+    for locks in _store_locks:
+        _inherited_files.update(locks)
+        locks.clear()
+    _store_locks.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_inherited_store_locks)
+
+
+def _lock_handles(locks: _StoreLocks, kind: int) -> set:
+    """Set or lift our lock on every handle that this process has of these files. SQLite's own handles are among them.
+
+    The lock belongs to the open handle and ends with it. SQLite's own locks belong to the process; nothing here changes
+    them. Returns the files that had a handle.
+    """
+    found = set()
+    for handle in range(8192):  # they are given out lowest first, and Hermes allows itself 4,096 open files
+        try:
+            os.get_inheritable(handle)  # fails for a number that is not open; os.fstat would let other threads run each time
+            file = os.fstat(handle)
+        except OSError:  # not open, or not a file of ours
+            continue
+        place = locks.get((file.st_dev, file.st_ino))
+        if place is None:
+            continue
+        # F_OFD_SETLK by number: the standalone Python that Hermes installs has no name for it.
+        if sys.platform == "darwin":
+            command, record = 90, struct.pack("qqihh", *place, 0, kind, 0)
+        else:
+            command, record = 37, struct.pack("hhqqi4x", kind, 0, *place, 0)
+        try:
+            fcntl.fcntl(handle, command, record)
+            found.add((file.st_dev, file.st_ino))
+        except OSError as exc:
+            if exc.errno != errno.EBADF and kind != fcntl.F_UNLCK:  # closed in the meantime, or open for writing only
+                raise
+    return found
+
+
+def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) -> None:
+    """Hold SQLite's two long-lived locks on the store a second time, where no other code can drop them (#3534).
+
+    SQLite's own locks belong to the process. Any code in it that opens lcm.db or lcm.db-shm directly and closes it again
+    drops them. The next other process that closes the store then takes itself for the last one and deletes the WAL that
+    is in use here. What is written after that goes to a deleted file, and the store is damaged.
+
+    The second ones belong to SQLite's own file handles. Hermes guards its state.db in the same way (lockguard.py).
+
+    Fills ``locks`` for ``release_store_locks``. It stays empty outside WAL mode, or where the system refuses such locks.
+    """
+    if fcntl is None:
+        return
+    try:
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            return  # every commit needs the database for itself then
+        files = {}
+        for suffix, place in _STORE_LOCKS.items():
+            file = os.stat(path + suffix)
+            files[file.st_dev, file.st_ino] = place
+        with _store_locks_guard:
+            _store_locks.append(locks)
+            _watch_for_replaced_stores()
+            locks.update(files)  # before the first lock is set: the close cleans up after an interrupt
+            if _lock_handles(locks, fcntl.F_RDLCK) != set(files):
+                # As Hermes' lockguard: only files that this process has open. Otherwise somebody replaced the store
+                # since it opened, and a lock on its old -shm would only keep SQLite from resetting it.
+                raise OSError(errno.ENOENT, "a file of the store has no handle here")
+    except Exception as exc:
+        release_store_locks(locks)  # first: a log handler may fail
+        with suppress(Exception):
+            logger.debug("LCM store: no locks of its own: %s", type(exc).__name__)  # no path in a log
+
+
+def release_store_locks(locks: _StoreLocks) -> None:
+    """Undo ``hold_store_locks``, right before the connection closes: SQLite's last one removes the WAL."""
+    with _store_locks_guard:
+        _store_locks[:] = [other for other in _store_locks if other is not locks]
+        last = {file: place for file, place in locks.items()
+                if file not in _inherited_files and not any(file in other for other in _store_locks)}
+        if last:
+            with suppress(OSError):
+                _lock_handles(last, fcntl.F_UNLCK)
+        locks.clear()
+
+
+def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
+    """Before SQLite opens a file in this process: let go of our locks on a store that somebody replaced (#3534).
+
+    Somebody put a backup over ``lcm.db`` while an agent had the store open, and its ``-shm`` stayed. SQLite resets an
+    old ``-shm`` only when no lock is set on its byte 128, and it does not see its own process' locks there, but it sees
+    ours. So the opening would use the old index with the new file, and the store would be damaged. The locks belong to
+    a file that is gone from the path: without them, this process is where it is without the guard.
+
+    Only ``os.stat``: opening and closing the files would drop SQLite's locks, which is the fault itself.
+    """
+    if event != "sqlite3.connect" or not _store_locks:
+        return
+    replaced = []
+    try:
+        path = os.fsdecode(args[0])
+        if path.startswith("file:"):
+            path = _path_of_uri(path)
+        path = os.path.realpath(path)  # as SQLite: links followed, "." and ".." taken out
+        with _store_locks_guard:  # the files as they are now, not before another thread changed the records
+            try:
+                shm = os.stat(path + "-shm")
+            except FileNotFoundError:
+                return  # SQLite makes a new -shm, which none of our locks is on
+            try:
+                database = os.stat(path)
+                file = (database.st_dev, database.st_ino)
+            except FileNotFoundError:
+                file = None  # SQLite makes a new one
+            if any(file in locks for locks in _store_locks):
+                return  # the store at the path is one we hold
+            replaced = [locks for locks in _store_locks if (shm.st_dev, shm.st_ino) in locks]
+            for locks in replaced:
+                release_store_locks(locks)
+    except Exception as exc:  # an audit hook that raises would stop every opening in the process
+        replaced = []
+        with suppress(Exception):
+            logger.debug("LCM store: no check for a replaced store: %s", type(exc).__name__)  # no path in a log
+    if replaced:  # after the release and outside the guard: a log handler may fail, or open a database itself
+        with suppress(Exception):
+            logger.warning("LCM store was replaced while it was open; its old locks are released")
+
+
+def _path_of_uri(uri: str) -> str:
+    """The file of an SQLite ``file:`` URI, read as SQLite reads it (``urlsplit`` drops tabs and line breaks)."""
+    rest = uri[len("file:"):].split("?", 1)[0].split("#", 1)[0]
+    if rest.startswith("//"):
+        slash = rest.find("/", 2)
+        rest = rest[slash:] if slash != -1 else ""
+    return unquote(rest).split("\0", 1)[0]  # SQLite's name ends at an encoded NUL
+
+
+_watching_for_replaced_stores = False
+
+
+def _watch_for_replaced_stores() -> None:
+    """With the first locks: every SQLite opening asks ``_let_go_of_a_replaced_store`` first.
+
+    One audit hook for the whole process, kept on the ``sqlite3`` module, also when this module is loaded again under
+    another name (a plugin loaded twice): a hook cannot be removed, and each one costs every audited call, ``id()``
+    among them. If the hook cannot be added, the store gets no locks.
+    """
+    global _watching_for_replaced_stores
+    if _watching_for_replaced_stores:
+        return
+    if getattr(sqlite3, "_lcm_x_store_hook_refused", False):
+        raise RuntimeError("no audit hook")  # an earlier attempt failed: no second hook
+    checks = getattr(sqlite3, "_lcm_x_store_checks", None)
+    if checks is None:
+        checks = []
+
+        def watch(event: str, args: tuple, checks: list = checks) -> None:
+            if event == "sqlite3.connect":
+                for check in list(checks):
+                    function = check()
+                    if function is not None:
+                        function(event, args)
+
+        sys.addaudithook(watch)
+        # A hook that refuses new hooks with a RuntimeError makes addaudithook return without adding one: ask.
+        heard = []
+
+        def answer(event: str, args: tuple) -> None:
+            heard.append(event)
+
+        checks.append(weakref.ref(answer))
+        try:
+            sys.audit("sqlite3.connect", ":memory:")  # the event alone: no connection, which other code might count
+        except Exception:
+            pass  # another hook refused the event: as if not heard
+        finally:
+            checks[:] = [check for check in checks if check() is not answer]
+        if not heard:
+            sqlite3._lcm_x_store_hook_refused = True
+            raise RuntimeError("no audit hook")
+        sqlite3._lcm_x_store_checks = checks
+    checks[:] = [check for check in checks if check() is not None]
+    if not any(check() is _let_go_of_a_replaced_store for check in checks):
+        checks.append(weakref.ref(_let_go_of_a_replaced_store))
+    _watching_for_replaced_stores = True
+
+
+def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
+    """``sqlite3.connect`` for a connection that can write to the store."""
+    if not sqlite_wal_reset_affected():
+        return sqlite3.connect(database, **kwargs)
+    conn = sqlite3.connect(database, factory=HeldCheckpointConnection, **kwargs)
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn._lcm_path = _database_path_for_connection(conn)
+    return conn
+
+
+def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> None:
+    """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a private connection holds the write lock.
+
+    A busy write lock skips the checkpoint. It never runs without the lock, as a TRUNCATE could after its wait.
+    The checkpoint has a private connection too. Another thread may be writing on ``conn``: that write would
+    wait for the lock, and a checkpoint on ``conn`` would wait for that write.
+    """
+    if not sqlite_wal_reset_affected():
+        conn.execute(f"PRAGMA wal_checkpoint({mode})")
+        return
+    path = getattr(conn, "_lcm_path", "")
+    if conn.in_transaction or not path:
+        return
+    # mode=rw: a store that was moved away is not created again.
+    uri, options = f"{Path(path).as_uri()}?mode=rw", {"uri": True, "timeout": wait, "isolation_level": None}
+    with closing(sqlite3.connect(uri, **options)) as holder, closing(sqlite3.connect(uri, **options)) as checkpointer:
+        holder.execute("PRAGMA wal_autocheckpoint=0")
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            checkpointer.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            holder.execute("ROLLBACK")
+
+
 def configure_connection(conn: sqlite3.Connection) -> None:
     """Configure SQLite connection for WAL durability and hygiene.
 
@@ -131,6 +510,8 @@ def configure_connection(conn: sqlite3.Connection) -> None:
                                an automatic passive checkpoint.  This is a
                                best-effort hint — it is silently skipped when
                                another connection holds a read transaction.
+                               On an SQLite with the WAL-reset bug it is 0:
+                               see ``HeldCheckpointConnection``.
                                Under checkpoint starvation WAL can grow well
                                beyond this trigger.
     - journal_size_limit=67108864 (64 MiB) : limits the WAL file size after
@@ -148,14 +529,13 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     if not _wal_reset_warned and sqlite_wal_reset_affected():
         _wal_reset_warned = True
         logger.warning(
-            "LCM-X: the linked SQLite %s has the WAL-reset bug "
-            "(https://sqlite.org/wal.html#walresetbug), which can rarely corrupt "
-            "a WAL database written by several connections; upgrade to a Python "
-            "whose SQLite is 3.51.3 or newer (or 3.50.7+ on the 3.50 branch, 3.44.6+ on the 3.44 branch).",
-            sqlite3.sqlite_version,
+            "LCM-X: %s %s See https://github.com/electricsheephq/lcm-x/issues/1085 "
+            "and https://sqlite.org/wal.html#walresetbug.",
+            sqlite_wal_reset_warning(sqlite3.sqlite_version), SQLITE_WAL_RESET_ACTION,
         )
     conn.execute("PRAGMA synchronous=FULL")
-    conn.execute("PRAGMA wal_autocheckpoint=500")
+    pages = 0 if sqlite_wal_reset_affected() else WAL_AUTOCHECKPOINT_PAGES
+    conn.execute(f"PRAGMA wal_autocheckpoint={pages}")
     conn.execute("PRAGMA journal_size_limit=67108864")
     conn.execute(f"PRAGMA mmap_size={sqlite_mmap_size()}")
 
@@ -326,6 +706,7 @@ _V5_CORE_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 _V5_CORE_TOLERATED_COLUMNS = {"messages": frozenset({"sender_id", "sender_source"})}
 _V5_CORE_OPTIONAL_COLUMNS: dict[str, frozenset[str]] = {
     "messages": frozenset({"ingested_at", "observed_at", "observed_at_source"}),
+    "summary_nodes": frozenset({"event_earliest_at", "event_latest_at", "event_span_state"}),
 }
 
 # Core FTS5 virtual tables: presence is enough — their column layout is owned by
@@ -730,6 +1111,11 @@ def refresh_legacy_conversation_ids(conn: sqlite3.Connection) -> dict[str, list]
     return legacy
 
 
+def conversation_owns_stored_id(conversation_id: str, stored_id: str | None) -> bool:
+    """Test a raw owner in the current snapshot, including legacy blank values."""
+    return str(stored_id or "").strip() in {"", conversation_id}
+
+
 def owned_conversation_values(conn: sqlite3.Connection, conversation_id: str) -> list:
     """The stored ``conversation_id`` values owned by ``conversation_id``: it and '' (blank), plus any
     legacy value that normalizes (strip, NULL -> '') to either. None stands for NULL."""
@@ -1101,7 +1487,7 @@ def ensure_temporal_rollup_invalidation_triggers(conn: sqlite3.Connection) -> No
     trigger_sql = {
         "lcm_rollup_node_insert": """
             CREATE TRIGGER lcm_rollup_node_insert
-            AFTER INSERT ON summary_nodes BEGIN
+            AFTER INSERT ON summary_nodes WHEN new.depth = 0 BEGIN
                 INSERT INTO lcm_rollup_invalidations(
                     node_id, scope, covered_start, covered_end, operation
                 ) VALUES(
@@ -2955,8 +3341,8 @@ def _clear_scan_started(
     *,
     expected: float | None = None,
 ) -> None:
-    ensure_metadata_table(conn)
     if expected is None:
+        ensure_metadata_table(conn)
         conn.execute(
             "DELETE FROM metadata WHERE key = ?", (_integrity_scan_started_key(spec),)
         )
@@ -2980,19 +3366,40 @@ def _run_background_integrity_scan(
     """
     key = (db_path, spec.table_name)
     timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
+    claim_args = (_integrity_scan_started_key(spec), str(started_at))
     try:
-        scan_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        if not os.path.exists(db_path):
+            return
+        scan_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
         try:
             scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # Persist the scan-started stamp on this DB so a crash mid-scan is
-            # detectable cross-process via the staleness window above.
-            _record_scan_started(scan_conn, spec, now=started_at)
+            # Dispatch committed the claim in this database before starting the
+            # thread, so a missing metadata table means the path now leads to a
+            # different database (#3330): leave it to its initializer and create
+            # nothing.
+            if not get_existing_table_names(scan_conn, ("metadata",)):
+                return
+            # Record the claim again before scanning, without creating the
+            # table. A repair that ran after dispatch (the throttled startup
+            # trigger repair) cleared it; claiming again orders this scan after
+            # that repair, so its pass may publish. A repair during the scan
+            # clears the claim again, and the fence below keeps that pass out.
+            # The value is the dispatch's, so the staleness window still counts
+            # from dispatch and a crash mid-scan stays detectable cross-process.
+            scan_conn.execute(
+                """
+                INSERT INTO metadata(key, value)
+                VALUES(?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                claim_args,
+            )
             scan_conn.commit()
             result = check_external_content_fts_integrity(scan_conn, spec)
         finally:
             scan_conn.close()
 
-        meta_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        meta_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
         try:
             meta_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             status = result.get("status")
@@ -3006,7 +3413,7 @@ def _run_background_integrity_scan(
             meta_conn.execute("BEGIN IMMEDIATE")
             claim = meta_conn.execute(
                 "DELETE FROM metadata WHERE key = ? AND value = ?",
-                (_integrity_scan_started_key(spec), str(started_at)),
+                claim_args,
             )
             claimed = claim.rowcount == 1
             if status == "pass":
@@ -3043,7 +3450,7 @@ def _run_background_integrity_scan(
             "Background FTS integrity-check for '%s' failed", spec.table_name
         )
         try:
-            cleanup = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+            cleanup = writer_connection(db_path, timeout=timeout, check_same_thread=False)
             try:
                 _clear_scan_started(cleanup, spec, expected=started_at)
                 cleanup.commit()
@@ -3094,7 +3501,7 @@ def _dispatch_background_integrity_scan(
         # a running deep scan) holds the lock, skip the check for this open; the
         # marker stays due and a later open runs it.
         try:
-            claim_conn = sqlite3.connect(
+            claim_conn = writer_connection(
                 db_path,
                 timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0,
                 check_same_thread=False,
@@ -3369,7 +3776,7 @@ _stem_lock = threading.Lock()
 
 def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -> None:
     try:
-        with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        with closing(writer_connection(db_path, timeout=30)) as conn:
             def disk_available() -> bool:
                 if _check_disk_space(db_path):
                     return True
@@ -3421,7 +3828,7 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
         logger.exception("Background stem backfill failed; leaving state backfilling")
     finally:
         try:
-            with closing(sqlite3.connect(db_path, timeout=0.05)) as cleanup:
+            with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
                 cleanup.execute("DELETE FROM metadata WHERE key='fts_stem_claim' AND value=?", (stamp,))
                 cleanup.commit()
         except sqlite3.Error:
@@ -3440,7 +3847,7 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
             return
         stamp = str(time.time())
         try:
-            with closing(sqlite3.connect(db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000)) as claim:
+            with closing(writer_connection(db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000)) as claim:
                 claim.execute("BEGIN IMMEDIATE")
                 previous = _stem_metadata(claim, "fts_stem_claim")
                 if previous and float(stamp) - float(previous) < INTEGRITY_SCAN_STALE_SECONDS:

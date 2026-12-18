@@ -1,6 +1,6 @@
 """Prepare pinned hosts, enforce the absolute gate, and compare reliability matrices.
 
-    python -m bench.instruments.reliability.ci prep --host ref-0.21.5 --root "$RUNNER_TEMP/hosts" --out hosts.json
+    python -m bench.instruments.reliability.ci prep --host upstream-v1.0.3 --root "$RUNNER_TEMP/hosts" --out hosts.json
     python -m bench.instruments.reliability.ci gate r1/results.jsonl r2/results.jsonl --open-issues open-issues.txt
 
 The gate fails on any ERROR, and on a FAIL in the G-REL-1 cell set unless every failed bar is declared by an
@@ -161,10 +161,21 @@ def gate(results: list[dict], open_issues: set[int], per_file: dict[str, list[di
                 if not failed and r["verdict"] != "FAIL":
                     continue
                 if failed:
-                    failed &= set(bars) | ({"B9"} if lane == "acp-process" and r["host"] == "upstream-uid" else set())
+                    # B9 gates on every host for the acp-process cells (before #3586 only on one retired pin);
+                    # a host without the flush seams scores B9 UNSUPPORTED, never FAIL.
+                    failed &= set(bars) | ({"B9"} if lane == "acp-process" else set())
                     if not failed:
                         continue
             uncovered = sorted(failed - declared)
+            if turn := (r.get("reply_fault") or {}).get("turn"):  # known: rows lost from the interrupted turn, no more
+                b1, b2 = ((r.get("failed_bars") or {}).get(bar) or {} for bar in ("B1", "B2"))
+                lost = {tag: n.get("expected", 0) - n.get("stored", 0) for tag, n in b1.items()}  # "continue" has neither
+                uncovered += [f"B1 {tag}" for tag in sorted(lost) if tag.split()[-1] != f"T{turn:02d}" or lost[tag] < 1]
+                # B2 may miss exactly the rows B1 names and tool rows (only that turn calls tools); nothing else counts.
+                uncovered += ["B2 deficit_rows"] if b2.get("deficit_rows") != sum(lost.values()) else []
+                known = {"expected_items", "missing_keys", "deficit_rows", "tool_items", "tool_missing_rows"}
+                counts = {**b2, "externalized": (b2.get("externalized") or {}).get("deficit_rows")}
+                uncovered += [f"B2 {key}" for key, n in sorted(counts.items()) if type(n) is int and n and key not in known]
             if not failed or uncovered:
                 detail = f"uncovered bars {uncovered}" if failed else "empty or missing failed_bars; nothing attributable"
                 problems.append(f"{where}: G-REL-1 cell fails: {detail} "

@@ -64,10 +64,12 @@ OBSERVED_ATTRIBUTES = frozenset({
     '_LCM_SUMMARY_PART_HEADER_RE', '_compiled_ignore_message_patterns', '_compress_run',
     '_config', '_conversation_id', '_current_compress_placeholder_identity_counts',
     '_dag', '_hermes_home', '_kept_reply_mark', '_last_compacted_store_id', '_last_gate_tokens',
-    '_pending_context_anchor_messages', '_pending_emission_candidates', '_pressure_yield_tail_token_limit',
+    '_pending_context_anchor_messages', '_pending_emission_candidates', '_prepared_retained_user_anchor',
+    '_pressure_yield_tail_token_limit',
     '_proactive_recall_injected_count', '_proactive_recall_privacy_error_count',
     '_proactive_recall_privacy_warned', '_proactive_recall_skipped_count',
-    '_proactive_recall_timeout_count', '_session_id', '_store', 'compression_count',
+    '_proactive_recall_timeout_count', '_retained_escape_enabled', '_retained_escape_memos',
+    '_session_id', '_store', '_thread_context', 'compression_count',
     'context_length', 'last_prompt_tokens',
     '_host_rewrite_overrides', '_host_rewrite_store', '_host_rewrite_watch',
     '_engine_uids_pending', '_host_uid_lineage_cache',
@@ -432,7 +434,15 @@ def setup(engine: Any, case: Scenario, patch: pytest.MonkeyPatch) -> tuple[Messa
 def snapshot(engine: Any, canonical: Canonical, result: Any = None) -> dict[str, Any]:
     state = {}
     for name in sorted(OBSERVED_ATTRIBUTES):
+        if name == '_thread_context':
+            continue  # As in the compaction trace, inventory the thread-local container only.
         value = observed_attribute(engine, name)
+        # Record escape state when it can affect selection. SQL tracing still
+        # observes an attempt to load an empty memo.
+        if name == '_retained_escape_enabled' and value is True:
+            continue
+        if name == '_retained_escape_memos' and (value == {'absent': True} or not any(value.values())):
+            continue
         if name == '_store':
             value = {table: [tuple(row) for row in engine._store._conn.execute(
                          f'SELECT {messages_snapshot_columns(engine._store._conn) if table == "messages" else "*"} FROM {table} ORDER BY 1')]
@@ -481,11 +491,12 @@ def observe(case: Scenario, root: Path) -> Trace:
         uid_module = importlib.import_module('hermes_lcm.host_uid_emit')
         patch.setattr(uid_module, '_host_uid_capability', True)
         patch.setattr(sqlite3, 'connect', traced_connect)
+        # The golden holds the statements for an SQLite without the WAL-reset bug (#1085).
+        patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "sqlite_wal_reset_affected", lambda: False)
         host = ModuleType('agent.context_compressor')
         if case.metadata:
             host.MODEL_ONLY_DISPLAY_METADATA_KEY = 'model_only'  # type: ignore[attr-defined]
         patch.setitem(sys.modules, 'agent.context_compressor', host)
-        engine_module._model_only_display_metadata_key.cache_clear()
         patch.setattr(engine_module, '_host_estimate', lambda _rows: None)
         settings = dict(embeddings_enabled=False, temporal_rollups_enabled=False,
                         fresh_tail_count=1, fresh_tail_max_tokens=0, leaf_chunk_tokens=800,
@@ -639,7 +650,6 @@ def observe(case: Scenario, root: Path) -> Trace:
             for path in sorted((root / 'home' / 'payloads').glob('**/*')):
                 if path.is_file():
                     events.append('payload ' + str(path.relative_to(root)) + ' sha256=' + hashlib.sha256(path.read_bytes()).hexdigest())
-        engine_module._model_only_display_metadata_key.cache_clear()
         importlib.import_module('hermes_lcm.retrieval_core')._reset_vector_store_pool()
     return events
 

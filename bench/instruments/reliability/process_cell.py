@@ -71,6 +71,14 @@ def graceful_exit(returncode: int | None, killed: bool, sent_term: bool) -> bool
     anywhere else (the host had already ended before close()) or any other code is not clean."""
     return not killed and (returncode == 0 or (returncode == -signal.SIGTERM and sent_term))
 
+
+def viewer_only(src: str) -> str | None:
+    """Newer hosts run the agent and the plugin in a gateway daemon; ``hermes-acp`` only shows it."""
+    line = cite_all(src, {"viewer": ("acp_adapter/server.py", "return GatewayACPAgent()")})["viewer"]
+    return line and (f"hermes-acp is only a viewer at this host sha ({line}): the agent runs in a gateway daemon, "
+                     "which this transport neither kills at a crash nor ends after the cell")
+
+
 def gateway_unsupported(src: str) -> str:
     c = cite_all(src, GATEWAY_ANCHORS)
     return (f"no local TurnRunner-backed platform holds one chat across turns at this host sha: the webhook platform "
@@ -154,14 +162,7 @@ def reply_text(cell: dict, prefix: str, t: int) -> str:
 
 
 def cite_all(src: str, anchors: dict = P1.ANCHORS) -> dict:
-    out = {}
-    for key, (rel, needle) in anchors.items():
-        try:
-            lines = (Path(src) / rel).read_text(encoding="utf-8").splitlines()
-        except OSError:
-            lines = []
-        out[key] = next((f"{rel}:{i}" for i, line in enumerate(lines, 1) if needle in line), None)
-    return out
+    return {key: P1.cite(key, src, anchors) for key in anchors}
 
 
 class Scenario:
@@ -343,6 +344,8 @@ class ProcessCell:
         env = {"HOME": str(self.scratch / "home"), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(self.home),
                "TMPDIR": str(self.scratch / "home"), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(self.d / "pycache"), "PYTHONUNBUFFERED": "1",
                "PYTHONPATH": str(OBSERVER), "REL_OBSERVER_DIR": str(self.d), "REL_PHASE": self.phase,
+               # Newer hosts fetch plugins in the background at start: the sink would report it as a leak.
+               "HERMES_DISABLE_LAZY_INSTALLS": "1",
                "HERMES_ACP_SKIP_CONFIGURED_MCP": "1", "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
                "LCM_SUMMARY_MODEL": "rel/lcm-summary",
                # Time compression: a cell runs 60 turns in ~20 s, which trips the per-window summary spend guard
@@ -440,15 +443,36 @@ class ProcessCell:
         return {**last, "attempts": attempts, "conflicts": conflicts, "published": published,
                 "outcome": "published" if published else "failed" if failed else "inconclusive"}
 
+    def initialize_host(self) -> None:
+        stderr = self.d / f"host-{self.phase}.stderr"
+        offset = stderr.stat().st_size if stderr.exists() else 0
+        self.proc = AD.AcpProcess(self.argv(), self.env(), self.work, stderr)
+        try:
+            self.proc.initialize(self.budget())
+        except AD.ProcessGone:
+            with stderr.open("rb") as stream:
+                stream.seek(offset)
+                startup = stream.read().decode(errors="replace")
+            if "protocol packages are missing" not in startup:
+                raise
+            # Retry only this startup failure. No turn or plugin code has run.
+            self.proc.close()
+            self.proc = None
+            detail = next((line for line in startup.splitlines() if line.startswith("Details:")), "")
+            self.host_start_retries.append(detail)
+            self.proc = AD.AcpProcess(self.argv(), self.env(), self.work, stderr)
+            self.proc.initialize(self.budget())
+
     def run_phase(self, first: int) -> dict:
         self.first = first
+        self.proc = None
+        self.host_start_retries = []
         self.deadline = time.monotonic() + self.phase_timeout if self.phase_timeout else None
         if self.cell.get("stop_after_tool"):
             return stop_turn.phase(self, first)
-        self.proc = AD.AcpProcess(self.argv(), self.env(), self.work, self.d / f"host-{self.phase}.stderr")
         closed = False
         try:
-            self.proc.initialize(self.budget())
+            self.initialize_host()
             if self.phase == "A":
                 self.sid = self.proc.new_session(self.files, self.budget())
             else:  # ACP _restore: the stable ACP id, restored from state.db by the fresh process
@@ -496,11 +520,12 @@ class ProcessCell:
                 exc = PhaseDeadline(f"phase {self.phase} exceeded its {self.phase_timeout}s deadline ({exc})")
             return {"exit": "error", "reason": f"{f'{type(exc).__name__}: {exc}'[:280]}; stderr: {self.stderr_tail(150)}"}
         finally:
-            if not closed:
+            if self.proc is not None and not closed:
                 rc = self.proc.close()
             if self.reply_fault and self.phase == "A" and not self.reply_fault.done.wait(15):
                 self.reply_fault.invalid("completion timeout")
-            self.event(event="host_exit", returncode=rc, killed=self.proc.killed)
+            if self.proc is not None:
+                self.event(event="host_exit", returncode=rc, killed=self.proc.killed)
 
     def low_backlog(self, last_turn: int) -> bool:
         return P1.backlog_low(self.d, last_turn, self.backlog_log)
@@ -518,6 +543,7 @@ class ProcessCell:
         prov = next((n["provenance"] for n in reversed(notes) if n["kind"] == "counters" and n.get("provenance")), None)
         log = self.host_log()
         rec = {"phase": self.phase, "start_turn": first, "transport": self.transport, "acp_session": self.sid,
+               "host_start_retries": getattr(self, "host_start_retries", []),
                "citations": cite_all(self.host["src"]),
                "p8": next((n["p8"] for n in reversed(notes) if "p8" in n), {"supported": False}),
                "counters": snap.get("counters") or {"compacted_turns": [], "failed": [], "orphan_drops": 0, "native_max": 0},
@@ -666,6 +692,8 @@ def run_cell_process(cell: dict, host_name: str, host: dict, plugin: dict, out: 
         return done(verdict="UNSUPPORTED", reason=why)
     if transport == "gateway-process":
         return done(verdict="UNSUPPORTED", reason=gateway_unsupported(host["src"]))
+    if why := viewer_only(host["src"]):
+        return done(verdict="UNSUPPORTED", reason=why)
     if cell.get("api") == "anthropic" and not has_dist(host["python"], "anthropic"):
         return done(verdict="UNSUPPORTED", reason="the host venv has no anthropic SDK (hermes-agent[anthropic] not installed)")
     s = RM.scratch_dir(scratch_root)
@@ -729,6 +757,7 @@ def run_cell_process(cell: dict, host_name: str, host: dict, plugin: dict, out: 
         except OSError as exc:
             logging.getLogger(__name__).warning("host_stats receipt rewrite failed: %s", exc)
         rec.update(phases=phases, wall_s=wall_s, host_stats=host_delta, acp_session=run.sid, accounting=acct,
+                   host_start_retries=sum(len(r.get("host_start_retries", [])) for r in records),
                    citations=records[0]["citations"] if records else {}, sandbox=os.path.exists(SANDBOX_EXEC))
         rec["continuity"] = continuity.score_dir(cell, d)
         if network:  # stop condition: a host process tried to leave localhost

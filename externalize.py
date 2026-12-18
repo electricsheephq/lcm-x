@@ -33,9 +33,8 @@ except ImportError:  # Standalone reliability scorer / older bench imports.
     from message_content import canonical_text
 
 DEFAULT_LARGE_OUTPUT_DIRNAME = "lcm-large-outputs"
-_EXTERNALIZED_REF_RE = re.compile(
-    r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]"
-)
+_EXTERNALIZED_OPENER_RE = re.compile(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):")
+_EXTERNALIZED_REF_RE = re.compile(_EXTERNALIZED_OPENER_RE.pattern + r".*?;\s*ref=([^;\]\s]+)\]")
 _EXTERNALIZED_SEARCH_HEADER_BYTES = 64 * 1024
 _EXTERNALIZED_SEARCH_TAIL_BYTES = 64 * 1024
 
@@ -632,7 +631,9 @@ def _externalized_summary(path: Path, payload: Dict[str, Any]) -> Dict[str, Any]
         "content_chars": payload.get("content_chars", len(payload.get("content", ""))),
         "content_bytes": payload.get("content_bytes", len((payload.get("content", "") or "").encode("utf-8"))),
         "created_at": payload.get("created_at"),
-    } | ({"tool_name": payload["tool_name"]} if payload.get("tool_name") else {})
+    } | ({"tool_name": payload["tool_name"]} if payload.get("tool_name") else {}) | (
+        {"structured": True} if payload.get("structured") is True else {}
+    )
 
 
 # #680: the tool name is capped so the stub stays one line within the 512-character
@@ -928,6 +929,19 @@ def is_externalized_placeholder(text: str) -> bool:
     return bool(_EXTERNALIZED_REF_RE.fullmatch(stripped))
 
 
+def has_embedded_externalized_placeholder(text: str) -> bool:
+    """Return true when replay can extract a marker from a larger text."""
+    return bool(extract_externalized_refs(text)) and not _is_standalone_externalized_placeholder(text)
+
+
+def _is_standalone_externalized_placeholder(text: str) -> bool:
+    stripped = text.strip()
+    # The first match must end at the last character and contain no second opener.
+    match = _EXTERNALIZED_REF_RE.match(stripped)
+    return (match is not None and match.end() == len(stripped)
+            and _EXTERNALIZED_OPENER_RE.search(stripped, 1) is None)
+
+
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:
     if not ref or Path(ref).name != ref:
         return None
@@ -1084,6 +1098,42 @@ def _read_externalized_payload_metadata_prefix_from_handle(
         if final_text:
             text_parts.append(final_text)
     return "".join(text_parts), fields, False, prefix_truncated
+
+
+def read_externalized_payload_structured_owner(
+    ref: str, *, config, hermes_home: str = "",
+) -> tuple[str, str, str] | None:
+    """Return kind, call and session for a saved structured payload, if known."""
+    try:
+        if not ref or Path(ref).name != ref:
+            return None
+        storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
+        path = storage_dir / ref
+        if not path.is_file():
+            return None
+        with path.open("rb", buffering=0) as handle:
+            end = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, end - 4096))
+            _, newline, suffix = handle.read(4096).partition(b"\n")
+            if not newline:
+                return None
+            # A cut inside a nested value leaves extra closing delimiters.
+            # Parse the suffix as an object to require a top-level flag.
+            tail = json.loads("{" + suffix.decode("utf-8"))
+            if not isinstance(tail, dict) or tail.get("structured") is not True:
+                return None
+            handle.seek(0)
+            _, fields, content_seen, _ = _read_externalized_payload_metadata_prefix_from_handle(
+                handle, max_read_bytes=4096,
+            )
+        if not content_seen:
+            return None
+        for key in ("kind", "tool_call_id", "session_id"):
+            if key not in fields or (key in tail and tail[key] != fields[key]):
+                return None
+        return fields["kind"], fields["tool_call_id"], fields["session_id"]
+    except Exception:
+        return None
 
 
 def read_externalized_payload_metadata_prefix(
@@ -1563,6 +1613,7 @@ def maybe_externalize_tool_output(
     tool_name: str = "",
     write: bool = True,
     create_storage: bool = True,
+    structured: bool | None = None,
 ) -> Dict[str, Any] | None:
     return maybe_externalize_payload(
         content,
@@ -1575,6 +1626,7 @@ def maybe_externalize_tool_output(
         force=force,
         tool_name=tool_name,
         write=write,
+        structured=structured,
         **({} if create_storage else {"create_storage": False}),
     )
 
@@ -1593,9 +1645,12 @@ def maybe_externalize_payload(
     tool_name: str = "",
     write: bool = True,
     create_storage: bool = True,
+    structured: bool | None = None,
 ) -> Dict[str, Any] | None:
     """Externalize one normalized payload if configured (``write=False``: the placeholder it would get, no file;
     ``create_storage=False``, #787 background preparation only: no storage directory is created either).
+    ``structured`` records whether the original content was a list or dict. An unknown
+    form leaves the note alone, and a known text removes it when reusing a file.
 
     Returns a dict with a compact placeholder and the durable JSON payload path,
     or ``None`` when disabled, below threshold and not forced, or storage is
@@ -1631,13 +1686,17 @@ def maybe_externalize_payload(
     )
     if existing is not None:
         existing_path = storage_dir / existing["ref"]
-        existing_payload = None
-        if metadata:
+        forget_form = structured is False and existing.get("structured") is True
+        if write and (metadata or forget_form):
             try:
                 existing_payload = json.loads(existing_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 existing_payload = None
-            if existing_payload is not None and _merge_persisted_output_marker_metadata(existing_payload, metadata):
+            if existing_payload is not None:
+                updated = bool(metadata and _merge_persisted_output_marker_metadata(existing_payload, metadata))
+                if forget_form:
+                    updated = existing_payload.pop("structured", None) is not None or updated
+            if existing_payload is not None and updated:
                 try:
                     _replace_externalized_payload(existing_path, existing_payload)
                     existing = _externalized_summary(existing_path, existing_payload)
@@ -1678,6 +1737,8 @@ def maybe_externalize_payload(
     }
     if tool_name and kind == "tool_result":
         payload["tool_name"] = str(tool_name)
+    if structured is True:
+        payload["structured"] = True
     if metadata:
         payload.update(_safe_persisted_output_metadata(metadata))
         _merge_persisted_output_marker_metadata(payload, metadata)

@@ -25,12 +25,13 @@ def run(state_db, lcm_db, session=None):
     markers = audit.plugin_tree.carrier_markers(audit.REPO)
     def strip(text, sid):
         return audit.carrier_remainder(text, markers[0], nodes, lambda s: group(s) == group(sid))
-    expected, _, _ = audit.host_expected(host, group, markers, strip, set(sessions))
+    expected, *_ = audit.host_expected(host, group, markers, strip, set(sessions))
     resolved, _, _ = audit.externalized.resolve([r[:6] for r in stored], Path(state_db).resolve().parent)
     extra = {r[0]: r for r in stored}
     rows = [(*r, extra[r[0]][6]) for r in resolved]
     retained = set(audit.undo_retained_rows(rows, host, strip))
-    recovery, _ = audit.empty_recovery_rows(stored, host, group, strip)
+    recovery, _ambiguous, unwitnessed = audit.empty_recovery_rows(stored, host, group, strip)
+    recovery = recovery | unwitnessed  # as the audit does: both stay out of parity (it hand-checks the unwitnessed)
     rows = [r for r in rows if r[0] not in retained | recovery]
     todo = {i for ids in audit.todo_expected(host, rows, group, HEADER).values() for i in ids}
     matched, by_lineage = set(todo), defaultdict(list)

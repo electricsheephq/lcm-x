@@ -17,6 +17,7 @@ from tests.behaviour.ingest_trace_harness import (
     engine_attributes, engine_module, first_difference, observe,
     install_clock, reopen, search_observation, snapshot,
 )
+from tests.behaviour.reconcile_trace_harness import ATTEMPT_ATTRIBUTES
 from tests.harness import engine_context, pin_char_counter
 
 
@@ -32,6 +33,7 @@ def test_ingest_golden(case: Any, tmp_path: Path) -> None:
     # P1b-1 regeneration moves BEGIN before classification, collapses evidence
     # commits into one, and moves cache observations after COMMIT. Fail-open
     # faults roll back their savepoint; escaping faults roll back the ingest.
+    # #1674 adds the pre-write UID lookups and skips the known, re-stamped occurrence.
     expected: dict[str, list[str]] = json.loads(GOLDEN.read_text())
     payloads: list[str] = []
     actual = observe(case, tmp_path, payloads=payloads)
@@ -55,7 +57,8 @@ def test_ingest_golden(case: Any, tmp_path: Path) -> None:
 def test_observer_completeness(tmp_path: Path) -> None:
     discovered, methods = engine_attributes(Path(engine_module.__file__).parent)
     assert "_ingest_messages" in methods
-    assert discovered <= OBSERVED_ATTRIBUTES, f"Unobserved engine state: {sorted(discovered - OBSERVED_ATTRIBUTES)}"
+    unobserved = discovered - OBSERVED_ATTRIBUTES - ATTEMPT_ATTRIBUTES
+    assert not unobserved, f"Unobserved engine state: {sorted(unobserved)}"
     assert "_ingest_cursor" in discovered
     assert REFUSED_INPUT in discovered
     assert "_identity_anchor_commit" in methods
@@ -193,7 +196,9 @@ def test_uid_scenarios_bind_durable_rows(name: str, tmp_path: Path) -> None:
     assert len(bindings) == (1 if name == "uid-bindings-new" else 4)
     assert all(row[3] == "canonical" for row in bindings)
     assert state["_host_uid_counters"]["unbound.agree_new"] == len(bindings)
-    assert not any(key.startswith("skipped.") for key in state["_host_uid_counters"])
+    skipped = {key: count for key, count in state["_host_uid_counters"].items() if key.startswith("skipped.")}
+    # #1674 leaves the four canonical bindings intact and suppresses one write after capture.
+    assert skipped == ({"skipped.not_stored": 1} if name == "uid-bindings-new-occurrence" else {})
 
 
 @pytest.mark.parametrize("damage", ["truncate", "delete"])

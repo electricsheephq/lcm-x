@@ -190,6 +190,7 @@ def run(first: int, last: int, out: Path) -> None:
     resume_request_checked = False
     turn = first
     issued = False
+    pending_tool_ids: set[str] = set()
     failures: list[str] = []
     timings: list[dict[str, Any]] = []
     compactions: list[dict[str, Any]] = []
@@ -204,10 +205,16 @@ def run(first: int, last: int, out: Path) -> None:
             calls = [{"id": f"read_{turn}_{k}", "name": "read_file",
                       "arguments": json.dumps({"path": f"~/long-session/record-{turn}-{k}.txt"})}
                      for k in range(2 if turn % 20 == 0 else 1)]
+            pending_tool_ids.update(c["id"] for c in calls)
             ledger.append({"role": "assistant", "content": "", "tool_calls": [
                 {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
                 for c in calls]})
             return {"tool_calls": calls}
+        # Record this turn's results from the next model request, across host dispatch versions.
+        for message in messages:
+            if message["role"] == "tool" and (call_id := message.get("tool_call_id")) in pending_tool_ids:
+                pending_tool_ids.remove(call_id)
+                ledger.append({"role": "tool", "content": message["content"], "tool_call_id": call_id})
         text = f"Acknowledged inventory turn {turn:03d}."
         ledger.append({"role": "assistant", "content": text})
         return {"content": text}
@@ -281,15 +288,6 @@ def run(first: int, last: int, out: Path) -> None:
         (out / "restored-history.json").write_text(json.dumps(history, indent=2))
         assert_restored_history(history, terminal["history"])
         assert_ordered_tail(history, terminal["tail"])
-    model_tools: Any = importlib.import_module("model_tools")
-    dispatch = model_tools.handle_function_call
-
-    def traced_dispatch(*args: Any, **kwargs: Any) -> Any:
-        result = dispatch(*args, **kwargs)
-        ledger.append({"role": "tool", "content": result, "tool_call_id": kwargs["tool_call_id"]})
-        return result
-
-    model_tools.handle_function_call = traced_dispatch
     agent = importlib.import_module("run_agent").AIAgent(
         api_key="synthetic-key", base_url=provider.base_url, model="rel/main", provider="custom",
         quiet_mode=True, session_db=state, session_id="long-session", skip_context_files=True,
@@ -338,6 +336,7 @@ def run(first: int, last: int, out: Path) -> None:
                                             task_id="long-session", persist_user_message=user_text(turn))
             timings.append({"turn": turn, "seconds": time.perf_counter() - started})
             assert not result.get("error"), f"I1 host turn {turn}: {result.get('error')}"
+            assert not pending_tool_ids, f"Turn {turn}: no tool result recorded for {sorted(pending_tool_ids)}"
             history = result["messages"]
             assert not failures, failures[0] if failures else ""
             if turn == first and first > 1:

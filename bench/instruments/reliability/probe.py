@@ -9,7 +9,9 @@ cited as ``file:line`` in the current host tree (``citations`` in phase-<X>.json
 Last stdout line: ``{"exit": done|crash|clean_exit|tip_switch|unsupported, "next_turn": N, ...}``.
 """
 import argparse
+import contextlib
 import hashlib
+import importlib
 import inspect
 import io
 import ipaddress
@@ -52,9 +54,21 @@ ANCHORS = {  # shape -> (host file, text on the cited line)
     "gateway_key_rotation": ("agent/conversation_compression.py", 'conversation_id=getattr(agent, "_gateway_session_key", None)'),
     "engine_tool_dispatch": ("agent/tool_executor.py", "agent.context_compressor.handle_tool_call(function_name"),
 }
+# Each fallback is a host file and the text to cite there.
+MOVED = {
+    "acp_restore": ("acp_adapter/session.py", "ConversationRequest(repair_alternation=True)"),
+    "gateway_user_text": ("gateway/run_turn_prepare.py", "def _hmwa_apply_message_timestamp"),
+    "gateway_run": ("gateway/run_turn_runner.py", "result = agent.run_conversation(api_message"),
+    "user_merge": ("session_rules/turns.py", "def _merge_consecutive_users"),
+    "orphan_drop": ("session_rules/turns.py", "def _drop_stray_tool_results"),
+    "commit_telemetry": ("agent/conversation_compression_telemetry.py", "context compression attempt telemetry: %s"),
+    "tool_dispatch": ("tools/calls.py", "def handle_function_call("),
+    "webhook_session": ("gateway/platforms/webhook.py", 'return f"webhook:v2:{token}"'),
+    "webhook_close": ("gateway/platforms/webhook.py", "async def _end_webhook_session"),
+}
 # Host modules whose executed file must lie in the verified host tree (import provenance).
 HOST_PREFIXES = ("run_agent", "hermes_state", "hermes_cli", "hermes_constants", "agent", "model_tools", "tools",
-                 "acp_adapter", "gateway", "cron")
+                 "acp_adapter", "gateway", "cron", "session_rules", "persistence", "persistence_assembly")
 FAULT_CITES = {  # the host code path each fault or scenario relies on; uncitable -> the cell is UNSUPPORTED
     "crash_after_compaction_before_reply": ["user_merge"],
     "crash_mid_tool_call": ["user_merge"],
@@ -289,13 +303,46 @@ def check_result(name, args, result):
     return True, "", len(text)
 
 
-def cite(key):
-    rel, needle = ANCHORS[key]
+def cite(key, src="", anchors=ANCHORS):
+    for rel, needle in filter(None, (anchors[key], MOVED.get(key))):
+        try:
+            lines = (Path(src) / rel).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        if found := next((f"{rel}:{i}" for i, line in enumerate(lines, 1) if needle in line), None):
+            return found
+    return None
+
+
+def citation_module(location):
+    return location.partition(":")[0].removesuffix(".py").replace("/", ".")
+
+
+def repair_helpers(citations):
+    location = citations["user_merge"] or citations["orphan_drop"] or ANCHORS["user_merge"][0]
+    return importlib.import_module(citation_module(location))
+
+
+def host_transcript(home):
+    """Read live replay and the compression tip through the host's storage interface."""
     try:
-        lines = Path(rel).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    return next((f"{rel}:{i}" for i, line in enumerate(lines, 1) if needle in line), None)
+        from persistence_assembly import open_persistence, profile_scope
+    except ModuleNotFoundError as exc:
+        if exc.name != "persistence_assembly":
+            raise
+        from hermes_state import SessionDB
+        db = SessionDB(db_path=home / "state.db")
+        return (lambda sid: db.get_messages_as_conversation(sid, repair_alternation=True),
+                lambda sid: db.get_compression_tip(sid) or sid)
+
+    from persistence.conversation.messages import ConversationRequest
+    store = open_persistence(profile_scope(home=home))
+
+    def history(sid):
+        return [message.as_openai_message() for message in
+                store.messages.read_conversation(sid, ConversationRequest(repair_alternation=True))]
+
+    return history, lambda sid: store.lineage.tip(sid) or sid
 
 
 def refusal(cell_dir):
@@ -358,7 +405,7 @@ def child_reply(t: int) -> str:
 def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
     """Read-only, fail-open audit of the host's own resolution and commit seams (R1)."""
     state = {"supported": False, "notes": [], "duplicates": []}
-    pinned, emitted, local = {}, set(), threading.local()
+    pinned, emitted, local, seen_db = {}, set(), threading.local(), {}
     enabled = os.environ.get("LCM_RELIABILITY_P8") != "off"
 
     def safe(fn, *args):
@@ -391,12 +438,19 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
 
     def end_sweep():
         if state["supported"]:
-            with sqlite3.connect(f"file:{Path(os.environ['HERMES_HOME']) / 'state.db'}?mode=ro", uri=True) as conn:
+            # The database host_db last read for the agent, so both sweeps audit the one the agent writes.
+            path = seen_db["path"] if "path" in seen_db else Path(os.environ["HERMES_HOME"]) / "state.db"
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
                 state["duplicates"] = sweep(conn)
         return state
 
     try:
-        import agent.transcript_repair as repair
+        # Hermes 1.0.x moved the resolvers to the store package, whose batch write looks the resolver up there
+        # at call time (_store/messages.py _append_messages_in_transaction); older hosts keep them in agent.
+        try:
+            import persistence.sqlite.conversation._store.transcript_repair as repair
+        except ImportError:
+            import agent.transcript_repair as repair
         import agent.session_persistence as persistence
         import agent.conversation_compression as compression
         resolve, write, commit = repair.resolve_and_repair_transcript_batch, persistence._db_flush_write, compression._commit_compaction
@@ -414,6 +468,31 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
             emitted.update(tuple(k) for k in history)
         except (OSError, ValueError, TypeError, AttributeError):
             state["notes"].append("phase_history_unreadable")
+
+    @contextlib.contextmanager
+    def host_db(agent):
+        """The host's connection under its lock; a Hermes 1.0.x SessionDB has none (it forwards to a store
+        handle), so there a read-only connection to the same state.db, which sees committed rows only. Its path is the
+        handle's own profile (persistence_assembly._state_db: <scope.profile_dir>/state.db), else HERMES_HOME's; with
+        neither this raises and the audit records it as incomplete."""
+        sdb = agent._session_db
+        if hasattr(sdb, "_conn"):
+            with sdb._lock:
+                yield sdb._conn
+            return
+        scope = getattr(getattr(sdb, "_store", None), "scope", None)
+        home = Path(scope.profile_dir) if scope is not None else Path(os.environ["HERMES_HOME"])
+        seen_db["path"] = home / "state.db"
+        conn = sqlite3.connect(f"file:{seen_db['path']}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def flush_sweep(agent):
+        with host_db(agent) as conn:
+            safe(log, {"event": "sweep", "duplicates": safe(sweep, conn) or []})
 
     def before(conn, sid, rows):
         records = []
@@ -461,6 +540,10 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
         log({"event": "sweep", "duplicates": sweep(conn)})
 
     def resolved(conn, session_id, messages, *args, **kwargs):
+        pairs = getattr(local, "pairs", None)
+        if pairs is not None and not any(id(m) in pairs for m in messages) and len(messages) == len(local.live):
+            # Hermes 1.0.x resolves copies of the batch rows (the store's message dicts), in batch order.
+            local.pairs = {**pairs, **dict(zip(map(id, messages), local.live))}
         records = safe(before, conn, session_id, messages) if enabled else None
         result = resolve(conn, session_id, messages, *args, **kwargs)
         if records is not None:
@@ -468,20 +551,19 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
         return result
 
     def flushed(agent, batch_rows, batch_msgs, messages):
-        local.pairs, local.records = dict(zip(map(id, batch_rows), batch_msgs)), []
+        local.pairs, local.records, local.live = dict(zip(map(id, batch_rows), batch_msgs)), [], list(batch_msgs)
         try:
             result = write(agent, batch_rows, batch_msgs, messages)
             if enabled:
                 for msg, rec in local.records:
                     rec["row_id"] = msg.get("_row_id")
                     safe(log, rec)
-                with agent._session_db._lock:
-                    safe(log, {"event": "sweep", "duplicates": safe(sweep, agent._session_db._conn) or []})
+                safe(flush_sweep, agent)
             if checkpoint:
                 safe(checkpoint)
             return result
         finally:
-            del local.pairs, local.records
+            del local.pairs, local.records, local.live
 
     def committed(agent, *args, **kwargs):
         result = commit(agent, *args, **kwargs)
@@ -493,8 +575,8 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
 
     def check_commit(agent, messages):
         injection = None
-        with agent._session_db._lock:
-            conn, sid = agent._session_db._conn, agent.session_id
+        with host_db(agent) as conn:
+            sid = agent.session_id
             for msg in messages:
                 row = conn.execute("SELECT * FROM messages WHERE session_id=? AND id=?", (sid, msg.get("_row_id"))).fetchone()
                 if id(msg) in pinned:
@@ -609,7 +691,7 @@ def main():
     needed += ["acp_compress"] if cell.get("final_compaction_check", True) else []
     needed += ["cron_agent", "cron_close"] if cell.get("cron_every") else []
     needed += ["tool_dispatch", "engine_tool_dispatch"] if cell.get("tool_plan") else []
-    cited_modules += sorted({ANCHORS[k][0][:-3].replace("/", ".") for k in needed})
+    cited_modules += sorted({citation_module(out["citations"][k] or ANCHORS[k][0]) for k in needed})
     if "crash_after_host_reply_before_store" in faults:
         finish("unsupported", reason="acp-process only: the held-reply crash needs a real host process")
         return
@@ -666,8 +748,7 @@ def main():
     cur = {"turn": 0, "prefix": "T", "step": 0, "native": 0, "sess": "S0", "ended": None, "final": False, "commits0": 0,
            "issued": set(), "seen": set()}
 
-    # A real gateway builds its agent with the chat's stable session key (gateway/run_turn_runner.py
-    # ``gateway_session_key=ctx.session_key``); the host forwards it to the engine as conversation_id.
+    # The gateway builds its agent with the chat's stable session key, which becomes the engine's conversation_id.
     gw_key = f"rel:{re.sub(r'[^A-Za-z0-9_.-]+', '__', cell['id'])}:chat1" if cell["transport"] == "gateway" else None
     if gw_key and "gateway_session_key" not in inspect.signature(AIAgent.__init__).parameters:
         finish("unsupported", reason="AIAgent takes no gateway_session_key at this host sha")
@@ -690,10 +771,10 @@ def main():
         out["context_length"] = {"host_resolved": before, "set_via_update_model": window}
         return ag
 
-    sdb_read = SessionDB(db_path=home / "state.db")
+    read_history, compression_tip = host_transcript(home)
     sid = "S0"
     if phase != "A" and cell["transport"] == "gateway":  # a restarted gateway binds the durable tip
-        sid = sdb_read.get_compression_tip("S0") or "S0"
+        sid = compression_tip("S0")
     agent = build(sid, "acp", gw_key)
     out["platform"] = "acp"
     engine = agent.context_compressor
@@ -812,12 +893,13 @@ def main():
             finish("crash", next_turn=cur["turn"] + 1, turn=cur["turn"])
         return dispatched(lambda: orig_tool(self, name, args, **kwargs), name, args, None, out["citations"]["engine_tool_dispatch"])
     etype.handle_tool_call = traced_tool
-    orig_hfc = model_tools.handle_function_call
+    call_module = sys.modules[model_tools.handle_function_call.__module__]  # where the agent looks it up
+    orig_hfc = call_module.handle_function_call
 
     def traced_hfc(*a, **kw):
         name, args = (a[0] if a else kw.get("function_name")), (a[1] if len(a) > 1 else kw.get("function_args"))
         return dispatched(lambda: orig_hfc(*a, **kw), name, args, kw.get("tool_call_id"), out["citations"]["tool_dispatch"])
-    model_tools.handle_function_call = traced_hfc
+    call_module.handle_function_call = traced_hfc
 
     def traced_start(self, session_id, *args, **kwargs):
         rotation = kwargs.get("boundary_reason") == "compression"
@@ -847,7 +929,7 @@ def main():
             cur["native"] += 1
             return orig_native(self, *args, **kwargs)
         native_cls.compress = counted_native
-    import agent.agent_runtime_helpers as helpers
+    helpers = repair_helpers(out["citations"])
     out["merge_occurrence_hook"] = trace_user_merges(
         helpers, event, lambda: {"turn": cur["turn"], "session_prefix": cur["prefix"], "session": cur.get("session")})
     try:  # the host's dangling-tail notices (tool_seen host_wire_notice); absent at a host sha: nothing is licensed
@@ -932,8 +1014,9 @@ def main():
                 if cid in cur["issued"] and cid not in cur["seen"]:
                     cur["seen"].add(cid)
                     body = m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content"))
+                    evidence = {"projection": body} if "[LCM survival fit: this " in body else {}
                     event(turn=t, event="tool_seen", id=cid, sha=hashlib.sha256(body.encode()).hexdigest(), chars=len(body),
-                          **({"host_wire_notice": True} if body in wire_notices else {}))  # tool_calls.bind
+                          **evidence, **({"host_wire_notice": True} if body in wire_notices else {}))  # tool_calls.bind
             if set(cell.get("bars", [])) & {"C1", "F4"}:
                 # Opt-in R1 continuity: only synthetic tags and a literal-presence boolean escape.
                 current = user_text(cell, prefix, t).strip()
@@ -1042,7 +1125,7 @@ def main():
 
     history = []
     if phase != "A":  # ACP _restore reads the stable ACP id; a gateway reads the durable tip (load_transcript)
-        history = sdb_read.get_messages_as_conversation(sid, repair_alternation=True)
+        history = read_history(sid)
     cancel = faults.get("cancel_then_retry")
     backlog_log = out.setdefault("final_backlog", [])
 
@@ -1059,10 +1142,10 @@ def main():
             fire("clean_exit_before_turn", t)
             finish("clean_exit", next_turn=t)
         if cell["transport"] == "gateway" and not (phase == "A" and t == first):  # load_transcript, every turn
-            tip = sdb_read.get_compression_tip(agent.session_id) or agent.session_id
+            tip = compression_tip(agent.session_id)
             if tip != agent.session_id:  # a real gateway serves the next message from the tip
                 finish("tip_switch", next_turn=t, tip=tip)
-            history = sdb_read.get_messages_as_conversation(tip, repair_alternation=True)
+            history = read_history(tip)
         if cancel and t == cancel["turn"] and "cancel_then_retry" not in fired:
             result = run_turn(agent, "T", t, history, kind="cancel")
             history = result["messages"] if isinstance(result.get("messages"), list) else history

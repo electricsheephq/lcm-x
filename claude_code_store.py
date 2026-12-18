@@ -39,8 +39,8 @@ from .claude_code_capture import (
     session_dir,
 )
 from .dag import SummaryDAG
-from .db_bootstrap import mark_migration_step_complete
-from .config import embedding_provider_id
+from .db_bootstrap import held_checkpoint, mark_migration_step_complete
+from .config import embedding_provider_id, resolve_hermes_home
 from .embedding_maintenance import run_incremental_embedding_pass
 from .embedding_provider import FastembedProvider
 from .externalize import extract_externalized_refs, load_externalized_payload
@@ -156,7 +156,7 @@ def admit(home: Path, *, host: str = SOURCE, hermes_home: Optional[Path] = None)
     database (never adopted), a copied or moved store, and a store whose stamp does not match
     its owner file. Nothing here opens a store for writing before the stamp is checked read-only."""
     home = home.resolve()
-    hermes = (hermes_home or Path.home() / ".hermes").expanduser().resolve()
+    hermes = resolve_hermes_home(hermes_home).resolve()
     if home == hermes or home.is_relative_to(hermes) or any((home / name).exists() for name in HERMES_MARKERS):
         raise AdmissionError("hermes_home")
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -258,7 +258,7 @@ def to_rollback_journal(conn: Optional[sqlite3.Connection], attempts: int = 5) -
         if attempt:
             time.sleep(0.1)
         try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            held_checkpoint(conn, mode="TRUNCATE")
             if str(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]).lower() == "delete":
                 return True
         except sqlite3.OperationalError:

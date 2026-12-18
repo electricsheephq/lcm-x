@@ -61,18 +61,14 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite   # or voyage-4 / voyage-4-large
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # registers /lcm for the commands below
+export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 ```
 
-Then verify in Hermes:
-
-```text
-# The experimental cloud embedding filter defaults to off.
-/lcm embed warmup                   # probes API; registers model, dimensions, privacy revision
-/lcm embed backfill                 # dry run: shows counts + estimated tokens, writes nothing
-/lcm embed backfill --apply         # embeds your history in bounded batches
-/lcm status                        # checks the active provider and coverage
-```
+On the next session bind, the background worker registers the configured setup
+and catches up on eligible summaries and message chunks using your key. Check
+progress with `/lcm status` or `/lcm doctor`.
+If chunk registration fails, summary embedding continues with a matching active
+profile, and a failed summary batch pauses it until the next registration attempt.
 
 Known cloud providers receive unfiltered embedding documents, queries, and
 rerank inputs by default under the `privacy:off` vector revision. Set
@@ -149,7 +145,7 @@ companion failure preserves successful core installation and full-text recall;
 for a non-Git archive, replace the retry's SHA placeholder with the core's published
 full commit SHA. Context-engine selection remains manual.
 A profile-shaped `HERMES_HOME=<root>/profiles/<name>` selects that profile; a conflicting `HERMES_PROFILE` is refused before links.
-The installer never links the companion or runs pip. Both qualified host
+The installer never links the companion or runs pip. The qualified host
 pins require a repository subdirectory identifier rather than a local directory;
 `--ref` pins it to the installer's checkout commit. Native-route core users run
 the same companion command with their core's full source SHA. For a catalog payload,
@@ -166,10 +162,13 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-The reference Hermes 0.21.5 pin uses its legacy dependency installer, without a
-separate dependency-consent question on enable. Its first session may need a
-restart before fastembed becomes available. Restart Hermes after enable on either
-host, then run `/lcm doctor` to check provider health. Use the root and profile
+The qualified host pins, Hermes v1.0.3, Hermes v1.0.5 and the pinned upstream
+main, all have the shared plugin manager, so the questions and the printed
+command above apply to each. An older Hermes with the legacy dependency installer (for LCM-X v0.32.x,
+the last release line that supports it) asks no separate dependency-consent
+question on enable, and its first session may need a restart before fastembed
+becomes available. Restart Hermes after enable, then run `/lcm doctor` to check
+provider health. Use the root and profile
 printed by the installer (`default` for the root profile); a profile-shaped home
 is normalized to its root and profile. Doctor names the same enable command when
 the companion is disabled. No model download is part of companion installation;
@@ -293,8 +292,9 @@ export LCM_EMBEDDING_PROVIDER=openai-compatible
 export LCM_EMBEDDING_MODEL=BAAI/bge-m3     # any model id your endpoint serves
 export LCM_EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
 export LCM_EMBEDDING_API_KEY=sk-...        # falls back to SILICONFLOW_API_KEY
-/lcm embed warmup && /lcm embed backfill --apply
 ```
+
+Restart Hermes to register the setup and index eligible history in the background.
 
 `LCM_EMBEDDING_BASE_URL` is the API root (a trailing slash is stripped) and
 `/embeddings` is appended. The request body is the standard OpenAI shape —
@@ -339,37 +339,55 @@ therefore reports bounded coverage rather than claiming universal pre-bound sour
 
 ## New content is embedded automatically
 
-With embeddings enabled (the default) and a registered profile (automatic local
-preparation, or explicit `/lcm embed warmup` for other providers), LCM-X
+With embeddings enabled and a registered profile (automatic for FastEmbed and
+configured cloud providers, or explicit `/lcm embed warmup` for other providers), LCM-X
 embeds new content in the background: after each leaf summary is published (condensed summaries
 are not embedding targets, as with `/lcm embed backfill`), and
 once when a session binds. Each pass handles at most one backfill batch per corpus, runs off the
 turn path, and uses the same lease, privacy policy, operation budget and provider timeout as
 `/lcm embed backfill`. If a manual backfill or another process holds the lease, the pass skips;
 the next pass picks up whatever is still unembedded. A manual backfill started while a pass runs
-is refused until the pass ends, as with two manual runs. There is no new setting.
+is refused until the pass ends, as with two manual runs.
 
 - **Summaries** are embedded with any provider. With a cloud provider this means new summaries
   are sent to it automatically, one bounded batch per pass, without a manual backfill.
-- **Message chunks** are embedded automatically only with fastembed, or with Ollama whose
-  `LCM_OLLAMA_BASE_URL` host is loopback (`localhost`, `127.0.0.0/8`, `::1`). Each pass takes new
-  messages first, then older history newest first, one bounded batch at a time, so its cost follows
-  new messages, not the store, and an existing store's recent messages are covered before its old
-  history; `/lcm embed backfill` embeds the whole backlog in one go. On a cloud provider or a
-  remote Ollama the chunk corpus stays operator-initiated: `--confirm-raw-text` authorizes one invocation and is never
-  stored, so run `/lcm embed backfill --corpus chunks --apply --confirm-raw-text` yourself when you
-  want chunk recall.
+- **Message chunks** are embedded automatically with FastEmbed, loopback Ollama
+  (`localhost`, `127.0.0.0/8`, `::1`), and configured cloud providers. Set
+  `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to keep manual cloud registration and
+  chunk indexing, with one summary pass per trigger after warmup. Remote Ollama chunk embedding
+  stays operator-initiated. Manual cloud chunk backfill requires `--confirm-raw-text`
+  for each invocation.
+- **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
+  embedding worker. Passes prioritize new messages before scanning older history. Catch-up
+  stops after a whole-run error or repeated lack of progress. If a pass sends a request,
+  writes no vectors, and ends without HTTP 429, automatic summary and chunk
+  maintenance for that database pauses for 600 seconds in the current process
+  while cloud catch-up is active.
+  After an authentication error (HTTP 401 or 403) that starts a hold, the next trigger
+  after the hold can retry pending work.
+  A corpus that sends a request and writes no vectors while the other corpus makes progress pauses alone
+  for 600 seconds, unless the pass ended in a whole-run error (an authentication error, for example), was
+  refused or found the lease held, or lost its lease or its embedding identity: catch-up then stops and
+  no per-corpus pause starts. Rate
+  limits use the provider's `Retry-After` (60 seconds by default, capped at 3,600) to schedule a delayed
+  retry. If the delayed pass also ends in HTTP 429 without progress, both corpora
+  are held for the latest retry delay.
 - If the provider is unavailable (for example fastembed is not installed), the pass is skipped and
   counted; the first skip in a process logs a `WARNING`, later ones log at `DEBUG`.
 
 `/lcm status` shows `embedding_backlog_summaries`, `embedding_backlog_chunks` (what the automatic passes
 still have ahead of them, counted over at most 2,000 messages and shown as `N+` beyond that; a chunk the
 passes skipped inside the embedded range is not counted, and a dry run of
-`/lcm embed backfill --corpus chunks` gives the exact total; with any rows left
-`uncertain` by a failure after dispatch, which only `--retry-uncertain` resends), the time and outcome
+`/lcm embed backfill --corpus chunks` gives the exact total), the time and outcome
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
 count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
-an existing history in one go instead of waiting for bounded background catch-up.
+an existing history in one go. When the regular backlog drains or stops making progress,
+active cloud catch-up retries uncertain rows in successive bounded passes while each
+retry pass writes vectors. A retry pass that writes none delays automatic uncertain retries
+for 3,600 seconds in the same process. A row definitively rejected with HTTP 400 waits
+3,600 seconds before the same process can send it again. When cloud catch-up is inactive
+or the provider is remote Ollama, uncertain rows are resent only by `--retry-uncertain`,
+and only a manual chunk backfill clears the append marker.
 
 ## Performance & footprint
 
@@ -397,7 +415,11 @@ an existing history in one go instead of waiting for bounded background catch-up
 
 ## Switching or removing providers
 
-A prefix change (including removal) registers a new identity: restart Hermes, then run `/lcm embed warmup` and `/lcm embed backfill --apply` (add corpus/consent options for chunks). Provider caches keep their existing provider/model keys.
+A prefix change (including removal) uses a new identity. For a configured cloud
+provider with automatic catch-up enabled, restart Hermes to register it and catch
+up. For Ollama or with cloud catch-up off, restart Hermes, then run `/lcm embed
+warmup` and `/lcm embed backfill --apply` with corpus and consent options as needed.
+Provider caches keep their existing provider/model keys.
 
 Prefixed profiles use distinct `summary+prefix` / `chunk+prefix` tasks as well as the
 revision digest. v0.28.1 cannot select these profiles or write into them on rollback;
@@ -412,17 +434,19 @@ unprefixed vectors. Backfill rebuilds the selected corpus from the unchanged sou
 rows. For chunks, also run `/lcm embed backfill --apply --corpus chunks --confirm-raw-text`
 with your existing chunk policy. No raw messages or summary DAG nodes are migrated.
 
-Change provider/model → run `/lcm embed warmup` (registers the new profile as the current identity)
-→ `/lcm embed backfill --apply` (embeds under the new identity; the previous model's vectors are
-kept separate and never mixed). Every vector is published under the exact identity that produced it
+For a configured cloud provider, restart Hermes after changing the provider or
+model. The worker registers the new identity and catches up automatically. If only
+`LCM_EMBEDDING_STORE_DIM` changes, run `/lcm embed warmup` to register the new width.
+With automatic catch-up off, run `/lcm embed warmup` and `/lcm embed backfill --apply`
+to switch profiles and index history. Every vector is published under the exact identity that produced it
 — the identity is captured at provider-resolution time and carried through the write, so switching
 the active provider A→B mid-backfill can never rebind an A-vector onto B. If A becomes inactive
 after its request was accepted but before publication, the exact A request is atomically moved to
 `uncertain`, the still-owned backfill lease is released, and the run stops before another dispatch.
 Because each identity
 `(provider, model, revision, dim, dtype, byteorder, task)` owns its own vectors, switching **back**
-to a previously-registered provider reactivates it with its existing vectors — no re-backfill
-needed. The stored representation is currently restricted to `float32` / `little` / `summary`;
+to a previously registered identity reuses its existing vectors and embeds only
+eligible rows added or missed since the previous run. The stored representation is currently restricted to `float32` / `little` / `summary`;
 unsupported identity variants are rejected rather than normalized onto another profile.
 
 Backfill records each actual remote dispatch durably. Every accepted sub-batch is published
@@ -453,6 +477,10 @@ FTS-only instantly.
   head and error chunks of tool results; `full` embeds every role.
 - `both` — runs the summary backfill, then the chunk backfill, in one command.
 
+For Voyage contextualized chunk embeddings, each document (one list of chunks) has a limit
+of 32,000 tokens. A long message is sent as several documents in chunk order. Each request
+can contain up to 1,000 documents, 120,000 total tokens, and 16,000 total chunks.
+
 The distinction matters for privacy. The summary corpus starts from model-generated summaries; the
 chunk corpus starts from raw message bytes, including tool-result output and error/traceback content.
 Known cloud providers receive unfiltered chunk text by default under the
@@ -477,3 +505,29 @@ send anything and never require the flag.
 > applies only to outbound provider input, uses pattern-only placeholders, and binds its policy to the
 > vector identity. Prefer a local provider for the chunk corpus when broader source content should not
 > leave the machine even after configured detector matches are removed.
+
+### Request fill for manual chunk backfill
+
+`LCM_EMBEDDING_REQUEST_FILL` defaults to `0` (off). For manual chunk backfill
+with `--apply`, a value such as `0.5` groups whole messages into batches that
+target half of Voyage's request token and input limits. This applies to both
+Voyage embedding endpoints. Other providers ignore the setting. The run can
+exceed `--limit` by the remaining chunks of the last selected message.
+A dry run selects whole messages the same way. The two differ when an
+interrupted run left rows claimed: `--apply` recovers those first, and a dry
+run leaves them out. With fill on, the `--apply` report adds `outer_batches`,
+the number of outer batches the run built, including default-sized ones after
+a fallback and, when a run stops early (its time budget, a shutdown or a lost
+lease), one batch that was built and not sent; `estimated_batches` keeps the
+default request estimate. A run with
+`--retry-uncertain` does not use fill: it sends default batches, and its report
+has no `outer_batches`.
+If Voyage rate-limits a filled request, the run uses default-sized batches for
+the unpublished documents from the refused batch, followed by the remaining
+selected documents. The report shows `request_fill_backed_off: rate_limit`
+and, for a positive `Retry-After` of at most 86,400 seconds, `retry_after_s`
+rounded up to whole seconds. The next run starts with fill enabled again.
+The same fallback follows an HTTP 400 on a filled request containing multiple documents when the endpoint does not split and retry it.
+The setting is meant to raise request size, so a fill value that produces
+requests smaller than the default batch size makes fallback batches larger
+than the refused request.

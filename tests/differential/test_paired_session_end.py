@@ -465,6 +465,46 @@ def test_schema_delta_allows_only_the_exact_tool_call_index(change, accepted):
             judge(main, candidate, 'seed')
 
 
+@pytest.mark.parametrize('change, error', (
+    ('exact', None), ('extra-column', 'schema changed'), ('extra-index', 'schema changed'),
+    ('changed-index', 'schema changed'), ('changed-column', 'schema changed'),
+    ('changed-row', 'tables changed'),
+))
+def test_schema_delta_allows_only_the_exact_event_span_schema(tmp_path, change, error):
+    db = tmp_path / 'lcm.db'
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute('CREATE TABLE summary_nodes(node_id INTEGER PRIMARY KEY, session_id TEXT)')
+        conn.execute("INSERT INTO summary_nodes VALUES (1, 'session')")
+        conn.commit()
+        before_schema, before_tables = session_end_contract.database(db)
+        conn.execute('ALTER TABLE summary_nodes ADD COLUMN event_earliest_at REAL')
+        conn.execute('ALTER TABLE summary_nodes ADD COLUMN event_latest_at REAL')
+        state_type = 'BLOB' if change == 'changed-column' else 'TEXT'
+        conn.execute(f'ALTER TABLE summary_nodes ADD COLUMN event_span_state {state_type}')
+        index_column = 'event_earliest_at' if change == 'changed-index' else 'event_latest_at'
+        conn.execute('CREATE INDEX idx_nodes_session_event_latest '
+                     f'ON summary_nodes(session_id, {index_column})')
+        if change == 'extra-column':
+            conn.execute('ALTER TABLE summary_nodes ADD COLUMN future TEXT')
+        if change == 'extra-index':
+            conn.execute('CREATE INDEX idx_future ON summary_nodes(session_id)')
+        if change == 'changed-row':
+            conn.execute("UPDATE summary_nodes SET session_id='different'")
+        conn.commit()
+        after_schema, after_tables = session_end_contract.database(db)
+    finally:
+        conn.close()
+    main = dict(canonical={}, schema={'lcm.db': before_schema}, tables={'lcm.db': before_tables},
+                payload={}, pending={}, ledger={}, lifecycle={})
+    candidate = dict(main, schema={'lcm.db': after_schema}, tables={'lcm.db': after_tables})
+    if error is None:
+        judge(main, candidate, 'seed')
+    else:
+        with pytest.raises(AssertionError, match=f'seed: {error}'):
+            judge(main, candidate, 'seed')
+
+
 @pytest.mark.parametrize('key', ('canonical', 'tables'))
 @pytest.mark.parametrize('kind, reason', (
     ('exempt-drop', 'lost'), ('exempt-duplicate', 'doubled'),

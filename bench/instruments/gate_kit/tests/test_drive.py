@@ -43,8 +43,12 @@ def test_plan_meets_every_floor_with_margin_and_is_deterministic():
     assert got["host_sources"] == 2
     assert drive.plan(2055, tg) == ops and drive.plan(2056, tg) != ops
     assert drive.targets(turns=100, children=30)["turns"] == 240 and drive.targets(children=30)["delegated_children"] == 30
-    # Pin the complete pre-ageing seed-2055 plan, including operation order and prompt indices.
+    # Pin the complete pre-ageing seed-2055 plan, including operation order and prompt indices. Review round 1 added
+    # each compress op's ordinal ("n", its pastes); without it the plan is the earlier pin, b75268e9...
     assert hashlib.sha256(json.dumps(ops, sort_keys=True).encode()).hexdigest() == (
+        "b8d530d132265e91bebea8ecf43e4eb090ac63bbf85c7d1214fb2f0d9cfea5e6")
+    bare = [{k: v for k, v in o.items() if k != "n"} for o in ops]
+    assert hashlib.sha256(json.dumps(bare, sort_keys=True).encode()).hexdigest() == (
         "b75268e934ff3fb25f72e9d7a950904a2a4b80390c25b8cf4a796e91a516a6a2")
 
 
@@ -157,7 +161,7 @@ class StubTui:
         assert method == "prompt.submit" and params["session_id"] in self.live
         return {"status": "streaming"}
 
-    def wait(self, kinds, sid, _t):
+    def wait(self, kinds, sid, _t, after=0):
         if "message.complete" in kinds:
             return {"type": "message.complete", "session_id": sid, "payload": {"status": "complete", "text": S}}
         return {"type": "session.info", "session_id": sid, "payload": {"running": False}}
@@ -167,6 +171,132 @@ class StubTui:
 
     def close(self):
         return 0
+
+
+def scripted_gateway(stream):
+    """The real Gateway client over a scripted host stream (no process): _read hands out the next message."""
+    gw = object.__new__(drive.Gateway)
+    gw.events, gw.seq, gw.next_id, gw.sent = [], 0, 1, []
+
+    def read(deadline):
+        if stream:
+            return stream.pop(0)
+        time.sleep(max(0.0, deadline - time.monotonic()))  # nothing more from the host: the wait runs out
+        raise drive.AD.DriverError("ACP response timeout")
+    gw._read = read
+    gw._write = lambda msg: gw.sent.append((msg["method"], len(stream)))  # what was still unread
+    return gw
+
+
+def tui_event(kind, sid="rt1", **payload):
+    return {"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": sid, "payload": payload}}
+
+
+def test_the_settle_wait_takes_only_a_session_info_sent_after_the_turn_ended():
+    """X12 smoke, 2026-12-03: right after a warm restart, a resume's settled session.info was read during the next
+    turn and met the settle wait, so the following prompt.submit landed while that turn still ran (queued)."""
+    stream = [
+        tui_event("session.info", running=False, mark="resume"),   # sent before the turn, read during it
+        {"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}},
+        tui_event("session.info", running=True),                   # mid-turn: never kept
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", running=False, mark="settled"),  # the finally path of the turn
+    ]
+    gw = scripted_gateway(stream)
+    assert gw.call("prompt.submit", {"session_id": "rt1", "text": "x"}, 5) == {"status": "streaming"}
+    end = gw.wait(("message.complete", "error"), "rt1", 5)
+    assert end["type"] == "message.complete"
+    settled = gw.wait(("session.info",), "rt1", 5, after=end["_seq"])
+    assert settled["payload"]["mark"] == "settled" and not stream
+    # without the bound the stale one would have been taken: it is still there, older than message.complete
+    assert [e["payload"].get("mark") for e in gw.events] == ["resume"] and gw.events[0]["_seq"] < end["_seq"]
+
+
+class EventsSeen:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, kind, session=None, detail="", **_extra):
+        self.lines.append(f"{kind} {detail}")
+
+
+def scripted_driver(gw, timeout=5.0, settle_after_error=0.2):
+    d = object.__new__(drive.Driver)
+    d.tui, d.timeout, d.settle_after_error, d.workdir = gw, timeout, settle_after_error, Path("/nonexistent")
+    d.prompts, d.slots, d.ev = Counter(), {"T1": {"session": "s1"}}, EventsSeen()
+    d.tui_rt = lambda slot: "rt1"
+    return d
+
+
+@pytest.mark.parametrize(("end", "settled", "returned", "errors", "wait"), [
+    ("complete", True, "complete", [], "none"),
+    ("complete", False, "settle_timeout", ["turn_settle_timeout"], "full"),           # no settled session.info at all
+    ("error", False, "settle_timeout", ["turn_session_error", "turn_settle_timeout"], "short"),  # an error event
+    ("error", True, "session_error", ["turn_session_error"], "none"),
+    ("failed", False, "settle_timeout", ["turn_error", "turn_settle_timeout"], "short"),  # message.complete, status error
+    ("failed", True, "error", ["turn_error"], "none"),
+])
+def test_a_turn_is_written_before_the_settle_wait_and_a_failed_end_waits_only_briefly(end, settled, returned, errors, wait):
+    """The turn timeout (2.5 s here) and the cap after a failed end (0.2 s) are far apart, so the elapsed time shows
+    which bound applied."""
+    ends = {"complete": tui_event("message.complete", status="complete"), "error": tui_event("error", message="x"),
+            "failed": tui_event("message.complete", status="error")}
+    stream = [{"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}}, ends[end]]
+    if settled:
+        stream.append(tui_event("session.info", running=False))
+    d = scripted_driver(scripted_gateway(stream), timeout=2.5, settle_after_error=0.2)
+    start = time.monotonic()
+    assert d.send("T1", 0) == returned
+    elapsed = time.monotonic() - start
+    assert elapsed >= 2.4 if wait == "full" else elapsed < 1.2, (wait, elapsed)
+    stop = {"complete": "complete", "error": "session_error", "failed": "error"}[end]
+    lines = d.ev.lines
+    assert lines[0].startswith("turn ") and lines[0].endswith(f"stop={stop}")
+    assert [line.split()[1] for line in lines[1:]] == errors and all(line.startswith("error ") for line in lines[1:])
+
+
+def test_other_sessions_events_neither_end_nor_settle_a_turn():
+    stream = [
+        {"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}},
+        tui_event("session.info", sid="rt2", running=False),
+        tui_event("message.complete", sid="rt2", status="complete"),
+        tui_event("error", sid="rt2", message="x"),
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", sid="rt2", running=False),
+        tui_event("session.info", running=False, mark="settled"),
+    ]
+    gw = scripted_gateway(stream)
+    d = scripted_driver(gw)
+    assert d.send("T1", 0) == "complete" and not stream
+    assert d.ev.lines == ["turn slot=T1 prompt=0 cat=%s stop=complete" % drive.BANK[0][0]]
+    assert sorted(e["type"] for e in gw.events) == ["error", "message.complete", "session.info", "session.info"]
+    assert {e["session_id"] for e in gw.events} == {"rt2"}
+
+
+def test_a_broken_frame_during_the_settle_wait_is_not_a_settle_timeout():
+    stream = [{"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}}, tui_event("message.complete")]
+    gw = scripted_gateway(stream)
+    gw._read = lambda deadline, _s=stream: _s.pop(0) if _s else (_ for _ in ()).throw(drive.AD.DriverError("invalid frame"))
+    with pytest.raises(drive.AD.DriverError, match="invalid frame"):
+        scripted_driver(gw, timeout=30).send("T1", 0)
+
+
+def test_send_waits_past_a_stale_settled_session_info():
+    stream = [
+        tui_event("session.info", running=False, mark="resume"),
+        {"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}},
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", running=False, mark="settled"),
+        {"jsonrpc": "2.0", "id": 2, "result": {"status": "streaming"}},
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", running=False, mark="settled-2"),
+    ]
+    gw = scripted_gateway(stream)
+    d = scripted_driver(gw)
+    assert d.send("T1", 0) == "complete" and d.send("T1", 0) == "complete"
+    # the second submit went out only after the first turn's own settled session.info had been read (7 -> 3 left);
+    # taking the stale one would have sent it with that event still unread (4 left)
+    assert gw.sent == [("prompt.submit", 7), ("prompt.submit", 3)] and not stream
 
 
 def stub_driver(tmp_path, workdir_name=S):
@@ -308,7 +438,8 @@ def test_compress_request_precedes_triggering_turn(tmp_path, monkeypatch, slot, 
     d.op({"op": "compress", "slot": slot, "prompt": ix})
     events = [json.loads(x) for x in ev.path.read_text().splitlines()]
     assert len(attempts) == 1
-    assert sent == [ix] + [drive.CATS["plain"][(ix + j) % len(drive.CATS["plain"])] for j in range(age_turns + 1)]
+    assert sent == drive.paste_prompts(0, 0, 1) + [drive.CATS["plain"][(ix + j) % len(drive.CATS["plain"])]
+                                                   for j in range(age_turns + 1)]
     sequence = [e["kind"] for e in events if e["kind"] != "source2_session"]
     assert sequence == (["compress_request"] + ["turn"] * (age_turns + 1)  # no ageing compaction: the paste window closes
                         + ["compress_request_failed", "compress_request", "turn", "compress_result"])
@@ -394,7 +525,7 @@ def test_compress_noop_retries_are_bounded_and_summary_counts_real(tmp_path, mon
     assert [e["kind"] for e in sequence] == (
         ["compress_request"] + ["turn"] * 5 + ["compress_request", "turn", "compress_result"]) * n
     assert [e["retry"] for e in sequence if e["kind"] == "compress_request"] == [r for r in range(n) for _ in "pt"]
-    assert len(attempts) == n and summary["prompts_by_category"] == {"long": n, "plain": n * 5}
+    assert len(attempts) == n and summary["prompts_by_category"] == {"paste": n, "plain": n * 5}
     assert summary["executed"] == {"compress": 1}  # retries do not change the seeded plan's op counts
     assert summary["compactions"] == {"planned": 1, "requests": n, "real": int(noops < 3),
                                       "noop": min(noops, 3) if missing == "noop" else 0,
@@ -988,3 +1119,106 @@ def test_compress_deadline_after_a_noop_attempt_still_counts_the_op(tmp_path, mo
     assert [e["kind"] for e in events if e["kind"].startswith("compress")] == [
         "compress_request", "compress_request_failed", "compress_request", "compress_result"]  # paste (closed unused), trigger
     assert d.done["compress"] == 1
+
+
+# -- X12 rerun: the paste size and the pastes per compress op are flags (defaults unchanged) -------------------------
+def test_long_text_default_is_unchanged_and_its_size_follows_the_flag():
+    # chars // 10 words, cut at chars: a paste is at most ``chars`` long (about 96% of it on average)
+    assert drive.LONG_CHARS == 9000 and 8000 < len(drive.long_text(3)) <= 9000
+    assert drive.long_text(3) == drive.long_text(3, drive.LONG_CHARS)
+    assert 25000 < len(drive.long_text(3, 28000)) <= 28000
+    assert drive.prompt_text(drive.CATS["long"][0], Path("w")) == drive.prompt_text(drive.CATS["long"][0], Path("w"), 9000)
+
+
+def test_every_paste_of_the_counted_plan_is_sent_at_most_once_and_earlier_indices_stay():
+    ops = drive.plan(2055, drive.targets(compactions=40))
+    ns = [o["n"] for o in ops if o["op"] == "compress"]
+    assert sorted(ns) == list(range(len(ns))) and len(ns) >= 40
+    every = [ix for n in ns for r in range(drive.ATTEMPTS) for ix in drive.paste_prompts(n, r, 5)]
+    assert len(every) == len(set(every))  # every op, attempt and position: a paste of its own
+    texts = {drive.prompt_text(ix, Path("w"), 200) for ix in every}
+    assert len(texts) == len(every)
+    assert drive.BANK[:len(drive.BANK) - drive.PASTE_POOL] == drive._bank()[:len(drive.BANK) - drive.PASTE_POOL]
+    assert drive.CATS["paste"][0] == len(drive.BANK) - drive.PASTE_POOL  # appended last
+
+
+def test_reconstruction_targets_come_from_the_launched_plan_and_flags():
+    ops = drive.plan(2055, drive.targets(compactions=40))
+    got = drive.reconstruction_targets(ops, 5, 28000)
+    assert len(got) == 20 and len({g["prompt_sha256"] for g in got}) == 20
+    first = next(i for i, o in enumerate(ops) if o["op"] == "compress")
+    assert got[0]["op_index"] == first and got[0]["prompt_index"] == drive.paste_prompts(ops[first]["n"], 0, 5)[0]
+    want = hashlib.sha256(drive.prompt_text(got[0]["prompt_index"], Path("x"), 28000).encode()).hexdigest()
+    assert got[0]["prompt_sha256"] == want
+    assert got != drive.reconstruction_targets(ops, 5, 9000)  # the paste size is part of each hash
+    assert got != drive.reconstruction_targets(drive.plan(2055, drive.targets()), 5, 28000)  # the default plan differs
+
+
+@pytest.mark.parametrize("slot", ["A1", "T1"])
+def test_compress_sends_every_paste_at_the_flag_size_before_the_ageing_turns(tmp_path, monkeypatch, slot):
+    d, _ev, _log = stub_driver(tmp_path)
+    d.pastes, d.paste_chars = 4, 28000
+    ix = drive.CATS["long"][0]
+    compress_stub_log(d, slot, monkeypatch, ["LCM compaction #1: published"])
+    send, sent, sized = d.send, [], []
+    real_text = drive.prompt_text
+    monkeypatch.setattr(drive, "prompt_text",
+                        lambda i, w, c=drive.LONG_CHARS: sized.append((i, c)) or real_text(i, w, c))
+
+    def record(s, prompt):
+        sent.append(prompt)
+        return send(s, prompt)
+
+    monkeypatch.setattr(d, "send", record)
+    d.op({"op": "compress", "slot": slot, "prompt": ix, "n": 7})
+    pastes = drive.paste_prompts(7, 0, 4)
+    assert sent == pastes + [drive.CATS["plain"][(ix + j) % len(drive.CATS["plain"])] for j in range(d.age_turns + 1)]
+    assert [c for i, c in sized if i in pastes] == [28000] * 4
+
+
+def test_dry_run_records_the_paste_flags(capsys):
+    assert drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
+                       "e.jsonl", "--compactions", "40", "--paste-chars", "28000", "--pastes-per-compress", "4",
+                       "--dry-run"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["paste"] == {"chars": 28000, "per_compress": 4}
+    assert out["targets"]["compactions"] == out["planned"]["ops"]["compress"] == 40
+
+
+@pytest.mark.parametrize(("flags", "message"), [(["--pastes-per-compress", "0"], "--pastes-per-compress must be"),
+                                              (["--pastes-per-compress", "31"], "--pastes-per-compress must be"),
+                                              (["--paste-chars", "5"], "--paste-chars must be")])
+def test_paste_flags_out_of_range_are_refused(flags, message, capsys):
+    with pytest.raises(SystemExit):
+        drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
+                    "e.jsonl", "--dry-run", *flags])
+    assert message in capsys.readouterr().err
+
+
+def test_a_plan_whose_pastes_would_repeat_is_refused(capsys):
+    # Review round 3: every paste of every attempt is sent at most once, or the driver refuses to start.
+    args = ["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events", "e.jsonl",
+            "--seed", "2055", "--dry-run"]
+    with pytest.raises(SystemExit):
+        drive.main(args + ["--compactions", "41", "--pastes-per-compress", "30"])
+    assert "a paste would be sent twice" in capsys.readouterr().err
+    assert drive.main(args + ["--compactions", "40", "--pastes-per-compress", "30"]) == 0  # 40 x 3 x 30 = 3600 fits
+
+
+@pytest.mark.parametrize("slot", ["A1", "T1"])
+def test_each_turn_event_names_the_prompt_it_sent(tmp_path, monkeypatch, slot):
+    # Review round 3: the audit's resend check reads the sha256 of the text each turn sent.
+    d, ev, _log = stub_driver(tmp_path)
+    d.pastes, d.paste_chars = 2, 3000
+    compress_stub_log(d, slot, monkeypatch, ["LCM compaction #1: published"])
+    send, sent = d.send, []
+
+    def record(s, prompt):
+        sent.append(prompt)
+        return send(s, prompt)
+
+    monkeypatch.setattr(d, "send", record)
+    d.op({"op": "compress", "slot": slot, "prompt": drive.CATS["long"][0], "n": 3})
+    turns = [e for e in map(json.loads, ev.path.read_text().splitlines()) if e["kind"] == "turn"]
+    want = [hashlib.sha256(drive.prompt_text(ix, Path("w"), 3000).strip().encode()).hexdigest() for ix in sent]
+    assert len(turns) == len(sent) and [t["prompt_sha256"] for t in turns] == want

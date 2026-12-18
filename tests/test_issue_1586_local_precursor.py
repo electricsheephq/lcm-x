@@ -5,7 +5,9 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,7 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.ingest_protection import embedding_privacy_revision
 from hermes_lcm.vector_store import VectorStore
+from tests.status_text import stable_status
 
 
 @pytest.fixture
@@ -68,7 +71,7 @@ def test_explicit_off_identity(make_engine, monkeypatch):
     assert not calls
     assert tools._embedding_provider_health_check(engine) == before
     assert health() == recall_before
-    assert command.handle_lcm_command("doctor", engine) == doctor_before
+    assert stable_status(command.handle_lcm_command("doctor", engine)) == stable_status(doctor_before)
     assert "embedding_readiness:" not in doctor_before
 
 
@@ -174,6 +177,7 @@ def test_local_profiles_share_one_model_per_key(make_engine, monkeypatch, tmp_pa
 
 
 def test_uncertainty_retry_is_fastembed_only(make_engine, monkeypatch):
+    """The legacy retry policy still applies with cloud catch-up off."""
     calls = []
     monkeypatch.setattr(command, "_embedding_current_profile", lambda _conn: {"identity_hash": "fixture"})
     monkeypatch.setattr(command, "_chunk_current_profile", lambda _conn: {"identity_hash": "fixture"})
@@ -188,10 +192,50 @@ def test_uncertainty_retry_is_fastembed_only(make_engine, monkeypatch):
     monkeypatch.setattr(command, "_chunk_backfill_run", backfill)
     for provider in ("fastembed", "fast-embed", "voyage", "ollama"):
         engine = make_engine(provider, embeddings_enabled=True, embedding_provider=provider,
-                             embedding_model="fixture-local", ollama_base_url="https://remote.invalid")
+                             embedding_model="fixture-local", ollama_base_url="https://remote.invalid",
+                             embedding_auto_catchup_enabled=False)
         maintenance.run_incremental_embedding_pass(engine._store.db_path, engine._config)
     assert calls == [("fastembed", False), ("fastembed", True)] * 2 + [
         ("fast-embed", False), ("fast-embed", True)] * 2 + [("voyage", False), ("ollama", False)]
+
+
+def test_cloud_uncertainty_retry_cooldown_is_per_database(make_engine, monkeypatch):
+    now = 0.0
+    calls = []
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    monkeypatch.setattr(providers, "probe_provider_availability", lambda _: {"available": True})
+
+    def backfill(*args, **kwargs):
+        calls.append(kwargs["retry_uncertain"])
+        return {"status": "partial", "embedded": 0, "selected": 0, "privacy_withheld": 0, "skipped": [],
+                "failed": [], "stop_reason": None, "uncertain": 1}
+
+    monkeypatch.setattr(command, "_embedding_backfill_summary_run", backfill)
+    monkeypatch.setattr(command, "_chunk_backfill_run", backfill)
+    a, b = [make_engine(name, embeddings_enabled=True, embedding_provider="voyage",
+                        embedding_model="fixture-cloud") for name in ("a", "b")]
+    for engine in (a, b):
+        config = engine._config
+        revision = embedding_privacy_revision(config)
+        chunk_model = providers.default_chunk_model(config.embedding_provider, config.embedding_model)
+        with closing(VectorStore(config.database_path, config=config)) as store:
+            store.register_profile(config.embedding_model, "voyage", 2, revision=revision)
+            store.register_profile(chunk_model, "voyage", 2, task="chunk", revision=revision)
+
+    def retry(engine):
+        assert engine._config.embedding_auto_catchup_enabled is True
+        return maintenance.run_incremental_embedding_pass(
+            engine._store.db_path, engine._config, cloud_state={"retry_uncertain": time.time()},
+        )
+
+    assert retry(a) == "summaries=partial:0 chunks=partial:0"
+    now = 3599.0
+    assert retry(a) == "uncertain_retry_cooldown"
+    assert retry(b) == "summaries=partial:0 chunks=partial:0"
+    now = 3600.0
+    assert retry(a) == "summaries=partial:0 chunks=partial:0"
+    assert retry(b) == "uncertain_retry_cooldown"
+    assert calls == [True] * 6
 
 
 @pytest.mark.parametrize("worker_delay", [0, 6])

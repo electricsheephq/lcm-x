@@ -49,6 +49,7 @@ from .readonly_store import (
     probe_capabilities,
     store_uuid_for,
 )
+from .rollup_periods import RollupCalendar
 from .vector_store import _VECTOR_BYTEORDER, EmbeddingIdentity, VectorStore
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,7 @@ def tool_definitions(disabled: set[str], config: LCMConfig | None = None) -> lis
         from .recall_session import session_schema
         selected = [session_schema(s) for s in selected]
     selected = schemas.recall_guidance_schemas(selected, getattr(config, "recall_guidance", "v1"))
+    selected = schemas.local_day_schemas(selected, RollupCalendar.from_config(config))
     return [{"name": name, "description": schema.get("description", "") + READER_NOTE,
              "inputSchema": schema.get("parameters") or {"type": "object", "properties": {}},
              "annotations": {"readOnlyHint": True}}  # every reader tool only reads the store
@@ -199,6 +201,7 @@ class ReaderEngine:
         self._store = store
         self._dag = dag
         self._hermes_home = hermes_home
+        self._db_path = Path(config.database_path)
         self.current_session_id = ""
         self.current_conversation_id = None
         self._lifecycle = lifecycle
@@ -379,7 +382,8 @@ class StoreReader:
                 store=ReadOnlyMessageStore(self.store_path, store_conn, config=config, hermes_home=self.hermes_home,
                                            stem_usable=caps.stem, fts_usable=caps.fts_messages),
                 dag=ReadOnlySummaryDAG(self.store_path, dag_conn, fts_usable=caps.fts_nodes,
-                                       provenance_table=caps.summary_node_provenance),
+                                       provenance_table=caps.summary_node_provenance,
+                                       event_time_dates=config.event_time_dates),
                 hermes_home=self.hermes_home, lifecycle=lifecycle, provider_caches=self._provider_caches,
             )
             if vectors_on:  # the cache key _lcm_grep_resolve_provider computes from this config

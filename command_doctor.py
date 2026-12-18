@@ -4,11 +4,107 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from .config import companion_enable_command
-from .diagnostics import fresh_sqlite_check
+from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
+from .diagnostics import fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
+from .lifecycle_state import LifecycleOtherWindowConflictError
+from .store import _MESSAGE_SELECT_COLUMNS
+
+
+TWO_WINDOW_REPLAY_SCAN_LIMIT = 20_000
+
+
+def two_window_replay_copies_check(engine: Any) -> dict[str, Any]:
+    """Report unstamped repeats and exact stamped copies without changing the store."""
+    check = "two_window_replay_copies"
+    unstamped_count = stamped_exact_count = session_count = rows_scanned = 0
+    sessions = []
+    try:
+        store = engine._store
+        conn = store.connection
+        # SQLite's default TRIM removes spaces only. Legacy IDs may also contain tabs or newlines.
+        scoped = conn.execute(
+            "SELECT session_id, COUNT(*) FROM messages GROUP BY session_id "
+            "HAVING COUNT(DISTINCT NULLIF(TRIM(conversation_id, char(9, 10, 11, 12, 13, 32)), '')) > 1 "
+            "ORDER BY MAX(store_id) DESC"
+        ).fetchall()
+        rows_in_scope = sum(count for _, count in scoped)
+        if scoped:
+            tables = {name for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('host_uid_bindings', 'message_relations')"
+            )}
+            # The optional tables may never have been created. Read their evidence
+            # directly because the ingest helpers can take a write lock or create schema.
+            unstamped = "observed_at IS NULL"
+            if "message_relations" in tables:
+                unstamped += (
+                    " AND NOT EXISTS (SELECT 1 FROM message_relations AS r WHERE r.store_id = messages.store_id "
+                    "AND r.kind = 'alt_stamp' AND r.observed_at IS NOT NULL)"
+                )
+            if "host_uid_bindings" in tables:
+                unstamped += (
+                    " AND NOT EXISTS (SELECT 1 FROM host_uid_bindings AS b WHERE b.store_id = messages.store_id "
+                    "AND b.kind IN ('canonical', 'version'))"
+                )
+            for session_id, _ in scoped:
+                remaining = TWO_WINDOW_REPLAY_SCAN_LIMIT - rows_scanned
+                if remaining <= 0:
+                    break
+                seen: set[bytes] = set()
+                seen_stamped: set[tuple[bytes, float]] = set()
+                count = 0
+                store_ids = []
+                # Select the newest IDs first, then stream their rows in replay order.
+                for record in conn.execute(
+                    f"SELECT {_MESSAGE_SELECT_COLUMNS}, ({unstamped}) FROM messages "
+                    "WHERE store_id IN (SELECT store_id FROM messages "
+                    "WHERE session_id = ? ORDER BY store_id DESC LIMIT ?) ORDER BY store_id",
+                    (session_id, remaining),
+                ):
+                    rows_scanned += 1
+                    row = store._row_to_dict(record)
+                    identity = engine._message_replay_identity(row, stored_row=True, store=store, session_id=session_id)
+                    digest = sha256(repr(identity).encode("utf-8")).digest()
+                    stamp = row["observed_at"]
+                    unstamped_copy = bool(record[-1]) and digest in seen
+                    stamped_copy = stamp is not None and (digest, stamp) in seen_stamped
+                    if unstamped_copy or stamped_copy:
+                        count += 1
+                        unstamped_count += unstamped_copy
+                        stamped_exact_count += stamped_copy
+                        if len(sessions) < 20 and len(store_ids) < 50:
+                            store_ids.append(row["store_id"])
+                    seen.add(digest)
+                    if stamp is not None:
+                        seen_stamped.add((digest, stamp))
+                if count:
+                    session_count += 1
+                    if len(sessions) < 20:
+                        sessions.append({"session_id": session_id, "store_ids": store_ids})
+    except Exception as exc:
+        return {"check": check, "status": "fail", "detail": {"error": str(exc)}}
+
+    row_count = unstamped_count + stamped_exact_count
+    detail: dict[str, Any] = {
+        "row_count": row_count, "unstamped": unstamped_count, "stamped_exact": stamped_exact_count,
+        "session_count": session_count, "sessions": sessions,
+    }
+    if row_count:
+        detail["message"] = (
+            "This counts unstamped repeats and exact stamped copies in sessions shared by two windows. "
+            "A genuine new message that repeats earlier text without a stamp can also "
+            "be counted. See skills/hermes-lcm/references/session-lifecycle.md."
+        )
+    if rows_scanned < rows_in_scope:
+        detail.update(partial=True, rows_scanned=rows_scanned, rows_in_scope=rows_in_scope)
+        lower_bound = "The count covers only the newest rows of the most recently written sessions and is a lower bound."
+        detail["message"] = f"{detail['message']} {lower_bound}" if row_count else lower_bound
+    return {"check": check, "status": "warn" if row_count else "pass", "detail": detail}
 
 
 @dataclass(frozen=True)
@@ -48,11 +144,14 @@ class DoctorFacts:
     source_stats: dict[str, Any]
     lifecycle_stats: dict[str, Any]
     lifecycle_fragmented: bool
+    two_window_replay_copies: dict[str, Any]
     protection: dict[str, Any]
     survival_fit: dict[str, Any]
     fit_count: int | None
     projection_floor: bool
     survival_counter_write_lost: bool
+    hidden_only: dict[str, Any]
+    other_window_compaction: str
     stub_first_exit: dict[str, Any] | None
     inactive_process: str | None
     inactive_action: str
@@ -66,6 +165,7 @@ class DoctorFacts:
     token_counter: dict[str, str]
     # Exception text remains in the corresponding result; flags preserve branch identity.
     probe_errors: dict[str, bool]
+    after_pass_prompt: tuple[int, int | str] | None = None
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -312,6 +412,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     if lifecycle_stats.get("error") or command._has_lifecycle_fragmentation(lifecycle_stats):
         lifecycle_status = "fail" if lifecycle_stats.get("error") else "warn"
         triage_checks.append({"check": "lifecycle_fragmentation", "status": lifecycle_status, "detail": lifecycle_stats})
+    replay_copies = two_window_replay_copies_check(engine)
+    triage_checks.append(replay_copies)
     try:  # #582: the survival fit kept a session alive by dropping stored turns from live context
         survival_fit = engine._store.read_metadata_json(command.SURVIVAL_FIT_COUNTER_KEY)
     except Exception:
@@ -329,7 +431,19 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     projection_floor = command.survival_fit_projection_floor_applies(survival_fit) if fit_count != 0 else False
     if fit_count != 0:
         triage_checks.append({"check": "survival_fit", "status": "warn", "detail": survival_fit})
+    hidden_only = getattr(engine, "_hidden_only_streak_status", lambda: {})()
     stub_first_exit = getattr(engine, "_last_stub_first_exit", None)
+    sweep = getattr(engine, "_last_threshold_full_sweep", {})
+    after_pass_prompt = None
+    if "provider_prompt_tokens_next_request" in sweep:
+        provider_next_request = sweep["provider_prompt_tokens_next_request"]
+        if provider_next_request is None:
+            pending = getattr(engine, "_pending_after_pass_prompt", None)
+            provider_next_request = "pending" if pending is not None and pending[0] is sweep else "unavailable"
+        after_pass_prompt = (sweep["whole_prompt_tokens_after"], provider_next_request)
+    other_window_compaction = ""
+    if getattr(engine, "_last_compression_failure_reason", "") == LifecycleOtherWindowConflictError.reason:
+        other_window_compaction = engine.last_compression_noop_reason
     inactive_process = command.inactive_record_notice(getattr(engine, "_hermes_home", ""))
     inactive_action = ""
     if inactive_process:
@@ -346,11 +460,13 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     if embedding_check and embedding_check["status"] in {"warn", "fail"}:
         triage_checks.append(embedding_check)
         embedding_action = command.doctor_guidance_for_check(embedding_check)["operator_action"]
+    wal_reset_affected = command.sqlite_wal_reset_affected()
+    sqlite_version = command.sqlite3.sqlite_version
+    if wal_reset_affected:
+        triage_checks.append(sqlite_wal_reset_check(sqlite_version))
     triage_guidance = command.doctor_guidance_for_checks(triage_checks)
 
     # Keep these P4 reads after guidance, in their original order.
-    wal_reset_affected = command.sqlite_wal_reset_affected()
-    sqlite_version = command.sqlite3.sqlite_version
     stem_index = command.stem_index_status(store_conn)
     host_uid_lines = tuple(command.host_uid_doctor_lines(engine))
     from .tokens import token_counter_status
@@ -389,12 +505,16 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         source_stats=source_stats,
         lifecycle_stats=lifecycle_stats,
         lifecycle_fragmented=lifecycle_fragmented,
+        two_window_replay_copies=replay_copies,
         protection=protection,
         survival_fit=survival_fit,
         fit_count=fit_count,
         projection_floor=projection_floor,
         survival_counter_write_lost=lost is not None,
+        hidden_only=hidden_only,
+        other_window_compaction=other_window_compaction,
         stub_first_exit=stub_first_exit,
+        after_pass_prompt=after_pass_prompt,
         inactive_process=inactive_process,
         inactive_action=inactive_action,
         embedding_check=embedding_check,
@@ -459,7 +579,7 @@ def render_doctor(facts: DoctorFacts) -> str:
     recommended_actions: list[str] = []
     if facts.schema_missing_tables or facts.schema_health.get("error"):
         issues.append("schema_core_tables")
-    if "sqlite_integrity" in facts.probe_errors:
+    if not facts.integrity_ok:
         issues.append("sqlite_integrity")
     for status, key, table in ((facts.store_fts, "messages_fts", "messages"), (facts.node_fts, "nodes_fts", "nodes")):
         if status == "fail" or key in facts.probe_errors:
@@ -602,6 +722,17 @@ def render_doctor(facts: DoctorFacts) -> str:
                 "treat this as read-only evidence; do not infer every mismatch is harmful"
             )
 
+    replay_copies = facts.two_window_replay_copies
+    replay_detail = replay_copies["detail"]
+    if replay_copies["status"] == "warn" or replay_detail.get("partial"):
+        observations.append(
+            f"two_window_replay_copies: {replay_detail['row_count']} row(s) across "
+            f"{replay_detail['session_count']} session(s). {replay_detail['message']}"
+        )
+    elif replay_copies["status"] == "fail":
+        issues.append("two_window_replay_copies")
+        observations.append(f"two_window_replay_copies_error: {replay_detail['error']}")
+
     if facts.clean_scan.get("protected_count"):
         observations.append(
             f"protected_sessions: skipped {facts.clean_scan['protected_count']} currently bound session(s) from cleanup candidates"
@@ -645,9 +776,17 @@ def render_doctor(facts: DoctorFacts) -> str:
     )
     if fit_observation is not None:
         observations.append(fit_observation)
+    if (hidden_streak := facts.hidden_only.get("hidden_only_streak", 0)) >= 3:
+        remaining = hidden_rows_left_observation(facts.hidden_only.get("hidden_only_last_pass") or {})
+        observations.append(f"hidden_only_streak: {hidden_streak}; {remaining}")
+    if facts.other_window_compaction:
+        observations.append(f"compaction: {facts.other_window_compaction}")
     if facts.stub_first_exit:  # #671: a partial stop; the rows no leaf summarised stay stored as backlog
         observations.append("stub_first_exit: the last threshold compaction stopped on its free cuts without a "
                             "model call (partial); " + " ".join(f"{k}={v}" for k, v in facts.stub_first_exit.items()))
+    if facts.after_pass_prompt is not None:
+        estimate, provider_next_request = facts.after_pass_prompt
+        observations.append(f"after_pass_prompt: estimate={estimate} provider_next_request={provider_next_request}")
     if facts.inactive_process:
         issues.append("inactive_process")
         recommended_actions.append(facts.inactive_action)
@@ -656,6 +795,8 @@ def render_doctor(facts: DoctorFacts) -> str:
                      and facts.embedding_check["detail"].get("informational"))):
         issues.append("embedding_provider_health")
         recommended_actions.append(facts.embedding_action)
+    if facts.wal_reset_affected:
+        recommended_actions.append(SQLITE_WAL_RESET_ACTION)
 
     doctor_status = "issues-found" if not facts.integrity_ok or issues else (
         "action-recommended" if recommended_actions else "ok"
@@ -679,8 +820,8 @@ def render_doctor(facts: DoctorFacts) -> str:
         f"schema_existing_tables: {', '.join(facts.schema_existing_tables) or '(none)'}",
         f"journal_mode: {facts.journal_mode}; sqlite_mmap_bytes={facts.sqlite_mmap_bytes}",
         f"sqlite_library: {facts.sqlite_version} (WAL-reset bug: {'affected' if facts.wal_reset_affected else 'not affected'})",
-        *(["sqlite_wal_reset_advice: upgrade Python/SQLite to 3.51.3+; see https://sqlite.org/wal.html#walresetbug"]
-          if facts.wal_reset_affected and facts.journal_mode.lower() == "wal" else []),
+        *([f"sqlite_wal_reset: warn {sqlite_wal_reset_warning(facts.sqlite_version)}"]
+          if facts.wal_reset_affected else []),
         f"quick_check: {facts.quick_check}",
         f"sqlite_integrity: {facts.integrity}",
         f"messages_total: {facts.total_messages}",
@@ -780,8 +921,11 @@ def render_doctor(facts: DoctorFacts) -> str:
 
 def _doctor_text(engine: Any) -> str:
     from .ingest_policy import embedding_prefix_status
+    from .stuck_window import status_lines
+
     prefix = embedding_prefix_status(engine._config)
     note = ("\nconfig_note: config.yaml lcm.embeddings_enabled is ignored; use LCM_EMBEDDINGS_ENABLED=true/false"
             if "embeddings_enabled" in getattr(engine._config, "ignored_config_yaml_lcm_keys", []) else "")
-    return render_doctor(collect_doctor(engine)) + note + "".join(
+    text = render_doctor(collect_doctor(engine)) + note
+    return text + "".join(f"\n{line}" for line in status_lines(engine)) + "".join(
         f"\nembedding_prefix_{key}: {value}" for key, value in prefix.get("embedding_prefix", {}).items())

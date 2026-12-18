@@ -51,6 +51,7 @@ TURN_PATH_FILES = {
     "host_row_recovery.py",  # Off by default; when on, recovery stores turn content under its original session/conversation.
     "unended_catchup.py",  # Off by default; when on, the #2042 catch-up stores failed-turn sessions' content under their own ids.
     "ingest_ledger.py",  # Transaction-owned shadow ledger writes on foreground ingest.
+    "sidecar_ingest.py",  # v0.30.4: foreground ingest stores complete out-of-band steer blocks in the companion session.
     "__init__.py", "assembly_plan.py", "aux_session.py", "bypass.py", "codex_routing.py", "compaction.py",
     "compaction_policy.py", "compaction_request.py", "compress_run.py",
     "dag.py", "engine.py", "escalation.py", "externalize.py", "extraction.py", "fresh_tail.py",
@@ -58,7 +59,8 @@ TURN_PATH_FILES = {
     "host_rewrite.py", "host_uid.py", "host_uid_emit.py", "identity_anchor.py", "ingest_protection.py",
     "leaf_prep.py", "lifecycle_state.py", "message_analysis.py", "message_content.py", "placeholder_ledger.py",
     "prefix_matching.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
-    "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "survival_codec.py",
+    "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "summary_prefix.py",
+    "summary_stamps.py", "survival_codec.py",
     "survival_fit.py", "tokens.py", "tool_pairs.py",
     "config.py",  # Defaults and loaders set fresh-tail cuts, filters and summary requests.
     "db_bootstrap.py",  # Conversation-range selection shapes compaction inputs and ownership.
@@ -75,6 +77,8 @@ TURN_PATH_FILES = {
     "session_patterns.py",  # Session matches choose LCM management versus host fallback.
     "sqlite_util.py",  # Owns the transaction/retry that commits a leaf and its frontier.
     "store.py",  # Ingest protection and row normalization decide what a turn stores.
+    "store_owner.py",  # The profile guard decides whether a turn can bind the store.
+    "stuck_window.py",  # A user-armed reset changes leaf selection for one pass.
     "tool_registry.py",  # Selects model-facing schemas exposed on the default turn.
     "reset_state.py",  # resets the ingest cursor and compaction progress on rotation
     "frontier_state.py",  # Holds the ingest cursor and compaction frontier each turn reads and writes.
@@ -112,6 +116,8 @@ NON_TURN_PATH_FILES = {
     "command_doctor.py",  # Read-only /lcm doctor text diagnostics only.
     "command_router.py",  # Explicit slash-command grammar only.
     "command_status.py",  # Operator status rendering only.
+    "command_map.py",  # Memory-only operator diagnostics for the explicit /lcm map command.
+    "doctor_dedupe.py",  # Explicit /lcm doctor dedupe command only; no ingest, assembly or compaction path.
     "cpu_capacity.py",  # Explicit recall/doctor policy; no ingest or context shaping.
     "embedding_maintenance.py",  # Default-off embedding maintenance.
     "embedding_provider.py",  # Default-off embedding provider path.
@@ -128,6 +134,7 @@ NON_TURN_PATH_FILES = {
     "maintenance.py",  # Explicit backup, repair or rotation only.
     "mcp_reader.py",  # Separate read-only `lcm-x mcp` process; never loaded by Hermes.
     "memory_tools.py",  # Default-off, read-only entity cards.
+    "message_copy.py",  # Doctor dedupe marking and the default-off search copy filter; no ingest, assembly or compaction path.
     "occurrence_time.py",  # Retrieval metadata; never durable turn occurrence.
     "presets.py",  # Status/dry-run suggestions; no live config mutation.
     "query_view_store.py",  # Default-off query views; optional-schema verification.
@@ -136,6 +143,7 @@ NON_TURN_PATH_FILES = {
     "recall_delivery.py",  # Explicit recall; proactive assembly defaults off.
     "recall_session.py",  # Default-off session delivery for explicit recall only.
     "recent.py",  # Explicit recent-history tool response only.
+    "day_sources.py",  # Read-only source selection for the explicit recent-history tool.
     "requirements_compiler.py",  # Default-off pre-answer compilation.
     "retrieval_context.py",  # Retrieval-reader connection bindings only.
     "retrieval_core.py",  # Explicit retrieval; proactive assembly defaults off.

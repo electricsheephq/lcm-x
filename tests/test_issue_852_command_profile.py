@@ -2,18 +2,19 @@
 
 import importlib.util
 from pathlib import Path
-import re
 import sqlite3
+import subprocess
 import sys
 import types
 import weakref
 
 import pytest
 
-from hermes_lcm import command, engine as engine_module, engine_registry
+from hermes_lcm import command, engine as engine_module, engine_registry, runtime_identity
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import VectorStore
+from tests.status_text import stable_status
 
 
 REFUSAL = (
@@ -22,7 +23,8 @@ REFUSAL = (
 )
 OWNERSHIP_REFUSAL = (
     "The command could not prove ownership of this session's LCM engine; "
-    "retry after the session has started."
+    "retry after the session has started. "
+    "Run the command inside the chat itself; a separate process is not bound to the session."
 )
 
 
@@ -88,11 +90,6 @@ def _handler(plugin, monkeypatch, prototype, context, resolved=None):
     return plugin._make_command_handler(command.handle_lcm_command, prototype, resolve), calls
 
 
-def _stable_status(text):
-    # database_size is the main file's st_size, raced by WAL checkpoints and background maintenance.
-    return re.sub(r"(?m)^database_size: (?!missing$).*$", "database_size: <size>", text)
-
-
 @pytest.mark.parametrize("raw_args", ["embed backfill --apply", "embed warmup"])
 @pytest.mark.parametrize("context_key", ["HERMES_SESSION_ID", "HERMES_SESSION_KEY"])
 def test_unresolved_session_refuses_writes(plugin, engines, monkeypatch, raw_args, context_key):
@@ -126,7 +123,9 @@ def test_unresolved_session_read_names_fallback_store(plugin, engines, monkeypat
         plugin, monkeypatch, prototype, {"HERMES_SESSION_ID": "other-profile"}
     )
 
-    assert handler(raw_args) == expected + f"\nstore: {prototype._config.database_path}"
+    assert stable_status(handler(raw_args)) == stable_status(
+        expected + f"\nstore: {prototype._config.database_path}"
+    )
     assert _snapshot(prototype) == before
 
 
@@ -167,6 +166,7 @@ def test_resolver_legacy_return_stays_an_engine(plugin, engines, monkeypatch):
 @pytest.mark.parametrize("raw_args", [
     "doctor", "doctor clean apply", "doctor clean lifecycle apply", "doctor repair",
     "doctor repair apply", "doctor repair level3", "doctor repair level3 apply",
+    "doctor repair stuck-window", "doctor repair stuck-window apply",
     "doctor repair schema-stamp", "doctor repair schema-stamp apply", "doctor source apply",
     "backup", "rotate apply", "rollups rebuild day", "assertions rebuild --apply",
     "preset apply codex_gpt_long_context --dry-run", "embed backfill", "future-command",
@@ -192,9 +192,44 @@ def test_cold_start_same_profile_matches_resolved_output(
     expected = resolved(raw_args)
     fallback, _ = _handler(plugin, monkeypatch, prototype, context)
 
-    assert _stable_status(fallback(raw_args)) == _stable_status(expected)
+    assert stable_status(fallback(raw_args)) == stable_status(expected)
     if raw_args == "embed warmup":
         assert _snapshot(prototype)["lcm_embedding_profile"] == 2
+
+
+@pytest.mark.parametrize("raw_args", ["doctor", "status"])
+def test_cold_start_same_profile_matches_when_git_probes_time_out(
+    plugin, engines, monkeypatch, raw_args,
+):
+    prototype, _session = engines
+    context = {"HERMES_SESSION_ID": "fresh-session", "HERMES_SESSION_PROFILE": "launch"}
+    run = runtime_identity.subprocess.run
+    git_outputs = {
+        ("status", "--porcelain"): "",
+        ("rev-parse", "HEAD"): "1" * 40,
+        ("rev-parse", "--abbrev-ref", "HEAD"): "test-branch",
+        ("config", "--get", "remote.origin.url"): "",
+    }
+    time_out = False
+
+    def run_git_probe(argv, **kwargs):
+        if argv[0] != "git":
+            return run(argv, **kwargs)
+        if time_out:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, stdout=git_outputs[tuple(argv[3:])])
+
+    monkeypatch.setattr(runtime_identity.subprocess, "run", run_git_probe)
+    resolved, _ = _handler(plugin, monkeypatch, prototype, context, prototype)
+    expected = resolved(raw_args)
+
+    fallback, _ = _handler(plugin, monkeypatch, prototype, context)
+    time_out = True
+    actual = fallback(raw_args)
+
+    assert "plugin_git_branch: test-branch" in expected
+    assert "plugin_git_branch: (unavailable)" in actual
+    assert stable_status(actual) == stable_status(expected)
 
 
 def test_different_profile_read_refuses(plugin, engines, monkeypatch):
@@ -248,7 +283,7 @@ def test_unresolved_other_bound_session_refuses_write_allows_read(
 
     assert handler(raw_args) == OWNERSHIP_REFUSAL
     # Session start creates the shadow ingest ledger (#2055), so a checkpoint between reads grows the file.
-    assert _stable_status(handler("status")) == _stable_status(expected)
+    assert stable_status(handler("status")) == stable_status(expected)
     assert prototype._session_id == "bound-session"
     assert _snapshot(prototype) == before
 
@@ -392,7 +427,7 @@ def test_store_line_names_opened_database(plugin, engines, monkeypatch, config_p
     expected = command.handle_lcm_command("status", prototype)
     handler, _ = _handler(plugin, monkeypatch, prototype, {"HERMES_SESSION_KEY": "fresh"})
 
-    assert _stable_status(handler("status")) == _stable_status(expected + f"\nstore: {prototype._store.db_path}")
+    assert stable_status(handler("status")) == stable_status(expected + f"\nstore: {prototype._store.db_path}")
 
 
 def test_engine_profile_seam_uses_captured_home(plugin, engines, monkeypatch):

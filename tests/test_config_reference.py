@@ -20,6 +20,21 @@ def test_reference_scalar_specs_match_constructor_defaults():
         assert value is None or type(value) is spec.py_type
 
 
+@pytest.mark.parametrize("routed", [False, True])
+def test_allow_shared_database_config(monkeypatch, tmp_path, reference, routed):
+    settings = {"LCM_ALLOW_SHARED_DATABASE": "true", "LCM_DATABASE_PATH": str(tmp_path / "store.db")}
+    if routed:
+        monkeypatch.setattr(config, "lcm_env", lambda: settings)
+        monkeypatch.setenv("LCM_ALLOW_SHARED_DATABASE", "false")
+    else:
+        for key, value in settings.items():
+            monkeypatch.setenv(key, value)
+    effective = config.LCMConfig.from_env()
+    assert effective.allow_shared_database is True
+    assert effective.database_path == settings["LCM_DATABASE_PATH"]
+    assert "| `LCM_ALLOW_SHARED_DATABASE` | `bool` | `false` |" in reference.render_reference()
+
+
 def test_reference_diagnostic_ranges():
     assert config._ENV_RANGES == {
         "context_threshold": (0.0, 1.0, False),
@@ -34,6 +49,7 @@ def test_reference_diagnostic_choices():
     assert {name: row[0] for name, row in config._ENV_CHOICES.items()} == {
         "recall_delivery_unit": ("hits", "session"),
         "recall_delivery_order": ("score", "time"),
+        "recall_hide_copies": ("off", "all"),
         "embedding_provider": (
             "voyage", "voyageai", "ollama", "fastembed", "fast-embed",
             "openai-compatible", "openai", "siliconflow",
@@ -44,7 +60,7 @@ def test_reference_diagnostic_choices():
 
 
 @pytest.mark.parametrize("key,removal", (
-    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.31.0"),
+    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.33.0"),
 ))
 def test_reference_deprecation_warning_bytes(monkeypatch, key, removal):
     for name in tuple(config.os.environ):

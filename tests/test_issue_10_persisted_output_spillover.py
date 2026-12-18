@@ -181,7 +181,7 @@ def test_every_recovery_call_site_passes_hermes_home():
             name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
             if name == "recover_hermes_persisted_output_with_file_stat":
                 calls.append((filename, node))
-    assert len(calls) == 9
+    assert len(calls) == 11  # #2924 2b: the walk facts' two marker-row recovery loops in reconcile.py
     missing = [(filename, node.lineno) for filename, node in calls if not any(kw.arg == "hermes_home" for kw in node.keywords)]
     assert not missing, f"Recovery call sites missing hermes_home: {missing}"
     # #2210: reconcile's persisted-output identity read takes a detached cold tail's own home when one is passed.

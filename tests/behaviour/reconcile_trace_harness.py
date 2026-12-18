@@ -72,7 +72,12 @@ OBSERVED_ATTRIBUTES = frozenset({
 CACHE_ATTRIBUTES = frozenset({
     "_replay_identity_memo",  # #2856 live identity memo: output-neutral by its own oracle and the session differential
     "_storage_ready",  # read only by the identity wrapper, to leave the memo off until storage is open
+    "_walk_reruns",  # #2924 T1-657: count of restart walks rerun on the per-candidate loop (diagnostic only)
+    "_walk_seconds",  # #2924 T1-670: write-only walk seconds for the deadline yield line; nothing reads it for an output
 })
+# Attempt-local receipt state is covered by the #1250 replay invariants. It
+# is reset at transaction entry and is not a durable or published observation.
+ATTEMPT_ATTRIBUTES = frozenset({"_reowned_receipt_ids", "_reowned_receipt_pairs"})
 Trace = list[str]
 Message = dict[str, Any]
 NOTE: Message = {"role": "system", "content": (

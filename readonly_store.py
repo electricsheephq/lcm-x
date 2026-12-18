@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import LCMConfig
-from .dag import SummaryDAG, build_nodes_fts_spec
+from .dag import SummaryDAG, SummaryNode, _NODE_COLUMNS, _NODE_SELECT_WITHOUT_EVENT_SPAN, build_nodes_fts_spec
 from .db_bootstrap import (
     SCHEMA_VERSION,
     _fts_missing_triggers,
@@ -43,7 +43,7 @@ from .db_bootstrap import (
 )
 from .lifecycle_state import LifecycleStateStore
 from .sqlite_session import TransactionOwner
-from .store import MessageStore, _database_identity, build_message_fts_spec, build_message_stem_fts_spec
+from .store import MessageStore, _MESSAGE_TIME_COLUMNS, _database_identity, build_message_fts_spec, build_message_stem_fts_spec
 from .vector_store import VectorStore
 
 # Oldest stamp the read path understands (the v5 core: conversation_id/origin columns).
@@ -318,6 +318,7 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self.db_path = Path(db_path)
         self.db_identity = _database_identity(self.db_path, self)
         self._ingest_protection_config = config
+        self._event_time_dates = config.event_time_dates
         self._hermes_home = hermes_home
         self._context_window_tokens = {}
         self._conn = conn
@@ -330,6 +331,10 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self._last_fts_index = "plain"
         self.ingest_prelock_counts, self._ingest_prelock_state = Counter(), None  # #2293 stock fields (never ingests)
 
+    def _search_missing_time_columns(self) -> set[str]:
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(messages)")}
+        return set(_MESSAGE_TIME_COLUMNS) - columns
+
     def _search_fts(self, query: str, session_id: str | None = None, limit: int = 20,
                     sort: str | None = None, source: str | None = None,
                     conversation_id: str | None = None, role: str | None = None,
@@ -337,13 +342,14 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
                     exclude_session_ids: Any = None, allow_operators: bool = False,
                     agent_operators: bool = False, stemmed: bool = False,
                     matching_names: Any = None, _include_like_excerpt: bool = False,
-                    _memory: Any = None) -> list[dict[str, Any]]:
+                    _memory: Any = None, *, term_notes: dict | None = None) -> list[dict[str, Any]]:
         if self._fts_usable:
             return super()._search_fts(
                 query, session_id, limit, sort, source, conversation_id, role, time_from, time_to,
                 exclude_session_ids, allow_operators=allow_operators,
                 agent_operators=agent_operators, stemmed=stemmed, matching_names=matching_names,
                 _include_like_excerpt=_include_like_excerpt, _memory=_memory,
+                **({"term_notes": term_notes} if term_notes is not None else {}),
             )
         # A structurally stale index cannot be repaired from here; LIKE answers instead.
         self._last_fts_index = "plain"
@@ -352,6 +358,7 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
             conversation_id=conversation_id, role=role, time_from=time_from, time_to=time_to,
             exclude_session_ids=exclude_session_ids,
             **({"matching_names": matching_names} if matching_names is not None else {}),
+            **({"term_notes": term_notes} if term_notes is not None else {}),
             _include_excerpt=_include_like_excerpt, _memory=_memory,
         )
 
@@ -359,23 +366,59 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
 class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
     """SummaryDAG fields over a caller-owned ``mode=ro`` connection; no constructor writes."""
 
+    _legacy_node_select: str | None = None
+
     def __init__(self, db_path: str | Path, conn: sqlite3.Connection, *, fts_usable: bool = True,
-                 provenance_table: bool = True) -> None:
+                 provenance_table: bool = True, event_time_dates: bool = True) -> None:
         self.db_path = Path(db_path)
+        self._event_time_dates = event_time_dates
         self._conn = conn
         self._db_lock = threading.RLock()
         self._fts_usable = bool(fts_usable)
         self._provenance_table = bool(provenance_table)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(summary_nodes)").fetchall()}
+        missing_span_columns = {"earliest_at", "latest_at"} - columns
+        if missing_span_columns:
+            # Preserve the projection and recency order of unbounded searches on legacy stores.
+            self._search_node_select = _NODE_SELECT_WITHOUT_EVENT_SPAN
+            self._search_recency_sql = "n.created_at"
+            self._search_earliest_sql = self._search_latest_sql = "n.created_at"
+            self._legacy_node_select = ", ".join(
+                f"NULL AS {column}" if column in missing_span_columns else f"n.{column}"
+                for column in _NODE_COLUMNS
+            )
+        if len(missing_span_columns) == 1:
+            present_column = "earliest_at" if "earliest_at" in columns else "latest_at"
+            endpoint_sql = f"COALESCE(n.{present_column}, n.created_at)"
+            self._search_earliest_sql = self._search_latest_sql = endpoint_sql
+            recency_sql = endpoint_sql if present_column == "latest_at" else "n.created_at"
+            self._bounded_search_projection = self._legacy_node_select, recency_sql
+
+    def get_node(self, node_id: int) -> SummaryNode | None:
+        if self._legacy_node_select is None:
+            return super().get_node(node_id)
+        row = self._conn.execute(
+            f"SELECT {self._legacy_node_select} FROM summary_nodes n WHERE n.node_id = ?", (node_id,)
+        ).fetchone()
+        return self._row_to_node(row) if row else None
 
     def search(self, query: str, session_id: str | None = None, limit: int = 20,
                sort: str | None = None, source: str | None = None, *,
-               agent_operators: bool = False, allow_operators: bool = False) -> list[Any]:
+               agent_operators: bool = False, allow_operators: bool = False,
+               time_from: float | None = None, time_to: float | None = None,
+               term_notes: dict | None = None) -> list[Any]:
         if self._fts_usable:
             return super().search(
                 query, session_id, limit, sort, source,
                 agent_operators=agent_operators, allow_operators=allow_operators,
+                time_from=time_from, time_to=time_to,
+                **({"term_notes": term_notes} if term_notes is not None else {}),
             )
-        return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
+        return self._search_like(
+            query, session_id=session_id, limit=limit, sort=sort, source=source,
+            time_from=time_from, time_to=time_to,
+            **({"term_notes": term_notes} if term_notes is not None else {}),
+        )
 
     def get_node_provenance(self, node_id: int) -> dict[str, Any] | None:
         # The sidecar arrived without a schema bump (#441); an older v5 store lacks it.
@@ -408,6 +451,7 @@ class ReadOnlyVectorStore(_CloseWithoutCheckpoint, VectorStore):
                  bounded_scan_rows: int | None = None) -> None:
         self.db_path = Path(db_path)
         resolved_config = config or LCMConfig.from_env()
+        self._event_time_dates = resolved_config.event_time_dates
         self.bounded_scan_rows = (resolved_config.embedding_bounded_scan_rows if bounded_scan_rows is None
                                   else int(bounded_scan_rows))
         self.knn_prescreen_multiplier = max(1, int(getattr(resolved_config, "knn_prescreen_multiplier", 4) or 4))

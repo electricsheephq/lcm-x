@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from calendar import monthrange
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from .sqlite_util import _sqlite_savepoint
 
@@ -37,6 +39,7 @@ def load_source_lineage(
     root_node_ids: Sequence[int],
     *,
     limit: int,
+    page_size: int | None = None,
 ) -> dict[int, tuple[int, ...]]:
     """Load lineage without leaking the TEMP-staging transaction to callers."""
     with _sqlite_savepoint(connection):
@@ -44,6 +47,7 @@ def load_source_lineage(
             connection,
             root_node_ids,
             limit=limit,
+            page_size=page_size,
         )
 
 
@@ -52,6 +56,7 @@ def _load_source_lineage_staged(
     root_node_ids: Sequence[int],
     *,
     limit: int,
+    page_size: int | None = None,
 ) -> dict[int, tuple[int, ...]]:
     """Load a bounded transitive node-source graph for candidate roots.
 
@@ -65,6 +70,8 @@ def _load_source_lineage_staged(
     if not roots:
         return {}
     work_limit = max(0, int(limit))
+    if page_size is not None and page_size < 1:
+        raise ValueError("lineage page_size must be positive")
     if len(roots) > work_limit:
         raise RuntimeError(f"source lineage exceeds bounded work limit ({limit})")
 
@@ -132,17 +139,43 @@ def _load_source_lineage_staged(
             )
 
             edge_budget = work_limit - edge_work
-            edge_rows = connection.execute(
-                """
-                SELECT parent.node_id, CAST(edge.value AS INTEGER)
-                FROM temp.lcm_lineage_current current
-                JOIN summary_nodes parent ON parent.node_id = current.node_id
-                JOIN json_each(parent.source_ids) edge
-                WHERE parent.source_type = 'nodes'
-                LIMIT ?
-                """,
-                (edge_budget + 1,),
-            ).fetchall()
+            if page_size is None:
+                edge_rows = connection.execute(
+                    """
+                    SELECT parent.node_id, CAST(edge.value AS INTEGER)
+                    FROM temp.lcm_lineage_current current
+                    JOIN summary_nodes parent ON parent.node_id = current.node_id
+                    JOIN json_each(parent.source_ids) edge
+                    WHERE parent.source_type = 'nodes'
+                    LIMIT ?
+                    """,
+                    (edge_budget + 1,),
+                ).fetchall()
+            else:
+                edge_rows = []
+                after = (float("-inf"), -1)
+                while True:
+                    remaining_edges = edge_budget - len(edge_rows)
+                    page = connection.execute(
+                        """
+                        SELECT parent.node_id, CAST(edge.value AS INTEGER), COALESCE(edge.key, -1)
+                        FROM temp.lcm_lineage_current current
+                        JOIN summary_nodes parent ON parent.node_id = current.node_id
+                        JOIN json_each(parent.source_ids) edge
+                        WHERE parent.source_type = 'nodes'
+                          AND (current.node_id, COALESCE(edge.key, -1)) > (?, ?)
+                        ORDER BY current.node_id, COALESCE(edge.key, -1)
+                        LIMIT ?
+                        """,
+                        (*after, min(page_size, remaining_edges) + 1),
+                    ).fetchall()
+                    if len(page) > remaining_edges:
+                        raise RuntimeError(f"source lineage exceeds bounded work limit ({limit})")
+                    edge_rows.extend((parent, source) for parent, source, _ in page[:page_size])
+                    if len(page) <= page_size:
+                        break
+                    parent, _, index = page[page_size - 1]
+                    after = (parent, index)
             if len(edge_rows) > edge_budget:
                 raise RuntimeError(
                     f"source lineage exceeds bounded work limit ({limit})"
@@ -236,24 +269,85 @@ def canonical_frontier(
         leaf_set: min(group, key=lambda node: (-node.depth, node.node_id))
         for leaf_set, group in by_leaf_set.items()
     }
-    leaf_sets = list(representatives)
-    for index, left in enumerate(leaf_sets):
-        for right in leaf_sets[index + 1 :]:
-            if left & right and not (left <= right or right <= left):
-                raise CanonicalFrontierOverlapError(
-                    "summary lineages partially overlap without containment"
-                )
+    by_size: dict[int, list[frozenset[int]]] = {}
+    for leaf_set in representatives:
+        by_size.setdefault(len(leaf_set), []).append(leaf_set)
 
-    maximal = {
-        leaf_set
-        for leaf_set in leaf_sets
-        if not any(leaf_set < other for other in leaf_sets)
-    }
-    selected_ids = {
-        representatives[leaf_set].node_id
-        for leaf_set in maximal
-    }
+    # Sort only distinct sizes. Their sum is bounded by the total leaf memberships.
+    latest_by_leaf: dict[int, int] = {}
+    selected_ids: set[int] = set()
+    for size in sorted(by_size, reverse=True):
+        for leaf_set in by_size[size]:
+            node_id = representatives[leaf_set].node_id
+            previous = latest_by_leaf.get(next(iter(leaf_set)))
+            # In descending size order, each earlier overlapping set must contain
+            # this set. Then all leaves share the same most recent set (or none).
+            for leaf_id in leaf_set:
+                if latest_by_leaf.get(leaf_id) != previous:
+                    raise CanonicalFrontierOverlapError(
+                        "summary lineages partially overlap without containment"
+                    )
+                latest_by_leaf[leaf_id] = node_id
+            if previous is None:
+                selected_ids.add(node_id)
     return [node for node in nodes if node.node_id in selected_ids]
+
+
+@dataclass(frozen=True)
+class RollupCalendar:
+    """The days, weeks and months of rollups and ``lcm_recent``: UTC unless local days are on.
+
+    Instants stay in UTC. Days are counted as dates, because a local day can last 23 or 25 hours.
+    """
+
+    name: str = "UTC"
+    enabled: bool = False
+
+    @classmethod
+    def from_config(cls, config):
+        if not getattr(config, "local_days", False):
+            return UTC_CALENDAR
+        return cls(config.summary_time_zone, enabled=True)
+
+    @property
+    def zone(self) -> tzinfo:
+        return timezone.utc if self.name == "UTC" else ZoneInfo(self.name)
+
+    def bounds(self, kind: str, anchor: date) -> tuple[datetime, datetime]:
+        """The UTC instants that start the period and the next one."""
+        try:
+            start, end = period_bounds(kind, anchor, self.zone)
+            return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        except OverflowError as exc:  # A local midnight of year 1 or 9999 can lie outside the UTC range.
+            raise ValueError("period is outside the supported date range") from exc
+
+    def day(self, instant: datetime | float) -> date:
+        """The date of an instant in this zone."""
+        if isinstance(instant, datetime):
+            return instant.astimezone(self.zone).date()
+        return datetime.fromtimestamp(instant, self.zone).date()
+
+    def has_day(self, day: date) -> bool:
+        """False for a date the zone skipped, such as 30 December 2011 in Apia."""
+        start, end = self.bounds("day", day)
+        return start < end
+
+
+UTC_CALENDAR = RollupCalendar()
+ROLLUP_ZONE_KEY = "rollup_time_zone"
+
+
+def stored_rollup_zone(connection) -> str | None:
+    """The zone the store's rollups were built for; ``None`` means UTC days."""
+    try:
+        row = connection.execute(
+            "SELECT value FROM metadata WHERE key=?", (ROLLUP_ZONE_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: metadata":
+            raise
+        return None
+    return row[0] if row else None
 
 
 @dataclass(frozen=True)
@@ -265,6 +359,7 @@ class RecentPeriodWindow:
     end: datetime
     rollup_kind: str
     subday: bool = False
+    calendar: RollupCalendar = UTC_CALENDAR
 
 
 def _utc_now(now: datetime | None) -> datetime:
@@ -275,10 +370,6 @@ def _utc_now(now: datetime | None) -> datetime:
     return now.astimezone(timezone.utc)
 
 
-def _day_start(value: date) -> datetime:
-    return datetime.combine(value, time.min, tzinfo=timezone.utc)
-
-
 def _checked_date_add(value: date, days: int) -> date:
     try:
         return value + timedelta(days=days)
@@ -286,41 +377,42 @@ def _checked_date_add(value: date, days: int) -> date:
         raise ValueError("period is outside the supported date range") from exc
 
 
-def _exclusive_day_end(value: date) -> datetime:
-    return _day_start(_checked_date_add(value, 1))
+def period_bounds(kind: str, anchor: date, zone: tzinfo) -> tuple[datetime, datetime]:
+    """Return consecutive local midnights bounding the anchored day, ISO week or month."""
+    if kind == "day":
+        start, days = anchor, 1
+    elif kind == "week":
+        start, days = _checked_date_add(anchor, -anchor.weekday()), 7
+    elif kind == "month":
+        start = anchor.replace(day=1)
+        days = monthrange(start.year, start.month)[1]
+    else:
+        raise ValueError("period kind must be day, week or month")
+    end = _checked_date_add(start, days)
+    return datetime.combine(start, time.min, tzinfo=zone), datetime.combine(end, time.min, tzinfo=zone)
 
 
-def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPeriodWindow:
+def parse_recent_period(
+    period: str, *, now: datetime | None = None, calendar: RollupCalendar = UTC_CALENDAR,
+) -> RecentPeriodWindow:
     """Parse an ``lcm_recent`` period into a deterministic UTC window."""
     if not isinstance(period, str) or not period.strip():
         raise ValueError("period is required")
 
     requested = " ".join(period.strip().lower().split())
     current = _utc_now(now)
-    today = current.date()
+    today = calendar.day(current)
+
+    def anchored(kind: str, anchor: date) -> RecentPeriodWindow:
+        start, end = calendar.bounds(kind, anchor)
+        return RecentPeriodWindow(requested, start, end, kind, calendar=calendar)
 
     if requested == "today":
-        start = _day_start(today)
-        return RecentPeriodWindow(requested, start, _exclusive_day_end(today), "day")
-
+        return anchored("day", today)
     if requested == "yesterday":
-        yesterday = _checked_date_add(today, -1)
-        start = _day_start(yesterday)
-        return RecentPeriodWindow(requested, start, _exclusive_day_end(yesterday), "day")
-
-    if requested == "week":
-        week_start = _checked_date_add(today, -today.weekday())
-        start = _day_start(week_start)
-        return RecentPeriodWindow(
-            requested, start, _day_start(_checked_date_add(week_start, 7)), "week"
-        )
-
-    if requested == "month":
-        month_start = today.replace(day=1)
-        start = _day_start(month_start)
-        month_last = month_start.replace(day=monthrange(today.year, today.month)[1])
-        end = _exclusive_day_end(month_last)
-        return RecentPeriodWindow(requested, start, end, "month")
+        return anchored("day", _checked_date_add(today, -1))
+    if requested in {"week", "month"}:
+        return anchored(requested, today)
 
     date_match = re.fullmatch(r"date:(\d{4}-\d{2}-\d{2})", requested)
     if date_match:
@@ -328,18 +420,34 @@ def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPe
             parsed_date = date.fromisoformat(date_match.group(1))
         except ValueError as exc:
             raise ValueError("period date must be a valid YYYY-MM-DD") from exc
-        start = _day_start(parsed_date)
-        return RecentPeriodWindow(
-            requested, start, _exclusive_day_end(parsed_date), "day"
-        )
+        return anchored("day", parsed_date)
+
+    month_match = re.fullmatch(r"month:(\d{4}-\d{2})", requested)
+    if month_match:
+        try:
+            month = date.fromisoformat(f"{month_match.group(1)}-01")
+        except ValueError as exc:
+            raise ValueError("period month must be a valid YYYY-MM") from exc
+        return anchored("month", month)
+
+    week_match = re.fullmatch(r"week:(\d{4})-w(\d{2})", requested)
+    if week_match:
+        try:
+            monday = date.fromisocalendar(int(week_match.group(1)), int(week_match.group(2)), 1)
+        except ValueError as exc:
+            raise ValueError("period week must be a valid ISO YYYY-Www") from exc
+        start, end = calendar.bounds("week", monday)
+        iso = monday.isocalendar()
+        return RecentPeriodWindow(f"week:{iso.year:04d}-W{iso.week:02d}", start, end, "week", calendar=calendar)
 
     days_match = re.fullmatch(r"(\d+)d", requested)
     if days_match:
         days = int(days_match.group(1))
         if days <= 0:
             raise ValueError("day period must be at least 1d")
-        start = _day_start(_checked_date_add(today, -(days - 1)))
-        return RecentPeriodWindow(requested, start, _exclusive_day_end(today), "day")
+        start, _ = calendar.bounds("day", _checked_date_add(today, -(days - 1)))
+        _, end = calendar.bounds("day", today)
+        return RecentPeriodWindow(requested, start, end, "day", calendar=calendar)
 
     hours_match = re.fullmatch(r"last (\d+)h", requested)
     if hours_match:
@@ -350,9 +458,9 @@ def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPe
             start = current - timedelta(hours=hours)
         except OverflowError as exc:
             raise ValueError("hour period is outside the supported date range") from exc
-        return RecentPeriodWindow(requested, start, current, "day", subday=True)
+        return RecentPeriodWindow(requested, start, current, "day", subday=True, calendar=calendar)
 
     raise ValueError(
         "period must be one of: today, yesterday, Nd, week, month, "
-        "date:YYYY-MM-DD, last Nh"
+        "date:YYYY-MM-DD, month:YYYY-MM, week:YYYY-Www, last Nh"
     )

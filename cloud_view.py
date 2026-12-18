@@ -22,6 +22,7 @@ TABLES = {'sqlite_*': 'global', 'messages': 'session', 'summary_nodes': 'session
           'message_relations': 'link', 'metadata': 'metadata', 'host_uid_bindings': 'message',
           'occurrence_bindings': 'message', 'stamp_observations': 'message', 'ledger_emissions': 'message',
           'ingest_views': 'lineage', 'lineage_marks': 'lineage', 'summary_node_provenance': 'node',
+          'lcm_message_copy': 'message',
           'lcm_embedding_profile': 'global', 'lcm_migration_state': 'global', 'ledger_meta': 'global'}
 for _name in ('lcm_embedding_meta', 'lcm_embedding_vectors', 'lcm_embedding_binary'):
     TABLES[_name] = 'node'
@@ -35,9 +36,16 @@ for _index in ('messages_fts', 'messages_fts_stem', 'nodes_fts'):
     for _suffix in ('data', 'idx', 'content', 'docsize', 'config'):
         TABLES[f'{_index}_{_suffix}'] = 'full-text'
 METADATA = {**dict.fromkeys(('capture:forgotten:', 'capture:compact:', 'capture:fork:',
-                            'capture:local_gc:', 'rotation_predecessor_session:'), 'session'),
-            **dict.fromkeys(('capture:cursor:', 'capture:pending:', 'capture:ended:'), 'lineage')}
+                            'capture:local_gc:', 'rotation_predecessor_session:',
+                            'r3a_event_refresh:'), 'session'),
+            **dict.fromkeys(('capture:cursor:', 'capture:pending:', 'capture:ended:'), 'lineage'),
+            'legacy_coverage_line:': 'node'}
 LINEAGES = ('claude-code:',)
+# Copy markers of removed rows and, while something is being forgotten, markers whose own row is gone (an older
+# release deleted it without its marker), which would still carry a forgotten text's hash. The orphan term is
+# gated so orphans alone never turn an unfiltered build into a filtering one.
+COPY_MARKER_CONDITION = ('store_id IN M OR copy_of IN M OR ((EXISTS (SELECT 1 FROM R) OR EXISTS (SELECT 1 FROM M)) '
+                         'AND NOT EXISTS (SELECT 1 FROM messages kept WHERE kept.store_id = lcm_message_copy.store_id))')
 COPY_ID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 VIEW = r'view-[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{16}'
 FLOOR = 5_000_000_000
@@ -113,13 +121,15 @@ def plan(conn, removed, row_ids):
                   'session_lineage': 'child_session_id IN R OR parent_session_id IN R',
                   'lcm_lifecycle_state': 'current_session_id IN R OR last_finalized_session_id IN R',
                   'message_relations': 'store_id IN M OR related_store_id IN M',
-                  'metadata': "metadata_hit(key) OR (key LIKE 'rotation_predecessor_session:%' AND value IN R)",
+                  'metadata': ("metadata_hit(key) OR (key LIKE 'rotation_predecessor_session:%' AND value IN R) "
+                               "OR key IN (SELECT 'legacy_coverage_line:' || id FROM N)"),
                   'host_uid_bindings': 'store_id IN M OR lineage_hit(lineage_key)',
                   'occurrence_bindings': 'store_id IN M OR lineage_hit(lineage)',
                   'stamp_observations': 'occ_id IN O OR lineage_hit(lineage)',
                   'ledger_emissions': 'recovered_store_id IN M OR next_occ_id IN O OR lineage_hit(lineage) OR EXISTS (SELECT 1 FROM json_each(source_store_ids) WHERE value IN M)',
                   'ingest_views': 'lineage_hit(lineage)', 'lineage_marks': 'lineage_hit(lineage)',
-                  'summary_node_provenance': 'node_id IN N', 'lcm_chunk_meta': 'store_id IN M'}
+                  'summary_node_provenance': 'node_id IN N', 'lcm_chunk_meta': 'store_id IN M',
+                  'lcm_message_copy': COPY_MARKER_CONDITION}
     for table in ('lcm_embedding_meta', 'lcm_embedding_vectors', 'lcm_embedding_binary'):
         conditions[table] = 'CAST(embedded_id AS INTEGER) IN N'
     for table in ('lcm_chunk_vectors', 'lcm_chunk_binary'):
@@ -157,7 +167,7 @@ def connect(database, removed, readonly=True):
     conn.create_function('lineage_hit', 1, lambda v: lineage(v) in removed)
     def metadata_hit(key):
         for prefix, kind in METADATA.items():
-            if key.startswith(prefix):
+            if kind != 'node' and key.startswith(prefix):
                 value = key[len(prefix):]
                 return (lineage(value) if kind == 'lineage' else value) in removed
         return False

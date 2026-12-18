@@ -46,10 +46,10 @@ def completed(a: dict) -> bool:
     return bool(a["ended"]) and not end.get("failed") and end.get("kind") != "cancel"
 
 
-# Hosts without agent/turn_preflight.py's re-anchor after a post-tool compaction (0.21.5 adds it): upstream v2026.9.14
-# (0.21.3) and v2026.9.21 (0.21.4). Only there does bind() license a dangling-tail notice.
-HOSTS_WITHOUT_POST_TOOL_REANCHOR = frozenset({"345cd2b057a452236de401d3534b8502a7465e8d",
-                                              "d337b736aa1e8ebecfab043842d13e4a2d2f48a3"})
+# Hosts without agent/turn_preflight.py's re-anchor after a post-tool compaction (0.21.5 adds it): upstream v2026.9.21
+# (0.21.4). Only there does bind() license a dangling-tail notice. The 0.21.3 floor pin left the set with the Hermes
+# 1.0.3 floor (#3586); every pinned host re-anchors.
+HOSTS_WITHOUT_POST_TOOL_REANCHOR = frozenset({"d337b736aa1e8ebecfab043842d13e4a2d2f48a3"})
 
 
 def _dispatches(a, gaps, failures):
@@ -73,17 +73,18 @@ def _dispatches(a, gaps, failures):
     failures += [f"{a['tag']}: unplanned host dispatch of {d['name']}" for d in free]
 
 
-def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices: bool = False) -> dict:
+def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices: bool = False,
+         verify_projection=None) -> dict:
     """Per completed attempt: gaps (dispatch never happened -> UNSUPPORTED), failures (wrong/failed/incomplete/unseen
     result, unplanned dispatch -> FAIL) and the expected keys. Calls of unfinished attempts may be stored at most once.
 
-    ``wire_notices``: floor-0.21.3 (345cd2b0) does not re-anchor the turn after a post-tool compaction, so its request
-    copy replaces this turn's live results with its own dangling-tail notice (agent/replay_cleanup.py) while the host
-    persists the dispatched result. Only for a completed dispatch with a ``result_sha256`` that the probe saw so
+    ``wire_notices``: a host without the post-tool re-anchor (0.21.3, 0.21.4) does not re-anchor the turn after a
+    post-tool compaction, so its request copy replaces this turn's live results with its own dangling-tail notice
+    (agent/replay_cleanup.py) while the host persists the dispatched result. Only for a completed dispatch with a ``result_sha256`` that the probe saw so
     flagged (``host_wire_notice``) is the expected key the dispatch's result, and only with ``license_wire_notices``
     (a host in HOSTS_WITHOUT_POST_TOOL_REANCHOR); each such call is recorded. The licence does not depend on the
     result's semantic validity (``ok``, #1098): a failed result is its own failure above."""
-    gaps, failures, expected, loose, wire_notices = [], [], Counter(), set(), []
+    gaps, failures, expected, loose, wire_notices, projections = [], [], Counter(), set(), [], []
     for a in atts:
         issues, g = a.get("tool_issues", []), lineage_of(a)
         if not completed(a):
@@ -91,7 +92,9 @@ def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices:
                 loose |= {(g, "call", c["id"], c["name"], canon(c["args"]))}
                 loose |= {k for k in [(g, "tool", c["id"], s["sha"]) for s in a.get("tool_seen", []) if s["id"] == c["id"]]}
             continue
-        seen = {s["id"]: s for s in a.get("tool_seen", [])}
+        seen = {}
+        for s in a.get("tool_seen", []):
+            seen.setdefault(s["id"], s)  # Only the next request witnesses this dispatch.
         for c, d in _dispatches(a, gaps, failures):
             expected[(g, "call", c["id"], c["name"], canon(c["args"]))] += 1
             if license_wire_notices and c["id"] in seen and seen[c["id"]].get("host_wire_notice") \
@@ -99,10 +102,17 @@ def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices:
                 expected[(g, "tool", c["id"], d["result_sha256"])] += 1
                 wire_notices.append({"id": c["id"], "notice_sha256": seen[c["id"]]["sha"], "result_sha256": d["result_sha256"]})
             elif c["id"] in seen:
-                expected[(g, "tool", c["id"], seen[c["id"]]["sha"])] += 1
+                observation, result = seen[c["id"]], d.get("result_sha256")
+                key = observation["sha"]
+                if "projection" in observation and key != result:  # the plugin shortened it: never a stored row
+                    receipt = verify_projection and verify_projection(a["tag"], g, observation, result)
+                    projections += [receipt] if receipt else []
+                    key = result if receipt else f"unverified projection {key}"
+                expected[(g, "tool", c["id"], key)] += 1
             else:
                 failures.append(f"{a['tag']}: the result of {c['id']} never reached the next provider request")
-    return {"gaps": gaps, "failures": failures, "expected": expected, "loose": loose, "wire_notices": wire_notices}
+    return {"gaps": gaps, "failures": failures, "expected": expected, "loose": loose, "wire_notices": wire_notices,
+            "projections": projections}
 
 
 def stored_keys(rows, lineage=lambda sid: "chat", *, store_ids=None) -> Counter:

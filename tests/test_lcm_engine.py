@@ -1177,10 +1177,10 @@ class TestEngineABC:
             result = instance.compress(self._oversized_bypass_messages(), current_tokens=123)
 
             assert result == [{"role": "system", "content": "native compacted"}]
-            assert init_kwargs[0]["config_context_length"] == 272_000
+            assert init_kwargs[0]["config_context_length"] == 500_000
             assert any(call[0] == "start" and call[1] == "auxiliary:session" for call in calls)
             assert any(
-                call[0] == "update_model" and call[1].get("context_length") == 272_000
+                call[0] == "update_model" and call[1].get("context_length") == 500_000
                 for call in calls
             )
         finally:

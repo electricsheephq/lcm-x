@@ -61,6 +61,8 @@ def test_bounded_pass_discloses_then_drain_and_fresh_ingest_stay_clear(engine, t
     assert payload["provenance"]["coverage"][task] == "full"
     assert payload["degraded"] is True
     assert "semantic index catching up" in payload["degraded_reason"]
+    if task == "summary":
+        assert f"({record(engine, task)['remaining']} rows not yet embedded)" in payload["degraded_reason"]
     assert record(engine, task)["remaining"] > 0
     backfill(engine, task, limit=100, incremental=incremental)
     assert record(engine, task)["remaining"] == 0
@@ -453,7 +455,7 @@ def test_atomic_ingest_defers_backlog_mark_until_outer_commit(engine, abort):
 @pytest.mark.parametrize("atomic", [True, False])
 def test_backlog_policy_error_preserves_ingest(engine, monkeypatch, caplog, atomic):
     engine._config.embedding_provider = "voyage"
-    assert not embedding_provider._automatic_chunks_allowed(engine._config)
+    assert not embedding_provider._automatic_chunks_allowed(engine._config, include_cloud=False)
     store = engine._store
     assert not store._conn.in_transaction
     message = {"role": "user", "content": "cobalt survives backlog policy error"}

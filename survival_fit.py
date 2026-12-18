@@ -34,11 +34,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from .config import survival_reserve_fraction
+from .fresh_tail import _assistant_group_start
 from .host_uid import _valid_uid
 from .host_uid_emit import ADDRESS_KEYS, IDENTITY_KEYS, identity_emit_enabled, record_absorbed_message
-from .message_analysis import _is_codex_interim
+from .message_analysis import _is_codex_interim, _tool_call_id
 from .message_content import normalize_content_value
-from .reconcile import ReconcileMixin, _emission_identity
+from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, ReconcileMixin, _emission_identity
 from .store import _normalize_observed_at
 from .survival_codec import (
     _HEAD, _TAIL,
@@ -166,6 +167,22 @@ def survival_notice_text(count: int, ranges, rest=None) -> str:
     return _NOTICE_RANGES.format(n=count, first=min(bounds), last=max(bounds), calls=calls)
 
 
+class _HeldStoreIdMap(dict):
+    """A store-id map extended by the fit that keeps the uid map's ``held`` placeholder versions (mode on only)."""
+    held: dict
+
+
+def _extend_store_ids(store_ids, message_id, store_id):
+    """``store_ids`` plus one entry; a uid map's ``held`` survives the copy (a plain dict stays a plain dict)."""
+    held = getattr(store_ids, "held", None)
+    if held is None:
+        return {**store_ids, message_id: store_id}
+    extended = _HeldStoreIdMap(store_ids)
+    extended[message_id] = store_id
+    extended.held = held
+    return extended
+
+
 def survival_fit_notice(engine: Any, messages, shown_node_ids, *, left=(), carried=(), store_ids=None,
                         read: Optional[OutOfViewRead] = None) -> Optional[str]:
     """#2877: for a list about to be returned whose summary heads show ``shown_node_ids``, every range (in session
@@ -179,14 +196,37 @@ def survival_fit_notice(engine: Any, messages, shown_node_ids, *, left=(), carri
     carried = sorted({int(store_id) for store_id in carried} - set(left))
     if store_ids is None:
         store_ids = engine._get_store_id_map_for_messages([m for m in messages if m.get("role") != "system"])
-    listed = {store_ids[id(m)] for m in messages if id(m) in store_ids}
+    listed_by_message = {id(m): store_ids[id(m)] for m in messages if id(m) in store_ids}
+    # A UID-bound placeholder shows the bytes of its held version, if one exists.
+    # With just the canonical binding, the mapped row may contain the full output.
+    held = getattr(store_ids, "held", None)
+    if held is not None:
+        version_of = {}
+        for version, canonical in held.items():
+            version_of.setdefault(int(canonical), int(version))
+        pruned = {id(m): listed_by_message[id(m)] for m in messages
+                  if id(m) in listed_by_message and m.get("role") == "tool"
+                  and m.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER}
+        targets = set(pruned.values()) - version_of.keys()
+        stored_placeholders = set()
+        if targets:
+            stored_placeholders = {store_id for (store_id,) in engine._store.connection.execute(
+                "SELECT store_id FROM messages WHERE content = ? AND store_id IN (SELECT value FROM json_each(?))",
+                (_HERMES_PRUNED_TOOL_PLACEHOLDER, json.dumps(sorted(targets))),
+            )}
+        for message_id, target in pruned.items():
+            if target in version_of:
+                listed_by_message[message_id] = version_of[target]
+            elif target not in stored_placeholders:
+                del listed_by_message[message_id]
+    listed = set(listed_by_message.values())
     if (read is None or not read.kept <= shown <= read.roots_read
             or any(x not in read.position and x not in read.sessions for x in (*left, *carried))):
         read = read_out_of_view(engine._store, session, shown, also=[*left, *carried, *listed])
-    # a listed row with no store id still shows its content (Claude F8)
+    # Rows without a matching stored identity still show their actual content (Claude F8).
     in_view = {read.keys[store_id] for store_id in listed if store_id in read.keys} | {
         _copy_key(m.get("role"), normalize_content_value(m.get("content")), m.get("tool_calls"), m.get("tool_call_id"))
-        for m in messages if id(m) not in store_ids and m.get("role") != "system"}
+        for m in messages if id(m) not in listed_by_message and m.get("role") != "system"}
 
     def seen(store_id) -> bool:
         key = read.keys.get(store_id)
@@ -266,6 +306,31 @@ class FitPlan:
     emergency_span: List[Dict[str, Any]]
 
 
+def _survival_list_start(rows):
+    return next((i for i, row in enumerate(rows) if not isinstance(row, dict) or row.get("role") != "system"), len(rows))
+
+
+def _older_step_ends(body, start):
+    """Ends of complete steps before the newest complete one."""
+    ends = []
+    while start < len(body) and body[start].get("role") == "assistant":
+        end = start + 1
+        while (end < len(body) and body[end].get("role") == "assistant"
+               and _is_codex_interim(body[end - 1]) and not body[end - 1].get("tool_calls")):
+            end += 1
+        opener = body[end - 1]
+        first_result = end
+        while end < len(body) and _assistant_group_start(body, end) == first_result - 1:
+            end += 1
+        calls = [_tool_call_id(call) for call in opener.get("tool_calls") or ()]
+        results = [str(row.get("tool_call_id") or "").strip() for row in body[first_result:end]]
+        if sorted(calls) != sorted(results) or (not calls and _is_codex_interim(opener)):
+            break
+        ends.append(end)
+        start = end
+    return ends[:-1]
+
+
 class SurvivalFitMixin:
     """Mixed into LCMEngine; reads ``self._store``, ``self._config`` and ``self.context_length``."""
 
@@ -314,7 +379,7 @@ class SurvivalFitMixin:
         return min(window // 2, previous[1]) if window > 0 else previous[1]
 
     def _survival_fit_args(self, messages, observed_tokens, reason: str, recovery: bool, *,
-                           automatic: bool = False) -> Dict[str, Any]:
+                           automatic: bool = False, attempt: Optional[int] = None) -> Dict[str, Any]:
         """#608: the fit's reason and caps. A recovery attempt (the host's ``bypass_cooldown``) fits under the
         rejected request's size (``observed_tokens``, else the input's measure) and under the threshold."""
         threshold = int(getattr(self, "threshold_tokens", 0) or 0)
@@ -325,7 +390,9 @@ class SurvivalFitMixin:
             return {"reason": reason}
         return {"reason": f"recovery_attempt:{reason}",
                 "window_cap": observed_tokens if _positive_int(observed_tokens) else self._survival_measure(messages),
-                "request_cap": int(threshold * _RECOVERY_THRESHOLD_SHARE) if threshold > 0 else None}
+                "request_cap": int(threshold * _RECOVERY_THRESHOLD_SHARE) if threshold > 0 else None,
+                **({"retry": (attempt, self._survival_measure(messages[_survival_list_start(messages):]) // 2
+                              if attempt == 2 else None)} if attempt is not None else {})}
 
     def _survival_generated(self, message, store_id=None, *, carrier_cache=None) -> bool:
         """LCM's own regenerated context (summaries, carriers): derived from stored rows, never a row."""
@@ -357,7 +424,7 @@ class SurvivalFitMixin:
 
     def _survival_fit(self, messages, result, observed_tokens, reason: str, *, after_exception: bool = False,
                       window_cap: Optional[int] = None, request_cap: Optional[int] = None,
-                      summary_failure: str = "", fit_cause: str = ""):
+                      summary_failure: str = "", fit_cause: str = "", refit_without_omission=None, retry=None):
         """``result``, or the fitted list when ``result`` is over the survival budget."""
         if not self._session_id or self._bypasses_lcm_context_management():
             return result
@@ -369,7 +436,8 @@ class SurvivalFitMixin:
         if budget is None or not isinstance(result, list) or not result:
             return result
         before = self._survival_measure(result)
-        if before <= budget:
+        if before <= budget and (retry is None or retry[0] == 1 or (
+                retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
         if exit_fit and window_budget is not None and before > window_budget:
             # #2039: keep exit headroom when whole turns suffice, with the plain at-risk semantics.
@@ -380,17 +448,36 @@ class SurvivalFitMixin:
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap, log_skip=False)
             if plan is None:
                 return self._survival_fit(messages, result, observed_tokens, reason,
-                                          after_exception=after_exception, summary_failure=summary_failure, fit_cause=fit_cause)
+                                          after_exception=after_exception, summary_failure=summary_failure, fit_cause=fit_cause,
+                                          **({"refit_without_omission": refit_without_omission} if refit_without_omission else {}))
             exit_fit = False
         else:
+            first = retry == (1, None)
             plan, persisted = self._plan_survival_fit(
                 messages, result, observed_tokens, before, budget, reason, exit_fit=exit_fit,
-                after_exception=after_exception, window_cap=window_cap, request_cap=request_cap)
+                after_exception=after_exception, window_cap=window_cap, request_cap=request_cap,
+                **({"retry": retry} if retry and not first else {}))
+            if first:
+                if self._survival_measure(plan.fitted if plan else result) > budget:
+                    carrier = self._survival_cut_carrier
+                    steps, _ = self._plan_survival_fit(
+                        messages, result, observed_tokens, before, budget, reason, exit_fit=False,
+                        after_exception=after_exception, window_cap=window_cap, request_cap=request_cap, retry=retry)
+                    if steps is not None:
+                        plan = steps
+                    else:
+                        self._survival_cut_carrier = carrier
+                        retry = None
+                else:
+                    retry = None
         if plan is None:
             return result
+        if refit_without_omission is not None and (restored := refit_without_omission(plan.fitted)) is not None:
+            return restored
         fitted = self._apply_survival_fit(result, plan, before, budget, reason,
                                           after_exception=after_exception, persisted=persisted, exit_fit=exit_fit,
-                                          summary_failure=summary_failure, fit_cause=fit_cause)
+                                          summary_failure=summary_failure, fit_cause=fit_cause,
+                                          **({"attempt": retry[0]} if retry else {}))
         if fitted is not result:
             from .engine import _stamp_generated_model_only
             # Pure DAG-verified scaffold only: carriers include human text. Keep
@@ -402,11 +489,10 @@ class SurvivalFitMixin:
 
     def _plan_survival_fit(self, messages, result, observed_tokens, before: int, budget: int, reason: str, *,
                            exit_fit: bool, after_exception: bool = False, window_cap: Optional[int] = None,
-                           request_cap: Optional[int] = None, log_skip: bool = True) -> tuple[Optional[FitPlan], bool]:
+                           request_cap: Optional[int] = None, log_skip: bool = True, retry=None) -> tuple[Optional[FitPlan], bool]:
         """Select a fit and preserve the pre-cut durability proof for the caller's apply step."""
-        system = 0
-        while system < len(result) and isinstance(result[system], dict) and result[system].get("role") == "system":
-            system += 1
+        system = _survival_list_start(result)
+        retry_args = {"retry": retry} if retry else {}
         # #650: LCM's summary prefix right after the system slot (on Hermes the first row, role user) stays
         # when whole oldest turns can leave instead and the final list fits the budget; else the old rule.
         # Only rows of proven provenance are the prefix, never a phrase match: a summary row whose DAG node
@@ -429,17 +515,18 @@ class SurvivalFitMixin:
         keep_from = self._fresh_tail_start(result) if exit_fit else None
         cut = None
         if exit_fit or prefix > system:
-            cut = self._survival_cut(result, prefix, budget, persisted, reason, store_ids, True, **({"keep_from": keep_from} if exit_fit else {}))
+            cut = self._survival_cut(result, prefix, budget, persisted, reason, store_ids, True,
+                                     **({"keep_from": keep_from} if exit_fit else {}), **retry_args)
         if cut is None and prefix > system:
             last = result[prefix - 1]
             if (self._generated_context_carrier_remainder(last) is not None
                     and self._is_literal_user_text(last["content"], self._bound_user_text(store_ids.get(id(last))))):
                 cut = self._survival_cut(result, prefix, budget, persisted, reason, store_ids, True,
-                                         keep_from=keep_from, split_literal=True)
+                                         keep_from=keep_from, split_literal=True, **retry_args)
                 # A headroom-only exit can leave the input intact if the verified span cannot fit.
                 if cut is None and not exit_fit:
                     cut = self._survival_cut(result, prefix - 1, budget, persisted, reason, store_ids, True,
-                                             keep_from=keep_from)
+                                             keep_from=keep_from, **retry_args)
         if exit_fit:
             # #668: headroom drops whole turns without projecting or cutting into the fresh tail.
             if cut is None:
@@ -455,7 +542,7 @@ class SurvivalFitMixin:
             hard_cap = (int(self.context_length) - self._survival_host_overhead(messages, observed_tokens)
                         if window_cap is None and request_cap is None else None)
             cut = cut or self._survival_cut(result, system, budget, persisted, reason, store_ids, False,
-                                            hard_cap=hard_cap)
+                                            hard_cap=hard_cap, **retry_args)
         if cut is None:
             return None, persisted
         fitted, count, ids, projected, notice = cut
@@ -520,7 +607,7 @@ class SurvivalFitMixin:
 
     def _survival_cut(self, result, lead: int, budget: int, persisted: bool, reason: str, store_ids,
                       whole_turns: bool, keep_from: Optional[int] = None, hard_cap: Optional[int] = None, *,
-                      split_literal: bool = False):
+                      split_literal: bool = False, retry=None):
         """``(fitted, count, ids, projected, notice)`` with ``result[:lead]`` kept, else None. The cut is the
         oldest whole-turn one whose FINAL list (notice included) fits; with ``whole_turns`` there is no
         projection. A carrier ending the kept prefix is split: its user row leaves with its turn, and the
@@ -546,14 +633,14 @@ class SurvivalFitMixin:
             if identity_emit_enabled():  # site 18 (R3-5): the summary part keeps the engine uid
                 summary_uid = self._carrier_user_row_identity(carrier, body[0])
             if id(carrier) in store_ids:
-                naming_ids = store_ids = {**store_ids, id(body[0]): store_ids[id(carrier)]}
+                naming_ids = store_ids = _extend_store_ids(store_ids, id(body[0]), store_ids[id(carrier)])
             else:
                 # This fit runs before the new carrier's occurrence proof is published (#2895).
                 for emission in getattr(self, "_pending_emission_candidates", ()):
                     source_id = (emission.get("retained_source") or {}).get("store_id")
                     if (source_id and emission.get("kind") == "carrier" and emission.get("row") is carrier
                             and carrier["content"] == emission["span"] + remainder and source_id not in store_ids.values()):
-                        naming_ids = {**store_ids, id(body[0]): source_id}
+                        naming_ids = _extend_store_ids(store_ids, id(body[0]), source_id)
                         break
 
         body_ids = {id(m) for m in body}
@@ -585,11 +672,11 @@ class SurvivalFitMixin:
         def noticed_system(notice):
             return {**head[0], "content": self._survival_with_notice(head[0].get("content"), notice)}
 
-        def build(cut: int, kept, reply=None):
+        def build(cut: int, kept, reply=None, retained=None):
             nonlocal formed
             formed = None
             kept_ids = {id(row) for row in kept}  # live rows: identity, one pass (not kept x dropped)
-            dropped = [m for m in body[:cut] if m is not reply and id(m) not in kept_ids]
+            dropped = [m for m in body[:cut] if m is not reply and m is not retained and id(m) not in kept_ids]
             mapped = sorted(naming_ids[id(message)] for message in dropped if id(message) in naming_ids)
             # coverage reads the counted rows only: a generated carrier's id never stands in for an unmapped row
             counted = [m for m in dropped if m is literal or not self._survival_generated(
@@ -660,10 +747,17 @@ class SurvivalFitMixin:
         shorter_fit = None
         shorter_parts = shorter_carrier = None  # bound with shorter_fit, read only once it is set
         cumulative_fits = False
+        attempt, list_cap = retry or (1, None)
+
+        def fits(rows):
+            return (self._survival_measure(rows) <= budget
+                    and (list_cap is None or self._survival_measure(rows[_survival_list_start(rows):]) <= list_cap))
+
+        cut = 0
         for index in users:
             if keep_from is not None and len(head) + index > keep_from:
                 break  # the cut would drop a protected row
-            kept, reply = keep_reply(index, body[index:]) if index == users[-1] else (body[index:], None)
+            kept, reply = keep_reply(index, body[index:]) if index == users[-1] and attempt < 3 else (body[index:], None)
             dropped = [m for m in body[:index] if m is not reply]
             if index and not all(durable(message) for message in dropped):
                 break  # never omit a row that is not durably stored
@@ -675,8 +769,12 @@ class SurvivalFitMixin:
                     continue  # scaffold alone is not cut; a longer region may add covered stored rows
             if not index:
                 continue
+            if reply is None or durable(reply):
+                cut = index  # a retry builds this cut again without the reply
+            if attempt >= 3:
+                continue
             fitted, count, ids, notice = build(index, kept, reply)
-            if self._survival_measure(fitted) <= budget:
+            if fits(fitted):
                 if shorter_fit is None or shorter_parts <= always.union(*(optional.get(id(m), ()) for m in kept)):
                     return accepted(fitted, count, ids, kept, notice)
                 cumulative_fits = True
@@ -689,26 +787,51 @@ class SurvivalFitMixin:
                 if shown_parts:
                     short_notice = header + _NOTICE_END
                     short = [noticed_system(short_notice), *fitted[1:]]
-                    if self._survival_measure(short) <= budget:
+                    if fits(short):
                         shorter_fit = (short, count, ids, kept, short_notice)
                         shorter_parts, shorter_carrier = shown_parts, formed
         # A headroom-only exit keeps the input if no cumulative cut fits.
         if shorter_fit is not None and (covered is None or cumulative_fits):
             formed = shorter_carrier
             return accepted(*shorter_fit)
+        retained = reply = None
+        if retry:
+            kept = body[cut:]
+            if users and cut == users[-1]:
+                start = cut + 1
+                for end in _older_step_ends(body, start):
+                    if not all(durable(row) for row in body[start:end]):
+                        break
+                    cut, retained = end, body[users[-1]]
+                    kept = [retained, *body[cut:]]
+                    start = end
+                    if attempt < 3:
+                        fitted, count, ids, notice = build(cut, kept)
+                        if fits(fitted):
+                            return accepted(fitted, count, ids, kept, notice)
+            if attempt == 1 and retained is None:
+                return None
+            fitted, count, ids, notice = build(cut, kept)
+            if fits(fitted):
+                return accepted(fitted, count, ids, kept, notice)
         if whole_turns:
             return None
-        # the newest user turn alone is over budget: a bounded projection of it
-        cut = users[-1] if users else 0
-        if not all(durable(message) for message in body[:cut]):
-            logger.warning("LCM survival fit skipped: an over-budget list holds rows not yet stored (reason=%s)", reason)
-            return None
-        noticed = build(cut, body[cut:])[0][:len(head)]  # the head as returned: its notice counts too
+        if not retry:
+            # The newest turn alone is over budget.
+            cut = users[-1] if users else 0
+            if not all(durable(message) for message in body[:cut]):
+                logger.warning("LCM survival fit skipped: an over-budget list holds rows not yet stored (reason=%s)", reason)
+                return None
+            kept = body[cut:]
+            fitted = build(cut, kept)[0]
+        noticed = fitted[:len(head)]  # the head as returned: its notice counts too
         head_tokens = self._survival_measure(noticed)
-        kept = self._survival_projection(body[cut:], store_ids, budget - head_tokens,
+        limit = budget - head_tokens
+        kept = self._survival_projection(kept, store_ids, limit if list_cap is None else min(limit, list_cap),
                                          hard_cap=None if hard_cap is None else hard_cap - head_tokens)
-        kept, reply = keep_reply(cut, kept)
-        fitted, count, ids, notice = build(cut, kept, reply)
+        if not retry:
+            kept, reply = keep_reply(cut, kept)
+        fitted, count, ids, notice = build(cut, kept, reply, retained)
         return accepted(fitted, count, ids, kept, notice)
 
     @staticmethod
@@ -873,7 +996,7 @@ class SurvivalFitMixin:
         return any(_normalize_observed_at(rel.get("observed_at")) == stamp for rel in aliases)
 
     def _survival_record(self, reason, count, ids, before, after, budget, projected, notice, *, shortened=True,
-                         warn_user=True, summary_failure: str = "", fit_cause: str = "") -> None:
+                         warn_user=True, summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None) -> None:
         """Log the fit, update the doctor counter and warn the user once per conversation."""
         # Evidence travels with this pass, independent of its final status or the engine-wide budget.
         summary_failed = bool(summary_failure)
@@ -886,10 +1009,13 @@ class SurvivalFitMixin:
                 logger.debug("LCM survival fit: the uncovered-row count failed", exc_info=True)
                 uncovered = None
         if shortened:
+            line = ("LCM survival fit applied (reason=%s, conversation=%s, dropped_rows=%d, store_ids=%s..%s, "
+                    "uncovered_rows=%s, projected=%s, tokens=%d->%d, budget=%d)")
+            if attempt is not None:
+                line += f" attempt={attempt}"
             logger.log(
                 logging.INFO if reason.startswith("exit_fit:") else logging.WARNING,
-                "LCM survival fit applied (reason=%s, conversation=%s, dropped_rows=%d, store_ids=%s..%s, "
-                "uncovered_rows=%s, projected=%s, tokens=%d->%d, budget=%d)",
+                line,
                 reason, self._conversation_id or self._session_id, count, ids[0] if ids else "-", ids[-1] if ids else "-",
                 "unknown" if uncovered is None else uncovered, projected, before, after, budget,
             )
@@ -956,13 +1082,17 @@ class SurvivalFitMixin:
 
     def _apply_survival_fit(self, result, plan: FitPlan, before: int, budget: int, reason: str, *,
                             after_exception: bool, persisted: bool, exit_fit: bool,
-                            summary_failure: str = "", fit_cause: str = ""):
+                            summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None):
         """Apply the selected fit's diagnostics, cursor updates and carrier registration."""
         fitted, count, ids, projected, notice = plan.fitted, plan.count, plan.ids, plan.projected, plan.notice
         emergency = plan.emergency
         evidence = {"summary_failure": summary_failure, "fit_cause": fit_cause} if summary_failure or fit_cause else {}
+        if attempt is not None:
+            evidence["attempt"] = attempt
         after = self._survival_measure(fitted)
-        if after >= before:  # nothing stored could leave: the list is already as small as it gets
+        if after >= before and not (attempt is not None and len(fitted) < len(result)):
+            if attempt is not None and before <= budget:
+                return result
             logger.warning("LCM survival fit could not shorten the list (before=%d, budget=%d, reason=%s)",
                            before, budget, reason)
             self._survival_record(reason, 0, [], before, before, budget, False, "", shortened=False, **evidence)

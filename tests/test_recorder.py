@@ -659,6 +659,20 @@ def test_arguments_are_parameters_only(recorded):
 
 
 @needs312
+def test_the_host_store_handles_are_recorded_as_set_only(lab):
+    module, ctx = lab.load(lab.home())
+    rec, engine = _recorder(), ctx.offered
+    engine.bind_session_state(session_id="s1", persistence=object())
+    rec.writer.drain(5)
+    reader = importlib.import_module(module.__name__ + ".recorder_read")
+    reading = reader.read(rec.proc)
+    bind = next(e for e in reading["roots"] if e["name"] == "bind_session_state")
+    assert bind["args"]["persistence"] == reader.Ref("set", True)
+    assert bind["args"]["session_db"] == reader.Ref("set", False)
+    assert not reading["status"]["marks"] or not any(m.get("unsupported") for m in reading["status"]["marks"].values())
+
+
+@needs312
 def test_summary_attempt_fields_and_classifier_parity(lab):
     class Overloaded(Exception):
         status = 429
@@ -1367,8 +1381,10 @@ def test_fix_r1_06_exit_releases_stack_and_engine(lab, mode):
     assert ref() is None
     rec.stopped = None
     ctx.offered.should_compress(1)
-    rec.writer.drain(5)
-    assert [e for e in recorder_module_events(rec) if e.get("name") == "should_compress"][-1]["parent_seq"] is None
+    assert rec.writer.drain(30), "recorder did not flush after should_compress"
+    events = [e for e in recorder_module_events(rec) if e.get("name") == "should_compress"]
+    assert events, "flushed recorder contains no should_compress event"
+    assert events[-1]["parent_seq"] is None
 
 
 @needs312

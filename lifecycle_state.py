@@ -11,6 +11,7 @@ This is the smallest viable substrate for cross-turn/session lifecycle state:
 from __future__ import annotations
 
 import functools
+import json
 import sqlite3
 import threading
 import time
@@ -19,10 +20,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from .aux_session import _DELEGATE_SOURCE
+from .config import identity_anchor_enabled
 from .db_bootstrap import (
     configure_connection,
+    conversation_owns_stored_id,
+    held_checkpoint,
     owned_conversation_clause,
     refuse_schema_version_too_new,
+    rotation_predecessor_session_ids,
     run_versioned_migrations,
 )
 from .sqlite_session import ConnectionPolicy, open_connection
@@ -31,6 +37,75 @@ from .head_copy import known_head_copy_ids
 
 _OWNERSHIP_QUERY_MAX_RANGES = 200
 _BIND_CAS_ATTEMPTS = 8
+COMPACTION_COMMIT_PROOF_METADATA_PREFIX = "compaction_commit_proof"
+HOST_OCCURRENCE_SNAPSHOT_PREFIX = "host_occurrence_snapshot"
+
+
+def reowned_session_rows_key(session_id: str) -> str:
+    return f"reowned_session_rows:{session_id}"
+
+
+def reowned_emission_prefix(prefix: str) -> str:
+    return f"reowned_{prefix}"
+
+
+def provisional_publication_owners(
+    conn: sqlite3.Connection,
+    conversation_id: str | None,
+    session_id: str | None,
+    predecessors: list[str] | None = None,
+    *,
+    store_complete: bool = True,
+) -> dict[str, list[str]]:
+    """Session-id owners whose skipped rows a store-complete leaf can cover."""
+    if not store_complete or not identity_anchor_enabled():
+        return {}
+    if not conversation_id or not session_id or conversation_id == session_id:
+        return {}
+    if predecessors is None:
+        predecessors = rotation_predecessor_session_ids(conn, session_id)
+    chain = [session_id, *predecessors]
+    if conversation_id in chain:
+        return {}
+    binding = conn.execute(
+        "SELECT current_session_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if binding is None or binding[0] != session_id:
+        return {}
+    return {source: chain[index:] for index, source in enumerate(chain)}
+
+
+def select_unpublished_provisional_rows(
+    conn: sqlite3.Connection,
+    columns: str,
+    source: str,
+    owners: list[str],
+    start: int,
+    end: int | None,
+    limit: int = -1,
+    *,
+    publishing_node_id: int = 0,
+) -> list:
+    """Read eligible provisional rows; a prior leaf is proof for leaving its sources in place."""
+    return conn.execute(
+        f"""
+        WITH candidates AS MATERIALIZED (
+            SELECT store_id FROM messages
+            WHERE session_id = ? AND conversation_id IN (SELECT value FROM json_each(?))
+              AND store_id > ? AND store_id <= ? AND COALESCE(source, '') != ?
+        )
+        SELECT {columns} FROM candidates AS c CROSS JOIN messages USING (store_id)
+        WHERE c.store_id NOT IN (
+            SELECT source.value FROM summary_nodes AS node, json_each(node.source_ids) AS source
+            WHERE node.source_type = 'messages' AND node.node_id != ?
+              AND source.value IN (SELECT store_id FROM candidates)
+        )
+        ORDER BY c.store_id LIMIT ?
+        """,
+        (source, json.dumps(owners), start, end if end is not None else (1 << 63) - 1,
+         _DELEGATE_SOURCE, publishing_node_id, limit),
+    ).fetchall()
 
 
 class LifecycleBindingChangedError(RuntimeError):
@@ -39,6 +114,18 @@ class LifecycleBindingChangedError(RuntimeError):
 
 class LifecyclePublicationConflictError(RuntimeError):
     """Raised when compaction publication cannot prove its source frontier."""
+
+
+class LifecycleOtherWindowConflictError(LifecyclePublicationConflictError):
+    """The session's own publication met rows owned by another conversation."""
+
+    reason = "session_owned_by_other_window"
+
+    def __init__(self, other_conversation_id: str, store_ids: frozenset[int]) -> None:
+        super().__init__("Compaction publication source ownership changed")
+        self.other_conversation_id = other_conversation_id
+        self.store_ids = store_ids
+        self.row_count = len(store_ids)
 
 
 def _compaction_coverage_conflict_message(
@@ -98,7 +185,7 @@ class LifecycleState:
 
 
 class LifecycleStateStore:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, stuck_window_keys: dict[str, bool] | None = None):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
@@ -107,6 +194,7 @@ class LifecycleStateStore:
         # Serialize read-modify-write flows so concurrent binds/frontier
         # advances cannot interleave and regress the checkpoint.
         self._lock = threading.RLock()
+        self._stuck_window_keys = stuck_window_keys if stuck_window_keys is not None else {}
         self._init_db()
 
     def _init_db(self) -> None:
@@ -127,7 +215,7 @@ class LifecycleStateStore:
         conn = getattr(self, "_conn", None)
         if conn is not None:
             try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                held_checkpoint(conn)
             except sqlite3.Error:
                 pass
             conn.close()
@@ -896,6 +984,21 @@ class LifecycleStateStore:
             conn.rollback()
             raise
 
+    def _clear_stuck_window_candidate(self, conn, session_id, *, before=None):
+        """Keep the one recorded refusal in step with the durable frontier (#3211)."""
+        key = f"stuck_window_candidate:{session_id}"
+        if key not in self._stuck_window_keys:
+            return False
+        if before is None:
+            conn.execute("DELETE FROM metadata WHERE key=?", (key,))
+            return True
+        else:
+            return bool(conn.execute(
+                "DELETE FROM metadata WHERE key=? AND "
+                "CASE WHEN json_valid(value) THEN json_extract(value, '$.frontier') < ? ELSE 0 END",
+                (key, before),
+            ).rowcount)
+
     def advance_frontier(
         self,
         conversation_id: str | None,
@@ -908,6 +1011,7 @@ class LifecycleStateStore:
             state = self.get_by_conversation(conversation_id)
             if state is None or state.current_session_id != session_id:
                 return state
+            frontier = int(frontier_store_id or 0)
             now = time.time()
             conn = self._conn
             assert conn is not None
@@ -922,11 +1026,15 @@ class LifecycleStateStore:
                     updated_at = ?
                 WHERE conversation_id = ? AND current_session_id = ?
                 """,
-                (int(frontier_store_id or 0), now, conversation_id, session_id),
+                (frontier, now, conversation_id, session_id),
             )
             if cursor.rowcount == 0:
                 return self.get_by_conversation(conversation_id)
+            cleared = frontier > state.current_frontier_store_id and self._clear_stuck_window_candidate(
+                conn, session_id, before=frontier)
             conn.commit()
+            if cleared:
+                self._stuck_window_keys.pop(f"stuck_window_candidate:{session_id}", None)
             return self.get_by_conversation(conversation_id)
 
     @staticmethod
@@ -985,6 +1093,11 @@ class LifecycleStateStore:
         filter_exclusion_proofs: dict[int, Any] | None = None,
         carried_ranges: list[tuple[str, int, int]] | None = None,
         copy_exclusion_proofs: dict[int, int] | None = None,
+        copy_matches=None,
+        reowned_store_ids: list[int] | None = None,
+        publisher_is_delegate=None,
+        *,
+        store_complete: bool = True,
     ) -> int:
         """Validate and stage one contiguous compaction-frontier advance.
 
@@ -1038,17 +1151,15 @@ class LifecycleStateStore:
         snapshot_ids = sorted(
             set(all_covered_ids + excluded_ids + list(exclusion_proofs) + list(copy_proofs.values()))
         )
-        snapshot_rows = conn.execute(
-            """
+        snapshot_sql = """
             SELECT m.store_id, m.session_id, m.conversation_id, m.content, m.role,
                    m.tool_call_id, m.tool_calls, m.tool_name
             FROM json_each(?) AS source
             CROSS JOIN messages AS m
             WHERE m.store_id = source.value
             ORDER BY m.store_id
-            """,
-            (str(snapshot_ids),),
-        ).fetchall()
+        """
+        snapshot_rows = conn.execute(snapshot_sql, (str(snapshot_ids),)).fetchall()
         if (
             [int(row[0]) for row in snapshot_rows] != snapshot_ids
             or not all(row_is_owned(row) for row in snapshot_rows)
@@ -1056,7 +1167,107 @@ class LifecycleStateStore:
             raise LifecyclePublicationConflictError(
                 "Compaction publication source ownership changed"
             )
-        if any(str(row[2] or "").strip() not in {"", conversation_id} for row in snapshot_rows):
+        reowned_ids = []
+        reowned_from = set()
+        predecessors = None
+        if conversation_id != session_id and any(
+            not conversation_owns_stored_id(conversation_id, row[2]) for row in snapshot_rows
+        ):
+            binding = conn.execute(
+                "SELECT current_session_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if binding is not None and binding[0] == session_id:
+                predecessors = rotation_predecessor_session_ids(conn, session_id)
+                chain = [session_id, *predecessors]
+                position = {source: index for index, source in enumerate(chain)}
+                provisional_ids = [
+                    int(row[0]) for row in snapshot_rows
+                    if row[1] in position and row[2] in position
+                    and position[row[1]] <= position[row[2]]
+                ] if conversation_id not in position else []
+            else:
+                provisional_ids = []
+            if provisional_ids:
+                selected = conn.execute(
+                    """
+                    SELECT store_id, conversation_id, session_id FROM messages
+                    WHERE COALESCE(source, '') != ?
+                      AND store_id IN (SELECT value FROM json_each(?))
+                      AND store_id NOT IN (
+                          SELECT source.value
+                          FROM summary_nodes AS node, json_each(node.source_ids) AS source
+                          WHERE node.source_type = 'messages' AND node.node_id != ?
+                            AND source.value IN (SELECT value FROM json_each(?))
+                      )
+                    ORDER BY store_id
+                    """,
+                    (_DELEGATE_SOURCE, str(provisional_ids), publication_node_id, str(provisional_ids)),
+                ).fetchall()
+                reowned_ids = [int(row[0]) for row in selected]
+                if reowned_ids:
+                    updated = conn.execute(
+                        "UPDATE messages SET conversation_id = ? "
+                        "WHERE store_id IN (SELECT value FROM json_each(?))",
+                        (conversation_id, str(reowned_ids)),
+                    ).rowcount
+                    if updated != len(reowned_ids):
+                        raise LifecyclePublicationConflictError("Compaction publication re-owned row count changed")
+                    reowned_from = {row[1] for row in selected}
+                    # Keep the exact occurrences for a later bind to the original session-id
+                    # conversation. The receipt rolls back with the ownership and frontier.
+                    own_session_rows: dict[str, list[int]] = {}
+                    for store_id, old_owner, source_session in selected:
+                        if old_owner == source_session:
+                            own_session_rows.setdefault(source_session, []).append(store_id)
+                    for source_session, store_ids in own_session_rows.items():
+                        conn.execute(
+                            """
+                            INSERT INTO metadata (key, value) VALUES (?, ?)
+                            ON CONFLICT(key) DO UPDATE SET value = CASE WHEN
+                                json_type(CASE WHEN json_valid(metadata.value) THEN metadata.value END) = 'array'
+                            THEN (
+                                SELECT json_group_array(value) FROM (
+                                    SELECT value FROM json_each(metadata.value) WHERE type = 'integer'
+                                    UNION SELECT value FROM json_each(excluded.value)
+                                )
+                            ) ELSE excluded.value END
+                            """,
+                            (reowned_session_rows_key(source_session), json.dumps(store_ids)),
+                        )
+                        # The gateway can replace the session-keyed proof after this
+                        # commit. Keep the old window's proof and its digest twin together.
+                        proof_key = f"{COMPACTION_COMMIT_PROOF_METADATA_PREFIX}:{source_session}"
+                        snapshot_key = f"{HOST_OCCURRENCE_SNAPSHOT_PREFIX}:{source_session}"
+                        conn.execute(
+                            """
+                            INSERT INTO metadata (key, value)
+                            SELECT 'reowned_' || saved.key, saved.value
+                            FROM metadata AS saved, metadata AS proof
+                            WHERE saved.key IN (?, ?) AND proof.key = ? AND json_extract(
+                                CASE WHEN json_valid(proof.value) THEN proof.value END, '$.conversation_id'
+                            ) = ?
+                            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                            """,
+                            (proof_key, snapshot_key, proof_key, source_session),
+                        )
+                    snapshot_rows = conn.execute(snapshot_sql, (str(snapshot_ids),)).fetchall()
+        offending = [row for row in snapshot_rows if not conversation_owns_stored_id(conversation_id, row[2])]
+        if offending:
+            if predecessors is None:
+                predecessors = rotation_predecessor_session_ids(conn, session_id)
+            provisional_sessions = {session_id, *predecessors}
+            conflict_sessions = provisional_sessions if conversation_id in provisional_sessions else {session_id}
+            if all(row[1] in conflict_sessions for row in offending):
+                owners = {row[2] for row in offending}
+                if len(owners) == 1 and not (publisher_is_delegate and publisher_is_delegate()):
+                    other_conversation_id, = owners
+                    if conn.execute(
+                        "SELECT 1 FROM lcm_lifecycle_state WHERE conversation_id = ?", (other_conversation_id,),
+                    ).fetchone():
+                        raise LifecycleOtherWindowConflictError(
+                            other_conversation_id, frozenset(int(row[0]) for row in offending),
+                        )
             raise LifecyclePublicationConflictError(
                 "Compaction publication source ownership changed"
             )
@@ -1077,8 +1288,9 @@ class LifecycleStateStore:
                 (str(twin_ids),),
             ).fetchall()}
             for copy, twin in copy_proofs.items():
-                if (twin >= copy or tuple(snapshot_by_id[copy][3:]) != tuple(snapshot_by_id[twin][3:])
-                        or twin not in node_covered):
+                same = tuple(snapshot_by_id[copy][3:]) == tuple(snapshot_by_id[twin][3:])
+                if (twin >= copy or twin not in node_covered or not (
+                        same or copy_matches and copy_matches(conn, snapshot_by_id[copy], snapshot_by_id[twin]))):
                     raise LifecyclePublicationConflictError("Compaction publication copy exclusion changed")
         owned_ranges = [(session_id, expected_frontier, covered_end)]
         owned_ranges.extend(
@@ -1108,15 +1320,24 @@ class LifecycleStateStore:
                 [*ownership_args, *owned_args],
             ).fetchall():
                 rows_by_store_id[int(row[0])] = row
+        # A store-complete leaf may read skipped provisional rows. Recheck the
+        # interval here too: a row discovered only now must roll back this leaf.
+        provisional_owners = provisional_publication_owners(
+            conn, conversation_id, session_id, predecessors, store_complete=store_complete,
+        )
+        for source, start, end in owned_ranges:
+            if owners := provisional_owners.get(source):
+                for row in select_unpublished_provisional_rows(
+                    conn, "store_id, session_id", source, owners, start, end, publishing_node_id=publication_node_id,
+                ):
+                    rows_by_store_id[int(row[0])] = row
         rows = [rows_by_store_id[store_id] for store_id in sorted(rows_by_store_id)]
         authoritative_ids = [int(row[0]) for row in rows]
         proven_ids = sorted(covered_ids + excluded_ids)
-        copies = known_head_copy_ids(conn, store_ids=sorted(
-            (rows_by_store_id.keys() - set(excluded_ids)) | set(all_covered_ids)
-        ))
-        # A copy a leaf already covers is published as covered, as v0.30.2 does; never a publication conflict,
-        # which would return the host list unchanged and stop every later pass on the same chunk.
-        copies -= set(all_covered_ids) | set(covered_ids)
+        # A covered or explicitly excluded row is already accounted for.
+        # Only the remaining rows can change the authoritative coverage.
+        unproven_ids = rows_by_store_id.keys() - set(all_covered_ids) - set(excluded_ids)
+        copies = known_head_copy_ids(conn, store_ids=sorted(unproven_ids))
         authoritative_ids = [store_id for store_id in authoritative_ids if store_id not in copies]
         if authoritative_ids != proven_ids:
             raise LifecyclePublicationConflictError(
@@ -1164,4 +1385,25 @@ class LifecycleStateStore:
             session_id,
             covered_end,
         )
+        self._clear_stuck_window_candidate(conn, session_id)
+        if reowned_ids:
+            # Preserve the provisional frontier for its old nodes without leaving S current
+            # twice. A stale engine can still write new provisional rows for a later leaf.
+            now = time.time()
+            conn.execute(
+                """
+                UPDATE lcm_lifecycle_state
+                SET current_session_id = NULL, current_frontier_store_id = 0,
+                    last_finalized_session_id = :sid, last_finalized_at = :now, updated_at = :now,
+                    last_finalized_frontier_store_id = CASE
+                        WHEN last_finalized_session_id = :sid
+                         AND (last_reset_at IS NULL OR COALESCE(last_finalized_at, 0) >= last_reset_at)
+                        THEN MAX(current_frontier_store_id, last_finalized_frontier_store_id)
+                        ELSE current_frontier_store_id END
+                WHERE conversation_id IN (SELECT value FROM json_each(:owners)) AND current_session_id = :sid
+                """,
+                {"sid": session_id, "now": now, "owners": json.dumps(sorted(reowned_from))},
+            )
+        if reowned_store_ids is not None:
+            reowned_store_ids[:] = reowned_ids
         return covered_end

@@ -101,7 +101,8 @@ def classify_summary_outcome(attempt: SummaryAttempt, facts: SummaryOutcomeFacts
                 (budget_bound and cast(float, call_timeout) >= 0.9 * full_window)
                 or (deadline_installed and ended >= facts.usable_deadline - 1.0)
             )
-            hang = bool(used_window and ended - started >= 0.9 * full_window)
+            # #3450: a merge that leaves a leaf its usual time may get less than that itself: its cut is no hang.
+            hang = bool(used_window and wall >= 0.9 * full_window and wall >= facts.leaf_reserve)
             return SummaryOutcome(SummaryOutcomeKind.BUDGET_CUT, hang=hang,
                                   record_hang=facts.breaker_present and hang)
     if result and facts.accepts_result:

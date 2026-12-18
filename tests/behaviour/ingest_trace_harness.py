@@ -5,7 +5,7 @@ FTS statements use exactly the reconcile harness exclusion. Store observers
 call the real method once; failures are injected only at the SQLite boundary.
 """
 from __future__ import annotations
-from tests.messages_snapshot import messages_snapshot_columns
+from tests.messages_snapshot import messages_snapshot_columns, summary_nodes_snapshot_columns
 
 import argparse
 import ast
@@ -64,6 +64,12 @@ DIAGNOSTIC_ATTRIBUTES = frozenset({
     "_replay_identity_memo", "_storage_ready",
     # Ingest restores these labels for the session-end diagnostic; the proof itself is observed.
     "_compress_commit_publication", "_compress_commit_reason",
+    # T1-604b checks the runtime counter and wall-clock time through /lcm status.
+    "_sidecar_recovery_failures",
+    # #2924 T1-657: how many restart walks ran again on the per-candidate loop (a row changed mid-walk).
+    "_walk_reruns",
+    # #2924 T1-670: restart-walk seconds, reported on the deadline yield line only.
+    "_walk_seconds",
 })
 # FROZEN inventory, never generated from _ingest_messages at observation time.
 OBSERVED_ATTRIBUTES = frozenset({
@@ -104,6 +110,7 @@ OBSERVED_ATTRIBUTES = frozenset({
     "_ingest_lock_guard", "_ingest_lock_records", "_ingest_lock_totals", "_ingest_lock_warned",
     "_ledger_rollback_failures_published", "_ledger_adopted", "_ledger_rebind_too_large", "_frozen_ledger_prepared", "_frozen_tail_reached",
     "_compress_calls", "_compress_refusal", "_emission_handle", "_pressure_yield_reset_epoch",
+    "_compress_commit_call", "_replaced_list_proof",
 }) | DIAGNOSTIC_ATTRIBUTES
 Trace = list[str]
 Message = dict[str, Any]
@@ -400,6 +407,8 @@ def snapshot(engine: Any, canonical: IngestCanonical) -> dict[str, Any]:
                                             "_frozen_ledger_prepared",  # Transient attempt, cleared before return.
                                             "_frozen_tail_reached",  # Queue-decision flag; pending tails retain the outcome.
                                             "_compress_calls", "_emission_handle",
+                                            # #3513: kept for a start or an end; every ingest clears the record.
+                                            "_compress_commit_call", "_replaced_list_proof",
                                             "_pressure_yield_reset_epoch",  # Binding check for the pending refusal.
                                             "_ledger_rollback_failures_published",
                                             "_ledger_adopted",  # Commit-only optimization; observed in the attribute stream.
@@ -446,8 +455,10 @@ def snapshot(engine: Any, canonical: IngestCanonical) -> dict[str, Any]:
     from hermes_lcm.store import _INGEST_LEDGER_TABLES
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
               if r[0] not in _INGEST_LEDGER_TABLES]
+    projections = {"messages": messages_snapshot_columns(conn),
+                   "summary_nodes": summary_nodes_snapshot_columns(conn)}
     state["tables"] = {name: canonical.value([tuple(row) for row in conn.execute(
-                           f'SELECT {messages_snapshot_columns(conn) if name == "messages" else "*"} FROM "{name}" '
+                           f'SELECT {projections.get(name, "*")} FROM "{name}" '
                            + ("WHERE step_name != 'ingest_ledger_v1' " if name == "lcm_migration_state" else "") + 'ORDER BY 1')])
                        for name in tables if not name.startswith(("messages_fts", "sqlite_"))}
     return state
@@ -873,6 +884,8 @@ def observe(case: Scenario, root: Path, *, payloads: list[str] | None = None) ->
             return conn
 
         patch.setattr(sqlite3, "connect", connect)
+        # The golden holds the statements for an SQLite without the WAL-reset bug (#1085).
+        patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "sqlite_wal_reset_affected", lambda: False)
         token_module = importlib.import_module("hermes_lcm.tokens")
         counter = token_module._count_tokens_cached
 

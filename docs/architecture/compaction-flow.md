@@ -31,7 +31,7 @@ flowchart TD
   FB --> OUT
   CN --> ASM["Assembly: summary block, raw rows, fresh tail"]
   ASM --> FIT["Exit fit, counter A': window and exit cap only, never the depth target; drops only rows a summary covers"]
-  FIT --> OUT["Return the list; the host commits; status reports target, fixed load, whole prompt after, met or not"]
+  FIT --> OUT["Return the list; the host commits; status reports target, fixed load, after-pass estimate, met or not"]
 ```
 
 | Counter | What it measures | Where |
@@ -43,8 +43,13 @@ flowchart TD
 
 The depth check adds the proactive recall budget when recall is enabled. It
 also adds the observed fixed load when the host supplied no prompt figure for
-this pass. Status measures the final list, including any recall block, and adds
-fixed load.
+this pass. `whole_prompt_tokens_after` is the plugin's estimate of the final
+list, including any recall block, plus fixed load.
+`provider_prompt_tokens_next_request` records the first positive provider prompt
+count from a main-path response after the pass. A response without a positive
+count leaves the field `null` while it waits for a later response. If another
+compaction call, a reset or a conversation change comes first, the field stays
+`null`.
 
 A retry can stop as soon as it adopts a committed prefix that meets the depth
 target. It then returns the adopted summary and skips post-leaf condensation.
@@ -65,3 +70,173 @@ saving before the first leaf check. Each stored post-leaf condensation group
 refreshes the estimate and closes catch-up as soon as it reaches the target.
 Forced, overflow and recovery passes, non-default foreground settings, and
 passes with the ratio unset or zero use the base admission budget.
+
+## Prepared leaves: preparation, match and refusal
+
+Background leaf preparation (`background_leaf_prep_enabled`, off by default)
+summarises chunks of stored rows between turns, so that a later pass can
+publish them without a model call. A prepared leaf is used only when the pass
+would have built the same leaf itself. Otherwise the whole prepared chain is
+dropped and the pass summarises that range in the foreground, as it does with
+preparation off.
+Before choosing a chunk, the worker restores saved lists and objects when
+the file marks their form. It reads unmarked media files as text unless the
+text has the form of a saved list or object. Then it stops before the row
+and lets a later compaction read the live message. It also stops before a
+row whose media or tool file cannot be read.
+
+For saved tool text, the worker and the turn keep a preview of the beginning
+and end. Saved previews take at most an eighth of the active leaf input budget
+together, newest first. On a larger first try for messages that the chat no
+longer shows, the turn's previews take only the room still free under that
+try's budget, because the try is sized to the time left and the window. The turn counts that try's whole text again
+before sending it, and sends it without previews if they would take it over that budget. A try in the turn that
+follows a failed one shows no previews; the worker keeps its previews on such a try. In the
+turn a source of up to twice the summary asked for, or twice
+`LCM_L3_TRUNCATE_TOKENS` if that is more (4,000 tokens by default), gets none,
+because a summary must be shorter than its source. The turn stops reading at
+the first preview that does not fit, so it can omit a smaller, older one. It
+leaves the placeholder in place when the file is missing or invalid, and for a
+saved list or object. The turn can tell from the ends of a saved file that it
+holds a list or object and skip reading the whole file. A saved list or
+object recognised this way gets no excerpt in the turn, even when it does not
+decode back to its saved form; the worker still shows one. The preview room
+such an excerpt used goes to older saved text. The worker reads a
+large raw text from its file and keeps the placeholder when the file is missing.
+A turn shows a user's large text as
+its placeholder until the engine restarts, so the worker can read more of it
+than that turn. Both cut it to the chunk limit, and a long reply beside it can
+be cut too.
+
+When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
+`LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
+preparation job also plan summary merges. The worker runs the leaf step first.
+Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. The worker can prepare merges even when the leaf level rule prepares no
+leaves. A merge that returns a last-resort result is eligible again when its
+sources or summary route change. A threshold sweep can publish matching
+in-memory merges without a model call. A cached merge keeps its original focus
+hint.
+
+### Between turns
+
+```mermaid
+flowchart TD
+  T["Turn ends, new rows stored"] --> P{"Preparation due?"}
+  P -->|no| IDLE["Nothing is prepared"]
+  P -->|yes| SL["Take the oldest whole chunk above the frontier"]
+  SL --> G{"Call allowed?"}
+  G -->|no| WAIT["Stop; the next turn tries again"]
+  G -->|yes| SUM["One summary call, result kept in memory"]
+  SUM -->|"more to cover"| SL
+  SUM -->|"covered, or 16 leaves"| RDY["Prepared chain ready for the next pass"]
+```
+
+- **Preparation due:** preparation is on, no turn is in flight, no ignore
+  patterns are set, and the host prompt figure is at or above the preparation
+  line (the trigger minus 15% of the window).
+- **The oldest whole chunk:** stored rows above the frontier, ending at a unit
+  boundary, never reaching into the fresh tail. A partial chunk waits for more
+  rows.
+- **Call allowed:** preparation has its own limit
+  (`background_leaf_prep_max_calls` per `background_leaf_prep_window_s`), needs
+  at least two foreground calls left, and needs the summary route available.
+- **Covered:** down to the low-water mark plus one chunk. While threshold
+  sweeps are on (`threshold_full_sweep_enabled`) and a depth target is set
+  below the low-water mark, the depth target takes its place.
+- **Both steps pause** when the host allows a single
+  auxiliary compression call (`auxiliary.compression.max_concurrency: 1`),
+  or while a provider quota stop is in force for the profile. Leaves also wait
+  when the low-water mark is not positive or when 2,000 or more rows wait
+  above the frontier.
+
+### At a compaction pass
+
+```mermaid
+flowchart LR
+  C["Prepared chain at the frontier"] --> K{"All checks pass?"}
+  K -->|yes| PUB{"Publish, no model call: stored?"}
+  PUB -->|"yes: next prepared leaf"| K
+  PUB -->|"conflict at the store"| EX["Drop the chain; the pass ends through its publication-failure exit"]
+  K -->|no| REF["Refuse: drop the rest of the chain and log the reason"]
+  REF --> FG["The foreground summarises that range"]
+```
+
+The checks, in the order the pass makes them:
+
+1. The prepared leaf belongs to this session and was made with the current
+   summary route.
+2. The probe passes the three checks below.
+3. The real leaf input, built next, passes the same three checks.
+4. The stored rows still match the digest taken at preparation.
+
+- A pass matches prepared leaves in its ordinary leaf loop whenever
+  preparation is on. It skips the match on a forced overflow pass, for a leaf
+  made only of hidden backlog, and in a pass limited to no-call work.
+- **The probe** walks the host list to the slice's last stored row. It is not
+  cut by the foreground token budget and never enters the fresh tail.
+- **The three checks** of steps 2 and 3 are the next three bullets. The real
+  leaf input makes them in this order. The probe makes the tool-call check and
+  the coverage check first and compares the rows last, so a probe that would
+  fail both reports the tool-call refusal.
+- **Exactly the slice's rows:** a leaf built here would consume the same stored
+  rows the prepared summary read, no more and no fewer.
+- **Tool calls keep their results:** no call is separated from its result by
+  the cut (see the last paragraph of this section).
+- **Every removed row covered:** each host row the publication removes is
+  represented in the prepared summary's sources.
+- **Stored rows unchanged:** the rows still match the digest taken at
+  preparation.
+- **What a refusal logs:** a refusal at one of the checks, or a conflict at
+  publication, writes the rejection line with its reason. The detail line
+  follows only for `host_unit_split`, the reason of a failed check. A session,
+  route or digest mismatch writes the rejection line alone. Prepared leaves
+  that can no longer be reached from the frontier are dropped when the chain
+  is looked up, before any check: they are counted under `frontier_moved` in
+  the status counters and no log line is written.
+
+With both preparation switches on, a threshold sweep promotes ready leaves and
+publishes matching prepared merges first. It then runs foreground merges before
+foreground leaves, reserving time for one leaf, if the prefix started over the
+cap and remains over it. Otherwise it writes foreground leaves first and uses
+the remaining budget for foreground merges.
+In a pass that starts under the cap, prepared merges published before the leaves
+do not use up the first summary call, which starts without the time estimate check.
+
+With merge preparation off, an oversized prefix still gets foreground
+condensation before foreground leaves, after any ready chain promoted by the
+sweep. Prepared leaves live in memory only. When the cache is empty, the next
+turn above the preparation line prepares the chain again. Preparation does not
+run for a window whose preparation line is at or below 30% of the window.
+
+| Log line | Meaning |
+| --- | --- |
+| `LCM background leaf preparation call: ... leaf=N ... outcome=...` | One preparation call finished; `leaf` is its place in the chain; the outcome is `accepted`, `failed` or `quota_stop` |
+| `LCM background merge preparation call: ... group=N sources=N ... outcome=...` | One merge model attempt finished. The line includes its plan position, source count, token counts, elapsed seconds and outcome |
+| `LCM background leaf preparation quota stop: ... leaf=N backoff_seconds=...` | The provider refused the call for quota or billing. Preparation pauses for the whole profile for `summary_spend_backoff_seconds` |
+| `LCM summary spend guard tripped: N calls within ...` | A spend guard reached its limit and backs off for `summary_spend_backoff_seconds`. Background preparation's own guard no longer writes this line (#3443): at its limit it is a rate limit and writes the next line instead |
+| `LCM background preparation held by its spend guard: ... max_calls=N window_seconds=W` | A preparation job asked its own guard for a call and was refused (`background_leaf_prep_max_calls` calls already inside `background_leaf_prep_window_s`); a full window alone writes nothing, and the last permitted call can finish a job with no such line. The job returns, and once the oldest call has left the window the next job can try again; no backoff starts. Written at most once per window per profile; the `lcm_status` tool counts every held job as `held_by_spend_guard` (under `background_leaf_prep`). Foreground summaries are not affected |
+| `LCM promoted N prepared leaves: tokens_freed=...` | The pass published N prepared leaves |
+| `LCM prepared leaf promotion rejected: reason=... leaves=N` | A chain of N prepared leaves was dropped |
+| `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | The row at which the chain was refused and, where the line can tell, the check that failed (`site=match` for the probe, `site=input` for the real leaf input). For `site=match`, `tried` names the check. For `site=input`, `tried` is `na` and `empty_reason` names only the tool-group check (`removed_tool_group`) or an empty summary input (`empty_summary_input`); for the other two checks it is `none`, and `first_diff` gives the first row that differs, if one does |
+
+The detail line is followed by up to eight unmapped host-row diagnostics with metadata and hidden store-row match counts, plus an omission count when more rows qualify.
+
+| Refusal reason | What it means |
+| --- | --- |
+| `host_unit_split` | The probe or the real leaf input failed one of the three checks above. For the probe, `tried` in the detail line names the check: `unequal` (the rows a leaf would consume are not exactly the slice), `tool_group` or `removed_tool_group` (a tool call would be separated from its result), `row_unrepresented` (a removed host row is not in the prepared summary's sources). For the real leaf input, `empty_reason` is `removed_tool_group` for the tool-group check and `none` for the other two |
+| `frontier_moved` | The frontier changed while the leaf was being published, or prepared leaves could no longer be reached from the frontier when the chain was looked up. The second form shows in the status counters only; no log line is written |
+| `binding_changed` | The prepared leaf belongs to a different session than the one being compacted, or the session binding changed while the leaf was being published |
+| `route_fingerprint_mismatch` | The summary route or its settings changed after the leaf was prepared |
+| `coverage_digest_mismatch` | The stored rows the leaf covers changed after it was prepared |
+| `fence_conflict` | Another publication took that position first, found while the leaf was being published |
+| `stale_evicted` | The process-wide cache of prepared leaves passed 64 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
+
+The tool-group check treats a call and its result as one unit. It follows the
+rows the leaf reads, including stored rows the host list no longer shows, and
+then the host rows after the cut up to the next user or system row. It refuses
+when a result would stay in the list without its call, or a call without any
+result. A refusal at one of the checks costs the prepared chain for that pass
+only: nothing is removed from the store, and the foreground summarises the same
+rows. A conflict found while a prepared leaf is being published also drops the
+chain, but the pass then ends through its publication-failure exit, and a later
+pass handles those rows.

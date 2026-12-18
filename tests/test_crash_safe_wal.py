@@ -20,6 +20,7 @@ import pytest
 from hermes_lcm.db_bootstrap import (
     configure_connection,
     ensure_message_origin_columns,
+    sqlite_wal_reset_affected,
 )
 from hermes_lcm.store import MessageStore
 from hermes_lcm.dag import SummaryDAG
@@ -68,7 +69,8 @@ class TestConfigureConnectionPragmas:
         # After setting, PRAGMA wal_autocheckpoint returns the NEW value.
         val = conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
         conn.close()
-        assert val == 500, f"expected wal_autocheckpoint=500, got {val}"
+        expected = 0 if sqlite_wal_reset_affected() else 500  # #1085: see HeldCheckpointConnection
+        assert val == expected, f"expected wal_autocheckpoint={expected}, got {val}"
 
     def test_journal_size_limit(self, db_path: Path):
         conn = sqlite3.connect(str(db_path))

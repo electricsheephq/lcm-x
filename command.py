@@ -22,10 +22,14 @@ from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
 from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
 from .command_auth import CommandInvocation, Decision, authorize
+from .store_owner import StoreOwnerRefused
+from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
+from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
     _doctor_text as _doctor_text,
 )
-from .command_router import route
+from .command_map import _map_text as _map_text, _map_json_text as _map_json_text
+from .command_router import FALLBACK_HELP, route
 from .command_status import (
     _status_text as _status_text,
     _embedding_maintenance_status_lines as _embedding_maintenance_status_lines,
@@ -42,6 +46,7 @@ from .db_bootstrap import (
     remediate_interim_schema_stamp,
     repair_external_content_fts,
     sqlite_wal_reset_affected as sqlite_wal_reset_affected,
+    writer_connection,
 )
 from .diagnostics import (
     _has_lifecycle_fragmentation as _has_lifecycle_fragmentation,
@@ -81,10 +86,14 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
+from .rollup_periods import RollupCalendar, stored_rollup_zone
 from .rollup_store import RollupStore
+from .sqlite_util import _sqlite_savepoint
+from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_relations, delete_session_lineage, \
+from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
     run_session_purges, RecordsFormatError
+from .store import ensure_event_time_index
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
 from .host_uid import host_uid_doctor_lines as host_uid_doctor_lines
 from .chunking import (
@@ -95,7 +104,7 @@ from .chunking import (
     group_by_store_id,
     normalize_content_policy,
 )
-from .embedding_maintenance import clear_incremental_embedding_failures
+from .embedding_maintenance import clear_incremental_embedding_failures, cloud_bad_requests
 from .embedding_maintenance import incremental_embedding_state as incremental_embedding_state
 from .engine_registry import live_bound_session_ids
 from .retention import MAX_PREVIEW_CANDIDATES, scan_archive_candidates, scan_db_footprint
@@ -105,6 +114,7 @@ from .embedding_provider import (
     FastembedProvider,
     ProviderPreDispatchError,
     VoyageError,
+    _VOYAGE_BATCH_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_MAX_CHUNK_TOKENS,
     _VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
@@ -440,6 +450,7 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
     "voyage-4-large": 0.12,
     "voyage-4": 0.06,
     "voyage-4-lite": 0.02,
+    "voyage-context-4": 0.12,
     "voyage-context-3": 0.18,
     "voyage-3-lite": 0.02,
     "voyage-3.5-lite": 0.02,
@@ -499,6 +510,13 @@ def _fmt_size(num_bytes: int) -> str:
     return f"{value:.{precision}f} {units[unit]}"
 
 
+def _lcm_help_text(_tokens, engine) -> str:
+    calendar = RollupCalendar.from_config(getattr(engine, "_config", None))
+    if not calendar.enabled:
+        return _help_text()
+    return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
+
+
 def _help_text(error: str | None = None) -> str:
     lines = []
     if error:
@@ -508,16 +526,21 @@ def _help_text(error: str | None = None) -> str:
         "LCM command help",
         "- /lcm or /lcm status: show current LCM runtime/session status",
         "- /lcm doctor: run read-only LCM health checks",
+        "- /lcm map: read-only map of the prompt and the last threshold sweep, with a health scorecard (/lcm map json for JSON)",
         "- /lcm doctor clean: best-effort scan of obvious junk/noise session candidates without deleting anything",
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",
         "- /lcm doctor clean lifecycle apply: backup-first cleanup of empty lifecycle rows only",
+        "- /lcm doctor dedupe: read-only report of exact-copy markers",
+        "- /lcm doctor dedupe mark: backfill stored hashes and copy markers without deleting messages",
         "- /lcm doctor repair: read-only scan for SQLite/FTS index repair needs",
         "- /lcm doctor repair apply: backup-first repair/rebuild of message and summary FTS indexes",
+        "- /lcm doctor repair stuck-window [apply]: preview or arm a reset of the current stuck window",
         "- /lcm doctor repair level3: read-only scan for level 3 truncation fragments and the condensed nodes built on them",
         "- /lcm doctor repair level3 apply: backup-first re-summary of those nodes in place (ids and links kept)",
         "- /lcm doctor repair schema-stamp: read-only scan for an interim-build schema_version stamp ahead of the actual v5 shape",
         "- /lcm doctor repair schema-stamp apply: backup-first reset of an interim schema_version stamp back to the supported version",
+        "- /lcm doctor repair event-index [apply]: count messages or build the optional event-time index",
         "- /lcm doctor source: read-only scan for legacy blank-source rows",
         "- /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown",
         "- /lcm doctor retention: read-only retention analysis for stored session footprint and age",
@@ -902,6 +925,28 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
     }
 
 
+def _doctor_repair_dispatch(args: list[str], engine) -> str:
+    if not args:
+        return _doctor_repair_text(engine)
+    options = tuple(arg.lower() for arg in args)
+    if options not in (("event-index",), ("event-index", "apply")):
+        return _help_text(FALLBACK_HELP["doctor"])
+    messages = engine._store
+    title = "LCM doctor repair event-index"
+    apply = options[-1] == "apply"
+    if apply:
+        title += " apply"
+    try:
+        if not apply:
+            count = messages.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            return f"{title}\nstatus: dry-run\nmessages: {count}"
+        with messages.atomic(immediate=True):
+            status = ensure_event_time_index(messages.connection)
+    except sqlite3.Error as exc:
+        return f"{title}\nstatus: error\nerror: {exc}"
+    return f"{title}\nstatus: {status}"
+
+
 def _doctor_repair_text(engine) -> str:
     scan = _scan_fts_repair(engine)
     lines = [
@@ -981,6 +1026,18 @@ def _doctor_repair_apply_text(engine) -> str:
     ])
 
 
+def _doctor_repair_stuck_window_text(engine) -> str:
+    from .stuck_window import command
+
+    return command(engine)
+
+
+def _doctor_repair_stuck_window_apply_text(engine) -> str:
+    from .stuck_window import command
+
+    return command(engine, apply=True)
+
+
 def _doctor_repair_level3_text(engine) -> str:
     """#667: read-only report of level 3 fragment nodes and their condensed ancestors."""
     scan = scan_level3_fragments(engine)
@@ -1014,7 +1071,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 
 def _doctor_repair_level3_apply_text(engine) -> str:
-    """#667: backup-first in-place repair; one line per group, totals, then a second scan."""
+    """Report in-place repair outcomes, totals, and a second scan."""
     join_background_integrity_scans()
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
@@ -1023,6 +1080,8 @@ def _doctor_repair_level3_apply_text(engine) -> str:
     backup = result["backup"]
     if backup and backup["ok"]:
         lines += [f"backup_path: {backup['backup_path']}", f"backup_size: {_fmt_size(int(backup['backup_size']))}"]
+    elif backup is None and result["groups"]:
+        lines.append("backup: none (no repaired text was saved)")
     for number, group in enumerate(result["groups"], 1):
         head = f"group {number} (session {group['session_id']}, top node {group['top']}): {group['outcome']}"
         if group["outcome"] == "repaired":
@@ -1172,7 +1231,7 @@ def _doctor_repair_schema_stamp_apply_text(engine) -> str:
             "note: schema-stamp apply aborted before any schema change",
         ])
 
-    conn = sqlite3.connect(str(db_path))
+    conn = writer_connection(str(db_path))
     try:
         result = remediate_interim_schema_stamp(conn, apply=True)
     except sqlite3.Error as exc:
@@ -1527,6 +1586,11 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             f"SELECT 1 FROM {scope_table} AS scope "
             "WHERE scope.session_id = messages.session_id)"
         ))
+        delete_message_copy_marks(conn, (
+            f"SELECT store_id FROM messages WHERE EXISTS ("
+            f"SELECT 1 FROM {scope_table} AS scope "
+            "WHERE scope.session_id = messages.session_id)"
+        ))
         delete_chunk_inflight(conn, (
             f"SELECT store_id FROM messages WHERE EXISTS (SELECT 1 FROM {scope_table} AS scope "
             "WHERE scope.session_id = messages.session_id)"
@@ -1639,7 +1703,8 @@ def _doctor_clean_apply_text(engine) -> str:
             "note: cleanup apply aborted before any rows were deleted",
         ])
 
-    candidates = scan["candidates"]
+    candidates = [item for item in scan["candidates"]
+                  if not item["session_id"].startswith(SIDECAR_SESSION_PREFIX)]
     if not candidates:
         return "\n".join([
             "LCM doctor clean apply",
@@ -2001,8 +2066,15 @@ def _rollups_status_text(engine) -> str:
         "LCM temporal rollups",
         f"enabled: {_fmt_bool(status['enabled'])}",
         f"scope: {status['scope'] or '(unbound)'}",
-        "period | ready | stale | building | failed",
     ]
+    if "time_zone" in status:
+        lines.append(f"time_zone: {status['time_zone']}")
+    if "time_zone_configured" in status:
+        lines.append(
+            f"note: these rollups are days of {status['time_zone']}; the configured zone is "
+            f"{status['time_zone_configured']}; the next maintenance pass rebuilds them"
+        )
+    lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
         counts = status["counts"][kind]
         lines.append(
@@ -2048,7 +2120,7 @@ def _classify_rollup_build_outcome(
         return _RollupBuildOutcome.NO_SOURCE, None
 
     status = str(row.get("status") or "missing")
-    error = str(row.get("error") or "").strip() or None
+    error = rollup_builder.rollup_error_detail(str(row.get("error") or "")).strip() or None
     if status == "ready":
         return _RollupBuildOutcome.READY, None
     if status == "failed":
@@ -2080,13 +2152,14 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
         return _help_text("`/lcm rollups rebuild` period must be one of: day, week, month, all.")
+    calendar = RollupCalendar.from_config(engine._config)
     if len(tokens) == 2:
         try:
             target_date = date.fromisoformat(tokens[1])
         except ValueError:
-            return _help_text("`/lcm rollups rebuild` date must be a valid YYYY-MM-DD UTC date.")
+            return _help_text(f"`/lcm rollups rebuild` date must be a valid YYYY-MM-DD {calendar.name} date.")
     else:
-        target_date = datetime.now(timezone.utc).date()
+        target_date = calendar.day(datetime.now(timezone.utc))
 
     scope = engine.current_session_id
     targets = _rollup_period_targets(kind, target_date)
@@ -2102,9 +2175,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     store = None
     outcomes: list[_RollupRebuildResult] = []
     try:
-        store = RollupStore(engine._dag.db_path)
+        store = RollupStore(engine._dag.db_path, calendar)
         if store.connection is None:  # pragma: no cover - RollupStore initialization contract
             raise RuntimeError("temporal rollup store is unavailable")
+        # Seed only after the store is on this calendar.
+        store.reconcile_calendar()
         # Durably seed a stale row for EVERY requested target BEFORE applying the
         # per-pass build budget, so targets beyond the budget remain durably
         # 'stale' (not absent) and are built by later maintenance (maintainer #391
@@ -2116,7 +2191,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             [
                 (period_kind, period_start.isoformat(), scope)
                 for period_kind, period_start in targets
-            ]
+            ],
+            reset_retry=engine._config.rollup_from_first_level,
         )
 
         builders = {
@@ -2124,11 +2200,17 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "week": rollup_builder.build_week,
             "month": rollup_builder.build_month,
         }
+        def readback(period_kind, period_key):
+            # Read the row with the zone note: a row of another zone is never reported ready.
+            with store._write_lock, _sqlite_savepoint(store.connection):
+                return (store.get_rollup(period_kind, period_key, scope),
+                        (stored_rollup_zone(store.connection) or "UTC") != calendar.name)
+
         for index, (period_kind, period_start) in enumerate(targets):
             period_key = period_start.isoformat()
             if index >= limit:
-                row = store.get_rollup(period_kind, period_key, scope)
-                status = str(row["status"]) if row else "missing"
+                row, moved = readback(period_kind, period_key)
+                status = "time_zone" if moved else str(row["status"]) if row else "missing"
                 outcomes.append(
                     _RollupRebuildResult(
                         period_kind,
@@ -2148,8 +2230,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
             )
-            row = store.get_rollup(period_kind, period_key, scope)
+            row, moved = readback(period_kind, period_key)
             outcome, detail = _classify_rollup_build_outcome(result, row)
+            # Ready is only a build of one's own that published, in the zone the store has.
+            if moved or ((calendar.enabled or store.noted) and result is None and outcome is _RollupBuildOutcome.READY):
+                outcome, detail = _RollupBuildOutcome.SUPERSEDED, "time_zone" if moved else None
             outcomes.append(
                 _RollupRebuildResult(
                     period_kind,
@@ -2184,7 +2269,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         f"status: {top_status}",
         f"scope: {scope}",
         f"requested: {kind}",
-        f"date_utc: {target_date.isoformat()}",
+        *([f"date: {target_date.isoformat()}", f"time_zone: {calendar.name}"] if calendar.enabled
+          else [f"date_utc: {target_date.isoformat()}"]),
         f"build_limit: {limit}",
         "outcomes:",
     ]
@@ -2366,6 +2452,22 @@ def _resolve_store_dim(config, provider_dim: int, override: int | None = None) -
     if store_dim <= 0 or store_dim >= int(provider_dim):
         return int(provider_dim)
     return store_dim
+
+
+def _configured_cloud_embedding_profiles(config) -> tuple[dict[str, str], dict[str, str]]:
+    """Derive warmup's cloud identity fields that do not require a probe."""
+    provider = embedding_provider_id(str(config.embedding_provider or "").strip().lower())
+    model = effective_embedding_model(provider, config.embedding_model)
+    suffix = embedding_prefix_suffix(config, provider)
+    # Cloud registrations have a nonempty privacy revision, so the store's
+    # float32 prescreen tag (for empty revisions) never applies.
+    shared = dict(provider=provider, revision=embedding_privacy_revision(config) + suffix,
+                  dtype=_resolve_storage_dtype(config), byteorder="little")
+    task_suffix = "+prefix" if suffix else ""
+    return (
+        dict(shared, model_name=model, task="summary" + task_suffix),
+        dict(shared, model_name=default_chunk_model(provider, model), task="chunk" + task_suffix),
+    )
 
 
 def _embedding_register_profiles(config, db_path, *, allow_download: bool) -> str | dict[str, Any]:
@@ -2576,6 +2678,7 @@ def _embedding_pending_rows(
     conn: sqlite3.Connection,
     identity_hash: str,
     limit: int,
+    *, deferred: frozenset[str] = frozenset(),
 ) -> tuple[int, list[sqlite3.Row]]:
     # Discovery excludes both recorded rows and every durable in-flight state.
     # A dispatched/uncertain row may already have been accepted remotely, so it
@@ -2615,6 +2718,9 @@ def _embedding_pending_rows(
         f"SELECT COUNT(*) FROM summary_nodes AS n WHERE {where}",
         args,
     ).fetchone()[0])
+    if deferred:
+        conn.create_function("lcm_summary_deferred", 1, deferred.__contains__, deterministic=True)
+        where += " AND NOT lcm_summary_deferred(CAST(n.node_id AS TEXT))"
     rows = conn.execute(
         f"""
         SELECT n.node_id, n.summary
@@ -2911,6 +3017,14 @@ def _acquire_embedding_backfill_lease(
         raise
 
 
+def _embedding_inflight_count_rows(conn, identity_hash, eligible=""):
+    return conn.execute(
+        "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
+        "WHERE identity_hash=? AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
+        (identity_hash,),
+    )
+
+
 def _embedding_inflight_counts(conn, identity_hash, rows=None, *, eligible="") -> tuple[int, int]:
     """Count unsent claims as in flight; split dispatches by live lease ownership."""
     try:
@@ -2922,11 +3036,7 @@ def _embedding_inflight_counts(conn, identity_hash, rows=None, *, eligible="") -
         owner = (None, None)
     if rows is None:
         try:
-            rows = conn.execute(
-                "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
-                "WHERE identity_hash=? AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
-                (identity_hash,),
-            )
+            rows = _embedding_inflight_count_rows(conn, identity_hash, eligible)
         except sqlite3.OperationalError:
             return (0, 0)
     counts = [0, 0]
@@ -2942,8 +3052,8 @@ def _prepare_inflight_for_lease(
     conn: sqlite3.Connection,
     identity_hash: str,
     lease: "_BackfillLease",
-) -> None:
-    """Recover predecessor rows atomically under the exact current lease CAS."""
+) -> bool:
+    """Recover one page under the current lease CAS and report if it filled."""
     # ``claimed`` is written before dispatch. If an older lease died in that
     # state, no provider call had begun and retry is safe. ``dispatched`` is the
     # opposite: remote acceptance is unknowable after a crash, so convert it to
@@ -2982,11 +3092,12 @@ def _prepare_inflight_for_lease(
             ("claimed", maintenance_limit),
             ("dispatched", maintenance_limit),
         ]
+        page_full = False
         for state, state_limit in state_limits:
             # idx_lcm_embedding_inflight_maintenance serves the complete
             # identity/state/order prefix, so each predecessor class is both
             # SQL-limited and index-bounded rather than corpus-sorted.
-            conn.execute(
+            staged = conn.execute(
                 "INSERT INTO lcm_embedding_backfill_predecessor_batch("
                 "source_rowid, embedded_id, identity_hash, lease_id, generation, "
                 "state, request_id, sort_updated_at) "
@@ -3004,6 +3115,7 @@ def _prepare_inflight_for_lease(
                     state_limit,
                 ),
             )
+            page_full |= staged.rowcount == state_limit
         conn.execute(
             "DELETE FROM lcm_embedding_backfill_inflight "
             "WHERE rowid IN (SELECT source_rowid "
@@ -3036,6 +3148,7 @@ def _prepare_inflight_for_lease(
             (time.time(),),
         )
         conn.commit()
+        return page_full
     except Exception:
         conn.rollback()
         raise
@@ -3683,7 +3796,7 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                               scan_state=None) -> None:
     """Best-effort advisory state after publication; never fail embedding work."""
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn = writer_connection(db_path, timeout=5.0)
         try:
             with conn:
                 if scan_state is None:
@@ -3695,11 +3808,15 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                     )
                     return
                 state = scan_state or {}
-                value = json.dumps({"remaining": remaining, "operator_retry": operator_retry,
-                                    "updated_at": time.time(), "inflight_cursor": state.get("inflight_cursor", ""),
-                                    "inflight_actionable_seen": state.get("inflight_actionable_seen", False),
-                                    "inflight_uncertain_count": state.get("inflight_uncertain_count", 0),
-                                    "inflight_cycle_started_at": state.get("inflight_cycle_started_at", 0)})
+                record = {"remaining": remaining, "operator_retry": operator_retry,
+                          "updated_at": time.time(), "inflight_cursor": state.get("inflight_cursor", ""),
+                          "inflight_actionable_seen": state.get("inflight_actionable_seen", False),
+                          "inflight_uncertain_count": state.get("inflight_uncertain_count", 0),
+                          "inflight_cycle_started_at": state.get("inflight_cycle_started_at", 0)}
+                if task == "chunk":
+                    record["scan_max_store_id"] = state.get("max_store_id")
+                    record["pending_at_scan"] = state.get("pending_at_scan")
+                value = json.dumps(record)
                 conn.execute(
                     "INSERT INTO metadata(key, value) SELECT ?, CASE WHEN ? IS NOT NULL AND "
                     "EXISTS (SELECT 1 FROM messages WHERE store_id > ?) "
@@ -3746,7 +3863,7 @@ def _summary_backfill_privacy_migration(
 def _embedding_backfill_summary_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None, stop_event=None,
-    maintenance_slice: float = 0.0,
+    maintenance_slice: float = 0.0, cloud_catchup: bool = False, retry_before=None,
 ) -> str | dict[str, Any]:
     """Summary backfill core: refusal text, or the report fields (#1014).
 
@@ -3885,6 +4002,7 @@ def _embedding_backfill_summary_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
+    retry_after_s, request_by_index = None, {}
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -3931,15 +4049,18 @@ def _embedding_backfill_summary_run(
         # the bounded uncertain rows selected here. Ordinary pending work is
         # deliberately left for a normal invocation, so a newer ordinary row
         # can never displace an older authorized row under --limit.
+        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
+            cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows = _embedding_authorized_uncertain_rows(
-                conn, identity, limit, **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
+                conn, identity, limit, **({"retry_before": cutoff} if cutoff is not None else {}),
             )
+            rows = [row for row in rows if str(row["node_id"]) not in deferred]
             authorized_uncertain_ids = {
                 str(row["node_id"]) for row in rows
             }
         else:
-            pending, rows = _embedding_pending_rows(conn, identity, limit)
+            pending, rows = _embedding_pending_rows(conn, identity, limit, **({"deferred": deferred} if deferred else {}))
             authorized_uncertain_ids = set()
         raw_documents = [
             (str(row["node_id"]), str(row["summary"]), count_tokens(row["summary"]))
@@ -4217,8 +4338,11 @@ def _embedding_backfill_summary_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
+                    status_code = getattr(exc, "status_code", None)
+                    cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
+                        or cloud_rejection
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -4227,6 +4351,8 @@ def _embedding_backfill_summary_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        if cloud_rejection and status_code == 400:
+                            cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
                             and latest_request_id not in transitioned_requests
@@ -4260,8 +4386,11 @@ def _embedding_backfill_summary_run(
                                 lease_lost = True
                                 stop_reason = "lease_lost"
                                 break
-                    if isinstance(exc, VoyageError) and exc.kind == "auth":
+                    if (cloud_rejection and status_code in (401, 403)) or isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
+                        break
+                    if cloud_rejection and not lease_lost and status_code == 429:
+                        stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
                         break
                     if (
                         isinstance(exc, ProviderPreDispatchError)
@@ -4328,6 +4457,7 @@ def _embedding_backfill_summary_run(
         in_flight=in_flight_count,
         uncertain=uncertain_count,
         stop_reason=stop_reason,
+        **({"retry_after_s": retry_after_s, "dispatched": bool(request_by_index or failed)} if cloud_catchup else {}),
         privacy_revision=privacy_revision,
         privacy_transformed=privacy_transformed,
         privacy_blocked=privacy_blocked,
@@ -4585,9 +4715,10 @@ def _chunk_pending_rows(
     limit: int,
     *,
     incremental: bool = False,
+    whole_messages: bool = False,
     record_progress: bool = False,
     include_boundaries: bool = True, include_partials: bool = True, chunk_cache=None,
-    partial_window=None, partial_turn=0, gap_scan_state=None,
+    partial_window=None, partial_turn=0, gap_scan_state=None, deferred=frozenset(),
 ) -> tuple[int, list[tuple[str, str, int]], dict[str, tuple[int, int, int, int]]]:
     """Discover policy-chunked messages whose chunks are not yet embedded.
 
@@ -4596,6 +4727,7 @@ def _chunk_pending_rows(
     active policy, and excludes chunk ids already embedded under the identity or
     held in-flight. Returns the total pending count, up to ``limit`` documents
     as ``(chunk_id, text, tokens)``, and a metadata map for the selected chunks.
+    ``whole_messages`` lets manual selection finish the last selected message.
 
     ``incremental`` (the #1014 automatic pass) reads the frontier of
     ``_chunk_frontier_rows``: new messages first, then revision gaps and history
@@ -4660,12 +4792,15 @@ def _chunk_pending_rows(
             # persist an empty snippet + bogus lcm_expand offset (F3).
             if chunk.char_end <= chunk.char_start:
                 continue
+            if chunk_id in deferred:
+                total += 1
+                continue
             if incremental and row[0] in partial_ids:
                 if partial_selected >= partial_limit:
                     break
                 partial_selected += 1
             total += 1
-            if len(documents) < limit or incremental:
+            if len(documents) < limit or incremental or (whole_messages and selected_before < limit):
                 documents.append((chunk_id, chunk.text, chunk.token_estimate))
                 meta[chunk_id] = (
                     chunk.store_id,
@@ -5117,11 +5252,16 @@ def _chunk_frontier_rows(
     covers recent messages before old history; `/lcm embed backfill` reaches the rest in one go. Under the
     conversational policy only non-empty user and assistant rows can chunk, so the bound counts only those: a long
     run of tool rows cannot hold the walk in place."""
+    def query(sql, params):
+        # An abandoned frontier can outlive its connection. Closing this iterator
+        # must not delegate to SQLite's cursor.close() on a closed database.
+        return (row for row in conn.execute(sql, params))
+
     history_limit = _CHUNK_HISTORY_SCAN_MESSAGES if history_limit is None else history_limit
     policy = normalize_content_policy(policy)
     if partial_limit:
         # Uncertain-only rows must not consume slots before selection's quota.
-        yield from conn.execute(
+        yield from query(
             "SELECT store_id, role, content FROM messages WHERE store_id IN "
             "(SELECT value FROM json_each(?)) ORDER BY store_id DESC",
             (json.dumps(sorted(partial_window) if partial_window is not None else
@@ -5136,7 +5276,7 @@ def _chunk_frontier_rows(
     if bounds is None:
         if record_progress and identity_hash and revision >= CHUNK_POLICY_REVISION and policy != "full":
             _record_chunk_policy_revision(conn, identity_hash, (0, 0), policy)
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE 1{eligible} ORDER BY store_id DESC LIMIT ?",
             (history_limit,),
         )
@@ -5145,10 +5285,10 @@ def _chunk_frontier_rows(
     # A stop at a provider boundary can leave either frontier message partial.
     # The caller filters its already-published/in-flight chunks by exact id.
     if include_boundaries:
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE store_id = ?{eligible}", (high,)
         )
-    yield from conn.execute(
+    yield from query(
         f"SELECT store_id, role, content FROM messages WHERE store_id > ?{eligible} ORDER BY store_id", (high,)
     )
     coverage = _chunk_coverage(conn, identity_hash, low) if policy != "full" else None
@@ -5180,10 +5320,10 @@ def _chunk_frontier_rows(
     if unproven:
         gap_scan_state["unproven"] = True
     if include_boundaries and low != high:
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE store_id = ?{eligible}", (low,)
         )
-    yield from conn.execute(
+    yield from query(
         f"SELECT store_id, role, content FROM messages WHERE store_id < ?{eligible} ORDER BY store_id DESC LIMIT ?",
         (low, history_limit),
     )
@@ -5430,7 +5570,14 @@ def _chunk_backfill_text(
         confirm_raw_text=confirm_raw_text, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
     )
-    return str(result) if isinstance(result, str) else _embedding_backfill_report(**result)
+    return str(result) if isinstance(result, str) else _chunk_backfill_report(**result)
+
+
+def _chunk_backfill_report(*, outer_batches: int | None = None, **report) -> str:
+    rendered = _embedding_backfill_report(**report)
+    if outer_batches is not None:
+        rendered += f"\nouter_batches: {outer_batches}"
+    return rendered
 
 
 def _chunk_backfill_estimates(
@@ -5463,13 +5610,58 @@ def _chunk_backfill_estimates(
     return est_tokens, est_cost_tokens, est_batches
 
 
+def _chunk_request_fill_batches(documents, chunk_meta, *, fill, contextualized, max_items):
+    """Pack consecutive messages against the runner's Voyage request targets."""
+    token_budget = (
+        _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET if contextualized else _VOYAGE_BATCH_TOKEN_BUDGET
+    )
+    token_target = fill * token_budget
+    item_target = fill * max_items
+    chunk_cap = 1000  # Hard outer-batch cap, independent of the endpoint's input limit.
+    groups = group_by_store_id(chunk_meta[item[0]][0] for item in documents)
+    batch = []
+    batch_tokens = batch_items = 0
+    for group in groups:
+        message_end = group[-1] + 1
+        # A message can exceed even the hard outer chunk ceiling. Keep its
+        # chunks contiguous and let the provider apply its document cap to each piece.
+        for offset in range(group[0], message_end, chunk_cap):
+            message = documents[offset:min(offset + chunk_cap, message_end)]
+            counts = [count_tokens(item[1]) for item in message]
+            tokens = sum(counts)
+            if contextualized and tokens > _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET:
+                plan = _plan_contextualized_requests(
+                    [counts],
+                    doc_token_budget=_VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
+                    request_token_budget=token_budget,
+                    request_chunk_budget=_VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
+                    max_inputs=max_items,
+                )
+                items = sum(map(len, plan))
+            else:
+                items = 1 if contextualized else len(message)
+            if batch and (
+                batch_tokens + tokens > token_target
+                or batch_items + items > item_target
+                or len(batch) + len(message) > chunk_cap
+            ):
+                yield batch
+                batch = []
+                batch_tokens = batch_items = 0
+            batch.extend(message)
+            batch_tokens += tokens
+            batch_items += items
+    if batch:
+        yield batch
+
+
 def _chunk_backfill_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool, policy: str,
     confirm_raw_text: bool = False, include_next_hint: bool = True,
     expected_dtype: str | None = None, incremental: bool = False, stop_event=None,
-    maintenance_slice: float = 0.0,
+    maintenance_slice: float = 0.0, cloud_catchup: bool = False, retry_before=None,
 ) -> str | dict[str, Any]:
-    """Chunk backfill core: refusal text, or the report fields (#1014).
+    """Chunk backfill core: report fields (#1014), or rendered refusal/backoff text.
 
     ``incremental`` selects bounded cursor discovery for the automatic pass.
     """
@@ -5534,8 +5726,13 @@ def _chunk_backfill_run(
             )
         if apply and profile is not None and profile_suffix != embedding_prefix_suffix(config, configured_provider):
             return _refused("configured provider does not match the chunk profile: embedding prefix settings changed; run /lcm embed warmup, then backfill")
+        request_fill = 0.0
+        if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
+            request_fill = getattr(config, "embedding_request_fill", 0.0)
         if not apply:
-            pending, rows, _ = _chunk_pending_rows(read_conn, identity, policy, limit)
+            # With fill off this call stays positional: tests stub this seam that way.
+            fill_selection = {"whole_messages": True} if request_fill > 0 else {}
+            pending, rows, _ = _chunk_pending_rows(read_conn, identity, policy, limit, **fill_selection)
     except sqlite3.Error as exc:
         return _refused(f"could not discover pending chunks ({exc})")
     finally:
@@ -5612,9 +5809,9 @@ def _chunk_backfill_run(
     # summaries), the chunk corpus sends RAW, VERBATIM message text — including
     # tool-result and error/traceback content, exactly the content most likely to
     # carry secrets — to the embedding provider. Require an explicit
-    # acknowledgment before sending that to a CLOUD provider; local providers
-    # (fastembed/ollama) keep the text on this machine and are exempt (F1).
-    if not _is_local_embedding_provider(provider_name) and not confirm_raw_text:
+    # acknowledgment for manual cloud runs. Automatic cloud runs use the
+    # configured provider and catch-up switch instead.
+    if not _is_local_embedding_provider(provider_name) and not (confirm_raw_text or cloud_catchup):
         try:
             consent_privacy_revision = embedding_privacy_revision(config)
         except EmbeddingPrivacyPolicyError as exc:
@@ -5657,6 +5854,10 @@ def _chunk_backfill_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
+    retry_after_s, request_by_index = None, {}
+    backoff_lines: list[str] = []
+    fallback_failures: dict[str, str] = {}
+    built_batches = 0
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -5678,7 +5879,19 @@ def _chunk_backfill_run(
                 "another embedding backfill holds the lease; retry after it exits "
                 "or after the lease TTL expires"
             ), reason="lease_held")
-        _prepare_inflight_for_lease(conn, identity, lease)
+        # A full recovery page can hide more predecessor work from selection.
+        while (
+            _prepare_inflight_for_lease(conn, identity, lease)
+            and not (incremental or maintenance_slice or retry_uncertain)
+            and not (budget_s > 0 and time.monotonic() - started > budget_s)
+            and conn.execute(
+                "SELECT 1 FROM lcm_embedding_backfill_inflight "
+                "WHERE identity_hash = ? AND state IN ('claimed', 'dispatched') "
+                "AND (lease_id IS NOT ? OR generation IS NOT ?) LIMIT 1",
+                (identity, lease.lease_id, lease.generation),
+            ).fetchone() is not None
+        ):
+            pass
         if not incremental and not retry_uncertain:
             _repair_chunk_partial_messages(conn, identity, lease)
         _prune_chunk_partial_messages(conn, identity, lease, chunk_cache, policy=policy)
@@ -5697,11 +5910,14 @@ def _chunk_backfill_run(
             raise ValueError(
                 "active chunk embedding identity changed before backfill dispatch"
             )
+        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
+            cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
                 conn, identity, policy, limit, chunk_cache=chunk_cache,
-                **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
+                **({"retry_before": cutoff} if cutoff is not None else {}),
             )
+            rows = [row for row in rows if row[0] not in deferred]
             authorized_uncertain_ids = {row[0] for row in rows}
         else:
             def discovery_stopped():
@@ -5716,9 +5932,10 @@ def _chunk_backfill_run(
             gap_scan_state = {"stop": discovery_stopped}
             pending, rows, chunk_meta = _chunk_pending_rows(
                 conn, identity, policy, limit, incremental=incremental,
+                whole_messages=request_fill > 0,
                 record_progress=incremental, chunk_cache=chunk_cache,
                 partial_window=partial_window, partial_turn=partial_turn,
-                gap_scan_state=gap_scan_state,
+                gap_scan_state=gap_scan_state, **({"deferred": deferred} if cloud_catchup else {}),
             )
             if incremental:
                 _record_chunk_gapfill_walk(conn, identity, gap_scan_state)
@@ -5778,22 +5995,34 @@ def _chunk_backfill_run(
         ):
             error = "configured provider does not match the chunk profile; run `/lcm embed warmup`"
         else:
-            batch_size = _embedding_backfill_batch_size(
-                getattr(config, "embedding_max_batch_items", None)
-            )
-            batches = []
-            offset = 0
-            while offset < len(documents):
-                end = min(offset + batch_size, len(documents))
-                if maintenance_slice:
-                    while offset < end < len(documents) and chunk_meta[documents[end - 1][0]][0] == chunk_meta[documents[end][0]][0]:
-                        end -= 1
-                    if end == offset:  # A single message needs several bounded batches.
-                        end = min(offset + batch_size, len(documents))
-                batches.append(documents[offset:end])
-                offset = end
+            if request_fill > 0:
+                batches = _chunk_request_fill_batches(
+                    documents, chunk_meta, fill=request_fill,
+                    contextualized=_is_voyage_context_model(model),
+                    max_items=provider.max_batch_items,
+                )
+            else:
+                batch_size = _embedding_backfill_batch_size(
+                    getattr(config, "embedding_max_batch_items", None)
+                )
+                batches = []
+                offset = 0
+                while offset < len(documents):
+                    end = min(offset + batch_size, len(documents))
+                    if maintenance_slice:
+                        while offset < end < len(documents) and chunk_meta[documents[end - 1][0]][0] == chunk_meta[documents[end][0]][0]:
+                            end -= 1
+                        if end == offset:  # A single message needs several bounded batches.
+                            end = min(offset + batch_size, len(documents))
+                    batches.append(documents[offset:end])
+                    offset = end
             previous_message = None
-            for batch in batches:
+            batch_iterator = iter(batches)
+            next_offset = 0
+            while (batch := next(batch_iterator, None)) is not None:
+                if request_fill > 0:
+                    built_batches += 1
+                next_offset += len(batch)
                 if stop_event is not None and stop_event.is_set():
                     stop_reason = "process_exit"
                     break
@@ -5819,6 +6048,7 @@ def _chunk_backfill_run(
                 indexes_by_request: dict[str, set[int]] = {}
                 transitioned_requests: set[str] = set()
                 latest_request_id: str | None = None
+                published_ids: set[str] = set()
 
                 def before_dispatch(indexes: tuple[int, ...]) -> None:
                     nonlocal latest_request_id
@@ -5856,11 +6086,51 @@ def _chunk_backfill_run(
                     )
                     latest_request_id = request_id
 
+                def after_rejection(exc: VoyageError, will_retry: bool) -> None:
+                    nonlocal latest_request_id
+                    request_id = latest_request_id
+                    if request_id is None:
+                        raise EmbeddingProviderError("provider rejected a request before dispatch")
+                    indexes = sorted(indexes_by_request[request_id])
+                    ids = [batch[index][0] for index in indexes]
+                    reason = f"provider_{exc.kind}:{exc}"
+                    if not _owned_inflight_transition(
+                        conn, identity, lease, request_id,
+                        error=reason, retryable=True,
+                        authorized_uncertain_ids=batch_authorized_ids,
+                    ):
+                        raise _BackfillLeaseLost("embedding lease lost after provider rejection")
+                    del indexes_by_request[request_id]
+                    latest_request_id = None
+                    for index in indexes:
+                        del request_by_index[index]
+                    if will_retry:
+                        _mark_inflight(
+                            conn, identity, lease, ids,
+                            authorized_uncertain_ids=batch_authorized_ids,
+                        )
+                    else:
+                        if cloud_catchup:
+                            cloud_bad_requests(db_path, identity, ids)
+                        rejected_indexes.update(indexes)
+                        failed.extend((embedded_id, reason) for embedded_id in ids)
+
                 try:
+                    from .embedding_provider import (
+                        ChunkDispatchCallbacks,
+                        VoyageChunkRejectionBudgetExhausted,
+                    )
+
                     accepted_indexes: set[int] = set()
+                    rejected_indexes: set[int] = set()
+                    dispatch_hook = (
+                        ChunkDispatchCallbacks(before_dispatch, after_rejection)
+                        if getattr(provider, "supports_contextualized_grouping", False)
+                        else before_dispatch
+                    )
                     for accepted_batch in _provider_chunk_document_batches(
                         provider, batch, chunk_meta,
-                        before_dispatch=before_dispatch, stop_event=stop_event,
+                        before_dispatch=dispatch_hook, stop_event=stop_event,
                     ):
                         if len(accepted_batch.indexes) != len(accepted_batch.vectors):
                             raise EmbeddingProviderError(
@@ -5949,6 +6219,9 @@ def _chunk_backfill_run(
                                 break
                             embedded += 1
                             consumed_tokens += item[2]
+                            published_ids.add(item[0])
+                            if fallback_failures:
+                                fallback_failures.pop(item[0], None)
                         if lease_lost or identity_superseded:
                             break
                     if lease_lost or identity_superseded:
@@ -5983,11 +6256,15 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                             break
-                    unresolved = set(range(len(batch))) - accepted_indexes - skipped_indexes
+                    unresolved = (
+                        set(range(len(batch))) - accepted_indexes - skipped_indexes - rejected_indexes
+                    )
                     if unresolved:
                         raise EmbeddingProviderError(
                             "provider did not resolve every dispatched document"
                         )
+                except _BackfillLeaseLost:
+                    raise
                 except Exception as exc:
                     if isinstance(exc, _LocalPublishError):
                         # Local storage/lock failure of the batch publish call:
@@ -5997,8 +6274,11 @@ def _chunk_backfill_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
+                    status_code = getattr(exc, "status_code", None)
+                    cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
+                        or cloud_rejection
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -6007,6 +6287,8 @@ def _chunk_backfill_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        if cloud_rejection and status_code == 400:
+                            cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
                             and latest_request_id not in transitioned_requests
@@ -6019,6 +6301,8 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                     if not lease_lost:
+                        if isinstance(exc, VoyageChunkRejectionBudgetExhausted):
+                            failed.extend((batch[index][0], reason) for index in exc.pending_indexes)
                         for index, item in enumerate(batch):
                             if index in request_by_index:
                                 continue
@@ -6030,8 +6314,11 @@ def _chunk_backfill_run(
                                 lease_lost = True
                                 stop_reason = "lease_lost"
                                 break
-                    if isinstance(exc, VoyageError) and exc.kind == "auth":
+                    if (cloud_rejection and status_code in (401, 403)) or isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
+                        break
+                    if cloud_rejection and not lease_lost and status_code == 429:
+                        stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
                         break
                     if (
                         isinstance(exc, ProviderPreDispatchError)
@@ -6040,6 +6327,44 @@ def _chunk_backfill_run(
                         error = str(exc)
                         stop_reason = "privacy_refused"
                         break
+                    if (
+                        request_fill > 0 and not backoff_lines
+                        and isinstance(exc, VoyageError)
+                        and (
+                            exc.kind == "rate_limit"
+                            or (
+                                exc.kind == "bad_request" and exc.status_code == 400
+                                and latest_request_id is not None
+                                and len(indexes_by_request[latest_request_id]) > 1
+                                and not getattr(provider, "supports_contextualized_grouping", False)
+                            )
+                        )
+                    ):
+                        if lease_lost:
+                            break
+                        backoff_lines.append(f"request_fill_backed_off: {exc.kind}")
+                        if exc.kind == "rate_limit":
+                            retry_after_s = getattr(exc, "retry_after_s", None)
+                            if retry_after_s is not None and 0 < retry_after_s <= 86_400:
+                                backoff_lines.append(f"retry_after_s: {math.ceil(retry_after_s)}")
+                        batch_size = _embedding_backfill_batch_size(
+                            getattr(config, "embedding_max_batch_items", None)
+                        )
+                        unpublished = [
+                            item for index, item in enumerate(batch)
+                            if item[0] not in published_ids and index not in rejected_indexes
+                        ]
+                        retry_ids = {item[0] for item in unpublished}
+                        # The old reason applies only until a fallback outcome replaces it.
+                        fallback_failures = {
+                            row_id: reason for row_id, reason in failed if row_id in retry_ids
+                        }
+                        failed = [failure for failure in failed if failure[0] not in retry_ids]
+                        fallback_documents = unpublished + documents[next_offset:]
+                        batch_iterator = (
+                            fallback_documents[start:start + batch_size]
+                            for start in range(0, len(fallback_documents), batch_size)
+                        )
         if incremental and not retry_uncertain and pending == embedded and not (error or failed or skipped or stop_reason):
             bounds = _chunk_cursor(conn, identity)
             coverage = _chunk_coverage(conn, identity, bounds[0]) if bounds else None
@@ -6052,7 +6377,7 @@ def _chunk_backfill_run(
                 _record_chunk_gapfill_walk(conn, identity, state)
         if (
             not incremental and not retry_uncertain and pending == embedded
-            and not error and not failed and not skipped and not stop_reason
+            and not error and not failed and not fallback_failures and not skipped and not stop_reason
             and not _chunk_inflight_ids(conn, identity)
         ):
             _record_chunk_policy_revision(conn, identity, _chunk_cursor(conn, identity) or (0, 0), policy)
@@ -6088,6 +6413,11 @@ def _chunk_backfill_run(
                     )
             store.close()
 
+    if fallback_failures:
+        for row_id, _ in failed:
+            fallback_failures.pop(row_id, None)
+        failed[:0] = fallback_failures.items()
+
     scan_state = {}
     configured_policy = normalize_content_policy(getattr(config, "embedding_content_policy", "conversational"))
     remaining, in_flight_count, uncertain_count = _chunk_backfill_remaining(
@@ -6100,6 +6430,10 @@ def _chunk_backfill_run(
     backlog = True if scan_state.get("inflight_incomplete") else remaining + in_flight_count + uncertain_count - operator_retry
     if incremental and policy != configured_policy:
         backlog = True  # Override coverage cannot certify configured coverage; avoid a fresh full-history walk.
+    # The in-flight scan sets its cycle state only after a successful read.
+    # A boolean backlog (incomplete or override-policy) cannot certify coverage.
+    if type(backlog) is int and "inflight_cycle_started_at" in scan_state:
+        scan_state["pending_at_scan"] = backlog
     _record_embedding_catchup(db_path, "chunk", identity, bool(backlog) if incremental else backlog,
                               operator_retry=operator_retry, scan_state=scan_state)
     selected_embeddable = len(documents) - len(skipped)
@@ -6114,7 +6448,7 @@ def _chunk_backfill_run(
     estimated_tokens, estimated_cost_tokens, estimated_batches = _chunk_backfill_estimates(
         documents=documents, provider_name=provider_name, model=model, config=config,
     )
-    return dict(
+    report = dict(
         mode=mode, status=status, provider=provider_name, model=model,
         pending=pending, selected=len(documents) + privacy_withheld,
         estimated_tokens=estimated_tokens, estimated_cost_tokens=estimated_cost_tokens,
@@ -6128,6 +6462,14 @@ def _chunk_backfill_run(
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
     )
+    if request_fill > 0:
+        report["outer_batches"] = built_batches
+    if cloud_catchup:
+        report.update(retry_after_s=retry_after_s, dispatched=bool(request_by_index or failed))
+        report["held_only"] = bool(not retry_uncertain and pending and not documents and not privacy_withheld)
+    if backoff_lines:
+        return "\n".join([_chunk_backfill_report(**report), *backoff_lines])
+    return report
 
 
 def _embedding_backfill_status(
@@ -6188,12 +6530,28 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
         return decision.value
-    if not session_engine_resolved:
-        result = handle_lcm_command(raw_args, engine)
-        if decision is Decision.ALLOW_WITH_STORE:
-            return result + f"\nstore: {engine._store.db_path}"
-        return result
-    if not tokens:
-        return _status_text(engine)
-
-    return route(tokens[0], tokens[1:], engine, globals())
+    if tokens and tuple(part.lower() for part in tokens[:3]) == ("doctor", "repair", "stuck-window"):
+        if ((session_context_present and not session_engine_resolved)
+                or (context_session_id and context_session_id != engine._session_id)
+                or (context_conversation_id and context_conversation_id != engine._conversation_id)):
+            return Decision.OWNERSHIP_UNPROVEN.value
+    if tuple(part.lower() for part in tokens) == ("doctor", "repair", "stuck-window", "apply"):
+        binding = engine._compaction_refusal_binding()
+        result = engine._run_stably(
+            lambda active: route(tokens[0], tokens[1:], active, globals()),
+            validate=lambda active: (active._compaction_refusal_binding() == binding
+                                     and (not context_session_id or context_session_id == active._session_id)
+                                     and (not context_conversation_id or context_conversation_id == active._conversation_id)),
+        )
+        return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+    try:
+        if not session_engine_resolved:
+            result = handle_lcm_command(raw_args, engine)
+            if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
+                return result + f"\nstore: {engine._store.db_path}"
+            return result
+        if not tokens:
+            return _status_text(engine)
+        return route(tokens[0], tokens[1:], engine, globals())
+    except StoreOwnerRefused as exc:
+        return str(exc)

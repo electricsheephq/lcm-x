@@ -332,7 +332,7 @@ def _seed_two_arm_case(engine, monkeypatch, *, n_summaries=6):
     monkeypatch.setattr(
         lcm_tools,
         "_lcm_recall_summary_arm",
-        lambda *_args, **_kwargs: (list(hits), "full", len(hits), len(hits), []),
+        lambda *_args, **_kwargs: (list(hits), "full", len(hits), len(hits), [], None),
     )
     monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
     monkeypatch.setattr(lcm_tools.time, "time", lambda: 10.0)
@@ -429,7 +429,7 @@ def test_lcm_recall_answer_ready_anchor_dropped_by_session_cap(recall_engine, mo
     monkeypatch.setattr(
         lcm_tools,
         "_lcm_recall_summary_arm",
-        lambda *_args, **_kwargs: (list(source_hits), "full", 9, 9, []),
+        lambda *_args, **_kwargs: (list(source_hits), "full", 9, 9, [], None),
     )
     monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
     monkeypatch.setattr(lcm_tools.time, "time", lambda: 10.0)

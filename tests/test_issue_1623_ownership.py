@@ -137,3 +137,15 @@ def test_post_finalize_failed_boundary_is_stored_once(plugin, flush):
         engine.on_session_end("A", final)
     stored = engine._store.get_session_messages("A")
     assert [m["content"] for m in stored] == [m["content"] for m in final]
+
+
+def test_turn_complete_always_reaches_the_host_base_method(tmp_path, monkeypatch):
+    """#3586: every supported host's ContextEngine has on_turn_complete, so LCM-X calls it without probing."""
+    from tests.harness import engine_context
+
+    calls = []
+    monkeypatch.setattr(ContextEngine, "on_turn_complete",
+                        lambda self, messages, usage=None, **meta: calls.append((messages, usage, meta)))
+    with engine_context(tmp_path, window=200_000) as engine:
+        engine.on_turn_complete([], usage={"prompt_tokens": 1}, turn_id="t1")
+    assert calls == [([], {"prompt_tokens": 1}, {"turn_id": "t1"})]

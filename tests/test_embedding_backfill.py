@@ -1797,3 +1797,12 @@ def test_summary_dispatch_repeated_request_uses_prior_index_map(monkeypatch, tmp
     assert provider.calls == [["summary-1"]]
     assert _summary_dispatch_rows(engine) == _meta_ids(engine) == [str(node_ids[1])]
     assert _inflight_rows(engine) == []
+
+
+def test_default_voyage_chunk_model_is_priced():
+    """The estimate must not fall back to a guess for the model the product picks by default."""
+    from hermes_lcm.embedding_provider import default_chunk_model
+
+    model = default_chunk_model("voyage", "voyage-4-lite")
+    assert model in command_mod._VOYAGE_USD_PER_MILLION_TOKENS
+    assert command_mod._embedding_estimated_cost("voyage", "voyage-context-4", 1_000_000) == pytest.approx(0.12)

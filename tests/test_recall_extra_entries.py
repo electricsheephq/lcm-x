@@ -150,6 +150,7 @@ def test_window_uses_hit_span_and_not_alternate(length, span):
     )["content"]
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 @pytest.mark.parametrize("missing", [False, True])
 def test_summary_and_missing_row_fallback_without_dag(recall_engine, missing, monkeypatch):
     d = make_delivery((80,) * 3)
@@ -427,10 +428,10 @@ def test_effective_cap_math(limit, cap, count):
         reader.assert_not_called()
 
 
-def test_recall_schema_matches_origin_main():
+def test_recall_schema_matches_pinned_bytes():
     encoded = json.dumps(schemas.LCM_RECALL, sort_keys=True)
-    # Captured by executing the unchanged origin/main:schemas.py module.
-    assert hashlib.sha256(encoded.encode()).hexdigest() == "2489582d63ae6365e7814027170a946f02f72d2485bcc38584ad442a00cf6013"
+    # Pin the public schema with the explicit time bounds from #3279 and their event-time descriptions.
+    assert hashlib.sha256(encoded.encode()).hexdigest() == "d0977b16d4516d88bf737f29ee291c4bddcf90de6cb3e971e8a21bef6abd0714"
     assert '"extra_entries"' not in encoded
     assert '"recall_extra_entries"' not in encoded
 

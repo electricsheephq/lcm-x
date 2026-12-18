@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 
 import pytest
@@ -20,10 +21,12 @@ from hermes_lcm.tokens import count_tokens
 
 
 @pytest.fixture
-def engine(tmp_path):
+def engine(tmp_path, request):
+    rollups_enabled, first_level = getattr(request, "param", (True, False))
     config = LCMConfig(
         database_path=str(tmp_path / "rollup-introspection.db"),
-        temporal_rollups_enabled=True,
+        temporal_rollups_enabled=rollups_enabled,
+        rollup_from_first_level=first_level,
         rollup_builds_per_pass=2,
     )
     instance = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
@@ -66,6 +69,30 @@ def test_lcm_inspect_rollup_block_is_zeroed_when_feature_is_off(engine):
     block = json.loads(lcm_tools.lcm_inspect({}, engine=engine))["temporal_rollups"]
 
     _assert_zero_shape(block, enabled=False)
+
+
+@pytest.mark.parametrize("engine", [(False, True)], indirect=True)
+def test_doctor_and_inspect_on_fresh_store_without_rollups(engine):
+    assert engine._dag.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='lcm_rollups'"
+    ).fetchone() is None
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    _assert_zero_shape(inspect["temporal_rollups"], enabled=False)
+    assert "LCM doctor" in handle_lcm_command("doctor", engine)
+
+
+def test_rollup_status_prefers_newer_unresolved_error(engine):
+    engine._config.rollup_from_first_level = True
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        retry = store.upsert_building("day", "2026-07-14", engine.current_session_id, retry_policy="generated")
+        store.mark_failed(retry, "Provider unavailable.")
+        unresolved = store.upsert_building("day", "2026-07-15", engine.current_session_id)
+        store.defer_incomplete(unresolved, "incomplete: unresolved day 2026-07-15")
+
+    expected = "incomplete: unresolved day 2026-07-15"
+    assert f"last_error: {expected}" in handle_lcm_command("rollups", engine)
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    assert inspect["temporal_rollups"]["last_error"] == expected
 
 
 def test_lcm_inspect_reports_counts_stale_age_and_last_error(engine):
@@ -380,6 +407,80 @@ def test_rollup_operator_surfaces_bound_adversarial_error_text(engine):
     assert inspect["truncated"] is True
     assert inspect["temporal_rollups"]["truncated_fields"] == ["last_error"]
     assert len(inspect["temporal_rollups"]["last_error"]) <= 1_000
+
+
+@pytest.mark.parametrize("first_level", [False, True])
+@pytest.mark.parametrize("header", [
+    "rollup-wait 2 " + "a" * 64,
+    "rollup-retry 2 2026-07-16T00:00:00+00:00 first:" + "a" * 64,
+])
+def test_rollup_operator_surfaces_strip_internal_headers(engine, first_level, header):
+    engine._config.rollup_from_first_level = first_level
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        token = store.upsert_building("day", "2026-07-15", engine.current_session_id)
+        store.mark_failed(token, f"{header}\nProvider unavailable.")
+
+    slash = handle_lcm_command("rollups", engine)
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    doctor = handle_lcm_command("doctor", engine)
+    assert header not in doctor
+    assert "rollup_retry:" not in doctor
+    assert "last_error: Provider unavailable." in slash
+    assert inspect["temporal_rollups"]["last_error"] == "Provider unavailable."
+
+
+def test_rollup_operator_surfaces_mark_truncated_retry_reason(engine):
+    engine._config.rollup_from_first_level = True
+    limit = lcm_tools._OPERATOR_TEXT_FIELD_MAX_CHARS
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        token = store.upsert_building("day", "2026-07-15", engine.current_session_id, retry_policy="generated")
+        assert store.mark_failed(token, "x" * (limit + 500))
+
+    expected = "x" * (limit - 3) + "..."
+    slash = handle_lcm_command("rollups", engine)
+    inspect = json.loads(lcm_tools.lcm_inspect({}, engine=engine))
+    doctor = handle_lcm_command("doctor", engine)
+    assert f"last_error: {expected}" in slash.splitlines()
+    assert "truncated_fields: last_error" in slash.splitlines()
+    assert inspect["temporal_rollups"]["last_error"] == expected
+    assert inspect["temporal_rollups"]["truncated_fields"] == ["last_error"]
+    assert "rollup_retry:" not in doctor
+
+
+def test_operator_rebuild_reports_copied_input_as_deferred(engine, monkeypatch):
+    engine._config.rollup_from_first_level = True
+    scope = engine.current_session_id
+    stamp = datetime(2026, 7, 15, 12, tzinfo=timezone.utc).timestamp()
+    with engine._dag.connection:
+        message = engine._dag.connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (scope, "Dated source.", stamp),
+        ).lastrowid
+    engine._dag.add_node(SummaryNode(
+        session_id=scope, depth=0, summary="Dated source.", token_count=4,
+        source_token_count=4, source_ids=[message], source_type="messages",
+        created_at=stamp, earliest_at=stamp, latest_at=stamp,
+    ))
+    monkeypatch.setattr(builder_module, "summarize_with_escalation", lambda text, **_: (text, 1))
+
+    result = handle_lcm_command("rollups rebuild day 2026-07-15", engine)
+    assert "- day 2026-07-15: deferred (incomplete:" in result
+    assert "copied rollup input" in result and "next attempt" in result
+    assert "rollup-retry " not in result
+
+
+def test_operator_rebuild_clears_retry_count_for_queued_targets(engine):
+    engine._config.rollup_from_first_level = True
+    engine._config.rollup_builds_per_pass = 1
+    scope = engine.current_session_id
+    week = "2026-07-13"
+    with closing(RollupStore(engine._dag.db_path)) as store:
+        token = store.upsert_building("week", week, scope)
+        store.mark_failed(token, "rollup-retry 6 2026-07-20T00:00:00+00:00 first:old\nUnavailable.")
+
+        result = handle_lcm_command("rollups rebuild all 2026-07-15", engine)
+        assert f"- week {week}: stale (bounded; not attempted)" in result
+        assert store.get_rollup("week", week, scope)["error"] is None
 
 
 def test_rollups_rebuild_multi_target_seed_is_atomic(engine, monkeypatch):

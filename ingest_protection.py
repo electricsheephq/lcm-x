@@ -128,6 +128,7 @@ from .ingest_policy import (
     sensitive_pattern_status as sensitive_pattern_status,
     _configured_sensitive_pattern_names as _configured_sensitive_pattern_names,
     EmbeddingPrivacyPolicyError as EmbeddingPrivacyPolicyError,
+    EmbeddingPrivacyResidualRefused as EmbeddingPrivacyResidualRefused,
     EmbeddingIdentityStaleError as EmbeddingIdentityStaleError,
     embedding_provider_requires_privacy as embedding_provider_requires_privacy,
     embedding_privacy_revision as embedding_privacy_revision,
@@ -159,6 +160,7 @@ from .ingest_persisted import (
     _expected_persisted_output_chars as _expected_persisted_output_chars,
     _persisted_output_preview_prefix as _persisted_output_preview_prefix,
     _persisted_output_preview_prefix_digest as _persisted_output_preview_prefix_digest,
+    _starts_with_persisted_preview,
     _persisted_output_inline_preview_sha256 as _persisted_output_inline_preview_sha256,
     _inline_persisted_output_generation_metadata as _inline_persisted_output_generation_metadata,
     _has_inline_persisted_output_generation_metadata as _has_inline_persisted_output_generation_metadata,
@@ -345,7 +347,7 @@ def protect_embedding_text(
             )
     residual = _embedding_privacy_residual_patterns(protected, active)
     if residual:
-        raise EmbeddingPrivacyPolicyError(
+        raise EmbeddingPrivacyResidualRefused(
             "cloud embedding privacy residual detector blocked pattern names: "
             + ", ".join(sorted(set(residual)))
         )
@@ -358,7 +360,13 @@ def validate_embedding_privacy_dispatch(
     *,
     expected_revision: str,
 ) -> str:
-    """Revalidate policy identity and exact outbound text before a cloud call."""
+    """Revalidate policy identity and exact outbound text before a cloud call.
+
+    Every failure here raises the base ``EmbeddingPrivacyPolicyError``, never
+    ``EmbeddingPrivacyResidualRefused``: the texts were already protected, so a
+    residual match at dispatch is a broken transform or policy drift, not one
+    refused text, and it must stay loud (#370).
+    """
     revision = embedding_privacy_revision(config)
     if revision != str(expected_revision):
         raise EmbeddingPrivacyPolicyError(
@@ -783,10 +791,12 @@ def protect_message_for_ingest(
             preview_cut_by_redaction = bool(
                 raw_preview
                 and recovered_content != recovered_persisted_output
-                and recovered_persisted_output.startswith(raw_preview)
-                and not normalized_recovered_content.startswith(raw_preview)
+                and _starts_with_persisted_preview(recovered_persisted_output, raw_preview)
+                and not _starts_with_persisted_preview(normalized_recovered_content, raw_preview)
                 and persisted_output_source_path
-                and _safe_hermes_spillover_file(Path(persisted_output_source_path), hermes_home) is not None
+                # #3560: a preview with a gap was always stored as the marker, whatever the folder.
+                and (not recovered_persisted_output.startswith(raw_preview) or _safe_hermes_spillover_file(
+                    Path(persisted_output_source_path), hermes_home) is not None)
             )
         if normalized_recovered_content and not preview_cut_by_redaction:
             recovered_externalized = maybe_externalize_payload(
@@ -892,6 +902,7 @@ def protect_message_for_ingest(
                     config=config,
                     hermes_home=hermes_home,
                     tool_name=tool_name,
+                    structured=isinstance(original_content, (list, dict)),
                 )
             if externalized:
                 msg["content"] = externalized["placeholder"]

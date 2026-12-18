@@ -83,12 +83,19 @@ BOOLEAN_POLICIES = {
         LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED
         LCM_HOST_ROW_RECOVERY_ENABLED
         LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED LCM_NATIVE_RECOVERY LCM_SURVIVAL_FIT
-        LCM_EMBEDDINGS_ENABLED LCM_RERANK_ENABLED LCM_RECALL_REFERENCE_STRICT LCM_RECALL_ADJACENT_REPLY LCM_RECALL_FTS_ANCHOR LCM_RECALL_SESSION_HINTS
+        LCM_ALLOW_SHARED_DATABASE LCM_EMBEDDINGS_ENABLED LCM_RERANK_ENABLED LCM_RECALL_REFERENCE_STRICT LCM_RECALL_ADJACENT_REPLY LCM_RECALL_FTS_ANCHOR LCM_RECALL_SESSION_HINTS
         LCM_RECALL_GREP_STEMMED
         LCM_RECALL_SUMMARY_EVENT_TIME
         LCM_PROACTIVE_RECALL_ENABLED LCM_PREANSWER_EVIDENCE_ENABLED LCM_SELECTIVE_COMPILER_ENABLED
         LCM_EMBEDDING_BINARY_PRESCREEN LCM_DOCTOR_CLEAN_APPLY_ENABLED LCM_EMPTY_LIFECYCLE_GC_ENABLED
         LCM_TEMPORAL_ROLLUPS_ENABLED LCM_BACKGROUND_LEAF_PREP_ENABLED LCM_SENDER_CAPTURE
+        LCM_EMBEDDING_AUTO_CATCHUP_ENABLED LCM_EVENT_TIME_DATES
+        LCM_BACKGROUND_MERGE_PREP_ENABLED
+        LCM_SUMMARY_INPUT_STAMPS LCM_SUMMARY_COVERAGE_LINE
+        LCM_RECALL_EXACT_RERUN_ENABLED LCM_ROLLUP_PAGED_READ_ENABLED
+        LCM_ROLLUP_FROM_FIRST_LEVEL LCM_LOCAL_DAYS
+        LCM_SUMMARY_CITATION_DATES
+        LCM_SUMMARY_COVERAGE_LINE_LEGACY
     """.split(), (None, TRUE_VALUES, FALSE_VALUES)),
     "LCM_ENABLE_SLASH_COMMAND": (False, TRUE_VALUES, ()),
     "LCM_RECORDER_ENABLED": (False, TRUE_VALUES, ()),
@@ -101,20 +108,20 @@ BOOLEAN_POLICIES = {
 RAW_READERS = {
     # _engine_took_slot reads the scalar HERMES_HOME path for inactive records.
     "__init__.py": {"_session_context_value", "register", "_engine_took_slot"},
-    "cloud_restore.py": {"_safe_path"},  # Scalar HERMES_HOME restore destination guard.
+    "cloud_restore.py": {"_hermes_home"},  # Scalar HERMES_HOME restore destination guard.
     "command.py": {"_env_float", "_embedding_backfill_batch_size", "_preset_suggest_text"},
     "config.py": {
         "_parse_int_env", "_parse_float_env", "_parse_bool_env", "_parse_str_env",
         "_disabled_tool_names", "host_message_uid_mode", "ingest_ledger_mode", "_parse_int_env_with_source",
-        "_parse_float_env_with_source", "_hermes_config_path", "_lcm_config_string_with_source",
+        "_parse_float_env_with_source", "resolve_hermes_home", "_lcm_config_string_with_source",
         "_warn_env_range", "from_env", "containment_base_dir", "companion_enable_command",
     },
     "db_bootstrap.py": {"_integrity_check_interval_hours"},
     "embedding_provider.py": {"probe_provider_availability", "_request", "rerank", "__init__"},
     "engine.py": {"_set_context_length"},
-    # The default-off recorder (#2243): its directory in install, HERMES_HOME in _hermes_home, its byte cap and
+    # The default-off recorder (#2243): its directory in install, its byte cap and
     # the profile-scoped HERMES_SESSION_* fallback in _command_context.
-    "recorder.py": {"install", "start", "_command_context", "_hermes_home"},
+    "recorder.py": {"install", "start", "_command_context"},
 }
 
 
@@ -142,7 +149,7 @@ def test_boolean_policy_inventory():
                      and ast.unparse(node.func) in ("os.environ.get", "os.getenv", "lcm_env_get")]
             if reads:
                 raw_readers.setdefault(path.name, set()).add(function.name)
-            if (path.name, function.name) == ("cloud_restore.py", "_safe_path"):
+            if (path.name, function.name) == ("cloud_restore.py", "_hermes_home"):
                 assert len(reads) == 1 and ast.unparse(reads[0].func) == "os.environ.get"
                 assert ast.literal_eval(reads[0].args[0]) == "HERMES_HOME"
         for call in calls:

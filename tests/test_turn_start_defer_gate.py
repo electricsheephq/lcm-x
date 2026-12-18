@@ -4,6 +4,7 @@ import builtins
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import logging
 import sys
 from types import SimpleNamespace
 
@@ -48,6 +49,7 @@ def test_off_matches_base_host_gate_and_request_trace(issue_2863_engine, monkeyp
 @pytest.fixture
 def make_engine(tmp_path, monkeypatch):
     model.force_char_estimate(monkeypatch)
+    model.stub_relay_turn(monkeypatch)
     monkeypatch.setattr(compaction, "_host_has_post_tool_reanchor", lambda: True)
     monkeypatch.setattr(survival_fit, "_host_estimate", lambda messages: None)
     engines = []
@@ -142,7 +144,7 @@ def test_turn_phase_fails_open(make_engine, monkeypatch, boundary):
     # Keep the interruption exercise outside the stopped-tail ingest path.
     if boundary == "interrupt":
         monkeypatch.setattr(eng, "note_turn_complete", lambda: None)
-    eng.update_from_response({"stop_reason": "tool_use"})
+    model.respond(eng, {}, "tool_use")
     assert eng.should_compress(TRIGGER) is False
     if boundary == "restart":
         eng = make_engine()
@@ -162,7 +164,7 @@ def test_turn_phase_fails_open(make_engine, monkeypatch, boundary):
 @pytest.mark.parametrize("session_id", ["rotated", "session"], ids=["rotation", "in-place"])
 def test_compression_rotation_keeps_phase_and_equal_ceiling_passes(make_engine, session_id):
     eng = make_engine()
-    eng.update_from_response({"stop_reason": "tool_use"})
+    model.respond(eng, {}, "tool_use")
     eng.on_session_start(session_id, boundary_reason="compression", old_session_id="session", platform="cli")
     assert eng.should_compress(CEILING - 1) is False
     assert eng.should_compress(CEILING) is True
@@ -174,7 +176,7 @@ def test_compression_rotation_keeps_phase_and_equal_ceiling_passes(make_engine, 
 @pytest.mark.parametrize("bad_input", [False, True], ids=["normal", "canonicalization-error"])
 def test_compress_entry_reopens_gate_until_the_next_tool_response(make_engine, monkeypatch, bad_input):
     eng = make_engine()
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
 
     if bad_input:
@@ -188,7 +190,7 @@ def test_compress_entry_reopens_gate_until_the_next_tool_response(make_engine, m
         assert result is msgs
     assert eng.should_compress(TRIGGER) is True
 
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
 
 
@@ -315,6 +317,53 @@ def test_busy_hook_lease_drops_observation_and_fails_open(pinned_response_hook, 
     assert eng.should_compress(TRIGGER) is False
 
 
+def _deferral_levels(caplog):
+    return [r.levelno for r in caplog.records if r.getMessage().startswith("LCM automatic compaction deferred:")]
+
+
+def test_a_tool_turn_logs_one_info_per_deferral_episode(pinned_response_hook, caplog):
+    """#3586: each response's usage clears the phase and the hook re-arms it; the episode, and its INFO, span both."""
+    eng, current, hooks = pinned_response_hook()
+    responses = 4
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(responses):
+            eng.update_from_response({"prompt_tokens": TRIGGER})
+            hooks["post_api_request"](session_id="hook-session", turn_id=current.turn_id, finish_reason="tool_use")
+            assert eng.should_compress(TRIGGER) is False
+    assert _deferral_levels(caplog) == [logging.INFO] + [logging.DEBUG] * (responses - 1)
+    assert eng._turn_start_deferred_checks == responses
+
+
+def test_a_dropped_hook_fails_open_and_the_next_deferral_starts_a_new_episode(pinned_response_hook, caplog):
+    eng, current, hooks = pinned_response_hook()
+    event = dict(session_id="hook-session", turn_id=current.turn_id, finish_reason="tool_use")
+    with caplog.at_level(logging.DEBUG):
+        eng.update_from_response({"prompt_tokens": TRIGGER})
+        hooks["post_api_request"](**event)
+        assert eng.should_compress(TRIGGER) is False
+        eng.update_from_response({"prompt_tokens": TRIGGER})  # this response's hook is dropped
+        assert eng.should_compress(TRIGGER) is True
+        eng.update_from_response({"prompt_tokens": TRIGGER})
+        hooks["post_api_request"](**event)
+        assert eng.should_compress(TRIGGER) is False
+    assert _deferral_levels(caplog) == [logging.INFO, logging.INFO]
+    assert eng._turn_start_deferred_checks == 2
+
+
+def test_a_new_turn_logs_info_even_when_the_last_turn_ended_without_a_callback(pinned_response_hook, caplog):
+    """#3586 review: a turn that ends on a terminal failure skips on_turn_complete, and a one-message next turn runs
+    no gate check before its first deferral. That deferral starts its own episode."""
+    eng, current, hooks = pinned_response_hook()
+    with caplog.at_level(logging.DEBUG):
+        for turn_id in ("turn-1", "turn-2"):
+            current.turn_id = turn_id  # no completion callback and no gate check between the turns
+            eng.update_from_response({"prompt_tokens": TRIGGER})
+            hooks["post_api_request"](session_id="hook-session", turn_id=turn_id, finish_reason="tool_use")
+            assert eng.should_compress(TRIGGER) is False
+    assert _deferral_levels(caplog) == [logging.INFO, logging.INFO]
+    assert eng._turn_start_deferred_checks == 2
+
+
 def test_reversed_response_order_fails_open(pinned_response_hook):
     eng, current, hooks = pinned_response_hook()
     hooks["post_api_request"](session_id="hook-session", turn_id=current.turn_id, finish_reason="tool_calls")
@@ -327,7 +376,7 @@ def test_reversed_response_order_fails_open(pinned_response_hook):
 @pytest.mark.parametrize("entry", ["response", "note_turn_complete", "on_turn_complete", "compress"])
 def test_bypassed_entry_preserves_foreground_phase(make_engine, monkeypatch, binding, entry):
     eng = make_engine()
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
 
     with monkeypatch.context() as patch:
@@ -337,7 +386,7 @@ def test_bypassed_entry_preserves_foreground_phase(make_engine, monkeypatch, bin
             patch.setattr(eng, f"_session_{binding}", True)
         try:
             if entry == "response":
-                eng.update_from_response({"finish_reason": "stop"})
+                model.respond(eng, {}, "stop")
             elif entry == "note_turn_complete":
                 eng.note_turn_complete()
             elif entry == "on_turn_complete":
@@ -352,7 +401,7 @@ def test_bypassed_entry_preserves_foreground_phase(make_engine, monkeypatch, bin
 
 def test_late_auxiliary_compress_preserves_foreground_phase(make_engine, monkeypatch):
     eng = make_engine()
-    eng.update_from_response({"finish_reason": "tool_calls"})
+    model.respond(eng, {}, "tool_calls")
     assert eng.should_compress(TRIGGER) is False
     monkeypatch.setattr(eng, "_maybe_reclassify_late_auxiliary_before_compaction_write",
                         lambda: eng._mark_thread_context_stateless("child"))
@@ -377,7 +426,7 @@ def test_missing_relay_import_is_cached(make_engine, monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", missing_relay)
     for _ in range(2):
-        eng.update_from_response({"finish_reason": "tool_calls"})
+        model.respond(eng, {}, "tool_calls", idless=True)
         assert eng.should_compress(TRIGGER) is False
     assert imports == ["agent.relay_runtime"]
 
@@ -389,7 +438,7 @@ def test_forced_overflow_matches_off_below_the_defer_ceiling(make_engine):
     results = []
     for setting in (0, 0.70):
         eng = make_engine(setting, max_assembly_tokens=cap)
-        eng.update_from_response({"stop_reason": "tool_use"})
+        model.respond(eng, {}, "tool_use")
         assert eng.should_compress(cap) is True
         result = eng.compress(messages, current_tokens=cap)
         assert model.count_messages_tokens(result) <= cap
@@ -405,7 +454,7 @@ def test_survival_fit_matches_off_above_the_defer_ceiling(make_engine):
     results = []
     for setting in (0, 0.70):
         eng = make_engine(setting, window=window, large_output_externalization_enabled=False)
-        eng.update_from_response({"stop_reason": "tool_use"})
+        model.respond(eng, {}, "tool_use")
         assert eng.should_compress(observed) is True
         result = eng.compress(messages, current_tokens=observed)
         assert eng._last_survival_fit
@@ -450,9 +499,33 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
     import dataclasses
 
     names = [f.name for f in dataclasses.fields(LCMConfig)]
-    assert names[-1] == "turn_start_defer_ceiling"
+    # #3239 appended the prepared-merge switch after the earlier fields; the summary
+    # fields, the two history switches and then the citation-date switch came later still.
+    assert names[-17:] == [
+        "turn_start_defer_ceiling", "embedding_auto_catchup_enabled", "event_time_dates",
+        "hermes_context_timeout_seconds", "background_merge_prep_enabled",
+        "summary_input_stamps", "summary_coverage_line", "summary_time_zone", "summary_sender_platforms",
+        "recall_exact_rerun_enabled", "rollup_paged_read_enabled", "summary_citation_dates",
+        "rollup_builds_per_turn",
+        "rollup_lookback_days",
+        "summary_coverage_line_legacy",
+        "rollup_from_first_level",
+        "local_days",
+    ]
     assert names[names.index("context_threshold") + 1] == "model_thresholds"
     positional = [getattr(LCMConfig(), name) for name in names[: names.index("model_thresholds")]]
     config = LCMConfig(*positional, {"glm": 0.5})
     assert config.model_thresholds == {"glm": 0.5}
     assert config.turn_start_defer_ceiling == 0.0
+
+
+def test_idle_limit_field_keeps_earlier_positions():
+    # #2924 and #3239: hermes_context_timeout_seconds precedes the final field, background_merge_prep_enabled.
+    # A positional argument for an earlier field (database_path here) still lands on that field.
+    import dataclasses
+
+    names = [f.name for f in dataclasses.fields(LCMConfig)]
+    positional = [getattr(LCMConfig(), name) for name in names[: names.index("database_path")]]
+    config = LCMConfig(*positional, "/tmp/lcm-positional.db")
+    assert config.database_path == "/tmp/lcm-positional.db"
+    assert config.hermes_context_timeout_seconds == 0.0

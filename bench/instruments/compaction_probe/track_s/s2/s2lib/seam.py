@@ -37,7 +37,7 @@ def fault_receipt():
     return {k: _FAULT[k] for k in ("mode", "calling_event", "event_index", "start_turn",
                                   "faulted_turns", "faulted_calls", "effective_sleep_s")}
 
-def load_engine(arm=None):
+def load_engine(arm=None, *, allow_bench_edits=False):
     """Register the worktree as `hermes_lcm` (package __init__ not executed, as the harness and tests do)."""
     global WORKTREE, PINNED
     if arm and arm.get("worktree"):
@@ -48,10 +48,13 @@ def load_engine(arm=None):
                           capture_output=True, text=True, check=True).stdout.strip()
     if head != PINNED:
         raise SystemExit(f"worktree HEAD {head} != pinned {PINNED}")
-    dirty = subprocess.run(["git", "-C", str(WORKTREE), "status", "--porcelain", "--untracked-files=no"],
+    scope = (["--untracked-files=normal", "--", ".", ":(exclude)bench/**", ":(exclude)tests/**"]
+             if allow_bench_edits else ["--untracked-files=no"])
+    dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(WORKTREE), "status", "--porcelain", *scope],
                            capture_output=True, text=True, check=True).stdout.strip()
     if dirty:
-        raise SystemExit("product worktree has tracked changes; refusing to import")
+        kind = "changes" if allow_bench_edits else "tracked changes"
+        raise SystemExit(f"product worktree has {kind}; refusing to import")
     if "hermes_lcm" not in sys.modules:
         spec = importlib.util.spec_from_file_location(
             "hermes_lcm", str(WORKTREE / "__init__.py"), submodule_search_locations=[str(WORKTREE)])
@@ -97,16 +100,45 @@ def _wrap_level_recorder(engine_mod):
     recorded._s2_wrapped = True
     engine_mod.summarize_with_escalation = recorded
 
-def set_lane(name: str, scratch: Path):
+CODEX_MODELS = {"codex-sol": "gpt-6.1-sol", "codex-astra": "gpt-6-astra"}
+SUMMARY_LANES = "glm, fake, codex-sol, codex-astra, codex:<model>[:<effort>], or claude:<model>"
+
+
+def lane_route(name: str, *, default_effort=None) -> dict:
+    if name in CODEX_MODELS:
+        effort = default_effort or ("low" if os.environ.get("C1_BUDGET_ROOT") else "medium")
+        return dict(kind="codex", model=CODEX_MODELS[name], effort=effort)
+    if name in ("glm", "fake"):
+        return dict(kind=name, model={"glm": "glm-5.3", "fake": "FAKE"}[name], effort=None)
+    parts = name.split(":")
+    if len(parts) >= 2 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", parts[1]):
+        kind, model, *rest = parts
+        effort = ":".join(rest) if rest else "low"
+        if kind == "codex" and effort in ("low", "medium", "high"):
+            return dict(kind=kind, model=model, effort=effort)
+        if kind == "claude" and not rest:
+            return dict(kind=kind, model=model, effort=None)
+    raise ValueError(f"unknown summary lane {name!r}; use {SUMMARY_LANES}")
+
+
+def set_lane(name: str, scratch: Path, *, default_effort=None):
+    route = lane_route(name, default_effort=default_effort)
     sys.path.insert(0, str(HARNESS))
     lanes = importlib.import_module("lanes")
-    if name == "fake":
+    kind = route["kind"]
+    if kind == "fake":
         from .fakes import SummaryLane
         lane = SummaryLane()
-    elif name == "glm":
-        lane = lanes.get_lane("glm")
+    elif kind in ("glm", "claude"):
+        lane = lanes.get_lane(kind)
+        if kind == "claude":
+            # The harness reads its model from the module at call time.
+            lane.s2_model = route["model"]
     else:
-        lane = CodexEffortLane(name, {"codex-sol": "gpt-6.1-sol", "codex-astra": "gpt-6-astra"}[name], scratch)
+        lane = CodexEffortLane(name, route["model"], scratch,
+                              default_effort=default_effort if name in CODEX_MODELS else route["effort"])
+        if name.count(":") == 2:  # codex:<model>:<effort> names its effort, which wins over each request's effort
+            lane.forced_effort = route["effort"]
     _LANE["lane"] = lane
     return lane
 
@@ -146,14 +178,16 @@ def call_llm(**kwargs):
             reply = lane.call_with(system, user, timeout, effort)
         elif getattr(lane, "fake", False):
             reply = lane.call(system, user, kwargs.get("max_tokens"))
-        else:  # GLM adapter: its module-level socket timeout = the plugin's per-request timeout for this call
-            glm = sys.modules["lanes.glm"]
+        else:  # The CLI/HTTP adapters read the per-call timeout from their module.
+            adapter = sys.modules[f"lanes.{lane.name}"]
             with LOCK:
-                saved, glm.CALL_TIMEOUT_S = glm.CALL_TIMEOUT_S, float(timeout or glm.CALL_TIMEOUT_S)
+                saved_timeout, saved_model = adapter.CALL_TIMEOUT_S, adapter.MODEL
+                adapter.CALL_TIMEOUT_S = float(timeout or saved_timeout)
+                adapter.MODEL = getattr(lane, "s2_model", saved_model)
                 try:
                     reply = lane.call(system, user, kwargs.get("max_tokens"))
                 finally:
-                    glm.CALL_TIMEOUT_S = saved
+                    adapter.CALL_TIMEOUT_S, adapter.MODEL = saved_timeout, saved_model
         rec.update(reply.meta, reply_chars=len(reply.text or ""))
         return types.SimpleNamespace(choices=[types.SimpleNamespace(
             message=types.SimpleNamespace(content=reply.text), finish_reason="stop")])
@@ -169,8 +203,9 @@ class CodexEffortLane:
     """The harness `codex exec` command shape with the plugin's effort (else the lane default medium) and timeout;
     scratch under the run dir instead of `<D>/eval/scratch`. Calls are sequential (one engine per process)."""
 
-    def __init__(self, name, model, scratch: Path):
+    def __init__(self, name, model, scratch: Path, *, default_effort=None):
         self.name, self.model, self.scratch = name, model, scratch.resolve()
+        self.default_effort = default_effort
 
     def call_with(self, system, user_parts, timeout, effort):
         lanes = sys.modules["lanes"]
@@ -178,7 +213,8 @@ class CodexEffortLane:
         (work := base / "work").mkdir(parents=True)
         prompt, out = base / "prompt.txt", base / "last-message.txt"
         prompt.write_text(lanes.flat_prompt(system, user_parts))
-        eff = effort or ("low" if os.environ.get("C1_BUDGET_ROOT") else "medium")
+        eff = (getattr(self, "forced_effort", None) or effort or self.default_effort
+               or ("low" if os.environ.get("C1_BUDGET_ROOT") else "medium"))
         limit = float(timeout or lanes.CALL_TIMEOUT_S)
         cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "-m", self.model,
                "-c", f"model_reasoning_effort={eff}", "-c", 'service_tier="default"', "--output-last-message", str(out), "-"]

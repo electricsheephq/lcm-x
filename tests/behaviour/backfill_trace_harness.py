@@ -4,7 +4,7 @@ Regenerate deliberately with --regenerate. SQL retains whitespace and ordering;
 large events use the ingest oracle's sha12/length encoding and optional payloads.
 """
 from __future__ import annotations
-from tests.messages_snapshot import messages_snapshot_columns
+from tests.messages_snapshot import messages_snapshot_columns, summary_nodes_snapshot_columns
 
 import argparse
 import dataclasses
@@ -226,8 +226,10 @@ class Observer:
         try:
             with self.read_connect(path) as conn:
                 existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                projections = {"messages": messages_snapshot_columns(conn),
+                               "summary_nodes": summary_nodes_snapshot_columns(conn)}
                 tables = {name: [tuple(row) for row in conn.execute(
-                              f'SELECT {messages_snapshot_columns(conn) if name == "messages" else "*"} FROM "{name}" ORDER BY 1, 2')]
+                              f'SELECT {projections.get(name, "*")} FROM "{name}" ORDER BY 1, 2')]
                           for name in SNAPSHOT_TABLES if name in existing}
                 identities = [row[0] for row in conn.execute("SELECT identity_hash FROM lcm_embedding_profile WHERE active=1")]
                 cursors = {identity: command._chunk_cursor(conn, identity) for identity in identities}
@@ -451,6 +453,8 @@ def observe(case: Scenario, root: Path, *, payloads: list[str] | None = None) ->
         patch.setattr(vectors, "time", clock)
         patch.setattr(vectors, "datetime", FrozenDateTime)
         patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "time", clock)
+        # The golden holds the statements for an SQLite without the WAL-reset bug (#1085).
+        patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "sqlite_wal_reset_affected", lambda: False)
         patch.setattr(command.uuid, "uuid4", clock.nonce)
         patch.setattr(vectors.VectorStore, "_now", staticmethod(lambda: "2023-11-14T22:13:20+00:00"))
         patch.setattr(command, "count_tokens", lambda text: len(str(text)))

@@ -21,22 +21,87 @@ def rows_for(cell, host, transport, failed):
     return rows
 
 
+CI_HOST_NAMES = list(json.loads(ci.CI_HOSTS.read_text())["hosts"])
+# #3586: issues whose bars were declared only on hosts that the Hermes 1.0.3 floor retired.
+RETIRED = {534, 821, 861, 871, 1501, 1506, 1508, 1797, 1799, 2624}
+PROTECTED = {871, 1506, 1508, 2624}  # open: kept in ISSUES with no bars, so triage never closes them (AGENTS.md)
+FIXTURE_HOST = "fixture-host"
+
+
+@pytest.fixture
+def fixture_2624(monkeypatch):
+    """#2624's retired declaration, moved to a fixture host so the per-host and reply-fault paths stay tested."""
+    monkeypatch.setitem(cells.ISSUES, 2624, (("B1", "B2"), ""))
+    monkeypatch.setitem(cells.ISSUE_HOSTS, 2624, ("fixture-",))
+    monkeypatch.setitem(cells.ISSUE_TRANSPORTS, 2624, ("acp-process",))
+
+
+@pytest.mark.parametrize("host", CI_HOST_NAMES)
 @pytest.mark.parametrize("cell", list(ci.CELL_GATE))
-def test_each_promoted_bar_gates(cell):
+def test_each_promoted_bar_gates(cell, host):
     transport, bars = ci.CELL_GATE[cell]
     assert ci.in_gate_set(cell) and cell not in ci.NON_GATE
     for bar in bars:
-        problems = ci.gate(rows_for(cell, "upstream-uid", transport, [bar]), {534, 1508, 1501, 1506})
+        problems = ci.gate(rows_for(cell, host, transport, [bar]), RETIRED)
         assert len(problems) == 1 and f"uncovered bars ['{bar}']" in problems[0]
 
 
-@pytest.mark.parametrize("host", ["ref-0.21.5", "floor-0.21.3", "upstream-main"])
-@pytest.mark.parametrize("cell", ["overflow-recovery-restart/in-place", "overflow-recovery-restart/rotation",
-                                  "upgrade-crash-after-rotation/rotation"])
-def test_stamp_only_failures_need_an_open_target(cell, host):
-    rows = rows_for(cell, host, "in-process", ["B1", "B2"])
-    assert ci.gate(rows, {534, 1508, 1501, 1506}) == []
+def test_retired_host_excuses_are_gone():
+    assert cells.ISSUE_HOSTS == {}
+    assert not RETIRED & set(cells.ISSUE_TRANSPORTS)
+    assert not (RETIRED - PROTECTED) & set(cells.ISSUES) and RETIRED - PROTECTED <= set(cells.UNDECLARED_TARGETS)
+    assert PROTECTED <= set(cells.ISSUES) and not PROTECTED & set(cells.UNDECLARED_TARGETS)
+    assert all(cells.ISSUES[issue][0] == () for issue in PROTECTED)
+
+
+PROTECTED_CASES = [(c["id"], transport) for c in cells.registry() if PROTECTED & set(c["targets"])
+                   for transport in ("in-process", "acp-process")]
+
+
+@pytest.mark.parametrize("host", CI_HOST_NAMES)
+@pytest.mark.parametrize("cell,transport", PROTECTED_CASES)
+def test_protected_open_issues_excuse_nothing(cell, transport, host):
+    """Every failed bar of a cell they target stays uncovered with all four open, on both hosts and transports."""
+    rows = rows_for(cell, host, transport, ["B1", "B2", "B4", "B8"])
+    lane = ci.CELL_GATE.get(cell, (transport,))[0]
+    problems = ci.gate(rows, PROTECTED)
+    if lane != transport:  # an exact-cell gate on another lane: the row never gates, open targets or not
+        assert problems == [] == ci.gate(rows, set())
+    else:
+        closed = ci.gate(rows, set())  # the same uncovered bars as with every target closed
+        assert len(problems) == 1 and [p.split(" (targets")[0] for p in problems] == [p.split(" (targets")[0] for p in closed]
+
+
+RETIRED_CASES = [(c["id"], transport) for c in cells.registry() if RETIRED & set(c["targets"]) and ci.in_gate_set(c["id"])
+                 for transport in ("in-process", "acp-process")
+                 if transport == ci.CELL_GATE.get(c["id"], (transport,))[0]]
+
+
+@pytest.mark.parametrize("host", CI_HOST_NAMES)
+@pytest.mark.parametrize("cell,transport", RETIRED_CASES)
+def test_retired_issues_excuse_nothing_on_the_pinned_hosts(cell, transport, host):
+    assert len(ci.gate(rows_for(cell, host, transport, ["B1", "B2"]), RETIRED)) == 1
+
+
+@pytest.mark.parametrize("host", CI_HOST_NAMES)
+def test_v103_non_gating_fails_keep_their_coverage(host):
+    """The upstream-v1.0.3 matrix at 244bc758 passed with three FAILs: open #553 covers the merge-turn B2 on every
+    host, and native-on-off rotation is outside the gate set."""
+    rows = rows_for("crash-then-lcm-tool-in-merge-turn/rotation", host, "in-process", ["B2"])
+    for row in rows:
+        if row["cell"] in ("native-on-off/v0.23.3/rotation", "native-on-off/v0.24.3/rotation"):
+            row.update(verdict="FAIL", failed_bars={"B8": {}})
+    assert ci.gate(rows, {553}) == []
     assert len(ci.gate(rows, set())) == 1
+
+
+def test_issue_hosts_scope_a_declaration_to_its_prefixes(monkeypatch):
+    monkeypatch.setitem(cells.ISSUES, 1508, (("B1", "B2"), ""))
+    monkeypatch.setitem(cells.ISSUE_HOSTS, 1508, ("fixture-",))
+    cell = "overflow-recovery-restart/rotation"
+    assert ci.gate(rows_for(cell, FIXTURE_HOST, "in-process", ["B1", "B2"]), {1508}) == []
+    for host in CI_HOST_NAMES:
+        assert len(ci.gate(rows_for(cell, host, "in-process", ["B1", "B2"]), {1508})) == 1
 
 
 @pytest.mark.parametrize("shape", ["sole-user-tool-loop", "survival-fit", "survival-fit-older-turns"])
@@ -99,48 +164,87 @@ def test_report_reason_keeps_both_edges(tmp_path):
 
 
 @pytest.mark.parametrize("host,transport,failed,open_issues,gates", [
-    ("upstream-main", "acp-process", ["B1", "B2"], {2624}, False),
-    ("upstream-main", "acp-process", ["B1", "B2", "B5"], {2624}, True),
-    ("r34.4-0.21.5", "acp-process", ["B1", "B2"], {2624}, True),
-    ("floor-0.21.3", "acp-process", ["B1", "B2"], {2624}, True),
-    ("upstream-main", "in-process", ["B1", "B2"], {2624}, True),
-    ("upstream-main", "acp-process", ["B1", "B2"], set(), True),
-    ("upstream-uid", "acp-process", ["B1", "B2"], {2624}, False),
-    ("upstream-uid", "acp-process", ["B1", "B2", "B5"], {2624}, True),
-    ("upstream-uid", "in-process", ["B1", "B2"], {2624}, True),
-    ("upstream-uid", "acp-process", ["B1", "B2"], set(), True),
+    *((host, "acp-process", ["B1", "B2"], {2624}, True) for host in CI_HOST_NAMES),
+    *((host, "in-process", ["B1", "B2"], {2624}, True) for host in CI_HOST_NAMES),
+    (FIXTURE_HOST, "acp-process", ["B1", "B2"], {2624}, False),
+    (FIXTURE_HOST, "acp-process", ["B1", "B2", "B5"], {2624}, True),
+    (FIXTURE_HOST, "in-process", ["B1", "B2"], {2624}, True),
+    (FIXTURE_HOST, "acp-process", ["B1", "B2"], set(), True),
 ])
-def test_abandoned_rotation_child_2624_gate_scope(host, transport, failed, open_issues, gates):
+def test_abandoned_rotation_child_2624_gate_scope(fixture_2624, host, transport, failed, open_issues, gates):
     problems = ci.gate(rows_for("crash-after-rotation/rotation", host, transport, failed), open_issues)
     assert len(problems) == int(gates)
 
 
 HELD_TARGETS = ["reply-held-crash/" + name for name in ("rotation-turn", "plain-turn", "multi-hop", "tool-turn", "tool-loop")]
 HELD_CONTROLS = ["reply-held-crash/pre-rotation", "reply-held-crash/in-place"]
-CI_HOST_NAMES = list(json.loads(ci.CI_HOSTS.read_text())["hosts"])
 
 
 @pytest.mark.parametrize("cell", HELD_TARGETS)
-@pytest.mark.parametrize("host", ["upstream-main", "upstream-uid"])
-def test_held_reply_known_only_while_2624_open(cell, host):
-    rows = rows_for(cell, host, "acp-process", ["B1", "B2"])
+def test_held_reply_known_only_while_2624_open(fixture_2624, cell):
+    rows = rows_for(cell, FIXTURE_HOST, "acp-process", ["B1", "B2"])
     assert ci.gate(rows, {2624}) == []
     assert len(ci.gate(rows, set())) == 1
 
 
 @pytest.mark.parametrize("cell", HELD_TARGETS)
-@pytest.mark.parametrize("host", ["r34.10-0.21.5", "ref-0.21.5", "r34.15-0.21.5",
-                                  "floor-0.21.3", "r34.4-0.21.5"])
-def test_held_reply_known_entry_excludes_other_hosts(cell, host):
+@pytest.mark.parametrize("host", CI_HOST_NAMES)
+def test_held_reply_known_entry_excludes_other_hosts(fixture_2624, cell, host):
     assert len(ci.gate(rows_for(cell, host, "acp-process", ["B1", "B2"]), {2624})) == 1
 
 
 @pytest.mark.parametrize("cell", HELD_TARGETS)
-@pytest.mark.parametrize("host", ["upstream-main", "upstream-uid"])
 @pytest.mark.parametrize("bar", ["B3", "B4", "B5"])
-def test_held_reply_uncovered_bar_gates(cell, host, bar):
-    problems = ci.gate(rows_for(cell, host, "acp-process", ["B1", "B2", bar]), {2624})
+def test_held_reply_uncovered_bar_gates(fixture_2624, cell, bar):
+    problems = ci.gate(rows_for(cell, FIXTURE_HOST, "acp-process", ["B1", "B2", bar]), {2624})
     assert len(problems) == 1 and f"uncovered bars ['{bar}']" in problems[0]
+
+
+LOST, TWICE = {"expected": 1, "stored": 0}, {"expected": 1, "stored": 2}
+CLEAN_B2 = {"expected_items": 120, "missing_keys": 0, "deficit_rows": 0, "duplicated_keys": 0, "surplus_rows": 0,
+            "stored_rows_not_expected": 0, "split_keys": 0, "externalized": {"deficit_rows": 0},
+            "tool_items": 0, "tool_missing_rows": 0, "tool_surplus_rows": 0}
+
+
+def held_gate(cell, b1, b2):
+    turn = next(c for c in cells.registry() if c["id"] == cell)["faults"][0]["turn"]
+    rows = rows_for(cell, FIXTURE_HOST, "acp-process", ["B1", "B2"])
+    row = next(row for row in rows if row["cell"] == cell)
+    row["reply_fault"] = {"turn": turn}
+    row["failed_bars"] = {"B1": {tag.format(own=f"T{turn:02d}"): n for tag, n in b1.items()}, "B2": {**CLEAN_B2, **b2}}
+    return ci.gate(rows, {2624})
+
+
+@pytest.mark.parametrize("cell,b1,b2", [  # as measured on both upstream hosts (runs 48986558766 and 48987573762)
+    ("plain-turn", {"reply {own}": LOST}, {"missing_keys": 1, "deficit_rows": 1}),
+    ("multi-hop", {"{own}": LOST, "reply {own}": LOST}, {"missing_keys": 2, "deficit_rows": 2}),
+    ("rotation-turn", {"{own}": LOST, "reply {own}": LOST}, {"missing_keys": 2, "deficit_rows": 2}),
+    ("tool-turn", {"reply {own}": LOST},
+     {"missing_keys": 1, "deficit_rows": 1, "tool_items": 4, "tool_missing_rows": 4}),
+    ("tool-loop", {}, {"tool_items": 4, "tool_missing_rows": 4})])
+def test_held_reply_known_loss_is_covered_as_measured(fixture_2624, cell, b1, b2):
+    assert held_gate("reply-held-crash/" + cell, b1, b2) == []
+
+
+@pytest.mark.parametrize("cell", HELD_TARGETS)
+@pytest.mark.parametrize("b1,b2,uncovered", [
+    ({"T09": LOST}, {"deficit_rows": 3}, "B1 T09"),
+    ({"reply T09": LOST}, {"deficit_rows": 3}, "B1 reply T09"),
+    ({"reply T09": TWICE}, {"deficit_rows": 1}, "B1 reply T09"),
+    ({"reply {own}": TWICE}, {"deficit_rows": 0}, "B1 reply "),
+    ({}, {"deficit_rows": 3}, "B2 deficit_rows"),
+    ({}, {"deficit_rows": 1}, "B2 deficit_rows"),
+    ({}, {"deficit_rows": 0}, "B2 deficit_rows"),
+    ({"continue": {"missing": {"0": 1}, "extra": {}}}, {}, "B1 continue"),
+    ({}, {"externalized": {"deficit_rows": 1}}, "B2 externalized"),
+    ({}, {"surplus_rows": 1}, "B2 surplus_rows"),
+    ({}, {"duplicated_keys": 1}, "B2 duplicated_keys"),
+    ({}, {"stored_rows_not_expected": 1}, "B2 stored_rows_not_expected"),
+    ({}, {"split_keys": 1}, "B2 split_keys"),
+    ({}, {"tool_surplus_rows": 1}, "B2 tool_surplus_rows")])
+def test_held_reply_known_loss_is_the_interrupted_turns_only(fixture_2624, cell, b1, b2, uncovered):
+    problems = held_gate(cell, {"{own}": LOST, "reply {own}": LOST, **b1}, {"missing_keys": 2, "deficit_rows": 2, **b2})
+    assert len(problems) == 1 and f"['{uncovered}" in problems[0]
 
 
 @pytest.mark.parametrize("cell", HELD_CONTROLS)
@@ -160,12 +264,10 @@ def test_held_reply_errors_gate_every_host(cell, host):
 def test_2624_targets_and_licences_are_exact():
     assert sorted(c["id"] for c in cells.registry() if 2624 in c["targets"]) == sorted(
         ["crash-after-rotation/rotation", *HELD_TARGETS])
-    assert cells.ISSUES[2624][0] == ("B1", "B2")
-    assert cells.ISSUE_HOSTS[2624] == ("upstream-main", "upstream-uid")
-    assert cells.ISSUE_TRANSPORTS[2624] == ("acp-process",)
+    assert cells.ISSUES[2624][0] == () and 2624 not in cells.ISSUE_TRANSPORTS  # #3586: it declares no bar anywhere
 
 
-@pytest.mark.parametrize("host,gates_b9", [("upstream-uid", True), ("ref-0.21.5", False)])
+@pytest.mark.parametrize("host,gates_b9", [(host, True) for host in CI_HOST_NAMES])
 def test_promoted_continuity_bars_are_exact(host, gates_b9):
     cell = "continuity/forced-compaction-then-turn/rotation"
     assert ci.gate(rows_for(cell, host, "acp-process", ["B5"]), set()) == []

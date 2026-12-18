@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import uuid
 
+from .store import get_recall_message
 from .query_view_store import (
     CorpusSnapshot,
     QueryViewBuildInProgressError,
@@ -70,7 +71,9 @@ _ALLOWED_RETRIEVAL_TOOLS = frozenset({
     "lcm_expand",
 })
 _TOOL_ARGUMENT_KEYS: dict[str, frozenset[str]] = {
-    "lcm_recall": frozenset({"query", "limit", "scope_bias", "include", "detail"}),
+    "lcm_recall": frozenset({
+        "query", "limit", "scope_bias", "include", "detail", "time_from", "time_to",
+    }),
     "lcm_recent": frozenset({"period", "scope", "limit"}),
     "lcm_query_state": frozenset({
         "subject_key", "predicate_key", "kinds", "scope_key", "speaker_role",
@@ -452,7 +455,7 @@ def _candidate_from_item(
         store_id = int(raw_store_id)
     except (TypeError, ValueError, OverflowError):
         return None
-    row = engine._store.get(store_id)
+    row = get_recall_message(engine._store, store_id)
     if row is None:
         return None
     content = str(row.get("content") or "")

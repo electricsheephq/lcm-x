@@ -1145,3 +1145,17 @@ def test_backup_folder_fcntl_unavailable_warns_once(pair, tmp_path, monkeypatch,
     warnings = [record for record in caplog.records if record.name == maintenance.__name__]
     assert len(warnings) == 1 and warnings[0].levelno == logging.WARNING
     assert 'continuing unlocked' in warnings[0].message
+
+
+def test_plugin_standalone_sidecar_prefix_matches_the_module():
+    """The plugin's standalone fallback (no package context) names the same companion-session prefix."""
+    import importlib.util
+    from pathlib import Path
+
+    from hermes_lcm import sidecar_ingest
+
+    spec = importlib.util.spec_from_file_location(
+        "hermes_lcm_standalone_probe", Path(sidecar_ingest.__file__).with_name("__init__.py"))
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    assert plugin._SIDECAR_SESSION_PREFIX == sidecar_ingest.SIDECAR_SESSION_PREFIX

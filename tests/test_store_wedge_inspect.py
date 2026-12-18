@@ -425,6 +425,19 @@ def test_reachability_checks_below_and_above_frontier_and_dag(tmp_path):
     assert result["covered_rows"] == 1 and result["unreachable_source_ids"] == [1, 3]
 
 
+def test_gateway_bound_provisional_row_above_frontier_is_read_not_refused(tmp_path):
+    # An uncovered provisional row (conversation_id is the session id) above the
+    # frontier: the store-complete scan decodes it through the read store.
+    messages = _messages(5)
+    path = _copy(tmp_path, messages)
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE messages SET conversation_id='S' WHERE store_id=1")
+    result = _inspect(path, **_inputs(path, messages[1:], leaf_chunk_tokens=1))
+    assert result.get("evidence_code") is None
+    assert result["view_state"] == "complete" and result["healthy"]
+    assert result["source_rows"] == 4 and result["unreachable_source_ids"] == []
+
+
 def test_no_source_branch(tmp_path):
     path = _copy(tmp_path, _messages(1), frontier=1)
     result = _inspect(path, **_inputs(path, [{"role": "user", "content": "unpersisted"}],
@@ -498,3 +511,39 @@ def test_cli_emits_fixed_errors_without_payload_or_paths(tmp_path, capsys):
     code = inspector.main(["inspect", "--copy", str(tmp_path / "missing"), "--session-id", "private-scope",
                            "--conversation-id", "private-conversation", "--effective-config", str(bad), "--json"])
     assert code == 2 and capsys.readouterr().out == '{"error": "invalid_input"}\n'
+
+
+@pytest.mark.parametrize("with_blocker", [False, True])
+def test_stamped_capture_leaves_budget_diagnoses_unassessed(tmp_path, monkeypatch, with_blocker):
+    messages = _messages(5)
+    path = _copy(tmp_path, messages)
+    view = messages[2:] + messages[1:2] if with_blocker else messages
+    inputs = _inputs(path, view, leaf_chunk_tokens=20, selection_budget=2000)
+    plain = _inspect(path, **inputs)
+    assert plain["healthy"] is not with_blocker
+    assert plain["prefix_over_leaf_budget"] is with_blocker
+    assert plain["unreachable_source_ids"] == ([1] if with_blocker else [])
+    inputs["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+    inputs["view_snapshot"]["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+
+    def select(*_args):
+        pytest.fail("stamped capture ran the text-only selection")
+
+    monkeypatch.setattr(inspector, "select_oldest_leaf_chunk", select)
+    for field in ("blocker_source_ids", "prefix_tokens", "prefix_rows", "selection_failed"):
+        del plain[field]
+    assert _inspect(path, **inputs) == dict(
+        plain, evidence_code="stamped_pricing_unassessed", healthy=False,
+        empty_input_kind="unknown", prefix_over_leaf_budget=None, blocker_in_fresh_tail=None,
+    )
+
+
+def test_stamped_capture_preserves_proven_noop(tmp_path):
+    messages = _messages(1)
+    path = _copy(tmp_path, messages)
+    inputs = _inputs(path, messages)
+    plain = _inspect(path, **inputs)
+    assert plain["healthy"] and plain["empty_input_kind"] == "none"
+    inputs["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+    inputs["view_snapshot"]["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+    assert _inspect(path, **inputs) == plain

@@ -272,11 +272,11 @@ def test_publish_then_close_keeps_committed_leaf_bookkeeping(tmp_path, monkeypat
             cleared.append(True)
         return clear()
 
-    def observed_record(rows):
+    def observed_record(rows, view=None):  # #2819: the caller passes the host view
         if engine._compaction_is_closing():
             assert_open()
             escaped.extend(rows)
-        return record(rows)
+        return record(rows, view)
 
     def observed_compress(*args, **kwargs):
         result = compress_impl(*args, **kwargs)

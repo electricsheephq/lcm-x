@@ -15,6 +15,7 @@ import socket, sqlite3, struct
 from hermes_lcm import command, tools, embedding_provider as ep, embedding_maintenance as maintenance
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.vector_store import VectorStore
+from tests.messages_snapshot import summary_nodes_snapshot_columns
 VectorStore._now = staticmethod(lambda: '2000-01-01T00:00:00+00:00')
 socket.socket.connect = lambda *a, **k: (_ for _ in ()).throw(AssertionError('network forbidden'))
 config = LCMConfig(**dict(options, embeddings_enabled=True, embedding_provider='ollama',
@@ -78,9 +79,14 @@ with sqlite3.connect(db) as conn:
     vectors = [dict(row) for row in conn.execute(
         'SELECT embedded_id, identity_hash, hex(vec) AS vec FROM lcm_embedding_vectors ORDER BY identity_hash, embedded_id')]
     meta = [dict(row) for row in conn.execute('SELECT * FROM lcm_embedding_meta ORDER BY identity_hash, embedded_id')]
-    summaries = [dict(row) for row in conn.execute('SELECT * FROM summary_nodes ORDER BY node_id')]
+    columns = summary_nodes_snapshot_columns(conn)
+    summaries = [dict(row) for row in conn.execute(f'SELECT {columns} FROM summary_nodes ORDER BY node_id')]
+    spans = None
+    if any(row['name'] == 'event_span_state' for row in conn.execute('PRAGMA table_info(summary_nodes)')):
+        spans = [tuple(row) for row in conn.execute(
+            'SELECT event_earliest_at, event_latest_at, event_span_state FROM summary_nodes ORDER BY node_id')]
 print(json.dumps(dict(calls=calls, profiles=profiles, vectors=vectors, meta=meta,
-                     summaries=summaries, resolution=resolution, outcome=outcome)))
+                     summaries=summaries, resolution=resolution, outcome=outcome, event_spans=spans)))
 '''
 
 
@@ -129,6 +135,10 @@ def test_prefix_unset_rows_and_hashes_identical_to_main(tmp_path, old_tree, host
     old = old_tree(PREVIOUS_GA)
     actual = cycle(tree, old, tmp_path / 'current', host_root, '')
     expected = cycle(baseline, old, tmp_path / 'main', host_root, '')
+    # The candidate seed has no source IDs. The rollback writer leaves its span NULL too.
+    pending = [None, None, None]
+    assert tuple(stage.pop('event_spans') for stage in actual) == ([pending], [pending, pending], [pending, pending])
+    assert tuple(stage.pop('event_spans') for stage in expected) == (None, None, None)
     assert actual == expected
 
 
@@ -143,6 +153,7 @@ def test_rc1_mixed_profile_is_quarantined_and_reembedded(tmp_path, old_tree, hos
     repaired = run_old(tree, tmp_path, host_root, SCENARIO, 'upgrade', 'prefix')
     assert repaired['calls'][0] == QUERY + 'warmup'
     assert sorted(repaired['calls'][1:]) == sorted([DOCUMENT + 'first summary', DOCUMENT + 'new summary'])
+    assert repaired['event_spans'] == mixed['event_spans']
     assert repaired['summaries'] == mixed['summaries']
     retired = [row for row in repaired['profiles'] if row['task'].startswith('retired:')]
     assert len(retired) == 2 and all(row['active'] == 0 and row['archived_at'] for row in retired)
