@@ -3186,6 +3186,25 @@ def test_round11_stuck_window_inflight_first_open_relative_path_failed_reg_deadl
         sw_target.append(clone_sw)
         clone_sw.on_session_start("r11-sw-s", platform="cli")
         clone_sw.ingest([{"role": "user", "content": "SW_A"}])
+        cand_rec = json.dumps({
+            "session": "r11-sw-s",
+            "conversation": "r11-sw-s",
+            "frontier": clone_sw._store_complete_frontier(),
+            "digests": ["d1"],
+            "originals": [1],
+            "first": 1,
+            "last": 1,
+            "boundary": 1,
+            "carrier_nodes": [],
+            "streak": 2,
+            "time": 1.0,
+        })
+        clone_sw._store.connection.execute(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+            ("stuck_window_candidate:r11-sw-s", cand_rec),
+        )
+        clone_sw._store.connection.commit()
+        clone_sw._store._stuck_window_keys["stuck_window_candidate:r11-sw-s"] = True
         clone_sw._compress_refusal = {"refused": True, "reason": "test_stuck"}
         monkeypatch.setenv("HERMES_SESSION_ID", "r11-sw-s")
         t_sw = threading.Thread(
@@ -3195,6 +3214,25 @@ def test_round11_stuck_window_inflight_first_open_relative_path_failed_reg_deadl
         assert resolved_ev.wait(3.0)
         clone_sw.on_session_start("r11-sw-s", platform="cli", hermes_home=str(hb1))
         clone_sw.ingest([{"role": "user", "content": "SW_B"}])
+        cand_b = json.dumps({
+            "session": "r11-sw-s",
+            "conversation": "r11-sw-s",
+            "frontier": clone_sw._store_complete_frontier(),
+            "digests": ["d1"],
+            "originals": [1],
+            "first": 1,
+            "last": 1,
+            "boundary": 1,
+            "carrier_nodes": [],
+            "streak": 2,
+            "time": 1.0,
+        })
+        clone_sw._store.connection.execute(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+            ("stuck_window_candidate:r11-sw-s", cand_b),
+        )
+        clone_sw._store.connection.commit()
+        clone_sw._store._stuck_window_keys["stuck_window_candidate:r11-sw-s"] = True
         clone_sw._compress_refusal = {"refused": True, "reason": "test_stuck"}
         ctx_sw.unload_callbacks[0]()
         resume_ev.set()
@@ -3379,3 +3417,284 @@ def test_round11_stuck_window_inflight_first_open_relative_path_failed_reg_deadl
     monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
     if custom_db.exists():
         custom_db.unlink()
+
+
+def test_round12_open_policy_fts_fence_relative_tail_owner_unverified_failed_reg_and_emb_lock(
+    unload_lab, tmp_path, monkeypatch,
+):
+    """Covers Round 12 findings: post-ConnectionPolicy unload+delete, post-check FTS worker suppression, relative-path sibling pending-tail flush, cross-gen StoreOwnerUnverified & stuck-window StoreOwnerRefused, failed register() with in-flight clone or missing on_unload, and _embedding_maintenance_lock not held across _STATE_LOCK."""
+    import hermes_lcm
+    from hermes_lcm import embedding_maintenance, sqlite_session, store as store_mod, store_owner
+    from hermes_lcm.config import LCMConfig
+
+    # 1. Pausing inside sqlite_session.open_connection after ConnectionPolicy build cannot recreate deleted DB (Astra R12 #1).
+    h1 = tmp_path / "r12_policy_open"
+    h1.mkdir()
+    db1 = h1 / "lcm.db"
+    seed1 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h1))
+    seed1.on_session_start("seed-r12-1", platform="cli")
+    seed1.ingest([{"role": "user", "content": "SEED1"}])
+    seed1.shutdown()
+    assert db1.is_file()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h1)
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    proto_1, ctx_1 = unload_lab.register(profile_scoped=True)
+    clone_1 = proto_1.clone_for_agent()
+    entered_oc, resume_oc = threading.Event(), threading.Event()
+    orig_oc = sqlite_session.open_connection
+
+    def _pausing_oc(policy):
+        if str(db1.resolve()) in str(policy.database) and not entered_oc.is_set():
+            entered_oc.set()
+            assert resume_oc.wait(5.0)
+        return orig_oc(policy)
+
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(sqlite_session, "open_connection", _pausing_oc)
+        local_mp.setattr(store_mod, "open_connection", _pausing_oc)
+        t1 = threading.Thread(target=lambda: clone_1.on_session_start("r12-1-s", platform="cli"))
+        t1.start()
+        assert entered_oc.wait(3.0)
+        ctx_1.unload_callbacks[0]()
+        db1.unlink()
+        assert not db1.exists()
+        resume_oc.set()
+        t1.join(5.0)
+        assert not t1.is_alive()
+    assert not db1.exists()
+    assert clone_1._session_id == ""
+
+    # 2. FTS background integrity scan rechecks suppression inside _integrity_scan_lock after unload (Astra R12 #2).
+    h2 = tmp_path / "r12_fts_fence"
+    h2.mkdir()
+    db2 = h2 / "lcm.db"
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h2)
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    proto_2, ctx_2 = unload_lab.register(profile_scoped=True)
+    clone_2 = proto_2.clone_for_agent()
+    clone_2.on_session_start("r12-2-s", platform="cli")
+    clone_2.ingest([{"role": "user", "content": "FTS_ROW"}])
+    # Mark integrity scan due and invoke _dispatch_background_integrity_scan paused after initial check.
+    entered_claim, resume_claim = threading.Event(), threading.Event()
+    orig_writer = db_bootstrap.writer_connection
+
+    def _pausing_writer(database, *args, **kwargs):
+        if str(db2.resolve()) == str(database) and not entered_claim.is_set():
+            entered_claim.set()
+            assert resume_claim.wait(5.0)
+        return orig_writer(database, *args, **kwargs)
+
+    started_threads: list = []
+    orig_thread_start = threading.Thread.start
+
+    def _spy_start(self_t):
+        if "lcm-fts-integrity-" in self_t.name:
+            started_threads.append(self_t.name)
+        return orig_thread_start(self_t)
+
+    spec = store_mod.build_message_fts_spec()
+    with clone_2._storage_lease():
+        conn2 = clone_2._store.connection
+        conn2.execute("DELETE FROM metadata WHERE key LIKE 'fts_integrity_%'")
+        conn2.commit()
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(db_bootstrap, "writer_connection", _pausing_writer)
+        local_mp.setattr(threading.Thread, "start", _spy_start)
+
+        def _run_dispatch():
+            with clone_2._storage_lease():
+                with db_bootstrap.suppress_background_db_workers(clone_2._is_unloaded_or_closing):
+                    db_bootstrap._dispatch_background_integrity_scan(clone_2._store.connection, spec)
+
+        t2 = threading.Thread(target=_run_dispatch)
+        t2.start()
+        assert entered_claim.wait(3.0)
+        ctx_2.unload_callbacks[0]()
+        resume_claim.set()
+        t2.join(5.0)
+        assert not t2.is_alive()
+    assert started_threads == []
+    db2.unlink()
+
+    # 3. Relative-path pending tail is flushed by a fresh lazy sibling engine (Astra R12 #3).
+    h3 = tmp_path / "r12_rel_tail"
+    h3.mkdir()
+    monkeypatch.chdir(h3)
+    monkeypatch.setenv("LCM_DATABASE_PATH", "rel.db")
+    monkeypatch.setenv("LCM_ALLOW_SHARED_DATABASE", "true")
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h3)
+    proto_3, ctx_3 = unload_lab.register(profile_scoped=True)
+    e3a = proto_3.clone_for_agent()
+    e3a.on_session_start("r12-t1", platform="cli")
+    e3a.ingest([{"role": "user", "content": "REL_U1"}])
+    blocker3 = sqlite3.connect(str(h3 / "rel.db"), timeout=0.05)
+    blocker3.execute("BEGIN IMMEDIATE")
+    try:
+        e3a.on_session_end("r12-t1", [{"role": "user", "content": "REL_U1"}, {"role": "assistant", "content": "REL_A1"}])
+        assert e3a._pending_session_tails
+    finally:
+        blocker3.rollback()
+        blocker3.close()
+    e3b = proto_3.clone_for_agent()
+    assert not e3b._db_path.is_absolute()
+    e3b.on_session_start("r12-t2", platform="cli")
+    assert not e3a._pending_session_tails
+    assert [r[3] for r in _read_rows(h3 / "rel.db")] == ["REL_U1", "REL_A1"]
+    ctx_3.unload_callbacks[0]()
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    monkeypatch.delenv("LCM_ALLOW_SHARED_DATABASE", raising=False)
+    (h3 / "rel.db").unlink()
+
+    # 4. Cross-generation StoreOwnerUnverified (/lcm backup) and StoreOwnerRefused (stuck-window apply) are caught (Astra R12 #4).
+    h4 = tmp_path / "r12_xgen_owner"
+    h4.mkdir()
+    custom4 = tmp_path / "r12_xgen_custom.db"
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(custom4))
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h4)
+    proto_4a, ctx_4a = unload_lab.register(profile_scoped=False)
+    clone_4a = proto_4a.clone_for_agent()
+    clone_4a.on_session_start("r12-x4-s", platform="cli")
+    clone_4a.ingest([{"role": "user", "content": "X4_ROW"}])
+    ctx_4a.unload_callbacks[0]()
+    pkg_4b = unload_lab.fresh_pkg("r12_xgen_b")
+    _proto_4b, ctx_4b = unload_lab.register(pkg=pkg_4b, manager=ctx_4a._manager, profile_scoped=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "r12-x4-s")
+    # 4a: StoreOwnerUnverified (subclass of StoreOwnerRefused from Gen-1) during /lcm backup.
+    orig_ensure_4a = clone_4a._ensure_storage
+    monkeypatch.setattr(
+        clone_4a,
+        "_ensure_storage",
+        lambda: (_ for _ in ()).throw(store_owner.StoreOwnerUnverified("unverified custom store")),
+    )
+    out_4_unv = ctx_4b.commands["lcm"]("backup")
+    assert "unverified custom store" in out_4_unv
+    # 4b: StoreOwnerRefused during doctor repair stuck-window apply.
+    monkeypatch.setattr(
+        clone_4a,
+        "_ensure_storage",
+        lambda: (_ for _ in ()).throw(store_owner.StoreOwnerRefused("refused stuck-window store")),
+    )
+    out_4_sw = ctx_4b.commands["lcm"]("doctor repair stuck-window apply")
+    assert "refused stuck-window store" in out_4_sw
+    monkeypatch.setattr(clone_4a, "_ensure_storage", orig_ensure_4a)
+    ctx_4b.unload_callbacks[0]()
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    if custom4.exists():
+        custom4.unlink()
+
+    # 5a. Failed register() after publishing clone with in-flight background first open closes handles on resume (Astra R12 #5).
+    h5a = tmp_path / "r12_fail_inflight_clone"
+    h5a.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h5a)
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    bind_entered_5, bind_resume_5 = threading.Event(), threading.Event()
+    bg_threads_5: list[threading.Thread] = []
+
+    def _pub_inflight_and_raise(eng):
+        cl = eng.clone_for_agent()
+        orig_b = cl._bind_storage
+
+        def _slow_b(*args, **kwargs):
+            bind_entered_5.set()
+            assert bind_resume_5.wait(5.0)
+            return orig_b(*args, **kwargs)
+
+        cl._bind_storage = _slow_b
+        t = threading.Thread(target=lambda: cl.on_session_start("r12-bg-s", platform="cli"))
+        bg_threads_5.append(t)
+        t.start()
+        assert bind_entered_5.wait(3.0)
+        raise RuntimeError("register_context_engine failed after clone start")
+
+    ctx_5a = SimpleNamespace(
+        _manager=SimpleNamespace(_context_engine=None, home_path=h5a),
+        _load_abandoned=False,
+        register_context_engine=_pub_inflight_and_raise,
+        register_skill=lambda *a, **k: None,
+        register_system_prompt_section=lambda *a: None,
+        register_hook=lambda *a, **k: None,
+        register_tool=lambda **k: None,
+        register_command=lambda *a, **k: None,
+        on_unload=lambda _cb: None,
+    )
+    with pytest.raises(RuntimeError, match="register_context_engine failed"):
+        hermes_lcm.register(ctx_5a)
+    bind_resume_5.set()
+    for t in bg_threads_5:
+        t.join(5.0)
+        assert not t.is_alive()
+    if (h5a / "lcm.db").exists():
+        (h5a / "lcm.db").unlink()
+
+    # 5b. Failed register_command after missing on_unload still closes published clone handles (Astra R12 #5).
+    h5b = tmp_path / "r12_fail_no_on_unload"
+    h5b.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h5b)
+
+    def _pub_open_no_unload(eng):
+        cl = eng.clone_for_agent()
+        cl.on_session_start("r12-nou-s", platform="cli")
+        cl.ingest([{"role": "user", "content": "NOU_ROW"}])
+
+    ctx_5b = SimpleNamespace(
+        _manager=SimpleNamespace(_context_engine=None, home_path=h5b),
+        _load_abandoned=False,
+        register_context_engine=_pub_open_no_unload,
+        register_skill=lambda *a, **k: None,
+        register_system_prompt_section=lambda *a: None,
+        register_hook=lambda *a, **k: None,
+        register_tool=lambda **k: None,
+        register_command=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cmd reg failed no unload")),
+    )
+    with pytest.raises(RuntimeError, match="cmd reg failed no unload"):
+        hermes_lcm.register(ctx_5b)
+    (h5b / "lcm.db").unlink()
+
+    # 6. Concurrent _schedule_embedding_maintenance blocked on _STATE_LOCK does not stall unload past deadline (Astra R12 #6).
+    h6 = tmp_path / "r12_emb_sched_lock"
+    h6.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h6)
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "1")
+    monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "fastembed")
+    monkeypatch.setenv("LCM_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.05")
+    proto_6, ctx_6 = unload_lab.register(profile_scoped=True)
+    clone_6 = proto_6.clone_for_agent()
+    clone_6.on_session_start("r12-emb-s", platform="cli")
+    state_held, state_rel = threading.Event(), threading.Event()
+    prep_entered = threading.Event()
+    orig_start_prep = embedding_maintenance.start_local_model_prepare
+
+    def _spy_start_prep(*args, **kwargs):
+        prep_entered.set()
+        return orig_start_prep(*args, **kwargs)
+
+    def _hold_state():
+        with embedding_maintenance._STATE_LOCK:
+            state_held.set()
+            state_rel.wait(2.0)
+
+    t_state = threading.Thread(target=_hold_state)
+    t_state.start()
+    assert state_held.wait(3.0)
+    t_sched = None
+    try:
+        with pytest.MonkeyPatch.context() as local_mp:
+            local_mp.setattr(embedding_maintenance, "start_local_model_prepare", _spy_start_prep)
+            t_sched = threading.Thread(target=clone_6._schedule_embedding_maintenance)
+            t_sched.start()
+            assert prep_entered.wait(3.0)
+            t0 = time.monotonic()
+            ctx_6.unload_callbacks[0]()
+            elapsed = time.monotonic() - t0
+    finally:
+        state_rel.set()
+        t_state.join(3.0)
+        if t_sched is not None:
+            t_sched.join(5.0)
+    assert elapsed < 0.45, f"unload blocked behind _embedding_maintenance_lock -> _STATE_LOCK: {elapsed:.3f}s"
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "0")
+    monkeypatch.delenv("LCM_EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.delenv("LCM_EMBEDDING_MODEL", raising=False)
+    if (h6 / "lcm.db").exists():
+        (h6 / "lcm.db").unlink()
