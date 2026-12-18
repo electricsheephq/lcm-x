@@ -54,6 +54,10 @@ def survives(row):
     return row["S"] in HELD or row["B"] in HELD
 
 
+def pending(row):
+    return "pending" in (row["S"], row["B"]) or row.get("S_pending", False)
+
+
 def render(data, ids):
     cases = data["cases"]
     if ([row["id"] for row in cases] != ids[:len(cases)]
@@ -86,13 +90,11 @@ def render(data, ids):
             )
     shares.update({arm: (sum(row["excerpt"][arm] for row in facts), n) for arm in EXCERPTS})
     lines.extend(f"| {label} | {share(*values)} |" for label, values in shares.items())
-    readable = len(covered) >= 40 and all(
-        "pending" not in (row["S"], row["B"]) and not row.get("S_pending") for row in facts
-    )
+    readable = len(covered) >= 40 and not any(map(pending, facts))
     lower, upper = wilson(retained, len(covered)) if covered else (0, 1)
     survival = "SURVIVES" if lower >= .65 else "OFTEN LOST" if upper <= .75 else "OPEN"
-    lines += ["", "| Comparison | Wins | Losses | Gain | Exact p | Gains outside S/B | Estimated tokens added (mean) |",
-              "|---|---:|---:|---:|---:|---:|---:|"]
+    lines += ["", "| Comparison | Wins | Losses | Gain | Exact p | Gains outside S/B | Open gains | Estimated tokens added (mean) |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|"]
     verdicts, proposals = [], []
     for arm in ("E", "L"):
         gains = [row for row in facts if row["excerpt"][arm] and not row["excerpt"]["A"]]
@@ -101,8 +103,10 @@ def render(data, ids):
         p = paired_p(wins, losses)
         delta = (wins - losses) / n if n else 0
         cost = sum(row["token_estimates"][arm] - row["token_estimates"]["A"] for row in facts) / n if n else 0
+        unsupported = [row for row in gains if not survives(row)]
+        open_gains = sum(map(pending, unsupported))
         lines.append(f"| {arm} vs A | {wins} | {losses} | {delta:+.1%} | {p:.4g} | "
-                     f"{sum(not survives(row) for row in gains)} | {cost:+.1f} |")
+                     f"{len(unsupported) - open_gains} | {open_gains} | {cost:+.1f} |")
         better = 10 * (wins - losses) >= n and p < .025
         verdicts.append(f"{arm} vs A — " + (("BETTER" if better else "NOT SHOWN") if readable else "NOT READABLE"))
         if readable and survival == "OFTEN LOST" and better:

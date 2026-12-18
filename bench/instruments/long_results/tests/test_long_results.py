@@ -276,7 +276,7 @@ def test_paired_decision_needs_both_gates_and_only_proposes_if_lost():
     result = read.render(series(31, e=5, long=46), list(range(50)))
     assert "E vs A — NOT SHOWN" in result
     assert "L vs A — BETTER" in result
-    assert "| L vs A | 46 | 0 | +92.0% |" in result and "| 15 | +10.0 |" in result
+    assert "| L vs A | 46 | 0 | +92.0% |" in result and "| 15 | 0 | +10.0 |" in result
     assert "Propose L" in result
     remains = read.render(series(40, e=50, long=0, a=3), list(range(50)))
     assert "E vs A — BETTER" in remains and "Propose" not in remains
@@ -1057,3 +1057,156 @@ def test_excerpt_cuts_respect_source_word_boundaries(arm, head, tail):
         stitched = (" " * (head - len("status")) + "status").ljust(12500) + "status … ready"
         stitched = stitched.ljust(19000 - tail) + "ready".ljust(tail)
         assert not run.grades(stitched, "status … ready")[0][arm]
+
+
+@pytest.mark.parametrize("first", ["view", "check"])
+def test_cut_off_answer_tail_survives(drawn, capsys, first):
+    out, directory, entries = drawn
+    entries = entries[:2]
+    path = out / run.ANSWERS
+    marks = [{"id": entry["id"], "answer": "unknown"} for entry in entries]
+    with run.answer_log(out) as (file, _):
+        for mark in marks:
+            run.append(file, mark)
+    complete = path.read_bytes()
+    fragment = b'{"id":3,"passage":"\xe4\xb8'
+    with path.open("ab") as file:
+        file.write(fragment)
+    with source_store(out / COPY) as (conn, _):
+        conn.row_factory = sqlite3.Row
+        cases = records.Cases(conn, [e["id"] for e in entries], directory)
+        ui, shown = terminal(":stop")
+        if first == "view":
+            run.view(cases, entries, out, ui)
+            warning = shown.getvalue()
+        else:
+            assert run.check(cases, entries, out).startswith("2 checked")
+            warning = capsys.readouterr().err
+        assert "incomplete final" in warning
+        assert path.read_bytes() == complete
+        saved = [p for p in out.iterdir() if p.name.startswith(run.ANSWERS) and p != path]
+        assert len(saved) == 1 and saved[0].read_bytes() == fragment
+        assert stat.S_IMODE(saved[0].stat().st_mode) == 0o600
+        ui, shown = terminal(":stop")
+        run.view(cases, entries, out, ui)
+        assert "2/2 marked" in shown.getvalue()
+        assert "incomplete final" not in shown.getvalue()
+        assert run.check(cases, entries, out).startswith("2 checked")
+        assert not capsys.readouterr().err
+    with run.answer_log(out) as (_, log):
+        assert log == marks
+
+
+def test_complete_answer_without_line_end_can_be_appended(tmp_path):
+    path = tmp_path / run.ANSWERS
+    first, second = {"id": 1, "answer": "unknown"}, {"id": 2, "answer": "no fact"}
+    path.write_text(json.dumps(first), encoding="utf-8")
+    path.chmod(0o600)
+    with run.answer_log(tmp_path) as (file, log):
+        assert log == [first]
+        run.append(file, second)
+    with run.answer_log(tmp_path) as (_, log):
+        assert log == [first, second]
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_broken_interior_answer_is_refused(tmp_path):
+    path = tmp_path / run.ANSWERS
+    original = b'{"id":1}\n{"broken":\n{"id":2}\n'
+    path.write_bytes(original)
+    path.chmod(0o600)
+    with pytest.raises(RehearsalError, match="malformed private answer"), run.answer_log(tmp_path):
+        pytest.fail("accepted malformed interior record")
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_flat_call_has_same_draw_eligibility(store):
+    db, directory = store
+    with closing(sqlite3.connect(db)) as conn:
+        conn.row_factory = sqlite3.Row
+        target = conn.execute("SELECT store_id FROM messages WHERE tool_call_id='synthetic-0' AND role='tool'").fetchone()[0]
+        nested, *_ = records.scan(conn, directory, draw=True)
+        call = conn.execute("SELECT store_id,tool_calls FROM messages WHERE tool_calls LIKE '%synthetic-0%'").fetchone()
+        value = json.loads(call["tool_calls"])[0]
+        conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?",
+                     (json.dumps([{"id": value["id"], **value["function"]}]), call["store_id"]))
+        flat, *_ = records.scan(conn, directory, draw=True)
+        assert next(row for row in nested if row["id"] == target)["reason"] == "selected"
+        assert flat == nested
+        # The fixture contains a copied result after several new user turns.
+        # Make it visible to exercise the scan's orphan matching boundary too.
+        conn.execute("DELETE FROM lcm_message_copy")
+        orphan = conn.execute("SELECT MAX(store_id) FROM messages WHERE tool_call_id='synthetic-0' AND role='tool'").fetchone()[0]
+        rows, *_ = records.scan(conn, directory, draw=True)
+        assert next(row for row in rows if row["id"] == orphan)["reason"] == "unmatched call"
+
+
+def test_orphan_after_user_does_not_move_b_or_match(tmp_path):
+    with closing(evidence_store()) as conn:
+        call = evidence_row(conn, "assistant", calls=["job"])
+        result = evidence_row(conn, "tool", call="job")
+        evidence_row(conn, "assistant", "Words about first result")
+        evidence_row(conn, "user", "New request")
+        orphan = evidence_row(conn, "tool", call="job")
+        evidence_row(conn, "assistant", "Words about new request")
+        cases = records.Cases(conn, [result, orphan], tmp_path)
+        assert cases.evidence(cases.results[result][0], call)[1] == "Words about first result"
+        assert cases.results[orphan][1] == (None, None, None)
+        # The same ID can belong to a real new call in a later turn.
+        newer = evidence_row(conn, "assistant", calls=["job"])
+        new_result = evidence_row(conn, "tool", call="job")
+        cases = records.Cases(conn, [new_result], tmp_path)
+        assert cases.results[new_result][1][0] == newer
+
+
+def test_b_uses_visible_text_of_parts(tmp_path):
+    with closing(evidence_store()) as conn:
+        call = evidence_row(conn, "assistant", calls=["job"])
+        result = evidence_row(conn, "tool", call="job")
+        reply = "Status\nready\nFinal note"
+        later = evidence_row(conn, "assistant", reply)
+        cases = records.Cases(conn, [result], tmp_path)
+        plain = cases.evidence(cases.results[result][0], call)[1]
+        parts = [{"type": "text", "text": "Status\nready"},
+                 {"type": "image", "url": "not visible text"},
+                 {"type": "output_text", "text": "Final note"}]
+        conn.execute("UPDATE messages SET content=? WHERE store_id=?", (json.dumps(parts), later))
+        assert cases.evidence(cases.results[result][0], call)[1] == plain == reply
+        assert run.judge_evidence(plain, run.whole_words("status ready"))[0]
+        conn.execute("UPDATE messages SET content=? WHERE store_id=?", (json.dumps(parts[1:2]), later))
+        assert cases.evidence(cases.results[result][0], call)[1] == ""
+
+
+def test_only_judged_gains_count_outside_sb():
+    data = series(0, e=6, long=6)
+    for row, changes in zip(data["cases"], ({"S": "pending"}, {"B": "pending"},
+            {"S": "says it", "S_pending": True}, {"B": "says it", "S": "pending"},
+            {"S": "says it wrongly"}, {"B": "does not say it"})):
+        row.update(changes)
+    table = read.render(data, list(range(50)))
+    assert "Open gains" in table
+    assert "| E vs A | 6 | 0 | +12.0% | 0.03125 | 2 | 2 | +0.0 |" in table
+    assert "| L vs A | 6 | 0 | +12.0% | 0.03125 | 2 | 2 | +10.0 |" in table
+    assert table.count("NOT READABLE") == 3
+
+
+def test_draw_can_retry_after_report_publication_failure(store, tmp_path, monkeypatch):
+    db, directory = store
+    out = tmp_path / "out"
+    out.mkdir()
+    real_link = os.link
+
+    def obstruct_after_copy(source, destination):
+        real_link(source, destination)
+        if destination == out / COPY:
+            (out / "draw.json").mkdir()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(run.os, "link", obstruct_after_copy)
+        with pytest.raises(OSError):
+            run.draw(db, directory, out, records)
+    assert not (out / COPY).exists()
+    (out / "draw.json").rename(tmp_path / "obstruction")
+    run.draw(db, directory, out, records)
+    assert len(run.load_draw(out, records)) == 60

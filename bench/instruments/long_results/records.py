@@ -217,19 +217,20 @@ def result_leaves(conn, wanted):
 def matching_rows(rows):
     """Match exact call occurrences in chronological order within each conversation."""
     for _, session in groupby(rows, lambda row: row["session_id"]):
-        latest, requests = {}, {}
+        latest, requests = defaultdict(dict), {}
         for row in session:
             convo = row["conversation_id"]
             if row["role"] == "user":
                 requests[convo] = row
+                latest.pop(convo, None)
             elif row["role"] == "assistant":
                 for call in stored_calls(row["tool_calls"]):
                     if key := _tool_call_id(call):
-                        function = call.get("function")
-                        latest[convo, key] = (row["store_id"], function, requests.get(convo))
+                        function = call.get("function", call)
+                        latest[convo][key] = (row["store_id"], function, requests.get(convo))
             elif row["role"] == "tool":
                 key = (row["tool_call_id"] or "").strip()
-                yield row, latest.get((convo, key), (None, None, None))
+                yield row, latest.get(convo, {}).get(key, (None, None, None))
 
 
 def expansion_ref(function, text):
@@ -276,7 +277,7 @@ def scan(conn, directory, *, draw=False):
         forks = {key.removeprefix(FORK_PREFIX) for key, value in markers if decoded(value)}
     columns = f"{COLUMNS}, ({visible}) AS visible, ({lineage}) AS child"
     rows = conn.execute(f"""SELECT {columns} FROM messages m
-        WHERE role='tool' OR (role='assistant' AND tool_calls IS NOT NULL)
+        WHERE role IN ('user', 'tool') OR (role='assistant' AND tool_calls IS NOT NULL)
         ORDER BY session_id, store_id""", args)
     totals, catalog, refs, opened = Counter(), [], set(), set()
     long_results = set()
@@ -376,8 +377,16 @@ class Cases:
         for later in after:
             if later["role"] in {"tool", "user"}:
                 break
-            if later["role"] == "assistant" and (content := self.full_text(later)).strip():
-                words.append(content)
+            if later["role"] == "assistant":
+                content = self.full_text(later)
+                parts = structured_parts(content)
+                if parts is not None:
+                    content = "\n".join(
+                        _extract_text_part_value(part.get("text")) or _extract_text_part_value(part.get("content")) or ""
+                        for part in parts if part["type"] in ("text", "input_text", "output_text")
+                    )
+                if content.strip():
+                    words.append(content)
         return summaries, "\n".join(words)
 
     def full_text(self, row):

@@ -94,17 +94,23 @@ def draw(source, directory, out, records):
         digest = source_digest(file)
         rows, _, _, _ = records.scan(conn, directory, draw=True)
     selected = records.sample(rows)
+    for row in rows:
+        del row["session"]
     with TemporaryDirectory(dir=out) as stage:
-        staged_copy = Path(stage) / COPY
+        stage = Path(stage)
+        staged_copy = stage / COPY
         backup(source, staged_copy, digest)
+        emit(stage, "draw.json", {"store": digest, "seed": records.SEED, "selected": selected, "rows": rows},
+             draw_schema(records))
         try:
             os.link(staged_copy, out / COPY)
         except FileExistsError:
             raise RehearsalError("private backup already exists; choose an empty run directory") from None
-    for row in rows:
-        del row["session"]
-    emit(out, "draw.json", {"store": digest, "seed": records.SEED, "selected": selected, "rows": rows},
-         draw_schema(records))
+        try:
+            os.link(stage / "draw.json", out / "draw.json")
+        except BaseException:
+            (out / COPY).unlink()
+            raise
     return f"{len(selected)} selected from {len(rows)} tool results"
 
 
@@ -167,23 +173,55 @@ def valid_passage(full, answer):
     return not passage_problem(full, answer)[0]
 
 
+def replay_answers(file, out, notify):
+    log = []
+    for line in file:
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            if line.endswith(b"\n"):
+                raise RehearsalError("malformed private answer record") from None
+            offset = file.tell() - len(line)
+            # Keep the original bytes, including any cut-off UTF-8 sequence,
+            # in an exclusive private file before shortening the log.
+            with NamedTemporaryFile(dir=out, prefix=ANSWERS + ".", suffix=".fragment", delete=False) as saved:
+                saved.write(line)
+                saved.flush()
+                os.fsync(saved.fileno())
+            file.truncate(offset)
+            os.fsync(file.fileno())
+            message = "Recovered marks; incomplete final record saved beside the private answers."
+            if notify is None:
+                print(message, file=sys.stderr)
+            else:
+                notify(message)
+            break
+        log.append(row)
+        if not line.endswith(b"\n"):
+            file.write(b"\n")
+            file.flush()
+            os.fsync(file.fileno())
+            break
+    return log
+
+
 @contextmanager
-def answer_log(out):
+def answer_log(out, notify=None):
     path = out / ANSWERS
     if not path.exists():
         private_file(path).close()
     descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, "a+", encoding="utf-8") as file:
+    with os.fdopen(descriptor, "a+b") as file:
         mode = os.fstat(file.fileno()).st_mode
         if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
             raise RehearsalError("private answers must be a regular mode-600 file")
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         file.seek(0)
-        yield file, [json.loads(line) for line in file]
+        yield file, replay_answers(file, out, notify)
 
 
 def append(file, row):
-    file.write(json.dumps(row, ensure_ascii=False) + "\n")
+    file.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
     file.flush()
     os.fsync(file.fileno())
 
@@ -296,7 +334,7 @@ def progress(log, entries):
 
 
 def view(cases, entries, out, terminal, clock=time.monotonic):
-    with answer_log(out) as (file, log):
+    with answer_log(out, terminal.show) as (file, log):
         done, spent = progress(log, entries)
         correcting = False
         findings_exist = (out / "findings.json").exists()
@@ -428,8 +466,8 @@ def aggregate(finding, arm, marks):
         finding["S_pending"] = True
 
 
-def check(cases, entries, out, terminal=None):
-    with answer_log(out) as (file, log):
+def check(cases, entries, out, terminal=None, *, notify=None):
+    with answer_log(out, terminal.show if terminal else notify) as (file, log):
         answers, spent = progress(log, entries)
         saved = defaultdict(dict)
         for row in log:
@@ -497,7 +535,7 @@ def main():
     args = parser.parse_args()
     guard = SocketGuard().install()
     logging.disable(logging.CRITICAL)
-    standard_input, standard_output = sys.stdin, sys.stdout
+    standard_input, standard_output, standard_error = sys.stdin, sys.stdout, sys.stderr
     try:
         read.rule_hash(RULE)
         with ExitStack() as stack:
@@ -534,7 +572,11 @@ def main():
                     conn, _ = stack.enter_context(source_store(out / COPY))
                     conn.row_factory = sqlite3.Row
                     cases = records.Cases(conn, ids, directory)
-                    report = view(cases, entries, out, terminal) if args.command == "view" else check(cases, entries, out, terminal)
+                    if args.command == "view":
+                        report = view(cases, entries, out, terminal)
+                    else:
+                        report = check(cases, entries, out, terminal,
+                                       notify=lambda message: print(message, file=standard_error))
             guard.check()
         if report:
             print(report)
