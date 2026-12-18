@@ -1,0 +1,236 @@
+"""Stage 1 of the memory experiment: build one store as of each moment of a case file, then check them.
+
+    run.py survey --store STORE [--cases CASES]
+    run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
+    run.py verify --out OUT [--words WORDS]
+"""
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
+from pathlib import Path
+
+from bench.instruments.exact_rerun_rehearsal import read
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
+
+from .asof import LEFT, REASONS
+
+KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
+CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
+        "stale?": str, "kind": KINDS}
+COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "absent_references", "bytes")
+LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
+SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
+RECORD = {
+    "cases": [{"case": int, "turn": int, "moment?": int, "reason?": REASONS}],
+    "moments": [{"moment": int, "cases": [int], "seconds": read.number, "left_out": LEFT_OUT, "sha256": SHA256,
+                 **dict.fromkeys(COUNTS, int)}],
+}
+RECORD_NAME = "record.json"
+# The count in advance: from ids, roles, times and import records only, no text.
+SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
+RULE_HASH = "db411017e6ee03a26cff5ca0fedc925a9f3280c06ef5b47ec416e0f7c5a042e1"
+
+
+def rule_hash(path):
+    value = sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    if value != RULE_HASH:
+        raise RehearsalError("rule hash mismatch")
+    return value
+
+
+def folder(out, turn):
+    return out / f"moment-{turn}"
+
+
+def read_cases(path):
+    cases = []
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                try:
+                    case = json.loads(line)
+                except ValueError:
+                    raise RehearsalError("cases: a line is not JSON") from None
+                read.validate(case, CASE, "cases")
+                cases.append(case)
+    if not cases:
+        raise RehearsalError("cases: the file holds no case")
+    return cases
+
+
+def answer(conn, case, turn, decided):
+    """The case's own checks: its answer must be a kept message, and not one that names a missing saved result."""
+    holds = case["holds"]
+    if case["kind"] == "no answer" and holds is None:
+        return {}
+    row = conn.execute("SELECT 1 FROM messages WHERE store_id = ?", (holds,)).fetchone() \
+        if type(holds) is int else None
+    if row is None or holds >= turn:
+        return {"reason": "the answer's message is not before the turn"}
+    if holds in decided["dropped"]:  # the same rule as every message
+        return {"reason": "the answer's place and time disagree"}
+    if holds in decided["namers"]:
+        return {"reason": "saved result missing"}
+    return {}
+
+
+def asof(store, payloads, cases_path, out):
+    from .asof import Index, LeftOut, build, new_output, prepare, refuse_output
+    from .check import fingerprint
+
+    cases = read_cases(cases_path)
+    out = Path(out).resolve()
+    refuse_output(out)
+    payloads = Path(payloads).resolve()
+    refuse_live(payloads / "-")
+    entries = [{"case": i, "turn": case["turn"]} for i, case in enumerate(cases)]
+    moments = []
+    with new_output(out), source_store(store) as (conn, _):
+        index = Index(conn, payloads)
+        for turn in dict.fromkeys(case["turn"] for case in cases):
+            members = [i for i, case in enumerate(cases) if case["turn"] == turn]
+            try:
+                started = time.monotonic()
+                decided = prepare(index, turn)
+                for i in members:
+                    entries[i].update(answer(conn, cases[i], turn, decided))
+                members = [i for i in members if "reason" not in entries[i]]
+                if not members:
+                    continue
+                counts = build(store, payloads, turn, folder(out, turn), index=index, decided=decided)
+                entry = {"moment": turn, "cases": members, "seconds": round(time.monotonic() - started, 3),
+                         "left_out": counts["left_out"], **{key: counts[key] for key in COUNTS}}
+                moments.append({**entry, "sha256": {**fingerprint(folder(out, turn)), "record": entry_hash(entry)}})
+                for i in members:
+                    entries[i]["moment"] = turn
+            except LeftOut as left:
+                for i in members:
+                    entries[i]["reason"] = left.reason
+        record = {"cases": entries, "moments": moments}
+        read.validate(record, RECORD, RECORD_NAME)
+        (out / RECORD_NAME).write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+    return record
+
+
+def survey(store, cases_path=None):
+    """How many of the person's turns (or of the cases' turns) have a row placed after them, not imported, dated
+    more than the step earlier: the moments this store would lose to the clock rule."""
+    from .asof import LATE, STEP, imports, stamp
+
+    wanted = {case["turn"] for case in read_cases(cases_path)} if cases_path else None
+    with source_store(store) as (conn, _):
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        imported = imports(conn, tables, "lcm_imported_messages", "target_store_id")
+        rows = conn.execute("SELECT store_id, role, ingested_at FROM messages ORDER BY store_id").fetchall()
+    after = [LATE] * (len(rows) + 1)
+    for k in range(len(rows) - 1, -1, -1):
+        after[k] = min(after[k + 1], imported.get(rows[k][0], stamp(rows[k][2])))
+    turns = lost = 0
+    for k, (store_id, role, written) in enumerate(rows):
+        if role == "user" and (wanted is None or store_id in wanted):
+            turns += 1
+            t_time = imported.get(store_id, stamp(written))
+            lost += t_time != LATE and after[k + 1] < t_time - STEP
+    kept = {store_id for store_id, _, _ in rows}  # an import record can outlive its row (a session reset)
+    record = {"messages": len(rows), "imported": len(kept & imported.keys()), "turns": turns, "lost_to_clock": lost,
+              "step_seconds": STEP}
+    read.validate(record, SURVEY, "survey")
+    return record
+
+
+def entry_hash(entry):
+    """Binds a moment's public counts, so that an edit of the record is seen."""
+    return sha256(json.dumps({k: v for k, v in entry.items() if k != "sha256"}, sort_keys=True).encode()).hexdigest()
+
+
+def verify(out, words_path=None):
+    from .check import verify as check
+
+    record = read.load_public(out / RECORD_NAME, RECORD)
+    cases = {entry["case"]: entry for entry in record["cases"]}
+    moments = {entry["moment"]: entry for entry in record["moments"]}
+    mismatch = len(cases) != len(record["cases"]) or len(moments) != len(record["moments"])
+    for entry in cases.values():
+        if "reason" in entry:
+            mismatch |= "moment" in entry
+        else:
+            moment = moments.get(entry.get("moment"))
+            mismatch |= moment is None or entry["turn"] != entry.get("moment") or \
+                moment["cases"].count(entry["case"]) != 1
+    for moment in moments.values():
+        members = moment["cases"]
+        mismatch |= not members or len(members) != len(set(members))
+        for member in members:
+            entry = cases.get(member)
+            mismatch |= entry is None or "reason" in entry or entry.get("moment") != moment["moment"]
+    if mismatch:
+        return "the record's cases do not match its moments\n", True
+    words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
+    lines, failed = [], False
+    for moment in record["moments"]:
+        hashes = dict(moment["sha256"])
+        if hashes.pop("record") != entry_hash(moment):
+            problems = ["the record's counts do not match their hash"]
+        else:
+            problems = check(folder(out, moment["moment"]), words, expected=hashes,
+                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"})
+        failed |= bool(problems)
+        lines.append(f"moment {moment['moment']}: " + ("; ".join(sorted(set(problems))) or "ok"))
+    left = sum("reason" in entry for entry in record["cases"])
+    lines.append(f"{len(record['moments'])} moments checked, {left} cases left out")
+    return "\n".join(lines) + "\n", failed
+
+
+def main(argv=None):
+    from bench.instruments.exact_rerun_rehearsal.run import isolated_home
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    build = commands.add_parser("asof")
+    for name in ("store", "payloads", "cases", "out", "rule"):
+        build.add_argument(f"--{name}", required=True, type=Path)
+    count = commands.add_parser("survey")
+    count.add_argument("--store", required=True, type=Path)
+    count.add_argument("--cases", type=Path)
+    check = commands.add_parser("verify")
+    check.add_argument("--out", required=True, type=Path)
+    check.add_argument("--words", type=Path, help="private file of marker words that must not appear")
+    args = parser.parse_args(argv)
+    guard = None
+    try:
+        isolated_home()
+        guard = SocketGuard().install()
+        os.umask(0o077)
+        logging.disable(logging.CRITICAL)
+        with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+            from bench.instruments.history_card.run import load_cells
+
+            load_cells()
+            if args.command == "survey":
+                report, failed = json.dumps(survey(args.store, args.cases), sort_keys=True) + "\n", False
+            elif args.command == "asof":
+                rule_hash(args.rule)
+                record = asof(args.store, args.payloads, args.cases, args.out)
+                report, failed = f"{len(record['moments'])} moments built\n", False
+            else:
+                report, failed = verify(args.out, args.words)
+            guard.check()
+        print(report, end="")
+        return int(failed)
+    except RehearsalError as error:
+        print(f"memory experiment failed: {error}", file=sys.stderr)
+    except Exception as error:  # Fail without printing store-derived exception text.
+        blocked = guard is not None and guard.attempted.is_set()
+        print("memory experiment failed: " + ("socket attempt blocked" if blocked else
+              f"during {args.command} ({type(error).__name__})"), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
