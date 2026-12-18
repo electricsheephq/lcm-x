@@ -54,8 +54,8 @@ from .engine_registry import (
     ActiveEngineUseStatus,
     EngineUnloadGroup,
     bind_engine_manager_registry,
+    has_completed_unload_and_no_live_groups,
     live_bound_session_ids,
-    no_live_unload_groups,
     register_engine_binding,
     resolve_active_lcm_engine,  # noqa: F401  (re-exported: hosts import it from .engine)
     track_pending_tail_engine,
@@ -1220,6 +1220,9 @@ class LCMEngine(
         self._storage_closing = False
         self._ephemeral_connections = False
         self._connections_released = False
+        self._pruned_tool_source_store = None
+        self._pruned_tool_source_identities = {}
+        self._pruned_tool_source_generation = None
         self._unloaded_from_plugin = False
         self._db_existed_before_unload = False
         self._unload_group = None
@@ -1936,6 +1939,9 @@ class LCMEngine(
                     pass
             raise
         self._connections_released = False
+        self._pruned_tool_source_store = None
+        self._pruned_tool_source_identities = {}
+        self._pruned_tool_source_generation = None
 
     def _release_physical_connections_locked(
         self,
@@ -2012,6 +2018,12 @@ class LCMEngine(
         with self._embedding_maintenance_lock:
             self._embedding_maintenance_retired = True
             emb_owner = self._embedding_maintenance_owner
+            unloading = getattr(self, "_unloading_embedding_owners", None)
+            if unloading is None:
+                unloading = []
+                self._unloading_embedding_owners = unloading
+            if emb_owner is not None and not any(o is emb_owner for o in unloading):
+                unloading.append(emb_owner)
         retire_local_model_prepare(emb_owner)
         return opened_paths
 
@@ -2106,6 +2118,9 @@ class LCMEngine(
                     self._bind_storage(self._db_path, self._hermes_home)
                 self._storage_ready = True
                 self._connections_released = False
+                self._pruned_tool_source_store = None
+                self._pruned_tool_source_identities = {}
+                self._pruned_tool_source_generation = None
             except StoreOwnerRefused:
                 self._detach_storage()
                 self._warn_storage_refusal(self._storage_owner)
@@ -2151,7 +2166,11 @@ class LCMEngine(
                 store_guard=owner,
             )
             if str(db_path) != ":memory:" and not str(self._store.db_identity).startswith(":memory:"):
-                self._opened_db_paths.add(str(self._store.db_identity))
+                db_id = str(self._store.db_identity)
+                self._opened_db_paths.add(db_id)
+                group = EngineUnloadGroup.for_engine(self)
+                if group is not None:
+                    group.record_opened_db_path(db_id)
             self._store.hold_locks()
             self._store._stuck_window_keys = load_stuck_window_keys(self._store)
             bound_path: str | Path = (
@@ -3468,7 +3487,8 @@ class LCMEngine(
         if self._bypasses_lcm_context_management():
             return
         snapshot = getattr(self, "_compress_refusal", None)
-        self._signal_emission_state("refused", self._session_id, require_conversation=True)
+        with _engine_storage_lease(self):
+            self._signal_emission_state("refused", self._session_id, require_conversation=True)
         leaves = self._last_compress_leaves
         progress = leaves is not None and leaves[0] == self._hold_conversation_key() and leaves[1] >= 1
         self._start_no_progress_hold("host_rejected_progress" if progress else "host_rejected")
@@ -3961,8 +3981,9 @@ class LCMEngine(
 
     def on_turn_complete(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         """Persist stopped turns on the already-bound engine (#1623)."""
-        with _engine_storage_lease(self):
-            self._on_turn_complete_impl(messages, usage=usage, **meta)
+        # Keep _storage_lease INSIDE use_lcm_engine (_run_stably) so lifecycle
+        # lock ordering stays strictly _stable_use_lock -> _storage_lease.
+        self._on_turn_complete_impl(messages, usage=usage, **meta)
 
     def _on_turn_complete_impl(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         try:
@@ -4138,6 +4159,7 @@ class LCMEngine(
             # stays strictly _exclusive_lifecycle -> _storage_lease.
             if self._pending_host_session_id and not self._session_id and not self._bypasses_lcm_context_management():
                 if reason := self._bind_cold_compress_session():
+                    self._last_compression_made_progress = False
                     self._last_compression_status = "noop"
                     self._last_compression_noop_reason = reason
                     logger.info('LCM compaction stop: reason=noop leaves=0 progress=none refused="%s"', reason)
@@ -4534,6 +4556,8 @@ class LCMEngine(
 
     def _rearm_embedding_maintenance(self) -> None:
         with self._embedding_maintenance_lock:
+            if self._is_unloaded_or_closing():
+                return
             if self._embedding_maintenance_retired:
                 self._embedding_maintenance_owner = object()
             self._embedding_maintenance_retired = False
@@ -15559,7 +15583,9 @@ class LCMEngine(
         siblings = list(maintenance_scheduler._PENDING_TAIL_ENGINES)
         if self._manager_registry is not None:
             seen_ids = {id(engine) for engine in siblings}
-            for engine in tuple(self._manager_registry.pending_tail_engines):
+            with self._manager_registry.lock:
+                mgr_engines = tuple(self._manager_registry.pending_tail_engines)
+            for engine in mgr_engines:
                 if id(engine) not in seen_ids:
                     siblings.append(engine)
                     seen_ids.add(id(engine))
@@ -16041,7 +16067,7 @@ class LCMEngine(
         elif not self._pending_session_tails:
             maintenance_scheduler._PENDING_TAIL_ENGINES.discard(self)
             untrack_pending_tail_engine(self)
-            if not maintenance_scheduler._PENDING_TAIL_ENGINES and no_live_unload_groups():
+            if not maintenance_scheduler._PENDING_TAIL_ENGINES and has_completed_unload_and_no_live_groups():
                 maintenance_scheduler._unregister_exit_hooks_if_idle()
 
     def _cold_tail_absent_count(self, tail, *, deadline=None):
@@ -16103,7 +16129,7 @@ class LCMEngine(
         # One exit attempt, even if embedding quiesce also invokes the hook.
         maintenance_scheduler._PENDING_TAIL_ENGINES.discard(self)
         untrack_pending_tail_engine(self)
-        if not maintenance_scheduler._PENDING_TAIL_ENGINES and no_live_unload_groups():
+        if not maintenance_scheduler._PENDING_TAIL_ENGINES and has_completed_unload_and_no_live_groups():
             maintenance_scheduler._unregister_exit_hooks_if_idle()
 
     @contextmanager

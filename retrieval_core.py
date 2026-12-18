@@ -145,10 +145,9 @@ def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bo
     owner_key = id(owner)
     deadline = time.monotonic() + max(0.0, float(timeout))
     to_close: list[dict[str, Any]] = []
-    acquired = _pool_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
-    if not acquired:
-        return False
-    try:
+    # _pool_lock only guards in-memory map mutations (construction and close run outside),
+    # so always acquire it to guarantee no owned entry is stranded on a zero/tight budget.
+    with _pool_lock:
         matching_keys = [
             key for key in _owned_vector_store_pool
             if key[0] == owner_key
@@ -170,8 +169,6 @@ def retire_vector_stores_for_owner(owner: object, *, timeout: float = 0.0) -> bo
                 )
                 if entry.get("closed_event") is not None:
                     wait_events.append(entry["closed_event"])
-    finally:
-        _pool_lock.release()
     for entry in to_close:
         _close_retired_vector_store(entry, checkpoint_wait=max(0.0, deadline - time.monotonic()))
     for event in wait_events:

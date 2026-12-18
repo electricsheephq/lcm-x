@@ -36,6 +36,7 @@ _ACTIVE_ENGINES_BY_HOME_SESSION_ID = weakref.WeakValueDictionary()
 _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID = weakref.WeakValueDictionary()
 _LIVE_UNLOAD_GROUPS_LOCK = threading.Lock()
 _LIVE_UNLOAD_GROUPS: set["EngineUnloadGroup"] = set()
+_COMPLETED_UNLOAD_GROUPS = 0
 _CURRENT_UNLOAD_GROUP: ContextVar["EngineUnloadGroup | None"] = ContextVar(
     "lcm_current_unload_group", default=None,
 )
@@ -74,6 +75,22 @@ class _ManagerEngineRegistry:
         self.by_home_session: "weakref.WeakValueDictionary[tuple[str, str], Any]" = weakref.WeakValueDictionary()
         self.by_home_conversation: "weakref.WeakValueDictionary[tuple[str, str], Any]" = weakref.WeakValueDictionary()
         self.pending_tail_engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        lock, all_regs = _all_manager_registries_store()
+        with lock:
+            all_regs.add(self)
+
+
+def _all_manager_registries_store() -> tuple[threading.Lock, "weakref.WeakSet[_ManagerEngineRegistry]"]:
+    lock = getattr(sqlite3, "_lcm_x_all_manager_registries_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        sqlite3._lcm_x_all_manager_registries_lock = lock
+    with lock:
+        all_regs = getattr(sqlite3, "_lcm_x_all_manager_registries", None)
+        if all_regs is None:
+            all_regs = weakref.WeakSet()
+            sqlite3._lcm_x_all_manager_registries = all_regs
+    return lock, all_regs
 
 
 def _manager_registry_store() -> tuple[threading.Lock, "weakref.WeakKeyDictionary[Any, dict[str, _ManagerEngineRegistry]]"]:
@@ -153,20 +170,22 @@ def track_pending_tail_engine(engine: Any) -> None:
     registry = engine_manager_registry(engine)
     if registry is None:
         return
-    try:
-        registry.pending_tail_engines.add(engine)
-    except TypeError:
-        pass
+    with registry.lock:
+        try:
+            registry.pending_tail_engines.add(engine)
+        except TypeError:
+            pass
 
 
 def untrack_pending_tail_engine(engine: Any) -> None:
     registry = engine_manager_registry(engine)
     if registry is None:
         return
-    try:
-        registry.pending_tail_engines.discard(engine)
-    except TypeError:
-        pass
+    with registry.lock:
+        try:
+            registry.pending_tail_engines.discard(engine)
+        except TypeError:
+            pass
 
 
 _UNLOAD_WAIT_MAX_S = 86400.0
@@ -176,6 +195,12 @@ def no_live_unload_groups() -> bool:
     """True when no active plugin registration remains in this module copy."""
     with _LIVE_UNLOAD_GROUPS_LOCK:
         return not _LIVE_UNLOAD_GROUPS
+
+
+def has_completed_unload_and_no_live_groups() -> bool:
+    """True only after at least one ctx.on_unload ran and no live registration remains."""
+    with _LIVE_UNLOAD_GROUPS_LOCK:
+        return _COMPLETED_UNLOAD_GROUPS > 0 and not _LIVE_UNLOAD_GROUPS
 
 
 def _unload_deadline_seconds() -> float:
@@ -198,10 +223,18 @@ class EngineUnloadGroup:
         self.unloaded = threading.Event()
         self._engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
         self._strong_engines: list[Any] = []
+        self._opened_db_paths: set[str] = set()
         self._workers: dict[threading.Thread, Callable[[], None] | None] = {}
         self._unload_started = False
         with _LIVE_UNLOAD_GROUPS_LOCK:
             _LIVE_UNLOAD_GROUPS.add(self)
+
+    def record_opened_db_path(self, db_path: str) -> None:
+        """Keep opened database identities at registration scope even if a clone is collected."""
+        if not db_path or str(db_path).startswith(":memory:"):
+            return
+        with self._lock:
+            self._opened_db_paths.add(str(db_path))
 
     @classmethod
     def for_engine(cls, engine: Any) -> "EngineUnloadGroup | None":
@@ -290,14 +323,17 @@ class EngineUnloadGroup:
                 wait_event = None
                 engines = list(self._engines) + list(self._strong_engines)
                 self._strong_engines.clear()
+                opened_paths = set(self._opened_db_paths)
                 workers = list(self._workers.items())
         if wait_event is not None:
             if not already_done:
                 wait_event.wait(timeout=_unload_deadline_seconds())
             return
 
+        global _COMPLETED_UNLOAD_GROUPS
         with _LIVE_UNLOAD_GROUPS_LOCK:
             _LIVE_UNLOAD_GROUPS.discard(self)
+            _COMPLETED_UNLOAD_GROUPS += 1
 
         deadline = time.monotonic() + _unload_deadline_seconds()
 
@@ -305,7 +341,6 @@ class EngineUnloadGroup:
             return max(0.0, deadline - time.monotonic())
 
         try:
-            opened_paths: set[str] = set()
             for engine in engines:
                 begin = getattr(engine, "_begin_plugin_unload", None)
                 if callable(begin):
@@ -359,8 +394,14 @@ class EngineUnloadGroup:
             maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(self, timeout=remaining())
 
             for engine in engines:
-                emb_owner = getattr(engine, "_embedding_maintenance_owner", None)
-                if emb_owner is not None:
+                emb_owners: list[Any] = []
+                for snap_owner in list(getattr(engine, "_unloading_embedding_owners", ()) or ()):
+                    if snap_owner is not None and not any(o is snap_owner for o in emb_owners):
+                        emb_owners.append(snap_owner)
+                cur_emb_owner = getattr(engine, "_embedding_maintenance_owner", None)
+                if cur_emb_owner is not None and not any(o is cur_emb_owner for o in emb_owners):
+                    emb_owners.append(cur_emb_owner)
+                for emb_owner in emb_owners:
                     maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
                         emb_owner, timeout=remaining(),
                     )
@@ -721,8 +762,11 @@ def resolve_active_lcm_engine(
             by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
             by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
         )
-        if found is not None and not _engine_visible_to_registry(found, registry):
-            return None
+        if found is not None and registry is not None:
+            # Manager registries are authoritative for manager-owned engines; only
+            # unmanaged standalone engines may fall back to module-local maps.
+            if engine_manager_registry(found) is not None:
+                return None
         return found
 
 
@@ -797,28 +841,36 @@ def live_bound_session_ids(*, registry: _ManagerEngineRegistry | None = None) ->
     id and the later one moves on, the earlier one's id is not listed.
     """
     result: set[str] = set()
+    registries: list[_ManagerEngineRegistry] = []
     if registry is not None:
-        with registry.lock:
+        registries.append(registry)
+    reg_lock, all_regs = _all_manager_registries_store()
+    with reg_lock:
+        for reg in list(all_regs):
+            if not any(existing is reg for existing in registries):
+                registries.append(reg)
+    for reg in registries:
+        with reg.lock:
             result.update(
                 str(session_id)
-                for session_id, engine in list(registry.by_session.items())
+                for session_id, engine in list(reg.by_session.items())
                 if session_id and engine is not None
             )
             result.update(
                 str(session_id)
-                for (_home, session_id), engine in list(registry.by_home_session.items())
+                for (_home, session_id), engine in list(reg.by_home_session.items())
                 if session_id and engine is not None
             )
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
         result.update(
             str(session_id)
             for session_id, engine in list(_ACTIVE_ENGINES_BY_SESSION_ID.items())
-            if session_id and engine is not None and _engine_visible_to_registry(engine, registry)
+            if session_id and engine is not None
         )
         result.update(
             str(session_id)
             for (_home, session_id), engine in list(_ACTIVE_ENGINES_BY_HOME_SESSION_ID.items())
-            if session_id and engine is not None and _engine_visible_to_registry(engine, registry)
+            if session_id and engine is not None
         )
     return result
 
@@ -883,7 +935,9 @@ def _binding_still_selects(
                 by_home_conversation=registry.by_home_conversation,
             ):
                 return True
-        if not _engine_visible_to_registry(engine, registry):
+        # A manager-bound engine is validated solely against its authoritative manager
+        # registry so a superseded generation can never be re-accepted via module-local maps.
+        if engine_manager_registry(engine) is not None:
             return False
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
         return _binding_selects_in_maps(

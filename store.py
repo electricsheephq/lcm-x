@@ -1050,6 +1050,7 @@ class MessageStore:
         self._hermes_home = hermes_home or str(self.db_path.parent)
         self._context_window_tokens: dict[str, int] = {}  # transient, session-keyed; never LCMConfig/SQLite
         self._conn: Optional[sqlite3.Connection] = None
+        self._connection_epoch = 0
         self._carried_relation_connections: set[sqlite3.Connection] = set()
         # ``self._conn`` is shared across threads (the connection is opened with
         # ``check_same_thread=False``). SQLite's own C-level mutex serializes
@@ -1972,8 +1973,12 @@ class MessageStore:
     def write_generation(self) -> tuple:
         """A token that changes whenever a committed write may have changed rows this connection reads:
         this connection's own writes (``total_changes``) and another connection's commits
-        (``PRAGMA data_version``)."""
-        return self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
+        (``PRAGMA data_version``), scoped by reopen epoch after connection release."""
+        data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        epoch = getattr(self, "_connection_epoch", 0)
+        if epoch:
+            return self._conn.total_changes, (epoch, data_version)
+        return self._conn.total_changes, data_version
 
     # -- #436 identity anchor: host-time lookup and message relations ---------
 
@@ -3942,6 +3947,7 @@ class MessageStore:
                 self._init_schema()
             if getattr(self, "_held_locks_enabled", False):
                 self.hold_locks()
+            self._connection_epoch = getattr(self, "_connection_epoch", 0) + 1
             self.__dict__.pop("_released_by_unload", None)
         except BaseException:
             self._close_connection(checkpoint_wait=0.0)
@@ -3971,6 +3977,12 @@ class MessageStore:
             carried = getattr(self, "_carried_relation_connections", None)
             if carried is not None:
                 carried.discard(conn)
+            mem_conns = self.__dict__.get("_memory_relation_connections")
+            if isinstance(mem_conns, dict):
+                mem_conns.pop(conn, None)
+            mem_gens = self.__dict__.get("_memory_relation_generations")
+            if isinstance(mem_gens, dict):
+                mem_gens.pop(conn, None)
 
     def close(self) -> None:
         self._close_connection()

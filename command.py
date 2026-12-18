@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -6452,7 +6453,11 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision is Decision.CHECK_RESIDENT:
         invocation = dataclasses.replace(
-            invocation, resident_engine_present=has_resident_lcm_engine(),
+            invocation,
+            resident_engine_present=has_resident_lcm_engine(
+                registry=getattr(engine, "_manager_registry", None),
+                hermes_home=getattr(engine, "_hermes_home", ""),
+            ),
         )
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
@@ -6471,14 +6476,17 @@ def handle_lcm_command(
                                      and (not context_conversation_id or context_conversation_id == active._conversation_id)),
         )
         return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+    lease_fn = getattr(engine, "_storage_lease", None)
+    lease = lease_fn() if callable(lease_fn) else nullcontext()
     try:
-        if not session_engine_resolved:
-            result = handle_lcm_command(raw_args, engine)
-            if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
-                return result + f"\nstore: {engine._store.db_path}"
-            return result
-        if not tokens:
-            return _status_text(engine)
-        return route(tokens[0], tokens[1:], engine, globals())
+        with lease:
+            if not session_engine_resolved:
+                result = handle_lcm_command(raw_args, engine)
+                if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
+                    return result + f"\nstore: {engine._store.db_path}"
+                return result
+            if not tokens:
+                return _status_text(engine)
+            return route(tokens[0], tokens[1:], engine, globals())
     except StoreOwnerRefused as exc:
         return str(exc)

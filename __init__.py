@@ -217,8 +217,11 @@ def _make_command_handler(
         hermes_home = ""
         if callable(scope_home):
             ok, scoped = scope_home()
-            if ok:
-                hermes_home = scoped
+            if not ok:
+                from .command_auth import Decision
+
+                return Decision.PROFILE_MISMATCH.value
+            hermes_home = scoped
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine,
             resolve_active_lcm_engine,
@@ -226,18 +229,15 @@ def _make_command_handler(
             registry=registry,
             hermes_home=hermes_home,
         )
-        lease_fn = getattr(active_engine, "_storage_lease", None)
-        lease = lease_fn() if callable(lease_fn) else nullcontext()
         try:
-            with lease:
-                return handle_lcm_command(
-                    raw_args, active_engine,
-                    session_engine_resolved=resolved, session_context_present=context_present,
-                    session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-                    engine_profile=_command_engine_profile(active_engine),
-                    context_session_id=_session_context_value("HERMES_SESSION_ID"),
-                    context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
-                )
+            return handle_lcm_command(
+                raw_args, active_engine,
+                session_engine_resolved=resolved, session_context_present=context_present,
+                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
+                engine_profile=_command_engine_profile(active_engine),
+                context_session_id=_session_context_value("HERMES_SESSION_ID"),
+                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+            )
         except sqlite3.DatabaseError as exc:
             if getattr(exc, "_lcm_unloaded_db_missing", False):
                 return f"LCM database unavailable after plugin unload: {exc}"

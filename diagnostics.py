@@ -63,8 +63,10 @@ def damaged_store_answer(engine: Any, exc: BaseException) -> str | None:
 def fresh_sqlite_check(engine: Any, pragma: str) -> tuple[bool, str]:
     """Avoid stale FTS state; label fallback results before giving restore advice."""
     try:
+        from .retrieval_core import _store_resolved_db_path
+
         timeout = engine._store.connection.execute("PRAGMA busy_timeout").fetchone()[0] / 1000
-        uri = Path(engine._store.db_path).resolve().as_uri() + "?mode=ro"
+        uri = _store_resolved_db_path(engine._store).as_uri() + "?mode=ro"
         with closing(connect(uri, uri=True, timeout=timeout)) as conn:
             row = conn.execute(f"PRAGMA {pragma}").fetchone()
         return bool(row and row[0] == "ok"), str(row[0]) if row else "no response"

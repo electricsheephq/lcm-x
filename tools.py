@@ -500,7 +500,9 @@ def _retrieval_candidate_session_ids(
     # already carry another operation's connection-global progress handler.
     connection: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         connection = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -2305,7 +2307,9 @@ def _lcm_embedding_profile_revision(
 def _lcm_active_embedding_revision(
     engine: "LCMEngine", provider: Any, *, task: str
 ) -> str:
-    db_path = Path(engine._store.db_path).resolve()
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
     try:
         revision = _lcm_embedding_profile_revision(
@@ -2407,7 +2411,12 @@ def _lcm_grep_resolve_provider(
             and not probe_provider_availability(config).get("available")):
         raise RuntimeError("local semantic recall unavailable; using full-text recall")
     if state is None and embedding_provider_id(normalize_embedding_provider(config.embedding_provider)) == "fastembed":
-        start_local_model_prepare(engine._store.db_path, config)
+        is_unloaded = getattr(engine, "_is_unloaded_or_closing", None)
+        if callable(is_unloaded) and is_unloaded():
+            raise RuntimeError("local semantic recall unavailable after unload; using full-text recall")
+        from .retrieval_core import _store_resolved_db_path
+
+        start_local_model_prepare(_store_resolved_db_path(engine._store), config)
         raise RuntimeError("local semantic recall preparing; using full-text recall")
     if state is not None and state[0] in {"preparing", "unavailable"}:
         raise RuntimeError(f"local semantic recall {state[0]}; using full-text recall")
@@ -3696,7 +3705,9 @@ def _lcm_recall_event_time_rows(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -3772,7 +3783,9 @@ def _lcm_recall_summary_event_time_rows(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -3965,7 +3978,9 @@ def _lcm_recall_snippet_windows(
     try:
         messages = [entry for entry in entries if entry["hit"].get("kind") == "message_excerpt"
                     and entry["hit"].get("store_id") is not None] if extra_entries else entries
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         with closing(sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro", uri=True,
             timeout=max(0.001, deadline - time.monotonic()),
@@ -4192,7 +4207,9 @@ def _lcm_recall_summary_source_hits(
         return remaining
 
     require_remaining("database connection")
-    db_path = Path(engine._store.db_path).resolve()
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     uri = f"{db_path.as_uri()}?mode=ro"
     conn: sqlite3.Connection | None = None
     expired = [False]
@@ -4307,7 +4324,9 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     """One keyed advisory read per identity, plus a bounded suffix check during recall."""
     suppress_catchup = False
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.05)
         try:
             expected = getattr(provider, "identity_revision_suffix", "")
@@ -4801,7 +4820,9 @@ def _lcm_recall_has_usable_vector_corpus(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         remaining_s = max(0.001, scan_deadline - time.monotonic())
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
@@ -4989,7 +5010,9 @@ def _lcm_recall_adjacent_reply(
                     or (allowed is not None and session_id not in allowed)):
                 continue
             if read_next is None:
-                uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
+                from .retrieval_core import _store_resolved_db_path
+
+                uri = f"{_store_resolved_db_path(engine._store).as_uri()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only=ON")
@@ -5453,8 +5476,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             elif not probe.get("available"):
                 local_fallback_reasons = ["local semantic recall unavailable; using full-text recall"]
             elif state is None:
-                start_local_model_prepare(engine._store.db_path, selected_config)
-                local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
+                is_unloaded = getattr(engine, "_is_unloaded_or_closing", None)
+                if callable(is_unloaded) and is_unloaded():
+                    local_fallback_reasons = ["local semantic recall unavailable after unload; using full-text recall"]
+                else:
+                    from .retrieval_core import _store_resolved_db_path
+
+                    start_local_model_prepare(_store_resolved_db_path(engine._store), selected_config)
+                    local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
             elif state and state[0] != "present":
                 local_fallback_reasons = [f"local semantic recall {state[0]}; using full-text recall"]
             run_fts = run_fts or bool(local_fallback_reasons)
@@ -6269,7 +6298,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
                 "detail": detail,
             }
         model = str(probe.get("model") or "")
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
         try:
             stale_tasks = []

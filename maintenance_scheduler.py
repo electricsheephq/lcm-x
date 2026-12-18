@@ -160,12 +160,12 @@ class _RollupMaintenanceScheduler:
                 self._not_before.pop(key, None)
                 return False
             self._stop_worker_when_idle = False
+            if self is _EMBEDDING_MAINTENANCE_SCHEDULER:
+                with _EXIT_HOOK_LOCK:
+                    if not _EMBEDDING_EXIT_QUIESCE_REGISTERED:
+                        atexit.register(_quiesce_embedding_maintenance)
+                        _EMBEDDING_EXIT_QUIESCE_REGISTERED = True
             if self._worker is None or not self._worker.is_alive():
-                if self is _EMBEDDING_MAINTENANCE_SCHEDULER:
-                    with _EXIT_HOOK_LOCK:
-                        if not _EMBEDDING_EXIT_QUIESCE_REGISTERED:
-                            atexit.register(_quiesce_embedding_maintenance)
-                            _EMBEDDING_EXIT_QUIESCE_REGISTERED = True
                 worker = threading.Thread(
                     target=self._run,
                     name=self._thread_name,
@@ -364,6 +364,7 @@ class _RollupMaintenanceScheduler:
         while True:
             key = None
             job = None
+            stop_worker = False
             with self._condition:
                 while not self._jobs:
                     # Retirement may empty the ready queue while retained work survives.
@@ -376,8 +377,11 @@ class _RollupMaintenanceScheduler:
                         if self._worker is threading.current_thread():
                             self._worker = None
                         self._stop_worker_when_idle = False
-                        return
+                        stop_worker = True
+                        break
                     self._condition.wait()
+                if stop_worker:
+                    break
                 while self._jobs and all(self._not_before.get(k, 0) > time.monotonic() for k, _ in self._jobs):
                     if self is _EMBEDDING_MAINTENANCE_SCHEDULER and _STOP_EMBEDDING_MAINTENANCE.is_set():
                         self.quiesce(0)
@@ -427,6 +431,11 @@ class _RollupMaintenanceScheduler:
             # Drop the finished job closure before waiting so an idle worker never pins an engine.
             key = None
             job = None
+        if self is _EMBEDDING_MAINTENANCE_SCHEDULER:
+            from .engine_registry import has_completed_unload_and_no_live_groups
+
+            if not _PENDING_TAIL_ENGINES and has_completed_unload_and_no_live_groups():
+                _unregister_exit_hooks_if_idle()
 
 
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
@@ -465,23 +474,33 @@ def _ensure_pending_tail_exit_hook() -> None:
 
 
 def _unregister_exit_hooks_if_idle() -> None:
-    """Release module-level atexit hooks once no live registration or pending work remains."""
+    """Release module-level atexit hooks once unload completed and no live work remains."""
     global _EXIT_TAIL_FLUSH_REGISTERED, _EMBEDDING_EXIT_QUIESCE_REGISTERED
-    with _EXIT_HOOK_LOCK:
-        if _EXIT_TAIL_FLUSH_REGISTERED and not _PENDING_TAIL_ENGINES:
-            atexit.unregister(_flush_pending_tails_at_exit)
-            _EXIT_TAIL_FLUSH_REGISTERED = False
-        if _EMBEDDING_EXIT_QUIESCE_REGISTERED and not _PENDING_TAIL_ENGINES:
-            with _EMBEDDING_MAINTENANCE_SCHEDULER._condition:
-                idle = not (
+    from .engine_registry import has_completed_unload_and_no_live_groups
+
+    if not has_completed_unload_and_no_live_groups():
+        return
+    # Lock order: _EMBEDDING_MAINTENANCE_SCHEDULER._condition -> _EXIT_HOOK_LOCK
+    # (matches schedule() so concurrent scheduling and unload never ABBA-deadlock).
+    with _EMBEDDING_MAINTENANCE_SCHEDULER._condition:
+        with _EXIT_HOOK_LOCK:
+            if not has_completed_unload_and_no_live_groups():
+                return
+            if _EXIT_TAIL_FLUSH_REGISTERED and not _PENDING_TAIL_ENGINES:
+                atexit.unregister(_flush_pending_tails_at_exit)
+                _EXIT_TAIL_FLUSH_REGISTERED = False
+            if _EMBEDDING_EXIT_QUIESCE_REGISTERED and not _PENDING_TAIL_ENGINES:
+                worker = _EMBEDDING_MAINTENANCE_SCHEDULER._worker
+                worker_running = worker is not None and worker.is_alive()
+                idle = not worker_running and not (
                     _EMBEDDING_MAINTENANCE_SCHEDULER._jobs
                     or _EMBEDDING_MAINTENANCE_SCHEDULER._deferred_jobs
                     or _EMBEDDING_MAINTENANCE_SCHEDULER._active_keys
                     or _EMBEDDING_MAINTENANCE_SCHEDULER._follow_up_key is not None
                 )
-            if idle:
-                atexit.unregister(_quiesce_embedding_maintenance)
-                _EMBEDDING_EXIT_QUIESCE_REGISTERED = False
+                if idle:
+                    atexit.unregister(_quiesce_embedding_maintenance)
+                    _EMBEDDING_EXIT_QUIESCE_REGISTERED = False
 
 
 def _flush_pending_tails_at_exit() -> None:
