@@ -9,6 +9,7 @@ import importlib.util
 import json
 import logging
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import threading
@@ -2565,6 +2566,7 @@ def test_round8_inflight_unloading_hook_superseded_revalidation_and_852_clear(un
     monkeypatch.setenv("HERMES_SESSION_ID", "same-r8")
     old_status = ctx_a.commands["lcm"]("status")
     assert str(home_b) not in old_status
+    assert proto_a._session_id == ""
     assert _read_rows(home_a / "lcm.db") == []
     assert _read_rows(home_b / "lcm.db") == []
     ctx_b.unload_callbacks[0]()
@@ -2584,19 +2586,29 @@ def test_round8_inflight_unloading_hook_superseded_revalidation_and_852_clear(un
     engine_registry.bind_engine_manager_registry(eb, reg_sup)
     ea.on_session_start("sup-s", platform="cli")
     results: list = []
-    with ea._stable_use_lock:
-        t_use = threading.Thread(
-            target=lambda: results.append(
-                orig_use_active(
-                    lambda eng: eng.ingest([{"role": "user", "content": "B_TEXT"}]),
-                    session_id="sup-s",
-                    registry=reg_sup,
+    ea_selected = threading.Event()
+
+    def _signaling_resolve(*args, **kwargs):
+        res = orig_resolve(*args, **kwargs)
+        if res is ea:
+            ea_selected.set()
+        return res
+
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(engine_registry, "resolve_active_lcm_engine", _signaling_resolve)
+        with ea._stable_use_lock:
+            t_use = threading.Thread(
+                target=lambda: results.append(
+                    orig_use_active(
+                        lambda eng: eng.ingest([{"role": "user", "content": "B_TEXT"}]),
+                        session_id="sup-s",
+                        registry=reg_sup,
+                    )
                 )
             )
-        )
-        t_use.start()
-        time.sleep(0.05)
-        eb.on_session_start("sup-s", platform="cli")
+            t_use.start()
+            assert ea_selected.wait(3.0)
+            eb.on_session_start("sup-s", platform="cli")
     t_use.join(5.0)
     assert not t_use.is_alive()
     assert len(results) == 1 and results[0].status is ActiveEngineUseStatus.BINDING_CHANGED
@@ -2622,3 +2634,244 @@ def test_round8_inflight_unloading_hook_superseded_revalidation_and_852_clear(un
         e_852.shutdown()
     if (h_852 / "lcm.db").exists():
         (h_852 / "lcm.db").unlink()
+
+
+def test_round9_shadowed_residency_inflight_cold_command_and_unmanaged_precedence(unload_lab, tmp_path, monkeypatch):
+    """Covers Round 9 findings: shadowed residency after sibling shutdown/GC, in-flight cold-bind & profile-switch races, in-flight /lcm commands, and unmanaged fallback precedence."""
+    import hermes_lcm
+    from hermes_lcm import command, engine_registry
+    from hermes_lcm.command_auth import Decision
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.engine_registry import (
+        ActiveEngineUseStatus,
+        use_active_lcm_engine,
+        use_cold_lcm_engine,
+    )
+
+    # 1. Production shadowed residency after sibling shutdown & GC (managed + managerless).
+    ha, hb = tmp_path / "r9_shad_a", tmp_path / "r9_shad_b"
+    ha.mkdir()
+    hb.mkdir()
+    reg_s = engine_registry._ManagerEngineRegistry()
+    ea = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(ha))
+    eb = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(hb))
+    ep = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(ha))
+    for eng in (ea, eb, ep):
+        engine_registry.bind_engine_manager_registry(eng, reg_s)
+    ea.on_session_start("r9-shad", platform="cli")
+    eb.on_session_start("r9-shad", platform="cli")
+    eb.shutdown()
+    assert len(reg_s.by_session) == 0 and len(reg_s.by_conversation) == 0
+    assert engine_registry.has_resident_lcm_engine() is True
+    assert engine_registry.has_resident_lcm_engine(registry=reg_s) is True
+    assert use_cold_lcm_engine(ep, lambda _e: "ran", registry=reg_s).status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
+    assert command.handle_lcm_command(
+        "backup", ep,
+        session_engine_resolved=False, session_context_present=True,
+        session_profile=str(ha), engine_profile=str(ha),
+        context_session_id="fresh-r9",
+    ) == Decision.OWNERSHIP_UNPROVEN.value
+    ea.shutdown()
+    ep.shutdown()
+
+    # Managerless GC variant: sibling B is dropped and collected, leaving live A only in home maps.
+    ea_ml = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(ha))
+    ep_ml = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(ha))
+    ea_ml.on_session_start("r9-shad-ml", platform="cli")
+
+    def _bind_and_drop_sibling() -> weakref.ref:
+        eb_ml = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(hb))
+        eb_ml.on_session_start("r9-shad-ml", platform="cli")
+        eb_ml.shutdown()
+        return weakref.ref(eb_ml)
+
+    eb_ref = _bind_and_drop_sibling()
+    gc.collect()
+    assert eb_ref() is None
+    assert engine_registry.has_resident_lcm_engine() is True
+    assert use_cold_lcm_engine(ep_ml, lambda _e: "ran").status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
+    ea_ml.shutdown()
+    ep_ml.shutdown()
+    for p in (ha / "lcm.db", hb / "lcm.db"):
+        if p.exists():
+            p.unlink()
+
+    # 2a. In-flight post_llm_call unload race must not cold-bind or create DB for unloaded prototype (Neon R9 #2).
+    h_u1 = tmp_path / "r9_unload_race"
+    h_u1.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h_u1)
+    proto_u, ctx_u = unload_lab.register(profile_scoped=False)
+    child_calls: list = []
+    orig_store_child = proto_u._store_delegate_child_turn
+    monkeypatch.setattr(proto_u, "_store_delegate_child_turn", lambda *a, **k: (child_calls.append((a, k)), orig_store_child(*a, **k))[1])
+    paused_u, resume_u = threading.Event(), threading.Event()
+    orig_resolve = engine_registry.resolve_active_lcm_engine
+
+    def _pause_unload_resolve(*args, **kwargs):
+        if kwargs.get("session_id") == "r9-u-race" and not paused_u.is_set():
+            paused_u.set()
+            assert resume_u.wait(5.0)
+        return orig_resolve(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(engine_registry, "resolve_active_lcm_engine", _pause_unload_resolve)
+        t_u = threading.Thread(
+            target=lambda: ctx_u.hooks["post_llm_call"](
+                session_id="r9-u-race",
+                conversation_id="r9-u-race",
+                platform="cli",
+                conversation_history=[{"role": "user", "content": "POST_UNLOAD_COLD_LEAK"}],
+            ),
+        )
+        t_u.start()
+        assert paused_u.wait(3.0)
+        ctx_u.unload_callbacks[0]()
+        resume_u.set()
+        t_u.join(5.0)
+        assert not t_u.is_alive()
+    assert proto_u._session_id == ""
+    assert not (h_u1 / "lcm.db").exists()
+    assert child_calls == []
+    assert use_cold_lcm_engine(proto_u, lambda _e: "ran").status is ActiveEngineUseStatus.CLOSED_ENGINE
+
+    # 2b. In-flight post_llm_call profile-switch race must not cold-bind across profiles (Neon R9 #2).
+    h_pa, h_pb = tmp_path / "r9_prof_a", tmp_path / "r9_prof_b"
+    h_pa.mkdir()
+    h_pb.mkdir()
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h_pa)
+    proto_p, ctx_p = unload_lab.register(profile_scoped=True)
+    ctx_p._manager.home_path = h_pa
+    paused_p, resume_p = threading.Event(), threading.Event()
+
+    def _pause_prof_resolve(*args, **kwargs):
+        if kwargs.get("session_id") == "r9-p-race" and not paused_p.is_set():
+            paused_p.set()
+            assert resume_p.wait(5.0)
+        return orig_resolve(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(engine_registry, "resolve_active_lcm_engine", _pause_prof_resolve)
+        t_p = threading.Thread(
+            target=lambda: ctx_p.hooks["post_llm_call"](
+                session_id="r9-p-race",
+                conversation_id="r9-p-race",
+                platform="cli",
+                conversation_history=[{"role": "user", "content": "CROSS_PROFILE_B_TURN"}],
+            ),
+        )
+        t_p.start()
+        assert paused_p.wait(3.0)
+        ctx_p._manager.home_path = h_pb
+        resume_p.set()
+        t_p.join(5.0)
+        assert not t_p.is_alive()
+    assert proto_p._session_id == ""
+    assert _read_rows(h_pa / "lcm.db") == []
+    assert (
+        use_cold_lcm_engine(
+            proto_p,
+            lambda _e: "ran",
+            registry=proto_p._manager_registry,
+            scope_fn=proto_p._hook_profile_scope,
+        ).status
+        is ActiveEngineUseStatus.BINDING_CHANGED
+    )
+    ctx_p.unload_callbacks[0]()
+    if (h_pa / "lcm.db").exists():
+        (h_pa / "lcm.db").unlink()
+
+    # 3. In-flight /lcm status and /lcm backup paused during session-context lookup stay scoped to A (Astra R9 #3).
+    hc_a, hc_b = tmp_path / "r9_cmd_a", tmp_path / "r9_cmd_b"
+    hc_a.mkdir()
+    hc_b.mkdir()
+    cur_cmd_home = [hc_a]
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: cur_cmd_home[0])
+    for cmd_arg in ("status", "backup"):
+        cur_cmd_home[0] = hc_a
+        proto_ca, ctx_ca = unload_lab.register(profile_scoped=False)
+        paused_c, resume_c = threading.Event(), threading.Event()
+        cmd_out: list[str] = []
+        orig_ctx_val = hermes_lcm._session_context_value
+
+        def _pausing_ctx_val(name, _orig=orig_ctx_val, _p=paused_c, _r=resume_c):
+            if name == "HERMES_SESSION_ID" and not _p.is_set():
+                _p.set()
+                assert _r.wait(5.0)
+            return _orig(name)
+
+        monkeypatch.setenv("HERMES_SESSION_ID", f"r9-cmd-{cmd_arg}")
+        with pytest.MonkeyPatch.context() as local_mp:
+            local_mp.setattr(hermes_lcm, "_session_context_value", _pausing_ctx_val)
+            t_cmd = threading.Thread(target=lambda: cmd_out.append(ctx_ca.commands["lcm"](cmd_arg)))
+            t_cmd.start()
+            assert paused_c.wait(3.0)
+            ctx_ca.unload_callbacks[0]()
+            cur_cmd_home[0] = hc_b
+            pkg_cb = unload_lab.fresh_pkg(f"r9_cmd_b_{cmd_arg}")
+            proto_cb, ctx_cb = unload_lab.register(pkg=pkg_cb, manager=ctx_ca._manager, profile_scoped=False)
+            clone_cb = proto_cb.clone_for_agent()
+            clone_cb.on_session_start(f"r9-cmd-{cmd_arg}", platform="cli")
+            clone_cb.ingest([{"role": "user", "content": "B_ONLY_ROW"}])
+            resume_c.set()
+            t_cmd.join(5.0)
+            assert not t_cmd.is_alive()
+        assert len(cmd_out) == 1
+        assert str(hc_b) not in cmd_out[0]
+        if cmd_arg == "backup":
+            b_backups = hc_b / "backups"
+            assert not b_backups.exists() or not any(b_backups.rglob("*"))
+        ctx_cb.unload_callbacks[0]()
+        for p in (hc_a / "lcm.db", hc_b / "lcm.db"):
+            if p.exists():
+                p.unlink()
+        if (hc_a / "backups").exists():
+            shutil.rmtree(hc_a / "backups")
+
+    # 4. Managed engine supersedes unmanaged module-local fallback during _binding_still_selects (Astra R9 #4).
+    hu = tmp_path / "r9_unm_prec"
+    hu.mkdir()
+    reg_u = engine_registry._ManagerEngineRegistry()
+    unm_a = LCMEngine(
+        config=LCMConfig(database_path=str(hu / "unm_a.db"), embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(hu),
+    )
+    mgr_b = LCMEngine(
+        config=LCMConfig(database_path=str(hu / "mgr_b.db"), embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(hu),
+    )
+    engine_registry.bind_engine_manager_registry(mgr_b, reg_u)
+    unm_a.on_session_start("r9-unm-s", platform="cli")
+    unm_selected = threading.Event()
+    unm_results: list = []
+
+    def _sig_unm_resolve(*args, **kwargs):
+        res = orig_resolve(*args, **kwargs)
+        if res is unm_a:
+            unm_selected.set()
+        return res
+
+    with pytest.MonkeyPatch.context() as local_mp:
+        local_mp.setattr(engine_registry, "resolve_active_lcm_engine", _sig_unm_resolve)
+        with unm_a._stable_use_lock:
+            t_unm = threading.Thread(
+                target=lambda: unm_results.append(
+                    use_active_lcm_engine(
+                        lambda eng: eng.ingest([{"role": "user", "content": "UNMANAGED_STALE_TURN"}]),
+                        session_id="r9-unm-s",
+                        registry=reg_u,
+                        hermes_home=str(hu),
+                    )
+                )
+            )
+            t_unm.start()
+            assert unm_selected.wait(3.0)
+            mgr_b.on_session_start("r9-unm-s", platform="cli")
+    t_unm.join(5.0)
+    assert not t_unm.is_alive()
+    assert len(unm_results) == 1 and unm_results[0].status is ActiveEngineUseStatus.BINDING_CHANGED
+    assert _read_rows(hu / "unm_a.db") == []
+    unm_a.shutdown()
+    mgr_b.shutdown()
+    for p in (hu / "unm_a.db", hu / "mgr_b.db"):
+        if p.exists():
+            p.unlink()

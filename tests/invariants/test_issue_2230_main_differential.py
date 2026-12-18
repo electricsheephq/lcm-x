@@ -100,6 +100,7 @@ class _Env:
         self.state_db = self.home / "state.db"
         self.lcm_db = self.home / "lcm.db"
         self.engines: list = []
+        self.clones: weakref.WeakSet = weakref.WeakSet()
         self.ctxs: list = []
         self._install_host(self.home)
         self.pkg = self.fresh_pkg()
@@ -137,15 +138,23 @@ class _Env:
         )
         registered: list = []
 
-        def _track_engine(eng):
-            if not any(existing is eng for existing in self.engines):
+        def _track_engine(eng, *, is_clone: bool = False):
+            if is_clone:
+                self.clones.add(eng)
+            elif not any(existing is eng for existing in self.engines):
                 self.engines.append(eng)
-            orig_clone = getattr(eng, "clone_for_agent", None)
-            if callable(orig_clone) and not getattr(orig_clone, "_diff2230_wrapped", False):
-                def _tracked_clone(*args, _orig=orig_clone, **kwargs):
-                    clone = _orig(*args, **kwargs)
-                    _track_engine(clone)
+            cls_clone = getattr(type(eng), "clone_for_agent", None)
+            if callable(cls_clone) and "clone_for_agent" not in eng.__dict__:
+                eng_ref = weakref.ref(eng)
+
+                def _tracked_clone(*args, _cls_clone=cls_clone, _eng_ref=eng_ref, **kwargs):
+                    target = _eng_ref()
+                    if target is None:
+                        raise RuntimeError("engine already collected")
+                    clone = _cls_clone(target, *args, **kwargs)
+                    _track_engine(clone, is_clone=True)
                     return clone
+
                 _tracked_clone._diff2230_wrapped = True
                 eng.clone_for_agent = _tracked_clone
 
@@ -236,7 +245,11 @@ class _Env:
                     cb()
                 except Exception:
                     pass
-        for engine in reversed(self.engines):
+        seen_ids: set[int] = set()
+        for engine in [*list(self.clones), *reversed(self.engines)]:
+            if id(engine) in seen_ids:
+                continue
+            seen_ids.add(id(engine))
             try:
                 engine.shutdown()
             except Exception:
@@ -255,6 +268,17 @@ class _Env:
                     join_fn([self.lcm_db], 2.0)
                 except Exception:
                     pass
+            else:
+                for fallback_name in (
+                    "join_background_integrity_scans",
+                    "join_background_stem_backfills",
+                ):
+                    fallback_fn = getattr(db_mod, fallback_name, None)
+                    if callable(fallback_fn):
+                        try:
+                            fallback_fn(timeout=2.0)
+                        except Exception:
+                            pass
         gc.collect()
         self.tmpdir.cleanup()
 
@@ -286,7 +310,11 @@ def _assert_main_parity(label: str, main_result, branch_result, *, exact: bool =
 
 def _open_engine_connections(env: _Env) -> list[str]:
     opened: list[str] = []
-    for engine in env.engines:
+    seen_ids: set[int] = set()
+    for engine in [*env.engines, *list(env.clones)]:
+        if id(engine) in seen_ids:
+            continue
+        seen_ids.add(id(engine))
         for attr in ("_store", "_dag", "_lifecycle", "_assertions", "_entities", "_query_views"):
             helper = engine.__dict__.get(attr)
             if helper is not None and getattr(helper, "_conn", None) is not None:
