@@ -370,8 +370,10 @@ def proof(init, *, tools, servers, cwd=None):
         bad.append("tools")
     if listed != servers:
         bad.append("mcp_servers")
-    if cwd is not None and not (isinstance(init["cwd"], str) and os.path.realpath(init["cwd"]) == os.path.realpath(cwd)):
-        bad.append("cwd")
+    for key in ("cwd", "original_cwd"):  # R11.4: the session's own folder, where the first message names one
+        if cwd is not None and key in init and not (
+                isinstance(init[key], str) and os.path.realpath(init[key]) == os.path.realpath(cwd)):
+            bad.append(key)
     return f"the first message holds what it may not ({', '.join(sorted(bad))})" if bad else None
 
 
@@ -532,7 +534,8 @@ class ClaudeReader(_Claude, SessionRoute):
         private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
                                              "definitions": tools, "log": str(log_path)}))
         state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
-                 "requests": [], "first": None, "read": 0, "gate": [], "outside": False, "names": names}
+                 "requests": [], "first": None, "read": 0, "gate": [], "outside": False, "twice": False,
+                 "names": names}
 
         def gate_entries():
             if log_path.exists():  # whole lines only: the gate may be writing one
@@ -561,7 +564,9 @@ class ClaudeReader(_Claude, SessionRoute):
                     if not (isinstance(block, dict) and block.get("type") == "tool_use"):
                         continue
                     name, arguments = block.get("name"), block.get("input")
-                    if block.get("id") in state["uses"]:  # the same call again in the stream: counted once
+                    if block.get("id") in state["uses"]:  # R11.2: an id twice fails the session
+                        state["twice"] = True
+                        child.stop()
                         continue
                     state["uses"][block.get("id")] = (name, arguments)
                     if name not in names:  # R11.1: decided from the model's own block, not from what follows
@@ -612,6 +617,26 @@ class ClaudeReader(_Claude, SessionRoute):
         return SessionResult(outcome, reply, exchange, log, usage, gate, len(state["requests"]),
                              size * max(1, len(state["requests"])), cause)
 
+    @staticmethod
+    def unmatched(state):
+        """R11.2: each listed call in the stream has its one entry in the gate's log, and each entry its call, matched
+        by the call's id and the tool's name. Every call the gate answers logs one entry with the id the command line
+        sent; a call answered with the stop at the limit of calls or at the room logs its stop entry, matched the same
+        way. Returns the cause of a difference, or None."""
+        calls = {use_id: name[len(PREFIX):] for use_id, (name, _) in state["uses"].items() if name in state["names"]}
+        entries = [entry for entry in state["gate"] if "sha256" in entry or entry.get("stop")]
+        ids = [entry.get("call") for entry in entries]
+        if len(set(ids)) != len(ids):
+            return "the gate's log holds a call twice"
+        for entry in entries:
+            if entry.get("call") not in calls:
+                return "the gate's log holds an entry without its call in the stream"
+            if entry.get("tool") != calls[entry["call"]]:
+                return "the gate ran another tool than the stream's call"
+        if set(calls) - set(ids):
+            return "a listed call in the stream has no entry in the gate's log"
+        return None
+
     def outcome(self, state, child, result, ended, kept, took, seconds):
         """The result event decides (R9.6) once every check holds. Returns (outcome, reply, private cause)."""
         if child.crashed or child.failed:
@@ -620,6 +645,13 @@ class ClaudeReader(_Claude, SessionRoute):
             return "route error", None, state["proof"]
         if state["outside"]:
             return "route error", None, OUTSIDE
+        if state["twice"]:
+            return "route error", None, "a call id appears twice in the stream"
+        if not ended and not state["stop"]:  # the time limit is decided before the matching
+            return "timeout", None, "the session was over its time limit" if took >= seconds else "cancelled"
+        unmatched = self.unmatched(state)
+        if unmatched:
+            return "route error", None, unmatched
         if kept:
             return "route error", None, f"the command line kept {kept} files for the session"
         if any(text.startswith(PERSISTED) for _, text, _ in state["results"]):
@@ -632,10 +664,6 @@ class ClaudeReader(_Claude, SessionRoute):
             return "timeout", None, "the session was over its time limit" if took >= seconds else "cancelled"
         if state["proof"]:  # it ended in time and never gave its first message
             return "route error", None, state["proof"]
-        calls = sum(1 for name, _ in state["uses"].values() if name in state["names"])
-        entries = sum(1 for entry in state["gate"] if "sha256" in entry or entry.get("stop"))
-        if calls != entries:  # R11.2: one gate entry for each listed call in the stream, and the other way round
-            return "route error", None, f"the stream holds {calls} listed calls and the gate's log {entries}"
         served = [e["sha256"] for e in state["gate"] if e.get("listed") and "sha256" in e and "stop" not in e]
         seen = [sha256(text.encode()).hexdigest() for use_id, text, _ in state["results"]
                 if state["uses"].get(use_id, ("",))[0] in state["names"]]
@@ -677,13 +705,19 @@ class ClaudeJudge(_Claude, Judge):
     def mark(self, item, seconds=600.0):
         schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
                              "required": ["mark"], "additionalProperties": False})
-        state = {"proof": "the judge gave no first message", "seen": 0, "first": None}
+        state = {"proof": "the judge gave no first message", "seen": 0, "first": None, "outside": False}
 
         def on_event(event, child):
             if first_message(state, event, child, tools=["StructuredOutput"], servers=[]):
                 return
-            if event.get("type") == "assistant" and state["first"] is None:
-                state["first"] = (event.get("message") or {}).get("usage") or {}
+            if event.get("type") == "assistant":
+                message = event.get("message") or {}
+                if state["first"] is None:
+                    state["first"] = message.get("usage") or {}
+                if any(isinstance(block, dict) and block.get("type") == "tool_use"
+                       and block.get("name") != "StructuredOutput" for block in message.get("content") or []):
+                    state["outside"] = True  # R11.1 for the judge: a valid mark after it does not count
+                    child.stop()
 
         self.pause()
         started = time.monotonic()
@@ -695,6 +729,7 @@ class ClaudeJudge(_Claude, Judge):
         answer = (result or {}).get("structured_output")
         given = answer.get("mark") if isinstance(answer, dict) else None
         cause = (abnormal(child) if child.crashed or child.failed else None) or state["proof"] or \
+            (OUTSIDE if state["outside"] else None) or \
             ("the command line kept files for the call" if kept else None) or \
             ("the call was over its time limit" if not ended else None) or abnormal(child, ends=("tool_use",)) or \
             (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark") or \

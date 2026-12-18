@@ -9,8 +9,9 @@ opens the store, then checks them against its own gate at the first call.
 
 ``SPEC`` is a private JSON file: ``root`` (the checkout), ``home`` (HOME and HERMES_HOME of the harness), ``folder``
 (the moment), ``arm``, ``export`` and ``export_sha256`` (arm G), ``cap``, ``budget``, ``counter``, ``definitions``,
-and ``log``. The log holds no text (R10.9): a listed tool's name, sizes, flags and hashes; of a refused name only
-that it was not in the list. It is created with mode 600 and only appended to."""
+and ``log``. The log holds no text (R10.9): a listed tool's name, the call's id as the command line gives it, sizes,
+flags and hashes; of a refused name only that it was not in the list. It is created new with mode 600 (a log that is
+already there stops the server) and only appended to."""
 
 import json
 import os
@@ -39,13 +40,19 @@ def digest(text):
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+TOOL_USE_ID = "claudecode/toolUseId"  # where the command line puts the model's id of the call
+
+
 class Server:
     def __init__(self, spec):
         self.spec, self.gate, self.log_path = spec, None, spec["log"]
+        descriptor = os.open(self.log_path, os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_WRONLY, 0o600)
+        os.fchmod(descriptor, 0o600)
+        self.out = open(descriptor, "a", encoding="utf-8")  # new, never one that was there (R11.6)
 
     def log(self, entry):
-        with open(os.open(self.log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "a", encoding="utf-8") as out:
-            out.write(json.dumps(entry, sort_keys=True) + "\n")
+        self.out.write(json.dumps(entry, sort_keys=True) + "\n")
+        self.out.flush()
 
     def open_gate(self):
         """The arm's gate on the moment, as the chain builds it; refused when its definitions are not the ones the
@@ -68,8 +75,10 @@ class Server:
             raise RuntimeError("the gate's tools are not the ones the session was given")
         return gate
 
-    def call(self, name, arguments):
-        """One call through ``Gate.turn``."""
+    def call(self, name, arguments, call_id=None):
+        """One call through ``Gate.turn``; ``call_id`` is the model's id for the call, as the command line sends it,
+        logged with every entry the call makes (a stop at the limit or the room included) so that the route can match
+        each entry to its call (R11.2)."""
         from bench.instruments.memory_experiment import reader
 
         if self.gate is None:
@@ -79,10 +88,11 @@ class Server:
         entry, stop = gate.turn(name, arguments if isinstance(arguments, dict) else {})
         if stop:
             text = reader.NO_CALL if stop == "call limit" else reader.ROOM_UP
-            self.log({"stop": stop, "listed": listed, "sha256": digest(text), **gate.counters()})
+            self.log({"stop": stop, "listed": listed, "tool": name if listed else None, "call": call_id,
+                      "sha256": digest(text), **gate.counters()})
             return text, False
         text = entry["result"] + (f"\n\n{entry['notice']}" if "notice" in entry else "")
-        self.log({**gate.log[-1], "listed": listed, "elided": entry["name"] == reader.OMITTED,
+        self.log({**gate.log[-1], "listed": listed, "call": call_id, "elided": entry["name"] == reader.OMITTED,
                   "notice": entry.get("notice"), "sha256": digest(text), "full": gate.full, "used": gate.used,
                   "wall": round(time.monotonic() - started, 3), **gate.counters()})
         return text, bool(entry["refused"])
@@ -99,10 +109,14 @@ class Server:
             result = {"tools": listed(self.spec["definitions"])}
         elif method == "tools/call":
             params = message.get("params") or {}
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            call_id, name = meta.get(TOOL_USE_ID), params.get("name")
             try:
-                text, refused = self.call(params.get("name"), params.get("arguments") or {})
+                text, refused = self.call(name, params.get("arguments") or {}, call_id)
             except Exception as error:  # noqa: BLE001 - the session fails; the cause is a type name only
-                self.log({"stop": "gate error", "cause": type(error).__name__})
+                given = name in [d["name"] for d in self.spec["definitions"]]
+                self.log({"stop": "gate error", "cause": type(error).__name__, "call": call_id,
+                          "tool": name if given else None})
                 return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32603, "message": "the gate failed"}}
             result = {"content": [{"type": "text", "text": text}], "isError": refused}
         elif method == "ping":

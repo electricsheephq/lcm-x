@@ -283,8 +283,8 @@ def test_the_server_refuses_tools_it_was_not_given(built, tmp_path):
     server.ask("initialize")
     answer = server.ask("tools/call", {"name": "search", "arguments": {"query": "x"}})
     server.close()
-    assert "error" in answer and json.loads(log.read_text().splitlines()[-1]) == {"cause": "RuntimeError",
-                                                                                   "stop": "gate error"}
+    assert "error" in answer and json.loads(log.read_text().splitlines()[-1]) == {
+        "cause": "RuntimeError", "stop": "gate error", "call": None, "tool": "search"}
 
 
 
@@ -405,14 +405,50 @@ def test_a_call_outside_the_list_fails_the_session(built, tmp_path, places, step
     assert counts["outside_list"] == 1 and counts["sessions"] == 1  # counted for its arm, out of the pair
 
 
-@pytest.mark.parametrize("step", [
-    {"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "skip_server": True},
-    {"server_only": "lcm_grep", "arguments": {"query": "beans"}},
-], ids=["listed_call_without_gate_entry", "gate_entry_without_call"])
-def test_the_stream_and_the_gate_log_must_agree(built, tmp_path, places, step):
+@pytest.mark.parametrize("step, words", [
+    ({"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "skip_server": True}, "no entry"),
+    ({"server_only": "lcm_grep", "arguments": {"query": "beans"}}, "without its call"),
+    ({"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "server_name": "lcm_describe"},
+     "another tool"),
+    ({"call": "Bash", "arguments": {}, "id": "use1"}, "twice"),
+    ({"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "id": "use1"}, "twice"),
+], ids=["call_without_entry", "entry_without_call", "another_tool", "outside_call_repeats_an_id",
+        "listed_call_repeats_an_id"])
+def test_each_listed_call_has_its_own_gate_entry(built, tmp_path, places, step, words):
     rules = [{"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}}, step, {"reply": "row 1"}]}]
     (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, rules)
-    assert (outcome, reply) == ("route error", None) and "listed calls and the gate's log" in log[-1]["cause"]
+    assert (outcome, reply) == ("route error", None) and words in log[-1]["cause"], log[-1]
+
+
+def test_a_stop_at_the_room_is_matched_to_its_call_and_an_unseen_one_fails(built, tmp_path, places):
+    gate = {"cap": reader.MIN_ANSWER + 200, "budget": reader.margin() + 900}
+    grep = {"call": "mcp__store__lcm_grep", "arguments": {"query": "row", "limit": 50}}
+    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": [grep] * 4 + [
+        {"reply": "row 1"}]}], **gate)
+    assert outcome == "room used up" and any(entry.get("stop") == "room used up" for entry in log), log[-1]
+    (tmp_path / "unseen").mkdir()
+    (outcome, _, _, _, log), _, _ = session_of(tmp_path / "unseen", places, built, [{"steps": [grep] * 2 + [
+        {"server_only": "lcm_grep", "arguments": {"query": "row"}}, {"reply": "row 1"}]}], **gate)
+    assert outcome == "route error" and "without its call" in log[-1]["cause"], log[-1]
+
+
+def test_the_gate_log_is_new_and_private(built, tmp_path):
+    spec, log, _ = server_spec(tmp_path, built.folder, "A")
+    log.write_text("there before\n")
+    log.chmod(0o644)
+    server = subprocess.run([sys.executable, "-I", "-B", str(Path(gate_server.__file__)), str(spec)],
+                            input="", capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, timeout=120)
+    assert server.returncode != 0 and log.read_text() == "there before\n"
+    assert stat.S_IMODE(log.stat().st_mode) == 0o644  # never appended to, never changed
+    (tmp_path / "fresh").mkdir()
+    spec2, log2, _ = server_spec(tmp_path / "fresh", built.folder, "A")
+    old = os.umask(0o022)
+    try:
+        subprocess.run([sys.executable, "-I", "-B", str(Path(gate_server.__file__)), str(spec2)], input="",
+                       capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, timeout=120)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(log2.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("stop", [None, "stop_sequence", "tool_use"])
@@ -430,6 +466,21 @@ def test_the_first_message_names_the_sessions_own_folder(built, tmp_path, places
     (outcome, reply, _, _, log), _, _ = session_of(tmp_path / "linked", places, built, [{"steps": [
         {"reply": "row 1"}]}], cwd_link=str(tmp_path / "linked" / "link"))
     assert (outcome, reply) == ("reply", "row 1"), log[-1]  # the same folder through a link
+
+
+def test_the_judge_fails_on_any_other_call(tmp_path, places):
+    rule = {"steps": [{"call": "Bash", "arguments": {"command": "ls"}}, {"reply": "right"}]}
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[rule]), places))
+    item = {"id": "j1", "question": "Which door?", "expected": "blue", "stale": "", "reply": "blue",
+            "marks": list(marks.MARKS)}
+    with pytest.raises(claude_route.RouteError, match=claude_route.OUTSIDE):
+        judge.mark(item)
+
+
+def test_the_first_messages_original_folder_must_be_the_sessions(built, tmp_path, places):
+    (outcome, _, _, _, log), _, _ = session_of(tmp_path, places, built, [
+        {"init": {"original_cwd": str(tmp_path)}, "steps": [{"reply": "row 1"}]}])
+    assert outcome == "route error" and "original_cwd" in log[-1]["cause"]
 
 
 def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
@@ -611,6 +662,14 @@ def test_a_stuck_child_is_interrupted_then_terminated_then_killed(built, tmp_pat
     (outcome, reply, _, counts, _), _, _ = session_of(tmp_path, places, built, [rule], seconds=1.0)
     assert outcome == "timeout" and reply is None and time.monotonic() - started < 15
     assert counts["usage_unknown"] == 1
+
+
+def test_a_session_cut_off_in_a_call_keeps_the_outcome_timeout(built, tmp_path, places, monkeypatch):
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.3, 0.3))
+    rule = {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}, "hang": 30},
+                      {"reply": "late"}]}
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule], seconds=2.0)
+    assert (outcome, reply) == ("timeout", None), log[-1]
 
 
 def test_the_limit_covers_the_writing_of_the_prompt(built, tmp_path, places, monkeypatch):

@@ -72,9 +72,10 @@ def fill(value, words):
     return value
 
 
-def answer_of(server, tools, name, arguments):
+def answer_of(server, tools, name, arguments, use):
     if name in tools:  # the command line refuses any other name itself, prefix or not
-        answer = server.ask("tools/call", {"name": name.split("__", 2)[2], "arguments": arguments})
+        answer = server.ask("tools/call", {"name": name.split("__", 2)[2], "arguments": arguments,
+                                           "_meta": {"claudecode/toolUseId": use}})
         return (answer.get("result", {}).get("content", [{"type": "text", "text": "error"}]),
                 answer.get("result", {}).get("isError", False))
     return [{"type": "text", "text": f"<tool_use_error>No such tool available: {name}"}], True
@@ -96,13 +97,13 @@ def session(args, text):
             "mcp_servers": [{"name": server.name, "status": "connected"}] if server else [],
             "apiKeySource": "none", "permissionMode": option(args, "--permission-mode"), "skills": [],
             "slash_commands": [], "plugins": [{"name": "p", "path": "builtin", "source": "p@builtin"}],
-            "cwd": os.getcwd(),
+            "cwd": os.getcwd(), "original_cwd": os.getcwd(),
             "memory_paths": {"auto": "/nonexistent/fake/memory/"}}
     for event in rule.get("before", []):  # events before the first message
         emit(event)
     if PLAN.get("cwd_link"):  # the working folder named through a link
         os.symlink(os.getcwd(), PLAN["cwd_link"])
-        init["cwd"] = PLAN["cwd_link"]
+        init["cwd"] = init["original_cwd"] = PLAN["cwd_link"]
     if rule.get("init", {}) is None:  # a session that gives no first message
         init = None
     else:
@@ -139,7 +140,8 @@ def session(args, text):
             sys.stdout.buffer.flush()
             continue
         if "server_only" in step:  # a call the gate sees that the stream never shows
-            server.ask("tools/call", {"name": step["server_only"], "arguments": step.get("arguments", {})})
+            server.ask("tools/call", {"name": step["server_only"], "arguments": step.get("arguments", {}),
+                                      "_meta": {"claudecode/toolUseId": f"unseen{turn}"}})
             continue
         if "calls" in step:  # one request with several calls: one event per block, then the answers
             message = {"id": f"msg{turn}", "usage": usage(turn), "content": []}
@@ -150,7 +152,7 @@ def session(args, text):
                 emit({"type": "assistant", "message": {**message, "content": [
                     {"type": "tool_use", "id": use, "name": call["call"], "input": call.get("arguments", {})}]}})
             for use, call in uses:
-                content, error = answer_of(server, tools, call["call"], call.get("arguments", {}))
+                content, error = answer_of(server, tools, call["call"], call.get("arguments", {}), use)
                 emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": use,
                                                                "content": content, "is_error": error}]}})
             continue
@@ -161,13 +163,17 @@ def session(args, text):
             continue
         message = {"id": f"msg{turn}", "usage": usage(turn), "content": []}
         if "call" in step:
-            use = f"use{turn}"
+            use = step.get("id", f"use{turn}")
             message["content"] = [{"type": "tool_use", "id": use, "name": step["call"],
                                    "input": step.get("arguments", {})}]
             emit({"type": "assistant", "message": message})
             name = step["call"]
+            if step.get("hang"):  # the call never comes back
+                time.sleep(step["hang"])
             if name in tools and not step.get("skip_server"):  # any other name the command line refuses itself
-                answer = server.ask("tools/call", {"name": name.split("__", 2)[2], "arguments": step.get("arguments", {})})
+                served = step.get("server_name", name.split("__", 2)[2])  # the tool the gate is asked for
+                answer = server.ask("tools/call", {"name": served, "arguments": step.get("arguments", {}),
+                                                   "_meta": {"claudecode/toolUseId": use}})
                 content = answer.get("result", {}).get("content", [{"type": "text", "text": "error"}])
                 if step.get("preview"):
                     content = [{"type": "text", "text": "<persisted-output>\nOutput too large. Preview..."}]
