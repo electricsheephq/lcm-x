@@ -175,6 +175,7 @@ def _command_engine_for_current_session(
     registry=None,
     hermes_home: str = "",
     unloaded_hermes_home: str = "",
+    scope_fn=None,
 ):
     """Resolve the runtime serving the current plugin-command invocation.
 
@@ -185,13 +186,21 @@ def _command_engine_for_current_session(
     """
     session_id = _session_context_value("HERMES_SESSION_ID")
     conversation_id = _session_context_value("HERMES_SESSION_KEY")
+    if callable(scope_fn):
+        ok, live_home = scope_fn()
+        if not ok:
+            return (engine, False, bool(session_id or conversation_id)) if with_resolution else engine
+        if live_home:
+            hermes_home = live_home
     if session_id or conversation_id:
         resolve_kwargs = {"session_id": session_id, "conversation_id": conversation_id}
-        if registry is not None or hermes_home or unloaded_hermes_home:
+        if registry is not None or hermes_home or unloaded_hermes_home or callable(scope_fn):
             resolve_kwargs["registry"] = registry
             resolve_kwargs["hermes_home"] = hermes_home
             if unloaded_hermes_home:
                 resolve_kwargs["unloaded_hermes_home"] = unloaded_hermes_home
+            if callable(scope_fn):
+                resolve_kwargs["scope_fn"] = scope_fn
         active_engine = resolve_active_lcm_engine(**resolve_kwargs)
         if active_engine is not None:
             return (active_engine, True, True) if with_resolution else active_engine
@@ -234,7 +243,29 @@ def _make_command_handler(
             registry=registry,
             hermes_home=hermes_home,
             unloaded_hermes_home=unloaded_value,
+            scope_fn=scope_home,
         )
+        if callable(scope_home):
+            ok_after, scoped_after = scope_home()
+            if not ok_after:
+                from .command_auth import Decision
+
+                return Decision.PROFILE_MISMATCH.value
+            if (
+                resolved
+                and scoped_after
+                and _normalize_home_path(getattr(active_engine, "_hermes_home", ""))
+                != _normalize_home_path(scoped_after)
+            ):
+                active_engine, resolved, context_present = _command_engine_for_current_session(
+                    engine,
+                    resolve_active_lcm_engine,
+                    with_resolution=True,
+                    registry=registry,
+                    hermes_home=scoped_after,
+                    unloaded_hermes_home=unloaded_value,
+                    scope_fn=scope_home,
+                )
         try:
             return handle_lcm_command(
                 raw_args, active_engine,
@@ -1046,6 +1077,14 @@ def register(ctx):
 
             def _store_delegate_child(active_engine, **flags):
                 # #1931: a delegated child the engine bypassed is stored under its own id; never raises.
+                if getattr(active_engine, "_unloaded_from_plugin", False):
+                    return False
+                active_group = getattr(active_engine, "_unload_group", None)
+                if active_group is not None and active_group.closing.is_set():
+                    return False
+                active_scope = getattr(active_engine, "_hook_profile_scope", None)
+                if callable(active_scope) and not active_scope()[0]:
+                    return False
                 store_child = getattr(active_engine, "_store_delegate_child_turn", None)
                 if session_id and callable(store_child):
                     outcome = {}
@@ -1076,10 +1115,6 @@ def register(ctx):
                 ok, scope_home = scope_fn() if callable(scope_fn) else (True, "")
                 registry = getattr(engine, "_manager_registry", None)
                 group = getattr(engine, "_unload_group", None)
-                unloading = bool(
-                    getattr(engine, "_unloaded_from_plugin", False)
-                    or (group is not None and group.closing.is_set())
-                )
                 unloaded_fn = getattr(scope_fn, "unloaded_home", None)
                 unloaded_home = unloaded_fn() if callable(unloaded_fn) else ""
                 registry_kwargs = (
@@ -1089,12 +1124,16 @@ def register(ctx):
                         "unloaded_hermes_home": unloaded_home,
                         **({"scope_fn": scope_fn} if callable(scope_fn) else {}),
                     }
-                    if (registry is not None or scope_home or unloaded_home)
+                    if (registry is not None or scope_home or unloaded_home or callable(scope_fn))
                     else {}
                 )
                 cold_registry_kwargs = (
-                    {"registry": registry, "hermes_home": scope_home}
-                    if (registry is not None or scope_home)
+                    {
+                        "registry": registry,
+                        "hermes_home": scope_home,
+                        **({"scope_fn": scope_fn} if callable(scope_fn) else {}),
+                    }
+                    if (registry is not None or scope_home or callable(scope_fn))
                     else {}
                 )
                 if host_engine is not None:
@@ -1113,25 +1152,41 @@ def register(ctx):
                         timeout=None,
                         **registry_kwargs,
                     )
-                    if (
-                        result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT
-                        and not unloading
-                    ):
-                        result = use_cold_lcm_engine(
-                            engine,
-                            _bind_and_ingest,
-                            timeout=None,
-                            **cold_registry_kwargs,
+                    if result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT:
+                        ok_now, scope_home_now = scope_fn() if callable(scope_fn) else (True, "")
+                        if not ok_now:
+                            return
+                        unloading_now = bool(
+                            getattr(engine, "_unloaded_from_plugin", False)
+                            or (group is not None and group.closing.is_set())
                         )
-                        if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
-                            # No engine of the child's own: store its rows without binding one.
-                            stored = use_lcm_engine(engine, _store_delegate_child, timeout=None)
-                            if stored.used and stored.value:
-                                logger.debug(
-                                    "LCM post_llm_call delegated child %s: rows stored without binding an engine",
-                                    session_id,
+                        if not unloading_now:
+                            cold_kwargs = (
+                                {**cold_registry_kwargs, "hermes_home": scope_home_now}
+                                if scope_home_now
+                                else cold_registry_kwargs
+                            )
+                            result = use_cold_lcm_engine(
+                                engine,
+                                _bind_and_ingest,
+                                timeout=None,
+                                **cold_kwargs,
+                            )
+                            if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
+                                ok_child, _ = scope_fn() if callable(scope_fn) else (True, "")
+                                unloading_child = bool(
+                                    getattr(engine, "_unloaded_from_plugin", False)
+                                    or (group is not None and group.closing.is_set())
                                 )
-                                return
+                                if ok_child and not unloading_child:
+                                    # No engine of the child's own: store its rows without binding one.
+                                    stored = use_lcm_engine(engine, _store_delegate_child, timeout=None)
+                                    if stored.used and stored.value:
+                                        logger.debug(
+                                            "LCM post_llm_call delegated child %s: rows stored without binding an engine",
+                                            session_id,
+                                        )
+                                        return
 
                 if not result.used:
                     if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:

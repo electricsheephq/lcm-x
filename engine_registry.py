@@ -36,6 +36,8 @@ _MODULE_BY_SESSION_SENTINEL = _ACTIVE_ENGINES_BY_SESSION_ID
 _MODULE_BY_CONVERSATION_SENTINEL = _ACTIVE_ENGINES_BY_CONVERSATION_ID
 _ACTIVE_ENGINES_BY_HOME_SESSION_ID = weakref.WeakValueDictionary()
 _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID = weakref.WeakValueDictionary()
+_MODULE_BY_HOME_SESSION_SENTINEL = _ACTIVE_ENGINES_BY_HOME_SESSION_ID
+_MODULE_BY_HOME_CONVERSATION_SENTINEL = _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID
 _LIVE_UNLOAD_GROUPS_LOCK = threading.Lock()
 _LIVE_UNLOAD_GROUPS: set["EngineUnloadGroup"] = set()
 _COMPLETED_UNLOAD_GROUPS = 0
@@ -779,16 +781,25 @@ def resolve_active_lcm_engine(
     """
     session_id = str(session_id or "")
     conversation_id = str(conversation_id or "")
-    if callable(scope_fn):
-        ok, live_home = scope_fn()
-        if not ok:
-            return None
-        if live_home:
-            hermes_home = live_home
-    home_key = _normalize_home_path(hermes_home)
     unloaded_home_key = _normalize_home_path(unloaded_hermes_home)
+
+    def _effective_home_key() -> tuple[bool, str]:
+        if callable(scope_fn):
+            ok, live_home = scope_fn()
+            if not ok:
+                return False, ""
+            if live_home:
+                return True, _normalize_home_path(live_home)
+        return True, _normalize_home_path(hermes_home)
+
+    ok, home_key = _effective_home_key()
+    if not ok:
+        return None
     if registry is not None:
         with registry.lock:
+            ok, home_key = _effective_home_key()
+            if not ok:
+                return None
             found = _resolve_in_maps(
                 session_id,
                 conversation_id,
@@ -802,6 +813,9 @@ def resolve_active_lcm_engine(
             if found is not None:
                 return found
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
+        ok, home_key = _effective_home_key()
+        if not ok:
+            return None
         found = _resolve_in_maps(
             session_id,
             conversation_id,
@@ -830,9 +844,6 @@ def _maps_have_resident(
     registry: _ManagerEngineRegistry | None = None,
     unmanaged_only: bool = False,
 ) -> bool:
-    if not by_session and not by_conversation:
-        return False
-
     def _is_active_resident(engine: Any) -> bool:
         if engine is None or getattr(engine, "_unloaded_from_plugin", False):
             return False
@@ -867,6 +878,15 @@ def has_resident_lcm_engine(
     ``registry`` is provided, checks all live residents in that manager
     home-agnostically plus any matching unmanaged module-local engines.
     """
+    legacy_maps_patched = (
+        _ACTIVE_ENGINES_BY_SESSION_ID is not _MODULE_BY_SESSION_SENTINEL
+        or _ACTIVE_ENGINES_BY_CONVERSATION_ID is not _MODULE_BY_CONVERSATION_SENTINEL
+    )
+    home_maps_patched = (
+        _ACTIVE_ENGINES_BY_HOME_SESSION_ID is not _MODULE_BY_HOME_SESSION_SENTINEL
+        or _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID is not _MODULE_BY_HOME_CONVERSATION_SENTINEL
+    )
+    legacy_only_patched = legacy_maps_patched and not home_maps_patched
     home_key = _normalize_home_path(hermes_home)
     if registry is not None:
         with registry.lock:
@@ -878,10 +898,7 @@ def has_resident_lcm_engine(
                 by_home_conversation=registry.by_home_conversation,
             ):
                 return True
-    elif (
-        _ACTIVE_ENGINES_BY_SESSION_ID is _MODULE_BY_SESSION_SENTINEL
-        and _ACTIVE_ENGINES_BY_CONVERSATION_ID is _MODULE_BY_CONVERSATION_SENTINEL
-    ):
+    elif not legacy_maps_patched and not home_maps_patched:
         reg_lock, all_regs = _all_manager_registries_store()
         with reg_lock:
             registries = list(all_regs)
@@ -900,8 +917,8 @@ def has_resident_lcm_engine(
             home_key,
             by_session=_ACTIVE_ENGINES_BY_SESSION_ID,
             by_conversation=_ACTIVE_ENGINES_BY_CONVERSATION_ID,
-            by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
-            by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
+            by_home_session={} if legacy_only_patched else _ACTIVE_ENGINES_BY_HOME_SESSION_ID,
+            by_home_conversation={} if legacy_only_patched else _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
             registry=registry,
             unmanaged_only=registry is not None,
         )
@@ -1049,16 +1066,25 @@ def _binding_still_selects(
     scope_fn: Callable[[], tuple[bool, str]] | None = None,
 ) -> bool:
     """Revalidate with the resolver's established session-first semantics."""
-    if callable(scope_fn):
-        ok, live_home = scope_fn()
-        if not ok:
-            return False
-        if live_home:
-            hermes_home = live_home
-    home_key = _normalize_home_path(hermes_home)
     unloaded_home_key = _normalize_home_path(unloaded_hermes_home)
+
+    def _effective_home_key() -> tuple[bool, str]:
+        if callable(scope_fn):
+            ok, live_home = scope_fn()
+            if not ok:
+                return False, ""
+            if live_home:
+                return True, _normalize_home_path(live_home)
+        return True, _normalize_home_path(hermes_home)
+
+    ok, home_key = _effective_home_key()
+    if not ok:
+        return False
     if registry is not None:
         with registry.lock:
+            ok, home_key = _effective_home_key()
+            if not ok:
+                return False
             if _binding_selects_in_maps(
                 engine,
                 session_id=session_id,
@@ -1071,11 +1097,31 @@ def _binding_still_selects(
                 unloaded_home_key=unloaded_home_key,
             ):
                 return True
+            if (
+                engine_manager_registry(engine) is None
+                and _resolve_in_maps(
+                    session_id,
+                    conversation_id,
+                    home_key,
+                    by_session=registry.by_session,
+                    by_conversation=registry.by_conversation,
+                    by_home_session=registry.by_home_session,
+                    by_home_conversation=registry.by_home_conversation,
+                    unloaded_home_key=unloaded_home_key,
+                )
+                is not None
+            ):
+                # Manager registries take precedence over unmanaged module-local
+                # fallbacks whenever a managed engine now matches the request.
+                return False
         # A manager-bound engine is validated solely against its authoritative manager
         # registry so a superseded generation can never be re-accepted via module-local maps.
         if engine_manager_registry(engine) is not None:
             return False
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
+        ok, home_key = _effective_home_key()
+        if not ok:
+            return False
         return _binding_selects_in_maps(
             engine,
             session_id=session_id,
@@ -1153,17 +1199,41 @@ def use_cold_lcm_engine(
     timeout: float | None = 5.0,
     registry: _ManagerEngineRegistry | None = None,
     hermes_home: str = "",
+    scope_fn: Callable[[], tuple[bool, str]] | None = None,
 ) -> ActiveEngineUseResult:
     """Use an unbound prototype only while no other runtime can register."""
     def claim_and_use(selected):
         from contextlib import nullcontext
 
+        def _is_unloading(target: Any) -> bool:
+            if getattr(target, "_unloaded_from_plugin", False):
+                return True
+            group = getattr(target, "_unload_group", None)
+            return group is not None and group.closing.is_set()
+
+        if _is_unloading(selected):
+            return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
+        effective_home = hermes_home
+        if callable(scope_fn):
+            ok, live_home = scope_fn()
+            if not ok:
+                return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
+            if live_home:
+                effective_home = live_home
         effective_registry = (
             registry if registry is not None else engine_manager_registry(selected)
         )
         mgr_lock = effective_registry.cold_start_lock if effective_registry is not None else nullcontext()
         with mgr_lock, _ACTIVE_ENGINE_COLD_START_LOCK:
-            if has_resident_lcm_engine(registry=effective_registry, hermes_home=hermes_home):
+            if _is_unloading(selected):
+                return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
+            if callable(scope_fn):
+                ok, live_home = scope_fn()
+                if not ok:
+                    return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
+                if live_home:
+                    effective_home = live_home
+            if has_resident_lcm_engine(registry=effective_registry, hermes_home=effective_home):
                 return ActiveEngineUseResult(
                     ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
                 )
