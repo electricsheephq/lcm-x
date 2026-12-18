@@ -16,6 +16,7 @@ import pwd
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -80,9 +81,32 @@ def system_temp():
                 continue
             if found:
                 break
-    if not (found and os.path.isdir(found) and os.path.realpath(found) not in ("/tmp", "/private/tmp")):
+    if not (found and os.path.isdir(found) and os.path.realpath(found) not in SHARED_TEMP):
         raise RehearsalError("no per-user temp folder for claude-p's working folders; name one with --claude-temp")
     return found
+
+
+SHARED_TEMP = ("/tmp", "/private/tmp")
+
+
+def checked_temp(path, *, named):
+    """The folder the working folders are made in, the default or one named with ``--claude-temp``: it exists, is a
+    folder owned by this user, is not writable by group or others, and is not the shared temp folder. A failed check
+    is refused, naming the condition and never the path. Returns the folder's real path."""
+    which = "the folder named with --claude-temp" if named else "the account's own temp folder"
+    try:
+        info = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        raise RehearsalError(f"{which} does not exist") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise RehearsalError(f"{which} is not a folder")
+    if os.path.realpath(path) in SHARED_TEMP:
+        raise RehearsalError(f"{which} is the shared temp folder")
+    if info.st_uid != os.getuid():
+        raise RehearsalError(f"{which} is not owned by this user")
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise RehearsalError(f"{which} is writable by group or others")
+    return Path(os.path.realpath(path))
 
 
 def child_env(claude, tmp, home):
@@ -133,7 +157,8 @@ class Account:
 
     @classmethod
     def check(cls, claude, *, home=None, temp=None):
-        home, temp = Path(home or password_home()).resolve(), Path(temp or system_temp()).resolve()
+        home = Path(home or password_home()).resolve()
+        temp = checked_temp(temp if temp is not None else system_temp(), named=temp is not None)
         if not claude or not os.path.isfile(claude) or not os.access(claude, os.X_OK):
             raise RehearsalError("the command line `claude` was not found")
         claude = os.path.abspath(claude)

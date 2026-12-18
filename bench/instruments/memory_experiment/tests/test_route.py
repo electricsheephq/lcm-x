@@ -54,6 +54,38 @@ def test_the_working_folders_go_under_the_accounts_own_temp_never_tmp(monkeypatc
         REAL_SYSTEM_TEMP()
 
 
+@pytest.mark.parametrize("case", ["writable_by_others", "another_owner", "the_shared_temp", "missing"])
+def test_a_working_folder_that_fails_the_check_is_refused(tmp_path, monkeypatch, case):
+    program = fake(tmp_path)
+    home, temp = tmp_path / "claude-home", tmp_path / "claude-temp"
+    home.mkdir()
+    temp.mkdir(mode=0o700)
+    monkeypatch.setattr(claude_route.tempfile, "mkdtemp", lambda **_: pytest.fail("the folder was used"))
+    words = {"writable_by_others": "writable by group or others", "another_owner": "not owned by this user",
+             "the_shared_temp": "the shared temp folder", "missing": "does not exist"}[case]
+    if case == "writable_by_others":
+        temp.chmod(0o777)
+    elif case == "another_owner":
+        uid = os.getuid()
+        monkeypatch.setattr(claude_route.os, "getuid", lambda: uid + 1)
+    elif case == "the_shared_temp":
+        temp = Path("/tmp")
+    else:
+        temp = tmp_path / "absent"
+    with pytest.raises(RehearsalError, match=words) as refused:
+        claude_route.Account.check(program, home=home, temp=temp)
+    assert str(tmp_path) not in str(refused.value)  # the condition, never the path
+
+
+def test_a_good_working_folder_passes_the_check(tmp_path, places):
+    places.temp.chmod(0o700)
+    account = claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp)
+    assert account.temp == str(places.temp.resolve())
+    with pytest.raises(RehearsalError, match="the account's own temp folder is writable"):
+        places.temp.chmod(0o770)
+        claude_route.checked_temp(places.temp, named=False)
+
+
 @pytest.fixture(autouse=True)
 def hermetic(request, monkeypatch):
     """A test that reaches for the real home or the real temp folder fails (the live test excepted)."""
