@@ -302,8 +302,9 @@ marks by a schema; a mark outside the list is a failed judging; its marks are wr
 raw stream and error output are kept as private files. Every file of the route and the gate server is created new
 with mode 600 and none is written again after it is removed. Counted besides the scripted counts: the provider's
 input (uncached and cache writes), cache reads and output, the provider's count of the first request
-(`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions started
-against sessions counted by kind (reader, control, judge; a case done again is paid twice), replies that quote the
+(`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions set up
+(`sessions_started`; a session refused before its process was launched is in it) against sessions counted by kind
+(reader, control, judge; a case done again is paid twice), replies that quote the
 working folder's random name (`folder_quoted`), replies that name one of the arm's tools (`tool_named`), and the
 judge's usage and time. Sessions are spaced by `--spacing` (2 s). The route's fingerprint (model, the command line's
 version, the flags, the switches, the login's private identity, the spacing) is bound in the run's state. **The
