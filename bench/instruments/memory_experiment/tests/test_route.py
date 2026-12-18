@@ -1608,8 +1608,9 @@ def test_interrupt_cleanup_has_one_deadline(monkeypatch):
 def synthetic_child(monkeypatch):
     import threading
 
-    proc = SimpleNamespace(wait=lambda timeout=None: 0, poll=lambda: 0, returncode=0)
+    proc = SimpleNamespace(pid=987654, wait=lambda timeout=None: 0, poll=lambda: 0, returncode=0)
     monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: None)
     child = claude_route.Child([], {}, ".")
     child.threads = [SimpleNamespace(join=lambda seconds: None, is_alive=lambda: False)] * 2
     return child, threading
@@ -1805,3 +1806,174 @@ def test_incomplete_judge_cleanup_stops_the_chain(built, tmp_path, places):
     route = reader.ScriptedReader([{"question": QUESTION, "steps": [{"reply": "row 9"}]}])
     with pytest.raises(RehearsalError, match="cleanup"):
         chain.chain(built.base / "built", built.path, tmp_path / "run", route, judge)
+
+
+def watch_cleanup_child(monkeypatch):
+    import signal
+    import threading
+
+    children, ready = [], threading.Event()
+    real_start = claude_route.Child.start
+
+    def start(child, text, on_event):
+        children.append(child)
+
+        def event(value, current):
+            on_event(value, current)
+            if value.get("type") == "cleanup-ready":
+                ready.set()
+
+        real_start(child, text, event)
+
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    rule = {"deaf": True, "steps": [{"event": {"type": "cleanup-ready"}}, {"sleep": 60}]}
+
+    def reap():
+        for child in children:
+            try:
+                os.killpg(child.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.proc.wait(5)
+            if child.stopper is not None:
+                child.stopped.wait(5)
+
+    return children, ready, rule, reap
+
+
+def assert_cleanup_group_gone(children):
+    assert children, "the stand-in was never launched"
+    for child in children:
+        assert child.proc.poll() is not None, "the harness left its stand-in running"
+        with pytest.raises(ProcessLookupError):
+            os.killpg(child.proc.pid, 0)
+
+
+@pytest.mark.parametrize("path", ["reader", "judge"])
+def test_real_interrupt_waits_for_deaf_child_group(built, tmp_path, places, monkeypatch, path):
+    import signal
+    import threading
+
+    monkeypatch.setattr(reader, "GRACE", 0.05)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.3, 0.3))
+    children, ready, rule, reap = watch_cleanup_child(monkeypatch)
+    program = fake(tmp_path, [rule], [rule])
+    account = login(program, places)
+    sent = []
+
+    def interrupt():
+        if ready.wait(5):
+            sent.append(True)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    sender = threading.Thread(target=interrupt, daemon=True)
+    sender.start()
+    caught = None
+    try:
+        try:
+            if path == "reader":
+                session_of(tmp_path, places, built, [rule], route=claude_route.ClaudeReader(account))
+            else:
+                claude_route.ClaudeJudge(account).mark(
+                    {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+        except (KeyboardInterrupt, reader.Stuck) as error:
+            caught = error
+        assert sent, "no real interrupt was delivered"
+        assert_cleanup_group_gone(children)
+        assert isinstance(caught, KeyboardInterrupt), repr(caught)
+    finally:
+        sender.join(6)
+        reap()
+
+
+@pytest.mark.parametrize("path", ["session", "step"])
+def test_outer_timeout_waits_for_deaf_child_group(tmp_path, places, monkeypatch, path):
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.3, 0.3))
+    children, ready, rule, reap = watch_cleanup_child(monkeypatch)
+    account = login(fake(tmp_path, [rule]), places)
+
+    class Waiting(claude_route.ClaudeReader):
+        def session(self, *args):
+            self.run_child([], "stand-in input", 60, lambda *args: None)
+            return reader.SessionResult("timeout")
+
+        step = session
+
+    route = Waiting(account)
+    # Ensure cancellation reaches a stand-in with its signal handlers installed.
+    real_start = claude_route.Child.start
+
+    def start(*args):
+        real_start(*args)
+        assert ready.wait(5)
+
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    try:
+        if path == "session":
+            got = reader.ask_session(route, None, {"definitions": []}, seconds=0.5, grace=0.05)
+            assert got[0] == "timeout"
+        else:
+            got = reader._bounded(route, None, [], [], 0.5, 0.05)
+            assert got[1] == "timeout"
+        assert_cleanup_group_gone(children)
+    finally:
+        reap()
+
+
+@pytest.mark.parametrize("kind", [claude_route.ClaudeReader, claude_route.ClaudeJudge])
+def test_cancel_wait_budget_tracks_stop_constants(monkeypatch, kind):
+    waits = []
+    route = object.__new__(kind)
+    route.current = None
+    done = SimpleNamespace(wait=lambda seconds: waits.append(seconds) or True)
+    monkeypatch.setattr(reader, "GRACE", 0.01)
+    for delays in ((2.0, 3.0), (7.0, 11.0)):
+        monkeypatch.setattr(claude_route, "STOP_GRACE", delays)
+        reader._cancel_and_wait(route, done)
+        assert waits[-1] >= sum(delays) + 5.9
+    assert waits[1] - waits[0] == pytest.approx(13.0, abs=0.01)
+
+
+def test_expired_judge_cleanup_kills_deaf_child_group(tmp_path, places, monkeypatch):
+    import signal
+
+    children, ready, rule, reap = watch_cleanup_child(monkeypatch)
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[rule]), places))
+    real_start, real_killpg = claude_route.Child.start, os.killpg
+    killed = []
+
+    def killpg(group, sig):
+        if sig == signal.SIGKILL:
+            killed.append(group)
+        return real_killpg(group, sig)
+
+    def start(child, *args):
+        real_start(child, *args)
+        assert ready.wait(5)
+        real_wait = child.proc.wait
+
+        def wait(timeout=None):
+            if child.proc.pid not in killed:
+                raise subprocess.TimeoutExpired("stand-in", timeout)
+            return real_wait(timeout)
+
+        monkeypatch.setattr(child.proc, "wait", wait)
+
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    monkeypatch.setattr(claude_route.Child, "_stop_group", lambda child: None)
+    monkeypatch.setattr(os, "killpg", killpg)
+    try:
+        with pytest.raises(reader.Stuck, match="cleanup"):
+            judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+        assert_cleanup_group_gone(children)
+        assert killed == [children[0].proc.pid]
+    finally:
+        reap()
+
+
+def test_expired_outer_cleanup_forces_group_stop(monkeypatch):
+    calls = []
+    route = SimpleNamespace(cancel=lambda: calls.append("cancel"), force_stop=lambda: calls.append("kill"))
+    with pytest.raises(reader.Stuck, match="cleanup"):
+        reader._cancel_and_wait(route, SimpleNamespace(wait=lambda seconds: False), grace=0.001)
+    assert calls[-1] == "kill"

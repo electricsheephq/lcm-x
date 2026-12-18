@@ -393,7 +393,7 @@ def read(records, arguments):
 
 def _cancel_and_wait(route, done, grace=None):
     """An interrupted join can mark a running thread stopped on Python 3.11; trust its completion event."""
-    deadline = time.monotonic() + (GRACE if grace is None else grace)
+    deadline = time.monotonic() + max(GRACE if grace is None else grace, getattr(route, "cleanup_grace", 0.0))
     while time.monotonic() < deadline:
         try:
             route.cancel()
@@ -401,6 +401,7 @@ def _cancel_and_wait(route, done, grace=None):
                 return
         except KeyboardInterrupt:
             continue
+    getattr(route, "force_stop", lambda: None)()
     raise Stuck("the route did not finish interrupt cleanup within its budget")
 
 
@@ -426,7 +427,7 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
         timed_out = not done.is_set()
         if timed_out:
             route.cancel()
-            worker.join(grace)
+            worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
     except KeyboardInterrupt:
         _cancel_and_wait(route, done)
         raise
@@ -434,6 +435,7 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
         raise box["stuck"]
     if timed_out:
         if not done.is_set():
+            getattr(route, "force_stop", lambda: None)()
             raise Stuck("a route did not end after its time limit; run the same command again to continue")
         late = box.get("step").usage if isinstance(box.get("step"), Step) else box.get("error")
         return None, "timeout", late if isinstance(late, dict) else {}
@@ -511,13 +513,14 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
         timed_out = not done.is_set()
         if timed_out:
             route.cancel()
-            worker.join(grace)
+            worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
     except KeyboardInterrupt:
         _cancel_and_wait(route, done)
         raise
     if "stuck" in box:
         raise box["stuck"]
     if timed_out and not done.is_set():
+        getattr(route, "force_stop", lambda: None)()
         raise Stuck("a route did not end after its time limit; run the same command again to continue")
     result = box.get("result")
     counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),

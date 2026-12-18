@@ -37,6 +37,7 @@ SWITCHES = {"DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}
 LOCALE = "en_US.UTF-8"
 STOP_GRACE = (10.0, 5.0)  # after an interrupt, after a termination; then the child's group is killed
+KILL_GRACE = 5.0
 PERSISTED = "<persisted-output>"  # the command line's preview in place of a long tool answer (R9.5)
 GATE_STOPS = ("call limit", "room used up")  # the gate's own ends: in the pair, shown apart
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
@@ -183,6 +184,10 @@ def read_event(line):
     return event if isinstance(event, dict) else None
 
 
+def cleanup_budget():
+    return sum(STOP_GRACE) + KILL_GRACE + 1.0
+
+
 class Child:
     """One ``claude -p`` process. It is started and recorded before anything is written to it; its input is written
     by a thread, so that a child that does not read is still stopped at its limit. Its stream is read as bytes as it
@@ -266,7 +271,7 @@ class Child:
             self.stopped.set()
 
     def _stop_group(self):
-        for sig, wait in ((signal.SIGINT, STOP_GRACE[0]), (signal.SIGTERM, STOP_GRACE[1]), (signal.SIGKILL, 5.0)):
+        for sig, wait in ((signal.SIGINT, STOP_GRACE[0]), (signal.SIGTERM, STOP_GRACE[1]), (signal.SIGKILL, KILL_GRACE)):
             try:
                 self.proc.poll()  # reap the leader before testing the group's lifetime
                 os.killpg(self.proc.pid, 0)
@@ -287,6 +292,13 @@ class Child:
                     return
                 time.sleep(0.02)
 
+    def kill(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.proc.wait(KILL_GRACE)
+
     def wait(self, deadline):
         """Wait until ``deadline`` (monotonic); True when the child ended by itself in time."""
         try:
@@ -300,10 +312,11 @@ class Child:
             self.timed_out = self.timed_out or self.stop_started is None or self.stop_started > deadline
             self.stop()
             ended = False
-        cleanup = time.monotonic() + sum(STOP_GRACE) + 6
+        cleanup = time.monotonic() + cleanup_budget()
         try:
             self.proc.wait(max(0.0, cleanup - time.monotonic()))
         except subprocess.TimeoutExpired:
+            self.kill()
             raise Stuck("the child did not exit within the cleanup budget") from None
         for thread in self.threads[:2]:
             thread.join(min(10, max(0.0, cleanup - time.monotonic())))
@@ -311,6 +324,7 @@ class Child:
             self.crashed = self.crashed or "IncompleteDrain"
             self.stop()
         if self.stopper is not None and not self.stopped.wait(max(0.0, cleanup - time.monotonic())):
+            self.kill()
             raise Stuck("the process group did not finish cleanup")
         return ended
 
@@ -534,6 +548,14 @@ class _Claude:
             if current.get("child") is not None:
                 current["child"].stop()
 
+    @property
+    def cleanup_grace(self):
+        return cleanup_budget()
+
+    def force_stop(self):
+        if self.current is not None and self.current.get("child") is not None:
+            self.current["child"].kill()
+
     def base_flags(self):
         return ["-p", "--model", MODEL, "--output-format", "stream-json", "--verbose", "--input-format", "text",
                 "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none",
@@ -580,7 +602,7 @@ class _Claude:
             return child, ended, kept, Path(cwd).name
         except BaseException as error:
             if current.get("child") is not None:
-                cleanup = time.monotonic() + sum(STOP_GRACE) + 6
+                cleanup = time.monotonic() + cleanup_budget()
                 while time.monotonic() < cleanup:
                     try:
                         current["child"].stop()
@@ -590,6 +612,7 @@ class _Claude:
                     except KeyboardInterrupt:
                         continue
                 if not cleaned:
+                    current["child"].kill()
                     raise Stuck("the process group did not finish interrupt cleanup") from error
             raise
         finally:
