@@ -341,3 +341,20 @@ def test_note_leaf_ignores_substitutes_from_a_prior_walk(engine, monkeypatch):
     assert instance._prepare_leaf_input(state, leaf, set(), None) == ("next", None)
     assert leaf.summary_input_chunk[0] is row
     assert leaf.anchor_claims[id(row)] == claims
+
+
+def test_truncated_note_checks_result_after_page_ending_in_user(engine):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    call, answer = _tagged_segment("page-edge")
+    prefix = [_text(f"hidden {i} " + "x" * 1000, "user") for i in range(1997)]
+    rows = [*prefix, call, answer, _text("page end", "user"), {**answer, "content": "second result"}]
+    ids = _append(instance, rows)
+    view = [_text("visible row", "user")]
+    boundary, = _append(instance, view)
+    state = _probe_state(instance, view, {id(view[0]): boundary})
+
+    note = instance._probe_cover_note(state, _LeafState())
+
+    assert note is not None
+    assert [sid for _, claims in note.anchored_input for sid in claims] == ids[:len(prefix)]

@@ -5589,7 +5589,7 @@ class CompactionMixin:
                 return None
             boundary = min(boundary, self._store_complete_blocked[0]) if self._store_complete_blocked else boundary
             last_read = int(scan.rows[-1]["store_id"])
-            if scan.truncated and scan.rows[-1].get("role") in ("assistant", "tool"):
+            if scan.truncated:
                 # The last answer read may be followed by another result for the
                 # same call. Check one owned row at the page edge, with no second walk.
                 following = self._hidden_rows_value(last_read, boundary, ownership, next_row=True)
