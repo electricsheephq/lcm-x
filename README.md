@@ -1419,6 +1419,7 @@ normal message constructs an agent, or in a genuinely sessionless process,
 
 The store is damaged. Stop every Hermes process and follow
 [Recover a damaged store](docs/operations/recover-damaged-store.md).
+[SQLite audit hook and store locks](docs/sqlite-audit-hook.md).
 
 ### Errors in one process after `hermes update` or an LCM-X update
 
