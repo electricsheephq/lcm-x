@@ -6,6 +6,16 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.33.1 (days in your own time zone, dated older summaries and day rollups from first-level summaries, each behind a setting; a cloud restore fix)
+
+A patch release on v0.33.0, cut from main on `release/v0.33.1`. No default changes: the three new settings are off by default. It needs Hermes 1.0.3 or newer, as v0.33.0 does; the rollback target is v0.33.0.
+
+- New: Opt-in `LCM_LOCAL_DAYS` makes the rollups and `lcm_recent` use the days, weeks and months of `LCM_SUMMARY_TIME_ZONE`; a change of zone rebuilds the rollups, and `lcm_recent` answers from summaries until then. It also enables local date bounds in `lcm_grep` and `lcm_recall`.
+- Fix: Cloud restore now asks Hermes for its home folder when checking restore targets (#3398).
+- New: Opt-in `LCM_ROLLUP_FROM_FIRST_LEVEL` builds day rollups (UTC days, or local days with `LCM_LOCAL_DAYS` on) from dated first-level summaries, weeks from their days, and months from whole weeks and edge days, with fresh periods taking priority over retries and retry waits growing to 24 hours while inputs stay unchanged.
+- New: With `LCM_LOCAL_DAYS` on, a plain date given to `lcm_grep` or `lcm_recall`, such as `2026-11-25`, means that day in `LCM_SUMMARY_TIME_ZONE`; with it off, a plain date is refused as before, and an ISO 8601 time needs a zone offset or `Z` (#3689).
+- New: Set `LCM_SUMMARY_COVERAGE_LINE_LEGACY=true` to show a dated `Covers:` line for summaries that lack one when LCM-X assembles the prompt. The line uses the summary's stored source messages and the configured time zone. The feature defaults to off.
+
 ## v0.33.0 (Hermes 1.0.3 or newer, a store guarded per profile, and rollups for big sessions)
 
 A minor release on v0.32.1, cut from main on `release/v0.33.0`. It needs Hermes 1.0.3 or newer. Changed defaults: paged rollup reads, and a store stamped for another profile is refused; the rollback target is v0.32.1.
