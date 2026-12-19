@@ -209,22 +209,30 @@ def _polled(args, env, cwd, seconds=60):
     limit) ends it. On every way out its own process group is killed and proven gone, as a session's child's is (a
     descendant may outlive a leader that ended by itself), else ``Stuck``. The output is read to its end without
     reaping the leader, so the group is signalled only while its id is surely the check's own (the unreaped leader
-    holds it; the launch made it a new session); after the reap the group is only probed (signal 0). A check that
-    closes its output and keeps running is killed, not waited for: its answer is that output, its exit is not read."""
+    holds it; the launch made it a new session); after the reap the group is only probed (signal 0). Its output is
+    taken once it has ended AND the leader has exited (seen without reaping it), as ``communicate`` took it: a check
+    that closes its output and keeps running has not finished, and times out at its limit."""
     if not INTERRUPTS.pending():
         with contextlib.nullcontext(subprocess.Popen(args, env=env, cwd=cwd, stdout=subprocess.PIPE,
                                                      stderr=subprocess.DEVNULL, start_new_session=True)) as proc:
-            chunks, left, until = [], math.ceil(seconds / POLL), time.monotonic() + seconds
+            chunks, left, until, ended, gone, exited = [], math.ceil(seconds / POLL), time.monotonic() + seconds, \
+                False, False, None
             try:  # only a wait that came back empty spends a slice; the clock bounds a check that keeps writing
+                exited = _exit_handle(proc.pid)  # readable once the leader has exited; it does not reap it
                 while left and not INTERRUPTS.pending() and time.monotonic() < until:
-                    if not select.select([proc.stdout], [], [], POLL)[0]:
-                        left -= 1
-                        continue
-                    chunk = os.read(proc.stdout.fileno(), 65536)
-                    if not chunk:  # its end: the leader is not reaped (nothing here waits for it)
+                    ready = select.select(([] if ended else [proc.stdout]) + ([] if gone else [exited]), [], [],
+                                          POLL)[0]
+                    left -= not ready
+                    if proc.stdout in ready:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                        ended = not chunk
+                        chunks.append(chunk)
+                    gone = gone or exited in ready
+                    if ended and gone:  # its output at its end and its leader exited, not reaped yet
                         return b"".join(chunks).decode("utf-8", "replace")
-                    chunks.append(chunk)
             finally:
+                if exited is not None:
+                    exited.close()
                 proc.stdout.close()  # by hand: Popen's own exit (not used) waits without a bound
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -241,6 +249,16 @@ def _polled(args, env, cwd, seconds=60):
     if INTERRUPTS.pending():
         INTERRUPTS.end()
     raise subprocess.TimeoutExpired(args, seconds)
+
+
+def _exit_handle(pid):
+    """Something ``select`` sees as readable once process ``pid`` has exited, a zombie included, without reaping it:
+    a pidfd (Linux), else a kqueue watching its exit (macOS)."""
+    if hasattr(os, "pidfd_open"):
+        return open(os.pidfd_open(pid), "rb", buffering=0)
+    queue = select.kqueue()
+    queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0, 0)
+    return queue
 
 
 def login_fields(text):
@@ -330,7 +348,8 @@ class Child:
                     if event is None:
                         self.bad_lines += 1
                         continue
-                    self.events.append(event)
+                    with self.stop_lock:  # wholly before or after the stop's cut (``events_at_stop``)
+                        self.events.append(event)
                     try:
                         on_event(event, self)
                     except Exception as error:  # noqa: BLE001 - a broken handler stops the session
@@ -639,11 +658,20 @@ def field(event, key, kind="*"):
     if kinds is None:
         raise LookupError(f"the route reads an undeclared field ({kind}, {key})")
     value = _raw(event, key) if kind == "*" or _raw(event, "type") == kind else None
-    return value if type(value) in kinds else None
+    return value if _typed(value, kinds) else None
 
 
-def mistyped(event):  # the declared fields of ``event`` whose value is of a wrong type
-    return [key for key, kinds in _declared(event).items() if type(_raw(event, key)) not in (*kinds, type(None))]
+def _typed(value, kinds):  # a number must also be finite: 1e309 reads as infinity
+    return type(value) in kinds and not (type(value) is float and not math.isfinite(value))
+
+
+def mistyped(event):  # the declared fields of ``event`` whose value is of a wrong type; a tool result's flag too
+    blocks = _raw(event, ("message", "content")) if _raw(event, "type") == "user" else None
+    flags = [block.get("is_error") for block in (blocks if isinstance(blocks, list) else [])
+             if isinstance(block, dict) and block.get("type") == "tool_result"]
+    return [key for key, kinds in _declared(event).items() if not (_raw(event, key) is None or
+                                                                   _typed(_raw(event, key), kinds))] + \
+        [("message", "content", "is_error")] * any(flag is not None and type(flag) is not bool for flag in flags)
 
 
 def _named(status=None, error=None, terminal=None, stop=None, subtype=None):
@@ -895,12 +923,16 @@ class _Claude:
                 except OSError:
                     child.artifact_error = True  # step 2; mapping and the timeout decision still run
             return child, ended, kept, Path(cwd).name
-        except BaseException:
+        except BaseException as error:
             self.account.unknown_in_a_row = 0  # no error result from a sound stream: the streak ends here
             if current.get("child") is not None and not cleaned:
                 current["child"].stop()
                 current["child"].wait(time.monotonic() + cleanup_budget())  # the group proven gone, else Stuck
                 cleaned = True
+            if current.get("child") is not None and isinstance(error, Exception) and not isinstance(
+                    error, (Stuck, RouteError)):  # it launched: a session that ran, its tokens unknown
+                raise RouteError(f"the session failed after its launch ({type(error).__name__})",
+                                 {"sessions": 1, "usage_unknown": 1}) from error
             raise
         finally:
             if marker and cleaned:

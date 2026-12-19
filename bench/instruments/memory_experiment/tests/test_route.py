@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1473,7 +1474,7 @@ def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, st
             "unknown": "the stream holds an answer without its matched call",
             "twice": "an answer for a call appears twice in the stream",
             "success": "the stream holds a successful answer for a call left out after the gate's stop",
-            "string": "the stream holds a successful answer for a call left out after the gate's stop"}[answer]
+            "string": "an event has a field of the wrong type"}[answer]  # bot round 2: unsound, before any stop
 
 
 INTERRUPT_COUNT = {"start": 1, "wait": 1, "cleanup": 3, "after": 1, "exit": 1, "error": 1, "pause": 1, "launch": 1,
@@ -2722,6 +2723,26 @@ def test_a_leader_that_cannot_be_reaped_after_its_kill_is_stuck(monkeypatch):
         child.wait(time.monotonic() + 1)
 
 
+def test_a_kill_whose_reap_does_not_come_is_stuck_by_that_reap(monkeypatch):
+    """Bot round 2: ``Child.kill`` itself, its group signal answered: the bounded reap ran, and its time out is the
+    "stuck" (apart from the test above, where the group's probe alone could make it)."""
+    import signal
+
+    child, _ = synthetic_child(monkeypatch)
+    signals, waits = [], []
+    monkeypatch.setattr(os, "killpg", lambda group, sig: signals.append(sig))
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        raise subprocess.TimeoutExpired("claude", timeout)
+
+    child.proc.wait = wait
+    with pytest.raises(claude_route.Stuck) as caught:
+        child.kill()
+    assert signals == [signal.SIGKILL] and waits == [claude_route.KILL_GRACE]
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+
+
 @pytest.mark.parametrize("when", ["before", "during"])
 def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
     """Fix3 5: the version and login checks poll the count: one counted before starts neither, one that arrives
@@ -2731,7 +2752,8 @@ def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
 
     program = tmp_path / "slow-claude"  # bot round 1: it outlives every grace, and it has a descendant
     ready, descendant = tmp_path / "ready", tmp_path / "descendant"
-    program.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {descendant}\ntouch {ready}\nexec sleep 30\n",
+    program.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {shlex.quote(str(descendant))}\n"
+                       f"touch {shlex.quote(str(ready))}\nexec sleep 30\n",
                        encoding="utf-8")
     program.chmod(0o755)
     started, real_popen, main = [], subprocess.Popen, threading.main_thread()

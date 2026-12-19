@@ -341,6 +341,8 @@ def _run(args):
         print(report, end="")
         return int(failed)
     except ProviderStop as error:
+        if INTERRUPTS.pending():  # an interrupt counted on the stop's way out ends the run as the interrupt
+            return _interrupted()
         print(str(error), file=sys.stderr)
         return 75
     except KeyboardInterrupt:  # after the child's group was proven gone

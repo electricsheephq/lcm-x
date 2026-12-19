@@ -1,5 +1,6 @@
 """Dispatch regressions: generated stores and the fake command line only."""
 import json
+import shlex
 from types import SimpleNamespace
 
 import pytest
@@ -868,7 +869,7 @@ def test_a_set_up_check_whose_group_is_not_proven_gone_is_stuck(tmp_path, places
     import time
 
     program, ready = tmp_path / "slow-claude", tmp_path / "ready"
-    program.write_text(f"#!/bin/sh\ntouch {ready}\nexec sleep 30\n", encoding="utf-8")
+    program.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ready))}\nexec sleep 30\n", encoding="utf-8")
     program.chmod(0o755)
     monkeypatch.setattr(claude_route.Child, "group_gone", lambda self, until: False)
     def when_ready():  # counted through the handler, only once the check runs: no real signal, none late
@@ -904,8 +905,9 @@ def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeyp
 
     ready, leader, descendant = tmp_path / "ready", tmp_path / "leader", tmp_path / "descendant"
     program = tmp_path / "check"
-    program.write_text(f"#!/bin/sh\necho $$ > {leader}\nsleep 30 >/dev/null 2>&1 &\necho $! > {descendant}\n"
-                       f"touch {ready}\necho done\n" + ("" if way == "ended" else "exec sleep 30\n"), encoding="utf-8")
+    leader_q, descendant_q, ready_q = (shlex.quote(str(path)) for path in (leader, descendant, ready))
+    program.write_text(f"#!/bin/sh\necho $$ > {leader_q}\nsleep 30 >/dev/null 2>&1 &\necho $! > {descendant_q}\n"
+                       f"touch {ready_q}\necho done\n" + ("" if way == "ended" else "exec sleep 30\n"), encoding="utf-8")
     program.chmod(0o755)
     events, real_killpg, real_waitpid = [], os.killpg, os.waitpid
 
@@ -969,7 +971,8 @@ def test_a_set_up_check_that_never_stops_writing_ends_at_its_limit(tmp_path):
 
     descendant = tmp_path / "descendant"
     program = tmp_path / "check"
-    program.write_text(f"#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > {descendant}\nwhile :; do echo x; done\n",
+    program.write_text(f"#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > {shlex.quote(str(descendant))}\n"
+                       "while :; do echo x; done\n",
                        encoding="utf-8")
     program.chmod(0o755)
     begun = time.monotonic()
@@ -1037,9 +1040,10 @@ def test_a_worker_stuck_as_the_interrupt_comes_stays_stuck():
     assert isinstance(caught.value, reader.Stuck), repr(caught.value)
 
 
+@pytest.mark.parametrize("interrupt", [True, False])
 @pytest.mark.parametrize("call", ["step", "session"])
 @pytest.mark.parametrize("look", range(1, 13))
-def test_a_worker_stuck_wherever_it_ends_among_the_callers_looks_stays_stuck(monkeypatch, call, look):
+def test_a_worker_stuck_wherever_it_ends_among_the_callers_looks_stays_stuck(monkeypatch, call, look, interrupt):
     """The worker ends with ``Stuck`` and an interrupt is counted at the same moment, at any of the caller's looks
     at whether it is done (the reviewer's: the caller's own check after the wait; the earlier: the wait's last
     look): its ``Stuck`` reaches the caller, never the interrupt's end."""
@@ -1060,7 +1064,8 @@ def test_a_worker_stuck_wherever_it_ends_among_the_callers_looks_stays_stuck(mon
             Done.calls += 1
             if Done.calls == look:
                 worker[0]()
-                reader.INTERRUPTS._handler(signal.SIGINT, None)
+                if interrupt:  # without one: the worker done just after the wait gave up (bot round 2)
+                    reader.INTERRUPTS._handler(signal.SIGINT, None)
             return self.finished
 
         def set(self):
@@ -1160,3 +1165,228 @@ def test_sessions_whose_gate_failed_start_no_unknown_streak(built, tmp_path, pla
                                                    seconds=60.0, grace=2.0)  # the gate fails at its first call
         assert (outcome, log[-1].get("cause")) == ("route error", "the gate failed")
         assert route.account.unknown_in_a_row == 0
+
+
+# Bot round 2 (562449eaf): each case below failed at f1cff09b5.
+
+@pytest.mark.parametrize("status", [429, float("inf")])
+def test_a_status_that_is_not_a_finite_number_is_unsound_before_any_stop(status):
+    """A status of 1e309 reads as infinity: of a wrong kind, the stream is unsound (step 2) before a provider stop is
+    accepted; a finite 429 still stops the run."""
+    events = [{"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"},
+              {"type": "result", "subtype": "success", "is_error": True, "api_error_status": status}]
+    child = SimpleNamespace(events=events, timed_out=False, cancelled=False, crashed=None, failed=None,
+                            artifact_error=False, bad_lines=0, bad_bytes=0)
+    got = claude_route.ClaudeReader.outcome(None, {"proof": None, "gate": []}, child, events[-1], False, 0)
+    if status == 429:
+        assert got[0] == "provider stop"
+    else:
+        assert got[:2] == ("route error", None) and got[2] == "an event has a field of the wrong type", got
+
+
+@pytest.mark.parametrize("flag", [True, False, None, "false", 0])
+def test_a_tool_results_flag_of_a_wrong_kind_is_unsound_before_any_stop(flag):
+    """A tool result's ``is_error`` that is present and not a boolean makes the stream unsound (step 2), before a
+    provider stop is accepted; a missing flag and a real boolean are sound."""
+    block = {"type": "tool_result", "tool_use_id": "use1", "content": "x", **({} if flag is None else {"is_error": flag})}
+    events = [{"type": "user", "message": {"content": [block]}},
+              {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"},
+              {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429}]
+    child = SimpleNamespace(events=events, timed_out=False, cancelled=False, crashed=None, failed=None,
+                            artifact_error=False, bad_lines=0, bad_bytes=0)
+    got = claude_route.ClaudeReader.outcome(None, {"proof": None, "gate": []}, child, events[-1], False, 0)
+    assert got[0] == ("provider stop" if flag in (True, False, None) and type(flag) is not int else "route error"), got
+
+
+def test_a_saved_stops_status_that_is_not_finite_is_left_out_of_the_record(built, tmp_path, places):
+    """A saved audit whose stop holds a status that is not a finite number (an older run's) does not block the
+    public record: that status is left out, the rest kept."""
+    rules = [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"steps": [{"reply": "row 9"}]}]
+    route = claude_route.ClaudeReader(login(fake(tmp_path, rules), places))
+    out = tmp_path / "run"
+    chain.chain(built.base / "built", built.path, out, route, marks.ScriptedJudge())
+    audit = chain.load(out / chain.PRIVATE / "audit.json", {})
+    audit["last_provider_stop"] = {"status": float("inf"), "error": "rate_limit"}
+    (out / chain.PRIVATE / "audit.json").write_text(json.dumps(audit), encoding="utf-8")
+    record = chain.chain(built.base / "built", built.path, out, route, marks.ScriptedJudge())
+    assert record["last_provider_stop"] == {"error": "rate_limit"}
+
+
+@pytest.mark.parametrize("cut", ["pause", "provider"])
+def test_a_repeated_judging_is_counted_once_it_launched(built, tmp_path, places, monkeypatch, cut):
+    """A failed judging done again is counted as repeated once it launched: an interrupt in its pause (set up, never
+    launched) counts no repeat, so the continuation that does it counts one; one that launched and was stopped by
+    its provider is counted, and so is the continuation's."""
+    import signal
+
+    program = fake(tmp_path, [{"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "invalid"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    judge = claude_route.ClaudeJudge(route.account)
+    out = tmp_path / "run"
+    first = chain.chain(built.base / "built", built.path, out, route, judge)
+    failures = sum(e.get("outcome") == "judge error" for c in first["cases"] for e in c["arms"].values())
+    assert failures
+    fake(tmp_path, [{"steps": [{"reply": "must not run"}]}],
+         [{"mode": "provider_status", "steps": []} if cut == "provider" else {"steps": [{"reply": "wrong"}]}])
+    sent, real_pause = [], claude_route._Claude.pause
+
+    def pause(self):
+        if cut == "provider":
+            sent.append(True)
+        elif isinstance(self, claude_route.ClaudeJudge) and not sent:
+            sent.append(True)
+            reader.INTERRUPTS._handler(signal.SIGINT, None)  # counted in the pause: the judging never launches
+        return real_pause(self)
+
+    monkeypatch.setattr(claude_route._Claude, "pause", pause)
+    with pytest.raises(KeyboardInterrupt if cut == "pause" else reader.ProviderStop):
+        chain.chain(built.base / "built", built.path, out, route, judge)
+    monkeypatch.undo()
+    reader.INTERRUPTS.count = 0
+    fake(tmp_path, [{"steps": [{"reply": "must not run"}]}], [{"steps": [{"reply": "wrong"}]}])
+    third = chain.chain(built.base / "built", built.path, out, route, judge)
+    assert sent and third["judgings_repeated"] == failures + (cut == "provider"), (third["judgings_repeated"], failures)
+
+
+@pytest.mark.parametrize("kind", ["reader", "control", "judge"])
+def test_a_session_that_fails_after_its_launch_keeps_the_records_balance(built, tmp_path, places, monkeypatch, kind):
+    """Through ``chain``: sessions set up are those counted and those abandoned, for every kind, when the stream's
+    start fails after the launch."""
+    rules = [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"steps": [{"reply": "row 9"}]}]
+    route = claude_route.ClaudeReader(login(fake(tmp_path, rules, [{"steps": [{"reply": "wrong"}]}]), places))
+    judge = claude_route.ClaudeJudge(route.account)
+    real_start = claude_route.Child.start
+
+    def start(self, stdin_text, on_event):
+        judging, control = "--json-schema" in self.proc.args, prompt.CONTROL in stdin_text
+        if {"judge": judging, "control": control and not judging, "reader": not (control or judging)}[kind]:
+            raise RuntimeError("can't start new thread")
+        return real_start(self, stdin_text, on_event)
+
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    record = chain.chain(built.base / "built", built.path, tmp_path / "run", route, judge)
+    abandoned = (record.get("abandoned") or {}).get("sessions", {})
+    assert record["sessions_started"][kind] > 0
+    for name, started in record["sessions_started"].items():
+        assert started == record["sessions_counted"][name] + abandoned.get(name, 0), (name, record["sessions_counted"])
+
+
+@pytest.mark.parametrize("kind", ["reader", "judge"])
+def test_a_session_that_fails_after_its_launch_is_counted(built, tmp_path, places, monkeypatch, kind):
+    """The child launched and its stream's start failed: the session ran (counted, its tokens unknown), after its
+    group was proven gone; a launch that fails counts none."""
+    def start(self, stdin_text, on_event):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    if kind == "reader":
+        (outcome, _, _, counts, _), _, _ = session_of(tmp_path, places, built, [{"steps": [{"reply": "x"}]}])
+        assert outcome == "route error" and counts["sessions"] == 1 and counts["usage_unknown"] == 1, counts
+    else:
+        judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "x"}]}]), places))
+        with pytest.raises(claude_route.RouteError):
+            judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+        assert judge.last and judge.last["usage"]["sessions"] == 1 and judge.last["usage"]["usage_unknown"] == 1
+
+
+def test_an_event_lands_wholly_before_or_after_the_stops_cut(monkeypatch):
+    """The stop's time and its cut of the events are taken in one step: an event the reader appends while the stop
+    takes them comes after the cut, never inside it."""
+    import threading
+    import time as real_time
+
+    cue, line = threading.Event(), b'{"type": "system", "subtype": "status"}\n'
+
+    def lines():
+        cue.wait(5)
+        yield line
+
+    proc = SimpleNamespace(pid=987654, stdin=SimpleNamespace(write=lambda data: None, close=lambda: None),
+                           stdout=lines(), stderr=iter(()))
+    monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(claude_route.Child, "_stop", lambda self: None)
+    child = claude_route.Child([], {}, ".")
+
+    def monotonic():  # inside the stop's sample: the reader gets its line and is given time to append it
+        if child.stop_lock.locked() and not cue.is_set():
+            cue.set()
+            for _ in range(30):
+                if child.events:
+                    break
+                real_time.sleep(0.01)
+        return real_time.monotonic()
+
+    monkeypatch.setattr(claude_route, "time", SimpleNamespace(monotonic=monotonic, sleep=real_time.sleep))
+    child.start("", lambda event, owner: None)
+    child.stop()
+    for _ in range(300):
+        if child.events:
+            break
+        real_time.sleep(0.01)
+    assert len(child.events) == 1 and child.events_at_stop == 0, (len(child.events), child.events_at_stop)
+
+
+def test_an_interrupt_counted_as_a_provider_stop_leaves_is_looked_at(monkeypatch):
+    """A direct call whose route stops for its provider: an interrupt counted while the handler is still in (as it
+    is put back) ends the call as the interrupt, keeping the stop's usage; never the provider stop."""
+    import signal
+
+    real_signal = signal.signal
+
+    def restoring(signum, handler):  # an interrupt already due runs as the handler is put back: counted
+        if signum == signal.SIGINT and handler != reader.INTERRUPTS._handler:
+            reader.INTERRUPTS._handler(signal.SIGINT, None)
+        return real_signal(signum, handler)
+
+    def session(*args):
+        stop = reader.ProviderStop({"status": 429})
+        stop.usage = {"input_tokens": 5}
+        raise stop
+
+    route = SimpleNamespace(cancel=lambda: None, cleanup_grace=0.0, session=session)
+    monkeypatch.setattr(signal, "signal", restoring)
+    with pytest.raises(BaseException) as caught:
+        reader.ask_session(route, None, {"definitions": []}, seconds=1.0, grace=reader.POLL)
+    monkeypatch.undo()
+    reader.INTERRUPTS.count = 0
+    assert isinstance(caught.value, KeyboardInterrupt), repr(caught.value)
+    assert caught.value.outcome == "provider stop" and caught.value.usage == {"input_tokens": 5}
+
+
+def test_an_interrupt_counted_on_a_stops_way_out_exits_as_the_interrupt(built, tmp_path, monkeypatch, capsys):
+    """The command: a provider stop with an interrupt counted on its way out exits 130 with its one line, never 75."""
+    import signal
+
+    home = tmp_path / "home"
+    fixtures.private_folder(home)
+
+    def chained(*args, **kwargs):  # the whole ``chain``: the stop has left the run when the interrupt is counted
+        reader.INTERRUPTS._handler(signal.SIGINT, None)
+        stop = reader.ProviderStop({"status": 429})
+        stop.kind = "reader"
+        raise stop
+
+    monkeypatch.setattr(claude_route.Account, "check", lambda program, **kw: SimpleNamespace(
+        claude=program, home=kw["home"], temp=kw["temp"], ended_at=None, version="fake", identity="invented"))
+    monkeypatch.setattr(chain, "chain", chained)
+    code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                     str(tmp_path / "out"), "--reader", "claude-p", "--judge", "claude-p", "--claude",
+                     str(tmp_path / "fake-only"), "--claude-home", str(tmp_path / "h"), "--claude-temp", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 130 and len(err.splitlines()) == 1 and "interrupted" in err, (code, err.count("\n"))
+
+
+def test_a_set_up_checks_output_is_taken_once_its_leader_has_exited(tmp_path):
+    """A check that writes its output, closes it and keeps running has not finished: it times out at its limit
+    (as ``communicate`` did), and its group is gone; a check that ends is read whole."""
+    import subprocess
+    import sys
+    import time
+
+    assert claude_route._polled([sys.executable, "-c", "print('done')"], {"PATH": "/usr/bin:/bin"},
+                                str(tmp_path)) == "done\n"
+    begun = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        claude_route._polled(["/bin/sh", "-c", "echo done; exec 1>&-; exec sleep 30"], {"PATH": "/usr/bin:/bin"},
+                             str(tmp_path), seconds=0.5)
+    assert time.monotonic() - begun < 10

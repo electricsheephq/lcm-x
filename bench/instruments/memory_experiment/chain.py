@@ -614,14 +614,12 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         cause, judge.last = None, None
         if getattr(judge, "session_judge", False):
             count_session(private, "judge")
-        if item["id"] in repeated:
-            audit = load(private / "audit.json", {})
-            audit["judgings_repeated"] = audit.get("judgings_repeated", 0) + 1
-            write(private / "audit.json", audit)
         try:
             given = judge.mark(dict(item))
         except (reader.ProviderStop, KeyboardInterrupt) as error:
             error.kind = "judge"
+            if item["id"] in repeated and (isinstance(error, reader.ProviderStop) or getattr(error, "usage", None)):
+                count_repeat(private)  # it launched (a pause the interrupt ended has no usage): a repeat
             raise
         except reader.Stuck as error:
             raise reader.StuckRun(f"judge cleanup incomplete: {error}") from None
@@ -630,6 +628,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             cause = f"{type(error).__name__}: {error}"
             if judge.last is None and getattr(error, "usage", None):
                 judge.last = {"usage": error.usage}
+        if item["id"] in repeated:  # counted once it launched (an interrupt in its pause repeats nothing)
+            count_repeat(private)
         previous = judged.get(item["id"])
         earlier = [*previous.get("earlier", []), {k: previous[k] for k in ("cause", "usage") if k in previous}] \
             if previous else []  # III: a repeated judging overwrites nothing
@@ -698,7 +698,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         record["subscription_login"] = any(getattr(getattr(r, "account", None), "kind", None) == "claude.ai"
                                            for r in (route, judge))
     record.update({"provider_stops": dict.fromkeys(KINDS_OF_SESSION, 0), "judgings_repeated": 0,
-                   **load(private / "audit.json", {})})
+                   **audit_of(private)})
     if (private / "abandoned.json").exists():
         record["abandoned"] = abandoned_record(private)
     read.validate(record, RUN, PUBLIC)
@@ -715,10 +715,25 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     return record
 
 
+def count_repeat(private):
+    audit = load(private / "audit.json", {})
+    audit["judgings_repeated"] = audit.get("judgings_repeated", 0) + 1
+    write(private / "audit.json", audit)
+
+
+def audit_of(private):
+    """The private audit as a record takes it: a saved stop's status that is not a finite number is left out."""
+    audit = load(private / "audit.json", {})
+    stop = audit.get("last_provider_stop")
+    if isinstance(stop, dict) and "status" in stop and not read.number(stop["status"]):
+        del stop["status"]
+    return audit
+
+
 def session_record(record, private, judged):
     started = load(private / SESSIONS, {})
     record.update({"provider_stops": dict.fromkeys(KINDS_OF_SESSION, 0), "judgings_repeated": 0,
-                   **load(private / "audit.json", {})})
+                   **audit_of(private)})
     record.update(sessions_started={k: started.get(k, 0) for k in KINDS_OF_SESSION},
                   sessions_counted={
                       "reader": sum(e.get("sessions", 0) for row in record["cases"] for e in row["arms"].values()),

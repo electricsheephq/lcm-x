@@ -461,16 +461,18 @@ class _Interrupts:
         with self.installed():
             try:
                 yield
-            except Stuck:
+            except (Stuck, KeyboardInterrupt):
                 raise
-            except BaseException as error:
-                if self.pending() and not isinstance(error, KeyboardInterrupt):
-                    stop = {"usage": getattr(error, "usage", None) or (self.ran or {}).get("usage"),
-                            "outcome": "provider stop"} if isinstance(error, ProviderStop) else {}
-                    self.end(error, **{**(self.ran or {}), **stop})
-                raise
+            except BaseException as error:  # held past the handler's restoring: a count up to there is looked at
+                caught = error
+            else:
+                caught = None
         if main and self.count:
-            self.end(**(self.ran or {}))
+            stop = {"usage": getattr(caught, "usage", None) or (self.ran or {}).get("usage"),
+                    "outcome": "provider stop"} if isinstance(caught, ProviderStop) else {}
+            self.end(caught, **{**(self.ran or {}), **stop})
+        if caught is not None:
+            raise caught
 
     def pending(self):  # only inside a region: a count left by an earlier call is never read
         return bool(self.count) and self.depth > 0 and threading.current_thread() is threading.main_thread()
