@@ -1908,7 +1908,10 @@ def test_initial_moment_refusal_leaves_run_unchanged(ran, tmp_path, monkeypatch,
         if isinstance(value, list):
             return [stable(v) for v in value]
         return value
-    assert stable(invoke()) == stable(ran.record)
+    got = stable(invoke())
+    assert ("abandoned" in got) == stopped  # fix2 III: what ran in the case cut off is counted apart
+    got.pop("abandoned", None)
+    assert got == stable(ran.record)
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
@@ -1941,14 +1944,15 @@ def test_second_interruption_preserves_case_exclusion(ran, tmp_path, monkeypatch
     assert settled == [0]
 
 
-def test_judge_failure_is_private_and_never_sampled(ran, tmp_path, monkeypatch):
+def test_judge_failure_is_private_and_its_reply_stays_drawn(ran, tmp_path, monkeypatch):
     out = tmp_path / "run"
     def broken(self, item):
         raise ValueError("synthetic judge fault")
     monkeypatch.setattr(marks.ScriptedJudge, "mark", broken)
     record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     key = chain.load(out / chain.PRIVATE / "person-key.json")
-    assert all(v["mark"] != marks.FAILED for v in key.values())
+    replies = sum(e.get("outcome") in ("reply", "judge error") for row in record["cases"] for e in row["arms"].values())
+    assert len(key) == math.ceil(replies / 10)  # fix2 III: drawn from the replies; a failed judging changes nothing
     for row in record["cases"]:
         saved = chain.load(out / chain.PRIVATE / chain.CASES / f"case-{row['case']}.json")
         for arm, entry in row["arms"].items():

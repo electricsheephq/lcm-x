@@ -265,3 +265,152 @@ def test_a_repeated_judging_overwrites_nothing(built, tmp_path, places, monkeypa
     assert chain.load(private / "person-source.json") == binding and set(chain.load(private / "person-key.json")) == ids
     judged = chain.load(private / chain.JUDGED)[failed[0]]
     assert [a.get("cause") is not None for a in judged["earlier"]] == [True, True] and "cause" not in judged
+
+
+_OUT = {"type": "assistant", "message": {"content": [{"type": "text", "text": "an answer"}]}}
+_RECOVERED = {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"}
+_NO_RESPONSE = [{"type": "system", "subtype": "api_retry", "attempt": n, "error_status": None, "no_response": True,
+                 "error": "unknown"} for n in (1, 2, 3)]
+
+
+@pytest.mark.parametrize(("events", "kind"), [
+    ([_RECOVERED, _OUT, _result(terminal_reason="model_error", stop_reason="refusal")], "session"),
+    ([_RECOVERED, _OUT, _result(stop_reason="max_tokens")], "session"),
+    ([_RECOVERED, _OUT, _result(terminal_reason="prompt_too_long")], "session"),
+    ([_RECOVERED, _OUT, _result()], "unknown"),
+    ([{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}, _OUT, _result()], "unknown"),
+    ([_OUT, *_NO_RESPONSE, _result()], "provider"),
+    ([_OUT, *_NO_RESPONSE, {"type": "result", "subtype": "error_during_execution", "is_error": True}], "provider"),
+    ([*_NO_RESPONSE, _OUT, _result()], "unknown"),
+    ([_OUT, *_NO_RESPONSE, _result(api_error_status=400)], "session"),
+])
+def test_only_evidence_after_the_last_output_counts(events, kind):
+    """Fix2 II: a provider failure counts only after the model's last output (one the command line recovered from
+    says nothing), retries there that name no session cause are the provider's, and a session cause fails the
+    session."""
+    child = SimpleNamespace(events=events)
+    assert claude_route.classify(child)[0] == kind
+    assert (claude_route.provider_failure(child) is not None) == (kind == "provider")
+
+
+@pytest.mark.parametrize("cause", [{"api_error_status": 400}, {"terminal_reason": "prompt_too_long"},
+                                   {"api_error_status": 422, "stop_reason": "end_turn"}])
+def test_a_session_cause_fails_the_session_whatever_its_end(built, tmp_path, places, cause):
+    """Fix2 II: a result that names a session cause is a failed session even with a reply and an ordinary end;
+    through the whole route, and never a stop."""
+    rules = [{"steps": [{"reply": "Row 1.", "result": cause}]}]
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert outcome == "route error" and reply is None and counts["sessions"] == 1
+
+
+@pytest.mark.parametrize("odd", [{"api_error_status": {"code": 429}}, {"api_error_status": "429"},
+                                 {"api_error_status": [400]}, {"terminal_reason": {"kind": "api_error"}},
+                                 {"stop_reason": ["refusal"]}])
+def test_a_field_of_an_unexpected_type_is_unknown(built, tmp_path, places, odd):
+    """Fix2 II: a status that is not a number, or any field of an unexpected type, is "unknown", never an exception;
+    the session keeps its tokens and its count."""
+    events = [{"type": "assistant", "error": ["rate_limit"], "message": "not an object"},
+              {"type": "rate_limit_event", "rate_limit_info": "rejected"},
+              {"type": "system", "subtype": "api_retry", "error_status": {"x": 1}, "error": {"y": 2},
+               "usage_limit": 5},
+              {"type": "result", "subtype": "success", "is_error": True, **odd}]
+    assert claude_route.classify(SimpleNamespace(events=events))[0] in ("unknown", "provider")
+    rules = [{"steps": [{"reply": "Row 1.", "result": {"is_error": True, **odd}}]}]
+    (outcome, _, _, counts, _), _, _ = session_of(tmp_path, places, built, rules)
+    assert outcome == "route error" and counts["sessions"] == 1 and counts["output_tokens"] > 0
+
+
+@pytest.mark.parametrize("between", ["launch failure", "unsound streams"])
+def test_the_unknown_streak_counts_only_error_results_of_sound_streams(built, tmp_path, places, monkeypatch, between):
+    """Fix2 II: the streak counts error results from sound streams only and resets on every other outcome, a
+    launch failure included."""
+    rule = {"mode": "provider", "steps": []}
+    unsound = {"steps": [{"event": {"type": "system", "subtype": "hook_started"}},  # a hook: the stream is not sound
+                         {"reply": "", "result": {"is_error": True}}]}
+    account = login(fake(tmp_path, [rule], [rule]), places)
+    route = claude_route.ClaudeReader(account)
+
+    def call(rules):
+        return session_of(tmp_path, places, built, rules, route=route)[0][0]
+
+    if between == "launch failure":
+        assert [call([rule]), call([rule])] == ["route error", "route error"]
+        real = claude_route.Child.__init__
+
+        def refused(*args, **kwargs):
+            raise OSError("synthetic launch failure")
+
+        monkeypatch.setattr(claude_route.Child, "__init__", refused)
+        assert call([rule]) == "route error"
+        monkeypatch.setattr(claude_route.Child, "__init__", real)
+        assert [call([rule]), call([rule])] == ["route error", "route error"]
+    else:
+        assert [call([unsound]) for _ in range(4)] == ["route error"] * 4
+        assert [call([rule]), call([rule])] == ["route error", "route error"]
+    with pytest.raises(reader.ProviderStop):
+        call([rule])
+
+
+@pytest.mark.parametrize("stop", ["provider", "interrupt"])
+def test_what_ran_in_a_case_cut_off_is_counted_apart(built, tmp_path, places, monkeypatch, stop):
+    """Fix2 III: when a stop cuts a case off, its finished sessions are kept in the private audit and the public
+    record counts them apart (sessions and the provider's tokens by kind, discarded outcomes by outcome); the
+    totals for comparing arms count the case done again once, and nothing that ran is uncounted."""
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "wrong"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    judge = claude_route.ClaudeJudge(route.account)
+    out = tmp_path / "run"
+    real, calls = reader.ask_session, []
+
+    def cut(*args, **kwargs):  # the third reader session: a provider stop after it ran, or an interrupt
+        calls.append(True)
+        if len(calls) == 3:
+            if stop == "interrupt":
+                raise KeyboardInterrupt
+            error = reader.ProviderStop({"status": 429})
+            error.usage = {"input_tokens": 7, "cached_tokens": 0, "output_tokens": 1, "retries": 2}
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(reader, "ask_session", cut)
+    with pytest.raises(reader.ProviderStop if stop == "provider" else KeyboardInterrupt):
+        chain.chain(built.base / "built", built.path, out, route, judge)
+    kept = chain.load(out / chain.PRIVATE / "abandoned.json")
+    assert [item["entry"]["outcome"] for item in kept] == ["reply", "reply", *(["provider stop"] if stop == "provider"
+                                                                              else [])]
+    monkeypatch.setattr(reader, "ask_session", real)
+    record = chain.chain(built.base / "built", built.path, out, route, judge)
+    abandoned = record["abandoned"]
+    assert abandoned["sessions"] == {"reader": 2 + (stop == "provider"), "control": 0, "judge": 0}
+    assert abandoned["outcomes"] == {"reply": 2, **({"provider stop": 1} if stop == "provider" else {})}
+    assert abandoned["tokens"]["reader"]["input_tokens"] == sum(item["entry"]["input_tokens"] for item in kept) > 7
+    assert record["sessions_started"]["reader"] == record["sessions_counted"]["reader"] + 3
+    assert all(len(c["arms"]) == len(prompt.ARMS) for c in record["cases"] if c.get("arms"))
+
+
+def test_the_person_sheet_is_drawn_from_the_replies(built, tmp_path, places, monkeypatch):
+    """Fix2 III: a judging's failure or repetition never changes which replies are on the person's sheet: when every
+    first judging fails and every repetition succeeds, the sheet holds what working judgings would have given."""
+    import math
+
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "wrong"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    judge = claude_route.ClaudeJudge(route.account)
+    out, private = tmp_path / "run", tmp_path / "run" / chain.PRIVATE
+    real = judge.mark
+
+    def failing(item):
+        raise claude_route.RouteError("synthetic judging failure")
+
+    monkeypatch.setattr(judge, "mark", failing)
+    first = chain.chain(built.base / "built", built.path, out, route, judge)
+    replies = sum(e.get("outcome") in ("reply", "judge error") for c in first["cases"] for e in c["arms"].values())
+    assert replies and all(e.get("outcome") != "reply" for c in first["cases"] for e in c["arms"].values())
+    monkeypatch.setattr(judge, "mark", real)
+    second = chain.chain(built.base / "built", built.path, out, route, judge)
+    assert second["drawn_for_person"] == math.ceil(replies / 10) == first["drawn_for_person"]
+    key = chain.load(private / "person-key.json")
+    assert all(second["cases"][e["case"]]["arms"][e["arm"]]["outcome"] == "reply" for e in key.values())
+    assert all(e["by"] == "judge" and e["mark"] == "wrong" for e in key.values() if e["by"] != "code")

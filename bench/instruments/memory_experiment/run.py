@@ -252,8 +252,6 @@ def verify(out, words_path=None):
 
 
 def main(argv=None):
-    from bench.instruments.exact_rerun_rehearsal.run import isolated_home
-
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("asof")
@@ -287,7 +285,18 @@ def main(argv=None):
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
-    from .reader import ProviderStop
+    if args.command != "chain":
+        return _run(args)
+    from .reader import INTERRUPTS
+
+    with INTERRUPTS.installed():  # the run's one handler; it counts SIGINT and is put back after the exit code is set
+        return _run(args)
+
+
+def _run(args):
+    from bench.instruments.exact_rerun_rehearsal.run import isolated_home
+
+    from .reader import ProviderStop, Stuck
 
     guard = None
     try:
@@ -328,6 +337,13 @@ def main(argv=None):
     except ProviderStop as error:
         print(str(error), file=sys.stderr)
         return 75
+    except KeyboardInterrupt:  # after the child's group was proven gone
+        print("memory experiment interrupted; run the same command to continue the run", file=sys.stderr)
+        return 130
+    except Stuck:
+        print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
+              "then run the same command to continue the run", file=sys.stderr)
+        return 3
     except RehearsalError as error:
         print(f"memory experiment failed: {error}", file=sys.stderr)
     except Exception as error:  # Fail without printing store-derived exception text.

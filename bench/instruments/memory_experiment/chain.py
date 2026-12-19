@@ -69,6 +69,10 @@ RUN = {
                   **{f"{k}?": int for k in (*COUNT, *reader.SESSION_COUNTS)}, **{f"{k}?": read.number for k in TIMES}}],
     "sessions_started?": {kind: int for kind in KINDS_OF_SESSION},
     "sessions_counted?": {kind: int for kind in KINDS_OF_SESSION}, "subscription_login?": bool,
+    # III: what ran in a case a stop cut off (done again, counted once above) and a session a provider stop ended.
+    "abandoned?": {"sessions": {kind: int for kind in KINDS_OF_SESSION},
+                   "tokens": {kind: {k: int for k in reader.USAGE} for kind in KINDS_OF_SESSION},
+                   "outcomes": {f"{o}?": int for o in (*reader.OUTCOMES, "provider stop")}},
 }
 
 
@@ -227,6 +231,27 @@ def count_session(private, kind):
     write(private / SESSIONS, held)
 
 
+def abandon(private, kind, entry, **where):
+    """III: a session that ran and whose result no record keeps (its case cut off by a stop, or the stop's own
+    session), kept in the private audit; the public record counts these apart (``abandoned_record``)."""
+    if private is not None:
+        kept = load(private / "abandoned.json", [])
+        write(private / "abandoned.json", [*kept, {"kind": kind, **where, "entry": entry}])
+
+
+def abandoned_record(private):
+    kept = load(private / "abandoned.json", [])
+    found = {"sessions": dict.fromkeys(KINDS_OF_SESSION, 0),
+             "tokens": {kind: dict.fromkeys(reader.USAGE, 0) for kind in KINDS_OF_SESSION}, "outcomes": {}}
+    for item in kept:
+        kind, entry = item["kind"], item["entry"]
+        found["sessions"][kind] += entry.get("sessions", 0) if type(entry.get("sessions")) is int else 0
+        for key in reader.USAGE:
+            found["tokens"][kind][key] += entry[key] if type(entry.get(key)) is int else 0
+        found["outcomes"][entry["outcome"]] = found["outcomes"].get(entry["outcome"], 0) + 1
+    return found
+
+
 def names_a_tool(reply, tools):
     """R10.3: the reply holds one of its arm's tool names, as a word (with the server's prefix or without)."""
     import re
@@ -277,6 +302,19 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
     result["row"].update(summaries_left=found.left["summaries"], tail_left=found.left["tail"])
     order = list(prompt.ARMS)
     random.Random(f"{SEED}/{i}").shuffle(order)
+    try:
+        _arms(result, order, moment, found, case, tools, store, records, answers, cap, step_seconds, route, session,
+              private)
+    except BaseException:  # III: a stop cut the case off; it is done again, and what of it ran is counted apart
+        for arm, line in result["arms"].items():
+            if "outcome" in line.get("entry", {}):
+                abandon(private, "reader", line["entry"], case=i, arm=arm)
+        raise
+    return result
+
+
+def _arms(result, order, moment, found, case, tools, store, records, answers, cap, step_seconds, route, session,
+          private):
     for arm in order:
         line = {"id": marks.blind_id("j"), "reply": None}
         try:
@@ -299,7 +337,6 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
             if code is not None:
                 line["entry"].update(mark=code, by="code")
         result["arms"][arm] = line
-    return result
 
 
 MONTHS = {name: i for i, names in enumerate((
@@ -415,6 +452,7 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
     return controls
 
 
+@reader.INTERRUPTS.counted()  # the run's one handler when nothing installed it; the run's outcome, decided once
 def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers=prompt.ANSWERS,
           reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS):
     """Run every case of every built moment on every arm, mark the replies and write the records."""
@@ -442,6 +480,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
                           cap=cap, step_seconds=step_seconds, kind=kind)
         except reader.ProviderStop as error:
             private = out / PRIVATE
+            if isinstance(getattr(error, "usage", None), dict):  # the stop's own session ran: counted apart
+                abandon(private, error.kind, {**error.usage, "sessions": 1, "outcome": "provider stop"})
             audit = load(private / "audit.json", {})
             stops = audit.setdefault("provider_stops", dict.fromkeys(KINDS_OF_SESSION, 0))
             stops[error.kind] += 1
@@ -528,7 +568,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                                         route=route, session=served, private=private)
                 except reader.Stuck as stuck:  # recorded; the case has no file, so continuing does it again
                     write(private / "stopped.json", {"case": i, "cause": "a route did not end after its time limit"})
-                    raise RehearsalError(str(stuck)) from None
+                    raise reader.StuckRun(str(stuck)) from None
                 check_moment(built, turn, hashes[turn], private)
                 results[i]["sha256"] = hashes[turn]
                 write(private / CASES / f"case-{i}.json", results[i])
@@ -542,7 +582,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                                    step_seconds=step_seconds, session=session)
         except reader.Stuck as stuck:
             write(private / "stopped.json", {"control": True, "cause": "a route did not end after its time limit"})
-            raise RehearsalError(str(stuck)) from None
+            raise reader.StuckRun(str(stuck)) from None
     judged = load(private / JUDGED, {})
     repeated = {line_id for line_id, entry in judged.items() if "cause" in entry}
     ids = {(i, arm): line["id"] for i, r in results.items() for arm, line in r["arms"].items()}
@@ -576,7 +616,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             error.kind = "judge"
             raise
         except reader.Stuck as error:
-            raise RehearsalError(f"judge cleanup incomplete: {error}") from None
+            raise reader.StuckRun(f"judge cleanup incomplete: {error}") from None
         except Exception as error:  # noqa: BLE001 - private cause; public record carries only the failed outcome
             given = None
             cause = f"{type(error).__name__}: {error}"
@@ -619,7 +659,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     if complete:
         sheet = private / "person-sheet.jsonl"
         replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
-                   if line["entry"].get("outcome") == "reply"}
+                   if line["entry"].get("outcome") in ("reply", "judge error")}  # III: drawn from the replies alone
         marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
                   for i, row in enumerate(table) for arm, entry in row["arms"].items()}
         sample_hash = sha256(json.dumps([[i, arm, line["id"], line["reply"]] for i, r in sorted(results.items())
@@ -651,6 +691,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                                            for r in (route, judge))
     record.update({"provider_stops": dict.fromkeys(KINDS_OF_SESSION, 0), "judgings_repeated": 0,
                    **load(private / "audit.json", {})})
+    if (private / "abandoned.json").exists():
+        record["abandoned"] = abandoned_record(private)
     read.validate(record, RUN, PUBLIC)
     text = json.dumps(record, sort_keys=True, indent=1) + "\n"
     if not (out / PUBLIC).exists() or (out / PUBLIC).read_text(encoding="utf-8") != text:

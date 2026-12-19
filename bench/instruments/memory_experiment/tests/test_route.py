@@ -1219,17 +1219,18 @@ def test_outer_timeout_keeps_late_usage_and_log(monkeypatch, error):
 
 @pytest.mark.parametrize("path", ["session", "step"])
 def test_interrupted_reader_cancels_and_waits(monkeypatch, path):
+    import signal
     import threading
 
     done, settled = threading.Event(), threading.Event()
-    real_join = threading.Thread.join
+    real_wait = reader.INTERRUPTS.wait
     joins = []
 
-    def interrupted(thread, timeout=None):
-        joins.append(timeout)
+    def interrupted(event, seconds):  # an interrupt in the main thread's wait: counted, then handled there
+        joins.append(seconds)
         if len(joins) == 1:
-            raise KeyboardInterrupt
-        return real_join(thread, timeout)
+            signal.raise_signal(signal.SIGINT)
+        return real_wait(event, seconds)
 
     class Waiting(reader.SessionRoute):
         def cancel(self):
@@ -1242,7 +1243,7 @@ def test_interrupted_reader_cancels_and_waits(monkeypatch, path):
 
         step = session
 
-    monkeypatch.setattr(threading.Thread, "join", interrupted)
+    monkeypatch.setattr(reader.INTERRUPTS, "wait", interrupted)
     try:
         with pytest.raises(KeyboardInterrupt):
             if path == "session":
@@ -1488,7 +1489,8 @@ DESCENDANT = ("import os, time\nif os.fork() == 0:\n    null = os.open(os.devnul
 @pytest.mark.parametrize(("window", "path"), INTERRUPT_CASES)
 def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone(tmp_path, places, monkeypatch, path,
                                                                                 window):
-    """The interrupt invariant (``reader._Interrupts``), one window at a time. Each SIGINT is raised on the main
+    """No asynchronous interrupt (``reader._Interrupts``), one window at a time: told only after the group is proven
+    gone, else ``Stuck``. Each SIGINT is raised on the main
     thread at a point the test chooses (``signal.raise_signal`` runs the handler before it returns), never from a
     racing thread: ``start`` before the route registered its child; ``wait`` in the one wait, once the stand-in has
     said it is up; ``cleanup`` the same, then a second and a third during the cleanup, where the old code's
@@ -1575,14 +1577,14 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
         function(*args)
         assert ready.wait(10), "the stand-in never said it was up"
 
-    armed_code = reader._Interrupts.armed.__wrapped__.__code__
+    waits = (reader._Interrupts.wait.__code__, claude_route.Child._leader.__code__)
 
-    def at_entry(frame, event, arg):  # the first line of the wait's region on which the handler may raise
+    def at_entry(frame, event, arg):  # the first line of the main thread's polling wait, once the child is up
         def line(frame, event, arg):
-            if event == "line" and reader.INTERRUPTS.raising and children and not sent:
+            if event == "line" and children and not sent:
                 deliver()
             return line
-        return line if frame.f_code is armed_code else None
+        return line if frame.f_code in waits and threading.current_thread() is main else None
 
     hooks, hooks_run = {"start": after_start, "custom": after_start, "ignored": after_start, "wait": in_wait,
                         "entry": started_ready}, set()
@@ -1646,11 +1648,12 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
     if window in ("wait", "cleanup", "stuck"):
         if path == "judge":
             monkeypatch.setattr(claude_route.Child, "wait", once("wait", claude_route.Child.wait))
-            if window == "cleanup":
-                budget = claude_route.cleanup_budget
+            if window == "cleanup":  # the judge's cleanup points: its stop sequence and the budget it reads
+                budget, stop = claude_route.cleanup_budget, claude_route.Child.stop
                 monkeypatch.setattr(claude_route, "cleanup_budget", lambda: in_cleanup() or budget())
+                monkeypatch.setattr(claude_route.Child, "stop", lambda child: in_cleanup() or stop(child))
         else:
-            monkeypatch.setattr(threading.Thread, "join", once("wait", threading.Thread.join))
+            monkeypatch.setattr(reader.INTERRUPTS, "wait", once("wait", reader.INTERRUPTS.wait))
     if window == "descendant" and path == "judge":
         monkeypatch.setattr(claude_route.ClaudeJudge, "flags", lambda self, schema: ["-c", DESCENDANT])
     if window in ("launch", "launched", "readers"):
@@ -1705,7 +1708,7 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
                 pass
         assert sent, "the test did not deliver its interrupt"
         if window == "stuck":  # the worker's Stuck is never dropped for the interrupt
-            assert isinstance(caught, reader.Stuck) and isinstance(caught.__cause__, KeyboardInterrupt), repr(caught)
+            assert isinstance(caught, reader.Stuck), repr(caught)
         else:
             assert isinstance(caught, KeyboardInterrupt), repr(caught)
         assert put_back is installed, "the handler that was there was not put back"
@@ -1791,25 +1794,26 @@ def test_notifications_with_invalid_params_are_silent():
 @pytest.mark.parametrize("path", ["session", "step"])
 @pytest.mark.parametrize("where", ["grace", "cancel"])
 def test_interrupt_during_timeout_cleanup_waits_for_completion(monkeypatch, path, where):
+    import signal
     import threading
 
     released, settled = threading.Event(), threading.Event()
-    real_join = threading.Thread.join
+    real_wait = reader.INTERRUPTS.wait
     joins, cancels = [], []
 
-    def join(thread, timeout=None):
-        joins.append(timeout)
+    def wait(event, seconds):  # the first wait times out; an interrupt in the grace's wait is counted
+        joins.append(seconds)
         if len(joins) == 1:
-            return
+            return False
         if len(joins) == 2 and where == "grace":
-            raise KeyboardInterrupt
-        return real_join(thread, timeout)
+            signal.raise_signal(signal.SIGINT)
+        return real_wait(event, seconds)
 
     class Waiting(reader.SessionRoute):
         def cancel(self):
             cancels.append(True)
             if where == "cancel" and len(cancels) == 1:
-                raise KeyboardInterrupt
+                signal.raise_signal(signal.SIGINT)
             if len(cancels) > 1:
                 released.set()
 
@@ -1820,7 +1824,7 @@ def test_interrupt_during_timeout_cleanup_waits_for_completion(monkeypatch, path
 
         step = session
 
-    monkeypatch.setattr(threading.Thread, "join", join)
+    monkeypatch.setattr(reader.INTERRUPTS, "wait", wait)
     try:
         with pytest.raises(KeyboardInterrupt):
             if path == "session":
@@ -1845,13 +1849,13 @@ def test_interrupt_cleanup_has_one_deadline(monkeypatch):
             if seconds is None:
                 raise AssertionError("unbounded interrupt cleanup")
             now[0] += seconds
-            raise KeyboardInterrupt
+            return False
 
     monkeypatch.setattr(reader.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(reader, "GRACE", 1.0)
     with pytest.raises(reader.Stuck, match="cleanup"):
         reader._cancel_and_wait(SimpleNamespace(cancel=lambda: None), NeverDone())
-    assert now[0] == pytest.approx(1.0) and len(waits) > 1 and max(waits) <= reader.CANCEL_EVERY
+    assert now[0] == pytest.approx(1.0) and len(waits) > 1 and max(waits) <= reader.POLL
 
 
 def synthetic_child(monkeypatch):
@@ -2451,3 +2455,235 @@ def test_expired_outer_cleanup_forces_group_stop(monkeypatch):
     with pytest.raises(reader.Stuck, match="cleanup"):
         reader._cancel_and_wait(route, SimpleNamespace(wait=lambda seconds: False), grace=0.001)
     assert calls[-1] == "kill"
+
+
+
+class _GroupRoute:
+    """A session route whose session owns a real process group, ended when the route is cancelled (fix2, I)."""
+
+    def __init__(self, on_ready=lambda: None, on_cleanup=lambda: None, stuck=False):
+        import threading
+
+        self.ready, self.released, self.finished = (threading.Event() for _ in range(3))
+        self.procs, self.on_ready, self.on_cleanup, self.stuck = [], on_ready, on_cleanup, stuck
+
+    def session(self, *_):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.procs.append(proc)
+        self.ready.set()
+        try:
+            self.on_ready()
+            self.released.wait(10)
+        finally:
+            proc.terminate()
+            proc.wait(5)
+            self.finished.set()
+        if self.stuck:
+            raise reader.Stuck("the stand-in's group could not be ended")
+        return reader.SessionResult("reply", "late")
+
+    def cancel(self):
+        self.released.set()
+
+    @property
+    def cleanup_grace(self):
+        self.on_cleanup()
+        return 5.0
+
+    def group_alive(self):
+        try:
+            os.killpg(self.procs[0].pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+
+def _interrupted_session(route, on_line):
+    """``ask_session`` on the main thread with Python's handler installed and ``on_line(handled)`` traced on each
+    line the main thread runs in the reader, ``handled`` the interrupts its handler has taken so far (the handler's
+    own lines excepted); returns (what reached the caller, group alive)."""
+    import signal
+
+    handled = []
+
+    def tracer(frame, event, arg):
+        if frame.f_code.co_filename != reader.__file__:
+            return None
+        if frame.f_code.co_name == "_handler":
+            handled.append(True)
+            return None
+
+        def line(frame, event, arg):
+            if event == "line":
+                on_line(len(handled))
+            return line
+        return line
+
+    previous, caught = signal.signal(signal.SIGINT, signal.default_int_handler), None
+    try:
+        sys.settrace(tracer)
+        try:
+            reader.ask_session(route, None, {"definitions": []}, seconds=10, grace=1)
+        except BaseException as error:  # noqa: BLE001 - what reached the caller is the finding
+            caught = error
+        finally:
+            sys.settrace(None)
+        alive = route.group_alive()
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, "the handler was not put back"
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        route.released.set()
+        route.finished.wait(10)
+    return caught, alive
+
+
+@pytest.mark.parametrize("later", range(1, 9))
+def test_three_interrupts_across_the_wait_and_the_cleanup_start(later):
+    """Fix2 I (review): one interrupt in the wait, one on the ``later``-th line the main thread runs in the reader
+    once the handler has taken the first (a sweep over the end of the wait and the start of the cleanup), one as
+    the cleanup reads its budget. The caller is told only after the session's group is gone."""
+    import signal
+    import threading
+
+    main, sent, lines = threading.main_thread(), [], []
+
+    def deliver(at):
+        if len(sent) == at:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+    def first():  # from the worker, once the session is up: the main thread is in its wait
+        sent.append(True)
+        signal.pthread_kill(main.ident, signal.SIGINT)
+
+    route = _GroupRoute(on_ready=first, on_cleanup=lambda: deliver(2))
+    caught, alive = _interrupted_session(route, lambda handled: handled and (lines.append(True) or
+                                                                          len(lines) == later and deliver(1)))
+    assert len(sent) == 3, "the test did not deliver its three interrupts"
+    assert isinstance(caught, KeyboardInterrupt), repr(caught)
+    assert not alive and route.finished.is_set(), "the caller was told while the session's group was alive"
+
+
+@pytest.mark.parametrize("ending", ["reply", "stuck"])
+def test_an_interrupt_right_after_the_end_of_a_session(ending):
+    """Fix2 I (review): an interrupt on the first line the main thread runs after the session ended ends the call
+    with ``KeyboardInterrupt`` (the group is gone); a worker's ``Stuck`` is never replaced by it."""
+    import signal
+
+    sent, route = [], _GroupRoute(stuck=ending == "stuck")
+    route.cancel()  # the session ends at once, by itself
+
+    def deliver(handled):
+        if route.finished.is_set() and not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+    caught, alive = _interrupted_session(route, deliver)
+    assert sent, "the test did not deliver its interrupt"
+    assert isinstance(caught, reader.Stuck if ending == "stuck" else KeyboardInterrupt), repr(caught)
+    assert not alive
+
+
+def test_a_kill_that_is_not_permitted_is_stuck(monkeypatch):
+    """Fix2 I (review): a group that never answers "no such process" and whose kill fails with "not permitted" is
+    not proven gone: ``Stuck``, never the ``PermissionError``."""
+    child, _ = synthetic_child(monkeypatch)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.01, 0.01))
+    monkeypatch.setattr(claude_route, "KILL_GRACE", 0.01)
+
+    def killpg(group, sig):
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(claude_route.Stuck):
+        child.wait(time.monotonic() + 1)
+
+
+@pytest.mark.parametrize("ending", ["interrupt", "stuck", "stuck-then-interrupt"])
+def test_the_command_ends_in_one_place(built, tmp_path, monkeypatch, capsys, ending):
+    """Fix2 I: the chain command counts SIGINT with one handler; an interrupt exits 130 with one line, a group not
+    proven gone exits 3 with one line naming no path, and an interrupt right after the handler is put back changes
+    neither; the handler that was there is put back."""
+    import signal
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    def chained(*args, **kwargs):  # the run itself, inside the command's real ``chain``
+        if ending == "interrupt":
+            signal.raise_signal(signal.SIGINT)  # counted: the run goes on to its one end
+            return {"cases": []}
+        raise reader.Stuck(f"the process group of {tmp_path} is not proven gone")
+
+    real_signal = signal.signal
+
+    def restoring(signum, handler):  # an interrupt right after the run's handler is put back
+        got = real_signal(signum, handler)
+        if ending == "stuck-then-interrupt" and handler is signal.default_int_handler:
+            signal.raise_signal(signal.SIGINT)
+        return got
+
+    monkeypatch.setattr(claude_route.Account, "check", lambda program, **kw: SimpleNamespace(
+        claude=program, home=kw["home"], temp=kw["temp"], ended_at=None, version="fake", identity="invented"))
+    monkeypatch.setattr(chain, "_chain", chained)
+    previous = real_signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        monkeypatch.setattr(signal, "signal", restoring)
+        code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                         str(tmp_path / "out"), "--reader", "claude-p", "--judge", "claude-p", "--claude",
+                         str(tmp_path / "fake-only"), "--claude-home", str(tmp_path / "h"), "--claude-temp",
+                         str(tmp_path)])
+        monkeypatch.setattr(signal, "signal", real_signal)
+        put_back = signal.getsignal(signal.SIGINT)
+    finally:
+        real_signal(signal.SIGINT, previous)
+    err = capsys.readouterr().err
+    assert code == (130 if ending == "interrupt" else 3)
+    assert len(err.splitlines()) == 1 and ("interrupted" if ending == "interrupt" else "stuck") in err
+    assert str(tmp_path) not in err and put_back is signal.default_int_handler
+
+
+@pytest.mark.parametrize("ending", ["reply", "stuck"])
+def test_an_interrupt_right_after_the_handler_is_put_back(monkeypatch, ending):
+    """Fix2 I (review): an interrupt right after a direct call puts the caller's handler back never replaces the
+    call's outcome: a worker's ``Stuck`` stays, and after a session that ended by itself it is counted and ends the
+    call with ``KeyboardInterrupt`` (the group is gone), never lost."""
+    import signal
+
+    route, sent, real_signal = _GroupRoute(stuck=ending == "stuck"), [], signal.signal
+    route.cancel()  # the session ends at once, by itself
+
+    def restoring(signum, handler):
+        got = real_signal(signum, handler)
+        if handler is signal.default_int_handler and got == reader.INTERRUPTS._handler and not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+        return got
+
+    monkeypatch.setattr(signal, "signal", restoring)
+    caught, alive = _interrupted_session(route, lambda handled: None)
+    monkeypatch.setattr(signal, "signal", real_signal)
+    assert sent, "the test did not deliver its interrupt"
+    assert isinstance(caught, reader.Stuck if ending == "stuck" else KeyboardInterrupt), repr(caught)
+    assert not alive
+
+
+def test_a_count_left_by_an_interrupted_call_is_never_read(tmp_path, places):
+    """Fix2 I: the count is read only inside a region; a later direct session on the main thread is not cancelled
+    by an interrupt an earlier call already ended with."""
+    import signal
+
+    route = _GroupRoute()
+
+    def deliver(handled):
+        if route.ready.is_set() and not handled:
+            signal.raise_signal(signal.SIGINT)
+
+    caught, _ = _interrupted_session(route, deliver)
+    assert isinstance(caught, KeyboardInterrupt)
+    assert not reader.INTERRUPTS.pending()
+    claude = claude_route.ClaudeReader(login(fake(tmp_path, [{"steps": [{"reply": "row 1"}]}]), places))
+    child, ended, _, _ = claude.run_child([], "stand-in input", 30, lambda *a: None)
+    assert ended and not child.cancelled

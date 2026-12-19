@@ -154,6 +154,10 @@ class Stuck(RuntimeError):
     """A route did not end within its grace time after cancel(): the run stops, and the same command continues."""
 
 
+class StuckRun(Stuck, RehearsalError):
+    """The run stopped because a child's process group was not proven gone; the command exits as "stuck"."""
+
+
 @dataclass
 class Step:
     """What a route returns: one tool call (``name`` and ``arguments``) or the final ``reply``."""
@@ -404,87 +408,108 @@ def read(records, arguments):
 
 
 class _Interrupts:
-    """THE INTERRUPT INVARIANT, in one place: an operator's Ctrl-C during a step (``_bounded``), a session
-    (``ask_session``) or a judging (``ClaudeJudge.mark``) ends in ``KeyboardInterrupt`` reaching the caller, raised only
-    after the child's process group is proven gone (``Child.wait``; ``Stuck``, in its context, when that cannot be
-    shown within the stop sequence's budget, and a worker's own ``Stuck`` is never dropped for it); never in a normal
-    return. While ``held`` (on the main thread, over whatever handler was there, which it puts back exactly) SIGINT is
-    only counted; it raises only inside ``armed``, the one wait of each path, whose ``except`` cancels and waits with
-    the whole budget; the flag is set only inside that region, so no boundary raises into code without cleanup. An interrupt that lands anywhere else (before the child is registered, in that cleanup, after the
-    child ended, or inside a finalizer that would drop it) is raised when ``held`` ends, so a second or third one
-    never shortens the cleanup and none is lost. Off the main thread (the route's worker) both are no-ops."""
+    """No asynchronous interrupt anywhere in a run. One handler, installed on the main thread for the whole ``chain``
+    command (or one direct call of ``ask_session``, ``_bounded``, ``ClaudeJudge.mark``) and put back at its end, ONLY
+    counts SIGINT. Every wait of the main thread polls the count; a counted interrupt is handled there, synchronously
+    and once (cancel, the child's stop sequence, its group proven gone by ``Child.wait``), then ``end`` raises
+    ``KeyboardInterrupt``: the one place an interrupt ends a run. ``Stuck`` goes first when the proof fails."""
 
     def __init__(self):
-        self.depth, self.seen, self.raising, self.previous = 0, 0, False, None
+        self.count, self.depth, self.previous = 0, 0, None
 
-    def _handler(self, signum, frame):  # plain attributes only: the main thread may hold any lock when it runs
-        self.seen += 1
-        if self.raising:
-            raise KeyboardInterrupt
-
-    def _main(self):
-        return threading.current_thread() is threading.main_thread()
+    def _handler(self, signum, frame):  # counts, nothing else: the main thread may be anywhere when it runs
+        self.count += 1
 
     @contextmanager
-    def held(self):
-        if not self._main():
-            yield
-            return
-        outer = self.depth == 0
+    def installed(self):
+        """The counting handler over whatever was there (main thread, outermost only), put back exactly at the end."""
+        main = threading.current_thread() is threading.main_thread()
+        outer = main and self.depth == 0
         if outer:
-            self.seen, self.raising = 0, False
-            self.previous = signal.signal(signal.SIGINT, self._handler)
-        self.depth += 1
+            self.count, self.previous = 0, signal.signal(signal.SIGINT, self._handler)
+        self.depth += main
         try:
-            yield
-        except BaseException as error:
-            self._leave(outer)
-            if outer and self.seen and not isinstance(error, (KeyboardInterrupt, Stuck)):
-                raise KeyboardInterrupt from error
-            raise
-        self._leave(outer)
-        if outer and self.seen:
-            raise KeyboardInterrupt
-
-    def _leave(self, outer):  # Python's handler first: an interrupt after this raises by itself, one before is counted
-        self.depth -= 1
-        if outer:
-            signal.signal(signal.SIGINT, signal.SIG_DFL if self.previous is None else self.previous)
-
-    @contextmanager
-    def armed(self):
-        if not self._main() or not self.depth:
-            yield
-            return
-        before = self.raising
-        try:
-            self.raising = True  # inside the try: the finally that clears it covers every bytecode after it
-            if self.seen:
-                raise KeyboardInterrupt
             yield
         finally:
-            self.raising = before
+            self.depth -= main
+            if outer:  # signal.signal first runs a handler already due: an interrupt before this line is counted
+                try:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL if self.previous is None else self.previous)
+                except KeyboardInterrupt:  # one right after: the call's outcome is set; it is counted, never lost
+                    self.count += 1
+
+    @contextmanager
+    def counted(self):
+        """A call's outcome: ``Stuck`` as it is; else, with an interrupt counted (up to the handler's restoring),
+        ``KeyboardInterrupt`` from ``end``, also after a normal return, when its child is gone; else as it ended."""
+        main = threading.current_thread() is threading.main_thread()
+        with self.installed():
+            try:
+                yield
+            except Stuck:
+                raise
+            except BaseException as error:
+                if self.pending() and not isinstance(error, KeyboardInterrupt):
+                    self.end(error)
+                raise
+        if main and self.count:
+            self.end()
+
+    def pending(self):  # only inside a region: a count left by an earlier call is never read
+        return bool(self.count) and self.depth > 0 and threading.current_thread() is threading.main_thread()
+
+    def end(self, cause=None):
+        """The one place a run ends by an interrupt, reached only after the child's group is proven gone."""
+        raise KeyboardInterrupt from cause
+
+    def wait(self, done, seconds):
+        """A short polling wait for ``done`` on the main thread: True when it is set; False at ``seconds`` or as
+        soon as an interrupt is counted."""
+        left = seconds
+        for _ in range(max(1, math.ceil(seconds / POLL))):  # a count of slices, not a clock loop
+            if done.wait(min(POLL, max(0.0, left))):
+                return True
+            left -= POLL
+            if self.pending():
+                return False
+        return done.is_set()
 
 
 INTERRUPTS = _Interrupts()
-CANCEL_EVERY = 0.05  # interrupt cleanup cancels again this often: a cancel before the route registered its child is lost
+POLL = 0.05  # how often a wait of the main thread looks at the count, and an interrupt's cleanup cancels again
 
 
 def _cancel_and_wait(route, done, grace=None):
-    """An interrupted join can mark a running thread stopped on Python 3.11; trust its completion event."""
+    """An interrupt's cleanup: cancel again every ``POLL`` (a cancel before the route registered its child is lost)
+    until the worker is done, within one budget; interrupts counted meanwhile change nothing."""
     deadline = time.monotonic() + max(GRACE if grace is None else grace, getattr(route, "cleanup_grace", 0.0))
     while time.monotonic() < deadline:
-        try:
-            route.cancel()
-            if done.wait(min(CANCEL_EVERY, max(0.0, deadline - time.monotonic()))):
-                return
-        except KeyboardInterrupt:
-            continue
+        route.cancel()
+        if done.wait(min(POLL, max(0.0, deadline - time.monotonic()))):
+            return
     getattr(route, "force_stop", lambda: None)()
     raise Stuck("the route did not finish interrupt cleanup within its budget")
 
 
-@INTERRUPTS.held()
+def _wait_worker(route, done, box, seconds, grace):
+    """The main thread's wait for a route's worker, polling. A counted interrupt is handled here: the session is
+    cancelled and waited for (its child's group proven gone by its ``Child.wait``), then ``end``; the worker's
+    ``Stuck`` goes first. On time out the route is cancelled and gets ``grace``. True when it timed out."""
+    ended = INTERRUPTS.wait(done, seconds)
+    if not ended and not INTERRUPTS.pending():
+        route.cancel()
+        INTERRUPTS.wait(done, max(grace, getattr(route, "cleanup_grace", 0.0)))
+    if INTERRUPTS.pending():
+        _cancel_and_wait(route, done)
+        if "stuck" in box:
+            raise box["stuck"]
+        INTERRUPTS.end()
+    if "stuck" in box:
+        raise box["stuck"]
+    return not ended
+
+
+@INTERRUPTS.counted()
 def _bounded(route, prompt, tools, exchange, seconds, grace):
     """One step within ``seconds``: (step, outcome, usage). On time out the route is cancelled and the step must end
     within ``grace``, before anything else runs at T; else ``Stuck``."""
@@ -503,20 +528,7 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    try:
-        with INTERRUPTS.armed():
-            worker.join(seconds)
-            timed_out = not done.is_set()
-            if timed_out:
-                route.cancel()
-                worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
-    except KeyboardInterrupt as interrupt:
-        _cancel_and_wait(route, done)
-        if "stuck" in box:  # the worker could not end its child: that, not the interrupt, reaches the caller
-            raise box["stuck"] from interrupt
-        raise
-    if "stuck" in box:
-        raise box["stuck"]
+    timed_out = _wait_worker(route, done, box, seconds, grace)
     if timed_out:
         if not done.is_set():
             getattr(route, "force_stop", lambda: None)()
@@ -569,14 +581,15 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
     return outcome, reply, exchange, counts
 
 
-@INTERRUPTS.held()
+@INTERRUPTS.counted()
 def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, interval=None):
     """One case on one arm through a session route (R1): the same returns as ``ask``, the gate's log taken from its
     tool server. The route ends a session over ``seconds`` itself; one that has not ended ``grace`` later is
     cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
     before the clock starts: it is in no limit and in no reported time."""
-    with INTERRUPTS.armed():  # nothing runs yet: an interrupt in the pause ends the call at once
-        getattr(route, "pause", lambda: None)()
+    getattr(route, "pause", lambda: None)()
+    if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once
+        INTERRUPTS.end()
     if interval is not None:
         interval.append(time.time())
     box, started, done = {}, time.monotonic(), threading.Event()
@@ -597,22 +610,9 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
     grace = GRACE if grace is None else grace
-    try:
-        with INTERRUPTS.armed():
-            worker.join(seconds + grace * 3)
-            timed_out = not done.is_set()
-            if timed_out:
-                route.cancel()
-                worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
-    except KeyboardInterrupt as interrupt:
-        _cancel_and_wait(route, done)
-        if "stuck" in box:  # the worker could not end its child: that, not the interrupt, reaches the caller
-            raise box["stuck"] from interrupt
-        raise
+    timed_out = _wait_worker(route, done, box, seconds + grace * 3, grace)
     if "provider" in box:
         raise box["provider"]
-    if "stuck" in box:
-        raise box["stuck"]
     if timed_out and not done.is_set():
         getattr(route, "force_stop", lambda: None)()
         raise Stuck("a route did not end after its time limit; run the same command again to continue")

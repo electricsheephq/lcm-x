@@ -11,6 +11,7 @@ must have its one entry in the gate's log (R11.2). Nothing is replaced in any te
 login check is read only for the kind of login, the organisation's id and the plan; no address is read."""
 
 import json
+import math
 import os
 import pwd
 import re
@@ -28,7 +29,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .reader import INTERRUPTS, LIMIT, OMITTED, SessionResult, SessionRoute, Stuck, ProviderStop
+from .reader import INTERRUPTS, LIMIT, OMITTED, POLL, SessionResult, SessionRoute, Stuck, ProviderStop
 from .prompt import whole
 
 MODEL = "claude-opus-5-5"
@@ -336,6 +337,8 @@ class Child:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except OSError as error:  # "not permitted" or any other answer: the group is not proven gone
+            raise Stuck("the process group is not proven gone") from error
         self.proc.wait(KILL_GRACE)
 
     def group_gone(self, until):
@@ -347,20 +350,39 @@ class Child:
                 return True
             except PermissionError:  # macOS answers so for a group of zombies: not yet proven, check again
                 pass
+            except OSError as error:
+                raise Stuck("the process group is not proven gone") from error
             time.sleep(0.02)
+        return False
+
+    def _leader(self, deadline):
+        """True when the leader exited by ``deadline``; False at it, or (main thread) on a counted interrupt."""
+        left = max(0.0, deadline - time.monotonic())
+        main = threading.current_thread() is threading.main_thread()
+        for _ in range(max(1, math.ceil(left / POLL)) if main else 1):  # a count of slices, not a clock loop
+            try:
+                self.proc.wait(min(POLL, left) if main else left)
+                return True
+            except subprocess.TimeoutExpired:
+                left = max(0.0, left - POLL)
+                if INTERRUPTS.pending():
+                    return False
         return False
 
     def wait(self, deadline):
         """Wait until ``deadline`` (monotonic); True when the child ended by itself in time. It returns only when
-        the whole process group is proven gone, else ``Stuck``: the leader's end is not the group's."""
-        try:
-            self.proc.wait(max(0.0, deadline - time.monotonic()))
+        the whole process group is proven gone, else ``Stuck``: the leader's end is not the group's. On the main
+        thread it polls; a counted interrupt starts the stop sequence here, and the cleanup below proves the group."""
+        if self._leader(deadline):
             self.timed_out = self.timed_out or (time.monotonic() > deadline and
                                                (self.stop_started is None or self.stop_started > deadline))
             ended = not self.stopping.is_set() and not self.timed_out
             if self.timed_out:
                 self.stop()
-        except subprocess.TimeoutExpired:
+        elif INTERRUPTS.pending():
+            self.stop()
+            ended = False
+        else:
             self.timed_out = self.timed_out or self.stop_started is None or self.stop_started > deadline
             self.stop()
             ended = False
@@ -528,7 +550,8 @@ CAUSES = {
                  "error": {"rate_limit", "overloaded", "authentication_failed", "billing_error", "server_error",
                            "oauth_org_not_allowed", "account_on_hold", "cloud_credential_error"}},
     "session": {"status": {400, 404, 413, 422}, "terminal": {"prompt_too_long"},
-                "error": {"max_output_tokens", "invalid_request", "model_not_found"}},
+                "error": {"max_output_tokens", "invalid_request", "model_not_found"},
+                "stop": set(BAD_STOPS), "subtype": {"error_max_turns"}},  # a refusal or a limit of its own
 }
 PROVIDER_ERRORS = (*sorted(CAUSES["provider"]["error"]), "unknown")  # the words a stop may record
 UNKNOWN_IN_A_ROW = 3
@@ -539,46 +562,58 @@ def retries(child):
                 e.get("subtype") == "api_retry" and type(e.get("attempt")) is int), default=0)
 
 
-def _named(status=None, error=None, terminal=None):
-    """The table's kind for one piece of evidence; ``api_error`` names the provider only when nothing else is named."""
+def _get(value, key):
+    return value.get(key) if isinstance(value, dict) else None
+
+
+def _named(status=None, error=None, terminal=None, stop=None, subtype=None):
+    """The table's kind for one piece of evidence; ``api_error`` names the provider only when nothing else is named.
+    A field of an unexpected type (a status that is not a number, a word that is not a string) names nothing."""
+    status = status if type(status) in (int, float) else None
+    error, terminal, stop, subtype = (v if isinstance(v, str) else None for v in (error, terminal, stop, subtype))
     for kind in ("session", "provider"):
         table = CAUSES[kind]
         if status in table["status"] or error in table["error"] or (terminal in table["terminal"] and
-                                                                     terminal != "api_error"):
+                                                                     terminal != "api_error") or \
+                stop in table.get("stop", ()) or subtype in table.get("subtype", ()):
             return kind
     return None
 
 
 def classify(child):
-    """(kind, details): "provider", "session", "unknown" or None (no error evidence). Sources in this order: the
-    result event, the error word of the last assistant message, the retries (latest first), a rejected rate-limit
-    event. Any result that is not a success is the session's. With no result, the last evidence after the last
-    model output decides: a retry or a rejected rate-limit event (unless it names a session cause) or an assistant
-    message with a provider word is the provider's. Events after the harness began to stop the child (the result
-    its interrupt draws, for one) are not the session's evidence."""
+    """(kind, details): "provider", "session", "unknown" or None (no error evidence). Only evidence AFTER the
+    model's last output counts besides the result: a failure the command line recovered from says nothing. With a
+    result that reports an error (a failed subtype, ``is_error``, any status, ``api_error``, a session cause): one named
+    by the result or that evidence (status, word, terminal reason, a stop reason that is no answer, its own turn
+    limit) is the session's; else a provider cause named, or a retry or a rejected rate-limit event there (the
+    no-response shape: retries without a status), is the provider's; else a failed subtype is the session's and the
+    rest is "unknown". With no result, the last such evidence decides: a retry or a rejected rate-limit event
+    (unless it names a session cause) or an assistant message with a provider word is the provider's. Events after
+    the harness began to stop the child (the result its interrupt draws, for one) are not the session's evidence.
+    A field of an unexpected type is never an exception."""
     stop = getattr(child, "events_at_stop", None)
-    events = child.events if stop is None else child.events[:stop]
+    events = [e for e in (child.events if stop is None else child.events[:stop]) if isinstance(e, dict)]
     result = next((e for e in reversed(events) if e.get("type") == "result"), None)
-    if result is not None and result.get("subtype") != "success":
-        return "session", {}
-    retry = [e for e in events if e.get("type") == "system" and e.get("subtype") == "api_retry"]
-    rejected = [e for e in events if e.get("type") == "rate_limit_event" and
-                (e.get("rate_limit_info") or {}).get("status") == "rejected"]
-    assistant = next((e for e in reversed(events) if e.get("type") == "assistant"), {})
+    output = max((i for i, e in enumerate(events) if e.get("type") == "assistant" and not e.get("error") and
+                  _get(e.get("message"), "content")), default=-1)
+    after = events[output + 1:]
+    retry = [e for e in after if e.get("type") == "system" and e.get("subtype") == "api_retry"]
+    rejected = [e for e in after if e.get("type") == "rate_limit_event" and
+                _get(e.get("rate_limit_info"), "status") == "rejected"]
+    errors = [e for e in after if e.get("type") == "assistant" and e.get("error")]
     if result is not None:
         status, terminal = result.get("api_error_status"), result.get("terminal_reason")
-        if not (result.get("is_error") is True or type(status) in (int, float) or terminal == "api_error"):
+        named = [_named(status, None, terminal, result.get("stop_reason"), result.get("subtype")),
+                 *[_named(e.get("error_status"), e.get("error"), None, _get(e.get("message"), "stop_reason"))
+                   for e in reversed(after) if e in retry or e in errors]]
+        if not (result.get("is_error") is True or status is not None or terminal == "api_error" or
+                result.get("subtype") != "success" or "session" in named):
             return None, {}
-        evidence = [(status, None, terminal), (None, assistant.get("error"), None),
-                    *[(e.get("error_status"), e.get("error"), None) for e in reversed(retry)],
-                    *[(None, "rate_limit", None) for _ in rejected]]
-        kind = next((k for k in (_named(*item) for item in evidence) if k), None) or \
-            ("provider" if terminal == "api_error" else "unknown")
+        kind = "session" if "session" in named else \
+            "provider" if "provider" in named or retry or rejected or terminal == "api_error" else \
+            "session" if result.get("subtype") != "success" else "unknown"
     else:
-        output = max((i for i, e in enumerate(events) if e.get("type") == "assistant" and not e.get("error") and
-                      (e.get("message") or {}).get("content")), default=-1)
-        tail = [e for e in events[output + 1:] if e in retry or e in rejected or
-                (e.get("type") == "assistant" and e.get("error"))]
+        tail = [e for e in after if e in retry or e in rejected or e in errors]
         if not tail:
             return None, {}
         last = tail[-1]
@@ -587,13 +622,15 @@ def classify(child):
         if kind is None:
             return None, {}
     details = {}
-    for e in events:
+    for e in after:  # like the kind: nothing from before the model's last output
         status = e.get("api_error_status", e.get("error_status"))
         if type(status) in (int, float):
             details["status"] = status
-        if e.get("type") in ("assistant", "system") and e.get("error") in PROVIDER_ERRORS:
+        if e.get("type") in ("assistant", "system") and isinstance(e.get("error"), str) and \
+                e["error"] in PROVIDER_ERRORS:
             details["error"] = e["error"]
-        reset = (e.get("usage_limit") or {}).get("resets_at", (e.get("rate_limit_info") or {}).get("resetsAt"))
+        reset = _get(e.get("usage_limit"), "resets_at")
+        reset = _get(e.get("rate_limit_info"), "resetsAt") if reset is None else reset
         if type(reset) in (int, float):
             details["reset"] = reset
     return kind, details
@@ -657,6 +694,8 @@ def end_fault(child, ends=("end_turn",)):
             f"the session stopped with {_field(result.get('stop_reason'))}, not {' or '.join(ends)}"
     if result.get("subtype") != "success" or result.get("is_error"):
         return f"the session ended with {result.get('subtype')}"
+    if classify(child)[0] is not None:  # a session cause, or any error the result reports, with an ordinary end
+        return "the session's result reports an error"
     return None
 
 
@@ -683,10 +722,12 @@ class _Claude:
         if threading.current_thread() is not threading.main_thread():
             raise RehearsalError("a claude-p session runs only on the main thread")
         ended_at = getattr(self.account, "ended_at", None)
-        if ended_at is not None:
-            left = ended_at + self.spacing - time.monotonic()
-            if left > 0:
-                time.sleep(left)
+        left = 0.0 if ended_at is None else ended_at + self.spacing - time.monotonic()
+        for _ in range(max(0, math.ceil(left / POLL))):  # a count of slices; an interrupt ends the pause
+            if INTERRUPTS.pending():
+                break
+            time.sleep(min(POLL, left))
+            left -= POLL
 
     def cancel(self):
         current = self.current
@@ -699,13 +740,13 @@ class _Claude:
     def cleanup_grace(self):
         return cleanup_budget()
 
-    def bound_unknown(self, child, failed):
+    def bound_unknown(self, child, failed, sound=True):
         """A bound on loss, not a classification: an error result that names no cause (``classify``: "unknown") is a
         failed session, but ``UNKNOWN_IN_A_ROW`` such sessions in a row (reader, control and judge alike) stop the run
         as a provider stop whose word is "unknown", so that an undocumented shape of a provider's failure cannot fail
         a whole run one session at a time."""
         kind, details = classify(child)
-        streak = getattr(self.account, "unknown_in_a_row", 0) + 1 if failed and kind == "unknown" else 0
+        streak = getattr(self.account, "unknown_in_a_row", 0) + 1 if failed and sound and kind == "unknown" else 0
         self.account.unknown_in_a_row = streak % UNKNOWN_IN_A_ROW
         if streak >= UNKNOWN_IN_A_ROW:
             raise ProviderStop({**details, "error": "unknown"})
@@ -719,7 +760,6 @@ class _Claude:
                 "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
 
-    @INTERRUPTS.held()
     def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None):
         """One child within the session's deadline (or ``seconds`` from now), input writing included.
         Returns (child, ended by itself, files the command line kept for the folder, the folder's name)."""
@@ -733,7 +773,7 @@ class _Claude:
         try:
             if count_files(folder):
                 raise RouteError("the command line's session folder for a new working folder is not empty")
-            if current["cancelled"].is_set():
+            if current["cancelled"].is_set() or INTERRUPTS.pending():
                 raise RouteError("cancelled before the command line started")
             if marker:
                 private_write(marker, json.dumps({"pid": None}))  # an interrupted launch stays uncertain
@@ -744,8 +784,7 @@ class _Claude:
             child.start(stdin_text, on_event)
             if current["cancelled"].is_set():
                 child.stop()
-            with INTERRUPTS.armed():
-                ended = child.wait(deadline) and not current["cancelled"].is_set()
+            ended = child.wait(deadline) and not current["cancelled"].is_set()
             # The one reading of the clock that decides step 1: the limit covers the session from its start through
             # its preparation, the launch, the child's run and the reading of its end, and nothing after. A stop the
             # harness began before the deadline (a gate stop, a call outside the list) is not a timeout.
@@ -753,6 +792,8 @@ class _Claude:
             child.timed_out = ended_at > deadline and (child.stop_started is None or child.stop_started > deadline)
             ended = ended and not child.timed_out
             cleaned = True
+            if INTERRUPTS.pending():  # the judge's own wait saw it: the group is proven gone, the call ends
+                INTERRUPTS.end()
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
             kept = count_files(folder)
             init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -766,20 +807,12 @@ class _Claude:
                 except OSError:
                     child.artifact_error = True  # step 2; mapping and the timeout decision still run
             return child, ended, kept, Path(cwd).name
-        except BaseException as error:
-            if current.get("child") is not None:
-                cleanup = time.monotonic() + cleanup_budget()
-                while time.monotonic() < cleanup:
-                    try:
-                        current["child"].stop()
-                        current["child"].wait(cleanup)
-                        cleaned = True
-                        break
-                    except KeyboardInterrupt:
-                        continue
-                if not cleaned:
-                    current["child"].kill()
-                    raise Stuck("the process group did not finish interrupt cleanup") from error
+        except BaseException:
+            self.account.unknown_in_a_row = 0  # no error result from a sound stream: the streak ends here
+            if current.get("child") is not None and not cleaned:
+                current["child"].stop()
+                current["child"].wait(time.monotonic() + cleanup_budget())  # the group proven gone, else Stuck
+                cleaned = True
             raise
         finally:
             if marker and cleaned:
@@ -890,9 +923,13 @@ class ClaudeReader(_Claude, SessionRoute):
         usage = mapped_usage(result, state["first"])
         usage["retries"] = retries(child)
         outcome, reply, cause = self.outcome(state, child, result, ended, kept)
-        if outcome == "provider stop":
-            raise provider_failure(child)
-        self.bound_unknown(child, outcome not in ("reply", *GATE_STOPS))
+        try:
+            if outcome == "provider stop":
+                raise provider_failure(child)
+            self.bound_unknown(child, outcome == "route error", not (state["proof"] or stream_fault(child) or kept))
+        except ProviderStop as stop:
+            stop.usage = usage  # III: a session that ran is counted, a stopped one apart
+            raise
         exchange, exchange_ids = [], []
         log = [{"request": i + 1} for i in range(len(state["requests"]))] + state["gate"]
         if cause:  # private: why the session is not an answer
@@ -1053,11 +1090,12 @@ class ClaudeJudge(_Claude, Judge):
                  "switches": SWITCHES, "login": self.account.identity, "spacing": self.spacing}
         return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
-    @INTERRUPTS.held()
+    @INTERRUPTS.counted()
     def mark(self, item, seconds=600.0):
         """Provider stop follows sound-stream proof and precedes timeout/end checks, as for reader/control."""
-        with INTERRUPTS.armed():  # nothing runs yet: an interrupt in the pause ends the call at once
-            self.pause()
+        self.pause()
+        if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once
+            INTERRUPTS.end()
         started = time.monotonic()
         schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
                              "required": ["mark"], "additionalProperties": False})
@@ -1096,6 +1134,7 @@ class ClaudeJudge(_Claude, Judge):
         given = answer.get("mark") if isinstance(answer, dict) else None
         stopped = provider_failure(child)
         if stopped and not (state["proof"] or stream_fault(child) or kept):
+            stopped.usage = usage
             raise stopped
         cause = ("the call was over its time limit" if child.timed_out or child.cancelled else None) or \
             stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \
@@ -1103,7 +1142,12 @@ class ClaudeJudge(_Claude, Judge):
             ("the call was stopped" if not ended else None) or end_fault(child, ends=("tool_use",)) or \
             (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark") or \
             (None if given in item["marks"] else "the judge gave a mark outside the list")  # R11.5
-        self.bound_unknown(child, bool(cause))
+        try:
+            self.bound_unknown(child, bool(cause) and not (child.timed_out or child.cancelled),
+                               not (state["proof"] or stream_fault(child) or kept))
+        except ProviderStop as stop:
+            stop.usage = usage
+            raise
         if cause:
             raise RouteError(cause, usage)
         return given
