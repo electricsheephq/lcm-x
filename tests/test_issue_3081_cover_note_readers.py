@@ -1,11 +1,12 @@
-"""Reader rules for test-inserted cover notes, using only synthetic stores."""
+"""Reader rules for inserted and product-written cover notes on synthetic stores."""
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -25,8 +26,8 @@ STAMP = datetime(2026, 11, 6, 12, tzinfo=timezone.utc).timestamp()
 NOTE = f"{COVER_NOTE_PREFIX} Stored messages for this interval."
 
 
-@pytest.fixture
-def insert_node():
+@pytest.fixture(params=["inserted", "product"])
+def insert_node(request):
     def insert(instance, *, note=False, count=1, stamp=STAMP, text="Real summary.", tokens=100):
         with instance._store.connection as conn:
             ids = [
@@ -37,12 +38,37 @@ def insert_node():
                 ).lastrowid
                 for _ in range(count)
             ]
+        if note and request.param == "product":
+            # Use an unstored synthetic view boundary after the fixture's rows.
+            # Earlier fixture leaves remain covered, and later inserts stay available.
+            view = [{"role": "user", "content": f"synthetic reader fixture boundary {ids[-1]}"}]
+            clock = Mock(wraps=time)
+            clock.time.return_value = stamp
+            previous = {node.node_id for node in instance._dag.get_session_nodes(instance.current_session_id)}
+            with patch.multiple(instance._config, cover_notes_enabled=True, leaf_chunk_tokens=1,
+                                fresh_tail_count=8, fresh_tail_max_tokens=0, temporal_rollups_enabled=False):
+                with patch("hermes_lcm.compaction.time", clock), patch.object(
+                    instance, "_get_store_id_map_for_messages",
+                    side_effect=lambda rows, *args, **kwargs: {id(row): ids[-1] + 1 for row in rows},
+                ):
+                    instance._ingest_cursor = len(view)
+                    instance.compress(view, current_tokens=100_000, force=True)
+                    instance.note_turn_complete()
+            fresh = [node for node in instance._dag.get_session_nodes(instance.current_session_id) if node.node_id not in previous]
+            assert len(fresh) == 1
+            assert fresh[0].source_ids == ids
+            return fresh[0]
         node = SummaryNode(
             session_id=instance.current_session_id, depth=0, source_type="messages",
             summary=NOTE if note else text, source_ids=ids, token_count=tokens,
             source_token_count=100 * count, created_at=stamp, earliest_at=stamp, latest_at=stamp,
         )
         provenance = dict(escalation_level=0, model=COVER_NOTE_MODEL) if note else {}
+        if request.param == "product":
+            frontier = instance._store_complete_frontier()
+            provenance["before_commit"] = lambda conn, node_id: instance._lifecycle.stage_compaction_publication(
+                conn, instance._conversation_id, instance.current_session_id, node_id, frontier, ids,
+            )
         return instance._dag.get_node(instance._dag.add_node(node, **provenance))
 
     return insert
@@ -153,15 +179,15 @@ def test_note_renders_verifies_and_covers_its_sources(engine, insert_node):
     note = insert_node(instance, note=True)
     after = insert_node(instance, text="Last summary.", stamp=STAMP + 1)
     assembled = instance._assemble_context(None, [], persist=False)
-    rendered = next(row["content"] for row in assembled if NOTE in row["content"])
-    assert rendered.count(NOTE) == 1
-    assert rendered.index(before.summary) < rendered.index(NOTE) < rendered.index(after.summary)
+    rendered = next(row["content"] for row in assembled if note.summary in row["content"])
+    assert rendered.count(note.summary) == 1
+    assert rendered.index(before.summary) < rendered.index(note.summary) < rendered.index(after.summary)
     def verify(text):
         return verify_summary_prefix(text, instance._dag.get_node, lambda _: True)
 
     _, ids = verify(rendered)
     assert ids == [before.node_id, note.node_id, after.node_id]
-    assert verify(rendered.replace(NOTE, NOTE[:-1] + "!")) == (None, [])
+    assert verify(rendered.replace(note.summary, note.summary[:-1] + "!")) == (None, [])
     assert instance._store_complete_node_covered(note.source_ids) == set(note.source_ids)
     described = json.loads(tools.lcm_describe({"node_id": note.node_id}, engine=instance))
     assert described["model"] == COVER_NOTE_MODEL
@@ -170,7 +196,7 @@ def test_note_renders_verifies_and_covers_its_sources(engine, insert_node):
     sections, _ = recent._recent_leaf_sections(
         instance, parse_recent_period(f"date:{DAY}"), instance.current_session_id, 10,
     )
-    assert [section["content"] for section in sections if section["node_id"] == note.node_id] == [NOTE]
+    assert [section["content"] for section in sections if section["node_id"] == note.node_id] == [note.summary]
 
 
 def test_slash_status_counts_notes(engine, insert_node):
@@ -193,10 +219,10 @@ def test_status_ratio_excludes_note_tokens(engine, insert_node):
     instance, _ = engine
     insert_node(instance, count=4)
     before = json.loads(tools.lcm_status({}, engine=instance))["dag"]["compression_ratio"]
-    insert_node(instance, note=True, count=2000)
+    note = insert_node(instance, note=True, count=2000)
     stats = json.loads(tools.lcm_status({}, engine=instance))["dag"]
     assert stats["compression_ratio"] == before == "4.0:1"
-    assert stats["total_tokens"] == 200
+    assert stats["total_tokens"] == 100 + note.token_count
 
 
 def test_slash_doctor_observes_notes(engine, insert_node):
@@ -314,3 +340,47 @@ def test_stuck_window_batches_only_a_verified_note(engine, insert_node, monkeypa
         conn.set_trace_callback(None)
     selects = [sql.rsplit("IN (", 1)[-1] for sql in trace if "FROM messages WHERE store_id IN (" in sql]
     assert [sql.count(",") + 1 for sql in selects] == batches
+
+
+def test_day_candidate_limit_counts_the_note(engine, insert_node):
+    instance, _ = engine
+    insert_node(instance, note=True, stamp=STAMP)
+    for offset in range(1, 4):
+        insert_node(instance, stamp=STAMP + offset)
+    conn = instance._dag.connection
+    session = instance.current_session_id
+    start, end = (stamp.timestamp() for stamp in UTC_CALENDAR.bounds("day", DAY))
+    with pytest.raises(OverflowError, match="bounded work limit"):
+        day_sources.first_level_day_sources(conn, session, start, end, cap=3)
+    assert day_sources.day_sources(conn, (session,), start, end, cap=3).uncertain
+
+
+def test_incremental_merges_read_past_a_full_window_of_notes(make_engine, insert_node, monkeypatch):
+    instance = make_engine(condensation_fanin=4, incremental_max_depth=1)
+    for i in range(100):
+        insert_node(instance, note=True, stamp=STAMP + i)
+    leaf_ids = [insert_node(instance, stamp=STAMP + 100 + i, text=f"leaf {i} " * 1200).node_id
+                for i in range(8)]
+    model = Mock(return_value=("Condensed leaves.", 1))
+    monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", model)
+    assert instance._maybe_condense() == 1
+    parent, = [node for node in instance._summary_frontier_nodes() if node.depth == 1]
+    assert parent.source_ids == leaf_ids[:4]
+    assert COVER_NOTE_PREFIX not in model.call_args.kwargs["text"]
+
+
+def test_merge_across_note_preserves_children_and_span(make_engine, insert_node, monkeypatch):
+    instance = make_engine(condensation_fanin=2, incremental_max_depth=1)
+    left = insert_node(instance, stamp=STAMP - 30, text="Before the note. " * 100)
+    note = insert_node(instance, note=True)
+    right = insert_node(instance, stamp=STAMP + 30, text="After the note. " * 100)
+    model = Mock(return_value=("Condensed leaves.", 1))
+    monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", model)
+    assert instance._maybe_condense() == 1
+    nodes = instance._summary_frontier_nodes()
+    parent, = [node for node in nodes if node.depth == 1]
+    assert parent.source_ids == [left.node_id, right.node_id]
+    assert (parent.earliest_at, parent.latest_at) == (left.earliest_at, right.latest_at)
+    assembled = instance._assemble_context(None, [], persist=False)
+    prompt = "\n".join(row["content"] for row in assembled)
+    assert prompt.index(parent.summary) < prompt.index(note.summary)

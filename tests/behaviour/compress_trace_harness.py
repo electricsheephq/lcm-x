@@ -184,6 +184,8 @@ SCENARIOS = (
     Scenario("forced-overflow", current_tokens=250000,
              overrides=(("max_assembly_tokens", 2000),)),
     Scenario("hidden-owned-backlog", shape="hidden"),
+    Scenario("cover-note-hidden-backlog", shape="hidden", turns=16,
+             overrides=(("cover_notes_enabled", True),)),
     Scenario("route-unavailable", mode="open-circuit"),
     Scenario("route-unavailable-full-tail", mode="open-circuit", turns=1),
     Scenario("route-unavailable-adopt-commit", mode="open-after-first", retry=True),

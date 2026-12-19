@@ -508,6 +508,7 @@ without changing its behavior until removal.
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `bool` | `true` | — | — |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | `bool` | `false` | — | — |
 | `LCM_LOCAL_DAYS` | `bool` | `false` | — | — |
+| `LCM_COVER_NOTES_ENABLED` | `bool` | `false` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 If Ollama listens only on IPv6, override the default `http://127.0.0.1:11434` with `LCM_OLLAMA_BASE_URL=http://[::1]:11434` or use `http://localhost:11434` as its value.

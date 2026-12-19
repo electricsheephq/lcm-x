@@ -1277,6 +1277,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_paged_read_enabled", "LCM_ROLLUP_PAGED_READ_ENABLED", bool),
     _EnvFieldSpec("rollup_from_first_level", "LCM_ROLLUP_FROM_FIRST_LEVEL", bool),
     _EnvFieldSpec("local_days", "LCM_LOCAL_DAYS", bool),
+    _EnvFieldSpec("cover_notes_enabled", "LCM_COVER_NOTES_ENABLED", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1816,6 +1817,7 @@ class LCMConfig:
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
     rollup_from_first_level: bool = False
     local_days: bool = False
+    cover_notes_enabled: bool = False
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:

@@ -6692,7 +6692,10 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     total_dag_tokens = sum(d["tokens"] for d in depths.values())
     total_source_tokens = sum(d["source_tokens"] for d in depths.values())
     total_dag_nodes = sum(d["count"] for d in depths.values())
-    cover_notes = engine._dag.cover_note_stats(session_id)
+    try:
+        cover_notes = engine._dag.cover_note_stats(session_id)
+    except sqlite3.Error:
+        cover_notes = {"nodes": 0, "messages": 0, "tokens": 0, "source_tokens": 0}
     summary_tokens = total_dag_tokens - cover_notes["tokens"]
     summary_source_tokens = total_source_tokens - cover_notes["source_tokens"]
     compression_ratio = round(summary_source_tokens / summary_tokens, 1) if summary_tokens > 0 else 0
