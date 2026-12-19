@@ -3010,11 +3010,20 @@ class CompactionMixin:
             if no_write is not None:
                 ingest_payload_writes.reset(no_write)
 
-    @staticmethod
-    def _assembled_keeps_newest_user(assembled, newest_user) -> bool:
+    def _assembled_keeps_newest_user(self, assembled, newest_user) -> bool:
         content = newest_user.get("content")
+        objective = (
+            f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\n{content}" if isinstance(content, str) and content else None
+        )
         for row in reversed(assembled):
-            if row.get("role") != "user" or (row.get("display_metadata") or {}).get("model_only"):
+            if row.get("role") != "user":
+                continue
+            # A verbatim preserved objective already carries the user's turn.
+            if objective is not None:
+                preserved = self._preserved_objective_context_content(row).lstrip()
+                if preserved == objective or preserved.startswith(objective + "\n\n---\n\n"):
+                    return True
+            if (row.get("display_metadata") or {}).get("model_only"):
                 continue
             rendered = row.get("content")
             if rendered == content:
