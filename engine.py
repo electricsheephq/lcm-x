@@ -238,7 +238,7 @@ from .store import MessageStore, _normalize_conversation_id_value, _normalize_ob
 from .store_owner import StoreGuard, StoreOwnerRefused, opener_profile
 from .summary_prefix import (
     _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, legacy_coverage_key, legacy_summary_digest,
-    read_legacy_coverage_entry, verify_summary_prefix,
+    is_cover_note, read_legacy_coverage_entry, verify_summary_prefix,
 )
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
@@ -8252,7 +8252,9 @@ class LCMEngine(
         against its DAG node; None when the content does not start with one."""
         return self._verified_lcm_summary_prefix(content)[0]
 
-    def _verified_lcm_summary_prefix(self, content: str, trial_lines=None) -> tuple[Optional[int], list[int]]:
+    def _verified_lcm_summary_prefix(
+        self, content: str, trial_lines=None, *, loaded_nodes: dict | None = None,
+    ) -> tuple[Optional[int], list[int]]:
         """(end offset, node ids) of the verified leading LCM summary parts, else (None, [])."""
         if not content.startswith("[") or "[Expand for details:" not in content:
             return None, []
@@ -8260,8 +8262,15 @@ class LCMEngine(
         session_id = getattr(self, "_session_id", "")
         if dag is None or not session_id:
             return None, []
+        get_node = self._summary_prefix_getter(content, trial_lines)
+        lookup_node = get_node
+        if loaded_nodes is not None:
+            def lookup_node(node_id):
+                node = get_node(node_id)
+                loaded_nodes[node_id] = node
+                return node
         return self._verify_summary_prefix(
-            content, self._summary_prefix_getter(content, trial_lines), lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
+            content, lookup_node, lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
         )
 
     def _summary_prefix_getter(self, content, trial_lines=None):
@@ -12238,6 +12247,7 @@ class LCMEngine(
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
+            uncondensed = [node for node in uncondensed if not is_cover_note(node.summary)]
             if len(uncondensed) < fanin:
                 continue
 
@@ -12472,6 +12482,8 @@ class LCMEngine(
         return _summary_part_text(node)
 
     def _legacy_summary_coverage(self, node, *, persist, trial_lines):
+        if is_cover_note(node.summary):
+            return None
         if (not node.source_ids or (node.summary.startswith("Covers: ")
                                    and strip_leading_coverage_lines(node.summary) != node.summary)):
             return None
@@ -12536,6 +12548,7 @@ class LCMEngine(
 
     def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
+        frontier = [node for node in frontier if not is_cover_note(node.summary)]
         by_depth: dict[int, list[SummaryNode]] = {}
         for node in frontier:
             by_depth.setdefault(node.depth, []).append(node)

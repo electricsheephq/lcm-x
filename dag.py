@@ -64,7 +64,7 @@ from .store import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _run_sqlite_write_with_snapshot_retry
-from .summary_prefix import legacy_coverage_key, summary_coverage_end
+from .summary_prefix import COVER_NOTE_PREFIX, legacy_coverage_key, summary_coverage_end
 
 
 logger = logging.getLogger(__name__)
@@ -713,6 +713,19 @@ class SummaryDAG:
         }
         counts["unrecorded"] = sum(int(count) for level, count in rows if level is None)
         return counts
+
+    def cover_note_stats(self, session_id: str) -> dict[str, int]:
+        """Count cover notes and their sources without reading provenance."""
+        with self._db_lock:
+            row = self._conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(json_array_length(source_ids)), 0),
+                          COALESCE(SUM(source_token_count), 0), COALESCE(SUM(token_count), 0)
+                   FROM summary_nodes
+                   WHERE session_id = ? AND depth = 0 AND source_type = 'messages'
+                         AND substr(summary, 1, ?) = ?""",
+                (session_id, len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX),
+            ).fetchone()
+        return dict(zip(("nodes", "messages", "source_tokens", "tokens"), row))
 
     def get_session_depth_samples(
         self,

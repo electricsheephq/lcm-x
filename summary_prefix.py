@@ -8,10 +8,17 @@ import sqlite3
 from .db_bootstrap import LEGACY_COVERAGE_LINE_PREFIX, conversation_owns_stored_id, rotation_predecessor_session_ids
 
 
+COVER_NOTE_PREFIX = "[LCM cover note, not a summary]"
+COVER_NOTE_MODEL = "cover-note"
+
 _SUMMARY_DEPTH_LABELS = {0: "Recent", 1: "Session Arc", 2: "Durable"}
 _LCM_SUMMARY_PART_HEADER_RE = re.compile(
     r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d(\d+), node (\d+)\)\]\n"
 )
+
+
+def is_cover_note(summary) -> bool:
+    return isinstance(summary, str) and summary.startswith(COVER_NOTE_PREFIX)
 
 
 def legacy_coverage_key(node_id):

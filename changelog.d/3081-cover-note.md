@@ -1,0 +1,1 @@
+- Internal: Groundwork for cover notes (#3081), with no change in behaviour.

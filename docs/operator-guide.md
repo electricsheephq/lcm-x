@@ -1855,6 +1855,8 @@ The `embedding_provider_health` check warns when the configured provider cannot 
 
 The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass, including `hidden_rows_left`. `/lcm doctor` shows the streak and estimate as an observation at the same point. Compaction works through these stored messages first, so the chat gets shorter only once the walk reaches messages the host still shows. Use `/new` to start a fresh chat while keeping this one searchable with `lcm_recall` or `lcm_grep` with `session_scope=all`.
 
+When a session has cover notes, `lcm_status` reports their node and message counts in `dag.cover_notes`. `/lcm status` and `/lcm doctor` show the same counts as `cover_notes`. The message count covers stored source rows without a summary. Cover notes are excluded from the compression ratio and summary-quality diagnostics.
+
 The `two_window_replay_copies` check counts unstamped repeats and exact stamped copies in sessions shared by multiple windows. The JSON detail includes `unstamped`, `stamped_exact`, total row and session counts, and samples of session and store IDs. A genuine new message with the same replay identity and no stamp or host UID can count as well. See the v0.30.5 known issue in [Exactly-once ingest](exactly-once-ingest.md#38-lineage-a8).
 The check scans at most 20,000 in-scope rows, the most recently written sessions first, and reports a partial count past that limit.
 
