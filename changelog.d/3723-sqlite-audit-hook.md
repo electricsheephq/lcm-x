@@ -1,0 +1,1 @@
+- Fix: Scope the SQLite audit hook to LCM-X's own store files. It keeps its registry off the `sqlite3` module and has nothing to check while no LCM-X store holds locks (#3723).
