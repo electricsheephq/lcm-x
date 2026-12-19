@@ -14481,7 +14481,7 @@ class LCMEngine(
             return assembly_cap
 
         message_tokens = count_messages_tokens(messages)
-        overhead_tokens = max(0, observed_tokens - message_tokens)
+        overhead_tokens = min(max(0, observed_tokens - message_tokens), assembly_cap // 2)
         return max(1, assembly_cap - overhead_tokens)
 
     def _effective_assembly_token_cap(self) -> Optional[int]:
