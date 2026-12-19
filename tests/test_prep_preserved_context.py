@@ -109,8 +109,8 @@ def _compress(engine, view, omitted, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "omitted, base_frontier, expected_promoted",
-    [((), 41, 10), ((6, 7), 46, 1), ((8, 9), 45, 1), ((8,), 45, 10)],
+    "omitted, expected_promoted",
+    [((), 10), ((6, 7), 1), ((8, 9), 1), ((8,), 10)],
     ids=["full", "shifted", "hidden", "hidden-exact-match"],
 )
 def test_prepares_interior_markers_and_revalidates_host_view(
@@ -119,7 +119,6 @@ def test_prepares_interior_markers_and_revalidates_host_view(
     _isolated,
     monkeypatch,
     omitted,
-    base_frontier,
     expected_promoted,
 ):
     control, control_view = seed(INTERIOR, prep=False, crossing=not omitted)
@@ -140,9 +139,14 @@ def test_prepares_interior_markers_and_revalidates_host_view(
     promoted, frontier, sources, excluded = _compress(
         engine, view, omitted, monkeypatch
     )
-    # Unmodified bfd9e1b5 promoted one leaf in each view.
-    assert promoted >= 1 and frontier >= base_frontier
+    # The omitted views stop at ordinary low water before the foreground depth target.
+    if omitted:
+        assert (
+            engine._last_threshold_full_sweep["stop_reason"]
+            == "prepared_leaves_promoted"
+        )
     assert (len(chain), promoted) == (10, expected_promoted)
+    assert sources == control_sources[: len(sources)]
     assert sources[:promoted] == [
         list(leaf.covered_store_ids) for leaf in chain[:promoted]
     ]
@@ -160,8 +164,10 @@ def test_prepares_interior_markers_and_revalidates_host_view(
         assert any(8 in chunk for chunk in sources) == (8 in omitted)
     else:
         assert not any(_isolated.status()["rejected"].values())
+        assert provider.on("MainThread") == foreground_calls
+        assert excluded == control_excluded
+        assert frontier == chain[promoted - 1].covered_store_ids[-1]
         if not omitted:
-            assert provider.on("MainThread") == foreground_calls
             assert (frontier, sources, excluded) == (
                 control_frontier,
                 control_sources,
@@ -190,8 +196,20 @@ def test_stops_before_preserved_leaf_head(
         )
         assert [leaf.covered_store_ids for leaf in chain] == expected
         assert promoted == len(expected)
-        assert frontier >= control_frontier
-        assert sources == control_sources and excluded == control_excluded
+        assert sources[:promoted] == [list(ids) for ids in expected]
+        if expected:
+            # After the prepared prefix, foreground work ends at ordinary low water.
+            assert (
+                engine._last_threshold_full_sweep["stop_reason"]
+                == "prepared_leaves_promoted"
+            )
+            assert sources == control_sources[: len(sources)]
+            assert frontier >= marker
+            assert any(marker in chunk for chunk in sources) == hidden
+        else:
+            assert frontier == control_frontier
+            assert sources == control_sources
+        assert excluded == control_excluded
         assert (marker in excluded) == (not hidden)
     assert not any(_isolated.status()["rejected"].values())
 
@@ -220,11 +238,19 @@ def test_plain_backlog_matches_foreground(seed, provider, _isolated, monkeypatch
     )
     engine, view = seed({})
     chain = _prepare(engine, view)
+    calls_before = provider.on("MainThread")
     promoted, frontier, sources, excluded = _compress(engine, view, (), monkeypatch)
     assert len(chain) == promoted == provider.on("lcm-leaf-prep") == 10
-    assert (frontier, sources, excluded) == (
-        control_frontier,
-        control_sources,
-        control_excluded,
+    # The prepared prefix reaches ordinary low water before the foreground depth target.
+    assert (
+        engine._last_threshold_full_sweep["stop_reason"] == "prepared_leaves_promoted"
     )
+    assert provider.on("MainThread") == calls_before
+    assert (
+        sources
+        == control_sources[:promoted]
+        == [list(leaf.covered_store_ids) for leaf in chain]
+    )
+    assert frontier == sources[-1][-1] < control_frontier
+    assert excluded == control_excluded
     assert not any(_isolated.status()["rejected"].values())
