@@ -11,7 +11,7 @@ from typing import Any
 from .config import companion_enable_command
 from .command_status import cover_note_observation
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
-from .diagnostics import fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
+from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
 from .store import _MESSAGE_SELECT_COLUMNS
 
@@ -168,6 +168,7 @@ class DoctorFacts:
     probe_errors: dict[str, bool]
     after_pass_prompt: tuple[int, int | str] | None = None
     cover_notes: str = ""
+    cover_note_opportunity: str = ""
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -518,6 +519,8 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         stub_first_exit=stub_first_exit,
         after_pass_prompt=after_pass_prompt,
         cover_notes=cover_note_observation(engine) if isinstance(total_nodes, int) and total_nodes else "",
+        cover_note_opportunity=cover_note_opportunity(engine, hidden_only.get("hidden_only_last_pass") or {})
+        if hidden_only.get("hidden_only_streak", 0) >= 3 else "",
         inactive_process=inactive_process,
         inactive_action=inactive_action,
         embedding_check=embedding_check,
@@ -782,6 +785,8 @@ def render_doctor(facts: DoctorFacts) -> str:
     if (hidden_streak := facts.hidden_only.get("hidden_only_streak", 0)) >= 3:
         remaining = hidden_rows_left_observation(facts.hidden_only.get("hidden_only_last_pass") or {})
         observations.append(f"hidden_only_streak: {hidden_streak}; {remaining}")
+        if facts.cover_note_opportunity:
+            observations.append(facts.cover_note_opportunity)
     if facts.cover_notes:
         observations.append(facts.cover_notes)
     if facts.other_window_compaction:
