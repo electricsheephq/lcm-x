@@ -1952,6 +1952,68 @@ def test_a_late_stop_does_not_hide_the_deadline(monkeypatch):
     assert child.timed_out, "a late gate stop hid a timeout"
 
 
+@pytest.mark.parametrize("path", ["reader", "judge"])
+@pytest.mark.parametrize("phase", ["prelude", "drain", "result"])
+def test_one_deadline_covers_preparation_and_reading(built, tmp_path, places, monkeypatch, path, phase):
+    rule = {"steps": [{"reply": "right"}]}
+    account = login(fake(tmp_path, [rule], [rule]), places)
+    route = (claude_route.ClaudeReader if path == "reader" else claude_route.ClaudeJudge)(account)
+    now = [100.0]
+    monkeypatch.setattr(claude_route, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    target, name = {"prelude": (route, "flags"), "drain": (claude_route.Child, "wait"),
+                    "result": (claude_route, "mapped_usage")}[phase]
+    original = getattr(target, name)
+
+    def delayed(*args, **kwargs):
+        value = original(*args, **kwargs)
+        now[0] += 6.0  # one session's five seconds have elapsed, without a wall-clock race
+        return value
+
+    monkeypatch.setattr(target, name, delayed)
+    if path == "reader":
+        spec_path, _, moment = server_spec(tmp_path, built.folder, "A")
+        spec = json.loads(spec_path.read_text())
+        spec["private"] = str(tmp_path)
+        got = route.session(shown_for(moment, "A", spec["definitions"]), spec["definitions"], spec, 5.0)
+        assert got.outcome == "timeout" and got.reply is None, got
+        assert got.cause == "the session was over its time limit"
+    else:
+        with pytest.raises(claude_route.RouteError, match="over its time limit"):
+            route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": ["right"]},
+                       seconds=5.0)
+
+
+@pytest.mark.parametrize("path", ["reader", "judge"])
+def test_interrupt_before_stream_readers_is_preserved(built, tmp_path, places, monkeypatch, path):
+    account = login(fake(tmp_path), places)
+    route = (claude_route.ClaudeReader if path == "reader" else claude_route.ClaudeJudge)(account)
+    proc = SimpleNamespace(pid=987654, returncode=None)
+    children = []
+
+    def wait(timeout=None):
+        proc.returncode = 0
+        return 0
+
+    def interrupted(child, *args):
+        children.append(child)
+        raise KeyboardInterrupt("before stream readers")
+
+    proc.wait = wait
+    monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(claude_route.Child, "start", interrupted)
+    monkeypatch.setattr(claude_route.Child, "_stop_group", lambda child: None)
+    with pytest.raises(KeyboardInterrupt, match="before stream readers"):
+        if path == "reader":
+            spec_path, _, moment = server_spec(tmp_path, built.folder, "A")
+            spec = json.loads(spec_path.read_text())
+            spec["private"] = str(tmp_path)
+            route.session(shown_for(moment, "A", spec["definitions"]), spec["definitions"], spec, 5.0)
+        else:
+            route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": ["right"]})
+    assert proc.returncode == 0 and children[0].stopped.is_set()
+    assert route.current is None
+
+
 def test_incomplete_judge_cleanup_stops_the_chain(built, tmp_path, places):
     class Unsettled(claude_route.ClaudeJudge):
         def mark(self, *args):
