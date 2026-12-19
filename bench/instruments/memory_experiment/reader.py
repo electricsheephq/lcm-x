@@ -510,35 +510,37 @@ def _cancel_and_wait(route, done, grace=None):
     raise Stuck("the route did not finish interrupt cleanup within its budget")
 
 
-def _wait_worker(route, done, box, seconds, grace):
+def _wait_worker(route, done, held, seconds, grace):
     """The main thread's wait for a route's worker, polling. A counted interrupt is handled here: the session is
     cancelled and waited for (its child's group proven gone by its ``Child.wait``), then ``end``; the worker's
-    ``Stuck`` goes first. On time out the route is cancelled and gets ``grace``. True when it timed out."""
+    ``Stuck`` goes first. On time out the route is cancelled and gets ``grace``. Returns (timed out, the worker's
+    outcome, None while not done): published in one assignment and read here once, nothing falls between two looks."""
     ended = INTERRUPTS.wait(done, seconds)
     if not ended and not INTERRUPTS.pending():
         route.cancel()
         INTERRUPTS.wait(done, max(grace, getattr(route, "cleanup_grace", 0.0)))
     if INTERRUPTS.pending():
         _cancel_and_wait(route, done)
-    finished = done.is_set()  # read first: a worker's ``Stuck`` is in ``box`` before it is done, so it goes first
-    if "stuck" in box:
+    box = held.get("out")  # the one read of the worker's outcome
+    if box is not None and "stuck" in box:
         raise box["stuck"]
-    if finished:  # what ran, a provider's stop too, for an interrupt handled from here to the call's end
+    if box is not None:  # what ran, a provider's stop too, for an interrupt handled from here to the call's end
         got = box.get("result", box.get("step", box.get("provider")))
         INTERRUPTS.ran = {"usage": getattr(got, "usage", box.get("error")) or {}, "outcome": getattr(
             got, "outcome", "provider stop" if "provider" in box else "interrupted")}
         if INTERRUPTS.pending():  # a worker not done is the caller's: stuck, never an interrupt's end
             INTERRUPTS.end(**INTERRUPTS.ran)
-    return not ended
+    return not ended, box
 
 
 @INTERRUPTS.counted()
 def _bounded(route, prompt, tools, exchange, seconds, grace):
     """One step within ``seconds``: (step, outcome, usage). On time out the route is cancelled and the step must end
     within ``grace``, before anything else runs at T; else ``Stuck``."""
-    box, done, started = {}, threading.Event(), time.monotonic()
+    held, done, started = {}, threading.Event(), time.monotonic()
 
     def run():
+        box = {}
         try:
             box["step"] = route.step(prompt, tools, exchange)
         except Stuck as error:
@@ -547,13 +549,14 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
             box["late"] = time.monotonic() - started > seconds  # the clock decides first: a late failure is a timeout
         finally:
+            held["out"] = box  # the whole outcome, and that it is done, in one assignment
             done.set()
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    timed_out = _wait_worker(route, done, box, seconds, grace)
+    timed_out, box = _wait_worker(route, done, held, seconds, grace)
     if timed_out:
-        if not done.is_set():
+        if box is None:  # not done
             getattr(route, "force_stop", lambda: None)()
             raise Stuck("a route did not end after its time limit; run the same command again to continue")
         late = box.get("step").usage if isinstance(box.get("step"), Step) else box.get("error")
@@ -615,9 +618,10 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
         INTERRUPTS.end(usage={})
     if interval is not None:
         interval.append(time.time())
-    box, started, done = {}, time.monotonic(), threading.Event()
+    held, started, done = {}, time.monotonic(), threading.Event()
 
     def run():
+        box = {}
         try:
             box["result"] = route.session(prompt, spec["definitions"], spec, seconds)
         except ProviderStop as error:
@@ -628,17 +632,18 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
             box["late"] = time.monotonic() - started > seconds  # the clock decides first: a late failure is a timeout
         finally:
+            held["out"] = box  # the whole outcome, and that it is done, in one assignment
             done.set()
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
     grace = GRACE if grace is None else grace
-    timed_out = _wait_worker(route, done, box, seconds + grace * 3, grace)
-    if "provider" in box:
-        raise box["provider"]
-    if timed_out and not done.is_set():
+    timed_out, box = _wait_worker(route, done, held, seconds + grace * 3, grace)
+    if box is None:  # not done, after its time out
         getattr(route, "force_stop", lambda: None)()
         raise Stuck("a route did not end after its time limit; run the same command again to continue")
+    if "provider" in box:
+        raise box["provider"]
     result = box.get("result")
     counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),
               **dict.fromkeys(SESSION_COUNTS, 0), "tool_calls": 0, "refused": 0, "tool_bytes": 0,

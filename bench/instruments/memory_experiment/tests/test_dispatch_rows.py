@@ -781,22 +781,22 @@ def test_an_interrupt_after_the_last_look_while_the_worker_is_not_done_is_the_ca
     returns its time-out (the caller then stops as stuck); it never ends the run by the interrupt first."""
     import signal
 
-    class Done:  # never set; the interrupt comes as the wait reads, the third time, whether the worker is done
-        calls = 0
-
+    class Done:  # never set
         def wait(self, seconds):
             return False
 
         def is_set(self):
-            Done.calls += 1
-            if Done.calls == 3:
-                reader.INTERRUPTS._handler(signal.SIGINT, None)
             return False
+
+    class Held(dict):  # the interrupt comes as the wait reads, its last look, whether the worker is done
+        def get(self, key, default=None):
+            reader.INTERRUPTS._handler(signal.SIGINT, None)
+            return super().get(key, default)
 
     route = SimpleNamespace(cancel=lambda: None, cleanup_grace=0.0)
     with reader.INTERRUPTS.installed():
-        assert reader._wait_worker(route, Done(), {}, reader.POLL, reader.POLL) is True
-        assert reader.INTERRUPTS.pending() and Done.calls == 3
+        assert reader._wait_worker(route, Done(), Held(), reader.POLL, reader.POLL) == (True, None)
+        assert reader.INTERRUPTS.pending()
     reader.INTERRUPTS.count = 0
 
 
@@ -1023,8 +1023,8 @@ def test_a_worker_stuck_as_the_interrupt_comes_stays_stuck():
 
         def is_set(self):
             Done.calls += 1
-            if Done.calls == 3:  # the worker's last moment: its ``Stuck`` in the box, then done; the interrupt
-                box["stuck"] = reader.Stuck("group unproven")
+            if Done.calls == 2:  # the worker's last moment: its whole outcome (``Stuck``), then done; the interrupt
+                box["out"] = {"stuck": reader.Stuck("group unproven")}
                 reader.INTERRUPTS._handler(signal.SIGINT, None)
                 return True
             return False
@@ -1035,6 +1035,98 @@ def test_a_worker_stuck_as_the_interrupt_comes_stays_stuck():
             reader._wait_worker(route, Done(), box, reader.POLL, reader.POLL)
     reader.INTERRUPTS.count = 0
     assert isinstance(caught.value, reader.Stuck), repr(caught.value)
+
+
+@pytest.mark.parametrize("call", ["step", "session"])
+@pytest.mark.parametrize("look", range(1, 13))
+def test_a_worker_stuck_wherever_it_ends_among_the_callers_looks_stays_stuck(monkeypatch, call, look):
+    """The worker ends with ``Stuck`` and an interrupt is counted at the same moment, at any of the caller's looks
+    at whether it is done (the reviewer's: the caller's own check after the wait; the earlier: the wait's last
+    look): its ``Stuck`` reaches the caller, never the interrupt's end."""
+    import signal
+
+    worker = []
+
+    class Done:
+        calls, finished = 0, False
+
+        def wait(self, seconds):
+            return self.look()
+
+        def is_set(self):
+            return self.look()
+
+        def look(self):
+            Done.calls += 1
+            if Done.calls == look:
+                worker[0]()
+                reader.INTERRUPTS._handler(signal.SIGINT, None)
+            return self.finished
+
+        def set(self):
+            self.finished = True
+
+    class Thread:
+        def __init__(self, *, target, daemon):
+            worker.append(target)
+
+        def start(self):
+            pass
+
+    def stuck(*args):
+        raise reader.Stuck("group unproven")
+
+    route = SimpleNamespace(cancel=lambda: None, cleanup_grace=0.0, step=stuck, session=stuck)
+    monkeypatch.setattr(reader, "threading", SimpleNamespace(Event=Done, Thread=Thread,
+                                                             main_thread=reader.threading.main_thread,
+                                                             current_thread=reader.threading.current_thread))
+    with reader.INTERRUPTS.installed():
+        with pytest.raises(BaseException) as caught:  # before: a KeyboardInterrupt, which would end the test run
+            if call == "step":
+                reader._bounded(route, None, None, [], reader.POLL, reader.POLL)
+            else:
+                reader.ask_session(route, None, {"definitions": []}, seconds=reader.POLL, grace=reader.POLL)
+    reader.INTERRUPTS.count = 0
+    assert isinstance(caught.value, reader.Stuck), repr(caught.value)
+
+
+def test_a_set_up_check_is_timed_by_its_waits_not_by_its_reads(tmp_path):
+    """Many short flushed lines inside the limit are read whole (before, each read spent a slice of the limit and
+    the check timed out early); a silent check still times out at its limit."""
+    import subprocess
+    import sys
+    import time
+
+    program = "import time\nfor i in range(40):\n    print(i, flush=True)\n    time.sleep(0.01)\n"
+    output = claude_route._polled([sys.executable, "-c", program], {"PATH": "/usr/bin:/bin"}, str(tmp_path),
+                                  seconds=1.5)
+    assert output.split() == [str(i) for i in range(40)]
+    begun = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        claude_route._polled(["/bin/sleep", "30"], {"PATH": "/usr/bin:/bin"}, str(tmp_path), seconds=0.5)
+    assert 0.4 < time.monotonic() - begun < 10
+
+
+def test_a_set_up_checks_cleanup_has_no_wait_without_a_bound(tmp_path, monkeypatch):
+    """A reap that does not come within its bound ends as stuck; no wait without a bound follows (before, the
+    ``Popen`` block's exit waited without one)."""
+    import subprocess
+    import sys
+
+    waits, real_popen = [], subprocess.Popen
+
+    class Popen(real_popen):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            got = super().wait(timeout=timeout)  # reaped for real; then told as if it had not come
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            return got
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    with pytest.raises(claude_route.Stuck):
+        claude_route._polled([sys.executable, "-c", "print('done')"], {"PATH": "/usr/bin:/bin"}, str(tmp_path))
+    assert waits and None not in waits, waits
 
 
 @pytest.mark.parametrize("with_result", [False, True])

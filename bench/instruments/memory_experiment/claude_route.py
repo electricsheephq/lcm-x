@@ -10,6 +10,7 @@ the exit code (R9.6). A call outside the arm's list fails the session (R11.1), a
 must have its one entry in the gate's log (R11.2). Nothing is replaced in any text (R10): the
 login check is read only for the kind of login, the organisation's id and the plan; no address is read."""
 
+import contextlib
 import json
 import math
 import os
@@ -208,21 +209,23 @@ def _polled(args, env, cwd, seconds=60):
     limit) ends it. On every way out its own process group is killed and proven gone, as a session's child's is (a
     descendant may outlive a leader that ended by itself), else ``Stuck``. The output is read to its end without
     reaping the leader, so the group is signalled only while its id is surely the check's own (the unreaped leader
-    holds it; the launch made it a new session); after the reap the group is only probed (signal 0)."""
+    holds it; the launch made it a new session); after the reap the group is only probed (signal 0). A check that
+    closes its output and keeps running is killed, not waited for: its answer is that output, its exit is not read."""
     if not INTERRUPTS.pending():
-        with subprocess.Popen(args, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              start_new_session=True) as proc:
-            chunks, left = [], math.ceil(seconds / POLL)
-            try:
-                while left and not INTERRUPTS.pending():  # a count of slices (each at most POLL), not a clock loop
-                    left -= 1
+        with contextlib.nullcontext(subprocess.Popen(args, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                                                     stderr=subprocess.DEVNULL, start_new_session=True)) as proc:
+            chunks, left, until = [], math.ceil(seconds / POLL), time.monotonic() + seconds
+            try:  # only a wait that came back empty spends a slice; the clock bounds a check that keeps writing
+                while left and not INTERRUPTS.pending() and time.monotonic() < until:
                     if not select.select([proc.stdout], [], [], POLL)[0]:
+                        left -= 1
                         continue
                     chunk = os.read(proc.stdout.fileno(), 65536)
                     if not chunk:  # its end: the leader is not reaped (nothing here waits for it)
                         return b"".join(chunks).decode("utf-8", "replace")
                     chunks.append(chunk)
             finally:
+                proc.stdout.close()  # by hand: Popen's own exit (not used) waits without a bound
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):  # macOS: a group left with zombies (its leader) only
