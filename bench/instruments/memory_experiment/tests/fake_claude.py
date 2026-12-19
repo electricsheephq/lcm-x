@@ -24,12 +24,32 @@ def record(entry):
 
 
 EMITTED = {"result": False}
+# A signal handler that writes while the main code is inside a write of the same stream fails ("reentrant call":
+# CPython runs handlers inside a buffered flush), and what it meant to write is lost. So every write of the stream is
+# GUARDED: a signal that arrives during one is deferred and handled as soon as that write has ended, never in it.
+GUARD = {"busy": False, "deferred": [], "handler": None}
+
+
+def guarded(io):
+    GUARD["busy"] = True
+    try:
+        return io()
+    finally:
+        GUARD["busy"] = False
+        while GUARD["deferred"]:
+            GUARD["handler"](GUARD["deferred"].pop(0), None)
+
+
+def write_line(text):
+    def io():
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    guarded(io)
 
 
 def emit(event):
     EMITTED["result"] = EMITTED["result"] or event.get("type") == "result"
-    sys.stdout.write(json.dumps(event) + "\n")
-    sys.stdout.flush()
+    write_line(json.dumps(event))
 
 
 def option(args, name, default=None):
@@ -133,13 +153,15 @@ def session(args, text):
     stopped = {"by": None}
 
     def interrupted(signum, frame):
+        if GUARD["busy"]:  # inside a write: handled when it ends (see ``guarded``)
+            GUARD["deferred"].append(signum)
+            return
         stopped["by"] = signum
         for i, late in enumerate(rule.get("interrupt", []) if signum == signal.SIGINT else []):  # after the limit
             if "event" in late:
                 emit(late["event"])
             elif "raw" in late:
-                sys.stdout.write(late["raw"] + "\n")
-                sys.stdout.flush()
+                write_line(late["raw"])
             elif "call" in late:
                 use = f"late{i}"
                 emit({"type": "assistant", "message": {"id": f"late{i}", "usage": usage(1), "content": [
@@ -156,22 +178,24 @@ def session(args, text):
         if signum == signal.SIGTERM and not rule.get("deaf"):
             sys.exit(143)
 
+    GUARD["handler"] = interrupted
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     turn = 0
     for step in steps:
         turn += 1
         if "raw" in step:  # a line that is not JSON
-            sys.stdout.write(step["raw"] + "\n")
-            sys.stdout.flush()
+            write_line(step["raw"])
             continue
         if "event" in step:
             emit(step["event"])
             continue
         if "bytes" in step:  # bytes that are not UTF-8
-            sys.stdout.flush()
-            sys.stdout.buffer.write(bytes.fromhex(step["bytes"]) + b"\n")
-            sys.stdout.buffer.flush()
+            def io():
+                sys.stdout.flush()
+                sys.stdout.buffer.write(bytes.fromhex(step["bytes"]) + b"\n")
+                sys.stdout.buffer.flush()
+            guarded(io)
             continue
         if "server_only" in step:  # a call the gate sees that the stream never shows
             server.ask("tools/call", {"name": step["server_only"], "arguments": step.get("arguments", {}),
@@ -196,6 +220,9 @@ def session(args, text):
                 answers.append((use, *answer_of(server, tools, call["call"], call.get("arguments", {}), use)))
                 if not step.get("swap"):  # each answer streamed as it comes
                     shown(*answers[-1])
+                if i == step.get("hold_after"):  # the stop's call: nothing more until the route's signal ends it
+                    while True:
+                        signal.pause()
             if step.get("swap"):  # the answers given to each other's calls
                 answers[0], answers[1] = (answers[0][0], *answers[1][1:]), (answers[1][0], *answers[0][1:])
                 for answer in answers:

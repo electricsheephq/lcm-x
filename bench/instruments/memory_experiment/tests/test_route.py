@@ -1456,7 +1456,9 @@ def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, st
         {"type": "tool_result", "tool_use_id": "unknown" if answer == "unknown" else pending,
          "content": "interrupted", "is_error": {"success": False, "string": "false"}.get(answer, True)}]}}
     late = [{"event": event}] * (2 if answer == "twice" else 1)
-    rule = {"steps": before + [{"calls": [GREP] * 4, "pause": 0.1}], "interrupt": late}
+    # The stand-in waits for the route's signal after the stop's call (no fourth call can run first), and writes the
+    # late answers from its handler, which never runs inside one of its own writes.
+    rule = {"steps": before + [{"calls": [GREP] * 4, "hold_after": 2}], "interrupt": late}
     (outcome, reply, exchange, _, log), _, _ = session_of(
         tmp_path, places, built, [rule], **({} if stop == "call limit" else ROOM))
     assert any(entry.get("stop") == stop and entry.get("call") == f"use{request}_2" for entry in log), log
