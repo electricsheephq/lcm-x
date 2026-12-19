@@ -498,3 +498,51 @@ def test_a_session_ended_by_an_interrupt_is_counted_apart(built, tmp_path, place
     for name in chain.KINDS_OF_SESSION:
         assert record["sessions_started"][name] == record["sessions_counted"][name] + \
             record["abandoned"]["sessions"][name], name
+
+
+@pytest.mark.parametrize("odd", [{"stop_reason": []}, {"result": 5}, {"usage": []}])
+def test_any_result_field_of_a_wrong_type_is_unsound_beside_a_provider_status(built, tmp_path, places, odd):
+    """Fix4 2: one type check of every result field the route reads, ``stop_reason`` included: a wrong type makes
+    the stream unsound whatever else the result carries; beside status 429 it is a failed session, not a stop."""
+    rules = [{"steps": [{"reply": "", "result": {"is_error": True, "api_error_status": 429, **odd}}]}]
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert outcome == "route error" and reply is None and counts["sessions"] == 1
+    assert any("wrong type" in str(entry.get("cause")) for entry in log)
+
+
+def test_a_session_stopped_by_its_provider_when_an_interrupt_is_handled_is_counted(built, tmp_path, places,
+                                                                                    monkeypatch):
+    """Fix4 1: an interrupt that arrives after a reader session ended with status 429 and before the main thread
+    looked at it: that session goes to ``abandoned``; after a continue, started = counted + abandoned."""
+    import signal
+    import threading
+    import time
+
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"mode": "provider_status", "steps": []}], [{"steps": [{"reply": "wrong"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    judge = claude_route.ClaudeJudge(route.account)
+    out, main, sent = tmp_path / "run", threading.main_thread(), []
+    real_session = claude_route.ClaudeReader.session
+
+    def session(self, *args):
+        try:
+            return real_session(self, *args)
+        except reader.ProviderStop:
+            if not sent:
+                sent.append(True)
+                signal.pthread_kill(main.ident, signal.SIGINT)
+                time.sleep(0.3)  # the main thread counts it before the worker is done
+            raise
+
+    monkeypatch.setattr(claude_route.ClaudeReader, "session", session)
+    with pytest.raises(KeyboardInterrupt):
+        chain.chain(built.base / "built", built.path, out, route, judge)
+    monkeypatch.undo()
+    fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"steps": [{"reply": "row 9"}]}],
+         [{"steps": [{"reply": "wrong"}]}])
+    record = chain.chain(built.base / "built", built.path, out, route, judge)
+    assert sent and record["abandoned"]["outcomes"].get("provider stop") == 1
+    for name in chain.KINDS_OF_SESSION:
+        assert record["sessions_started"][name] == record["sessions_counted"][name] + \
+            record["abandoned"]["sessions"][name], name

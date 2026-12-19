@@ -507,8 +507,9 @@ def _wait_worker(route, done, box, seconds, grace):
         _cancel_and_wait(route, done)
         if "stuck" in box:
             raise box["stuck"]
-        got = box.get("result", box.get("step"))
-        INTERRUPTS.end(usage=getattr(got, "usage", box.get("error")), outcome=getattr(got, "outcome", "interrupted"))
+        got = box.get("result", box.get("step", box.get("provider")))  # a provider's stop too: the session ran
+        INTERRUPTS.end(usage=getattr(got, "usage", box.get("error")), outcome=getattr(
+            got, "outcome", "provider stop" if "provider" in box else "interrupted"))
     if "stuck" in box:
         raise box["stuck"]
     return not ended

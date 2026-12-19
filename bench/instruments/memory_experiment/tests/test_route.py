@@ -1757,12 +1757,13 @@ def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built
 @pytest.mark.parametrize("stop", [[], {}, 1])
 def test_malformed_stop_keeps_launched_usage(built, tmp_path, places, kind, where, stop):
     steps = [{"reply": "right" if kind == "judge" else "row 1", where: {"stop_reason": stop}}]
+    cause = "malformed stop reason" if where == "message" else "field of the wrong type"  # fix4 2: unsound first
     if kind == "reader":
         (outcome, _, _, usage, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
-        assert outcome == "route error" and "malformed stop reason" in log[-1]["cause"]
+        assert outcome == "route error" and cause in log[-1]["cause"]
     else:
         judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": steps}]), places))
-        with pytest.raises(claude_route.RouteError, match="malformed stop reason"):
+        with pytest.raises(claude_route.RouteError, match=cause):
             judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
         usage = judge.last["usage"]
     assert usage["sessions"] == 1 and usage["input_tokens"] == 103
@@ -2815,3 +2816,92 @@ def test_an_interrupt_counted_in_set_up_ends_as_the_interrupt(built, tmp_path, m
         signal.signal(signal.SIGINT, previous)
     err = capsys.readouterr().err
     assert code == 130 and len(err.splitlines()) == 1 and "interrupted" in err
+
+
+def test_a_receipt_stays_while_a_descendant_of_an_ended_leader_is_alive(tmp_path, places, monkeypatch):
+    """Fix4 3 (row 22): the leader exited and its pipes are drained while a descendant of its group stays alive (here
+    one that no signal of the stop sequence ends): the process receipt is NOT cleared and the call ends "stuck", so
+    no later session of the run starts; the continuation refuses while the group is present
+    (``test_resume_checks_previous_process_group``)."""
+    import signal
+
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+    monkeypatch.setattr(claude_route, "KILL_GRACE", 0.1)
+    account = claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp)
+    monkeypatch.setattr(claude_route.ClaudeJudge, "flags", lambda self, schema: ["-c", DESCENDANT])
+    real_killpg, groups = os.killpg, []
+
+    def killpg(group, sig):  # the member survives every signal; the probe (signal 0) is real
+        groups.append(group)
+        if sig == 0:
+            return real_killpg(group, 0)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    judge = claude_route.ClaudeJudge(account)
+    judge.private = tmp_path
+    try:
+        with pytest.raises(claude_route.Stuck):
+            judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)},
+                       seconds=10)
+        receipts = list(tmp_path.glob("*.process.json"))
+        assert len(receipts) == 1 and json.loads(receipts[0].read_text())["pid"] == groups[0]
+    finally:
+        monkeypatch.setattr(os, "killpg", real_killpg)
+        for group in set(groups):
+            try:
+                real_killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize("when", ["before-the-child", "between-sessions"])
+def test_an_interrupt_before_a_child_or_between_sessions_starts_none(built, tmp_path, places, monkeypatch, capsys,
+                                                                     when):
+    """Fix4 4 (row 25): an interrupt after the worker started and before the session registered its child, and one
+    between two sessions, each end the run through the command (exit 130, one line) with no further session."""
+    import signal
+    import threading
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    program = fake(tmp_path, [{"steps": [{"reply": "row 1"}]}], [{"steps": [{"reply": "right"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    main, sent, pauses = threading.main_thread(), [], []
+    real_run_child, real_pause = claude_route.ClaudeReader.run_child, claude_route.ClaudeReader.pause
+
+    def run_child(self, *args, **kwargs):  # in the worker, before the child exists
+        if when == "before-the-child" and not sent:
+            sent.append(True)
+            signal.pthread_kill(main.ident, signal.SIGINT)
+            assert self.current["cancelled"].wait(10), "no cancel came"
+        return real_run_child(self, *args, **kwargs)
+
+    def pause(self):  # the second session's pause: the first has ended
+        pauses.append(True)
+        if when == "between-sessions" and len(pauses) == 2 and not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+        return real_pause(self)
+
+    real_init, launched = claude_route.Child.__init__, []
+
+    def counted(child, *args, **kwargs):  # every process the route launches, whether or not it reports
+        launched.append(True)
+        return real_init(child, *args, **kwargs)
+
+    monkeypatch.setattr(claude_route.Child, "__init__", counted)
+    monkeypatch.setattr(claude_route.ClaudeReader, "run_child", run_child)
+    monkeypatch.setattr(claude_route.ClaudeReader, "pause", pause)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: route})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: claude_route.ClaudeJudge(route.account)})
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                         str(tmp_path / "run"), "--reader", "claude-p", "--judge", "claude-p"])
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    err = capsys.readouterr().err
+    assert sent and code == 130 and len(err.splitlines()) == 1 and "interrupted" in err
+    assert len(launched) == (0 if when == "before-the-child" else 1)

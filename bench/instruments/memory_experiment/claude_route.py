@@ -45,6 +45,9 @@ GATE_STOPS = ("call limit", "room used up")  # the gate's own ends: in the pair,
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
              "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
 OUTSIDE = "a call outside the list"
+# Every field of the result event the route reads, with its type (absent or null aside); another type: unsound.
+RESULT_TYPES = {"subtype": (str,), "is_error": (bool,), "api_error_status": (int, float), "terminal_reason": (str,),
+                "stop_reason": (str,), "result": (str,), "usage": (dict,), "structured_output": (dict,)}
 CALL_ID = re.compile(r"[A-Za-z0-9_]{1,64}")  # a plain id of a call: letters, digits, underscore
 KNOWN_EVENTS = ("system", "assistant", "user", "result", "stream_event", "rate_limit_event")
 BUILTIN_AGENTS = {"claude", "Explore", "general-purpose", "Plan", "statusline-setup"}  # 2.1.348; no tool reaches them
@@ -691,9 +694,7 @@ def stream_fault(child):
     results = [e for e in events if e.get("type") == "result"]
     if len(results) > 1:
         return f"the session gave {len(results)} results"
-    if any(type(e.get("is_error", False)) is not bool or not isinstance(e.get("subtype", ""), str) or
-           not isinstance(e.get("terminal_reason", ""), (str, type(None))) or
-           type(e.get("api_error_status")) not in (int, float, type(None)) for e in results):
+    if any(e.get(key) is not None and type(e[key]) not in kinds for e in results for key, kinds in RESULT_TYPES.items()):
         return "the result has a field of the wrong type"
     return None
 
