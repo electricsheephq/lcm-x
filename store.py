@@ -1596,6 +1596,16 @@ class MessageStore:
         ).fetchall()
         return {row[0]: self._row_to_dict(row) for row in rows}
 
+    def get_batch_chunked(self, store_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+        """Read a large set of store IDs, preserving get_batch's store-ID order."""
+        if len(store_ids) <= 500:
+            return self.get_batch(store_ids)
+        ids = sorted(set(store_ids))
+        rows = {}
+        for start in range(0, len(ids), 500):
+            rows.update(self.get_batch(ids[start:start + 500]))
+        return rows
+
     @contextmanager
     def _read_snapshot(self):
         """Hold a deferred read snapshot, retaining an enclosing transaction."""
@@ -2696,6 +2706,14 @@ class MessageStore:
         if not row:
             return None, None
         return row[0], row[1]
+
+    def get_time_bounds_json(self, store_ids: List[int]) -> tuple[float | None, float | None]:
+        """Read time bounds for a large source list using one SQL parameter."""
+        return self._conn.execute(
+            "SELECT MIN(timestamp), MAX(timestamp) FROM messages "
+            "WHERE store_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(store_ids),),
+        ).fetchone()
 
     # -- Metadata key/value JSON --------------------------------------------
 

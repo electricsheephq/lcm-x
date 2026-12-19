@@ -305,7 +305,7 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
     used = set()
     if carrier_nodes:
         remainder = _payload({**view[leading], "content": carrier})
-        carrier_matches = [sid for sid, row in engine._store.get_batch(sorted(carrier_source_ids)).items()
+        carrier_matches = [sid for sid, row in engine._store.get_batch_chunked(sorted(carrier_source_ids)).items()
                            if sid in sources and engine._identity_anchor_owned(row, carry)
                            and row.get("conversation_id") in ("", conversation) and _payload(row, stored=True) == remainder]
         if len(carrier_matches) != 1:
