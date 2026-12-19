@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import companion_enable_command
+from .command_status import cover_note_observation
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
 from .diagnostics import fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
@@ -166,6 +167,7 @@ class DoctorFacts:
     # Exception text remains in the corresponding result; flags preserve branch identity.
     probe_errors: dict[str, bool]
     after_pass_prompt: tuple[int, int | str] | None = None
+    cover_notes: str = ""
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -515,6 +517,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         other_window_compaction=other_window_compaction,
         stub_first_exit=stub_first_exit,
         after_pass_prompt=after_pass_prompt,
+        cover_notes=cover_note_observation(engine),
         inactive_process=inactive_process,
         inactive_action=inactive_action,
         embedding_check=embedding_check,
@@ -779,6 +782,8 @@ def render_doctor(facts: DoctorFacts) -> str:
     if (hidden_streak := facts.hidden_only.get("hidden_only_streak", 0)) >= 3:
         remaining = hidden_rows_left_observation(facts.hidden_only.get("hidden_only_last_pass") or {})
         observations.append(f"hidden_only_streak: {hidden_streak}; {remaining}")
+    if facts.cover_notes:
+        observations.append(facts.cover_notes)
     if facts.other_window_compaction:
         observations.append(f"compaction: {facts.other_window_compaction}")
     if facts.stub_first_exit:  # #671: a partial stop; the rows no leaf summarised stay stored as backlog

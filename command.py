@@ -128,6 +128,7 @@ from .embedding_provider import (
     resolve_provider,
 )
 from .tokens import count_tokens
+from .summary_prefix import is_cover_note
 from .vector_store import EmbeddingIdentity, EmbeddingPublishOutcome, VectorStore
 
 
@@ -2669,7 +2670,7 @@ def _register_summary_has_text(conn: sqlite3.Connection) -> None:
     conn.create_function(
         "lcm_summary_has_text",
         1,
-        lambda value: int(isinstance(value, str) and bool(value.strip())),
+        lambda value: int(isinstance(value, str) and bool(value.strip()) and not is_cover_note(value)),
         deterministic=True,
     )
 

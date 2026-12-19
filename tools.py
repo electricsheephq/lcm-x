@@ -88,6 +88,7 @@ from .presets import preset_status_payload
 from . import recent as _recent
 from .retrieval_context import RetrievalContext
 from .rollup_periods import RollupCalendar
+from .summary_prefix import COVER_NOTE_PREFIX, is_cover_note
 from .retrieval_core import (
     _hit_identity,
     _lcm_recall_excerpt_expand_hint,
@@ -796,6 +797,9 @@ def _is_compact_externalized_marker(content: str, ref: str | None) -> bool:
     )
 
 
+_COVER_NOTE_SOURCE_PAGE_SIZE = 200
+
+
 def _expand_message_sources(
     engine: "LCMEngine",
     node,
@@ -818,6 +822,8 @@ def _expand_message_sources(
     total_sources = len(node.source_ids)
     source_offset = min(max(0, source_offset), total_sources)
     remaining_source_count = max(0, total_sources - source_offset)
+    if is_cover_note(node.summary):
+        remaining_source_count = min(remaining_source_count, _COVER_NOTE_SOURCE_PAGE_SIZE)
     if source_limit is None:
         source_limit = remaining_source_count
     else:
@@ -6303,7 +6309,7 @@ def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, An
         """
         SELECT node_id, session_id, depth, token_count, source_token_count
         FROM summary_nodes
-        WHERE session_id = ? AND source_token_count > 0
+        WHERE session_id = ? AND source_token_count > 0 AND substr(summary, 1, ?) != ?
         ORDER BY
             CASE WHEN token_count <= 0 THEN 1 ELSE 0 END DESC,
             CASE WHEN token_count > 0
@@ -6312,7 +6318,7 @@ def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, An
             END DESC
         LIMIT 5
         """,
-        (session_id,),
+        (session_id, len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX),
     ).fetchall()
     totals = conn.execute(
         """
@@ -6326,9 +6332,9 @@ def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, An
                       AND CAST(source_token_count AS REAL) / token_count >= 400
                      THEN 1 ELSE 0 END)
         FROM summary_nodes
-        WHERE session_id = ?
+        WHERE session_id = ? AND substr(summary, 1, ?) != ?
         """,
-        (session_id,),
+        (session_id, len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX),
     ).fetchone()
     total_nodes = int(totals[0] or 0)
     total_source_tokens = int(totals[1] or 0)
@@ -6681,7 +6687,10 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     total_dag_tokens = sum(d["tokens"] for d in depths.values())
     total_source_tokens = sum(d["source_tokens"] for d in depths.values())
     total_dag_nodes = sum(d["count"] for d in depths.values())
-    compression_ratio = round(total_source_tokens / total_dag_tokens, 1) if total_dag_tokens > 0 else 0
+    cover_notes = engine._dag.cover_note_stats(session_id)
+    summary_tokens = total_dag_tokens - cover_notes["tokens"]
+    summary_source_tokens = total_source_tokens - cover_notes["source_tokens"]
+    compression_ratio = round(summary_source_tokens / summary_tokens, 1) if summary_tokens > 0 else 0
     full_status = engine.get_status()
     lifecycle = full_status.get("lifecycle")
     lifecycle_fragmentation = full_status.get("lifecycle_fragmentation")
@@ -6747,6 +6756,8 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "depths": {
                 f"d{depth}": info for depth, info in sorted(depths.items())
             },
+            **({"cover_notes": {"nodes": cover_notes["nodes"], "messages": cover_notes["messages"]}}
+               if cover_notes["nodes"] else {}),
         },
         "config": _lcm_status_config(engine),
         "proactive_recall": {
