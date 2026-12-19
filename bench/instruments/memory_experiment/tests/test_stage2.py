@@ -1700,13 +1700,14 @@ def test_interrupted_moment_rebuilds_saved_work(ran, tmp_path, monkeypatch):
     def interrupted(*args, **kwargs):
         path.write_bytes(original + b" ")
         raise KeyboardInterrupt
-    monkeypatch.setattr(chain, "settle", interrupted)
+    environ, settle = dict(os.environ), chain.settle
     try:
-        with pytest.raises(KeyboardInterrupt):
+        with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):  # only this patch ends here
+            m.setattr(chain, "settle", interrupted)
             chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     finally:
         path.write_bytes(original)
-    monkeypatch.undo()
+    assert chain.settle is settle and dict(os.environ) == environ  # nothing else of the test was put back
     exported, export = [], prompt.export
     monkeypatch.setattr(prompt, "export", lambda moment, target: (exported.append(moment.t_time),
                                                                export(moment, target))[1])

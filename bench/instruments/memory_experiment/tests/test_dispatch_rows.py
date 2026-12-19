@@ -1,5 +1,6 @@
 """Dispatch regressions: generated stores and the fake command line only."""
 import json
+import os
 import shlex
 from types import SimpleNamespace
 
@@ -11,7 +12,6 @@ from bench.instruments.memory_experiment.tests.test_route import fake, login, se
 
 built = fixtures.built
 places = fixtures.places
-hermetic = fixtures.hermetic
 
 
 @pytest.fixture(autouse=True)
@@ -20,6 +20,16 @@ def isolated_cli_home(monkeypatch, tmp_path):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(home))
+
+
+def still_hermetic(tmp_path):
+    """After a scoped patch ends: the test's own HOME and HERMES_HOME are still in, and the real home and the real
+    temp folder still refuse (``hermetic``): a continued call can never reach the shell's own home."""
+    home = str(tmp_path / "cli-home")
+    assert os.environ.get("HOME") == home and os.environ.get("HERMES_HOME") == home
+    for name in ("password_home", "system_temp"):
+        with pytest.raises(AssertionError, match="a test reached for a real folder"):
+            getattr(claude_route, name)()
 
 
 @pytest.mark.parametrize("mode", ["provider", "provider_status", "status_only", "terminal", "retry_ok", "retry_timeout",
@@ -485,13 +495,13 @@ def test_a_session_ended_by_an_interrupt_is_counted_apart(built, tmp_path, place
             signal.raise_signal(signal.SIGINT)
         return got
 
-    if kind == "judge":
-        monkeypatch.setattr(claude_route.ClaudeJudge, "run_child", run_child)
-    else:
-        monkeypatch.setattr(claude_route.ClaudeReader, "session", session)
-    with pytest.raises(KeyboardInterrupt):
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):  # only these patches end here
+        if kind == "judge":
+            m.setattr(claude_route.ClaudeJudge, "run_child", run_child)
+        else:
+            m.setattr(claude_route.ClaudeReader, "session", session)
         chain.chain(built.base / "built", built.path, out, route, judge)
-    monkeypatch.undo()
+    still_hermetic(tmp_path)
     fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
                     {"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "wrong"}]}])
     record = chain.chain(built.base / "built", built.path, out, route, judge)
@@ -536,10 +546,10 @@ def test_a_session_stopped_by_its_provider_when_an_interrupt_is_handled_is_count
                 time.sleep(0.3)  # the main thread counts it before the worker is done
             raise
 
-    monkeypatch.setattr(claude_route.ClaudeReader, "session", session)
-    with pytest.raises(KeyboardInterrupt):
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(claude_route.ClaudeReader, "session", session)
         chain.chain(built.base / "built", built.path, out, route, judge)
-    monkeypatch.undo()
+    still_hermetic(tmp_path)
     fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"steps": [{"reply": "row 9"}]}],
          [{"steps": [{"reply": "wrong"}]}])
     record = chain.chain(built.base / "built", built.path, out, route, judge)
@@ -757,13 +767,13 @@ def test_a_session_set_up_or_finished_when_a_late_interrupt_comes_is_counted_apa
             due()  # the judge's: after its own look at the count
         return real_failure(child)
 
-    monkeypatch.setattr(reader, "ask_session", ask_session)
-    monkeypatch.setattr(claude_route._Claude, "pause", pause)
-    monkeypatch.setattr(reader, "_wait_worker", wait_worker)
-    monkeypatch.setattr(claude_route, "provider_failure", provider_failure)
-    with pytest.raises(KeyboardInterrupt):
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(reader, "ask_session", ask_session)
+        m.setattr(claude_route._Claude, "pause", pause)
+        m.setattr(reader, "_wait_worker", wait_worker)
+        m.setattr(claude_route, "provider_failure", provider_failure)
         chain.chain(built.base / "built", built.path, out, route, judge)
-    monkeypatch.undo()
+    still_hermetic(tmp_path)
     fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
                     {"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "wrong"}]}])
     record = chain.chain(built.base / "built", built.path, out, route, judge)
@@ -928,10 +938,10 @@ def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeyp
                 return
             time.sleep(0.025)
 
-    monkeypatch.setattr(os, "killpg", killpg)
-    monkeypatch.setattr(os, "waitpid", waitpid)
     sender, caught, output = threading.Thread(target=interrupt, daemon=True), None, None
-    with reader.INTERRUPTS.installed():
+    with monkeypatch.context() as m, reader.INTERRUPTS.installed():
+        m.setattr(os, "killpg", killpg)
+        m.setattr(os, "waitpid", waitpid)
         if way == "interrupted":
             sender.start()
         try:
@@ -942,7 +952,7 @@ def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeyp
     if sender.ident is not None:
         sender.join(15)
     reader.INTERRUPTS.count = 0
-    monkeypatch.undo()
+    still_hermetic(tmp_path)
     assert type(caught) is {"ended": type(None), "interrupted": KeyboardInterrupt,
                             "timeout": subprocess.TimeoutExpired}[way], repr(caught)
     assert way != "ended" or output == "done\n"
@@ -1239,10 +1249,10 @@ def test_a_repeated_judging_is_counted_once_it_launched(built, tmp_path, places,
             reader.INTERRUPTS._handler(signal.SIGINT, None)  # counted in the pause: the judging never launches
         return real_pause(self)
 
-    monkeypatch.setattr(claude_route._Claude, "pause", pause)
-    with pytest.raises(KeyboardInterrupt if cut == "pause" else reader.ProviderStop):
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt if cut == "pause" else reader.ProviderStop):
+        m.setattr(claude_route._Claude, "pause", pause)
         chain.chain(built.base / "built", built.path, out, route, judge)
-    monkeypatch.undo()
+    still_hermetic(tmp_path)
     reader.INTERRUPTS.count = 0
     fake(tmp_path, [{"steps": [{"reply": "must not run"}]}], [{"steps": [{"reply": "wrong"}]}])
     third = chain.chain(built.base / "built", built.path, out, route, judge)
@@ -1327,7 +1337,7 @@ def test_an_event_lands_wholly_before_or_after_the_stops_cut(monkeypatch):
     assert len(child.events) == 1 and child.events_at_stop == 0, (len(child.events), child.events_at_stop)
 
 
-def test_an_interrupt_counted_as_a_provider_stop_leaves_is_looked_at(monkeypatch):
+def test_an_interrupt_counted_as_a_provider_stop_leaves_is_looked_at(tmp_path, monkeypatch):
     """A direct call whose route stops for its provider: an interrupt counted while the handler is still in (as it
     is put back) ends the call as the interrupt, keeping the stop's usage; never the provider stop."""
     import signal
@@ -1345,10 +1355,10 @@ def test_an_interrupt_counted_as_a_provider_stop_leaves_is_looked_at(monkeypatch
         raise stop
 
     route = SimpleNamespace(cancel=lambda: None, cleanup_grace=0.0, session=session)
-    monkeypatch.setattr(signal, "signal", restoring)
-    with pytest.raises(BaseException) as caught:
+    with monkeypatch.context() as m, pytest.raises(BaseException) as caught:
+        m.setattr(signal, "signal", restoring)
         reader.ask_session(route, None, {"definitions": []}, seconds=1.0, grace=reader.POLL)
-    monkeypatch.undo()
+    still_hermetic(tmp_path)
     reader.INTERRUPTS.count = 0
     assert isinstance(caught.value, KeyboardInterrupt), repr(caught.value)
     assert caught.value.outcome == "provider stop" and caught.value.usage == {"input_tokens": 5}
@@ -1554,11 +1564,11 @@ def test_a_provider_stop_leaving_its_worker_as_an_interrupt_comes_is_counted_onc
             reader.INTERRUPTS._handler(signal.SIGINT, None)
         return real_failure(child)
 
-    monkeypatch.setattr(claude_route, "provider_failure", provider_failure)
     out = tmp_path / "run"
-    with pytest.raises(KeyboardInterrupt):
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(claude_route, "provider_failure", provider_failure)
         chain.chain(built.base / "built", built.path, out, route, marks.ScriptedJudge())
-    monkeypatch.undo()
+    still_hermetic(tmp_path)
     reader.INTERRUPTS.count = 0
     rules[1].pop("mode")
     rules[1]["steps"] = [{"reply": "row 9"}]

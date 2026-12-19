@@ -29,7 +29,7 @@ OS = f"{platform.system()} {platform.release()}"
 QUESTION = "Which row holds the beans?"
 
 
-REAL_SYSTEM_TEMP = claude_route.system_temp  # before the hermetic fixture replaces it
+REAL_SYSTEM_TEMP = claude_route.system_temp  # before the folder's ``hermetic`` fixture (conftest) replaces it
 
 
 def private_folder(path, **kwargs):
@@ -103,21 +103,6 @@ def test_a_good_working_folder_passes_the_check(tmp_path, places):
     with pytest.raises(RehearsalError, match="the account's own temp folder is writable"):
         places.temp.chmod(0o770)
         claude_route.checked_temp(places.temp, named=False)
-
-
-@pytest.fixture(autouse=True)
-def hermetic(request, monkeypatch, tmp_path):
-    """A test that reaches for the real home or the real temp folder fails (the live test excepted)."""
-    if request.node.name.startswith("test_live"):
-        return
-
-    private_folder(tmp_path, exist_ok=True)
-
-    def refuse():
-        raise AssertionError("a test reached for a real folder")
-
-    monkeypatch.setattr(claude_route, "password_home", refuse)
-    monkeypatch.setattr(claude_route, "system_temp", refuse)
 
 
 @pytest.fixture

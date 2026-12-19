@@ -1204,3 +1204,46 @@ def test_unknown_rows_stop_before_an_invalid_turn(main, tmp_path, batch):
         else:
             asof.build(db, main.b_payloads, 999999, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+PROBE = '''import json, os
+
+
+def pytest_collection_modifyitems(session, config, items):
+    found = {}
+    for item in items:
+        defs = item._fixtureinfo.name2fixturedefs.get("hermetic") or ()
+        closest = os.path.realpath(defs[-1].func.__code__.co_filename) if defs else None
+        name = os.path.basename(str(item.path))
+        entry = found.setdefault(name, {"tests": 0, "covered": 0})
+        entry["tests"] += 1
+        entry["covered"] += "hermetic" in item.fixturenames and closest == os.environ["HERMETIC_CONFTEST"]
+    with open(os.environ["HERMETIC_PROBE_OUT"], "w") as stream:
+        json.dump(found, stream)
+'''
+
+
+def test_every_test_of_the_folder_runs_off_the_real_home(tmp_path):
+    """Owner ruling: no test of this folder runs with the shell's own home. This test's HOME is its own temporary
+    one; and in every test file of the folder, every collected test takes the folder's one ``hermetic`` fixture
+    (the conftest's, not a stand-in of the same name), the live test alone excepted."""
+    from bench.instruments.memory_experiment.tests import conftest
+
+    assert Path(os.environ["HOME"]).is_relative_to(tmp_path) and os.environ["HERMES_HOME"] == os.environ["HOME"]
+    (tmp_path / "hermetic_probe.py").write_text(PROBE, encoding="utf-8")
+    folder = Path(__file__).resolve().parent
+    files = sorted(path.name for path in folder.glob("test_*.py"))
+    out = tmp_path / "probe.json"
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "HERMES_HOME": os.environ["HOME"],
+           "PYTHONPATH": os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")]),
+           "PYTHONDONTWRITEBYTECODE": "1", "HERMETIC_PROBE_OUT": str(out),
+           "HERMETIC_CONFTEST": os.path.realpath(folder / "conftest.py")}
+    done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "hermetic_probe", "-p",
+                           "no:cacheprovider", "-p", "no:xdist", *[str(folder / name) for name in files]],
+                          cwd=folder.parents[3], env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.returncode
+    found = json.loads(out.read_text())
+    assert sorted(found) == files and len(files) == 4
+    for name, entry in found.items():  # the opt-out is by name inside the fixture: every test takes it
+        assert entry["tests"] and entry["covered"] == entry["tests"], (name, entry)
+    assert conftest.OPTED_OUT == ("test_live_one_case_through_the_whole_chain",)
