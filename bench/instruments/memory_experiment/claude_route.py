@@ -234,8 +234,6 @@ class Child:
 
     def __init__(self, command, env, cwd):
         self.cwd = cwd  # the working folder made for this session (R11.4)
-        self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, start_new_session=True)
         self.events, self.errors, self.stopping = [], [], threading.Event()
         self.stopped = threading.Event()
         self.stop_lock = threading.Lock()
@@ -246,6 +244,9 @@ class Child:
         self.failed = None  # the route's own handler failed on an event (its type name)
         self.timed_out = self.cancelled = False  # step 1: decided at the limit, whatever arrives after it
         self.crashed = None  # the thread that reads the stream failed (its type name)
+        self.threads = []  # cleanup is valid before the stream readers have started
+        self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, start_new_session=True)
 
     def start(self, stdin_text, on_event):
         def write():
@@ -599,10 +600,10 @@ class _Claude:
                 "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
 
-    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None):
-        """One child in a fresh working folder, within ``seconds`` from now, the writing of its input included.
+    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None):
+        """One child within the session's deadline (or ``seconds`` from now), input writing included.
         Returns (child, ended by itself, files the command line kept for the folder, the folder's name)."""
-        deadline = time.monotonic() + seconds
+        deadline = time.monotonic() + seconds if deadline is None else deadline
         current = self.current = self.current or {"cancelled": threading.Event(), "child": None}
         cwd = tempfile.mkdtemp(dir=self.temp)
         tmp = tempfile.mkdtemp(dir=self.temp)
@@ -681,13 +682,14 @@ class ClaudeReader(_Claude, SessionRoute):
                                                    "env": {"HOME": home, "HERMES_HOME": home}}}})
 
     def session(self, prompt, tools, spec, seconds):
+        started = time.monotonic()
         self.current = {"cancelled": threading.Event(), "child": None}
         try:
-            return self._session(prompt, tools, spec, seconds)
+            return self._session(prompt, tools, spec, seconds, started)
         finally:
             self.current = None
 
-    def _session(self, prompt, tools, spec, seconds):
+    def _session(self, prompt, tools, spec, seconds, started):
         spec = {k: str(Path(v).resolve()) if k in ("private", "home", "root", "folder", "export") and v else v
                 for k, v in spec.items()}
         names = [PREFIX + tool["name"] for tool in tools]
@@ -751,10 +753,9 @@ class ClaudeReader(_Claude, SessionRoute):
                 child.stop()
 
         command = self.flags(self.server_config(str(spec_path), spec["home"]), prompt.system)
-        started = time.monotonic()
         try:
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
-                                                        work / f"stream-{tag}.jsonl")
+                                                        work / f"stream-{tag}.jsonl", deadline=started + seconds)
         finally:
             _remove_file(spec_path)
         gate_entries()
@@ -856,8 +857,9 @@ class ClaudeReader(_Claude, SessionRoute):
            difference is a failure;
         6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
         Returns (outcome, reply, private cause)."""
-        if child.timed_out or child.cancelled:  # 1
-            return "timeout", None, "the session was over its time limit" if child.timed_out else "cancelled"
+        if child.timed_out or child.cancelled or took > seconds:  # 1
+            return "timeout", None, ("the session was over its time limit"
+                                     if child.timed_out or took > seconds else "cancelled")
         cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
             stream_fault(child) or \
             (f"the command line kept {kept} files for the session" if kept else None) or \
@@ -912,6 +914,8 @@ class ClaudeJudge(_Claude, Judge):
         return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
     def mark(self, item, seconds=600.0):
+        self.pause()
+        started = time.monotonic()
         schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
                              "required": ["mark"], "additionalProperties": False})
         state = {"proof": "the judge gave no first message", "seen": 0, "first": None, "outside": False}
@@ -928,21 +932,21 @@ class ClaudeJudge(_Claude, Judge):
                     state["outside"] = True  # R11.1 for the judge: a valid mark after it does not count
                     child.stop()
 
-        self.pause()
-        started = time.monotonic()
         raw = Path(self.private) / f"judge-stream-{secrets.token_hex(6)}.jsonl" if self.private else None
         try:
-            child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw)
+            child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw,
+                                                  deadline=started + seconds)
         except RouteError as error:
             self.last = ({"usage": error.usage, "seconds": round(time.monotonic() - started, 3)}
                          if error.usage.get("sessions") else None)
             raise
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
-        self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}
+        took = time.monotonic() - started
+        self.last = {"usage": usage, "seconds": round(took, 3)}
         answer = (result or {}).get("structured_output")
         given = answer.get("mark") if isinstance(answer, dict) else None
-        cause = ("the call was over its time limit" if child.timed_out or child.cancelled else None) or \
+        cause = ("the call was over its time limit" if child.timed_out or child.cancelled or took > seconds else None) or \
             stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \
             (OUTSIDE if state["outside"] else None) or \
             ("the call was stopped" if not ended else None) or end_fault(child, ends=("tool_use",)) or \
