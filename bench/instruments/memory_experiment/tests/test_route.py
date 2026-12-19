@@ -692,6 +692,10 @@ def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
     {"steps": [{"event": {"type": "system", "subtype": "status", "status": "compacting"}}, {"reply": "x"}]},
 ], ids=lambda rule: re.sub(r"\W+", "_", json.dumps(rule))[:60])
 def test_every_abnormal_session_is_a_failure_with_its_cause(built, tmp_path, places, rule):
+    if rule["steps"] and rule["steps"][0].get("result", {}).get("is_error") is True:
+        with pytest.raises(reader.ProviderStop):
+            session_of(tmp_path, places, built, [rule])
+        return
     (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
     assert (outcome, reply) == ("route error", None) and log[-1]["cause"]
     assert "my-agent" not in log[-1]["cause"] and "mine@market" not in log[-1]["cause"]  # fields, never values

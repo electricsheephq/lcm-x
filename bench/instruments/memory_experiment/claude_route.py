@@ -28,7 +28,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .reader import INTERRUPTS, LIMIT, OMITTED, SessionResult, SessionRoute, Stuck
+from .reader import INTERRUPTS, LIMIT, OMITTED, SessionResult, SessionRoute, Stuck, ProviderStop
 from .prompt import whole
 
 MODEL = "claude-opus-5-5"
@@ -500,13 +500,51 @@ def first_message(state, event, child, *, tools, servers):
     return is_init
 
 
+PROVIDER_ERRORS = ("authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error",
+                   "rate_limit", "overloaded", "invalid_request", "model_not_found", "server_error",
+                   "max_output_tokens", "cloud_credential_error", "unknown")
+
+
+def retries(child):
+    return max((e["attempt"] for e in child.events if e.get("type") == "system" and
+                e.get("subtype") == "api_retry" and type(e.get("attempt")) is int), default=0)
+
+
+def provider_failure(child):
+    """Only documented structured evidence; unknown shapes use the existing failure paths."""
+    events = child.events
+    results = [e for e in events if e.get("type") == "result"]
+    failed = next((e for e in results if (e.get("subtype") == "success" and e.get("is_error") is True)
+                   or type(e.get("api_error_status")) in (int, float) or e.get("terminal_reason") == "api_error"), None)
+    ordinary = any(e.get("subtype") == "success" and not e.get("is_error") for e in results)
+    last = max((i for i, e in enumerate(events) if e.get("type") == "assistant" and not e.get("error") and
+                (e.get("message") or {}).get("content") and
+                ((e.get("message") or {}).get("usage") or {}).get("output_tokens_details", {}) is not None), default=-1)
+    tail = [e for e in events[last + 1:] if (e.get("type") == "system" and e.get("subtype") == "api_retry") or
+            (e.get("type") == "rate_limit_event" and (e.get("rate_limit_info") or {}).get("status") == "rejected")]
+    if failed is None and (ordinary or not tail):
+        return None
+    details = {}
+    for e in events:
+        status = e.get("api_error_status", e.get("error_status"))
+        if type(status) in (int, float):
+            details["status"] = status
+        if (e.get("type") == "assistant" or (e.get("type") == "system" and e.get("subtype") == "api_retry")) \
+                and e.get("error") in PROVIDER_ERRORS:
+            details["error"] = e["error"]
+        reset = (e.get("usage_limit") or {}).get("resets_at", (e.get("rate_limit_info") or {}).get("resetsAt"))
+        if type(reset) in (int, float):
+            details["reset"] = reset
+    return ProviderStop(details)
+
+
 def _compacting(event):
-    return event.get("type") == "system" and any(
+    return event.get("type") == "system" and event.get("subtype") != "api_retry" and any(
         "compact" in str(event.get(key, "")).lower() for key in ("subtype", "status"))
 
 
 def _hook(event):
-    return any("hook" in str(event.get(key, "")).lower() for key in ("type", "subtype"))
+    return event.get("subtype") != "api_retry" and any("hook" in str(event.get(key, "")).lower() for key in ("type", "subtype"))
 
 
 def stream_fault(child):
@@ -762,7 +800,10 @@ class ClaudeReader(_Claude, SessionRoute):
         gate_entries()
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
+        usage["retries"] = retries(child)
         outcome, reply, cause = self.outcome(state, child, result, ended, kept, time.monotonic() - started, seconds)
+        if outcome == "provider stop":
+            raise provider_failure(child)
         exchange, exchange_ids = [], []
         log = [{"request": i + 1} for i in range(len(state["requests"]))] + state["gate"]
         if cause:  # private: why the session is not an answer
@@ -847,6 +888,9 @@ class ClaudeReader(_Claude, SessionRoute):
 
     def outcome(self, state, child, result, ended, kept, took, seconds):
         """The one order of decisions; the first that applies decides (the README gives the same order):
+        0. provider stop, after sound-stream and first-message proof, before timeout and end checks:
+           provider evidence must be trustworthy; a failed provider request says nothing about an arm.
+           Reader and control share this order; the judge uses the same provider precedence.
         1. the session went over its time limit (or was cancelled): "timeout", whatever arrives after the limit;
         2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of its reader, a compaction,
            a hook, more than one result, an event before the first message, a failed first-message proof, files the
@@ -858,6 +902,9 @@ class ClaudeReader(_Claude, SessionRoute):
            difference is a failure;
         6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
         Returns (outcome, reply, private cause)."""
+        stopped = provider_failure(child)
+        if stopped and not (state["proof"] or stream_fault(child) or kept):
+            return "provider stop", None, str(stopped)
         if child.timed_out or child.cancelled:  # 1
             return "timeout", None, "the session was over its time limit" if child.timed_out else "cancelled"
         cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
@@ -915,6 +962,7 @@ class ClaudeJudge(_Claude, Judge):
 
     @INTERRUPTS.held()
     def mark(self, item, seconds=600.0):
+        """Provider stop follows sound-stream proof and precedes timeout/end checks, as for reader/control."""
         schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
                              "required": ["mark"], "additionalProperties": False})
         state = {"proof": "the judge gave no first message", "seen": 0, "first": None, "outside": False}
@@ -943,9 +991,13 @@ class ClaudeJudge(_Claude, Judge):
             raise
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
+        usage["retries"] = retries(child)
         self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}
         answer = (result or {}).get("structured_output")
         given = answer.get("mark") if isinstance(answer, dict) else None
+        stopped = provider_failure(child)
+        if stopped and not (state["proof"] or stream_fault(child) or kept):
+            raise stopped
         cause = ("the call was over its time limit" if child.timed_out or child.cancelled else None) or \
             stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \
             (OUTSIDE if state["outside"] else None) or \

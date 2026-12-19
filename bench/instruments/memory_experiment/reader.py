@@ -140,6 +140,16 @@ def unwrap(text):
         return text
 
 
+class ProviderStop(RuntimeError):
+    """A provider failure stops the invocation, never an arm's settled result."""
+
+    def __init__(self, details):
+        self.details, self.kind = details, "reader"
+        super().__init__("provider refused or failed a request" +
+                         "".join(f"; {key} {value}" for key, value in details.items()) +
+                         "; run the same command to continue the run")
+
+
 class Stuck(RuntimeError):
     """A route did not end within its grace time after cancel(): the run stops, and the same command continues."""
 
@@ -569,6 +579,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     def run():
         try:
             box["result"] = route.session(prompt, spec["definitions"], spec, seconds)
+        except ProviderStop as error:
+            box["provider"] = error
         except Stuck as error:
             box["stuck"] = error
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
@@ -589,6 +601,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     except KeyboardInterrupt:
         _cancel_and_wait(route, done)
         raise
+    if "provider" in box:
+        raise box["provider"]
     if "stuck" in box:
         raise box["stuck"]
     if timed_out and not done.is_set():

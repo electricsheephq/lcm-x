@@ -287,6 +287,8 @@ def main(argv=None):
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
+    from .reader import ProviderStop
+
     guard = None
     try:
         isolated_home()
@@ -323,6 +325,9 @@ def main(argv=None):
             guard.check()
         print(report, end="")
         return int(failed)
+    except ProviderStop as error:
+        print(str(error), file=sys.stderr)
+        return 75
     except RehearsalError as error:
         print(f"memory experiment failed: {error}", file=sys.stderr)
     except Exception as error:  # Fail without printing store-derived exception text.

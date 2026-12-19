@@ -92,7 +92,22 @@ def session(args, text):
     seen = system + "\n" + text
     rules = PLAN["judge"] if "--json-schema" in args else PLAN["reader"]
     rule = next((r for r in rules if r.get("if", "") in seen), {"steps": [{"reply": ""}]})
-    steps = fill(rule["steps"], words)
+    retry = {"type": "system", "subtype": "api_retry", "attempt": 3, "max_retries": 10,
+             "retry_delay_ms": 100, "error_status": 429, "error": "rate_limit",
+             "usage_limit": {"resets_at": 1800000000, "rate_limit_type": "five_hour"}}
+    rejected = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1800000000}}
+    modes = {
+        "provider": [{"reply": "", "result": {"is_error": True}}],
+        "provider_status": [{"reply": "", "result": {"is_error": True, "api_error_status": 429}}],
+        "status_only": [{"reply": "", "result": {"api_error_status": 429}}],
+        "terminal": [{"reply": "", "result": {"terminal_reason": "api_error"}}],
+        "retry_ok": [{"event": retry}, {"reply": "right"}],
+        "retry_timeout": [{"event": retry}, {"sleep": 30}],
+        "retry_exit": [{"event": retry}],
+        "rejected_ok": [{"event": rejected}, {"reply": "right"}],
+        "rejected_exit": [{"event": rejected}],
+    }
+    steps = fill(modes[rule["mode"]] if "mode" in rule else rule["steps"], words)
     config = json.loads(option(args, "--mcp-config", "null") or "null")
     server = Server(config) if config else None
     tools = ([f"mcp__{server.name}__{t['name']}" for t in server.tools] if server else
