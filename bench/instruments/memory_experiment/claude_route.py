@@ -218,17 +218,19 @@ def _polled(args, env, cwd, seconds=60):
             chunks, left, until, ended, gone, exited = [], math.ceil(seconds / POLL), time.monotonic() + seconds, \
                 False, False, None
             try:  # only a wait that came back empty spends a slice; the clock bounds a check that keeps writing
-                exited = _exit_handle(proc.pid)  # readable once the leader has exited; it does not reap it
+                exited, gone = _exit_watch(proc.pid)  # it never reaps the leader
                 while left and not INTERRUPTS.pending() and time.monotonic() < until:
-                    ready = select.select(([] if ended else [proc.stdout]) + ([] if gone else [exited]), [], [],
-                                          POLL)[0]
+                    ready = select.select(([] if ended else [proc.stdout]) + ([] if gone or exited is None else
+                                                                              [exited]), [], [],
+                                          min(POLL, max(0.0, until - time.monotonic())))[0]  # capped by the time left
                     left -= not ready
                     if proc.stdout in ready:
                         chunk = os.read(proc.stdout.fileno(), 65536)
                         ended = not chunk
                         chunks.append(chunk)
-                    gone = gone or exited in ready
-                    if ended and gone:  # its output at its end and its leader exited, not reaped yet
+                    gone = gone or exited in ready or (exited is None and os.waitid(
+                        os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None)
+                    if ended and gone and time.monotonic() <= until:  # at its end, its leader exited (not reaped)
                         return b"".join(chunks).decode("utf-8", "replace")
             finally:
                 if exited is not None:
@@ -251,14 +253,24 @@ def _polled(args, env, cwd, seconds=60):
     raise subprocess.TimeoutExpired(args, seconds)
 
 
-def _exit_handle(pid):
-    """Something ``select`` sees as readable once process ``pid`` has exited, a zombie included, without reaping it:
-    a pidfd (Linux), else a kqueue watching its exit (macOS)."""
+def _exit_watch(pid):
+    """(readable for ``select`` once ``pid`` has exited, or None; True if it has already), never reaping it: a pidfd,
+    a kqueue ("no such process" at its registration is an exit: a zombie), else ``waitid`` asked at each slice."""
     if hasattr(os, "pidfd_open"):
-        return open(os.pidfd_open(pid), "rb", buffering=0)
-    queue = select.kqueue()
-    queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0, 0)
-    return queue
+        return open(os.pidfd_open(pid), "rb", buffering=0), False
+    if hasattr(select, "kqueue"):
+        queue = select.kqueue()
+        try:
+            queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0, 0)
+        except BaseException as error:  # closed on every way out
+            queue.close()
+            if isinstance(error, ProcessLookupError):
+                return None, True
+            raise
+        return queue, False
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        return None, False
+    raise RehearsalError("this system offers no way to see a set-up check's end without reaping it")
 
 
 def login_fields(text):
@@ -668,10 +680,10 @@ def _typed(value, kinds):  # a number must also be finite: 1e309 reads as infini
 def mistyped(event):  # the declared fields of ``event`` whose value is of a wrong type; a tool result's flag too
     blocks = _raw(event, ("message", "content")) if _raw(event, "type") == "user" else None
     flags = [block.get("is_error") for block in (blocks if isinstance(blocks, list) else [])
-             if isinstance(block, dict) and block.get("type") == "tool_result"]
+             if isinstance(block, dict) and block.get("type") == "tool_result" and "is_error" in block]
     return [key for key, kinds in _declared(event).items() if not (_raw(event, key) is None or
                                                                    _typed(_raw(event, key), kinds))] + \
-        [("message", "content", "is_error")] * any(flag is not None and type(flag) is not bool for flag in flags)
+        [("message", "content", "is_error")] * any(type(flag) is not bool for flag in flags)  # a null too
 
 
 def _named(status=None, error=None, terminal=None, stop=None, subtype=None):

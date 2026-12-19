@@ -487,12 +487,13 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             if isinstance(getattr(error, "usage", None), dict) and getattr(error, "kind", None):  # it ran: apart
                 abandon(private, error.kind, {"sessions": 1, **error.usage,
                                               "outcome": getattr(error, "outcome", "provider stop")})
-            if isinstance(error, KeyboardInterrupt):
-                raise
+            stop = error if isinstance(error, reader.ProviderStop) else error.__cause__
+            if not (isinstance(stop, reader.ProviderStop) and getattr(error, "kind", None)):  # a stop is counted,
+                raise  # an interrupt on its way out or not
             audit = load(private / "audit.json", {})
             stops = audit.setdefault("provider_stops", dict.fromkeys(KINDS_OF_SESSION, 0))
             stops[error.kind] += 1
-            audit["last_provider_stop"] = {k: v for k, v in error.details.items() if k in ("status", "error")}
+            audit["last_provider_stop"] = {k: v for k, v in stop.details.items() if k in ("status", "error")}
             write(private / "audit.json", audit)  # private; the next record written carries it
             raise  # III: no public record at a stop; one written then would lack the judgings done and the login
         except MomentChanged:
@@ -628,8 +629,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             cause = f"{type(error).__name__}: {error}"
             if judge.last is None and getattr(error, "usage", None):
                 judge.last = {"usage": error.usage}
-        if item["id"] in repeated:  # counted once it launched (an interrupt in its pause repeats nothing)
-            count_repeat(private)
+        if item["id"] in repeated and (judge.last is not None or not getattr(judge, "session_judge", False)):
+            count_repeat(private)  # counted once it launched: a launch that failed, or its pause, repeats nothing
         previous = judged.get(item["id"])
         earlier = [*previous.get("earlier", []), {k: previous[k] for k in ("cause", "usage") if k in previous}] \
             if previous else []  # III: a repeated judging overwrites nothing

@@ -531,7 +531,7 @@ def _wait_worker(route, done, held, seconds, grace):
         INTERRUPTS.ran = {"usage": getattr(got, "usage", box.get("error")) or {}, "outcome": getattr(
             got, "outcome", "provider stop" if "provider" in box else "interrupted")}
         if INTERRUPTS.pending():  # a worker not done is the caller's: stuck, never an interrupt's end
-            INTERRUPTS.end(**INTERRUPTS.ran)
+            INTERRUPTS.end(box.get("provider"), **INTERRUPTS.ran)  # a stop leaving: its cause, counted as one
     return not ended, box
 
 
