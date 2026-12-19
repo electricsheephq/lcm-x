@@ -166,11 +166,9 @@ class Account:
         tmp = tempfile.mkdtemp(dir=temp)
         try:
             env = child_env(claude, tmp, home)
-            status = subprocess.run([claude, "auth", "status", "--json"], env=env, cwd=tmp, capture_output=True,
-                                    text=True, timeout=60)
-            version = subprocess.run([claude, "--version"], env=env, cwd=tmp, capture_output=True, text=True,
-                                     timeout=60).stdout.strip()
-            found = login_fields(status.stdout)
+            status = _polled([claude, "auth", "status", "--json"], env, tmp)
+            version = _polled([claude, "--version"], env, tmp).strip()
+            found = login_fields(status)
             status = None  # the raw output is dropped at once, the four keys kept
         except (OSError, subprocess.SubprocessError):
             raise RehearsalError("the command line's login check failed") from None
@@ -183,6 +181,23 @@ class Account:
             raise RehearsalError("the login check names no organisation or no plan")
         identity = sha256(f"memory-experiment login\0{org}\0{plan}".encode()).hexdigest()
         return cls(claude, "claude.ai", version, identity, home, temp)
+
+
+def _polled(args, env, cwd, seconds=60):
+    """A set-up check's output. Its wait polls the count: one counted before starts nothing, one during kills it."""
+    if not INTERRUPTS.pending():
+        with subprocess.Popen(args, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True) as proc:
+            for _ in range(math.ceil(seconds / POLL)):
+                try:
+                    return proc.communicate(timeout=POLL)[0]
+                except subprocess.TimeoutExpired:
+                    if INTERRUPTS.pending():
+                        break
+            proc.kill()
+    if INTERRUPTS.pending():
+        INTERRUPTS.end()
+    raise subprocess.TimeoutExpired(args, seconds)
 
 
 def login_fields(text):
@@ -339,7 +354,10 @@ class Child:
             pass
         except OSError as error:  # "not permitted" or any other answer: the group is not proven gone
             raise Stuck("the process group is not proven gone") from error
-        self.proc.wait(KILL_GRACE)
+        try:
+            self.proc.wait(KILL_GRACE)
+        except Exception as error:  # a leader that cannot be reaped, or any other error: not proven gone
+            raise Stuck("the process group is not proven gone") from error
 
     def group_gone(self, until):
         """True once the group id answers "no such process" (checked until ``until``, monotonic): its end proven."""
@@ -596,6 +614,8 @@ def classify(child):
     result = next((e for e in reversed(events) if e.get("type") == "result"), None)
     output = max((i for i, e in enumerate(events) if e.get("type") == "assistant" and not e.get("error") and
                   _get(e.get("message"), "content")), default=-1)
+    if output >= 0 and _named(stop=_get(events[output].get("message"), "stop_reason")) == "session":
+        return "session", {}  # the last output decides first: a refusal or a limit of its own
     after = events[output + 1:]
     retry = [e for e in after if e.get("type") == "system" and e.get("subtype") == "api_retry"]
     rejected = [e for e in after if e.get("type") == "rate_limit_event" and
@@ -671,6 +691,10 @@ def stream_fault(child):
     results = [e for e in events if e.get("type") == "result"]
     if len(results) > 1:
         return f"the session gave {len(results)} results"
+    if any(type(e.get("is_error", False)) is not bool or not isinstance(e.get("subtype", ""), str) or
+           not isinstance(e.get("terminal_reason", ""), (str, type(None))) or
+           type(e.get("api_error_status")) not in (int, float, type(None)) for e in results):
+        return "the result has a field of the wrong type"
     return None
 
 
@@ -792,8 +816,6 @@ class _Claude:
             child.timed_out = ended_at > deadline and (child.stop_started is None or child.stop_started > deadline)
             ended = ended and not child.timed_out
             cleaned = True
-            if INTERRUPTS.pending():  # the judge's own wait saw it: the group is proven gone, the call ends
-                INTERRUPTS.end()
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
             kept = count_files(folder)
             init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
@@ -928,7 +950,7 @@ class ClaudeReader(_Claude, SessionRoute):
                 raise provider_failure(child)
             self.bound_unknown(child, outcome == "route error", not (state["proof"] or stream_fault(child) or kept))
         except ProviderStop as stop:
-            stop.usage = usage  # III: a session that ran is counted, a stopped one apart
+            stop.usage, self.account.unknown_in_a_row = usage, 0  # III: counted apart; a stop starts the streak again
             raise
         exchange, exchange_ids = [], []
         log = [{"request": i + 1} for i in range(len(state["requests"]))] + state["gate"]
@@ -1130,11 +1152,13 @@ class ClaudeJudge(_Claude, Judge):
         usage = mapped_usage(result, state["first"])
         usage["retries"] = retries(child)
         self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}
+        if INTERRUPTS.pending():  # its own wait saw it: the group is proven gone; the judging ran, counted apart
+            INTERRUPTS.end(usage=usage)
         answer = (result or {}).get("structured_output")
         given = answer.get("mark") if isinstance(answer, dict) else None
         stopped = provider_failure(child)
         if stopped and not (state["proof"] or stream_fault(child) or kept):
-            stopped.usage = usage
+            stopped.usage, self.account.unknown_in_a_row = usage, 0
             raise stopped
         cause = ("the call was over its time limit" if child.timed_out or child.cancelled else None) or \
             stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \

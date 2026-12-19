@@ -412,7 +412,9 @@ class _Interrupts:
     command (or one direct call of ``ask_session``, ``_bounded``, ``ClaudeJudge.mark``) and put back at its end, ONLY
     counts SIGINT. Every wait of the main thread polls the count; a counted interrupt is handled there, synchronously
     and once (cancel, the child's stop sequence, its group proven gone by ``Child.wait``), then ``end`` raises
-    ``KeyboardInterrupt``: the one place an interrupt ends a run. ``Stuck`` goes first when the proof fails."""
+    ``KeyboardInterrupt``: the one place an interrupt ends a run. ``Stuck`` goes first when the proof fails. The
+    ``chain`` command never puts the old handler back (``keep``); for a direct call, an interrupt in the instant after
+    the caller's handler is back is the caller's own and cannot be held: it may replace the call's outcome."""
 
     def __init__(self):
         self.count, self.depth, self.previous = 0, 0, None
@@ -421,7 +423,7 @@ class _Interrupts:
         self.count += 1
 
     @contextmanager
-    def installed(self):
+    def installed(self, keep=False):
         """The counting handler over whatever was there (main thread, outermost only), put back exactly at the end."""
         main = threading.current_thread() is threading.main_thread()
         outer = main and self.depth == 0
@@ -432,7 +434,7 @@ class _Interrupts:
             yield
         finally:
             self.depth -= main
-            if outer:  # signal.signal first runs a handler already due: an interrupt before this line is counted
+            if outer and not keep:  # signal.signal first runs a handler already due: one before this is counted
                 try:
                     signal.signal(signal.SIGINT, signal.SIG_DFL if self.previous is None else self.previous)
                 except KeyboardInterrupt:  # one right after: the call's outcome is set; it is counted, never lost
@@ -458,9 +460,11 @@ class _Interrupts:
     def pending(self):  # only inside a region: a count left by an earlier call is never read
         return bool(self.count) and self.depth > 0 and threading.current_thread() is threading.main_thread()
 
-    def end(self, cause=None):
+    def end(self, cause=None, usage=None, outcome="interrupted"):
         """The one place a run ends by an interrupt, reached only after the child's group is proven gone."""
-        raise KeyboardInterrupt from cause
+        error = KeyboardInterrupt()  # it carries the usage of a session that ran: counted apart
+        error.usage, error.outcome = usage, outcome
+        raise error from cause
 
     def wait(self, done, seconds):
         """A short polling wait for ``done`` on the main thread: True when it is set; False at ``seconds`` or as
@@ -503,7 +507,8 @@ def _wait_worker(route, done, box, seconds, grace):
         _cancel_and_wait(route, done)
         if "stuck" in box:
             raise box["stuck"]
-        INTERRUPTS.end()
+        got = box.get("result", box.get("step"))
+        INTERRUPTS.end(usage=getattr(got, "usage", box.get("error")), outcome=getattr(got, "outcome", "interrupted"))
     if "stuck" in box:
         raise box["stuck"]
     return not ended

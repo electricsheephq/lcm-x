@@ -2687,3 +2687,131 @@ def test_a_count_left_by_an_interrupted_call_is_never_read(tmp_path, places):
     claude = claude_route.ClaudeReader(login(fake(tmp_path, [{"steps": [{"reply": "row 1"}]}]), places))
     child, ended, _, _ = claude.run_child([], "stand-in input", 30, lambda *a: None)
     assert ended and not child.cancelled
+
+
+def test_a_leader_that_cannot_be_reaped_after_its_kill_is_stuck(monkeypatch):
+    """Fix3 1: a kill that succeeds while the leader cannot be reaped (``TimeoutExpired``) is "stuck", never the
+    error itself."""
+    child, _ = synthetic_child(monkeypatch)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.01, 0.01))
+    monkeypatch.setattr(claude_route, "KILL_GRACE", 0.01)
+    killed = []
+
+    def killpg(group, sig):
+        if sig == 0:
+            raise PermissionError("not yet")  # never proven gone
+        killed.append(sig)
+
+    def wait(timeout=None):
+        if killed:
+            raise subprocess.TimeoutExpired("claude", timeout)
+        return 0
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    child.proc.wait = wait
+    with pytest.raises(claude_route.Stuck):
+        child.wait(time.monotonic() + 1)
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
+    """Fix3 5: the version and login checks poll the count: one counted before starts neither, one that arrives
+    during them ends the check within the stop sequence's time."""
+    import signal
+    import threading
+
+    program = tmp_path / "slow-claude"
+    program.write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+    program.chmod(0o755)
+    started, real_popen, main = [], subprocess.Popen, threading.main_thread()
+
+    def popen(*args, **kwargs):
+        started.append(True)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    previous, begun = signal.signal(signal.SIGINT, signal.default_int_handler), time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with reader.INTERRUPTS.installed():
+                if when == "before":
+                    signal.raise_signal(signal.SIGINT)
+                else:
+                    threading.Timer(0.3, signal.pthread_kill, (main.ident, signal.SIGINT)).start()
+                claude_route.Account.check(str(program), home=places.home, temp=places.temp)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert (not started) if when == "before" else time.monotonic() - begun < sum(claude_route.STOP_GRACE) + 1
+
+
+def test_the_command_never_puts_the_handler_back(built, tmp_path, monkeypatch):
+    """Fix3 7: run as the command, ``chain`` keeps its counting handler until the process ends, so an interrupt
+    right after the run's end cannot replace its "stuck" exit."""
+    import runpy
+    import signal
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(claude_route.Account, "check", lambda program, **kw: SimpleNamespace(
+        claude=program, home=kw["home"], temp=kw["temp"], ended_at=None, version="fake", identity="invented"))
+    monkeypatch.setattr(chain, "_chain", lambda *a, **k: (_ for _ in ()).throw(reader.Stuck("not proven gone")))
+    monkeypatch.setattr(sys, "argv", ["run.py", "chain", "--built", str(built.base / "built"), "--cases",
+                                      str(built.path), "--out", str(tmp_path / "out"), "--reader", "claude-p",
+                                      "--judge", "claude-p", "--claude", str(tmp_path / "fake-only"),
+                                      "--claude-home", str(tmp_path / "h"), "--claude-temp", str(tmp_path)])
+    sent, returns = [], []
+
+    def tracer(frame, event, arg):  # an interrupt as the run's handler region ends (its second return: the first
+        if frame.f_code.co_name == "installed" and frame.f_code.co_filename == reader.__file__:  # is the yield)
+            def at_return(frame, event, arg):
+                if event == "return" and len(returns.append(True) or returns) == 2:
+                    sent.append(True)
+                    signal.raise_signal(signal.SIGINT)
+                return at_return
+            return at_return
+        return None
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    caught = None
+    try:
+        sys.settrace(tracer)
+        try:
+            runpy.run_module("bench.instruments.memory_experiment.run", run_name="__main__")
+        except BaseException as error:  # noqa: BLE001
+            caught = error
+        finally:
+            sys.settrace(None)
+        kept = signal.getsignal(signal.SIGINT)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert sent and isinstance(caught, SystemExit) and caught.code == 3, repr(caught)
+    assert kept == reader.INTERRUPTS._handler
+
+
+def test_an_interrupt_counted_in_set_up_ends_as_the_interrupt(built, tmp_path, monkeypatch, capsys):
+    """Fix3 8: an error that reaches the command's top level in set-up after an interrupt was counted ends as the
+    interrupt (130), not as a refusal (2)."""
+    import signal
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    def refused(program, **kwargs):
+        signal.raise_signal(signal.SIGINT)
+        raise RehearsalError("the command line `claude` was not found")
+
+    monkeypatch.setattr(claude_route.Account, "check", refused)
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                         str(tmp_path / "out"), "--reader", "claude-p", "--judge", "claude-p", "--claude",
+                         str(tmp_path / "fake-only"), "--claude-home", str(tmp_path / "h"), "--claude-temp",
+                         str(tmp_path)])
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    err = capsys.readouterr().err
+    assert code == 130 and len(err.splitlines()) == 1 and "interrupted" in err

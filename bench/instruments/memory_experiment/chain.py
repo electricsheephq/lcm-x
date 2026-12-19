@@ -72,7 +72,7 @@ RUN = {
     # III: what ran in a case a stop cut off (done again, counted once above) and a session a provider stop ended.
     "abandoned?": {"sessions": {kind: int for kind in KINDS_OF_SESSION},
                    "tokens": {kind: {k: int for k in reader.USAGE} for kind in KINDS_OF_SESSION},
-                   "outcomes": {f"{o}?": int for o in (*reader.OUTCOMES, "provider stop")}},
+                   "outcomes": {f"{o}?": int for o in (*reader.OUTCOMES, "provider stop", "interrupted")}},
 }
 
 
@@ -275,7 +275,7 @@ def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, s
         count_session(private, kind)
         try:
             return reader.ask_session(route, shown, spec, seconds=step_seconds, interval=interval)
-        except reader.ProviderStop as error:
+        except (reader.ProviderStop, KeyboardInterrupt) as error:
             error.kind = kind
             raise
     if interval is not None:
@@ -478,10 +478,16 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
         try:
             return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
                           cap=cap, step_seconds=step_seconds, kind=kind)
-        except reader.ProviderStop as error:
+        except (reader.ProviderStop, KeyboardInterrupt) as error:
             private = out / PRIVATE
-            if isinstance(getattr(error, "usage", None), dict):  # the stop's own session ran: counted apart
-                abandon(private, error.kind, {**error.usage, "sessions": 1, "outcome": "provider stop"})
+            for owner in (route, judge):  # every stop of the run starts the "unknown" streak again
+                if getattr(owner, "account", None) is not None:
+                    owner.account.unknown_in_a_row = 0
+            if isinstance(getattr(error, "usage", None), dict) and getattr(error, "kind", None):  # it ran: apart
+                abandon(private, error.kind, {"sessions": 1, **error.usage,
+                                              "outcome": getattr(error, "outcome", "provider stop")})
+            if isinstance(error, KeyboardInterrupt):
+                raise
             audit = load(private / "audit.json", {})
             stops = audit.setdefault("provider_stops", dict.fromkeys(KINDS_OF_SESSION, 0))
             stops[error.kind] += 1
@@ -612,7 +618,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             write(private / "audit.json", audit)
         try:
             given = judge.mark(dict(item))
-        except reader.ProviderStop as error:
+        except (reader.ProviderStop, KeyboardInterrupt) as error:
             error.kind = "judge"
             raise
         except reader.Stuck as error:

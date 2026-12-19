@@ -414,3 +414,87 @@ def test_the_person_sheet_is_drawn_from_the_replies(built, tmp_path, places, mon
     key = chain.load(private / "person-key.json")
     assert all(second["cases"][e["case"]]["arms"][e["arm"]]["outcome"] == "reply" for e in key.values())
     assert all(e["by"] == "judge" and e["mark"] == "wrong" for e in key.values() if e["by"] != "code")
+
+
+_REFUSED = {"type": "assistant", "message": {"content": [{"type": "text", "text": "no"}], "stop_reason": "refusal"}}
+
+
+@pytest.mark.parametrize("events", [[_REFUSED, _RECOVERED, _result(api_error_status=429)], [_REFUSED, _RECOVERED]])
+def test_the_last_output_decides_first(events):
+    """Fix3 3: when the model's last output carries a cause of the session's own (a refusal), the session failed,
+    even if a provider error follows it."""
+    child = SimpleNamespace(events=events)
+    assert claude_route.classify(child)[0] == "session" and claude_route.provider_failure(child) is None
+
+
+@pytest.mark.parametrize("odd", [{"is_error": []}, {"terminal_reason": {}}, {"subtype": 1},
+                                 {"api_error_status": "200"}])
+def test_a_result_field_of_a_wrong_type_makes_the_stream_unsound(built, tmp_path, places, odd):
+    """Fix3 4: a result field of a wrong type makes the stream unsound: a failed session, never a reply; it keeps
+    its tokens and its count."""
+    rules = [{"steps": [{"reply": "Row 1.", "result": odd}]}]
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert outcome == "route error" and reply is None and counts["sessions"] == 1 and counts["output_tokens"] > 0
+    assert any("wrong type" in str(entry.get("cause")) for entry in log)
+
+
+def test_a_named_provider_stop_starts_the_unknown_streak_again(built, tmp_path, places):
+    """Fix3 6: the "unknown" streak starts again at every stop, a named provider stop included."""
+    unknown, named = {"mode": "provider", "steps": []}, {"mode": "provider_status", "steps": []}
+    route = claude_route.ClaudeReader(login(fake(tmp_path, [unknown]), places))
+
+    def call(rule):
+        return session_of(tmp_path, places, built, [rule], route=route)[0][0]
+
+    assert [call(unknown), call(unknown)] == ["route error", "route error"]
+    with pytest.raises(reader.ProviderStop):
+        call(named)
+    assert [call(unknown), call(unknown)] == ["route error", "route error"]
+    with pytest.raises(reader.ProviderStop):
+        call(unknown)
+
+
+@pytest.mark.parametrize("kind", ["reader", "control", "judge"])
+def test_a_session_ended_by_an_interrupt_is_counted_apart(built, tmp_path, places, monkeypatch, kind):
+    """Fix3 2: the session in work, or just finished, when an interrupt is handled goes to ``abandoned``; after the
+    interrupt and a continued run, started = counted + abandoned for readers, controls and judgings."""
+    import signal
+    import threading
+    import time
+
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "wrong"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    judge = claude_route.ClaudeJudge(route.account)
+    out, main, sent = tmp_path / "run", threading.main_thread(), []
+    real_session, real_run_child = claude_route.ClaudeReader.session, claude_route.ClaudeJudge.run_child
+
+    def session(self, shown, *args):  # in the worker: the session ends, then the interrupt comes
+        got = real_session(self, shown, *args)
+        if not sent and (prompt.CONTROL in shown.user) == (kind == "control"):
+            sent.append(True)
+            signal.pthread_kill(main.ident, signal.SIGINT)
+            time.sleep(0.2)
+        return got
+
+    def run_child(self, *args, **kwargs):  # the judge, on the main thread
+        got = real_run_child(self, *args, **kwargs)
+        if not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+        return got
+
+    if kind == "judge":
+        monkeypatch.setattr(claude_route.ClaudeJudge, "run_child", run_child)
+    else:
+        monkeypatch.setattr(claude_route.ClaudeReader, "session", session)
+    with pytest.raises(KeyboardInterrupt):
+        chain.chain(built.base / "built", built.path, out, route, judge)
+    monkeypatch.undo()
+    fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                    {"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "wrong"}]}])
+    record = chain.chain(built.base / "built", built.path, out, route, judge)
+    assert sent and record["abandoned"]["sessions"][kind] >= 1
+    for name in chain.KINDS_OF_SESSION:
+        assert record["sessions_started"][name] == record["sessions_counted"][name] + \
+            record["abandoned"]["sessions"][name], name

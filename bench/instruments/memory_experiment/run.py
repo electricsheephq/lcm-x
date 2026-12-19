@@ -251,7 +251,7 @@ def verify(out, words_path=None):
     return "\n".join(lines) + "\n", failed
 
 
-def main(argv=None):
+def main(argv=None, *, command=False):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("asof")
@@ -289,14 +289,19 @@ def main(argv=None):
         return _run(args)
     from .reader import INTERRUPTS
 
-    with INTERRUPTS.installed():  # the run's one handler; it counts SIGINT and is put back after the exit code is set
+    with INTERRUPTS.installed(keep=command):  # the run's one handler; as the command, never put back
         return _run(args)
+
+
+def _interrupted():
+    print("memory experiment interrupted; run the same command to continue the run", file=sys.stderr)
+    return 130
 
 
 def _run(args):
     from bench.instruments.exact_rerun_rehearsal.run import isolated_home
 
-    from .reader import ProviderStop, Stuck
+    from .reader import INTERRUPTS, ProviderStop, Stuck
 
     guard = None
     try:
@@ -338,15 +343,18 @@ def _run(args):
         print(str(error), file=sys.stderr)
         return 75
     except KeyboardInterrupt:  # after the child's group was proven gone
-        print("memory experiment interrupted; run the same command to continue the run", file=sys.stderr)
-        return 130
+        return _interrupted()
     except Stuck:
         print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
               "then run the same command to continue the run", file=sys.stderr)
         return 3
     except RehearsalError as error:
+        if INTERRUPTS.pending():  # an interrupt counted in set-up ends the run as the interrupt
+            return _interrupted()
         print(f"memory experiment failed: {error}", file=sys.stderr)
     except Exception as error:  # Fail without printing store-derived exception text.
+        if INTERRUPTS.pending():
+            return _interrupted()
         blocked = guard is not None and guard.attempted.is_set()
         print("memory experiment failed: " + ("socket attempt blocked" if blocked else
               f"during {args.command} ({type(error).__name__})"), file=sys.stderr)
@@ -354,4 +362,4 @@ def _run(args):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(command=True))
