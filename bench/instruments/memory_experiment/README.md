@@ -233,9 +233,10 @@ out under stage 1's reason and is counted; the others run), and for each case th
    case, punctuation and identifiers count. For a case without an answer, "does not know, with a reason" counts
    as right. Every other reply goes to the judge as question, expected, stale, reply and the set of marks, under a
    random id from the operating system's randomness, in a random order; the key to case and arm is a separate
-   private file. One reply in ten (rounded up), code's marks included and only replies (no failed run, no limit), is
-   drawn with the run's private key onto the person's sheet, under random
-   ids, in a random order, without arm or machine mark; the public record says only how many.
+   private file. One reply in ten (rounded up), code's marks included and only replies (including those
+   whose judging failed, no reader failure or limit), is drawn with the run's private key onto the person's
+   sheet, under random ids, in a random order, without arm or machine mark; the public record says only how
+   many.
 5. **Records (D8).** `run.json` is public and checked against an allowlist: the two route names (from the fixed
    lists `reader.NAMES` and `marks.NAMES`), the counter, window, set-aside, reserve, cap, step limit, the case
    file's hash,
@@ -290,26 +291,31 @@ server and nothing else (no skill, command, extra folder or output style, no key
 mode, built-in plugins and agents only, an empty memory folder), and the working folder made for the session;
 listed calls and answers must match the gate's log, with the gate-stop exception below; the command line's session
 folder for the working folder must hold no file; the result event is checked, never the exit code, in the order
-below. An abnormal end is never a reply: a stream line that cannot be read or is not UTF-8, a crash of the thread
-that reads the stream, a compaction or a compacting status, a hook, any stop reason but the ordinary end of a turn
-(`end_turn`; for the judge its structured-output call), an error result, an empty result, no result or more than
+below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
+stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a compaction
+or a compacting status, a hook, any stop reason but the ordinary end of a turn (`end_turn`; for the judge
+its structured-output call), an error result, an empty result, no result or more than
 one. The reader and control
 use `--step-seconds` (1200 by default for `claude-p`); `judge.mark` uses the judge's 600-second deadline
-regardless of `--step-seconds`. The session's limit runs from its start through preparation, launch, the child's
-run and the reading of its end; the clock is read once there, and that limit does not cut off the harness's own
-checking of a finished session. A failure that arrives after the deadline is a timeout too. The pause between
-sessions is outside the limit, with one spacing clock for reader, control and judge. A session over its limit is
-interrupted, then terminated, then killed if needed; a separate backstop of the limit plus three grace periods
-cancels a reader or control worker that has not returned, waits for cleanup and stops the run as stuck if it still
-does not return.
-A call past the limit of calls or after the room was used up stops the session. The child's environment is
+regardless of `--step-seconds`. The session's limit runs from its start through preparation, launch, the
+child's run and the reading of its end; the clock is read once there. A stop the harness began before the
+deadline is not a timeout. That clock reading does not cut off the harness's own checking of a finished
+session. A launch or route error that arrives after the deadline is a timeout too. The pause between
+sessions is outside the limit, with one spacing clock for reader, control and judge. A session over its
+limit is interrupted, then terminated, then killed if needed; a separate backstop of the limit plus three
+grace periods cancels a reader or control worker that has not returned, waits for cleanup and stops the run
+as stuck if it still does not return. If the worker returns during cleanup, the backstop gives a timeout
+even when the child finished in time and only the harness's checking took too long.
+A call past the limit of calls or after the room was used up stops
+the session. The child's environment is
 built from nothing (PATH, the home folder from `--claude-home` or the password database, the locale, its temp
 folder, the user and four privacy switches); no variable of the surrounding process named `ANTHROPIC_*` or
 `CLAUDE_*` reaches it. Before a run, `claude auth status` must report a subscription login with an organisation and
 a plan; only those fields are read, and the run is bound to a hash of the two in its private state. Nothing in any
 reply, call, answer, stream or sheet is replaced. The judge `claude-p` is one session per judging, its first message
 proved as strictly (its one tool the command line's structured-output tool, no tool server), bound to the list of
-marks by a schema; a mark outside the list is a failed judging; its marks are written after each call, and its
+marks by a schema; another tool call or a mark outside the list is a failed judging; its marks are written
+after each call, and its
 raw stream and error output are kept as private files. Every file of the route and the gate server is created new
 with mode 600 and none is written again after it is removed. Counted besides the scripted counts: the provider's
 input (uncached and cache writes), cache reads and output, the provider's count of the first request
@@ -321,7 +327,10 @@ judge's usage and time over every saved judging, failed attempts included. The p
 (the largest `attempt` of known `system/api_retry` events in each session; the judge's as `judge_retries`), provider
 stops by session kind (`provider_stops`, including the stop after three unknown errors), and failed judgings tried
 again on a continued run (`judgings_repeated`); the last provider stop keeps only a numeric status and an error
-word from a fixed list, never its text. Sessions are spaced by `--spacing` (2 s). The route's fingerprint
+word from a fixed list when present, never its text. Sessions of a case cut off by a stop, and the
+provider-stop session itself, are kept privately and counted apart as `abandoned`: sessions, tokens and
+retries by kind, and the discarded outcomes. Sessions are spaced by `--spacing` (2 s). The route's
+fingerprint
 (model, the command line's version, the flags, the switches, the login's private identity, the spacing) is bound
 in the run's state. **The command line adds text of its own to every session that nothing switches off under a
 subscription login** (an agent-kit line, the account's address, the working folder, platform, shell, OS version,
@@ -348,7 +357,8 @@ it used or how it searched.
    an error result, and a successful answer is a failure; the stopped call's own answer may be missing;
 5. every listed call matched with its own gate entry by id and tool name, and each answer the model saw compared by
    hash with its own call's entry: a difference is a failure;
-6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; anything else is a failure.
+6. the child ended by itself, the stop reason is the ordinary end of a turn and the result is successful,
+   without an error cause and with nonempty reply text: "reply"; anything else is a failure.
 
 The judge gives a trustworthy provider stop the same precedence, then checks the time limit, the stream and first
 message, kept files, calls outside its list, and its ordinary end (the structured-output call) with a valid mark.
@@ -368,10 +378,11 @@ from the host's messages of that day. Arm G's search is a plain search in Python
 toward the 20 in the scripted loop; a session that fails for a call outside the list loses that case from its pair
 (`outside_list` counts the sessions with such calls, whatever decided their outcome). Each moment's export is about
 a third of its store's size. The room charged for a call counts its name, arguments, a notice and its answer as
-JSON; a route's own framing of the exchange is not counted. A killed reader case is asked again from the start
-and its first requests and tokens are not counted, so the cost of an
-interrupted run is understated by the repeated cases, though sessions set up are counted; a kill during judging
-repeats the pending judge calls. G's export holds no `lcm_describe` structure and no `observed_at` that
+JSON; a route's own framing of the exchange is not counted. An unfinished reader case is asked again from
+the start. Sessions that finished before a handled stop cut the case off are counted under `abandoned`,
+with their tokens, retries and discarded outcomes; a hard kill can lose counts not yet saved, though saved
+session-start counts stay. A kill during judging repeats the pending judge calls.
+G's export holds no `lcm_describe` structure and no `observed_at` that
 `lcm_recall` shows beside a message's event time.
 
 ### Commands (stage 2)
@@ -397,17 +408,23 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 ```
 
 A named provider failure stops the command with exit code 75, only after the first message's proof and the
-stream's soundness hold and no session files were kept. Provider causes are status 401, 403, 429 or 500 to 599;
-a named rate limit, overload, failed sign-in, billing or account hold, server or cloud-credential error; an API
-error with no session cause; or, with no result, a retry, rejected rate limit or provider word after the model's
-last output. A result that is not a success, a prompt too long, an output limit, an invalid request, an unknown
-model, or status 400, 404, 413 or 422 fails its session and is not retried. An error result naming neither fails
-its session; three such sessions in a row stop the command with exit code 75 and the word "unknown", counted
-under `provider_stops`. The streak is shared by reader, control and judge within one invocation and starts again
-after a stop. A provider stop is no arm's failure: an unfinished reader case is not settled, completed cases stay,
-and the same command does the unfinished case again; during judging it keeps the reader's reply. No public
-record is written at the stop; its counts stay in the private audit until the next public record is written.
-Retries followed by an ordinary result are counted and do not change its outcome.
+stream's soundness hold and no session files were kept. With no session cause, provider causes are status
+401, 403, 429 or 500 to 599; a named rate limit, overload, failed sign-in, billing or account hold, server
+or cloud-credential error; an API error with no session cause; or retries or a rejected rate limit with no
+session cause when the result reports an error. Only evidence after the model's last output counts, apart
+from the result; without a result the last retry, rejected rate limit or assistant error decides. A
+refusal, the session's own turn limit, a prompt too long, an output limit, an invalid request, an unknown
+model, or status 400, 404, 413 or 422 is a session cause and fails the session even with a reply and an
+ordinary end. A failed result subtype with no provider evidence also fails its session. An error result
+naming neither fails its session; three such error results in a row from sound streams stop the command
+with exit code 75 and the word "unknown", counted under `provider_stops`. Any other outcome, a failure to
+launch included, starts the count again. The streak is shared by reader, control and judge within one
+invocation and starts again after a stop. A provider stop is no arm's failure: an unfinished reader case is
+not settled, completed cases stay, and the same command does the unfinished case again whole, asking its
+arms anew even if one had failed. The discarded outcomes and sessions stay privately and under `abandoned`;
+during judging it keeps the reader's reply. No public record is written at the stop; its counts stay in the
+private audit until the next public record is written. Retries followed by an ordinary successful result
+with no session cause are counted and do not change its outcome.
 
 `tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
 the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the
@@ -434,16 +451,20 @@ its export and unfinished case before they can be reused; completed, hash-checke
 invalid and cannot be continued, even after the moment is restored; start in a fresh output folder.
 Saved cases and exports are checked against their moment hashes before reuse. An export records its source
 hash before reading and checks it after reading; its private binding also covers the export's bytes.
-A judge exception other than a provider stop or stuck cleanup gives the public outcome "judge error" and mark
-"the run failed"; its cause stays in the private judged record, and continuation retries the judging of the
-unchanged reply under its existing label. Every saved attempt keeps its record and counts; the person's sheet,
-its ids and its binding stay, and only the key's mark for a row whose judging failed changes.
-A run admits one invocation at a time. Each launched child has a private process-group receipt; a continuation
-refuses a group still present or an uncertain launch. Verify that group has stopped before retrying; remove an
-uncertain receipt only after independently establishing cleanup. An operator's interrupt reaches the caller as
-`KeyboardInterrupt` only after the child's whole process group is proven gone (its id answers "no such process"),
-wherever it arrives; repeated interrupts do not shorten cleanup, and if that proof fails or the worker could not
-end its child, the run stops as stuck. A real session runs only on the main thread.
+A judge exception other than an operator interrupt, a provider stop or stuck cleanup gives the public
+outcome "judge error" and mark "the run failed"; its cause stays in the private judged record, and
+continuation retries the judging of the unchanged reply under its existing label. Every saved attempt keeps
+its record and counts; the person's sheet, its ids and its binding stay, and only the key's mark for a row
+whose judging failed changes. A run admits one invocation at a time. Each launched child has a private
+process-group receipt; a continuation refuses a group still present or an uncertain launch. Verify that
+group has stopped before retrying; remove an uncertain receipt only after independently establishing
+cleanup. The operator's interrupt is counted by a handler that never raises into the run; each main-thread
+wait polls the count. An interrupt handled there cancels the session, stops the child and proves that its
+whole process group is gone (its id answers "no such process"). The command then ends with exit code 130
+and one line; repeated interrupts do not shorten cleanup. If that proof fails or the worker could not end
+its child, it stops as stuck, with exit code 3 and one line. An interrupt counted during setup followed by
+a refusal, or after the chain returns, can leave the command's own outcome unchanged. A real session runs
+only on the main thread.
 Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
 which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
 rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.
