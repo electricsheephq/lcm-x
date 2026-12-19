@@ -35,13 +35,15 @@ COMMAND = "doctor repair stuck-window"
 CANDIDATE = "stuck_window_candidate:S"
 RESET = "stuck_window_reset:S"
 WARNING = "LCM stuck-window reset: "
+SECOND_CHOICE = LCMEngine._retry_covered_leaf
 
 
 @pytest.fixture(autouse=True)
-def enable_escape(monkeypatch):
-    from hermes_lcm.engine import LCMEngine
-
+def stuck_without_the_repair(monkeypatch):
+    """Compaction frees these chats by itself since #3202. The repair stays for a chat that it cannot prove, so these
+    tests take its second choice away."""
     monkeypatch.setattr(LCMEngine, "_retained_escape_enabled", True)
+    monkeypatch.setattr(LCMEngine, "_retry_covered_leaf", lambda *_args: None)
 
 
 @pytest.fixture
@@ -418,7 +420,8 @@ def test_refusal_scan_queries_only_candidate_leaf_sources(tmp_path, summaries, l
     "tool_pair", "empty_calls", "list_content", "externalized", "externalized_changed",
     "stored_name", "host_only_name",
 ])
-def test_reset_real_window_shapes(tmp_path, summaries, lines, shape):
+@pytest.mark.parametrize("by_itself", [False, True], ids=["repair", "by-itself"])
+def test_reset_real_window_shapes(tmp_path, monkeypatch, summaries, lines, shape, by_itself):
     from hermes_lcm.externalize import extract_externalized_ref, load_externalized_payload
 
     fields = {8: {}}
@@ -476,6 +479,17 @@ def test_reset_real_window_shapes(tmp_path, summaries, lines, shape):
         assert [row["message_uid"] for row in copies] == [f"retained-{i:04d}" for i in fields]
         if shape.startswith("externalized"):
             assert copies[1]["content"].startswith("[R0009]")
+        if by_itself:
+            monkeypatch.setattr(LCMEngine, "_retry_covered_leaf", SECOND_CHOICE)
+            stored, frontier = _rows(engine), _frontier(engine)
+            out, step = _pass(engine, view, lines)
+            if shape == "externalized_changed":  # its text is stored nowhere, and the prompt held it only in part
+                assert step["reason"] == LINEAGE and step["frontier"] == frontier
+                assert all(copy in out for copy in copies)
+            else:
+                assert step["reason"] == "" and step["frontier"] > frontier and len(out) < len(view) - 700
+            assert _rows(engine) == stored
+            return
         view, step = _pass(engine, view, lines)
         assert step["reason"] == LINEAGE
         before = _snapshot(engine)

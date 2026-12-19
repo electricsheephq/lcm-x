@@ -27,7 +27,7 @@ import json
 import logging
 import time
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
@@ -39,9 +39,17 @@ from .fresh_tail import tool_group_safe_end
 from .ingest_protection import quarantine_suspicious_assistant_messages
 from .lifecycle_state import provisional_publication_owners, select_unpublished_provisional_rows
 from .message_analysis import _tool_call_id
-from .head_copy import is_known_head_copy
-from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _has_lossy_redacted_identity
-from .store import _MESSAGE_SELECT_COLUMNS
+from .head_copy import has_head_copy_shape, is_known_head_copy
+from .message_content import _TEXT_PART_TYPES, _part_type, normalize_content_value, text_content_for_pattern_matching
+from .reconcile import (
+    _HERMES_PRUNED_TOOL_PLACEHOLDER,
+    _OOB_MESSAGE_BLOCK_RE,
+    _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
+    _emission_identity,
+    _has_lossy_redacted_identity,
+)
+from .store import _MESSAGE_SELECT_COLUMNS, _normalize_observed_at
+from .summary_prefix import complete_summary_coverage
 from .summary_stamps import stamped_leaf_transcript_cap
 from .tokens import count_message_tokens
 
@@ -87,6 +95,11 @@ class HiddenBacklog(NamedTuple):
 
     def __bool__(self) -> bool:
         return self.rows > 0
+
+
+def _steer_blocks(row) -> tuple:
+    """The user's instructions inside a row. Its identity leaves them out, so they are compared on their own."""
+    return tuple(_OOB_MESSAGE_BLOCK_RE.findall(normalize_content_value(row.get("content")) or ""))
 
 
 class StoreCompleteMixin:
@@ -213,6 +226,254 @@ class StoreCompleteMixin:
             (str(sorted(store_ids)),),
         ).fetchall()
         return {int(row[0]) for row in found}
+
+    def _uid_shown_summary_nodes(self, row):
+        text = row.get("content")
+        if isinstance(text, list) and all(_part_type(part) in _TEXT_PART_TYPES for part in text):
+            text = text_content_for_pattern_matching(text)
+        if row.get("role") not in ("user", "assistant") or not isinstance(text, str):
+            return ()
+        if text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
+            separator, until, found = "\n\n---\n\n", 0, ()
+            for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text):
+                start = header.start()
+                if start >= until and text.endswith(separator, 0, start):
+                    end, nodes = self._verified_lcm_summary_prefix(text[start:])
+                    if nodes:  # the kept request can quote an earlier run: the last one is this list's own
+                        found, until = nodes, start + end
+            if found:
+                return found
+        return self._verified_lcm_summary_prefix(text)[1]
+
+    def _rows_covered_by_summaries(self, messages, leaves, *, aside):
+        """Prove covered occurrences in whole tool groups, outside anchors and the fresh tail.
+
+        Return coverage, summary head and group proofs, resolved host rows, and the retry boundary.
+        """
+        resolved = self._host_uid_resolve(messages, covered_aside=True)
+        frontier = self._store_complete_frontier()
+        folded = self._load_folded_tail_lineage(messages)
+        keep = {(self._load_retained_user_anchor_row() or {}).get("store_id"), folded[1]["store_id"] if folded else None}
+        leading, tail, original = aside
+        candidates = {i: {row["store_id"]} for i, row in resolved.items() if leading <= i < tail}
+        ordered = {}
+        if self._uid_recognition_allowed():
+            ordered = self._ordered_aside_sources(messages, resolved, leading, tail)
+            candidates.update((i, ids) for i, ids in ordered.items() if i not in resolved)
+        eligible = {i: ids for i, ids in candidates.items() if max(ids) <= frontier and not ids & keep}
+        head_proof = self._aside_summary_heads(messages, leading, tail, folded, frontier, candidates, eligible, original)
+        if head_proof is None:
+            return None
+        heads, owners_by_message, displaced = head_proof
+        candidates = eligible
+        ids = set().union(*candidates.values())
+        covered = self._aside_summary_coverage(leaves, ids)
+        drop = {i for i, possible in candidates.items() if possible <= covered}
+        for i in sorted(drop & ordered.keys()):
+            if candidates[i] is not ordered[i]:
+                continue  # A resolved ID or a summary carrier's recorded source supplied this proof.
+            if own_rows := self._aside_own_rows(messages[i]):
+                candidates[i] = candidates[i] & own_rows
+                if not candidates[i]:
+                    tail = i
+                    drop = {j for j in drop if j < tail}
+                    break
+        owners, groups = {}, {}
+        for i, message in enumerate(messages):
+            role = message.get("role")
+            if role in ("user", "system"):
+                owners.clear()
+            elif role == "assistant" and (calls := {_tool_call_id(call) for call in message.get("tool_calls") or ()} - {""}):
+                groups[i] = {i}
+                owners.update((call_id, i) for call_id in calls)
+            elif role == "tool" and (owner := owners.get(str(message.get("tool_call_id") or "").strip())) is not None:
+                groups[owner].add(i)
+        drop = {i for i in drop if messages[i].get("role") in {"user", "assistant", "tool"}
+                and (not messages[i].get("tool_calls") or i in groups)
+                and not self._has_independent_api_content(messages[i])}
+        drop.difference_update(*(group for group in groups.values() if not group <= drop))
+        for owner, group in groups.items():
+            calls = [_tool_call_id(call) for call in messages[owner]["tool_calls"]]
+            results = [str(messages[i].get("tool_call_id") or "").strip() for i in group - {owner}]
+            if not all(calls) or len(set(calls)) != len(calls) or Counter(calls) != Counter(results):
+                drop.difference_update(group)
+        attached = set().union(*groups.values())
+        drop.difference_update(i for i in drop.copy() if messages[i].get("role") == "tool" and i not in attached)
+        return {i: candidates[i] for i in drop}, heads, groups, owners_by_message, displaced, resolved, tail
+
+    def _aside_summary_heads(self, messages, leading, tail, folded, frontier, matched, candidates, original):
+        """A generated head has no source of its own. A carrier still needs its user's source."""
+        occurrences = self._compress_occurrences or {}
+        placed = self._compress_run.store_ids_by_message_id or {}
+        heads, owners, displaced = {}, {}, {}
+        for i in range(leading, tail):
+            row = messages[i]
+            text = text_content_for_pattern_matching(row.get("content"))
+            if not has_head_copy_shape(text):
+                break
+            if self._LCM_SUMMARY_PART_HEADER_RE.match(text) and not any(
+                row.get(key) for key in ("api_content", "name", "tool_calls", "tool_call_id")
+            ):
+                boundary = self._dag.coverage_end(
+                    self._uid_shown_summary_nodes(row), conversation_id=self._conversation_id, session_id=self._session_id,
+                )
+                if not boundary or boundary > frontier:
+                    candidates.pop(i, None)
+                    break
+                if i not in matched and self._survival_scaffold(row, placed) and not row.get("_absorbed_message_uids"):
+                    uid = row.get("message_uid")
+                    if (isinstance(uid, str) and uid and self._host_uid_engine_uids({uid})
+                            or uid is None and not row.get("timestamp")):
+                        candidates[i] = set()
+                        heads[i] = 0
+                        continue
+                remainder = self._generated_context_carrier_remainder(row)
+                entry, _ = occurrences.get(id(row), (None, None))
+                source = None
+                index = entry.output_index if entry else None
+                if index is not None and index < len(original) and original[index] is row and self._emission_proof_matches_binding(
+                    self._active_emission_proof(), self._emission_binding(),
+                ):
+                    source = (entry.retained_source or {}).get("store_id")
+                if source is None and folded and folded[0] is row:
+                    source = folded[1]["store_id"]
+                if remainder is not None and type(source) is int and source > 0:
+                    stored = self._store.get(source)
+                    if (stored and stored.get("role") == "user" and stored.get("content") == remainder
+                            and (source <= frontier or stored.get("conversation_id") == self._conversation_id
+                                 and self._identity_anchor_owned(stored, self._load_compression_carry_ranges()))):
+                        if source > frontier:
+                            holders = [j for j, message in enumerate(messages)
+                                       if i != j and placed.get(id(message)) == source]
+                            if holders:
+                                proofs = {j: self._aside_claim_row(messages[j], matched.get(j)) for j in (i, *holders)}
+                                winners = [j for j, sid in proofs.items() if sid == source]
+                                if None in proofs.values() or len(winners) != 1 or source in owners.values():
+                                    return None
+                                winner = winners[0]
+                                owners[id(messages[winner])] = source
+                                displaced.update((id(messages[j]), proofs[j]) for j in holders if j != winner)
+                                # The recorded source is only a hint when a live message also claims it.
+                                source = proofs[i]
+                                if (not entry or entry.kind != "carrier"
+                                        or entry.suffix_length != len(remainder.strip().encode("utf-8"))):
+                                    return None
+                        heads[i] = source
+                        if source <= frontier:
+                            candidates[i] = {source}
+                        else:
+                            candidates.pop(i, None)
+                        continue
+                if (remainder is not None and i in candidates and entry and entry.kind == "carrier"
+                        and entry.suffix_length == len(remainder.strip().encode("utf-8"))):  # nothing was added to our row
+                    heads[i] = max(candidates[i])  # by text: every stored row it can be lies at or below the frontier
+                    continue
+            candidates.pop(i, None)
+            break
+        return heads, owners, displaced
+
+    def _aside_own_rows(self, message, uid_sid: int | None = None) -> set[int]:
+        """Rows named by a resolved host ID or by a known session timestamp. An empty set means neither did."""
+        if uid_sid is not None:
+            return {uid_sid}
+        stamp = _normalize_observed_at(message.get("timestamp"))
+        if stamp is None:
+            return set()
+        rows = self._store.find_rows_by_observed_at(
+            self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
+        )
+        return {row["store_id"] for row in rows}
+
+    def _aside_claim_row(self, message, possible):
+        """One independently identified row, with no contradictory host stamp."""
+        if not possible or len(possible) != 1:
+            return None
+        sid = next(iter(possible))
+        if not message.get("message_uid"):
+            own_rows = self._aside_own_rows(message)
+            if own_rows and sid not in own_rows:
+                return None
+        return sid
+
+    def _aside_stored_copy(self, message, sid):
+        """Whether stored row ``sid`` is a copy of this message: its own stamp, role and content."""
+        stamp = _normalize_observed_at(message.get("timestamp"))
+        if stamp is None:
+            return False
+        stored = self._store.get(sid)
+        return bool(stored and stored.get("observed_at") == stamp and stored.get("role") == message.get("role")
+                    and stored.get("content") == normalize_content_value(message.get("content")))
+
+    def _ordered_aside_sources(self, messages, resolved, leading, tail):
+        """All in-order matches between neighbours with a proven position."""
+        occurrences = defaultdict(list)
+        heads = next((i for i in range(leading, tail)
+                      if not has_head_copy_shape(text_content_for_pattern_matching(messages[i].get("content")))), tail)
+        for i, row in enumerate(messages):
+            # The user's text behind our summary is matched on its own. An id on that row names the glued row, not the text.
+            carried = self._generated_context_carrier_remainder(row) if leading <= i < heads and i not in resolved else None
+            if (i < leading or row.get("message_uid") and carried is None or row.get("_absorbed_message_uids")
+                    or row.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER):
+                continue
+            identity = self._message_replay_identity(
+                row if carried is None else {"role": "user", "content": carried}, strip_carrier=False)
+            if not _has_lossy_redacted_identity(identity):
+                occurrences[identity, _steer_blocks(row)].append(i)
+        if not any(indices[0] < tail for indices in occurrences.values()):
+            return {}
+
+        # Bound the read, including the uncovered side of the frontier. A truncated
+        # search cannot rule out a later equal occurrence.
+        limit = _SCAN_LIMIT * _SCAN_EXTEND
+        stored = []
+        for source, low, high in [(self._session_id, 0, None), *self._load_compression_carry_ranges()]:
+            stored.extend(self._store.get_range(
+                source, start_id=low + 1, end_id=high, limit=limit - len(stored) + 1,
+                conversation_id=self._conversation_id, include_blank_conversation=True,
+            ))
+            if len(stored) > limit:
+                return {}
+        self._load_host_rewrite_overrides(stored)
+        fixed = {i: row["store_id"] for i, row in resolved.items()}
+        placed = set(fixed.values())
+        matches = defaultdict(set)
+        for row in stored:
+            if row["store_id"] not in placed:
+                blocks = _steer_blocks(row)
+                forms = {(form, blocks) for form in self._stored_row_forms(row)} & occurrences.keys()
+                if len(forms) > 1:
+                    return {}  # One stored occurrence cannot prove two different live forms.
+                for identity in forms:
+                    matches[identity].add(row["store_id"])
+        for identity, indices in occurrences.items():
+            if len(indices) == len(matches[identity]) == 1:
+                fixed[indices[0]] = next(iter(matches[identity]))
+        anchors = sorted(fixed)
+        if any(fixed[left] >= fixed[right] for left, right in zip(anchors, anchors[1:])):
+            return {}
+
+        possible = {}
+        for identity, indices in occurrences.items():
+            brackets = defaultdict(list)
+            for i in indices:
+                if i in fixed:
+                    if i < tail:
+                        possible[i] = {fixed[i]}
+                else:
+                    brackets[bisect_right(anchors, i)].append(i)
+            for pos, group in brackets.items():
+                low = fixed[anchors[pos - 1]] if pos else 0
+                high = fixed[anchors[pos]] if pos < len(anchors) else float("inf")
+                choices = {sid for sid in matches[identity] if low < sid < high}
+                if len(choices) >= len(group):
+                    possible.update((i, choices) for i in group if i < tail)
+        return possible
+
+    def _aside_summary_coverage(self, nodes, ids):
+        return complete_summary_coverage(
+            self._store.connection, list(nodes), list(ids),
+            conversation_id=self._conversation_id, session_id=self._session_id,
+        )[1] if nodes and ids else set()
 
     def _drop_uid_covered_live_rows(self, messages):
         if not uid_recognition_enabled(self):

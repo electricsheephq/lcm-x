@@ -33,7 +33,8 @@ from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
-from .config import uid_recognition_enabled
+from .compress_run import SENT_LEAF_PROMPT
+from .config import identity_anchor_enabled, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
 from .escalation import (
@@ -42,6 +43,7 @@ from .escalation import (
     ForegroundEstimates,
     SweepBudgetExhausted,
     UnattributedRescueRefused,
+    _route_info_support,
     _summary_call,
     larger_input_paused_until,
     pause_larger_input,
@@ -54,6 +56,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
+from .head_copy import has_head_copy_shape
 from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
@@ -119,6 +122,7 @@ _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
 _EXTRACTION_HEADROOM_SECONDS = 2.0  # overhead between the extraction timeout and the next admit
 _HIDDEN_LEAF_MAX_TOKENS = 80_000  # Upper target for a leaf made entirely of hidden rows.
+_COVERED_ASIDE_CALL_SECONDS = 60.0  # #3202: the covered-messages attempt's call, never more than the time left
 _LARGER_INPUT_PAUSE_LOCK = Lock()
 _DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE = 0.25
 # Bound host row savings between the local count and four times that count.
@@ -137,6 +141,7 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
     "source_missing",
     "source_wrong_depth",
     "source_already_claimed",
+    "covered_aside_single_leaf",  # #3202: the retry's leaf is stored and the call returns; the next call goes on
 })
 
 
@@ -303,6 +308,7 @@ class _CompressionState:
     sweep_step_seconds: Dict[str, float] = field(default_factory=dict)
     preexisting_dependent_reply_records: list[dict[str, str]] = field(default_factory=list)
     unattributed_leaf_refused: bool = False
+    defer_lineage_refusal: bool = False
 
     focus_topic: Optional[str] = None
     explicit_focus_topic: bool = False
@@ -332,6 +338,15 @@ class _LeafState:
     hidden_backlog: Any = False
     copy_lookup: List[Any] = field(default_factory=list)
     candidate_start: int = 0
+    aside_count: int = 0
+    aside_prefix: int = 0
+    aside_frontier: int = 0
+    aside_heads: Dict[int, int] = field(default_factory=dict)
+    aside_uid_sources: Dict[int, int] = field(default_factory=dict)
+    aside_owners: Dict[int, int] = field(default_factory=dict)
+    aside_displaced: Dict[int, int] = field(default_factory=dict)
+    aside_pauses: List[str] = field(default_factory=list)  # #3202: larger-input pauses applied once the leaf is stored
+    missing_raw_lineage: bool = False
     premapped_store_ids: Optional[Dict[int, int]] = None
     stamped_budget: int | None = None
 
@@ -349,6 +364,7 @@ class _LeafState:
     summary_text: str = ""
     level: int = 0
     rescue_attempts: int = 0
+    sent_prompt: List[str] = field(default_factory=list)  # #3202: one text, the messages as the last call sent them
     date_audit: DateAudit | None = None
 
     summary_tokens: int = 0
@@ -1408,6 +1424,20 @@ class CompactionMixin:
                 self._ingest_cursor = len(result)
             if not hidden_only and (restored := restore_escape_leaves(result)) is not None:
                 result = self._keep_host_compress_rows(messages, fit(restored))
+            if (aside := getattr(budget, "committed_aside", None)) is not None and result is not messages:
+                try:
+                    nodes = {node for row in result for node in self._uid_shown_summary_nodes(row)}
+                    covered = self._aside_summary_coverage(nodes, aside)
+                except Exception:  # #3202: the leaf is stored; a failed read keeps the list its own assembly returned
+                    logger.warning("LCM covered messages set aside: the shown summaries could not be read", exc_info=True)
+                    covered = aside
+                if guarded_restore is not None:
+                    budget.committed_aside = None
+                elif not aside <= covered:
+                    budget.committed_aside = None
+                    result = self._keep_host_compress_rows(messages, fit(messages))
+                    self._ingest_cursor_needs_reconcile = True
+                    self._compress_host_rows_consumed = 0
             # #2924 (T1-674): a deadline yield arms no hold; the host's next attempt resumes from committed ingest.
             pending_no_progress = (self._no_progress_candidate and not bypass_cooldown
                     and not getattr(budget, "deadline_yield", False)
@@ -1523,6 +1553,10 @@ class CompactionMixin:
             raise
         finally:
             try:
+                if count := getattr(budget, "aside_count", 0):
+                    left = (getattr(budget, "committed_aside", None) is not None and returned is not None
+                            and returned is not messages and not binding_changed())
+                    logger.info("LCM covered messages set aside: %d %s", count, "left" if left else "stayed")
                 self._end_pre_leaf_phase(budget, "stopped")
                 if self._foreground_budget is budget:
                     self._foreground_budget = None
@@ -1574,6 +1608,8 @@ class CompactionMixin:
                 if leaf_budget_scope is not None:
                     _leaf_budget_scope.reset(leaf_budget_scope)
                 store_id_scope.__exit__(None, None, None)  # #2344: last, even if the cleanup above raises
+                if (cancelled := vars(budget).pop("covered_aside_cancelled", None)) is not None:
+                    raise cancelled  # #3202: the attempt's cancellation, raised once the pass has ended as main's
 
     def _compress_bypassed(self, messages, current_tokens, focus_topic, force):
         """Bypassed calls own a local budget; only child diagnostics are thread-local."""
@@ -1740,7 +1776,8 @@ class CompactionMixin:
                         "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s%s", reason, budget.leaves, progress, elapsed,
                         pre, calls, finalize,
                         self._raw_backlog_tokens(result) if isinstance(result, list) and not bypassed else 0,
-                        f" host={budget.host:.1f}s" if budget.host > 0 else "",
+                        (f" host={budget.host:.1f}s" if budget.host > 0 else "")  # #3202: a repair that stored nothing,
+                        + (f" covered_aside={s:.1f}s" if (s := getattr(budget, "covered_aside_seconds", None)) else ""),  # its own seconds
                         " tokens_before={tokens_before} tokens_after={tokens_after} target={target_tokens} "
                         "backlog_rows={backlog_rows}".format(**exited) if exited else "",
                         # T1-671: the walk sits before the #1162 tail fields, which readers take as the line's end.
@@ -2327,11 +2364,12 @@ class CompactionMixin:
                    for row in rows)
 
     def _leaf_consumption(self, selected_raw_chunk, compacted_chunk, sources, anchored_input, anchor_claims,
-                          dependent_reply_message_ids, *, placed_only: bool = False):
+                          dependent_reply_message_ids, *, placed_only: bool = False, unclaimed=(), fixed_sources=None):
         """What a leaf summarised from ``compacted_chunk`` consumes (the leaf loop's derivation; #787 promotion
         matches a prepared leaf with it): the compacted rows as host rows, their positions in the selected chunk,
         the consumed host prefix, the summary lineage ids and the consumed store ids. ``placed_only`` matches
-        without the messages that the whole list leaves unplaced (#1555)."""
+        without the messages that the whole list leaves unplaced (#1555). ``fixed_sources``
+        reserves double-claimed rows for the aside retry's independently proven owners."""
         anchor_claimed_ids = sorted({  # #436 R4: only claims whose text the summarizer actually read
             store_id for message in compacted_chunk for store_id in anchor_claims.get(id(message), ())
         })
@@ -2354,17 +2392,28 @@ class CompactionMixin:
         ):
             last_consumed_raw_pos += 1
         source_lookup_chunk = selected_raw_chunk[: last_consumed_raw_pos + 1]
+        consumed_chunk = [message for message in source_lookup_chunk if id(message) not in unclaimed] if unclaimed else source_lookup_chunk
         source_lineage_chunk = [
-            message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
+            message for message in consumed_chunk if id(message) not in dependent_reply_message_ids
         ]
         full_map = self._compress_run.store_ids_by_message_id  # #535: the pass maps the whole list
-        consumed_chunk = source_lookup_chunk
         if placed_only:
             source_lineage_chunk, consumed_chunk = (
                 [message for message in rows if id(message) in full_map] for rows in (source_lineage_chunk, consumed_chunk))
-        source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk, full_map)
+        def match(rows):
+            if not fixed_sources:
+                return self._get_store_ids_for_messages(rows, full_map)
+            # A double-claimed row enters the lineage through its proven owner's input.
+            reserved = set(fixed_sources.values())
+            matched = self._get_store_id_map_for_messages(
+                [row for row in rows if id(row) not in fixed_sources], exclude_store_ids=reserved,
+            )
+            direct = [sid for row in rows if (sid := fixed_sources.get(id(row), matched.get(id(row)))) is not None]
+            return self._with_merge_append_bases(direct, set(full_map.values()) | reserved)
+
+        source_store_ids = match(source_lineage_chunk)
         source_store_ids = sorted(dict.fromkeys(source_store_ids + anchor_claimed_ids))
-        consumed_store_ids = self._get_store_ids_for_messages(consumed_chunk, full_map)
+        consumed_store_ids = match(consumed_chunk)
         consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids + anchor_claimed_ids))
         return compacted_chunk, compacted_positions, source_lookup_chunk, source_store_ids, consumed_store_ids
 
@@ -4788,7 +4837,9 @@ class CompactionMixin:
         # #652: a route that just rejected the pre-leaf condensation is not asked again in this call.
         state.post_drain_condensation_skipped = ""
         try:
-            if state.threshold_full_sweep_active:
+            if getattr(state.budget, "committed_aside", None) is not None:
+                pass  # #3202: a stored repair ends the pass with its one summary; the next ordinary pass merges
+            elif state.threshold_full_sweep_active:
                 post_leaf_condensation = state.sweep_raw_drained or state.sweep_stop_reason == "depth_target_reached"
                 if post_leaf_condensation and state.pre_leaf_condensation_reason == "summary_result_rejected":
                     state.post_drain_condensation_skipped = "pre_leaf_rejected"
@@ -4927,7 +4978,8 @@ class CompactionMixin:
         # ── Active-context cleanup / tool-pair guardrail (same as _assemble_context) ──
         # compress() output is consumed directly by the main loop in some
         # edge cases (e.g. forced overflow recovery bypassing _assemble_context).
-        compressed = self._sanitize_active_context_messages(compressed)
+        compressed = self._sanitize_active_context_messages(compressed, **(
+            {"merge_adjacent_assistants": False} if getattr(state.budget, "committed_aside", None) is not None else {}))
         if state.threshold_full_sweep_active:
             total_passes = state.leaf_passes + state.pre_leaf_condensation_passes + state.condensation_passes
             duration_ms = (time.perf_counter() - state._compress_started) * 1000.0
@@ -5118,6 +5170,7 @@ class CompactionMixin:
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
             self._last_leaf_level_3_verbatim = False
             self._last_leaf_content_filter_error = False
+            sent_prompt = SENT_LEAF_PROMPT.set(leaf.sent_prompt)
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
                 # A retry writes large results to files under the session of the moment: not after the chat has changed.
@@ -5176,6 +5229,7 @@ class CompactionMixin:
                 raise
             finally:
                 self._leaf_rescue_admit = self._leaf_summary_order = None  # #1147 r1 / #2007: hooks for this call only
+                SENT_LEAF_PROMPT.reset(sent_prompt)
                 if state.threshold_full_sweep_active:
                     sweep_step_done("summariser", step_started)
             if self._compress_binding_changed() or self._compaction_is_closing():
@@ -5188,31 +5242,83 @@ class CompactionMixin:
                 return "break", None
         return "next", None
 
-    def _matched_leaf_consumption(self, leaf: _LeafState, compacted_chunk, dependents: set[int]):
-        """What the leaf consumes, and whether it was matched a second time without the unplaced messages."""
+    def _proven_leaf_consumption(self, leaf, compacted_chunk, dependents):
+        """What a leaf consumes, whether it was matched twice, and for a retry whether every row that leaves is proven or read."""
         arguments = (leaf.selected_raw_chunk, compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims, dependents)
-        consumption = self._leaf_consumption(*arguments)
         placed = self._compress_run.store_ids_by_message_id or {}
+        claims = {id(row): set(ids) for row, ids in leaf.anchored_input or () if ids}
+        # A row of the retry without a proven stored row is read, and its stored row stays unclaimed.
+        unclaimed = set() if not leaf.aside_count else {
+            id(row) for i, row in enumerate(leaf.selected_raw_chunk) if i < leaf.aside_prefix or id(row) not in placed
+        } - leaf.aside_heads.keys() - claims.keys()
+        retry_args = {"unclaimed": unclaimed} if unclaimed else {}
+        if leaf.aside_owners:
+            retry_args["fixed_sources"] = leaf.aside_owners
+        consumption = self._leaf_consumption(*arguments, **retry_args)
         rematched = (leaf.prepared is None and bool(leaf.summary_input_chunk)
                      and any(id(message) not in placed for message in consumption[2])
                      and self._leaf_leaves_a_gap(leaf, consumption[4]))
         if rematched:
             # #1555: the chunk alone is matched a second time, and a copy that a summary already covers can take the row of
             # a later message with the same text. The rows behind it are then skipped, and the publication refuses the leaf.
-            consumption = self._leaf_consumption(*arguments, placed_only=True)
-        return consumption, rematched
+            consumption = self._leaf_consumption(*arguments, placed_only=True, **retry_args)
+        if not leaf.aside_count:
+            return consumption, rematched, True
+        read_claims = {id(leaf.sources.get(id(row), row)): leaf.anchor_claims.get(id(row)) for row in compacted_chunk}
+        compacted, _, consumed_rows, sources, consumed = consumption
+        source_ids = set(sources)
+        direct_sources = source_ids.difference(leaf.aside_heads.values())
+        read = {id(row) for row in compacted}
+        consumed_keys = {id(row) for row in consumed_rows}
+        owner_by_source = {sid: key for key, sid in leaf.aside_owners.items()}
+        ownership_proven = (
+            all(key in read and key in consumed_keys and sid in sources and sid in consumed
+                for key, sid in leaf.aside_owners.items())
+            and all(key not in consumed_keys and sid not in consumed for key, sid in leaf.aside_displaced.items())
+            and all(owner_by_source.get(sid, key) == key
+                    for key, ids in read_claims.items() for sid in ids or ())
+        )
+        unproven = [row for row in consumed_rows if not (
+            placed.get(key := id(row)) in direct_sources or leaf.aside_heads.get(key) == 0
+            or bool((ids := claims.get(key)) and ids <= source_ids))]
+        proven = (
+            ownership_proven
+            and not any(sid and read_claims.get(key) != [sid] for key, sid in leaf.aside_heads.items())
+            and bool(consumed) and min(consumed) > leaf.aside_frontier and len(consumed_rows) > leaf.aside_prefix
+            and all(id(row) in unclaimed and id(row) in read and id(row) not in placed for row in unproven)
+            and self._prompt_holds_rows(leaf, unproven)
+        )
+        if not proven:
+            return consumption, rematched, False
+        # Check the retry's source rows again when publication uses a shorter rescue chunk.
+        for row in consumed_rows:
+            key = id(row)
+            sid = placed.get(key, 0)
+            uid_sid = leaf.aside_uid_sources.get(key)
+            try:
+                if sid > leaf.aside_frontier:
+                    own_rows = self._aside_own_rows(row, uid_sid)
+                    if own_rows and sid not in own_rows and (uid_sid is None or not self._aside_stored_copy(row, sid)):
+                        return consumption, rematched, False
+                else:
+                    own_rows = self._aside_own_rows(row, uid_sid)
+                    if any(own_sid > leaf.aside_frontier and own_sid not in source_ids for own_sid in own_rows):
+                        return consumption, rematched, False
+            except sqlite3.Error:
+                return consumption, rematched, False
+        return consumption, rematched, True
 
     def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
         """Ask before a call what the publication asks after it."""
-        (_, _, _, sources, consumed), rematched = self._matched_leaf_consumption(leaf, chunk, dependents)
-        return bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
+        (_, _, _, sources, consumed), rematched, proven = self._proven_leaf_consumption(leaf, chunk, dependents)
+        return proven and bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
 
     def _build_leaf_publication(
         self, state: _CompressionState, leaf: _LeafState,
         dependent_reply_message_ids: set[int],
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Build publication inputs only after confirming durable leaf coverage."""
-        consumption, rematched = self._matched_leaf_consumption(leaf, leaf.compacted_chunk, dependent_reply_message_ids)
+        consumption, rematched, proven = self._proven_leaf_consumption(leaf, leaf.compacted_chunk, dependent_reply_message_ids)
         leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = consumption
         leaf.selected_raw_len = len(leaf.source_lookup_chunk)
         leaf.source_tokens = count_messages_tokens(leaf.source_lookup_chunk)
@@ -5221,6 +5327,9 @@ class CompactionMixin:
             self._warn_unattributed_leaf(leaf.compacted_chunk)  # #1147 r1: keep the publication backstop.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             self._remember_stuck_window_refusal(state)
+            return "break", None
+        if not proven:
+            state.noop_reason = "aside retry could not prove each consumed row"
             return "break", None
         if state.window_reset is not None and state.window_reset.masked:
             # Strict attribution can leave a mixed chunk with valid sources and a raw
@@ -5236,7 +5345,8 @@ class CompactionMixin:
             if first_unproved < leaf.selected_raw_len:
                 end = tool_group_safe_end(leaf.selected_raw_chunk, first_unproved)
                 leaf.selected_raw_len = end if end <= first_unproved else 0
-        leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
+        leaf.remaining_messages = state.working_messages[
+            leaf.leading_anchor_count + leaf.aside_count + leaf.selected_raw_len:]
         earliest_at, latest_at = self._store.get_time_bounds(leaf.source_store_ids)
         unannotated_summary = leaf.summary_text
         if getattr(self._config, "summary_coverage_line", False) and leaf.summary_input_chunk:
@@ -5273,6 +5383,8 @@ class CompactionMixin:
         leaf.expected_frontier = int(
             getattr(publication_state, "current_frontier_store_id", 0)
         )
+        if leaf.aside_count and leaf.expected_frontier != leaf.aside_frontier:
+            return "break", None
         leaf.carried_ranges = self._load_compression_carry_ranges()
         # An ignored-reply placeholder has no summary input and never scans hidden rows.
         leaf.filter_exclusion_proofs = self._stored_publication_filter_exclusions(
@@ -5287,7 +5399,7 @@ class CompactionMixin:
         return "next", None
 
     def _publish_selected_leaf(
-        self, state: _CompressionState, leaf: _LeafState,
+        self, state: _CompressionState, leaf: _LeafState, attempt: bool = False,
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Publish one selected leaf without advancing uncommitted state."""
         if self._compress_binding_changed() or self._compaction_is_closing():
@@ -5308,6 +5420,8 @@ class CompactionMixin:
                 **({"window_reset": state.window_reset} if state.window_reset is not None else {}),
             )
         except Exception as exc:
+            if attempt:  # #3202: the repair's own block rolls it back and puts its state back
+                raise
             if self._compress_binding_changed():
                 return "return", state.host_messages
             if leaf.prepared is not None:  # #787: counted by reason; a failed revalidation reruns the pass
@@ -5385,11 +5499,12 @@ class CompactionMixin:
                            "host order disagrees with store order (#1162)",
                            len(escaped), sid, role, kind, more, self._store_complete_frontier())
         self._compress_escaped.extend(row for row in escaped if row not in self._compress_escaped)
-        self._compress_host_rows_consumed += leaf.selected_raw_len
+        self._compress_host_rows_consumed += leaf.selected_raw_len + leaf.aside_count
         self._compress_hidden_rows_consumed += len(leaf.compacted_chunk) - len(leaf.compacted_positions)
         self._invalidate_rollups_for_published_node(leaf.node)
 
-        pressure_remaining_messages = state.pressure_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
+        end = leaf.leading_anchor_count + leaf.aside_count + leaf.selected_raw_len
+        pressure_remaining_messages = state.pressure_messages[end:]
         state.working_messages = state.working_messages[:leaf.leading_anchor_count] + leaf.remaining_messages
         state.pressure_messages = state.pressure_messages[:leaf.leading_anchor_count] + pressure_remaining_messages
         state.leaf_compacted_this_turn, state.no_call_only, state.refused_input = True, False, None
@@ -5408,9 +5523,13 @@ class CompactionMixin:
         # A carrier's summary prefix is rendered again after the leaf.
         credited_rows = []
         for row in leaf.source_lookup_chunk:
+            if leaf.aside_heads.get(id(row)) == 0:
+                continue  # assembly renders this summary again
             remainder = self._generated_context_carrier_remainder(row)
             credited_rows.append(row if remainder is None else {**row, "content": remainder})
         freed = count_messages_tokens(credited_rows) - leaf.summary_tokens
+        if leaf.aside_count:
+            freed += count_messages_tokens(state.budget.aside_rows)
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
@@ -5577,7 +5696,7 @@ class CompactionMixin:
 
         if leaf.hidden_backlog:
             leaf.to_compact = []
-        elif state.threshold_full_sweep_active:
+        elif state.threshold_full_sweep_active or leaf.aside_count:
             leaf.to_compact = select(candidate_raw, self._working_leaf_chunk_tokens(leaf_tokens))
         elif self._config.dynamic_leaf_chunk_enabled:
             working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(leaf_tokens)
@@ -5666,6 +5785,290 @@ class CompactionMixin:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
         return "next", None
 
+
+    def _retry_covered_leaf(self, state, leaf, action, dependents):
+        """#3202: the whole covered-messages repair, from its first read to its stored leaf, on a temporary view
+        (publication still sees the original one). Two results: the stored leaf with the repair's step seconds, or
+        None, and nothing happened: main's outcome, figures, calls and holds, and no stored change. Any exception is
+        a failed repair; a cancellation waits until main's pass has ended. A slow attempt counts like a failed one."""
+        budget, started, ticks = state.budget, time.monotonic(), time.perf_counter()
+        saved, steps, got, failed, key = [], {}, None, None, None
+
+        def begin() -> bool:
+            """After the cheap checks: no retry where a refusal is held or cannot be ruled out; else save the scratch."""
+            if self._lineage_holds_refused_compaction():
+                return False
+            saved.append(self._save_retry_scratch(state.budget))
+            return True
+
+        def own_step(step: str, started: float) -> float:
+            """The retry's own timing; the sweep's once its leaf is stored."""
+            now = time.monotonic()
+            steps[step] = steps.get(step, 0.0) + now - started
+            return now
+
+        try:
+            key = self._hold_conversation_key()  # the rest's conversation, also if the binding changes on the way
+            if (self._covered_aside_rests() or not identity_anchor_enabled() or getattr(budget, "aside_count", 0)
+                    or leaf.prepared is not None or not leaf.selected_raw_chunk or not self._last_compacted_store_id
+                    or budget.usable_deadline - time.monotonic() < budget.estimate(self._primary_summary_route())
+                    or budget.leaves or state.no_call_only
+                    or state.window_reset is not None and state.window_reset.masked
+                    or state.force_overflow  # forced-overflow recovery stays main's pass
+                    or self._store.connection.in_transaction  # a write of main's waits; the rollback below is the repair's
+                    or self._config.extraction_enabled or getattr(self._config, "assertion_extraction_enabled", False)
+                    or action != "next" and (action != "break" or not (
+                        leaf.missing_raw_lineage
+                        or self._store_complete_empty_reason.startswith("leaf input has no stored source rows")))):
+                return None
+            got = self._choose_covered_leaf(state, leaf, action, dependents, own_step, begin)
+            if got is not None:
+                self._publish_selected_leaf(state, got[0], attempt=True)
+        except BaseException as exc:  # an Exception is a failed repair; a cancellation is raised once main's pass ends
+            failed = exc
+        if got is not None and got[0].node.node_id:  # committed: stored, whatever came after the commit
+            if failed is not None:
+                logger.warning("LCM covered messages set aside: the leaf is stored; a step after it failed", exc_info=failed)
+            second, sources, commit = got
+            try:
+                commit.replay()  # the call's accounting becomes the engine's, and the rest is taken back
+            except Exception:
+                logger.warning("LCM covered messages set aside: the stored leaf's call accounting failed", exc_info=True)
+            budget.committed_aside, budget.aside_count, budget.aside_rows = sources, second.aside_count, commit.aside_rows
+            state.focus_topic = commit.focus_topic
+            for route in second.aside_pauses:
+                with _LARGER_INPUT_PAUSE_LOCK:
+                    pause_larger_input(route)
+        elif saved or failed is not None:  # nothing happened: no write, main's state, main's clock
+            called = getattr(budget, "covered_aside_called", False)
+            if isinstance(failed, Exception):
+                logger.warning("LCM covered messages set aside: the repair failed (%s); nothing is stored",
+                               "its summary call was made" if called else "no call was made", exc_info=failed)
+            elif called and failed is None:
+                logger.warning("LCM covered messages set aside: the attempt's summary call stored no leaf and is not counted")
+            try:
+                self._store.rollback_pending_write()
+            except Exception:
+                logger.warning("LCM covered messages set aside: the repair's rollback failed", exc_info=True)
+            if saved:
+                saved[0]()
+            if isinstance(failed, Exception) and not called and key is not None:
+                self._rest_covered_aside(key)  # a recurring fault does not come back on every pass
+            spent = time.monotonic() - started  # kept out of every figure of main's pass
+            budget.t0, budget.covered_aside_seconds = budget.t0 + spent, spent
+            state.sweep_deadline += spent
+            state._compress_started += time.perf_counter() - ticks
+            if budget.first_call_started is not None:
+                budget.first_call_started, budget.last_call_ended = (
+                    budget.first_call_started + spent, budget.last_call_ended + spent)
+        if failed is not None and not isinstance(failed, Exception):
+            budget.covered_aside_cancelled = failed
+        return (got[0], steps) if got is not None and got[0].node.node_id else None
+
+    def _lineage_holds_refused_compaction(self) -> bool:
+        """#3202: true unless the store is known to hold no refused compaction for this session's lineage (resolved as
+        ``_latest_compaction_was_refused`` resolves it) and no refusal waits in memory to be written."""
+        try:
+            if (ingest_ledger_mode() == "off" or self._store.ingest_ledger_state() != "ready"
+                    or self._refusal_waits_to_be_written()):
+                return True
+            conn = self._store._conn
+            lineage = ingest_ledger.persisted_lineage(conn, self._session_id, None)
+            if lineage is None:
+                resolved, _ = self._host_uid_lineage_key(self._session_id, require_complete=True)
+                lineage = ingest_ledger.lineage_key(resolved, self._session_id)
+            return conn.execute("SELECT 1 FROM ledger_emissions WHERE lineage=? AND state='refused' LIMIT 1",
+                                (lineage,)).fetchone() is not None
+        except Exception:
+            logger.debug("LCM refused emission proof unavailable for the covered-messages retry", exc_info=True)
+            return True
+
+    def _save_retry_scratch(self, budget):
+        """#3202: what the retry's second selection, preparation and summary write that main's ending or a later pass reads,
+        saved as ``_prepared_chunk_consumption`` saves its walk's. The returned function puts it back for a retry without
+        a result. The call's accounting stays on private copies until the leaf is stored."""
+        missing = object()
+        engine = {key: value for key, value in vars(self).items() if key.startswith("_store_complete_")}
+        engine.update((key, vars(self).get(key, missing)) for key in (
+            "_objective_only_noop", "_last_leaf_summary_model", "_current_compress_placeholder_identity_counts",
+            "_host_rewrite_overrides", "_host_uid_lineage_cache"))
+        run = {key: vars(budget).get(key, missing) for key in (
+            "selected", "stop_reason", "summary_failure", "summary_reply_rejected", "first_call_started",
+            "last_call_ended", "hidden_count_ownership", "hung_route")}
+        kept = [(table, dict(table)) for table in (self._compress_occurrences, engine["_host_rewrite_overrides"],
+                                                   engine["_host_uid_lineage_cache"], vars(_summary_call),
+                                                   _route_info_support) if isinstance(table, dict)]
+
+        def put_back():
+            for key in [key for key in vars(self) if key.startswith("_store_complete_") and key not in engine]:
+                delattr(self, key)
+            for target, saved in ((self, engine), (budget, run)):
+                for key, value in saved.items():
+                    if value is missing:
+                        vars(target).pop(key, None)
+                    else:
+                        setattr(target, key, value)
+            for table, saved in kept:  # the occurrence registry, three lookup caches and the call's thread-local
+                table.clear()
+                table.update(saved)
+        return put_back
+
+    def _pause_larger_leaf_input(self, leaf):
+        """#3081: pause the larger input on the leaf's route. #3202: a retry's pause waits until its leaf is stored."""
+        if leaf.aside_count:
+            leaf.aside_pauses.append(leaf.hidden_summary_route)
+            return
+        with _LARGER_INPUT_PAUSE_LOCK:
+            pause_larger_input(leaf.hidden_summary_route)
+
+    def _choose_covered_leaf(self, state, leaf, action, dependents, step_done, begin):
+        """The retry's decision: its second choice, prepared and summarised on copies of the pass state. ``begin``
+        runs once the cheap checks pass, before anything writes shared state; false ends the retry."""
+        # The choice ends where main's own fresh tail starts: a short row left before it (the newest question, say)
+        # would be main's next leaf alone, and a summary longer than its source is refused at every pass.
+        first, tail = leaf.leading_anchor_count, leaf.fresh_tail_start
+        placed = self._compress_run.store_ids_by_message_id or {}
+        inputs = leaf.anchored_input if leaf.anchored_input is not None else [
+            (row, ()) for row in leaf.selected_raw_chunk if id(row) not in dependents]
+        frontier = self._last_compacted_store_id
+        if any(placed.get(id(row), 0) > frontier or any(sid > frontier for sid in ids) for row, ids in inputs):
+            return None
+        # A rotate can leave work below the durable frontier.
+        if self._compress_binding_changed() or self._store_complete_frontier() != frontier:
+            return None
+
+        started = time.monotonic()
+        if started >= state.budget.step_deadline:
+            return None
+        rows = state.working_messages
+        if tail <= first or not begin():
+            return None
+        if action == "next":
+            found = self._proven_leaf_consumption(leaf, leaf.summary_input_chunk, dependents)[0][3]
+            if any(sid > frontier for sid in found) and all(
+                    (self._store.get(sid) or {}).get("conversation_id") in (None, "", self._conversation_id) for sid in found):
+                return None  # The match by text finds a new row of this chat, so the first choice can be stored.
+        nodes = [node.node_id for node in self._summary_frontier_nodes()]
+        if not nodes:
+            return None
+        coverage = self._rows_covered_by_summaries(rows, nodes, aside=(first, tail, state.anchor_source_messages))
+        if coverage is None:
+            return None
+        covered, heads, groups, owners, displaced, resolved, tail = coverage
+        kept_heads = heads if any(heads.values()) and all(not sid or sid > frontier for sid in heads.values()) else {}
+        first_new = next((i for i in range(max(kept_heads, default=first - 1) + 1, tail)
+                          if i not in covered and placed.get(id(rows[i]), 0) > frontier), tail)
+        if first_new == tail:
+            return None
+        first_new = min((owner for owner, group in groups.items() if first_new in group), default=first_new)
+        # #3548: the first message whose text lies in a late row stays in the choice and is read with it.
+        if any(i not in covered and i not in kept_heads and has_head_copy_shape(
+                text_content_for_pattern_matching(rows[i].get("content")))
+               for i in range(first + bool(state.head_in_order), first_new)):
+            return None
+        drop = {i for i in covered if i < first_new and i not in kept_heads}
+        if rows[first_new].get("role") not in {"user", "system"}:
+            question = next((i for i in range(first_new - 1, first - 1, -1) if rows[i].get("role") == "user"), None)
+            if question is None and not any(covered[i] for i in drop):
+                return None  # A bare summary does not supply the question for an assistant-only choice.
+            if not covered.get(question):
+                drop.discard(question)
+        drop.difference_update(*(group for group in groups.values() if not group <= drop))
+        if not drop:
+            return None
+        count = len(drop)
+        commit = SimpleNamespace(aside_rows=[rows[i] for i in sorted(drop)])
+        retry = copy.copy(state)
+        retry.working_messages = [row for i, row in enumerate(rows) if i not in drop]
+        retry.pressure_messages = [row for i, row in enumerate(state.pressure_messages) if i not in drop]
+        retry.prep_enabled = False
+        retry.window_reset_input, retry.defer_lineage_refusal = (), True  # a refusal of the retry's own choice is not the window's
+        second = copy.copy(leaf)
+        second.aside_count = count
+        second.aside_prefix = first_new - first - count
+        second.aside_frontier = frontier
+        second.aside_heads = {id(rows[i]): sid for i, sid in kept_heads.items()}
+        second.aside_uid_sources = {id(rows[i]): stored["store_id"] for i, stored in resolved.items()}
+        second.aside_owners = owners
+        second.aside_displaced = displaced
+        second.missing_raw_lineage = False
+        second.fresh_tail_start = tail - count
+        second.publication_excluded_store_ids = leaf.publication_excluded_store_ids.copy()
+        second.copy_lookup, second.sent_prompt, second.aside_pauses = [], [], []
+        if step_done("covered_aside", started) >= state.budget.step_deadline:
+            return None
+        action, _ = self._select_leaf_candidate(retry, second, dependents)
+        covered_keys = {id(rows[i]) for i in covered.keys() - drop if covered[i]}
+        cut = next((i for i, row in enumerate(second.to_compact or ()) if id(row) in covered_keys), None)
+        if action != "next" or cut == 0:
+            return None
+        second.to_compact = second.to_compact[:cut]  # the choice ends before the next covered group
+        action, _ = self._prepare_leaf_input(retry, second, dependents, step_done)
+        if (action != "next" or not second.summary_input_chunk or time.monotonic() >= state.budget.step_deadline
+                or second.hidden_summary_budget is not None):  # a larger try's day-long pause is module-wide
+            return None
+        chosen = {id(row): i for i, row in enumerate(second.selected_raw_chunk)}
+        read = {id(second.sources.get(id(row), row)) for row in second.summary_input_chunk}
+        if any(len(inside) < len(group) for group in groups.values() if (inside := [i for i in group if id(rows[i]) in read])):
+            return None  # The choice ends between a call and its result.
+        read_new = False
+        for row in second.summary_input_chunk:
+            key = id(second.sources.get(id(row), row))
+            ids = second.anchor_claims.get(id(row), ())
+            pos = chosen.get(key, -1)
+            if key in covered_keys or 0 < placed.get(key, 0) <= frontier or any(sid <= frontier for sid in ids):
+                return None
+            if 0 <= pos < second.aside_prefix and ids and ids != [second.aside_heads.get(key)]:
+                return None
+            if pos >= second.aside_prefix and (placed.get(key, 0) > frontier or ids):
+                read_new = True
+        if not read_new or not self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)[2]:
+            return None
+        # The call runs on copies of the limits, stored back only with the leaf, and within its own cap. Right before
+        # the call, one usual call time has to be left before the pass's own deadline, else no call is made.
+        reserve, deadline = state.budget.leaf_reserve, state.budget.usable_deadline
+        state.budget.leaf_reserve += max(0.0, deadline - time.monotonic() - _COVERED_ASIDE_CALL_SECONDS)
+        try:
+            with self._retry_summary_breaker(state.budget, deadline) as commit.replay:
+                action, _ = self._summarize_selected_leaf(retry, second, step_done)
+            publication = copy.copy(state)  # publication reads the original view
+            publication.window_reset_input = ()
+            if action == "next":
+                action = self._build_leaf_publication(publication, second, dependents)[0]
+        finally:
+            state.budget.leaf_reserve = reserve
+        if action != "next":
+            return None
+        commit.focus_topic = retry.focus_topic
+        return second, set().union(*(covered[i] for i in drop)), commit
+
+
+    def _prompt_holds_rows(self, leaf, rows) -> bool:
+        """``rows`` have no proven stored row, so they may exist only in the chat. They may leave it only if the summariser
+        reads all of each: the prompt that was sent, or before the call the one that will be, has to hold every one whole."""
+        needed = Counter()
+        for row in rows:
+            calls, content = row.get("tool_calls") or (), row.get("content") or ""
+            texts = [content]
+            for call in calls:
+                arguments = (call.get("function") or {}).get("arguments") or ""
+                try:
+                    texts.append(json.dumps(json.loads(arguments), ensure_ascii=False))  # as the prompt spells them
+                except (TypeError, ValueError):
+                    texts.append(arguments)
+            # The row as the prompt writes it. A call is written only together with its result.
+            results = [{"role": "tool", "tool_call_id": _tool_call_id(call), "content": ""} for call in calls]
+            whole = self._serialize_messages_with_clip([row, *results], budget_tokens=10 ** 9)[0]
+            if results:
+                whole = whole.removesuffix("\n\n" + self._serialize_messages(results))
+            if self._has_independent_api_content(row) or not any(texts) or any(
+                    not isinstance(text, str) or text.strip() not in whole for text in texts):
+                return False
+            needed[whole] += 1
+        if not needed:
+            return True
+        prompt = "".join(leaf.sent_prompt) if leaf.rescue_attempts else self._serialize_messages(leaf.summary_input_chunk)
+        return all(prompt.count(whole) >= times for whole, times in needed.items())
 
     def _skip_unprojected_summary_head(self, head: dict) -> bool:
         """Recognize a durable engine summary for this pass's candidate selection."""
@@ -5787,6 +6190,7 @@ class CompactionMixin:
                 selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
                 budget=budget, accounted_ids=leaf.publication_excluded_store_ids, hidden_budget=limit,
                 copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
+                **({"carrier_sources": leaf.aside_heads} if leaf.aside_heads else {}),
                 **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
                     "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
             )
@@ -5798,15 +6202,13 @@ class CompactionMixin:
             larger = tokens > budget
             if not larger or tokens <= limit:
                 break  # #3081: no limit stops an unanswered tool result. What cannot be sent whole is chosen again as usual.
-            with _LARGER_INPUT_PAUSE_LOCK:  # #3081: an overshoot is this model's larger try for the day
-                pause_larger_input(leaf.hidden_summary_route)
+            self._pause_larger_leaf_input(leaf)  # #3081: an overshoot is this model's larger try for the day
         if larger:
             leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
         # Charge the entire selection, including both walks if the first overshot.
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             if larger:
-                with _LARGER_INPUT_PAUSE_LOCK:
-                    pause_larger_input(leaf.hidden_summary_route)
+                self._pause_larger_leaf_input(leaf)
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
@@ -5830,9 +6232,11 @@ class CompactionMixin:
                     and self._skip_unprojected_summary_head(head)):
                 state.skipped_unprojected_summary_head = True
                 return "continue", None
-            self._warn_unattributed_leaf(leaf.selected_raw_chunk)  # #1147 r1: refuse before the first call.
+            leaf.missing_raw_lineage = True  # #1147 r1: refuse before the first call.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
-            self._remember_stuck_window_refusal(state)
+            if not state.defer_lineage_refusal:
+                self._warn_unattributed_leaf(leaf.selected_raw_chunk)
+                self._remember_stuck_window_refusal(state)
             return "break", None
         leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(leaf.anchored_input, selected_input)
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
@@ -5875,8 +6279,10 @@ class CompactionMixin:
             # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
             leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
             if not leaf.can_be_stored(leaf.summary_input_chunk):
+                leaf.missing_raw_lineage = True  # the covered messages may be set aside after main's course
                 state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
-                self._remember_stuck_window_refusal(state)
+                if not state.defer_lineage_refusal:
+                    self._remember_stuck_window_refusal(state)
                 return "break", None
         return "next", None
 
@@ -6109,6 +6515,7 @@ class CompactionMixin:
         # #787 (amendment M-1): a leaf pass whose chunk matches a prepared leaf publishes it without the call
         promoted_leaves = prep_freed = prep_low_water = 0
         no_call_only, refused_input, unattributed_leaf_refused = False, None, False
+        first_choice = None
         self._pre_leaf_span("pre_loop", budget.t0)
         if budget.pre_leaf is not None:
             budget.pre_leaf.steps = sweep_step_seconds
@@ -6217,6 +6624,9 @@ class CompactionMixin:
 
                 state.unattributed_leaf_refused = unattributed_leaf_refused
                 action, result = self._prepare_leaf_input(state, leaf, dependent_reply_message_ids, sweep_step_done)
+                if not budget.leaves:  # #3202: the first choice as prepared, for the attempt after main's course
+                    first_choice = copy.copy(leaf), action, set(dependent_reply_message_ids)
+                    first_choice[0].publication_excluded_store_ids = [*leaf.publication_excluded_store_ids]  # main extends its own
                 sweep_stop_reason = state.sweep_stop_reason
                 noop_reason = state.noop_reason
                 unattributed_leaf_refused = state.unattributed_leaf_refused
@@ -6386,6 +6796,20 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return messages
         self._settle_leaf_stop(state, warn_rejected)
+        # #3202: main stored no leaf; the repair tries once. Stored, its leaf ends the pass (no merge after it).
+        if first_choice is not None and not budget.leaves and (aside := self._retry_covered_leaf(state, *first_choice)):
+            leaf, steps = aside
+            for step, seconds in steps.items():
+                sweep_step_seconds[step] = sweep_step_seconds.get(step, 0.0) + seconds
+            focus_topic = state.focus_topic
+            action, result = self._advance_after_leaf(state, leaf, sweep_step_done)
+            if action == "return":
+                return result
+            leaf_compacted_this_turn, leaf_passes = state.leaf_compacted_this_turn, state.leaf_passes
+            level3_leaves, estimated_active_tokens = state.level3_leaves, state.estimated_active_tokens
+            if threshold_full_sweep_active:  # one leaf, the next call goes on
+                state.sweep_stop_reason = "covered_aside_single_leaf"
+        _compress_started, sweep_deadline = state._compress_started, state.sweep_deadline  # a failed repair's seconds left out
         working_messages = state.working_messages
         pressure_messages = state.pressure_messages
         dropped_replayed_scaffold_messages = state.dropped_replayed_scaffold_messages

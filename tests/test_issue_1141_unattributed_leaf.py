@@ -118,9 +118,7 @@ def test_rotate_apply_then_host_resumed_transcript(tmp_path, summarize, caplog):
 
 
 def test_published_leaf_not_adopted_with_hidden_copies_after_frontier(tmp_path, summarize, caplog):
-    """Natural path: the host keeps rows a published leaf consumed, and hidden re-ingest copies right above
-    the frontier defeat the #457 replay drop (its F+1 check). rc4: pass 0 publishes the copies, pass 1 raises;
-    with #1124 (copies excluded) pass 0 raises."""
+    """Hidden copies defeat replay adoption. The next pass compacts past the covered rows."""
     engine = _engine(tmp_path, fresh_tail_count=2, leaf_chunk_tokens=400, dynamic_leaf_chunk_max=400)
     real = engine._lifecycle.stage_compaction_publication
 
@@ -148,11 +146,22 @@ def test_published_leaf_not_adopted_with_hidden_copies_after_frontier(tmp_path, 
             engine._store.append(engine._session_id, row, conversation_id="conv-1141")
         view = [*stale, *later]
         engine._ingest_cursor = len(view)
-        # The first pass can publish the hidden copies; the next selected leaf has no source.
+        # The first pass publishes the hidden copies.
         view = engine.compress(view, current_tokens=count_messages_tokens(view))
         assert summarize.call_count == 1
+        frontier = engine._store_complete_frontier()
+        nodes = engine._dag.get_session_nodes(engine._session_id)
+        rows = engine._store.get_session_messages(engine._session_id)
         caplog.clear()
-        _two_passes(engine, view, summarize, caplog)
+        with caplog.at_level(logging.INFO):
+            result = engine.compress(view, current_tokens=count_messages_tokens(view))
+        assert summarize.call_count == 2
+        added = [node for node in engine._dag.get_session_nodes(engine._session_id) if node not in nodes]
+        assert len(added) == 1 and added[0].source_ids == [frontier + 1]
+        assert engine._store_complete_frontier() == frontier + 1
+        assert "LCM covered messages set aside: 3 left" in caplog.messages
+        assert result[1:] == later[1:]
+        assert engine._store.get_session_messages(engine._session_id) == rows
     finally:
         engine.shutdown()
 

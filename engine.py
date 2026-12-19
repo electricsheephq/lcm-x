@@ -68,6 +68,7 @@ from .escalation import (
     UnattributedRescueRefused,
     _add_stamp_codes,
     _build_l1_prompt,
+    _summary_call,
     _summary_model_chain,
     closed_summary_route_status,
     larger_input_paused_until,
@@ -197,7 +198,7 @@ from .compaction import (
 from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
-from .compress_run import CompressRun
+from .compress_run import SENT_LEAF_PROMPT, CompressRun
 from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
@@ -3798,6 +3799,72 @@ class LCMEngine(
     def _leaf_target_tokens(self, source_tokens: int) -> int:
         """Leaf summary target (#614); defaults give a fixed 2,000-token target: min(2000, max(2000, 20%))."""
         return _leaf_target_tokens_for(self._config, source_tokens)
+
+    def _covered_aside_rests(self) -> bool:
+        """#3202: whether the covered-messages retry stays out of this conversation now: it rests, or the last call is main's."""
+        return (getattr(self, "_covered_aside_brake", {}).get(self._hold_conversation_key(), 0.0) > time.monotonic()
+                or self._summary_spend_guard.remaining() <= 1)
+
+    def _rest_covered_aside(self, key) -> None:
+        """Rest the retry in conversation ``key`` for ten minutes, or for the circuit's cooldown or the spend window when
+        that is longer. A failed attempt makes one uncounted call, so at most 6 an hour per conversation and engine,
+        whatever is configured; more only with another engine or process on it, a restart or a new conversation key."""
+        now = time.monotonic()
+        rest = max(600.0, self._summary_circuit_breaker.cooldown_seconds or 0, self._summary_spend_guard.window_seconds)
+        self._covered_aside_brake = {**{k: until for k, until in getattr(self, "_covered_aside_brake", {}).items()
+                                        if until > now}, key: now + rest}
+
+    @contextlib.contextmanager
+    def _retry_summary_breaker(self, budget, deadline):
+        """#3202: the covered-messages attempt's call runs on copies of the summary circuit, the spend guard and the route
+        estimates; the yielded function gives a stored leaf's writes to the engine's own. Once the call is made, the
+        attempt's own marker stops every further call: an attempt makes one call. Right before the provider is called,
+        with less than the route's usual call time left before ``deadline`` no call is made and no rest starts; else the
+        marker and the rest are set, also when main's call has already taken the pass's spend-guard slot."""
+        shared, events, rests = self._summary_circuit_breaker, [], dict(getattr(self, "_covered_aside_brake", {}))
+        with shared._lock:
+            private = copy.copy(shared)
+            private._failures, private._rejections = dict(shared._failures), dict(shared._rejections)
+            private._open_until, private._config_episodes = dict(shared._open_until), set(shared._config_episodes)
+            private._route_state = copy.deepcopy(shared._route_state)
+        guard, estimates = self._summary_spend_guard, budget.estimates
+        with guard._lock:
+            spend = copy.copy(guard)
+            spend._calls, spend._lock = list(guard._calls), threading.Lock()
+        for name in ("note_route", "record_success", "release_hang", "record_hang", "record_config_error",
+                     "record_failure", "record_rejection", "try_record_call"):
+            on, to = (spend, guard) if name == "try_record_call" else (private, shared)
+            def record(*args, _name=name, _on=on, _to=to, **kwargs):
+                kwargs.update({"now": time.monotonic()} if _on is spend else {})  # the slot's time, for the replay
+                if (got := getattr(type(_on), _name)(_on, *args, **kwargs)) is not False:
+                    events.append((_to, "record_call" if _on is spend else _name, args, kwargs))
+                return got
+            setattr(on, name, record)
+
+        def admit(route_key):
+            if deadline - time.monotonic() < budget.estimate(route_key):
+                raise SweepBudgetExhausted("the covered-messages attempt has no usual call time left", reason="covered_aside_time")
+            budget.covered_aside_called = True
+            self._rest_covered_aside(self._hold_conversation_key())
+        def allows(model, **kwargs):  # once its call is made, no further route, level or rescue
+            if getattr(budget, "covered_aside_called", False):
+                raise SweepBudgetExhausted("the covered-messages attempt made its call", reason="covered_aside_call")
+            return type(private).allows(private, model, **kwargs)
+        private.allows, budget.estimates, _summary_call.covered_aside_admit = allows, copy.deepcopy(estimates), admit
+        self._thread_context.summary_breaker, self._thread_context.summary_spend_guard = private, spend
+
+        def replay(copied=budget.estimates):
+            for to, name, args, kwargs in events:
+                getattr(to, name)(*args, **kwargs)
+            self._covered_aside_brake = rests  # the rest is taken back with a stored leaf
+            vars(estimates).update(vars(copied))
+        try:
+            yield replay
+        finally:
+            del self._thread_context.summary_breaker, self._thread_context.summary_spend_guard
+            vars(_summary_call).pop("covered_aside_admit", None)
+            budget.estimates = estimates
+
     def _take_leaf_summary_model(self) -> str:
         """Return and clear the model that produced the last leaf summary (#441)."""
         model = getattr(self, "_last_leaf_summary_model", "")
@@ -3825,7 +3892,10 @@ class LCMEngine(
                 batch = sorted(batch, key=lambda m: order[id(m)])
             if stamps:
                 budget["stamps"] = [stamps.get(id(message)) for message in batch]
-            return self._serialize_messages_with_clip(batch, **budget)
+            text, clipped = self._serialize_messages_with_clip(batch, **budget)
+            if (sent := SENT_LEAF_PROMPT.get()) is not None:
+                sent[:] = [str(text)]
+            return text, clipped
 
         cache = self._active_leaf_budget_cache() if stamps else None
         cost = (stamped_leaf_cost(self._config, stamps, reserve_user_tag=True,
@@ -3836,8 +3906,11 @@ class LCMEngine(
                 initial_chunk,
                 config=self._config,
                 focus_topic=focus_topic,
-                circuit_breaker=self._summary_circuit_breaker,
-                spend_guard=self._summary_spend_guard,
+                # #3202: the covered-messages retry's call uses its own copies of the circuit and the spend guard
+                circuit_breaker=getattr(vars(self).get("_thread_context"), "summary_breaker", None)
+                or self._summary_circuit_breaker,
+                spend_guard=getattr(vars(self).get("_thread_context"), "summary_spend_guard", None)
+                or self._summary_spend_guard,
                 serialize=serialize,
                 leaf_target_tokens=self._leaf_target_tokens,
                 next_rescue_chunk=self._next_leaf_rescue_chunk,
@@ -9681,6 +9754,11 @@ class LCMEngine(
         elif new_state == "refused":
             pending.add(target)
 
+    def _refusal_waits_to_be_written(self) -> bool:
+        """#3202: a refusal of this conversation's output waits in memory because its write failed (read only)."""
+        return any((handle.session_id, handle.conversation_key) == (self._session_id, self._hold_conversation_key())
+                   for handle, _salt in tuple(self._pending_refused_emissions))
+
     def _retry_refused_emissions(self, skip=None):
         pending = self._pending_refused_emissions
         if not pending or ingest_ledger_mode() == "off":
@@ -13801,11 +13879,14 @@ class LCMEngine(
                 budget_head_ids=budget_head_ids,
                 discard_leading_assistant_witnesses=leading_msg is None and not result,
             )
-        trial_verification = {"trial_lines": trial_lines} if trial_lines else {}
-        carried_tail, tail_selected = self._emit_summary_carrier(
-            summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
-            source_id if tail_selected and tail_selected[0] is unwrapped else None, **trial_verification,
-        )
+        # Keep survivor fields when a leaf advances past already-covered rows.
+        aside = getattr(getattr(self._thread_context, "foreground_budget", None), "committed_aside", None)
+        if aside is None:
+            trial_verification = {"trial_lines": trial_lines} if trial_lines else {}
+            carried_tail, tail_selected = self._emit_summary_carrier(
+                summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
+                source_id if tail_selected and tail_selected[0] is unwrapped else None, **trial_verification,
+            )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
                                          proactive_msg, generated_context_row, tail_selected)
         if omitted:
@@ -13850,6 +13931,7 @@ class LCMEngine(
         if stub_replay is None:
             result = self._sanitize_active_context_messages(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
+                **({"merge_adjacent_assistants": False} if aside else {}),
             )
         if leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
