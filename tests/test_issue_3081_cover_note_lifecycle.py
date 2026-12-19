@@ -1,16 +1,21 @@
 """Regression tests for the opt-in cover note's selection and lifecycle."""
 
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
+import json
 import re
 
 import pytest
 
+from hermes_lcm import tools
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
+from tests.test_issue_1124_copy_exclusion import _tagged_segment
 from tests.test_issue_3081_cover_note import (
     _append,
     _compact,
+    _content_counts,
     _notes,
     _text,
     _view,
@@ -83,3 +88,41 @@ def test_route_refusal_preserves_setting_off_nodes(engine, tmp_path, monkeypatch
     expected = run(False)
     assert expected and expected[0][1] == [1]
     assert run(True) == expected
+
+
+def test_note_replay_accounts_for_tool_group_and_proven_copies(engine, tmp_path):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    caller, result = _tagged_segment("replay")
+    caller["content"] = "replaycaller"
+    result = {**result, "content": "replayresult", "tool_name": result["name"]}
+    exchange = [caller, result]
+    hidden = [*_history(74), *exchange, *deepcopy(exchange), _text("end of hidden run", "user")]
+    visible = _history(80)[-8:]
+    ids = _append(instance, hidden + visible)
+    instance._ingest_cursor = len(visible)
+    before = _content_counts(instance)
+    _compact(instance, visible)
+    note, = _notes(instance)
+    originals, copies = ids[148:150], ids[150:152]
+    assert set(note.source_ids) == set(ids[:len(hidden)]) - set(copies)
+    assert instance._store_complete_frontier() == ids[len(hidden) - 1]
+
+    config, session, conversation = instance._config, instance._session_id, instance._conversation_id
+    instance.shutdown()
+    with _bind(config, tmp_path, session, conversation) as restarted:
+        host = deepcopy(hidden + visible)
+        assert restarted._committed_replay_drops(host, 0)[0] == list(range(len(hidden)))
+        replay = _compact(restarted, host)
+        assert _content_counts(restarted) == before
+        assert all(row.get("content") not in {"replaycaller", "replayresult"} for row in replay)
+        coverage = Counter(sid for node in restarted._dag.get_session_nodes(restarted._session_id)
+                           if node.source_type == "messages" for sid in node.source_ids)
+        assert all(coverage[sid] == 1 for sid in note.source_ids)
+        assert all(coverage[sid] == 0 for sid in copies)
+
+        expanded = json.loads(tools.lcm_expand({"node_id": note.node_id, "source_offset": len(note.source_ids) - 3}, engine=restarted))
+        assert set(originals) <= {row["store_id"] for row in expanded["expanded"]}
+        for row, canonical, copy in zip(exchange, originals, copies):
+            hits = json.loads(tools.lcm_grep({"query": row["content"], "content_scope": "history"}, engine=restarted))
+            assert {canonical, copy} <= {hit["store_id"] for hit in hits["results"]}
