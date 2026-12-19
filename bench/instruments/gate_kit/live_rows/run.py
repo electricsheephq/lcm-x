@@ -14,7 +14,10 @@ import copy
 import cProfile
 import hashlib
 import json
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import os
 import sqlite3
 import sys

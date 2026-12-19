@@ -6,7 +6,10 @@ import ast
 from concurrent.futures import Future, wait
 from contextlib import closing
 import copy
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import hashlib
 import json
 import os

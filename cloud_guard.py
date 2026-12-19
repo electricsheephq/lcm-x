@@ -5,7 +5,10 @@ install(). Decisions are scoped to exact manifest bytes and exact missing items.
 """
 import base64
 from contextlib import closing, contextmanager
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import hashlib
 import json
 import math
