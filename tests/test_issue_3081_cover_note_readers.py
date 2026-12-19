@@ -225,6 +225,21 @@ def test_status_ratio_excludes_note_tokens(engine, insert_node):
     assert stats["total_tokens"] == 100 + note.token_count
 
 
+def test_status_reports_note_figures_unknown_when_their_read_fails(engine, insert_node, monkeypatch):
+    instance, _ = engine
+    insert_node(instance, count=4)
+    insert_node(instance, note=True, count=2000)
+
+    def refuse(_session_id):
+        raise sqlite3.Error("database is locked")
+
+    monkeypatch.setattr(instance._dag, "cover_note_stats", refuse)
+    status = json.loads(tools.lcm_status({}, engine=instance))
+    assert status["dag"]["compression_ratio"] == "unknown"
+    assert status["dag"]["cover_notes"] == "unknown"
+    assert status["store"]["messages"] > 0 and status["dag"]["total_nodes"] >= 2
+
+
 def test_slash_doctor_observes_notes(engine, insert_node):
     instance, _ = engine
     assert "cover_notes:" not in command._doctor_text(instance)

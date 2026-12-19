@@ -6695,10 +6695,18 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     try:
         cover_notes = engine._dag.cover_note_stats(session_id)
     except sqlite3.Error:
-        cover_notes = {"nodes": 0, "messages": 0, "tokens": 0, "source_tokens": 0}
-    summary_tokens = total_dag_tokens - cover_notes["tokens"]
-    summary_source_tokens = total_source_tokens - cover_notes["source_tokens"]
-    compression_ratio = round(summary_source_tokens / summary_tokens, 1) if summary_tokens > 0 else 0
+        cover_notes = None
+    if cover_notes is None:
+        # Without the note figures the ratio would count notes as summaries; report both as unknown.
+        compression_ratio = "unknown"
+        cover_note_fields = {"cover_notes": "unknown"}
+    else:
+        summary_tokens = total_dag_tokens - cover_notes["tokens"]
+        summary_source_tokens = total_source_tokens - cover_notes["source_tokens"]
+        ratio = round(summary_source_tokens / summary_tokens, 1) if summary_tokens > 0 else 0
+        compression_ratio = f"{ratio}:1"
+        cover_note_fields = ({"cover_notes": {"nodes": cover_notes["nodes"], "messages": cover_notes["messages"]}}
+                             if cover_notes["nodes"] else {})
     full_status = engine.get_status()
     lifecycle = full_status.get("lifecycle")
     lifecycle_fragmentation = full_status.get("lifecycle_fragmentation")
@@ -6760,12 +6768,11 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "total_nodes": total_dag_nodes,
             "nodes_by_escalation_level": engine._dag.count_nodes_by_escalation_level(session_id),
             "total_tokens": total_dag_tokens,
-            "compression_ratio": f"{compression_ratio}:1",
+            "compression_ratio": compression_ratio,
             "depths": {
                 f"d{depth}": info for depth, info in sorted(depths.items())
             },
-            **({"cover_notes": {"nodes": cover_notes["nodes"], "messages": cover_notes["messages"]}}
-               if cover_notes["nodes"] else {}),
+            **cover_note_fields,
         },
         "config": _lcm_status_config(engine),
         "proactive_recall": {
