@@ -226,4 +226,3 @@ def test_fork_forgets_the_check_but_leaves_the_parents_check(tmp_path):
 
         assert _ended(_in_fork(child)) == 0
         assert check in _checks()
-
