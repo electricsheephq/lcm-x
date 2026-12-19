@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -14,6 +15,7 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 import uuid
@@ -1156,7 +1158,9 @@ def _schema_stamp_drop_lines(plan: dict[str, Any], *, applied: bool) -> list[str
 
 
 def _doctor_repair_schema_stamp_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp"]
     if not db_path.exists():
         return "\n".join([
@@ -1189,7 +1193,9 @@ def _doctor_repair_schema_stamp_text(engine) -> str:
 
 
 def _doctor_repair_schema_stamp_apply_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp apply"]
     if not db_path.exists():
         return "\n".join([
@@ -1756,7 +1762,9 @@ def _doctor_clean_apply_text(engine) -> str:
 def _doctor_clean_lifecycle_text(engine) -> str:
     count = engine._lifecycle.row_count()
     # #753: rows bound by any live engine in this process are protected, as in apply.
-    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids()
+    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids(
+        registry=getattr(engine, "_manager_registry", None),
+    )
     protected = {s for s in protected if s}
 
     conn = engine._lifecycle.connection
@@ -1832,7 +1840,9 @@ def _doctor_clean_lifecycle_apply_text(engine) -> str:
 
     before = engine._lifecycle.row_count()
     # #753: never delete a row another live engine in this process still has bound.
-    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids()
+    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids(
+        registry=getattr(engine, "_manager_registry", None),
+    )
     protected = {s for s in protected if s}
 
     try:
@@ -2364,7 +2374,9 @@ def _assertions_rebuild_text(tokens: list[str], engine) -> str:
     try:
         target = assertions
         if not apply:
-            reader = AssertionStore(engine._store.db_path, read_only=True)
+            from .retrieval_core import _store_resolved_db_path
+
+            reader = AssertionStore(_store_resolved_db_path(engine._store), read_only=True)
             target = reader
         result = rebuild_assertions(
             target,
@@ -2627,7 +2639,11 @@ def _embedding_register_profiles(config, db_path, *, allow_download: bool) -> st
 def _embedding_warmup_text(engine) -> str:
     """Warm and dimension-lock both summary and chunk vector profiles."""
     try:
-        result = _embedding_register_profiles(engine._config, engine._store.db_path, allow_download=True)
+        from .retrieval_core import _store_resolved_db_path
+
+        result = _embedding_register_profiles(
+            engine._config, _store_resolved_db_path(engine._store), allow_download=True,
+        )
         if isinstance(result, dict):
             from .embedding_maintenance import note_local_model_present
 
@@ -3761,8 +3777,11 @@ def _embedding_backfill_summary_text(
     engine, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
+    resolved_db = _store_resolved_db_path(engine._store)
     result = _embedding_backfill_summary_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, resolved_db, apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
     )
@@ -3770,7 +3789,7 @@ def _embedding_backfill_summary_text(
         return result
     if apply and not result["error"] and (result["embedded"] or result["status"] == "complete"):
         # Operator progress supersedes an older automatic-pass failure in /lcm doctor (#1959).
-        clear_incremental_embedding_failures(engine._store.db_path)
+        clear_incremental_embedding_failures(resolved_db)
     return _embedding_backfill_report(**result)
 
 
@@ -5564,8 +5583,10 @@ def _chunk_backfill_text(
     confirm_raw_text: bool = False, include_next_hint: bool = True,
     expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
     result = _chunk_backfill_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, _store_resolved_db_path(engine._store), apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, policy=policy,
         confirm_raw_text=confirm_raw_text, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
@@ -6525,7 +6546,8 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision is Decision.CHECK_RESIDENT:
         invocation = dataclasses.replace(
-            invocation, resident_engine_present=has_resident_lcm_engine(),
+            invocation,
+            resident_engine_present=has_resident_lcm_engine(),
         )
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
@@ -6535,23 +6557,50 @@ def handle_lcm_command(
                 or (context_session_id and context_session_id != engine._session_id)
                 or (context_conversation_id and context_conversation_id != engine._conversation_id)):
             return Decision.OWNERSHIP_UNPROVEN.value
+    def _is_store_owner_refused(exc: BaseException) -> bool:
+        return (
+            isinstance(exc, StoreOwnerRefused)
+            or bool(getattr(exc, "_lcm_store_owner_refused", False))
+            or any(cls.__name__ == "StoreOwnerRefused" for cls in type(exc).__mro__)
+        )
+
     if tuple(part.lower() for part in tokens) == ("doctor", "repair", "stuck-window", "apply"):
         binding = engine._compaction_refusal_binding()
-        result = engine._run_stably(
-            lambda active: route(tokens[0], tokens[1:], active, globals()),
-            validate=lambda active: (active._compaction_refusal_binding() == binding
-                                     and (not context_session_id or context_session_id == active._session_id)
-                                     and (not context_conversation_id or context_conversation_id == active._conversation_id)),
-        )
-        return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+
+        def _validate_stuck(active):
+            return (
+                active._compaction_refusal_binding() == binding
+                and (not context_session_id or context_session_id == active._session_id)
+                and (not context_conversation_id or context_conversation_id == active._conversation_id)
+            )
+
+        try:
+            if getattr(engine, "_stable_use_owner_thread", None) == threading.get_ident():
+                if not _validate_stuck(engine):
+                    return Decision.OWNERSHIP_UNPROVEN.value
+                return route(tokens[0], tokens[1:], engine, globals())
+            result = engine._run_stably(
+                lambda active: route(tokens[0], tokens[1:], active, globals()),
+                validate=_validate_stuck,
+            )
+            return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+        except Exception as exc:
+            if _is_store_owner_refused(exc):
+                return str(exc)
+            raise
+    lease_method = getattr(type(engine), "_storage_lease", None)
+    lease = lease_method(engine) if callable(lease_method) else nullcontext()
     try:
-        if not session_engine_resolved:
-            result = handle_lcm_command(raw_args, engine)
-            if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
-                return result + f"\nstore: {engine._store.db_path}"
-            return result
-        if not tokens:
-            return _status_text(engine)
-        return route(tokens[0], tokens[1:], engine, globals())
-    except StoreOwnerRefused as exc:
-        return str(exc)
+        with lease:
+            if not session_engine_resolved:
+                result = handle_lcm_command(raw_args, engine)
+                if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
+                    return result + f"\nstore: {engine._store.db_path}"
+                return result
+            if not tokens:
+                return _status_text(engine)
+            return route(tokens[0], tokens[1:], engine, globals())
+    except Exception as exc:
+        if _is_store_owner_refused(exc):
+            return str(exc)
+        raise

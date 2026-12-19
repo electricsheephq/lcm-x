@@ -1,6 +1,7 @@
 """One operator-armed exception to live-window selection (#3211)."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -83,6 +84,11 @@ def _candidate_text(candidate):
             f"boundary={candidate['boundary']}. To arm this window, run {_COMMAND} apply.")
 
 
+def _lease_for_engine(engine):
+    lease_method = getattr(type(engine), "_storage_lease", None)
+    return lease_method(engine) if callable(lease_method) else nullcontext()
+
+
 def command(engine, *, apply=False):
     """Dry run reads just the refusal record. Apply also fences the current binding."""
     session, conversation = _binding(engine)
@@ -95,33 +101,39 @@ def command(engine, *, apply=False):
         return _candidate_text(None)
     candidate_key, reset_key = _keys(session)
     try:
-        if store.connection is None or store.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
-        ).fetchone() is None:
-            return _candidate_text(None)
-        if not apply:
-            candidate = _read(store, candidate_key)
-            return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
-        with store.atomic(immediate=True):
-            conn = store.connection
-            if _binding(engine) != (session, conversation) or store is not engine._bound_store_unopened():
+        with _lease_for_engine(engine):
+            if (
+                getattr(engine, "_storage_ready", False)
+                and getattr(engine, "_connections_released", False)
+            ):
+                store = engine._store
+            if store.connection is None or store.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
+            ).fetchone() is None:
                 return _candidate_text(None)
-            reset = _read(store, reset_key) or {}
-            if not _belongs(reset, session, conversation):
-                reset = {}
-            if reset.get("state") in _PENDING:
-                return "A reset is already pending for this window."
-            candidate = _read(store, candidate_key)
-            if not _belongs(candidate, session, conversation) or not candidate.get("originals"):
+            if not apply:
+                candidate = _read(store, candidate_key)
                 return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
-            if candidate["frontier"] != engine._store_complete_frontier():
-                return _candidate_text(None)
-            history = (reset.get("history", []) + [{k: v for k, v in reset.items() if k != "history"}])[-4:] if reset else []
-            _write(conn, reset_key, {**candidate, "state": "armed", "attempts": 0, "history": history})
-        store._stuck_window_keys.update({candidate_key: True, reset_key: True})
-        logger.info("LCM stuck-window reset armed: session=%s frontier=%d rows=%d; applies on the next compaction pass",
-                    session, candidate["frontier"], len(candidate["originals"]))
-        return "Stuck-window reset armed for the next compaction pass."
+            with store.atomic(immediate=True):
+                conn = store.connection
+                if _binding(engine) != (session, conversation) or store is not engine._bound_store_unopened():
+                    return _candidate_text(None)
+                reset = _read(store, reset_key) or {}
+                if not _belongs(reset, session, conversation):
+                    reset = {}
+                if reset.get("state") in _PENDING:
+                    return "A reset is already pending for this window."
+                candidate = _read(store, candidate_key)
+                if not _belongs(candidate, session, conversation) or not candidate.get("originals"):
+                    return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
+                if candidate["frontier"] != engine._store_complete_frontier():
+                    return _candidate_text(None)
+                history = (reset.get("history", []) + [{k: v for k, v in reset.items() if k != "history"}])[-4:] if reset else []
+                _write(conn, reset_key, {**candidate, "state": "armed", "attempts": 0, "history": history})
+            store._stuck_window_keys.update({candidate_key: True, reset_key: True})
+            logger.info("LCM stuck-window reset armed: session=%s frontier=%d rows=%d; applies on the next compaction pass",
+                        session, candidate["frontier"], len(candidate["originals"]))
+            return "Stuck-window reset armed for the next compaction pass."
     except (ValueError, KeyError, TypeError, sqlite3.Error):
         logger.debug("LCM stuck-window command failed", exc_info=True)
     return _candidate_text(None)
@@ -137,28 +149,36 @@ def status_lines(engine):
     try:
         candidate_key, reset_key = _keys(session)
         keys = store._stuck_window_keys
-        candidate = _read(store, candidate_key) if candidate_key in keys else None
-        reset = _read(store, reset_key) if reset_key in keys else None
-        lines = []
-        if _belongs(reset, session, conversation):
-            history = ", ".join(item["state"] for item in reset.get("history", []))
-            lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
-        # A pass with nothing to compact also ends in this refusal. Only a waiting backlog is stuck.
-        if (_belongs(candidate, session, conversation) and candidate["streak"] >= 1
-                and candidate.get("backlog_tokens") != 0
-                and candidate["frontier"] == engine._store_complete_frontier()):
-            streak = candidate["streak"]
-            unit = "time" if streak == 1 else "times"
-            line = f"compaction stuck: refused {streak} {unit} in a row"
-            if (first_time := candidate.get("first_time")) is not None:
-                since = datetime.fromtimestamp(first_time, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                line += f" since {since}"
-            if (backlog_tokens := candidate.get("backlog_tokens")) is not None:
-                line += f", about {backlog_tokens} tokens wait"
-            lines.append(f"{line} (selected leaf chunk lacks raw store lineage)")
-            if streak >= 3:
-                lines.append(f"stuck-window repair: run {_COMMAND} to inspect this window")
-        return lines
+        if candidate_key not in keys and reset_key not in keys:
+            return ()
+        with _lease_for_engine(engine):
+            if (
+                getattr(engine, "_storage_ready", False)
+                and getattr(engine, "_connections_released", False)
+            ):
+                store = engine._store
+            candidate = _read(store, candidate_key) if candidate_key in keys else None
+            reset = _read(store, reset_key) if reset_key in keys else None
+            lines = []
+            if _belongs(reset, session, conversation):
+                history = ", ".join(item["state"] for item in reset.get("history", []))
+                lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
+            # A pass with nothing to compact also ends in this refusal. Only a waiting backlog is stuck.
+            if (_belongs(candidate, session, conversation) and candidate["streak"] >= 1
+                    and candidate.get("backlog_tokens") != 0
+                    and candidate["frontier"] == engine._store_complete_frontier()):
+                streak = candidate["streak"]
+                unit = "time" if streak == 1 else "times"
+                line = f"compaction stuck: refused {streak} {unit} in a row"
+                if (first_time := candidate.get("first_time")) is not None:
+                    since = datetime.fromtimestamp(first_time, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    line += f" since {since}"
+                if (backlog_tokens := candidate.get("backlog_tokens")) is not None:
+                    line += f", about {backlog_tokens} tokens wait"
+                lines.append(f"{line} (selected leaf chunk lacks raw store lineage)")
+                if streak >= 3:
+                    lines.append(f"stuck-window repair: run {_COMMAND} to inspect this window")
+            return lines
     except Exception:
         logger.debug("LCM stuck-window status read failed", exc_info=True)
         return ()

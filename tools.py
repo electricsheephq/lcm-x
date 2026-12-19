@@ -500,7 +500,9 @@ def _retrieval_candidate_session_ids(
     # already carry another operation's connection-global progress handler.
     connection: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         connection = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -2023,6 +2025,21 @@ class _WorkerCapacityError(RuntimeError):
     """Raised when no bounded worker slot is available."""
 
 
+_deadline_worker_owner: ContextVar[Any] = ContextVar("lcm_deadline_worker_owner", default=None)
+_deadline_worker_cancel: ContextVar[Any] = ContextVar("lcm_deadline_worker_cancel", default=None)
+
+
+@contextmanager
+def _deadline_worker_context(*, engine: Any = None, on_unload=None):
+    owner_tok = _deadline_worker_owner.set(engine)
+    cancel_tok = _deadline_worker_cancel.set(on_unload)
+    try:
+        yield
+    finally:
+        _deadline_worker_cancel.reset(cancel_tok)
+        _deadline_worker_owner.reset(owner_tok)
+
+
 def _run_within_deadline(
     fn,
     *,
@@ -2036,28 +2053,76 @@ def _run_within_deadline(
     deadline. On timeout the worker is abandoned but keeps its slot until it
     finishes, so stuck workers cannot accumulate without bound.
     """
+    from .engine_registry import EngineUnloadGroup
+
     remaining_s = float(remaining_s)
     if remaining_s <= 0:
         raise TimeoutError("semantic latency budget exhausted")
+    owner_engine = _deadline_worker_owner.get()
+    owner = EngineUnloadGroup.current(owner_engine)
+    on_unload = _deadline_worker_cancel.get()
     slots = _lcm_semantic_worker_slots if worker_slots is None else worker_slots
     if not slots.acquire(blocking=False):
         raise _WorkerCapacityError(f"{name} worker capacity is exhausted")
+    lease_acquire = getattr(owner_engine, "_acquire_storage_lease_ref", None)
+    lease_release = getattr(owner_engine, "_release_storage_lease_ref", None)
+    held_engine_lease = False
+    if callable(lease_acquire) and callable(lease_release):
+        try:
+            held_engine_lease = bool(lease_acquire(timeout=remaining_s))
+        except Exception:
+            slots.release()
+            raise
+        if not held_engine_lease and not getattr(owner_engine, "_stable_use_closed", False):
+            slots.release()
+            raise TimeoutError(f"{name} timed out waiting for storage lease")
     outcome: list[tuple[bool, Any]] = []
+    worker_holder: list[threading.Thread] = []
 
     def invoke() -> None:
+        tc = getattr(owner_engine, "_thread_context", None) if held_engine_lease else None
+        prev_depth = getattr(tc, "storage_lease_depth", 0) if tc is not None else 0
+        if tc is not None:
+            tc.storage_lease_depth = prev_depth + 1
         try:
             outcome.append((True, fn()))
         except BaseException as exc:  # noqa: BLE001 - forwarded to caller
             outcome.append((False, exc))
         finally:
+            if tc is not None:
+                tc.storage_lease_depth = prev_depth
+            if held_engine_lease:
+                try:
+                    lease_release()
+                except Exception:
+                    pass
+            if owner is not None and worker_holder:
+                owner.finish_worker(worker_holder[0])
             slots.release()
 
     worker = threading.Thread(target=profile_bound(invoke), name=name, daemon=True)
+    worker_holder.append(worker)
+    started_worker = False
     try:
-        worker.start()
-    except BaseException:
-        slots.release()
-        raise
+        if owner is not None:
+            started = (
+                owner.start_worker(worker)
+                if on_unload is None
+                else owner.start_worker(worker, cancel=on_unload)
+            )
+            if not started:
+                raise _WorkerCapacityError(f"{name} skipped because LCM is unloading")
+        else:
+            worker.start()
+        started_worker = True
+    finally:
+        if not started_worker:
+            if held_engine_lease:
+                try:
+                    lease_release()
+                except Exception:
+                    pass
+            slots.release()
     worker.join(remaining_s)
     if worker.is_alive():
         raise TimeoutError(f"{name} exceeded the semantic latency budget")
@@ -2081,6 +2146,19 @@ def _lcm_grep_full_text_with_deadline(
             str(args.get("mode") or "semantic").lower(), "full_text"
         )
 
+    cancel_event = threading.Event()
+    conns_lock = threading.Lock()
+    active_conns: list[sqlite3.Connection] = []
+
+    def cancel_full_text() -> None:
+        cancel_event.set()
+        with conns_lock:
+            for conn in active_conns:
+                try:
+                    conn.interrupt()
+                except sqlite3.ProgrammingError:
+                    pass
+
     def invoke() -> dict[str, Any]:
         message_conn: sqlite3.Connection | None = None
         dag_conn: sqlite3.Connection | None = None
@@ -2089,6 +2167,8 @@ def _lcm_grep_full_text_with_deadline(
         watchdog: threading.Thread | None = None
 
         def require_remaining(stage: str) -> float:
+            if cancel_event.is_set():
+                raise TimeoutError(f"lcm full-text cancelled during unload before {stage}")
             stage_remaining = deadline - time.monotonic()
             if stage_remaining <= 0:
                 raise TimeoutError(f"lcm full-text deadline exhausted before {stage}")
@@ -2111,8 +2191,10 @@ def _lcm_grep_full_text_with_deadline(
                 stop.wait(0.01)
 
         try:
+            from .retrieval_core import _store_resolved_db_path
+
             require_remaining("database path resolution")
-            db_path = Path(engine._store.db_path).resolve()
+            db_path = _store_resolved_db_path(engine._store).resolve()
             require_remaining("database path resolution")
             uri = f"{db_path.as_uri()}?mode=ro"
             require_remaining("database URI construction")
@@ -2121,6 +2203,8 @@ def _lcm_grep_full_text_with_deadline(
                 uri=True,
                 timeout=max(0.001, require_remaining("message connection")),
             )
+            with conns_lock:
+                active_conns.append(message_conn)
             require_remaining("message connection")
             require_remaining("DAG connection")
             dag_conn = sqlite3.connect(
@@ -2128,6 +2212,8 @@ def _lcm_grep_full_text_with_deadline(
                 uri=True,
                 timeout=max(0.001, require_remaining("DAG connection")),
             )
+            with conns_lock:
+                active_conns.append(dag_conn)
             require_remaining("DAG connection")
             for conn in (message_conn, dag_conn):
                 require_remaining("connection setup")
@@ -2159,6 +2245,8 @@ def _lcm_grep_full_text_with_deadline(
             return payload
         finally:
             stop.set()
+            with conns_lock:
+                active_conns.clear()
             with close_lock:
                 if message_conn is not None:
                     message_conn.close()
@@ -2168,12 +2256,13 @@ def _lcm_grep_full_text_with_deadline(
                 watchdog.join()
 
     try:
-        return _run_within_deadline(
-            invoke,
-            remaining_s=remaining,
-            name="lcm-full-text",
-            worker_slots=_lcm_full_text_worker_slots,
-        )
+        with _deadline_worker_context(engine=engine, on_unload=cancel_full_text):
+            return _run_within_deadline(
+                invoke,
+                remaining_s=remaining,
+                name="lcm-full-text",
+                worker_slots=_lcm_full_text_worker_slots,
+            )
     except (_WorkerCapacityError, TimeoutError) as exc:
         payload = _lcm_grep_deadline_error(
             str(args.get("mode") or "semantic").lower(), "full_text"
@@ -2218,7 +2307,9 @@ def _lcm_embedding_profile_revision(
 def _lcm_active_embedding_revision(
     engine: "LCMEngine", provider: Any, *, task: str
 ) -> str:
-    db_path = Path(engine._store.db_path).resolve()
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
     try:
         revision = _lcm_embedding_profile_revision(
@@ -2288,9 +2379,10 @@ def _lcm_grep_embed_query(
             return interactive(outbound_query, timeout=max(0.001, remaining_s))
         return provider.embed_query(outbound_query)
 
-    vector = _run_within_deadline(
-        invoke, remaining_s=remaining_s, name="lcm-query-embed"
-    )
+    with _deadline_worker_context(engine=engine):
+        vector = _run_within_deadline(
+            invoke, remaining_s=remaining_s, name="lcm-query-embed",
+        )
     return [float(value) for value in vector]
 
 
@@ -2319,7 +2411,12 @@ def _lcm_grep_resolve_provider(
             and not probe_provider_availability(config).get("available")):
         raise RuntimeError("local semantic recall unavailable; using full-text recall")
     if state is None and embedding_provider_id(normalize_embedding_provider(config.embedding_provider)) == "fastembed":
-        start_local_model_prepare(engine._store.db_path, config)
+        is_unloaded = getattr(engine, "_is_unloaded_or_closing", None)
+        if callable(is_unloaded) and is_unloaded():
+            raise RuntimeError("local semantic recall unavailable after unload; using full-text recall")
+        from .retrieval_core import _store_resolved_db_path
+
+        start_local_model_prepare(_store_resolved_db_path(engine._store), config)
         raise RuntimeError("local semantic recall preparing; using full-text recall")
     if state is not None and state[0] in {"preparing", "unavailable"}:
         raise RuntimeError(f"local semantic recall {state[0]}; using full-text recall")
@@ -2562,11 +2659,12 @@ def _lcm_grep_semantic(
         return response
 
     try:
-        provider = _run_within_deadline(
-            lambda: _lcm_grep_resolve_provider(engine, deadline=deadline),
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-provider-resolution",
-        )
+        with _deadline_worker_context(engine=engine):
+            provider = _run_within_deadline(
+                lambda: _lcm_grep_resolve_provider(engine, deadline=deadline),
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-provider-resolution",
+            )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}")
     except TimeoutError:
@@ -2616,11 +2714,12 @@ def _lcm_grep_semantic(
         )
 
     try:
-        knn_results = _run_within_deadline(
-            _run_knn,
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-knn",
-        )
+        with _deadline_worker_context(engine=engine):
+            knn_results = _run_within_deadline(
+                _run_knn,
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-knn",
+            )
         coverage = knn_results.coverage
         ranked_rows = list(knn_results)
     except _WorkerCapacityError as exc:
@@ -2650,16 +2749,17 @@ def _lcm_grep_semantic(
         return degraded("semantic retrieval returned no vector candidates")
 
     try:
-        hydrated_nodes = _run_within_deadline(
-            lambda: hydrate_semantic_nodes(
-                engine,
-                ranked_rows=ranked_rows,
-                knn_limit=knn_limit,
-                deadline=deadline,
-            ),
-            remaining_s=deadline - time.monotonic(),
-            name="lcm-result-hydration",
-        )
+        with _deadline_worker_context(engine=engine):
+            hydrated_nodes = _run_within_deadline(
+                lambda: hydrate_semantic_nodes(
+                    engine,
+                    ranked_rows=ranked_rows,
+                    knn_limit=knn_limit,
+                    deadline=deadline,
+                ),
+                remaining_s=deadline - time.monotonic(),
+                name="lcm-result-hydration",
+            )
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}")
     except TimeoutError:
@@ -3605,7 +3705,9 @@ def _lcm_recall_event_time_rows(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = Path(_store_resolved_db_path(engine._store)).resolve()
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -3681,7 +3783,9 @@ def _lcm_recall_summary_event_time_rows(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = Path(_store_resolved_db_path(engine._store)).resolve()
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
             uri=True,
@@ -3874,7 +3978,9 @@ def _lcm_recall_snippet_windows(
     try:
         messages = [entry for entry in entries if entry["hit"].get("kind") == "message_excerpt"
                     and entry["hit"].get("store_id") is not None] if extra_entries else entries
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         with closing(sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro", uri=True,
             timeout=max(0.001, deadline - time.monotonic()),
@@ -4101,7 +4207,9 @@ def _lcm_recall_summary_source_hits(
         return remaining
 
     require_remaining("database connection")
-    db_path = Path(engine._store.db_path).resolve()
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     uri = f"{db_path.as_uri()}?mode=ro"
     conn: sqlite3.Connection | None = None
     expired = [False]
@@ -4216,7 +4324,9 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     """One keyed advisory read per identity, plus a bounded suffix check during recall."""
     suppress_catchup = False
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.05)
         try:
             expected = getattr(provider, "identity_revision_suffix", "")
@@ -4327,24 +4437,25 @@ def _lcm_recall_summary_arm(
     timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]], str | None]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
-    knn_results = _run_within_deadline(
-        lambda: run_knn(
-            engine,
-            query_vector=query_vector,
-            provider=provider,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            since=time_from,
-            until=time_to,
-            conversation_ids=candidate_session_ids,
-            source=None,
-            vector_store_cls=_engine_vector_store_cls(engine),
-            scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
-            **_lcm_recall_scan_bounds(engine),
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-summary-knn",
-    )
+    with _deadline_worker_context(engine=engine):
+        knn_results = _run_within_deadline(
+            lambda: run_knn(
+                engine,
+                query_vector=query_vector,
+                provider=provider,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                since=time_from,
+                until=time_to,
+                conversation_ids=candidate_session_ids,
+                source=None,
+                vector_store_cls=_engine_vector_store_cls(engine),
+                scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
+                **_lcm_recall_scan_bounds(engine),
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-summary-knn",
+        )
     if timing is not None:
         timing.completed_vector_scans.add("summary")
         timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
@@ -4352,16 +4463,17 @@ def _lcm_recall_summary_arm(
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total, [], getattr(knn_results, "reason", None)
-    nodes = _run_within_deadline(
-        lambda: hydrate_semantic_nodes(
-            engine,
-            ranked_rows=ranked_rows,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-summary-hydrate",
-    )
+    with _deadline_worker_context(engine=engine):
+        nodes = _run_within_deadline(
+            lambda: hydrate_semantic_nodes(
+                engine,
+                ranked_rows=ranked_rows,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-summary-hydrate",
+        )
     current = engine.current_session_id
     bounded = time_from is not None or time_to is not None
     source_anchors = {}
@@ -4414,24 +4526,25 @@ def _lcm_recall_chunk_arm(
     timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
-    knn_results = _run_within_deadline(
-        lambda: run_chunk_knn(
-            engine,
-            query_vector=query_vector,
-            provider=provider,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            since=time_from,
-            until=time_to,
-            conversation_ids=candidate_session_ids,
-            source=None,
-            vector_store_cls=_engine_vector_store_cls(engine),
-            scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
-            **_lcm_recall_scan_bounds(engine),
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-chunk-knn",
-    )
+    with _deadline_worker_context(engine=engine):
+        knn_results = _run_within_deadline(
+            lambda: run_chunk_knn(
+                engine,
+                query_vector=query_vector,
+                provider=provider,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                since=time_from,
+                until=time_to,
+                conversation_ids=candidate_session_ids,
+                source=None,
+                vector_store_cls=_engine_vector_store_cls(engine),
+                scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
+                **_lcm_recall_scan_bounds(engine),
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-chunk-knn",
+        )
     if timing is not None:
         timing.completed_vector_scans.add("chunk")
         timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
@@ -4439,17 +4552,18 @@ def _lcm_recall_chunk_arm(
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total
-    raw_hits = _run_within_deadline(
-        lambda: hydrate_chunk_hits(
-            engine,
-            ranked_rows=ranked_rows,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
-        ),
-        remaining_s=deadline - time.monotonic(),
-        name="lcm-recall-chunk-hydrate",
-    )
+    with _deadline_worker_context(engine=engine):
+        raw_hits = _run_within_deadline(
+            lambda: hydrate_chunk_hits(
+                engine,
+                ranked_rows=ranked_rows,
+                knn_limit=candidate_limit,
+                deadline=deadline,
+                snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
+            ),
+            remaining_s=deadline - time.monotonic(),
+            name="lcm-recall-chunk-hydrate",
+        )
     current = engine.current_session_id
     hits: list[dict[str, Any]] = []
     for hit, _score in raw_hits:
@@ -4706,7 +4820,9 @@ def _lcm_recall_has_usable_vector_corpus(
 
     conn: sqlite3.Connection | None = None
     try:
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         remaining_s = max(0.001, scan_deadline - time.monotonic())
         conn = sqlite3.connect(
             f"{db_path.as_uri()}?mode=ro",
@@ -4894,7 +5010,9 @@ def _lcm_recall_adjacent_reply(
                     or (allowed is not None and session_id not in allowed)):
                 continue
             if read_next is None:
-                uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
+                from .retrieval_core import _store_resolved_db_path
+
+                uri = f"{_store_resolved_db_path(engine._store).as_uri()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only=ON")
@@ -5358,8 +5476,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             elif not probe.get("available"):
                 local_fallback_reasons = ["local semantic recall unavailable; using full-text recall"]
             elif state is None:
-                start_local_model_prepare(engine._store.db_path, selected_config)
-                local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
+                is_unloaded = getattr(engine, "_is_unloaded_or_closing", None)
+                if callable(is_unloaded) and is_unloaded():
+                    local_fallback_reasons = ["local semantic recall unavailable after unload; using full-text recall"]
+                else:
+                    from .retrieval_core import _store_resolved_db_path
+
+                    start_local_model_prepare(_store_resolved_db_path(engine._store), selected_config)
+                    local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
             elif state and state[0] != "present":
                 local_fallback_reasons = [f"local semantic recall {state[0]}; using full-text recall"]
             run_fts = run_fts or bool(local_fallback_reasons)
@@ -5533,15 +5657,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             embedding_stage = "embed_summary" if run_summary else "embed_chunk"
             embedding_started = time.monotonic()
             try:
-                provider = _run_within_deadline(
-                    lambda: _resolve_recall_provider(
-                        engine,
-                        deadline=deadline,
-                        provider_override=provider_override,
-                    ),
-                    remaining_s=deadline - time.monotonic(),
-                    name="lcm-provider-resolution",
-                )
+                with _deadline_worker_context(engine=engine):
+                    provider = _run_within_deadline(
+                        lambda: _resolve_recall_provider(
+                            engine,
+                            deadline=deadline,
+                            provider_override=provider_override,
+                        ),
+                        remaining_s=deadline - time.monotonic(),
+                        name="lcm-provider-resolution",
+                    )
                 if provider is None:
                     degraded_reasons.append("embedding provider is not configured")
                     summary_fts_fallback = not run_fts and run_summary
@@ -5583,13 +5708,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if run_chunk and provider is not None:
                 embedding_started = time.monotonic()
                 try:
-                    chunk_provider = _run_within_deadline(
-                        lambda: _resolve_recall_chunk_provider(
-                            engine, provider, deadline=deadline
-                        ),
-                        remaining_s=deadline - time.monotonic(),
-                        name="lcm-chunk-provider-resolution",
-                    )
+                    with _deadline_worker_context(engine=engine):
+                        chunk_provider = _run_within_deadline(
+                            lambda: _resolve_recall_chunk_provider(
+                                engine, provider, deadline=deadline
+                            ),
+                            remaining_s=deadline - time.monotonic(),
+                            name="lcm-chunk-provider-resolution",
+                        )
                     if chunk_provider is None:
                         degraded_reasons.append(
                             "chunk embedding provider is not configured"
@@ -6172,7 +6298,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
                 "detail": detail,
             }
         model = str(probe.get("model") or "")
-        db_path = Path(engine._store.db_path).resolve()
+        from .retrieval_core import _store_resolved_db_path
+
+        db_path = _store_resolved_db_path(engine._store)
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
         try:
             stale_tasks = []

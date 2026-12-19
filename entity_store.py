@@ -11,8 +11,8 @@ from urllib.parse import quote
 import uuid
 
 from .db_bootstrap import (ENTITY_MIGRATION_STEP, configure_connection, ensure_entity_tables,
-                           mark_migration_step_complete, refuse_schema_version_too_new,
-                           run_versioned_migrations, verify_entity_schema)
+                           existing_sqlite_target, mark_migration_step_complete, refuse_schema_version_too_new,
+                           require_existing_db, run_versioned_migrations, verify_entity_schema)
 from .sqlite_session import ConnectionPolicy, open_connection
 
 
@@ -42,19 +42,43 @@ class EntityStore:
     the core store's policy setup; policy/schema transitions require reopening.
     """
 
+    def _open_entity_connection(self, *, require_existing: bool = False) -> sqlite3.Connection:
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
+        if self.read_only:
+            database = f"file:{quote(str(target_path), safe='/')}?mode=ro"
+            use_uri = True
+        elif require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
+        else:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            database, use_uri = str(target_path), False
+        opened: list[sqlite3.Connection] = []
+
+        def _close_on_setup_error(_exc: Exception) -> None:
+            if opened:
+                try:
+                    opened[-1].close()
+                except Exception:
+                    pass
+
+        return open_connection(ConnectionPolicy(
+            database=database, connect_kwargs=(("uri", use_uri), ("timeout", 5.0),
+                ("check_same_thread", False), ("isolation_level", None)),
+            before_row_factory=(("PRAGMA query_only=ON", "PRAGMA busy_timeout=30000") if self.read_only
+                                else (refuse_schema_version_too_new, configure_connection)),
+            row_factory=sqlite3.Row, on_open=opened.append, on_setup_error=_close_on_setup_error))
+
     def __init__(self, db_path, *, profile_key, read_only=False, id_factory=None, now=None):
         self.db_path, self.read_only = Path(db_path), read_only
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._profile_key, self._ids, self._now = profile_key, id_factory or (lambda: uuid.uuid4().hex), now or time.time
         self._lock, self._depth = threading.RLock(), 0
-        database = f"file:{quote(str(self.db_path), safe='/')}?mode=ro" if read_only else str(self.db_path)
-        if not read_only:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = open_connection(ConnectionPolicy(
-            database=database, connect_kwargs=(("uri", read_only), ("timeout", 5.0),
-                ("check_same_thread", False), ("isolation_level", None)),
-            before_row_factory=(("PRAGMA query_only=ON", "PRAGMA busy_timeout=30000") if read_only
-                                else (refuse_schema_version_too_new, configure_connection)),
-            row_factory=sqlite3.Row, on_open=None, on_setup_error=None))
+        self._conn = self._open_entity_connection(require_existing=False)
         try:
             self._init_db()
             self._stamp = "m.access_scope" if any(r[1] == "access_scope" for r in
@@ -85,11 +109,35 @@ class EntityStore:
                 "SELECT 1 FROM lcm_migration_state WHERE step_name=?", (ENTITY_MIGRATION_STEP,)).fetchone():
             mark_migration_step_complete(self._conn, ENTITY_MIGRATION_STEP)
 
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
+        with self._lock:
+            if self._conn is not None:
+                return
+            try:
+                self._conn = self._open_entity_connection(require_existing=require_existing)
+                has_table = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_entities'"
+                ).fetchone()
+                if has_table is None:
+                    self._init_db()
+                self._stamp = "m.access_scope" if any(
+                    r[1] == "access_scope" for r in self._conn.execute("PRAGMA table_info(messages)")
+                ) else "NULL"
+            except BaseException:
+                self.close()
+                raise
+
     def close(self):
         with self._lock:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+    def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @contextmanager
     def transaction(self):

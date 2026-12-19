@@ -4,7 +4,6 @@ from contextlib import ExitStack
 import copy
 from functools import cache, partial
 import json
-from pathlib import Path
 import sqlite3
 import time
 
@@ -245,7 +244,9 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             live_reads.enter_context(engine._dag._db_lock)
             io = RetrievalContext(engine._store, engine._dag)
         else:
-            path = Path(engine._store.db_path).resolve()
+            from .retrieval_core import _store_resolved_db_path
+
+            path = _store_resolved_db_path(engine._store)
             conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=max(.001, deadline - time.monotonic()))
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")

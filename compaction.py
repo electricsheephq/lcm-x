@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from .config import uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
+from .engine_registry import _UnloadedDatabaseMissingError
 from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
@@ -474,6 +475,14 @@ class CompactionMixin:
                 self._turn_start_defer_logged = False
 
     def should_compress(self, prompt_tokens: int = None) -> bool:
+        lease_fn = getattr(self, "_storage_lease", None)
+        with (lease_fn() if callable(lease_fn) else nullcontext()):
+            try:
+                return self._should_compress_impl(prompt_tokens)
+            except _UnloadedDatabaseMissingError:
+                return False
+
+    def _should_compress_impl(self, prompt_tokens: int = None) -> bool:
         if self._bypasses_lcm_context_management():
             if self._compression_boundary_cooldown_active():
                 return False
@@ -531,8 +540,13 @@ class CompactionMixin:
 
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
-        with self._fresh_tail_pressure_yield_invocation():
-            return self._should_compress_preflight_impl(messages)
+        lease_fn = getattr(self, "_storage_lease", None)
+        with (lease_fn() if callable(lease_fn) else nullcontext()):
+            try:
+                with self._fresh_tail_pressure_yield_invocation():
+                    return self._should_compress_preflight_impl(messages)
+            except _UnloadedDatabaseMissingError:
+                return False
 
     def _should_compress_preflight_impl(self, messages):
         try:
@@ -1122,7 +1136,12 @@ class CompactionMixin:
                  bypass_cooldown: bool = False, *, host_pairs=(), caller_messages=None, _lcm_admission=None) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure. ``bypass_cooldown`` is the
         host's mark of a recovery attempt (#608): the returned list fits under the compaction threshold."""
-        if self._pending_host_session_id and not self._session_id and not self._bypasses_lcm_context_management():
+        if (
+            getattr(self._thread_context, "storage_lease_depth", 0) == 0
+            and self._pending_host_session_id
+            and not self._session_id
+            and not self._bypasses_lcm_context_management()
+        ):
             if reason := self._bind_cold_compress_session():
                 self._last_compression_status = "noop"
                 self._last_compression_noop_reason = reason
