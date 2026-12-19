@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import logging
-from sqlite3 import connect
+from sqlite3 import Error, connect
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,34 @@ def hidden_rows_left_observation(last_pass: dict[str, Any]) -> str:
         "(compaction works through these stored messages first; the chat gets shorter only after them. "
         "/new starts a fresh chat, and this one stays searchable)"
     )
+
+
+def cover_note_opportunity(engine, last_pass: dict[str, Any]) -> str:
+    """Estimate the reported hidden backlog on demand, using its current session."""
+    from .store_complete import _MESSAGE_WEIGHT
+
+    if getattr(engine._config, "cover_notes_enabled", False):
+        return ""
+    threshold = getattr(engine, "_cover_note_threshold", None)
+    frontier, rows = last_pass.get("frontier_store_id"), last_pass.get("hidden_rows_left")
+    if threshold is None or not isinstance(frontier, int) or not isinstance(rows, int) or rows <= 0:
+        return ""
+    try:
+        tokens = engine._store.connection.execute(
+            f"""SELECT COALESCE(SUM({_MESSAGE_WEIGHT}), 0) FROM (
+                SELECT token_estimate, content FROM messages
+                WHERE session_id = ? AND store_id > ? AND role != 'system'
+                ORDER BY store_id LIMIT ?
+            ) AS m""",
+            (engine.current_session_id, frontier, rows),
+        ).fetchone()[0]
+    except Error:
+        return ""
+    if tokens <= threshold():
+        return ""
+    guide = plugin_docs_url("docs/operator-guide.md", _plugin_metadata()["version"])
+    return (f"About {tokens:,} hidden tokens. LCM_COVER_NOTES_ENABLED can write a note with no message content. "
+            f"The messages stay stored and searchable. See the operator guide at {guide}.")
 
 
 def _is_damage(exc: BaseException) -> bool:

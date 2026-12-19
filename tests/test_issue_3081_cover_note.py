@@ -328,3 +328,26 @@ def test_rejected_level3_after_note_returns_the_same_list(engine, monkeypatch):
     monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", rejected)
     assert _compact(instance, view) is view
     assert len(instance._dag.get_session_nodes(instance._session_id)) == len(_notes(instance)) == 1
+
+
+@pytest.mark.parametrize(("verb", "minimum"), [("status", 1), ("doctor", 3)])
+@pytest.mark.parametrize(("rows", "enabled", "observable"), [
+    (100, False, True), (4, False, False), (100, True, False),
+])
+def test_command_estimates_hidden_tokens_only_while_notes_are_off(
+    engine, monkeypatch, verb, minimum, rows, enabled, observable,
+):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = enabled
+    _append(instance, _history(50))
+    facts = {
+        "hidden_only_streak": minimum - 1,
+        "hidden_only_last_pass": {"frontier_store_id": 0, "hidden_rows_left": rows},
+    }
+    monkeypatch.setattr(instance, "_hidden_only_streak_status", lambda: facts)
+    assert "LCM_COVER_NOTES_ENABLED" not in command.handle_lcm_command(verb, instance)
+    facts["hidden_only_streak"] = minimum
+    result = command.handle_lcm_command(verb, instance)
+    assert ("LCM_COVER_NOTES_ENABLED" in result) is observable
+    if observable:
+        assert "About " in result and "hidden tokens" in result and "stored and searchable" in result
