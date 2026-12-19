@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import logging
-from sqlite3 import Error, connect
+from sqlite3 import connect
 from pathlib import Path
 from typing import Any
 
@@ -52,9 +52,10 @@ def cover_note_opportunity(engine, last_pass: dict[str, Any]) -> str:
             ) AS m""",
             (engine.current_session_id, frontier, rows),
         ).fetchone()[0]
-    except Error:
-        return ""
-    if tokens <= threshold():
+        if tokens <= threshold():
+            return ""
+    except Exception:
+        # An estimate that cannot be made (a closed store, a database error) leaves the line out.
         return ""
     guide = plugin_docs_url("docs/operator-guide.md", _plugin_metadata()["version"])
     return (f"About {tokens:,} hidden tokens. LCM_COVER_NOTES_ENABLED can write a note with no message content. "

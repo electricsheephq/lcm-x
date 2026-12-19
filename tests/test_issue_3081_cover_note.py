@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import command, leaf_prep, tools
+from hermes_lcm import command, leaf_prep, store_complete, tools
 from hermes_lcm.compaction import _CompressionState, _LeafState
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.lifecycle_state import LifecyclePublicationConflictError
@@ -351,3 +351,25 @@ def test_command_estimates_hidden_tokens_only_while_notes_are_off(
     assert ("LCM_COVER_NOTES_ENABLED" in result) is observable
     if observable:
         assert "About " in result and "hidden tokens" in result and "stored and searchable" in result
+
+
+@pytest.mark.parametrize("verb", ["status", "doctor"])
+@pytest.mark.parametrize("failure", ["read", "threshold"])
+def test_command_leaves_the_estimate_out_when_it_cannot_be_made(engine, monkeypatch, verb, failure):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = False
+    _append(instance, _history(50))
+    facts = {
+        "hidden_only_streak": 3,
+        "hidden_only_last_pass": {"frontier_store_id": 0, "hidden_rows_left": 100},
+    }
+    monkeypatch.setattr(instance, "_hidden_only_streak_status", lambda: facts)
+    if failure == "read":
+        monkeypatch.setattr(store_complete, "_MESSAGE_WEIGHT", "no_such_column")
+    else:
+        def refuse(*_args, **_kwargs):
+            raise RuntimeError("threshold unavailable")
+
+        monkeypatch.setattr(instance, "_cover_note_threshold", refuse)
+    result = command.handle_lcm_command(verb, instance)
+    assert result and "LCM_COVER_NOTES_ENABLED" not in result
