@@ -357,6 +357,15 @@ def control_date(reply, t_time, run_times):
     return "another date" if found or re.search(r"\b(19|20)\d\d\b", (reply or "")) else "no date"
 
 
+def judged_usage(entry):
+    """One reply's judge tokens and time over every judging it had, the failed ones kept beside the last (III)."""
+    total = {}
+    for attempt in [*entry.get("earlier", []), entry]:
+        for key, value in (attempt.get("usage") or {}).items():
+            total[key] = round(total.get(key, 0) + value, 3) if isinstance(value, float) else total.get(key, 0) + value
+    return total
+
+
 def judge_counts(last):
     """A real judge's usage and time for one reply, as the public record counts them (R7)."""
     usage = last.get("usage") or {}
@@ -437,23 +446,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             stops = audit.setdefault("provider_stops", dict.fromkeys(KINDS_OF_SESSION, 0))
             stops[error.kind] += 1
             audit["last_provider_stop"] = {k: v for k, v in error.details.items() if k in ("status", "error")}
-            write(private / "audit.json", audit)
-            state = load(private / STATE)
-            record = {k: state[k] for k in ("reader", "judge", "counter", "window", "answers", "reserve", "cap",
-                                           "step_seconds", "cases_sha256")}
-            record.update(seed=SEED, complete=False, drawn_for_person=0, cases=[])
-            cases, _ = case_snapshot(cases_path)
-            inflight = load(private / "inflight.json", {})
-            for i, case in enumerate(cases):
-                saved = load(private / CASES / f"case-{i}.json")
-                if saved and i != inflight.get("case"):
-                    record["cases"].append({"case": i, "kind": case["kind"], **saved["row"],
-                                            "arms": {a: v["entry"] for a, v in saved["arms"].items()}})
-            record["control"] = [v["entry"] for v in load(private / CONTROL, {}).values()]
-            session_record(record, private, load(private / JUDGED, {}))
-            read.validate(record, RUN, PUBLIC)
-            write(out / PUBLIC, record)
-            raise
+            write(private / "audit.json", audit)  # private; the next record written carries it
+            raise  # III: no public record at a stop; one written then would lack the judgings done and the login
         except MomentChanged:
             private = Path(out) / PRIVATE
             if private.is_dir():
@@ -588,10 +582,14 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             cause = f"{type(error).__name__}: {error}"
             if judge.last is None and getattr(error, "usage", None):
                 judge.last = {"usage": error.usage}
+        previous = judged.get(item["id"])
+        earlier = [*previous.get("earlier", []), {k: previous[k] for k in ("cause", "usage") if k in previous}] \
+            if previous else []  # III: a repeated judging overwrites nothing
         judged[item["id"]] = {"case": back[item["id"]], "item": item,
                               "mark": given if given in item["marks"] else None,
                               **({"cause": cause} if cause else {}),
-                              **({"usage": judge_counts(judge.last)} if judge.last else {})}
+                              **({"usage": judge_counts(judge.last)} if judge.last else {}),
+                              **({"earlier": earlier} if earlier else {})}
         write(private / JUDGED, judged)  # whole after each call: an interrupted judging pays only what is left
     table = []
     for i, case in enumerate(cases):
@@ -604,7 +602,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                     for field in ("mark", "by", "reason"):
                         entry.pop(field, None)
                     entry["outcome"] = "reply"
-                entry.update(judged[line["id"]].get("usage", {}))
+                entry.update(judged_usage(judged[line["id"]]))
                 mark = judged[line["id"]]["mark"]
                 entry.update({"mark": marks.FAILED, "by": "judge", "outcome": "judge error"}
                              if "cause" in judged[line["id"]] else
@@ -624,8 +622,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                    if line["entry"].get("outcome") == "reply"}
         marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
                   for i, row in enumerate(table) for arm, entry in row["arms"].items()}
-        sample_hash = sha256(json.dumps([[i, arm, line["id"], line["reply"], table[i]["arms"][arm]]
-                                         for i, r in sorted(results.items())
+        sample_hash = sha256(json.dumps([[i, arm, line["id"], line["reply"]] for i, r in sorted(results.items())
                                          for arm, line in sorted(r["arms"].items())], sort_keys=True).encode()).hexdigest()
         binding = private / "person-source.json"
         if not sheet.exists() or not (private / "person-key.json").exists() or load(binding) != sample_hash:
@@ -635,6 +632,11 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             with whole(sheet) as stream:
                 marks.write_lines(stream, rows)
             write(binding, sample_hash)  # published last: an interrupted sheet/key rebuild is retried
+        else:  # III: a repeated judging gives a failed row its mark; the sheet, its ids and its binding stay
+            old = load(private / "person-key.json")
+            new = {row_id: {**entry, **marked[entry["case"], entry["arm"]]} for row_id, entry in old.items()}
+            if new != old:
+                write(private / "person-key.json", new)
         drawn = sum(bool(line.strip()) for line in sheet.read_text(encoding="utf-8").split("\n"))
     for turn, expected in hashes.items():  # the chain writes nothing into what stage 1 built
         check_moment(built, turn, expected, private)
@@ -671,7 +673,7 @@ def session_record(record, private, judged):
                   sessions_counted={
                       "reader": sum(e.get("sessions", 0) for row in record["cases"] for e in row["arms"].values()),
                       "control": sum(e.get("sessions", 0) for e in record.get("control", [])),
-                      "judge": sum(bool(e.get("usage")) for e in judged.values())})
+                      "judge": sum(bool(a.get("usage")) for e in judged.values() for a in [*e.get("earlier", []), e])})
 
 
 def person(out, filled):

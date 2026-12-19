@@ -406,10 +406,11 @@ def read(records, arguments):
 class _Interrupts:
     """THE INTERRUPT INVARIANT, in one place: an operator's Ctrl-C during a step (``_bounded``), a session
     (``ask_session``) or a judging (``ClaudeJudge.mark``) ends in ``KeyboardInterrupt`` reaching the caller, raised only
-    after the child's process group is gone (``Stuck``, in its context, when the group does not end within its
-    budget); never in a normal return. While ``held`` (on the main thread, over Python's own handler) SIGINT is only
-    counted; it raises only inside ``armed``, the one wait of each path, whose ``except`` cancels and waits with the
-    whole budget. An interrupt that lands anywhere else (before the child is registered, in that cleanup, after the
+    after the child's process group is proven gone (``Child.wait``; ``Stuck``, in its context, when that cannot be
+    shown within the stop sequence's budget, and a worker's own ``Stuck`` is never dropped for it); never in a normal
+    return. While ``held`` (on the main thread, over whatever handler was there, which it puts back exactly) SIGINT is
+    only counted; it raises only inside ``armed``, the one wait of each path, whose ``except`` cancels and waits with
+    the whole budget; the flag is set only inside that region, so no boundary raises into code without cleanup. An interrupt that lands anywhere else (before the child is registered, in that cleanup, after the
     child ended, or inside a finalizer that would drop it) is raised when ``held`` ends, so a second or third one
     never shortens the cleanup and none is lost. Off the main thread (the route's worker) both are no-ops."""
 
@@ -426,7 +427,7 @@ class _Interrupts:
 
     @contextmanager
     def held(self):
-        if not self._main() or (self.depth == 0 and signal.getsignal(signal.SIGINT) is not signal.default_int_handler):
+        if not self._main():
             yield
             return
         outer = self.depth == 0
@@ -448,15 +449,16 @@ class _Interrupts:
     def _leave(self, outer):  # Python's handler first: an interrupt after this raises by itself, one before is counted
         self.depth -= 1
         if outer:
-            signal.signal(signal.SIGINT, self.previous)
+            signal.signal(signal.SIGINT, signal.SIG_DFL if self.previous is None else self.previous)
 
     @contextmanager
     def armed(self):
         if not self._main() or not self.depth:
             yield
             return
-        before, self.raising = self.raising, True
+        before = self.raising
         try:
+            self.raising = True  # inside the try: the finally that clears it covers every bytecode after it
             if self.seen:
                 raise KeyboardInterrupt
             yield
@@ -508,8 +510,10 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
             if timed_out:
                 route.cancel()
                 worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as interrupt:
         _cancel_and_wait(route, done)
+        if "stuck" in box:  # the worker could not end its child: that, not the interrupt, reaches the caller
+            raise box["stuck"] from interrupt
         raise
     if "stuck" in box:
         raise box["stuck"]
@@ -600,8 +604,10 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
             if timed_out:
                 route.cancel()
                 worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as interrupt:
         _cancel_and_wait(route, done)
+        if "stuck" in box:  # the worker could not end its child: that, not the interrupt, reaches the caller
+            raise box["stuck"] from interrupt
         raise
     if "provider" in box:
         raise box["provider"]

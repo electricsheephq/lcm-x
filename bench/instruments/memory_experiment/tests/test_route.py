@@ -692,11 +692,7 @@ def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
     {"steps": [{"event": {"type": "system", "subtype": "status", "status": "compacting"}}, {"reply": "x"}]},
 ], ids=lambda rule: re.sub(r"\W+", "_", json.dumps(rule))[:60])
 def test_every_abnormal_session_is_a_failure_with_its_cause(built, tmp_path, places, rule):
-    if rule["steps"] and rule["steps"][0].get("result", {}).get("is_error") is True:
-        with pytest.raises(reader.ProviderStop):
-            session_of(tmp_path, places, built, [rule])
-        return
-    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])  # an unknown error result too
     assert (outcome, reply) == ("route error", None) and log[-1]["cause"]
     assert "my-agent" not in log[-1]["cause"] and "mine@market" not in log[-1]["cause"]  # fields, never values
 
@@ -1323,7 +1319,11 @@ def test_stop_escalates_after_the_cli_exits(tmp_path, places, monkeypatch):
 def test_a_live_stdout_reader_prevents_acceptance(tmp_path, places, monkeypatch):
     import threading
 
-    command = [sys.executable, "-c", "import os,time; p=os.fork(); time.sleep(1) if p==0 else None"]
+    # The leader exits; its child keeps stdout and outlives the stop's first two signals, so the reader is still
+    # running when the drain is checked (the group is then stopped and proven gone).
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    command = [sys.executable, "-c", "import os,signal,time; p=os.fork(); (signal.signal(2, signal.SIG_IGN), "
+               "signal.signal(15, signal.SIG_IGN), time.sleep(1)) if p==0 else None"]
     child = claude_route.Child(command, claude_route.child_env(sys.executable, places.temp, places.home), places.temp)
     child.start("", lambda *a: None)
     real_join = threading.Thread.join
@@ -1445,7 +1445,7 @@ def test_unknown_answer_ids_fail_at_matching_not_during_accounting(built, tmp_pa
 
 
 @pytest.mark.parametrize("stop", ["call limit", "room used up"])
-@pytest.mark.parametrize("answer", ["pending", "unknown", "twice", "success"])
+@pytest.mark.parametrize("answer", ["pending", "unknown", "twice", "success", "string"])
 def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, stop, answer):
     """Row 33: a call left out of the matching after a gate stop may be answered only by an error result."""
     before = [GREP] * (reader.LIMIT - 2) if stop == "call limit" else []
@@ -1453,7 +1453,7 @@ def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, st
     pending = f"use{request}_3"
     event = {"type": "user", "message": {"content": [
         {"type": "tool_result", "tool_use_id": "unknown" if answer == "unknown" else pending,
-         "content": "interrupted", "is_error": answer != "success"}]}}
+         "content": "interrupted", "is_error": {"success": False, "string": "false"}.get(answer, True)}]}}
     late = [{"event": event}] * (2 if answer == "twice" else 1)
     rule = {"steps": before + [{"calls": [GREP] * 4, "pause": 0.1}], "interrupt": late}
     (outcome, reply, exchange, _, log), _, _ = session_of(
@@ -1469,15 +1469,20 @@ def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, st
         assert log[-1]["cause"] == {
             "unknown": "the stream holds an answer without its matched call",
             "twice": "an answer for a call appears twice in the stream",
-            "success": "the stream holds a successful answer for a call left out after the gate's stop"}[answer]
+            "success": "the stream holds a successful answer for a call left out after the gate's stop",
+            "string": "the stream holds a successful answer for a call left out after the gate's stop"}[answer]
 
 
 INTERRUPT_COUNT = {"start": 1, "wait": 1, "cleanup": 3, "after": 1, "exit": 1, "error": 1, "pause": 1, "launch": 1,
-                   "launched": 1, "readers": 1}
+                   "launched": 1, "readers": 1, "entry": 2, "stuck": 1, "custom": 1, "ignored": 1, "descendant": 1}
 INTERRUPT_CASES = [(window, path) for window in ("start", "wait", "cleanup", "after", "exit", "launch", "launched",
-                                                 "readers")
+                                                 "readers", "entry", "custom", "ignored")
                    for path in ("session", "step", "judge")] + [("error", "judge"), ("pause", "session"),
-                                                                ("pause", "judge")]
+                                                                ("pause", "judge"), ("stuck", "session"),
+                                                                ("stuck", "step"), ("descendant", "session"),
+                                                                ("descendant", "judge")]
+DESCENDANT = ("import os, time\nif os.fork() == 0:\n    null = os.open(os.devnull, os.O_RDWR)\n"
+              "    for n in (0, 1, 2):\n        os.dup2(null, n)\n    time.sleep(30)\n")
 
 
 @pytest.mark.parametrize(("window", "path"), INTERRUPT_CASES)
@@ -1492,15 +1497,22 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
     ``pause`` in the spacing before a session, where nothing may start after it; and the child's partly built
     states (row 32): ``launch`` in its construction before the process starts, ``launched`` in its construction
     after the process started, ``readers`` after its first stream reader started and before the others. In the
-    reader's worker these go to the main thread, and the worker goes on once the cancel has come."""
+    reader's worker these go to the main thread, and the worker goes on once the cancel has come. From the review of
+    the follow-up (I): ``entry`` on the first line of the wait's region where the handler may raise, then one more
+    as the cleanup starts; ``stuck`` a worker that cannot end its child, whose ``Stuck`` must reach the caller;
+    ``custom`` and ``ignored`` with another SIGINT handler installed, which must be put back; ``descendant`` a leader
+    that exits while a member of its group stays."""
     import signal
     import threading
 
     monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
     children, ready, deaf, reap = watch_cleanup_child(monkeypatch)
     quick = {"steps": [{"reply": "maybe" if window == "error" else "right" if path == "judge" else "row 1"}]}
-    rule = deaf if window in ("start", "wait", "cleanup", "launch", "launched", "readers") else quick
+    rule = deaf if window in ("start", "wait", "cleanup", "launch", "launched", "readers", "entry", "stuck", "custom",
+                              "ignored") else quick
     account = login(fake(tmp_path, [rule], [rule]), places)
+    if window == "descendant":
+        account = claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp)
     main, sent, settled, cancelled = threading.main_thread(), [], threading.Event(), threading.Event()
 
     def deliver():
@@ -1555,29 +1567,49 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
         return function(*args)
 
     def in_cleanup():  # the second and the third interrupt, at the next two cleanup points after the first
-        if window == "cleanup" and threading.current_thread() is main and 1 <= len(sent) < 3:
+        if window in ("cleanup", "entry") and threading.current_thread() is main and \
+                1 <= len(sent) < INTERRUPT_COUNT[window]:
             deliver()
 
-    hooks, hooks_run = {"start": after_start, "wait": in_wait}, set()
+    def started_ready(function, *args):  # the worker's child is up before the main thread enters its wait
+        function(*args)
+        assert ready.wait(10), "the stand-in never said it was up"
+
+    armed_code = reader._Interrupts.armed.__wrapped__.__code__
+
+    def at_entry(frame, event, arg):  # the first line of the wait's region on which the handler may raise
+        def line(frame, event, arg):
+            if event == "line" and reader.INTERRUPTS.raising and children and not sent:
+                deliver()
+            return line
+        return line if frame.f_code is armed_code else None
+
+    hooks, hooks_run = {"start": after_start, "custom": after_start, "ignored": after_start, "wait": in_wait,
+                        "entry": started_ready}, set()
 
     class Late(reader.SessionResult):
         def __getattribute__(self, name):
-            if name == "requests" and window == "after" and threading.current_thread() is main and not sent:
+            if name == "requests" and window in ("after", "descendant") and threading.current_thread() is main \
+                    and not sent:
                 Finalized()
             return super().__getattribute__(name)
 
     class LateStep(reader.Step):
         def __getattribute__(self, name):
-            if name == "reply" and window == "after" and threading.current_thread() is main and not sent:
+            if name == "reply" and window in ("after", "descendant") and threading.current_thread() is main \
+                    and not sent:
                 Finalized()
             return super().__getattribute__(name)
 
     class Waiting(claude_route.ClaudeReader):
         def session(self, *args):
             try:
-                if window == "start":  # the worker registers its child only after the first cancel came
+                if window in ("start", "custom", "ignored"):  # the worker registers its child after the first cancel
                     assert cancelled.wait(10), "no cancel came"
-                self.run_child([], "stand-in input", 30, lambda *a: None)
+                self.run_child(["-c", DESCENDANT] if window == "descendant" else [], "stand-in input", 30,
+                               lambda *a: None)
+                if window == "stuck":
+                    raise reader.Stuck("the stand-in's group could not be ended")
                 return Late("reply", "late")
             finally:
                 settled.set()
@@ -1601,12 +1633,17 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
             super().cancel()
             cancelled.set()
 
-    if window == "start":
+    if window in ("start", "custom", "ignored"):
         if path == "judge":
-            monkeypatch.setattr(claude_route.Child, "__init__", once("start", claude_route.Child.__init__))
+            monkeypatch.setattr(claude_route.Child, "__init__", once(window, claude_route.Child.__init__))
         else:
-            monkeypatch.setattr(threading.Thread, "start", once("start", threading.Thread.start))
-    if window in ("wait", "cleanup"):
+            monkeypatch.setattr(threading.Thread, "start", once(window, threading.Thread.start))
+    if window == "entry" and path != "judge":
+        monkeypatch.setattr(threading.Thread, "start", once("entry", threading.Thread.start))
+    if window == "entry" and path == "judge":
+        budget = claude_route.cleanup_budget
+        monkeypatch.setattr(claude_route, "cleanup_budget", lambda: in_cleanup() or budget())
+    if window in ("wait", "cleanup", "stuck"):
         if path == "judge":
             monkeypatch.setattr(claude_route.Child, "wait", once("wait", claude_route.Child.wait))
             if window == "cleanup":
@@ -1614,10 +1651,12 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
                 monkeypatch.setattr(claude_route, "cleanup_budget", lambda: in_cleanup() or budget())
         else:
             monkeypatch.setattr(threading.Thread, "join", once("wait", threading.Thread.join))
+    if window == "descendant" and path == "judge":
+        monkeypatch.setattr(claude_route.ClaudeJudge, "flags", lambda self, schema: ["-c", DESCENDANT])
     if window in ("launch", "launched", "readers"):
         monkeypatch.setattr(claude_route.subprocess, "Popen", popen)
         monkeypatch.setattr(threading.Thread, "start", thread_start)
-    if window in ("after", "error") and path == "judge":
+    if window in ("after", "error", "descendant") and path == "judge":
         mapped = claude_route.mapped_usage
         monkeypatch.setattr(claude_route, "mapped_usage", lambda *args: (Finalized(), mapped(*args))[1])
     if window == "exit":
@@ -1636,9 +1675,15 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
         spacing = route.pause
         monkeypatch.setattr(route, "pause", lambda: deliver() or spacing())
     caught, alive = None, []
-    inherited = signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job starts with it ignored
+    def custom(signum, frame):
+        raise KeyboardInterrupt
+
+    installed = {"custom": custom, "ignored": signal.SIG_IGN}.get(window, signal.default_int_handler)
+    inherited = signal.signal(signal.SIGINT, installed)  # a background job starts with it ignored
     try:
         try:
+            if window == "entry":
+                sys.settrace(at_entry)
             if path == "session":
                 reader.ask_session(route, None, {"definitions": []}, seconds=30, grace=0.01)
             elif path == "step":
@@ -1648,7 +1693,10 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
                            seconds=20)
         except BaseException as error:  # noqa: BLE001 - what reached the caller is the finding
             caught = error
+        finally:
+            sys.settrace(None)
         finished = settled.is_set()
+        put_back = signal.getsignal(signal.SIGINT)
         for pid in {child.proc.pid for child in children} | {proc.pid for proc in procs}:  # when it reached the caller
             try:
                 os.killpg(pid, 0)
@@ -1656,14 +1704,19 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
             except ProcessLookupError:
                 pass
         assert sent, "the test did not deliver its interrupt"
-        assert isinstance(caught, KeyboardInterrupt), repr(caught)
+        if window == "stuck":  # the worker's Stuck is never dropped for the interrupt
+            assert isinstance(caught, reader.Stuck) and isinstance(caught.__cause__, KeyboardInterrupt), repr(caught)
+        else:
+            assert isinstance(caught, KeyboardInterrupt), repr(caught)
+        assert put_back is installed, "the handler that was there was not put back"
         assert not alive, "the interrupt reached the caller before the child's group was gone"
         if window == "pause":
             assert not children and not finished, "a session started after an interrupt in the pause"
         else:
             assert path == "judge" or finished, "the interrupt reached the caller while the route's worker still ran"
         assert route.current is None
-        if window in ("wait", "cleanup", "launched", "readers") or (window == "launch" and path == "judge"):
+        if window in ("wait", "cleanup", "launched", "readers", "stuck", "entry") or \
+                (window in ("launch", "custom", "ignored") and path == "judge"):
             assert children and not children[0].timed_out, "the session ran to its limit instead of being stopped"
         assert len(sent) == INTERRUPT_COUNT[window], "the test did not deliver all its interrupts"
     finally:
@@ -1806,7 +1859,11 @@ def synthetic_child(monkeypatch):
 
     proc = SimpleNamespace(pid=987654, wait=lambda timeout=None: 0, poll=lambda: 0, returncode=0)
     monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
-    monkeypatch.setattr(os, "killpg", lambda group, sig: None)
+    def killpg(group, sig):  # the stand-in's group is gone: a probe answers "no such process"
+        if sig == 0:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", killpg)
     child = claude_route.Child([], {}, ".")
     child.threads = [SimpleNamespace(join=lambda seconds: None, ident=1, is_alive=lambda: False)] * 2
     return child, threading
@@ -1898,6 +1955,60 @@ def test_a_failure_after_the_deadline_is_a_timeout(tmp_path, places, monkeypatch
     else:
         got = reader._bounded(Launching(account), None, [], [], 5.0, 0.01)[1]
     assert got == ("timeout" if late else "route error")
+
+
+def test_a_judge_thread_failure_after_the_deadline_is_a_timeout(tmp_path, places, monkeypatch):
+    """IV: a judge's failure to start a stream thread that arrives after the deadline is a timeout, as on the
+    reader's path."""
+    account = login(fake(tmp_path), places)
+    now = [100.0]
+    monkeypatch.setattr(claude_route, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    proc = SimpleNamespace(pid=987654, returncode=0, poll=lambda: 0, wait=lambda timeout=None: 0)
+    monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
+    real_killpg = os.killpg
+
+    def killpg(group, sig):
+        if group == 987654:
+            raise ProcessLookupError
+        return real_killpg(group, sig)
+
+    def start(child, *args):
+        now[0] += 6.0
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    with pytest.raises(claude_route.RouteError, match="over its time limit"):
+        claude_route.ClaudeJudge(account).mark(
+            {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}, seconds=5.0)
+
+
+@pytest.mark.parametrize("path", ["session", "judge"])
+def test_a_real_session_off_the_main_thread_is_refused(tmp_path, places, monkeypatch, path):
+    """I: only the main thread can hold an interrupt until the child's group is proven gone, so a real session started
+    on another thread is refused before anything is launched."""
+    import threading
+
+    account = login(fake(tmp_path, [{"steps": [{"reply": "x"}]}], [{"steps": [{"reply": "right"}]}]), places)
+    launched, got = [], []
+    real_popen = claude_route.subprocess.Popen
+    monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: launched.append(a) or real_popen(*a, **k))
+
+    def run():
+        try:
+            if path == "session":
+                reader.ask_session(claude_route.ClaudeReader(account), None, {"definitions": []}, seconds=5)
+            else:
+                claude_route.ClaudeJudge(account).mark(
+                    {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+        except BaseException as error:  # noqa: BLE001 - what the caller got is the finding
+            got.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(30)
+    assert got and isinstance(got[0], RehearsalError) and "main thread" in str(got[0]), got
+    assert not launched
 
 
 def test_stop_initiation_can_be_retried(monkeypatch):
