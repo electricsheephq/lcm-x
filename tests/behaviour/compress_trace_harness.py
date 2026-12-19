@@ -515,6 +515,7 @@ OBSERVED_ATTRIBUTES = (
     "_primary_summary_route",
     "_rebind_after_unadopted_compaction_commit",
     "_record_successful_compaction_telemetry",
+    "_recovery_floor_shortfall",
     "_recovery_streak",
     "_refresh_raw_backlog_debt",
     "_remember_generated_ignored_dependent_reply",
@@ -894,7 +895,7 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
             continue  # Only UID-recognition passes can populate this scratch map.
         if name in THREAD_LOCAL_ATTRIBUTES:
             continue
-        if name == "_recovery_streak" and not getattr(engine, name, None):
+        if name in {"_recovery_floor_shortfall", "_recovery_streak"} and not getattr(engine, name, None):
             continue
         if name in {"_store_complete_larger", "_store_complete_larger_stamp_charge"}:
             continue  # #3081: scratch of one choice. The larger leaf has its own regressions.

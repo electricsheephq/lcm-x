@@ -1392,6 +1392,7 @@ class LCMEngine(
         self._foreground_estimates = ForegroundEstimates()
         self._foreground_budget: Optional[ForegroundBudget] = None
         self._last_overflow_recovery_failed = False
+        self._recovery_floor_shortfall = False
         self._last_condensation_suppressed_reason = ""
         self._last_threshold_full_sweep: dict[str, Any] = {
             "status": "never_run",
@@ -14426,7 +14427,9 @@ class LCMEngine(
             self._last_overflow_recovery_failed = False
         else:
             self._last_overflow_recovery_failed = (
-                count_messages_tokens(compressed) > effective_cap + self._kept_reply_tokens(compressed))
+                getattr(self, "_recovery_floor_shortfall", False)
+                or count_messages_tokens(compressed) > effective_cap + self._kept_reply_tokens(compressed)
+            )
             if self._last_overflow_recovery_failed:
                 logger.warning(
                     "LCM overflow recovery could not get under cap=%d; returning best-effort context (%d tokens)",
@@ -14564,7 +14567,7 @@ class LCMEngine(
             # #91: never return an empty transcript. Priority: newest user (or
             # preserved-objective) row that fits the cap, then newest other
             # non-tool row that fits (a tool call keeps its real results when
-            # the pair fits), then the smallest over-cap user row, then the
+            # the pair fits), then the newest over-cap user row, then the
             # smallest over-cap other row.
             cap = (
                 assembly_cap_override
@@ -14629,9 +14632,10 @@ class LCMEngine(
                         if want_user and msg.get("role") == "user" and skipped_user_tokens is None:
                             skipped_user_tokens = count_messages_tokens([msg])
                         over_cap[0 if want_user else 1].append(option)
-            for options in over_cap:
-                if options:
-                    return min(options, key=count_messages_tokens)
+            if over_cap[0]:
+                return over_cap[0][0]
+            if over_cap[1]:
+                return min(over_cap[1], key=count_messages_tokens)
             # Nothing non-tool survives: never hand the provider bare orphan
             # tool rows (invalid sequencing) and never return [] (#91). Emit
             # one bounded, non-tool recovery row after whatever prefix survives.

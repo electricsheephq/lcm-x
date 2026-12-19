@@ -1233,6 +1233,7 @@ class CompactionMixin:
         self._last_hidden_backlog = None
         self._compress_escaped = []
         self._compress_forced_overflow = False
+        self._recovery_floor_shortfall = False
         self._last_compression_noop_reason = ""  # #1162: a fit's cause belongs to this pass
         _summary_call.error = None  # the thread-local summary failure must not outlive its pass
         budget = self._foreground_budget = self._new_foreground_budget()  # #605 K1: the clock starts here
@@ -2940,7 +2941,8 @@ class CompactionMixin:
         ) * 1000.0
         if recovery_assembly_cap is not None:
             self._last_overflow_recovery_failed = (
-                count_messages_tokens(fallback) > recovery_assembly_cap + self._kept_reply_tokens(fallback)
+                getattr(self, "_recovery_floor_shortfall", False)
+                or count_messages_tokens(fallback) > recovery_assembly_cap + self._kept_reply_tokens(fallback)
             )
         if threshold_full_sweep_active:
             self._last_threshold_full_sweep = {
@@ -2973,26 +2975,56 @@ class CompactionMixin:
     ) -> List[Dict[str, Any]]:
         """Assemble and register replay proof for every committed leaf (``persist=False``: a no-write trial)."""
         leading_anchor_count = self._leading_anchor_count(working_messages)
+        system = working_messages[0] if leading_anchor_count else None
+        tail = working_messages[leading_anchor_count:]
+        retained = {"retained_user_message": working_messages[1]} if leading_anchor_count == 2 else {}
         anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
         self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
         no_write = None if persist else ingest_payload_writes.set(False)  # #726: sanitizing writes no payload file
         try:
-            return self._assemble_context(
-                working_messages[0] if leading_anchor_count else None,
-                working_messages[leading_anchor_count:],
+            assembled = self._assemble_context(
+                system,
+                tail,
                 assembly_cap_override=recovery_assembly_cap,
                 **({} if persist else {"persist": False}),  # the leaf path's call is unchanged
                 **({"_choose_stub_replay": choose_stub_replay} if choose_stub_replay is not None else {}),
-                **(
-                    {"retained_user_message": working_messages[1]}
-                    if leading_anchor_count == 2
-                    else {}
-                ),
+                **retained,
             )
+            if recovery_assembly_cap is not None and persist:
+                newest_user = next((row for row in reversed(tail) if row.get("role") == "user"), None)
+                if (
+                    not any(row.get("role") not in {"system", "tool"} for row in assembled)
+                    or (newest_user is not None and not self._assembled_keeps_newest_user(assembled, newest_user))
+                ):
+                    self._recovery_floor_shortfall = True
+                    logger.warning(
+                        "LCM overflow recovery: leaf assembly at cap=%d lost conversation context; using recovery floor",
+                        recovery_assembly_cap,
+                    )
+                    return self._assemble_overflow_recovery_context(
+                        system, tail, assembly_cap_override=recovery_assembly_cap, **retained,
+                    )
+            return assembled
         finally:
             self._pending_context_anchor_messages = None
             if no_write is not None:
                 ingest_payload_writes.reset(no_write)
+
+    @staticmethod
+    def _assembled_keeps_newest_user(assembled, newest_user) -> bool:
+        content = newest_user.get("content")
+        for row in reversed(assembled):
+            if row.get("role") != "user" or (row.get("display_metadata") or {}).get("model_only"):
+                continue
+            rendered = row.get("content")
+            if rendered == content:
+                return True
+            # Assembly can prepend a summary or generated context to this user turn.
+            if isinstance(content, str) and isinstance(rendered, str) and rendered.endswith("\n\n" + content):
+                return True
+            if isinstance(rendered, list) and rendered[1:] == (content if isinstance(content, list) else [content]):
+                return True
+        return False
 
     def _splice_stub_replay(self, messages, assembled, summary, carried_tail):
         """Use the host's rows when assembly proved the same replay with tool stubs."""
@@ -4914,7 +4946,9 @@ class CompactionMixin:
             self._last_overflow_recovery_failed = False
         else:
             self._last_overflow_recovery_failed = (
-                count_messages_tokens(compressed) > state.recovery_assembly_cap + self._kept_reply_tokens(compressed))
+                getattr(self, "_recovery_floor_shortfall", False)
+                or count_messages_tokens(compressed) > state.recovery_assembly_cap + self._kept_reply_tokens(compressed)
+            )
             if self._last_overflow_recovery_failed:
                 logger.warning(
                     "LCM overflow recovery could not get under cap=%d after compaction; returning best-effort context (%d tokens)",
