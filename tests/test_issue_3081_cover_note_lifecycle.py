@@ -21,7 +21,7 @@ from tests.test_issue_3081_cover_note import (
     _text,
     _view,
 )
-from tests.test_issue_671_stub_first_exit import make_engine as make_engine
+from tests.test_issue_671_stub_first_exit import exit_engine, make_engine as make_engine, tool_view
 from tests.test_issue_904_hidden_only_no_growth import _history, engine as engine
 
 
@@ -195,3 +195,63 @@ def test_notes_survive_merges_restart_coverage_and_doctor(engine, tmp_path):
         merged = [node for node in restarted._dag.get_session_nodes(session) if node.depth > 0]
         assert merged
         assert all(note.node_id not in node.source_ids for node in merged)
+
+
+def test_failed_first_real_leaf_returns_forced_fit(engine, monkeypatch, caplog):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    instance._config.max_assembly_tokens = 20_000
+    monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", _fail_summary)
+    view = _view(instance, 150)
+    before = _content_counts(instance)
+
+    result = _compact(instance, view, force=True)
+
+    note, = _notes(instance)
+    assert note.source_ids == list(range(1, 151))
+    assert "stand-in failure on the first real leaf" in caplog.text
+    assert len(result) < len(view)
+    assert count_messages_tokens(result) < count_messages_tokens(view)
+    assert _content_counts(instance) == before
+
+
+def test_staged_stub_first_exit_only_without_a_written_note(make_engine, engine, monkeypatch, caplog):
+    # The character counter and standalone 671 engine make the ordinary and
+    # depth targets deterministic while allowing the real stub trial to run.
+    caplog.set_level("INFO", logger="hermes_lcm")
+    view = tool_view(pairs=5)
+    outcomes = []
+    for enabled in (False, True):
+        instance = exit_engine(
+            make_engine, cover_notes_enabled=enabled, stub_first_exit_target_ratio=0.9,
+            depth_target_ratio=0.0005, temporal_rollups_enabled=False,
+            survival_fit=False, incremental_max_depth=0, l3_truncate_tokens=2, embeddings_enabled=False,
+        )
+        history = [*_history(75), *view[1:]]
+        _append(instance, history)
+        instance._ingest_cursor = len(view)
+        before = _content_counts(instance)
+        attempt = instance._stub_first_exit
+        staged = []
+        calls = []
+
+        def observe(*args, **kwargs):
+            result = attempt(*args, **kwargs)
+            state = kwargs.get("fallback_state")
+            staged.append(bool(state and state.stub_first_fallback))
+            return result
+
+        def fail(*args, **kwargs):
+            calls.append(1)
+            _fail_summary()
+
+        monkeypatch.setattr(instance, "_stub_first_exit", observe)
+        monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", fail)
+        result = _compact(instance, deepcopy(view))
+        assert staged == [True] and calls == [1]
+        assert _content_counts(instance) == before
+        assert bool(_notes(instance)) is enabled
+        assert bool(instance._last_stub_first_exit) is not enabled
+        outcomes.append(count_messages_tokens(result))
+
+    assert outcomes[0] < outcomes[1]
