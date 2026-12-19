@@ -293,8 +293,8 @@ listed calls and answers must match the gate's log, with the gate-stop exception
 folder for the working folder must hold no file; the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
 stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a compaction
-or a compacting status, a hook, any stop reason but the ordinary end of a turn (`end_turn`; for the judge
-its structured-output call), an error result, an empty result, no result or more than
+or a compacting status, a hook, a result field of the wrong type, any stop reason but the ordinary end of a turn
+(`end_turn`; for the judge its structured-output call), an error result, an empty result, no result or more than
 one. The reader and control
 use `--step-seconds` (1200 by default for `claude-p`); `judge.mark` uses the judge's 600-second deadline
 regardless of `--step-seconds`. The session's limit runs from its start through preparation, launch, the
@@ -327,9 +327,10 @@ judge's usage and time over every saved judging, failed attempts included. The p
 (the largest `attempt` of known `system/api_retry` events in each session; the judge's as `judge_retries`), provider
 stops by session kind (`provider_stops`, including the stop after three unknown errors), and failed judgings tried
 again on a continued run (`judgings_repeated`); the last provider stop keeps only a numeric status and an error
-word from a fixed list when present, never its text. Sessions of a case cut off by a stop, and the
-provider-stop session itself, are kept privately and counted apart as `abandoned`: sessions, tokens and
-retries by kind, and the discarded outcomes. Sessions are spaced by `--spacing` (2 s). The route's
+word from a fixed list when present, never its text. Sessions of a case cut off by a stop, the
+provider-stop session itself, and the session an interrupt ended (reader, control or judge) are kept
+privately and counted apart as `abandoned`: sessions, tokens and retries by kind, and the discarded outcomes.
+Sessions are spaced by `--spacing` (2 s). The route's
 fingerprint
 (model, the command line's version, the flags, the switches, the login's private identity, the spacing) is bound
 in the run's state. **The command line adds text of its own to every session that nothing switches off under a
@@ -347,8 +348,8 @@ it used or how it searched.
 1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
    after the deadline is a timeout too;
 2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of the thread that reads it, a
-   compaction, a hook, more than one result, an event before the first message, a failed first-message proof, files
-   the command line kept, a failure of the gate): a failure with its cause;
+   compaction, a hook, more than one result, a result field of the wrong type, an event before the first message,
+   a failed first-message proof, files the command line kept, a failure of the gate): a failure with its cause;
 3. a call outside the list, or a call id that is missing, not a plain id (letters, digits, underscore, up to 64) or
    twice in the stream: a failure;
 4. the gate stopped the session at the limit of calls or with the room used up: that outcome, in the pair and shown
@@ -379,8 +380,9 @@ toward the 20 in the scripted loop; a session that fails for a call outside the 
 (`outside_list` counts the sessions with such calls, whatever decided their outcome). Each moment's export is about
 a third of its store's size. The room charged for a call counts its name, arguments, a notice and its answer as
 JSON; a route's own framing of the exchange is not counted. An unfinished reader case is asked again from
-the start. Sessions that finished before a handled stop cut the case off are counted under `abandoned`,
-with their tokens, retries and discarded outcomes; a hard kill can lose counts not yet saved, though saved
+the start. Sessions that finished before a handled stop cut the case off, and the session in work or just
+finished when an interrupt is handled, are counted under `abandoned`, with their tokens, retries and
+discarded outcomes; a hard kill can lose counts not yet saved, though saved
 session-start counts stay. A kill during judging repeats the pending judge calls.
 G's export holds no `lcm_describe` structure and no `observed_at` that
 `lcm_recall` shows beside a message's event time.
@@ -408,8 +410,9 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 ```
 
 A named provider failure stops the command with exit code 75, only after the first message's proof and the
-stream's soundness hold and no session files were kept. With no session cause, provider causes are status
-401, 403, 429 or 500 to 599; a named rate limit, overload, failed sign-in, billing or account hold, server
+stream's soundness hold and no session files were kept. The model's last output decides first: a refusal or
+an output limit there fails the session even if a provider error follows. With no session cause, provider causes
+are status 401, 403, 429 or 500 to 599; a named rate limit, overload, failed sign-in, billing or account hold, server
 or cloud-credential error; an API error with no session cause; or retries or a rejected rate limit with no
 session cause when the result reports an error. Only evidence after the model's last output counts, apart
 from the result; without a result the last retry, rejected rate limit or assistant error decides. A
@@ -463,8 +466,8 @@ wait polls the count. An interrupt handled there cancels the session, stops the 
 whole process group is gone (its id answers "no such process"). The command then ends with exit code 130
 and one line; repeated interrupts do not shorten cleanup. If that proof fails or the worker could not end
 its child, it stops as stuck, with exit code 3 and one line. An interrupt counted during setup followed by
-a refusal, or after the chain returns, can leave the command's own outcome unchanged. A real session runs
-only on the main thread.
+a refusal ends with exit code 130; one counted after the chain returns leaves exit code 0. The command
+keeps its counting handler until the process ends. A real session runs only on the main thread.
 Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
 which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
 rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.
