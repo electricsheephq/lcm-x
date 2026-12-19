@@ -37,6 +37,7 @@ ROUTES = (
     Route(("doctor", "repair", "schema-stamp", "apply"), "_doctor_repair_schema_stamp_apply_text"),
     Route(("doctor", "repair"), "_doctor_repair_dispatch", "tail"),
     Route(("doctor", "source", "apply"), "_doctor_source_apply_text"),
+    Route(("doctor", "retention", "archive"), "_doctor_retention_archive_text"),
     Route(("backup",), "_backup_text"),
     Route(("rotate",), "_rotate_text"),
     Route(("rotate", "apply"), "_rotate_apply_text"),
@@ -55,7 +56,8 @@ FALLBACK_HELP = {
         "`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, "
         "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "
         "`repair schema-stamp apply`, `source`, `source apply`, and `retention` as "
-        "extra subcommands, plus `repair level3`, `repair level3 apply`, `repair stuck-window [apply]`, `dedupe`, and `dedupe mark`. "
+        "extra subcommands, plus `repair level3`, `repair level3 apply`, `repair stuck-window [apply]`, "
+        "`dedupe`, `dedupe mark`, and `retention archive`. "
         "Use `repair event-index` to preview or `repair event-index apply` to build the event-time index."
     ),
     "backup": "`/lcm backup` does not accept extra arguments.",
