@@ -114,6 +114,31 @@ def test_a_closed_fully_summarized_aged_session_is_the_only_candidate(tmp_path):
         engine.shutdown()
 
 
+def test_unicode_content_is_sized_in_utf8_bytes_not_characters(tmp_path):
+    """The preview reports bytes, so multi-byte content must not read as its character count.
+
+    SQLite LENGTH(TEXT) counts characters; LENGTH(CAST(x AS BLOB)) counts bytes. A
+    fleet store is mixed-Unicode, and every operator sizing decision reads this
+    number, so the SQL must measure the thing the field name promises.
+    """
+    engine = _engine(tmp_path / "lcm.db", tmp_path / "home")
+    try:
+        ids = _seed(engine, "unicode-old", conversation="conv-a")
+        text = "漢字テスト内容"  # 7 characters, 21 UTF-8 bytes each row
+        conn = engine._store.connection
+        conn.execute("UPDATE messages SET content = ? WHERE session_id = 'unicode-old'", (text,))
+        conn.commit()
+
+        scan = _scan(engine)
+        assert [c["session_id"] for c in scan["candidates"]] == ["unicode-old"]
+        expected = len(text.encode("utf-8")) * len(ids)
+        assert expected > len(text) * len(ids), "the fixture must exercise bytes > characters"
+        assert scan["candidate_content_bytes"] == expected
+        assert scan["candidates"][0]["content_bytes"] == expected
+    finally:
+        engine.shutdown()
+
+
 def test_pinned_rows_make_a_session_ineligible(tmp_path):
     engine = _engine(tmp_path / "lcm.db", tmp_path / "home")
     try:

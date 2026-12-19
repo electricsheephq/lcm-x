@@ -60,7 +60,8 @@ WITH msg_stats AS (
            COUNT(DISTINCT conversation_id) AS conversation_count,
            COUNT(*) AS message_count,
            COALESCE(SUM(token_estimate), 0) AS token_total,
-           COALESCE(SUM(LENGTH(COALESCE(content, '')) + LENGTH(COALESCE(tool_calls, ''))), 0)
+           COALESCE(SUM(LENGTH(CAST(COALESCE(content, '') AS BLOB))
+                      + LENGTH(CAST(COALESCE(tool_calls, '') AS BLOB))), 0)
                AS content_bytes,
            MAX(timestamp) AS last_message_at,
            MAX(store_id) AS max_store_id,
