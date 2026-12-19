@@ -293,7 +293,7 @@ listed calls and answers must match the gate's log, with the gate-stop exception
 folder for the working folder must hold no file; the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
 stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a compaction
-or a compacting status, a hook, a result field of the wrong type, any stop reason but the ordinary end of a turn
+or a compacting status, a hook, a field that the harness reads of the wrong type, any stop reason but the ordinary end of a turn
 (`end_turn`; for the judge its structured-output call), an error result, an empty result, no result or more than
 one. The reader and control
 use `--step-seconds` (1200 by default for `claude-p`); `judge.mark` uses the judge's 600-second deadline
@@ -348,7 +348,7 @@ it used or how it searched.
 1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
    after the deadline is a timeout too;
 2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of the thread that reads it, a
-   compaction, a hook, more than one result, a result field of the wrong type, an event before the first message,
+   compaction, a hook, more than one result, a field that the harness reads of the wrong type, an event before the first message,
    a failed first-message proof, files the command line kept, a failure of the gate): a failure with its cause;
 3. a call outside the list, or a call id that is missing, not a plain id (letters, digits, underscore, up to 64) or
    twice in the stream: a failure;
