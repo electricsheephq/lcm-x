@@ -261,7 +261,7 @@ record about a mark or who gave it. It prints no verdict on an arm and no size f
 **The clocks of the list.** During every tool call, and while a prompt is built, `clock.at(T)` sets the process's
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
 `strftime`, `datetime`, `date`, `time`, `julianday` and `unixepoch` with "now" on every connection opened meanwhile
-(the chain opens each moment inside it; a product module first loaded inside it stops the run):
+(the chain opens each moment inside it; a product module first loaded inside it raises an error):
 - Python wall clock in ranking (`store.py`, `dag.py`, `tools.py:158`, `lcm_recall`'s two): set to T.
 - The database's clock in hybrid ranking (`store.py:367`, `store.py:3783`, `dag.py:79`): set to T.
 - Calendar "now": `rollup_periods.py:367` set to T; `recent.py:480` and `inspect_tools.py:349` off in every arm
@@ -294,7 +294,8 @@ listed calls and answers must match the gate's log, with the gate-stop exception
 folder for the working folder must hold no file; the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
 stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a compaction
-or a compacting status, a hook, a declared field of the stream of the wrong type, any stop reason but the
+or a compacting status, a hook, a declared field of the stream of the wrong type (a number that is not
+finite included), a tool result's error flag that is not a boolean, any stop reason but the
 ordinary end of a turn (`end_turn`; for the judge its structured-output call), an error result, an empty result, no result or more than
 one. The reader and control
 use `--step-seconds` (1200 by default for `claude-p`); `judge.mark` uses the judge's 600-second deadline
@@ -327,9 +328,10 @@ working folder's random name (`folder_quoted`), replies that name one of the arm
 judge's usage and time over every saved judging, failed attempts included. The public record also counts retries
 (the largest `attempt` of known `system/api_retry` events in each session; the judge's as `judge_retries`), provider
 stops by session kind (`provider_stops`, including the stop after three unknown errors), and failed judgings tried
-again on a continued run (`judgings_repeated`, counted before the judge's pause; an interrupt there can count
-the same repeat again on continuation); the last provider stop keeps only a numeric status and an error word
-from a fixed list when present, never its text. Sessions of a case cut off by a stop, the
+again on a continued run (`judgings_repeated`, counted after an attempt returns, raises a judge error or stops
+at its provider, or is interrupted after launch; an interrupt in its pause counts no repeat); the last
+provider stop keeps only a finite numeric status and an error word from a fixed list when present, never
+its text. Sessions of a case cut off by a stop, the
 provider-stop session itself, and the session an interrupt ended (reader, control or judge, including one set
 up whose pause the interrupt ended, with no tokens) are kept privately and counted apart as `abandoned`:
 sessions, tokens and retries by kind, and the discarded outcomes.
@@ -351,7 +353,8 @@ it used or how it searched.
 1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
    after the deadline is a timeout too;
 2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of the thread that reads it, a
-   compaction, a hook, more than one result, a declared field of the stream of the wrong type, an event before
+   compaction, a hook, more than one result, a declared field of the stream of the wrong type (a number that is
+   not finite included), a tool result's error flag that is not a boolean, an event before
    the first message, a failed first-message proof, files the command line kept, a failure of the gate): a
    failure with its cause;
 3. a call outside the list, or a call id that is missing, not a plain id (letters, digits, underscore, up to 64) or
@@ -436,6 +439,8 @@ arms anew even if one had failed. The discarded outcomes and sessions stay priva
 during judging it keeps the reader's reply. No public record is written at the stop; its counts stay in the
 private audit until the next public record is written. Retries followed by an ordinary successful result
 with no session cause are counted and do not change its outcome.
+If an interrupt is counted while a provider stop leaves the run, the command ends with exit code 130 instead
+of 75.
 
 `tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
 the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the
@@ -472,12 +477,16 @@ group has stopped before retrying; remove an uncertain receipt only after indepe
 cleanup. The operator's interrupt is counted by a handler that never raises into the run; each main-thread
 wait polls the count. The login and version checks also poll it, run in their own process groups and must
 prove those groups gone after an interrupt or timeout; otherwise the command stops as stuck with exit code 3.
+Their output is taken only once it has ended and the check's leader has exited; one that closes its output
+and keeps running times out.
 An interrupt handled during a session cancels the session, stops the child and proves that its whole process
 group is gone (its id answers "no such process"). The command then ends with exit code 130
 and one line; repeated interrupts do not shorten cleanup. If that proof fails or the worker could not end
 its child, it stops as stuck, with exit code 3 and one line. An interrupt counted during setup followed by
-a refusal ends with exit code 130; one counted after the chain returns leaves exit code 0. The command
-keeps its counting handler until the process ends. A real session runs only on the main thread.
+a refusal ends with exit code 130; one counted while a provider stop leaves the run ends it with exit code
+130 instead of 75; one counted after the chain returns leaves exit code 0. The command
+keeps its counting handler until the process ends. A real route is called only from the main thread;
+a reader's or a control's session runs in a worker of that call.
 Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
 which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
 rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.
