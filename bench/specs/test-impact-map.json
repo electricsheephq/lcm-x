@@ -767,7 +767,8 @@
     "plugin.yaml",
     "requirements-semantic.txt",
     "companions/**",
-    "runtime_identity.py"
+    "runtime_identity.py",
+    "retention.py"
    ],
    "symbols": [
     "DoctorFacts",
@@ -777,7 +778,9 @@
     "lcm_doctor",
     "fresh_sqlite_check",
     "host_uid_doctor_lines",
-    "records_doctor"
+    "records_doctor",
+    "scan_archive_candidates",
+    "scan_db_footprint"
    ]
   },
   {
