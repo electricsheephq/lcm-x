@@ -10,7 +10,7 @@ import sqlite3
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
-from .diagnostics import hidden_rows_left_observation
+from .diagnostics import cover_note_opportunity, hidden_rows_left_observation
 
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,7 @@ class StatusFacts:
     token_counter: dict[str, str]
     stuck_window_lines: tuple[str, ...] = ()
     cover_notes: str = ""
+    cover_note_opportunity: str = ""
 
 
 def cover_note_observation(engine: Any) -> str:
@@ -86,6 +87,8 @@ def collect_status(engine: Any) -> StatusFacts:
         if bool(getattr(engine._config, "embeddings_enabled", False)) else (),
         token_counter=token_counter_status(), stuck_window_lines=tuple(status_lines(engine)),
         cover_notes=cover_note_observation(engine),
+        cover_note_opportunity=cover_note_opportunity(engine, status.get("hidden_only_last_pass") or {})
+        if status.get("hidden_only_streak", 0) >= 1 else "",
     )
 
 
@@ -157,6 +160,7 @@ def render_status(facts: StatusFacts) -> str:
         *([
             f"hidden_only_streak: {hidden_streak}",
             hidden_rows_left_observation(status.get("hidden_only_last_pass") or {}),
+            *([facts.cover_note_opportunity] if facts.cover_note_opportunity else []),
         ] if hidden_streak >= 1 else []),
         *([f"last_compression_failure_reason: {status['last_compression_failure_reason']}"]
           if status.get("last_compression_failure_reason") else []),

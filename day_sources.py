@@ -105,7 +105,7 @@ def _candidate_rows(conn, session, start, end, limit, *, columns=_COLUMNS, first
             "ORDER BY created_at DESC, node_id DESC LIMIT ?",
             (session, start, end, limit - len(rows)),
         ))
-    return [row for row in rows if not is_cover_note(row[2])]
+    return rows
 
 
 def _load_descendants(conn, nodes, budget, *, columns=_COLUMNS, parse=_node):
@@ -161,7 +161,7 @@ def first_level_day_sources(conn, scope, start, end, *, cap, work=None, calendar
         return _node(row)
 
     rows = _candidate_rows(conn, scope, start, end, cap + 1, columns=columns, first_level=True)
-    nodes = {row[0]: parse(row) for row in rows}
+    nodes = {row[0]: parse(row) for row in rows if not is_cover_note(row[2])}
     if len(rows) > cap or _load_descendants(conn, nodes, cap, columns=columns, parse=parse):
         raise OverflowError(f"daily sources exceed bounded work limit ({cap})")
     counts = {n.node_id: len(n.source_ids or ()) if n.source_type == "nodes" else 0 for n in nodes.values()}
@@ -303,7 +303,7 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap, include_other_sou
         for session in session_ids:
             rows = _candidate_rows(conn, session, day_start, day_end, cap + 1)
             uncertain |= len(rows) > cap
-            candidates.extend(rows[:cap])
+            candidates.extend([row for row in rows if not is_cover_note(row[2])][:cap])
     except sqlite3.OperationalError as exc:
         if not missing_schema(exc):
             raise

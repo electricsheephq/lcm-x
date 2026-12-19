@@ -765,7 +765,19 @@ class SummaryDAG:
         any higher-depth node. ``newest`` selects the newest ``limit``
         nodes instead of the oldest (#653); both return oldest-first.
         """
+        return self._select_uncondensed_at_depth(session_id, depth, limit, newest)
+
+    def get_uncondensed_at_depth_without_cover_notes(self, session_id: str, depth: int) -> List[SummaryNode]:
+        """Read the oldest merge candidates with the limit applied after excluding notes."""
+        return self._select_uncondensed_at_depth(session_id, depth, 100, False, exclude_cover_notes=True)
+
+    def _select_uncondensed_at_depth(self, session_id: str, depth: int, limit: int, newest: bool,
+                                     *, exclude_cover_notes: bool = False) -> List[SummaryNode]:
         order = "n.created_at DESC, n.node_id DESC" if newest else "n.created_at"
+        filter_notes = "\n                   AND substr(n.summary, 1, ?) != ?" if exclude_cover_notes else ""
+        params = (session_id, depth, session_id, depth)
+        if exclude_cover_notes:
+            params += (len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX)
         with self._db_lock:
             rows = self._conn.execute(
                 f"""SELECT {_NODE_SELECT_N} FROM summary_nodes n
@@ -774,9 +786,9 @@ class SummaryDAG:
                        SELECT json_each.value FROM summary_nodes p,
                        json_each(p.source_ids)
                        WHERE p.session_id = ? AND p.depth > ? AND p.source_type = 'nodes'
-                   )
+                   ){filter_notes}
                    ORDER BY {order} LIMIT ?""",
-                (session_id, depth, session_id, depth, limit),
+                (*params, limit),
             ).fetchall()
         nodes = [self._row_to_node(r) for r in rows]
         return nodes[::-1] if newest else nodes

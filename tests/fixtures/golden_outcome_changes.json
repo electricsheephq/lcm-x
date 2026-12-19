@@ -810,6 +810,10 @@
     }
   },
   "compress": {
+    "cover-note-hidden-backlog": {
+      "outcome_sha": "3407bbe68ea6bddbf93c5b3dbf8abf720f804ae8f8a00fb7b18c115ae0b56773",
+      "reason": "#3081: opt-in hidden backlog above the threshold publishes a cover note with stored source IDs and level-0 provenance."
+    },
     "externalized-transcript-gc": {
       "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
