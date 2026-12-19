@@ -10,6 +10,7 @@ import pytest
 
 from hermes_lcm import tools
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.summary_prefix import COVER_NOTE_PREFIX
 from hermes_lcm.tokens import count_messages_tokens
 from tests.test_issue_1124_copy_exclusion import _tagged_segment
 from tests.test_issue_3081_cover_note import (
@@ -126,3 +127,37 @@ def test_note_replay_accounts_for_tool_group_and_proven_copies(engine, tmp_path)
         for row, canonical, copy in zip(exchange, originals, copies):
             hits = json.loads(tools.lcm_grep({"query": row["content"], "content_scope": "history"}, engine=restarted))
             assert {canonical, copy} <= {hit["store_id"] for hit in hits["results"]}
+
+
+def _fail_summary(*args, **kwargs):
+    raise RuntimeError("stand-in failure on the first real leaf")
+
+
+def test_restart_after_note_then_three_short_turns(engine, tmp_path, monkeypatch):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    view = _view(instance, 150)
+    before = _content_counts(instance)
+    with monkeypatch.context() as patch:
+        patch.setattr(instance, "_summarize_leaf_chunk_with_rescue", _fail_summary)
+        assert _compact(instance, view) is view
+    note, = _notes(instance)
+    assert [node.node_id for node in instance._dag.get_session_nodes(instance._session_id)] == [note.node_id]
+    config, session, conversation = instance._config, instance._session_id, instance._conversation_id
+    instance.shutdown()
+
+    with _bind(config, tmp_path, session, conversation) as restarted:
+        # A cold host can resend the original transcript before accepting a new leaf.
+        view = _history(130)
+        for i in range(3):
+            turn = [_text(f"short question {i}", "user"), _text(f"short answer {i}")]
+            restarted.ingest(view + turn)
+            view = _compact(restarted, view + turn)
+            restarted.note_turn_complete()
+            assert restarted._store.get_session_count(session) == before.total() + 2 * (i + 1)
+
+        assert len(restarted._dag.get_session_nodes(session)) > 1
+        assert _notes(restarted)[0].summary == note.summary
+        assert not restarted._store.connection.execute(
+            "SELECT 1 FROM messages WHERE instr(content, ?) > 0", (COVER_NOTE_PREFIX,),
+        ).fetchone()
