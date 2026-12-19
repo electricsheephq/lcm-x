@@ -1463,102 +1463,173 @@ def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, st
                                     else "an answer for a call appears twice in the stream")
 
 
-@pytest.mark.parametrize("path", ["session", "step", "judge"])
-@pytest.mark.parametrize("again", [False, True])
-def test_interrupt_waits_for_an_unresponsive_child_group(tmp_path, places, monkeypatch, path, again):
+INTERRUPT_COUNT = {"start": 1, "wait": 1, "cleanup": 3, "after": 1, "exit": 1, "error": 1, "pause": 1}
+INTERRUPT_CASES = [(window, path) for window in ("start", "wait", "cleanup", "after", "exit")
+                   for path in ("session", "step", "judge")] + [("error", "judge"), ("pause", "session"),
+                                                                ("pause", "judge")]
+
+
+@pytest.mark.parametrize(("window", "path"), INTERRUPT_CASES)
+def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone(tmp_path, places, monkeypatch, path,
+                                                                                window):
+    """The interrupt invariant (``reader._Interrupts``), one window at a time. Each SIGINT is raised on the main
+    thread at a point the test chooses (``signal.raise_signal`` runs the handler before it returns), never from a
+    racing thread: ``start`` before the route registered its child; ``wait`` in the one wait, once the stand-in has
+    said it is up; ``cleanup`` the same, then a second and a third during the cleanup, where the old code's
+    ``try`` did not reach; ``after`` once the child ended, inside a finalizer, which drops what a handler raises;
+    ``exit`` as the call puts Python's handler back; ``error`` as ``after``, with a judging that then fails;
+    ``pause`` in the spacing before a session, where nothing may start after it."""
     import signal
     import threading
 
-    ready = tmp_path / "ready"
-    code = ("import os, signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
-            "server = os.fork(); "
-            f"open({str(ready)!r}, 'w').write(str(server)) if server else None; time.sleep(30)")
-    children, sent, errors = [], [], []
-    waiting, finished, settled = threading.Event(), threading.Event(), threading.Event()
-    real_start, real_join, real_wait = claude_route.Child.start, threading.Thread.join, claude_route.Child.wait
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    children, ready, deaf, reap = watch_cleanup_child(monkeypatch)
+    quick = {"steps": [{"reply": "maybe" if window == "error" else "right" if path == "judge" else "row 1"}]}
+    rule = deaf if window in ("start", "wait", "cleanup") else quick
+    account = login(fake(tmp_path, [rule], [rule]), places)
+    main, sent, settled, cancelled = threading.main_thread(), [], threading.Event(), threading.Event()
 
-    def started(child, *args):
-        children.append(child)
-        return real_start(child, *args)
+    def deliver():
+        sent.append(True)
+        signal.raise_signal(signal.SIGINT)
 
-    def joined(thread, timeout=None):
-        if threading.current_thread() is threading.main_thread():
-            waiting.set()
-        return real_join(thread, timeout)
+    class Finalized:
+        def __del__(self):
+            deliver()
 
-    def waited(child, deadline):
-        if threading.current_thread() is threading.main_thread():
-            waiting.set()
-        return real_wait(child, deadline)
+    def once(name, function):  # wrap ``function`` so that its first main-thread call runs ``name``'s delivery
+        def wrapped(*args, **kwargs):
+            if threading.current_thread() is main and name not in hooks_run:
+                hooks_run.add(name)
+                return hooks[name](function, *args, **kwargs)
+            return function(*args, **kwargs)
+        return wrapped
 
-    def interrupt():
-        try:
-            deadline = time.monotonic() + 5
-            while not (waiting.is_set() and ready.exists()) and time.monotonic() < deadline:
-                if finished.wait(0.01):
-                    return
-            assert waiting.is_set() and ready.exists(), "stand-in child did not become ready"
-            assert int(ready.read_text()) > 0  # its tool-server stand-in belongs to the same group
-            if finished.wait(0.05):
-                return
-            sent.append(signal.SIGINT)
-            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-            if again:
-                while not children[0].stopping.is_set() and time.monotonic() < deadline:
-                    if finished.wait(0.01):
-                        return
-                assert children[0].stopping.is_set()
-                if not finished.wait(0.05):
-                    sent.append(signal.SIGINT)
-                    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        except Exception as error:
-            errors.append(error)
+    def after_start(function, *args):
+        function(*args)
+        if path == "judge":
+            children.append(args[0])  # launched, not yet registered with the route
+        deliver()
+
+    def in_wait(function, *args):
+        assert ready.wait(10), "the stand-in never said it was up"
+        deliver()
+        return function(*args)
+
+    def in_cleanup():  # the second and the third interrupt, at the next two cleanup points after the first
+        if window == "cleanup" and threading.current_thread() is main and 1 <= len(sent) < 3:
+            deliver()
+
+    hooks, hooks_run = {"start": after_start, "wait": in_wait}, set()
+
+    class Late(reader.SessionResult):
+        def __getattribute__(self, name):
+            if name == "requests" and window == "after" and threading.current_thread() is main and not sent:
+                Finalized()
+            return super().__getattribute__(name)
+
+    class LateStep(reader.Step):
+        def __getattribute__(self, name):
+            if name == "reply" and window == "after" and threading.current_thread() is main and not sent:
+                Finalized()
+            return super().__getattribute__(name)
 
     class Waiting(claude_route.ClaudeReader):
         def session(self, *args):
             try:
-                self.run_child(["-c", code], "", 30, lambda *a: None)
-                return reader.SessionResult("reply", "late")
+                if window == "start":  # the worker registers its child only after the first cancel came
+                    assert cancelled.wait(10), "no cancel came"
+                self.run_child([], "stand-in input", 30, lambda *a: None)
+                return Late("reply", "late")
             finally:
                 settled.set()
 
-        step = session
+        def step(self, *args):
+            self.session(*args)
+            return LateStep(reply="late", usage={})
 
-    account = claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp)
+        def pause(self):
+            if window == "pause":
+                deliver()
+            super().pause()
+
+        @property
+        def cleanup_grace(self):  # read once, where the cleanup sets its deadline
+            in_cleanup()
+            return claude_route.cleanup_budget()
+
+        def cancel(self):
+            in_cleanup()
+            super().cancel()
+            cancelled.set()
+
+    if window == "start":
+        if path == "judge":
+            monkeypatch.setattr(claude_route.Child, "__init__", once("start", claude_route.Child.__init__))
+        else:
+            monkeypatch.setattr(threading.Thread, "start", once("start", threading.Thread.start))
+    if window in ("wait", "cleanup"):
+        if path == "judge":
+            monkeypatch.setattr(claude_route.Child, "wait", once("wait", claude_route.Child.wait))
+            if window == "cleanup":
+                budget = claude_route.cleanup_budget
+                monkeypatch.setattr(claude_route, "cleanup_budget", lambda: in_cleanup() or budget())
+        else:
+            monkeypatch.setattr(threading.Thread, "join", once("wait", threading.Thread.join))
+    if window in ("after", "error") and path == "judge":
+        mapped = claude_route.mapped_usage
+        monkeypatch.setattr(claude_route, "mapped_usage", lambda *args: (Finalized(), mapped(*args))[1])
+    if window == "exit":
+        real_signal = signal.signal
+
+        def restoring(signum, handler):  # the call that puts Python's handler back
+            if not sent and signum == signal.SIGINT and threading.current_thread() is main and \
+                    signal.getsignal(signal.SIGINT) == reader.INTERRUPTS._handler:
+                deliver()
+            return real_signal(signum, handler)
+
+        monkeypatch.setattr(signal, "signal", restoring)
+
     route = claude_route.ClaudeJudge(account) if path == "judge" else Waiting(account)
-    if path == "judge":
-        monkeypatch.setattr(route, "flags", lambda schema: ["-c", code])
-    monkeypatch.setattr(claude_route.Child, "start", started)
-    monkeypatch.setattr(claude_route.Child, "wait", waited)
-    monkeypatch.setattr(threading.Thread, "join", joined)
-    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
-    sender = threading.Thread(target=interrupt)
-    sender.start()
+    if window == "pause" and path == "judge":
+        spacing = route.pause
+        monkeypatch.setattr(route, "pause", lambda: deliver() or spacing())
+    caught, alive = None, []
+    inherited = signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job starts with it ignored
     try:
-        with pytest.raises(KeyboardInterrupt):
+        try:
             if path == "session":
                 reader.ask_session(route, None, {"definitions": []}, seconds=30, grace=0.01)
             elif path == "step":
                 reader._bounded(route, None, [], [], 30, 0.01)
             else:
-                route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
-                            "marks": list(marks.MARKS)})
-        with pytest.raises(ProcessLookupError):
-            os.killpg(children[0].proc.pid, 0)
-        assert route.current is None and (path == "judge" or settled.is_set())
-        assert not errors and len(sent) == 1 + again
-    finally:
-        finished.set()
-        real_join(sender, 6)
-        for child in children:
+                route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)},
+                           seconds=20)
+        except BaseException as error:  # noqa: BLE001 - what reached the caller is the finding
+            caught = error
+        finished = settled.is_set()
+        for child in children:  # at the moment the interrupt reached the caller
             try:
-                os.killpg(child.proc.pid, signal.SIGKILL)
+                os.killpg(child.proc.pid, 0)
+                alive.append(child.proc.pid)
             except ProcessLookupError:
                 pass
-            real_wait(child, time.monotonic() + 3)
-        if path != "judge":
-            assert settled.wait(3), "route worker did not finish cleanup"
+        assert sent, "the test did not deliver its interrupt"
+        assert isinstance(caught, KeyboardInterrupt), repr(caught)
+        assert not alive, "the interrupt reached the caller before the child's group was gone"
+        if window == "pause":
+            assert not children and not finished, "a session started after an interrupt in the pause"
+        else:
+            assert path == "judge" or finished, "the interrupt reached the caller while the route's worker still ran"
+        assert route.current is None
+        if window in ("wait", "cleanup"):
+            assert children and not children[0].timed_out, "the session ran to its limit instead of being stopped"
+        assert len(sent) == INTERRUPT_COUNT[window], "the test did not deliver all its interrupts"
+    finally:
+        signal.signal(signal.SIGINT, inherited)
+        reap()
+        if path != "judge" and window != "pause":
+            assert settled.wait(10), "the route's worker did not finish"
 
 
 @pytest.mark.parametrize("first", [None, [], [1]])
@@ -1673,14 +1744,14 @@ def test_interrupt_cleanup_has_one_deadline(monkeypatch):
             waits.append(seconds)
             if seconds is None:
                 raise AssertionError("unbounded interrupt cleanup")
-            now[0] += 0.4
+            now[0] += seconds
             raise KeyboardInterrupt
 
     monkeypatch.setattr(reader.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(reader, "GRACE", 1.0)
     with pytest.raises(reader.Stuck, match="cleanup"):
         reader._cancel_and_wait(SimpleNamespace(cancel=lambda: None), NeverDone())
-    assert len(waits) == 3 and waits[0] > waits[1] > waits[2]
+    assert now[0] == pytest.approx(1.0) and len(waits) > 1 and max(waits) <= reader.CANCEL_EVERY
 
 
 def synthetic_child(monkeypatch):
@@ -2000,16 +2071,20 @@ def test_outer_timeout_waits_for_deaf_child_group(tmp_path, places, monkeypatch,
 
 @pytest.mark.parametrize("kind", [claude_route.ClaudeReader, claude_route.ClaudeJudge])
 def test_cancel_wait_budget_tracks_stop_constants(monkeypatch, kind):
-    waits = []
+    now, budgets = [0.0], []
     route = object.__new__(kind)
     route.current = None
-    done = SimpleNamespace(wait=lambda seconds: waits.append(seconds) or True)
+    done = SimpleNamespace(wait=lambda seconds: now.__setitem__(0, now[0] + seconds) or False)
+    monkeypatch.setattr(reader.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(reader, "GRACE", 0.01)
     for delays in ((2.0, 3.0), (7.0, 11.0)):
         monkeypatch.setattr(claude_route, "STOP_GRACE", delays)
-        reader._cancel_and_wait(route, done)
-        assert waits[-1] >= sum(delays) + 5.9
-    assert waits[1] - waits[0] == pytest.approx(13.0, abs=0.01)
+        start = now[0]
+        with pytest.raises(reader.Stuck, match="cleanup"):
+            reader._cancel_and_wait(route, done)
+        budgets.append(now[0] - start)
+        assert budgets[-1] >= sum(delays) + 5.9
+    assert budgets[1] - budgets[0] == pytest.approx(13.0, abs=0.01)
 
 
 def test_expired_judge_cleanup_kills_deaf_child_group(tmp_path, places, monkeypatch):

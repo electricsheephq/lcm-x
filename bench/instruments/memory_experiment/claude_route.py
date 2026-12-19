@@ -28,7 +28,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .reader import LIMIT, OMITTED, SessionResult, SessionRoute, Stuck
+from .reader import INTERRUPTS, LIMIT, OMITTED, SessionResult, SessionRoute, Stuck
 from .prompt import whole
 
 MODEL = "claude-opus-5-5"
@@ -599,6 +599,7 @@ class _Claude:
                 "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
 
+    @INTERRUPTS.held()
     def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None):
         """One child in a fresh working folder, within ``seconds`` from now, the writing of its input included.
         Returns (child, ended by itself, files the command line kept for the folder, the folder's name)."""
@@ -623,7 +624,8 @@ class _Claude:
             child.start(stdin_text, on_event)
             if current["cancelled"].is_set():
                 child.stop()
-            ended = child.wait(deadline) and not current["cancelled"].is_set()
+            with INTERRUPTS.armed():
+                ended = child.wait(deadline) and not current["cancelled"].is_set()
             cleaned = True
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
             kept = count_files(folder)
@@ -911,6 +913,7 @@ class ClaudeJudge(_Claude, Judge):
                  "switches": SWITCHES, "login": self.account.identity, "spacing": self.spacing}
         return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
+    @INTERRUPTS.held()
     def mark(self, item, seconds=600.0):
         schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
                              "required": ["mark"], "additionalProperties": False})
@@ -928,7 +931,8 @@ class ClaudeJudge(_Claude, Judge):
                     state["outside"] = True  # R11.1 for the judge: a valid mark after it does not count
                     child.stop()
 
-        self.pause()
+        with INTERRUPTS.armed():  # nothing runs yet: an interrupt in the pause ends the call at once
+            self.pause()
         started = time.monotonic()
         raw = Path(self.private) / f"judge-stream-{secrets.token_hex(6)}.jsonl" if self.private else None
         try:

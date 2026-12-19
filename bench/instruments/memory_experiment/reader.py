@@ -11,8 +11,10 @@ never an answer."""
 
 import json
 import math
+import signal
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 
@@ -391,13 +393,78 @@ def read(records, arguments):
                        **tools._slice_content_for_response(record["text"], max_tokens, offset)})
 
 
+class _Interrupts:
+    """THE INTERRUPT INVARIANT, in one place: an operator's Ctrl-C during a step (``_bounded``), a session
+    (``ask_session``) or a judging (``ClaudeJudge.mark``) ends in ``KeyboardInterrupt`` reaching the caller, raised only
+    after the child's process group is gone (``Stuck``, in its context, when the group does not end within its
+    budget); never in a normal return. While ``held`` (on the main thread, over Python's own handler) SIGINT is only
+    counted; it raises only inside ``armed``, the one wait of each path, whose ``except`` cancels and waits with the
+    whole budget. An interrupt that lands anywhere else (before the child is registered, in that cleanup, after the
+    child ended, or inside a finalizer that would drop it) is raised when ``held`` ends, so a second or third one
+    never shortens the cleanup and none is lost. Off the main thread (the route's worker) both are no-ops."""
+
+    def __init__(self):
+        self.depth, self.seen, self.raising, self.previous = 0, 0, False, None
+
+    def _handler(self, signum, frame):  # plain attributes only: the main thread may hold any lock when it runs
+        self.seen += 1
+        if self.raising:
+            raise KeyboardInterrupt
+
+    def _main(self):
+        return threading.current_thread() is threading.main_thread()
+
+    @contextmanager
+    def held(self):
+        if not self._main() or (self.depth == 0 and signal.getsignal(signal.SIGINT) is not signal.default_int_handler):
+            yield
+            return
+        outer = self.depth == 0
+        if outer:
+            self.seen, self.raising = 0, False
+            self.previous = signal.signal(signal.SIGINT, self._handler)
+        self.depth += 1
+        try:
+            yield
+        except BaseException as error:
+            self._leave(outer)
+            if outer and self.seen and not isinstance(error, (KeyboardInterrupt, Stuck)):
+                raise KeyboardInterrupt from error
+            raise
+        self._leave(outer)
+        if outer and self.seen:
+            raise KeyboardInterrupt
+
+    def _leave(self, outer):  # Python's handler first: an interrupt after this raises by itself, one before is counted
+        self.depth -= 1
+        if outer:
+            signal.signal(signal.SIGINT, self.previous)
+
+    @contextmanager
+    def armed(self):
+        if not self._main() or not self.depth:
+            yield
+            return
+        before, self.raising = self.raising, True
+        try:
+            if self.seen:
+                raise KeyboardInterrupt
+            yield
+        finally:
+            self.raising = before
+
+
+INTERRUPTS = _Interrupts()
+CANCEL_EVERY = 0.05  # interrupt cleanup cancels again this often: a cancel before the route registered its child is lost
+
+
 def _cancel_and_wait(route, done, grace=None):
     """An interrupted join can mark a running thread stopped on Python 3.11; trust its completion event."""
     deadline = time.monotonic() + max(GRACE if grace is None else grace, getattr(route, "cleanup_grace", 0.0))
     while time.monotonic() < deadline:
         try:
             route.cancel()
-            if done.wait(max(0.0, deadline - time.monotonic())):
+            if done.wait(min(CANCEL_EVERY, max(0.0, deadline - time.monotonic()))):
                 return
         except KeyboardInterrupt:
             continue
@@ -405,6 +472,7 @@ def _cancel_and_wait(route, done, grace=None):
     raise Stuck("the route did not finish interrupt cleanup within its budget")
 
 
+@INTERRUPTS.held()
 def _bounded(route, prompt, tools, exchange, seconds, grace):
     """One step within ``seconds``: (step, outcome, usage). On time out the route is cancelled and the step must end
     within ``grace``, before anything else runs at T; else ``Stuck``."""
@@ -423,11 +491,12 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
     try:
-        worker.join(seconds)
-        timed_out = not done.is_set()
-        if timed_out:
-            route.cancel()
-            worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
+        with INTERRUPTS.armed():
+            worker.join(seconds)
+            timed_out = not done.is_set()
+            if timed_out:
+                route.cancel()
+                worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
     except KeyboardInterrupt:
         _cancel_and_wait(route, done)
         raise
@@ -485,12 +554,14 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
     return outcome, reply, exchange, counts
 
 
+@INTERRUPTS.held()
 def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, interval=None):
     """One case on one arm through a session route (R1): the same returns as ``ask``, the gate's log taken from its
     tool server. The route ends a session over ``seconds`` itself; one that has not ended ``grace`` later is
     cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
     before the clock starts: it is in no limit and in no reported time."""
-    getattr(route, "pause", lambda: None)()
+    with INTERRUPTS.armed():  # nothing runs yet: an interrupt in the pause ends the call at once
+        getattr(route, "pause", lambda: None)()
     if interval is not None:
         interval.append(time.time())
     box, started, done = {}, time.monotonic(), threading.Event()
@@ -509,11 +580,12 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     worker.start()
     grace = GRACE if grace is None else grace
     try:
-        worker.join(seconds + grace * 3)
-        timed_out = not done.is_set()
-        if timed_out:
-            route.cancel()
-            worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
+        with INTERRUPTS.armed():
+            worker.join(seconds + grace * 3)
+            timed_out = not done.is_set()
+            if timed_out:
+                route.cancel()
+                worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
     except KeyboardInterrupt:
         _cancel_and_wait(route, done)
         raise
