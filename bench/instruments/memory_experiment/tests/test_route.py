@@ -2741,6 +2741,14 @@ def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
         return real_popen(*args, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
+    def when_ready():  # the check's child runs, its descendant too: then the interrupt; never one when it does not
+        for _ in range(400):
+            if ready.exists():
+                signal.pthread_kill(main.ident, signal.SIGINT)
+                return
+            time.sleep(0.025)
+
+    sender = threading.Thread(target=when_ready, daemon=True)
     previous, begun = signal.signal(signal.SIGINT, signal.default_int_handler), time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
@@ -2748,16 +2756,11 @@ def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
                 if when == "before":
                     signal.raise_signal(signal.SIGINT)
                 else:
-                    def when_ready():  # the check's child runs, its descendant too: then the interrupt
-                        for _ in range(400):
-                            if ready.exists():
-                                break
-                            time.sleep(0.025)
-                        signal.pthread_kill(main.ident, signal.SIGINT)
-
-                    threading.Thread(target=when_ready, daemon=True).start()
+                    sender.start()
                 claude_route.Account.check(str(program), home=places.home, temp=places.temp)
     finally:
+        if sender.ident is not None:
+            sender.join(15)  # no interrupt from this test after it, whatever happened
         signal.signal(signal.SIGINT, previous)
     if when == "before":
         assert not started

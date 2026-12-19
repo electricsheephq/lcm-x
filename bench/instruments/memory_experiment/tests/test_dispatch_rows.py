@@ -871,49 +871,84 @@ def test_a_set_up_check_whose_group_is_not_proven_gone_is_stuck(tmp_path, places
     program.write_text(f"#!/bin/sh\ntouch {ready}\nexec sleep 30\n", encoding="utf-8")
     program.chmod(0o755)
     monkeypatch.setattr(claude_route.Child, "group_gone", lambda self, until: False)
-    main = threading.main_thread()
-
-    def when_ready():
+    def when_ready():  # counted through the handler, only once the check runs: no real signal, none late
         for _ in range(400):
             if ready.exists():
-                break
+                reader.INTERRUPTS._handler(signal.SIGINT, None)
+                return
             time.sleep(0.025)
-        signal.pthread_kill(main.ident, signal.SIGINT)
 
-    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
-    try:
-        with pytest.raises(claude_route.Stuck):
-            with reader.INTERRUPTS.installed():
-                threading.Thread(target=when_ready, daemon=True).start()
-                claude_route.Account.check(str(program), home=places.home, temp=places.temp)
-    finally:
-        signal.signal(signal.SIGINT, previous)
+    sender = threading.Thread(target=when_ready, daemon=True)
+    with pytest.raises(claude_route.Stuck):
+        with reader.INTERRUPTS.installed():
+            sender.start()
+            claude_route.Account.check(str(program), home=places.home, temp=places.temp)
+    sender.join(15)
     reader.INTERRUPTS.count = 0
 
 
 # Bot round 1, the re-read (four named changes): each case below failed at 615a5deb9.
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeypatch, interrupted):
-    """A set-up check whose leader ends by itself (an interrupt counted meanwhile, or none) while a descendant
-    lives on: the check returns only once its whole process group is gone."""
+@pytest.mark.parametrize("way", ["ended", "interrupted", "timeout"])
+def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeypatch, way):
+    """A set-up check with a descendant that outlives it: whether its leader ends by itself, an interrupt is counted
+    while it runs, or its time limit comes, its whole group is gone when the check ends; and the group is signalled
+    only while the leader is not reaped (its id surely the check's own): after the reap, only probes (signal 0).
+    No real signal is sent: the interrupt is counted through the handler, as a real one would be."""
     import os
+    import signal
+    import subprocess
+    import threading
     import time
 
+    ready, leader, descendant = tmp_path / "ready", tmp_path / "leader", tmp_path / "descendant"
     program = tmp_path / "check"
-    program.write_text("#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $!\n" + ("kill -INT $PPID\n" if interrupted else "")
-                       + "exit 0\n", encoding="utf-8")
+    program.write_text(f"#!/bin/sh\necho $$ > {leader}\nsleep 30 >/dev/null 2>&1 &\necho $! > {descendant}\n"
+                       f"touch {ready}\necho done\n" + ("" if way == "ended" else "exec sleep 30\n"), encoding="utf-8")
     program.chmod(0o755)
+    events, real_killpg, real_waitpid = [], os.killpg, os.waitpid
+
+    def killpg(group, sig):
+        events.append(("signal", group, sig))
+        return real_killpg(group, sig)
+
+    def waitpid(pid, options):
+        got = real_waitpid(pid, options)
+        if got[0]:
+            events.append(("reaped", got[0], 0))
+        return got
+
+    def interrupt():
+        for _ in range(400):
+            if ready.exists():
+                reader.INTERRUPTS._handler(signal.SIGINT, None)
+                return
+            time.sleep(0.025)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    sender, caught, output = threading.Thread(target=interrupt, daemon=True), None, None
     with reader.INTERRUPTS.installed():
-        output = claude_route._polled([str(program)], {"PATH": "/usr/bin:/bin"}, str(tmp_path))
-        for _ in range(100):  # the counted interrupt, when sent, has reached the handler
-            if reader.INTERRUPTS.pending() or not interrupted:
-                break
-            time.sleep(0.02)
-        assert reader.INTERRUPTS.pending() == interrupted
+        if way == "interrupted":
+            sender.start()
+        try:
+            output = claude_route._polled([str(program)], {"PATH": "/usr/bin:/bin"}, str(tmp_path),
+                                          seconds=1.0 if way == "timeout" else 60)
+        except BaseException as error:  # noqa: BLE001 - the interrupt's end or the time limit, looked at below
+            caught = error
+    if sender.ident is not None:
+        sender.join(15)
     reader.INTERRUPTS.count = 0
-    pid = int(output.strip())
+    monkeypatch.undo()
+    assert type(caught) is {"ended": type(None), "interrupted": KeyboardInterrupt,
+                            "timeout": subprocess.TimeoutExpired}[way], repr(caught)
+    assert way != "ended" or output == "done\n"
+    ours = [event for event in events if event[1] == int(leader.read_text())]
+    reaped = next(i for i, event in enumerate(ours) if event[0] == "reaped")
+    assert ("signal", ours[0][1], signal.SIGKILL) in ours[:reaped], ours
+    assert all(event[2] == 0 for event in ours[reaped:]), ours  # after the reap: probes only
+    pid = int(descendant.read_text())
     for _ in range(250):
         try:
             os.kill(pid, 0)
@@ -923,6 +958,54 @@ def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeyp
     else:
         os.kill(pid, 9)
         pytest.fail("the set-up check's descendant outlived it")
+
+
+def test_a_set_up_check_that_never_stops_writing_ends_at_its_limit(tmp_path):
+    """A set-up check that writes without end (its output never closes) still ends at its limit: each slice of the
+    wait counts, a read included; its group is gone when it ends."""
+    import os
+    import subprocess
+    import time
+
+    descendant = tmp_path / "descendant"
+    program = tmp_path / "check"
+    program.write_text(f"#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > {descendant}\nwhile :; do echo x; done\n",
+                       encoding="utf-8")
+    program.chmod(0o755)
+    begun = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        claude_route._polled([str(program)], {"PATH": "/usr/bin:/bin"}, str(tmp_path), seconds=0.5)
+    assert time.monotonic() - begun < 10
+    pid = int(descendant.read_text())
+    for _ in range(250):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the set-up check's descendant outlived it")
+
+
+def test_each_launch_is_a_new_group_of_its_own(tmp_path):
+    """Both launches (a set-up check, a session's child) start a new session as the launch returns: the group id is
+    the child's own pid, never 0 and never the caller's group."""
+    import os
+    import sys
+
+    probe = "import os, time; print(os.getpid(), os.getpgid(0), os.getsid(0), flush=True); time.sleep(0.5)"
+    pid, group, session = map(int, claude_route._polled([sys.executable, "-c", probe], {"PATH": "/usr/bin:/bin"},
+                                                        str(tmp_path)).split())
+    assert pid == group == session and group not in (0, os.getpgid(0))
+    child = claude_route.Child([sys.executable, "-c", probe], {"PATH": "/usr/bin:/bin"}, str(tmp_path))
+    try:
+        assert os.getpgid(child.proc.pid) == child.proc.pid != os.getpgid(0)  # at once, before anything is read
+        pid, group, session = map(int, child.proc.communicate(timeout=30)[0].split())
+        assert pid == group == session == child.proc.pid
+    finally:
+        child.proc.kill()
+        child.proc.wait()
 
 
 def test_a_worker_stuck_as_the_interrupt_comes_stays_stuck():

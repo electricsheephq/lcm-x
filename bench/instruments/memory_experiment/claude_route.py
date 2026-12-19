@@ -16,6 +16,7 @@ import os
 import pwd
 import re
 import secrets
+import select
 import signal
 import stat
 import subprocess
@@ -205,21 +206,34 @@ class Account:
 def _polled(args, env, cwd, seconds=60):
     """A set-up check's output. Its wait polls the count: one counted before starts nothing, one during (or its time
     limit) ends it. On every way out its own process group is killed and proven gone, as a session's child's is (a
-    descendant may outlive a leader that ended by itself), else ``Stuck``."""
+    descendant may outlive a leader that ended by itself), else ``Stuck``. The output is read to its end without
+    reaping the leader, so the group is signalled only while its id is surely the check's own (the unreaped leader
+    holds it; the launch made it a new session); after the reap the group is only probed (signal 0)."""
     if not INTERRUPTS.pending():
         with subprocess.Popen(args, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              text=True, start_new_session=True) as proc:
-            held = SimpleNamespace(proc=proc)
+                              start_new_session=True) as proc:
+            chunks, left = [], math.ceil(seconds / POLL)
             try:
-                for _ in range(math.ceil(seconds / POLL)):
-                    try:
-                        return proc.communicate(timeout=POLL)[0]
-                    except subprocess.TimeoutExpired:
-                        if INTERRUPTS.pending():
-                            break
+                while left and not INTERRUPTS.pending():  # a count of slices (each at most POLL), not a clock loop
+                    left -= 1
+                    if not select.select([proc.stdout], [], [], POLL)[0]:
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:  # its end: the leader is not reaped (nothing here waits for it)
+                        return b"".join(chunks).decode("utf-8", "replace")
+                    chunks.append(chunk)
             finally:
-                Child.kill(held)
-                if not Child.group_gone(held, time.monotonic() + KILL_GRACE):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):  # macOS: a group left with zombies (its leader) only
+                    pass
+                except OSError as error:
+                    raise Stuck("a set-up check's process group is not proven gone") from error
+                try:
+                    proc.wait(KILL_GRACE)
+                except Exception as error:  # a leader that cannot be reaped: not proven gone
+                    raise Stuck("a set-up check's process group is not proven gone") from error
+                if not Child.group_gone(SimpleNamespace(proc=proc), time.monotonic() + KILL_GRACE):
                     raise Stuck("a set-up check's process group is not proven gone")
     if INTERRUPTS.pending():
         INTERRUPTS.end()
