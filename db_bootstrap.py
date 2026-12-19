@@ -23,6 +23,7 @@ import uuid
 import weakref
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
+from types import ModuleType
 from typing import Iterable, Sequence
 from urllib.parse import unquote
 
@@ -260,6 +261,7 @@ _STORE_LOCKS = {"-shm": (128, 1), "": (0x40000000 + 2, 510)}
 _File = tuple[int, int]  # device and inode
 _StoreLocks = dict[_File, tuple[int, int]]  # a store's files, each with the place to lock
 _store_locks: list[_StoreLocks] = []  # one entry for each store that this process has open
+_store_lock_names: dict[int, frozenset[str]] = {}  # keyed by the identity of each locks record
 _store_locks_guard = threading.RLock()  # reentrant: a garbage collection while it is held can close a store
 _inherited_files: set[_File] = set()  # in a forked process: the files that its parent had locked
 
@@ -268,10 +270,16 @@ def _forget_inherited_store_locks() -> None:
     """In a forked process: SQLite's handles are its parent's too, and an unlock here would unlock them for the parent."""
     global _store_locks_guard
     _store_locks_guard = threading.RLock()  # another thread may have held it at that moment
-    for locks in _store_locks:
-        _inherited_files.update(locks)
-        locks.clear()
-    _store_locks.clear()
+    registry = sys.modules.get(_AUDIT_REGISTRY)
+    if registry is not None:
+        registry.guard = threading.RLock()
+    with _store_locks_guard:
+        for locks in _store_locks:
+            _inherited_files.update(locks)
+            locks.clear()
+        _store_locks.clear()
+        _store_lock_names.clear()
+        _stop_watching_if_idle()
 
 
 if hasattr(os, "register_at_fork"):
@@ -328,8 +336,12 @@ def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) ->
         for suffix, place in _STORE_LOCKS.items():
             file = os.stat(path + suffix)
             files[file.st_dev, file.st_ino] = place
+        names = frozenset(name.casefold() for name in (
+            os.path.basename(path), os.path.basename(os.path.realpath(path)), getattr(conn, "_lcm_opened_name", ""),
+        ) if name)
         with _store_locks_guard:
             _store_locks.append(locks)
+            _store_lock_names[id(locks)] = names
             _watch_for_replaced_stores()
             locks.update(files)  # before the first lock is set: the close cleans up after an interrupt
             if _lock_handles(locks, fcntl.F_RDLCK) != set(files):
@@ -346,12 +358,14 @@ def release_store_locks(locks: _StoreLocks) -> None:
     """Undo ``hold_store_locks``, right before the connection closes: SQLite's last one removes the WAL."""
     with _store_locks_guard:
         _store_locks[:] = [other for other in _store_locks if other is not locks]
+        _store_lock_names.pop(id(locks), None)
         last = {file: place for file, place in locks.items()
                 if file not in _inherited_files and not any(file in other for other in _store_locks)}
         if last:
             with suppress(OSError):
                 _lock_handles(last, fcntl.F_UNLCK)
         locks.clear()
+        _stop_watching_if_idle()
 
 
 def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
@@ -371,6 +385,9 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         path = os.fsdecode(args[0])
         if path.startswith("file:"):
             path = _path_of_uri(path)
+        name = os.path.basename(path).casefold()
+        if not any(name in names for names in tuple(_store_lock_names.values())):
+            return
         path = os.path.realpath(path)  # as SQLite: links followed, "." and ".." taken out
         with _store_locks_guard:  # the files as they are now, not before another thread changed the records
             try:
@@ -405,63 +422,94 @@ def _path_of_uri(uri: str) -> str:
     return unquote(rest).split("\0", 1)[0]  # SQLite's name ends at an encoded NUL
 
 
+_AUDIT_REGISTRY = "_lcm_x_sqlite_audit"
 _watching_for_replaced_stores = False
 
 
-def _watch_for_replaced_stores() -> None:
-    """With the first locks: every SQLite opening asks ``_let_go_of_a_replaced_store`` first.
+def _stop_watching_if_idle() -> None:
+    global _watching_for_replaced_stores
+    if not _store_locks and _watching_for_replaced_stores:
+        checks = sys.modules[_AUDIT_REGISTRY]._lcm_x_store_checks
+        checks.remove(weakref.ref(_let_go_of_a_replaced_store))
+        _watching_for_replaced_stores = False
 
-    One audit hook for the whole process, kept on the ``sqlite3`` module, also when this module is loaded again under
-    another name (a plugin loaded twice): a hook cannot be removed, and each one costs every audited call, ``id()``
-    among them. If the hook cannot be added, the store gets no locks.
-    """
+
+def _watch_for_replaced_stores() -> None:
+    """Register this copy with the process hook before taking its first store locks."""
     global _watching_for_replaced_stores
     if _watching_for_replaced_stores:
         return
-    if getattr(sqlite3, "_lcm_x_store_hook_refused", False):
-        raise RuntimeError("no audit hook")  # an earlier attempt failed: no second hook
-    checks = getattr(sqlite3, "_lcm_x_store_checks", None)
-    if checks is None:
-        checks = []
-
-        def watch(event: str, args: tuple, checks: list = checks) -> None:
-            if event == "sqlite3.connect":
-                for check in list(checks):
-                    function = check()
-                    if function is not None:
-                        function(event, args)
-
-        sys.addaudithook(watch)
-        # A hook that refuses new hooks with a RuntimeError makes addaudithook return without adding one: ask.
-        heard = []
-
-        def answer(event: str, args: tuple) -> None:
-            heard.append(event)
-
-        checks.append(weakref.ref(answer))
-        try:
-            sys.audit("sqlite3.connect", ":memory:")  # the event alone: no connection, which other code might count
-        except Exception:
-            pass  # another hook refused the event: as if not heard
-        finally:
-            checks[:] = [check for check in checks if check() is not answer]
-        if not heard:
-            sqlite3._lcm_x_store_hook_refused = True
+    registry = sys.modules.get(_AUDIT_REGISTRY)
+    if registry is None:
+        registry = ModuleType(_AUDIT_REGISTRY)
+        registry.guard = threading.RLock()
+        registry = sys.modules.setdefault(_AUDIT_REGISTRY, registry)
+    with registry.guard:
+        # Keep the list itself when updating in place: the old hook already reads it.
+        for name in ("_lcm_x_store_checks", "_lcm_x_store_hook_refused"):
+            if name in vars(sqlite3):
+                setattr(registry, name, vars(sqlite3).pop(name))
+        if getattr(registry, "_lcm_x_store_hook_refused", False):
             raise RuntimeError("no audit hook")
-        sqlite3._lcm_x_store_checks = checks
-    checks[:] = [check for check in checks if check() is not None]
-    if not any(check() is _let_go_of_a_replaced_store for check in checks):
-        checks.append(weakref.ref(_let_go_of_a_replaced_store))
-    _watching_for_replaced_stores = True
+        checks = getattr(registry, "_lcm_x_store_checks", None)
+        if checks is None:
+            checks = []
+            registry._lcm_x_store_checks = checks
+            # The permanent hook must have the registry's globals, so it cannot pin this plugin copy.
+            exec("""
+def watch(event, args, checks=_lcm_x_store_checks):
+    if event == "sqlite3.connect":
+        for check in tuple(checks):
+            function = check()
+            if function is not None:
+                function(event, args)
+""", vars(registry))
+            try:
+                sys.addaudithook(registry.watch)
+            except BaseException:
+                del registry._lcm_x_store_checks
+                raise
+            # addaudithook can return without adding a hook. Probe without opening a connection.
+            heard = []
+
+            def answer(event: str, args: tuple) -> None:
+                heard.append(event)
+
+            probe = weakref.ref(answer)
+            checks.append(probe)
+            try:
+                sys.audit("sqlite3.connect", ":memory:")
+            except Exception:
+                pass  # another hook refused the event: as if not heard
+            finally:
+                checks.remove(probe)
+                if not heard:
+                    del registry._lcm_x_store_checks
+                    registry._lcm_x_store_hook_refused = True
+            if not heard:
+                raise RuntimeError("no audit hook")
+        if not any(check() is _let_go_of_a_replaced_store for check in tuple(checks)):
+            checks.append(weakref.ref(_let_go_of_a_replaced_store))
+        _watching_for_replaced_stores = True
+
+
+class _LinkedStoreConnection(sqlite3.Connection):
+    """Retains the opening name when SQLite and the store use the resolved path."""
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     """``sqlite3.connect`` for a connection that can write to the store."""
-    if not sqlite_wal_reset_affected():
+    linked = os.path.islink(database)
+    affected = sqlite_wal_reset_affected()
+    if not affected and (not linked or "factory" in kwargs):
         return sqlite3.connect(database, **kwargs)
-    conn = sqlite3.connect(database, factory=HeldCheckpointConnection, **kwargs)
-    conn.execute("PRAGMA wal_autocheckpoint=0")
-    conn._lcm_path = _database_path_for_connection(conn)
+    factory = HeldCheckpointConnection if affected else _LinkedStoreConnection
+    conn = sqlite3.connect(database, factory=factory, **kwargs)
+    if linked:
+        conn._lcm_opened_name = os.path.basename(os.fsdecode(database))
+    if affected:
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn._lcm_path = _database_path_for_connection(conn)
     return conn
 
 
