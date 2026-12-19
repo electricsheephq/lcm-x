@@ -8,7 +8,7 @@ import re
 
 import pytest
 
-from hermes_lcm import tools
+from hermes_lcm import command, tools
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.summary_prefix import COVER_NOTE_PREFIX
 from hermes_lcm.tokens import count_messages_tokens
@@ -161,3 +161,37 @@ def test_restart_after_note_then_three_short_turns(engine, tmp_path, monkeypatch
         assert not restarted._store.connection.execute(
             "SELECT 1 FROM messages WHERE instr(content, ?) > 0", (COVER_NOTE_PREFIX,),
         ).fetchone()
+
+
+def test_notes_survive_merges_restart_coverage_and_doctor(engine, tmp_path):
+    instance, _ = engine
+    config = instance._config
+    config.cover_notes_enabled = True
+    view = _view(instance, 150)
+    view = _compact(instance, view)
+    note, = _notes(instance)
+    session, conversation = instance._session_id, instance._conversation_id
+
+    def snapshot(active):
+        return active._store.connection.execute(
+            "SELECT * FROM summary_nodes WHERE node_id = ?", (note.node_id,),
+        ).fetchone()
+
+    before = tuple(snapshot(instance))
+    config.incremental_max_depth = 2
+    config.condensation_fanin = 4
+    turns = _history(190)[-120:]
+    for i in range(0, len(turns), 2):
+        view = _compact(instance, view + turns[i:i + 2])
+        instance.note_turn_complete()
+    instance.shutdown()
+
+    config.summary_coverage_line_legacy = True
+    with _bind(config, tmp_path, session, conversation) as restarted:
+        rendered = restarted._render_summary_part(_notes(restarted)[0], persist=True)
+        assert "Covers: " not in rendered
+        assert "cover_notes: 1 (150 messages stored without a summary)" in command.handle_lcm_command("doctor", restarted)
+        assert tuple(snapshot(restarted)) == before
+        merged = [node for node in restarted._dag.get_session_nodes(session) if node.depth > 0]
+        assert merged
+        assert all(note.node_id not in node.source_ids for node in merged)
