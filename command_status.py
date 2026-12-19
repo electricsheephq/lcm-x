@@ -43,6 +43,20 @@ class StatusFacts:
     embedding_lines: tuple[str, ...]
     token_counter: dict[str, str]
     stuck_window_lines: tuple[str, ...] = ()
+    cover_notes: str = ""
+
+
+def cover_note_observation(engine: Any) -> str:
+    dag = getattr(engine, "_dag", None)
+    session_id = getattr(engine, "current_session_id", "")
+    if not session_id or getattr(dag, "connection", None) is None:
+        return ""
+    try:
+        stats = dag.cover_note_stats(session_id)
+    except sqlite3.Error:
+        return ""  # Leave database errors to the existing health probes.
+    nodes, messages = stats["nodes"], stats["messages"]
+    return f"cover_notes: {nodes} ({messages} messages stored without a summary)" if nodes else ""
 
 
 def collect_status(engine: Any) -> StatusFacts:
@@ -71,6 +85,7 @@ def collect_status(engine: Any) -> StatusFacts:
         embedding_lines=tuple(command._embedding_maintenance_status_lines(engine))
         if bool(getattr(engine._config, "embeddings_enabled", False)) else (),
         token_counter=token_counter_status(), stuck_window_lines=tuple(status_lines(engine)),
+        cover_notes=cover_note_observation(engine),
     )
 
 
@@ -136,6 +151,7 @@ def render_status(facts: StatusFacts) -> str:
         f"total_compactions: {status.get('total_compactions', 0)}",
         f"total_compactions_scope: {status.get('total_compactions_scope', 'current_conversation')}",
         *facts.stuck_window_lines,
+        *([facts.cover_notes] if facts.cover_notes else []),
         f"last_compression_status: {status.get('last_compression_status', 'idle')}",
         f"last_compression_noop_reason: {status.get('last_compression_noop_reason', '') or '(none)'}",
         *([

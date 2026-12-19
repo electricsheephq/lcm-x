@@ -13,6 +13,7 @@ from typing import Sequence
 
 from .rollup_periods import UTC_CALENDAR
 from .store import _EVENT_TIME_LATE_TOLERANCE_S, _message_event_time_trusted_sql
+from .summary_prefix import is_cover_note
 
 
 @dataclass(frozen=True)
@@ -104,7 +105,7 @@ def _candidate_rows(conn, session, start, end, limit, *, columns=_COLUMNS, first
             "ORDER BY created_at DESC, node_id DESC LIMIT ?",
             (session, start, end, limit - len(rows)),
         ))
-    return rows
+    return [row for row in rows if not is_cover_note(row[2])]
 
 
 def _load_descendants(conn, nodes, budget, *, columns=_COLUMNS, parse=_node):
@@ -284,7 +285,7 @@ def _legacy_span_sources(conn, sessions, start, end, cap):
             f"AND {earliest} < ? AND {latest} >= ? ORDER BY {latest} DESC, node_id DESC LIMIT ?",
             (session, end, start, cap),
         )
-        nodes.extend(map(_node, rows))
+        nodes.extend(_node(row) for row in rows if not is_cover_note(row[2]))
     return DaySources(tuple(nodes), frozenset(), uncertain=True)
 
 
