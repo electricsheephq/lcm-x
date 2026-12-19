@@ -1,7 +1,9 @@
 """D6: the reader. A route answers one case in a fresh session; the gate serves the arm's tools at T.
 
 A route fills one stateless method: it gets the prompt, the arm's tool list and the whole exchange so far, and
-returns either one tool call or the final reply, with what it reports as usage. The route runs outside the clock
+returns either one tool call or the final reply, with what it reports as usage. A session route (R1) instead runs
+the whole case in one session whose tool server is this gate (``gate_server``), and the same ``Gate.turn`` decides
+every call in both. The route runs outside the clock
 at T; only the gate's tool calls run inside it. The gate refuses at the call any tool the arm does not have and
 says which it has; the loop tells the reader before its last call that it must answer, and stops at 20 calls. A
 failure of the route (an error, a reply that is not a step, a step over its time limit) is the run's outcome,
@@ -21,8 +23,9 @@ from .prompt import ARMS
 
 LIMIT = 20
 STEP_SECONDS, GRACE = 600.0, 10.0  # the time a route may take for one step; the time it gets to end after cancel()
+SESSION_SECONDS = 1200.0  # the time a session route may take for a whole case and arm (R8)
 CAP = 8_000  # tokens of one tool answer, in every arm; a longer answer is cut and says how to get the rest
-NAMES = ("scripted",)  # the reader routes a run may name; a real route is added here when it exists
+NAMES = ("scripted", "claude-p")  # the reader routes a run may name; there is no default
 HITS, LINE = 200, 400  # arm G's search: the most hits of one call (lcm_grep's cap; default 10), characters of a hit
 TIME = {"type": ["number", "string"], "description": "Unix seconds or ISO 8601 with a zone; only records of this "
                                                      "time or {} it."}
@@ -47,6 +50,11 @@ READ = {"name": "read", "description": (
         "content_offset": {"type": "integer", "description": "Character offset to start from."}}, "required": ["id"]},
     "annotations": {"readOnlyHint": True}}
 USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
+# What a session route reports besides USAGE: the provider's count of the first request (R8, beside the harness's own
+# count of the prompt), a session whose provider gave no usage, the sessions it took, and a reply that quotes the
+# working folder's random name, which only the command line's own added text holds (R10.2; counted, never replaced),
+# and a session failed for a call outside the arm's list (R11.1).
+SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted", "outside_list")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
@@ -159,6 +167,33 @@ class Route:
         raise NotImplementedError
 
 
+class SessionRoute(Route):
+    """A route that runs one whole case and arm in one session (R1): the model calls the gate's tools itself, in a
+    tool server the route starts, until it answers. ``session(prompt, tools, spec, seconds)`` returns a
+    ``SessionResult``; ``cancel()`` must end a session soon after."""
+
+    def step(self, prompt, tools, exchange):
+        raise RehearsalError("a session route answers a whole case, not one step")
+
+    def session(self, prompt, tools, spec, seconds):
+        raise NotImplementedError
+
+
+@dataclass
+class SessionResult:
+    """What a session route returns. ``outcome`` is one of OUTCOMES; ``log`` holds the gate's entries in the order of
+    its calls; ``exchange`` the calls as the model made them (scanned, R9); ``usage`` USAGE and SESSION_COUNTS."""
+    outcome: str
+    reply: str | None = None
+    exchange: list = field(default_factory=list)
+    log: list = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+    gate: dict = field(default_factory=dict)  # the gate's own counters at the end: calls, refused, bytes, seconds
+    requests: int = 0
+    request_bytes: int = 0
+    cause: str | None = None  # private, scanned
+
+
 class ScriptedReader(Route):
     """A route for tests. It sees only what a real route sees: the first rule whose question is the prompt's and
     whose optional ``if`` text appears in the prompt or the tool names gives the steps, one per request."""
@@ -253,6 +288,31 @@ class Gate:
         self.bytes += len(text.encode("utf-8"))
         return text
 
+    def turn(self, name, arguments):
+        """One call as the reader makes it, the same in both routes (the scripted loop and the gate's tool server):
+        ``(entry, None)`` with the exchange entry, or ``(None, outcome)`` when the call ends the case: past the
+        limit of calls, or after the reader was told that the room is used up. Each call run is logged; of a name not in
+        the list, only that it was refused (R10.9)."""
+        if self.calls >= LIMIT:
+            return None, "call limit"
+        if self.full:  # it was told that the room for tool answers is used up, and called again
+            return None, "room used up"
+        called = time.monotonic()
+        text, refused = self.call(name, arguments)
+        self.log.append({"tool": None if refused else name, "bytes": len(text.encode("utf-8")), "refused": refused,
+                         "seconds": round(time.monotonic() - called, 3)})
+        done = {"name": name, "arguments": arguments, "result": text, "refused": refused}
+        if self.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
+            done.update(name=OMITTED, arguments={})
+            self.elided = False
+        if self.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
+            done["notice"] = NO_CALL if self.calls >= LIMIT else LAST_CALL
+        return done, None
+
+    def counters(self):
+        return {"tool_calls": self.calls, "refused": self.refused, "tool_bytes": self.bytes,
+                "tool_seconds": round(self.seconds, 3)}
+
 
 def _hit(record, text, at):
     start = max(0, min(at - LINE // 2, len(text) - LINE))
@@ -331,24 +391,51 @@ def read(records, arguments):
                        **tools._slice_content_for_response(record["text"], max_tokens, offset)})
 
 
+def _cancel_and_wait(route, done, grace=None):
+    """An interrupted join can mark a running thread stopped on Python 3.11; trust its completion event."""
+    deadline = time.monotonic() + max(GRACE if grace is None else grace, getattr(route, "cleanup_grace", 0.0))
+    while time.monotonic() < deadline:
+        try:
+            route.cancel()
+            if done.wait(max(0.0, deadline - time.monotonic())):
+                return
+        except KeyboardInterrupt:
+            continue
+    getattr(route, "force_stop", lambda: None)()
+    raise Stuck("the route did not finish interrupt cleanup within its budget")
+
+
 def _bounded(route, prompt, tools, exchange, seconds, grace):
     """One step within ``seconds``: (step, outcome, usage). On time out the route is cancelled and the step must end
     within ``grace``, before anything else runs at T; else ``Stuck``."""
-    box = {}
+    box, done = {}, threading.Event()
 
     def run():
         try:
             box["step"] = route.step(prompt, tools, exchange)
+        except Stuck as error:
+            box["stuck"] = error
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
-            box["error"] = getattr(error, "usage", None)
+            box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+        finally:
+            done.set()
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    worker.join(seconds)
-    if worker.is_alive():
-        route.cancel()
-        worker.join(grace)
-        if worker.is_alive():
+    try:
+        worker.join(seconds)
+        timed_out = not done.is_set()
+        if timed_out:
+            route.cancel()
+            worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
+    except KeyboardInterrupt:
+        _cancel_and_wait(route, done)
+        raise
+    if "stuck" in box:
+        raise box["stuck"]
+    if timed_out:
+        if not done.is_set():
+            getattr(route, "force_stop", lambda: None)()
             raise Stuck("a route did not end after its time limit; run the same command again to continue")
         late = box.get("step").usage if isinstance(box.get("step"), Step) else box.get("error")
         return None, "timeout", late if isinstance(late, dict) else {}
@@ -389,23 +476,70 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
         if step.reply is not None:
             outcome, reply = "reply", step.reply
             break
-        if gate.calls >= LIMIT:
-            outcome = "call limit"
+        done, stop = gate.turn(step.name, step.arguments)
+        if stop:
+            outcome = stop
             break
-        if gate.full:  # it was told that the room for tool answers is used up, and called again
-            outcome = "room used up"
-            break
-        called = time.monotonic()
-        text, refused = gate.call(step.name, step.arguments)
-        gate.log.append({"tool": step.name, "bytes": len(text.encode("utf-8")), "refused": refused,
-                         "seconds": round(time.monotonic() - called, 3)})
-        done = {"name": step.name, "arguments": step.arguments, "result": text, "refused": refused}
-        if gate.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
-            done.update(name=OMITTED, arguments={})
-            gate.elided = False
-        if gate.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
-            done["notice"] = NO_CALL if gate.calls >= LIMIT else LAST_CALL
         exchange.append(done)
-    counts.update(seconds=round(time.monotonic() - started, 3), tool_calls=gate.calls, refused=gate.refused,
-                  tool_bytes=gate.bytes, tool_seconds=round(gate.seconds, 3))
+    counts.update(seconds=round(time.monotonic() - started, 3), **gate.counters())
     return outcome, reply, exchange, counts
+
+
+def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, interval=None):
+    """One case on one arm through a session route (R1): the same returns as ``ask``, the gate's log taken from its
+    tool server. The route ends a session over ``seconds`` itself; one that has not ended ``grace`` later is
+    cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
+    before the clock starts: it is in no limit and in no reported time."""
+    getattr(route, "pause", lambda: None)()
+    if interval is not None:
+        interval.append(time.time())
+    box, started, done = {}, time.monotonic(), threading.Event()
+
+    def run():
+        try:
+            box["result"] = route.session(prompt, spec["definitions"], spec, seconds)
+        except Stuck as error:
+            box["stuck"] = error
+        except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
+            box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    grace = GRACE if grace is None else grace
+    try:
+        worker.join(seconds + grace * 3)
+        timed_out = not done.is_set()
+        if timed_out:
+            route.cancel()
+            worker.join(max(grace, getattr(route, "cleanup_grace", 0.0)))
+    except KeyboardInterrupt:
+        _cancel_and_wait(route, done)
+        raise
+    if "stuck" in box:
+        raise box["stuck"]
+    if timed_out and not done.is_set():
+        getattr(route, "force_stop", lambda: None)()
+        raise Stuck("a route did not end after its time limit; run the same command again to continue")
+    result = box.get("result")
+    counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),
+              **dict.fromkeys(SESSION_COUNTS, 0), "tool_calls": 0, "refused": 0, "tool_bytes": 0,
+              "tool_seconds": 0.0}
+    if not isinstance(result, SessionResult) or result.outcome not in OUTCOMES:
+        reported = box.get("error") if isinstance(box.get("error"), dict) else {}
+        counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
+                       if type(value := reported.get(key, 0)) is int and value >= 0})
+        counts.update(requests=1, seconds=round(time.monotonic() - started, 3))
+        outcome = "timeout" if timed_out else "route error" if "error" in box or result is None else "bad reply"
+        return outcome, None, [], counts, [{"failed": outcome, "cause": box.get("cause", "no result")}]
+    counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
+                   if type(value := result.usage.get(key, 0)) is int and value >= 0})
+    counts.update({key: value for key, value in result.gate.items() if key in counts})
+    counts.update(requests=result.requests, request_bytes=result.request_bytes,
+                  seconds=round(time.monotonic() - started, 3))
+    if timed_out:
+        return "timeout", None, result.exchange, counts, [*result.log, {"failed": "timeout", "cause": "outer deadline"}]
+    if result.outcome == "reply" and not isinstance(result.reply, str):
+        return "bad reply", None, result.exchange, counts, result.log
+    return result.outcome, result.reply if result.outcome == "reply" else None, result.exchange, counts, result.log

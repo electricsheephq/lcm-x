@@ -1094,14 +1094,15 @@ def test_a_stopped_run_continues_where_it_stopped(ran, tmp_path, monkeypatch):
     record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     total = sum(1 for row in ran.record["cases"] for v in row["arms"].values() if "outcome" in v)
     settled = sum(1 for line in kept[0]["arms"].values() if "exchange" in line)
-    assert settled == 6 and calls.count(2) == total - settled and record["complete"]
+    control = len(record["control"])  # R9.1: the control case once for each arm, after every case is settled
+    assert settled == 6 and control == 6 and calls.count(2) == total - settled + control and record["complete"]
     assert marks_of(record) == marks_of(ran.record) and case_files(out)[0] == kept[0]
     before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in out.rglob("*") if path.is_file()}
     tools = json.loads((out / chain.PRIVATE / "tools.json").read_text())
     assert set(tools) == set(prompt.ARMS) and all(tools.values())
     again = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     after = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in out.rglob("*") if path.is_file()}
-    assert again == record and after == before and calls.count(2) == total - settled
+    assert again == record and after == before and calls.count(2) == total - settled + control
 
 
 def test_the_run_folder_appears_with_its_state_and_lost_records_are_built_again(ran, tmp_path, monkeypatch):

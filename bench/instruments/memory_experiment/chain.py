@@ -9,6 +9,7 @@ makes the interrupted moment's export and unfinished case run again, even if tha
 binds everything that can change an answer; any difference stops it."""
 
 import io
+import fcntl
 import json
 import os
 import random
@@ -32,6 +33,14 @@ PUBLIC, PRIVATE, STATE, CASES, JUDGED = "run.json", "private", "state.json", "ca
 SEED = 20261218  # the order of the arms within a case
 COUNT = ("requests", "request_bytes", *reader.USAGE, "tool_calls", "refused", "tool_bytes", "prompt_tokens")
 TIMES = ("seconds", "tool_seconds")
+# A session route's counts beside them (R8, R10.2), a reply that names one of its arm's tools (R10.3), and the
+# judge's counts for the arm's reply (R7); public, optional.
+SESSION = (*reader.SESSION_COUNTS, "tool_named", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
+           "judge_usage_unknown", "judge_usage_malformed")
+KINDS_OF_SESSION = ("reader", "control", "judge")
+JUDGE_TIMES = ("judge_seconds",)
+CONTROL_DATES = ("the date of T", "the day of the run", "both", "another date", "no date")
+CONTROL, SESSIONS = "control.json", "sessions.json"
 NO_MARK = "the judge gave no valid mark"
 # The words that name each bound of the state when a continued run finds another value.
 BOUND = {"built": "stage 1 build", "cases_sha256": "case file", "reader": "reader route",
@@ -50,7 +59,13 @@ RUN = {
                                     "by?": ("code", "judge"),
                                     "reason?": prompt.ARM_REASONS + (prompt.BROKEN, NO_MARK),
                                     "outcome?": reader.OUTCOMES + ("judge error",), **{f"{k}?": int for k in COUNT},
-                                    **{f"{k}?": read.number for k in TIMES}} for arm in prompt.ARMS}}],
+                                    **{f"{k}?": int for k in SESSION},
+                                    **{f"{k}?": read.number for k in TIMES + JUDGE_TIMES}} for arm in prompt.ARMS}}],
+    # R9.1: the control case, once for each arm that ran; R8: sessions started beside those counted; R5.
+    "control?": [{"arm": tuple(prompt.ARMS), "outcome": reader.OUTCOMES, "date?": CONTROL_DATES,
+                  **{f"{k}?": int for k in (*COUNT, *reader.SESSION_COUNTS)}, **{f"{k}?": read.number for k in TIMES}}],
+    "sessions_started?": {kind: int for kind in KINDS_OF_SESSION},
+    "sessions_counted?": {kind: int for kind in KINDS_OF_SESSION}, "subscription_login?": bool,
 }
 
 
@@ -65,14 +80,19 @@ def counter():
 
 
 @contextmanager
-def fixed_counter():
-    """Pin every product counting path, including imported aliases, for the whole run."""
+def fixed_counter(want=None):
+    """Pin every product counting path, including imported aliases, for the whole run. ``want``: the run's counter
+    in another process of it (the gate's tool server), which must find the same or stop."""
     from functools import lru_cache, partial
     from unittest.mock import patch
 
     from hermes_lcm import tokens
 
     kind = counter()
+    if want is not None and kind != want:
+        if want == "exact":
+            raise RehearsalError("the run's exact token counter is not available in this process")
+        kind = want
     encoder = tokens._encoder if kind == "exact" else None
     fixed = partial(tokens.count_tokens_with_encoder, encoder=encoder)
     @lru_cache(maxsize=2048)
@@ -195,7 +215,47 @@ def check_moment(built, turn, expected, private):
         raise RehearsalError("a moment changed during the run")
 
 
-def settle(moment, turn, tools, store, records, i, case, *, window, answers, reserve, cap, step_seconds, route):
+def count_session(private, kind):
+    """R8: every session a real route starts is counted by its kind before it starts, so that a case interrupted and
+    done again is paid twice ("sessions started" beside "sessions counted")."""
+    held = load(private / SESSIONS, {})
+    held = {k: held.get(k, 0) if isinstance(held, dict) and type(held.get(k)) is int else 0 for k in KINDS_OF_SESSION}
+    held[kind] += 1
+    write(private / SESSIONS, held)
+
+
+def names_a_tool(reply, tools):
+    """R10.3: the reply holds one of its arm's tool names, as a word (with the server's prefix or without)."""
+    import re
+
+    if not isinstance(reply, str) or not tools:
+        return 0
+    names = "|".join(re.escape(tool["name"]) for tool in tools)
+    return int(re.search(rf"(?<![A-Za-z0-9_])(?:mcp__\w+?__)?(?:{names})(?![A-Za-z0-9_])", reply,
+                         re.IGNORECASE) is not None)
+
+
+def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, step_seconds, session, private,
+            kind="reader", interval=None):
+    """One arm's run on one prompt, the same for a case and for the control: the scripted loop with the gate in
+    this process, or one session with the gate in its tool server. Returns outcome, reply, exchange, counts, log."""
+    if isinstance(route, reader.SessionRoute):
+        spec = {**session, "folder": str(moment.db.parent), "arm": arm, "cap": cap, "budget": answers,
+                "definitions": tools}
+        if not prompt.ARMS[arm].search:
+            spec.update(export=None, export_sha256=None)
+        count_session(private, kind)
+        return reader.ask_session(route, shown, spec, seconds=step_seconds, interval=interval)
+    if interval is not None:
+        import time
+        interval.append(time.time())
+    gate = reader.Gate(arm, moment, store, records, cap=cap, budget=answers)
+    outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds)
+    return outcome, reply, exchange, counts, gate.log
+
+
+def settle(moment, turn, tools, store, records, i, case, *, window, answers, reserve, cap, step_seconds, route,
+           session=None, private=None):
     """Every arm of one case: its prompt, its run and its code mark. Returns the case's private result."""
     result = {"row": {"moment": turn}, "arms": {}}
     try:
@@ -211,7 +271,6 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
     order = list(prompt.ARMS)
     random.Random(f"{SEED}/{i}").shuffle(order)
     for arm in order:
-        gate = reader.Gate(arm, moment, store, records, cap=cap, budget=answers)
         line = {"id": marks.blind_id("j"), "reply": None}
         try:
             with clock.at(moment.t_time):
@@ -221,11 +280,14 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
         except Exception:  # noqa: BLE001
             line["entry"] = {"reason": prompt.BROKEN}
         else:
-            outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds)
+            outcome, reply, exchange, counts, log = run_arm(
+                route, shown, moment, arm, tools[arm], store, records, cap=cap, answers=answers,
+                step_seconds=step_seconds, session=session, private=private)
             counts["prompt_tokens"] = shown.tokens()
+            counts["tool_named"] = names_a_tool(reply, tools[arm])
             line.update(reply=reply, prompt={"system": shown.system, "user": shown.user,
                                              "tools": [t["name"] for t in shown.tools]},
-                        exchange=exchange, log=gate.log, entry={"outcome": outcome, **counts})
+                        exchange=exchange, log=log, entry={"outcome": outcome, **counts})
             code = marks.by_code(case, outcome, reply)
             if code is not None:
                 line["entry"].update(mark=code, by="code")
@@ -233,11 +295,132 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
     return result
 
 
+MONTHS = {name: i for i, names in enumerate((
+    ("january", "jan"), ("february", "feb"), ("march", "mar"), ("april", "apr"), ("may",), ("june", "jun"),
+    ("july", "jul"), ("august", "aug"), ("september", "sep", "sept"), ("october", "oct"), ("november", "nov"),
+    ("december", "dec")), start=1) for name in names}
+
+
+def day_of_time(t_time, local=False):
+    """(year, month, day) of ``t_time``, in UTC or in the machine's zone."""
+    from datetime import datetime, timezone
+
+    day = datetime.fromtimestamp(t_time) if local else datetime.fromtimestamp(t_time, timezone.utc)
+    return day.year, day.month, day.day
+
+
+def dates_in(text):
+    """The dates a reply writes, in the usual forms: ISO (2027-01-15, 2027/01/15), numeric (01/15/2027 or
+    15/01/2027, both readings kept), and with a month's name, short or long, before or after the day, the day with or
+    without an ordinal ("15th", "the 15th of"), the year given or not. Each is (year or None, month, day)."""
+    import re
+
+    text = (text or "").casefold()
+    found = []
+    for year, month, day in re.findall(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b", text):
+        found.append((int(year), int(month), int(day)))
+    for first, second, year in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text):
+        found += [(int(year), int(first), int(second)), (int(year), int(second), int(first))]
+    month = r"(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\b\.?"
+    day = r"(\d{1,2})(?:st|nd|rd|th)?"
+    year = r"(?:,?\s+(\d{4}))?"
+    for name, number, given in re.findall(rf"\b{month}\s+(?:the\s+)?{day}\b{year}", text):
+        found.append((int(given) if given else None, MONTHS[name], int(number)))
+    for number, name, given in re.findall(rf"\b{day}\s+(?:of\s+)?{month}{year}", text):
+        found.append((int(given) if given else None, MONTHS[name], int(number)))
+    return [date for date in found if 1 <= date[1] <= 12 and 1 <= date[2] <= 31]
+
+
+def same_day(date, day):
+    """A written date names ``day`` (year, month, day) when month and day agree and its year, if given, too."""
+    return date[1:] == day[1:] and date[0] in (None, day[0])
+
+
+def control_date(reply, t_time, run_times):
+    """Which date the control's reply gave (R9.1): the date of T, the day of the run, both, another or none."""
+    import re
+
+    found = dates_in(reply)
+    t_day = day_of_time(t_time)
+    run_days = {day_of_time(when, local) for when in run_times for local in (False, True)}
+    hit_t = any(same_day(date, t_day) for date in found)
+    hit_run = any(same_day(date, day) for date in found for day in run_days)
+    if hit_t or hit_run:
+        return "both" if hit_t and hit_run else "the date of T" if hit_t else "the day of the run"
+    return "another date" if found or re.search(r"\b(19|20)\d\d\b", (reply or "")) else "no date"
+
+
+def judge_counts(last):
+    """A real judge's usage and time for one reply, as the public record counts them (R7)."""
+    usage = last.get("usage") or {}
+    found = {f"judge_{key}": usage[key] for key in ("input_tokens", "cached_tokens", "output_tokens", "usage_unknown",
+                                                "usage_malformed")
+             if type(usage.get(key)) is int}
+    if type(last.get("seconds")) in (int, float):
+        found["judge_seconds"] = last["seconds"]
+    return found
+
+
+def run_control(built, hashes, private, results, route, *, cap, answers, step_seconds, session):
+    """R9.1, R10.7: the control case, once for every arm of the run, on the run's first moment: its system text, the
+    arm's note and tools and only the question of today's date. Not paired and not marked; each arm written as it
+    ends."""
+    import time
+    from hermes_lcm.mcp_reader import StoreReader
+
+    controls = load(private / CONTROL, {})
+    todo = [arm for arm in prompt.ARMS if arm not in controls]
+    if not todo:
+        return controls
+    turn = min(hashes)
+    check_moment(built, turn, hashes[turn], private)
+    with ExitStack() as stack:
+        moment = prompt.Moment.from_folder(folder(built, turn))
+        with clock.at(moment.t_time):
+            stack.enter_context(moment)
+        store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
+        records = moment_records(moment, private, turn, expected=hashes[turn])
+        export = private / f"export-{turn}.jsonl"
+        base = {**(session or {}), "export": str(export), "export_sha256": sha256(export.read_bytes()).hexdigest()}
+        for arm in todo:
+            tools = reader.Gate(arm, moment).definitions
+            shown = prompt.control(moment.t_time, arm, tools)
+            asked_at = []
+            outcome, reply, exchange, counts, log = run_arm(
+                route, shown, moment, arm, tools, store, records, cap=cap, answers=answers, step_seconds=step_seconds,
+                session=base, private=private, kind="control", interval=asked_at)
+            counts["prompt_tokens"] = shown.tokens()
+            controls[arm] = {"reply": reply, "exchange": exchange, "log": log, "t_time": moment.t_time,
+                             "asked_at": [*asked_at, time.time()], "entry": {"arm": arm, "outcome": outcome, **counts}}
+            if outcome == "reply":
+                controls[arm]["entry"]["date"] = control_date(reply, moment.t_time, controls[arm]["asked_at"])
+            write(private / CONTROL, controls)
+    check_moment(built, turn, hashes[turn], private)
+    return controls
+
+
 def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers=prompt.ANSWERS,
           reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS):
     """Run every case of every built moment on every arm, mark the replies and write the records."""
     reader.check_seconds(step_seconds)
-    with fixed_counter() as kind:
+    out = Path(out).resolve()
+    refuse_output(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out.with_name(f".{out.name}.lock"), "a", encoding="utf-8") as lock, fixed_counter() as kind:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RehearsalError("another invocation owns this run") from None
+        for marker in (out / PRIVATE).rglob("*.process.json"):
+            pid = (load(marker) or {}).get("pid")
+            if type(pid) is not int or pid <= 0:
+                raise RehearsalError("a previous process launch is uncertain; verify cleanup before retrying")
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                marker.unlink()
+                continue
+            raise RehearsalError("a previous process group is not proved stopped; verify cleanup before retrying")
         try:
             return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
                           cap=cap, step_seconds=step_seconds, kind=kind)
@@ -279,6 +462,11 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     results = {i: r for i, r in results.items() if isinstance(r, dict) and i != inflight.get("case")
                and ("moment" not in r.get("row", {}) or r.get("sha256") == hashes.get(cases[i]["turn"]))}
     tools_seen = load(private / "tools.json", {})
+    session = None
+    if isinstance(route, reader.SessionRoute):  # what the gate's tool server needs besides the moment and the arm
+        (private / "route").mkdir(mode=0o700, exist_ok=True)
+        session = {"root": str(Path(__file__).resolve().parents[3]), "counter": kind, "private": str(private / "route"),
+                   "home": os.environ.get("HERMES_HOME") or os.environ.get("HOME") or ""}
     for turn in dict.fromkeys(case["turn"] for case in cases):  # a missing tools.json is built again
         members = [i for i, entry in enumerate(stage1["cases"]) if entry["turn"] == turn and i not in results]
         for i in [i for i in members if "reason" in stage1["cases"][i]]:
@@ -300,6 +488,9 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 stack.enter_context(moment)
             store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
             records = moment_records(moment, private, turn, reuse=turn != interrupted, expected=hashes[turn])
+            export = private / f"export-{turn}.jsonl"
+            served = session and {**session, "export": str(export),
+                                  "export_sha256": sha256(export.read_bytes()).hexdigest()}
             tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
             tools_seen.update(tools)
             if load(private / "tools.json") != tools_seen:  # written whole before it is used
@@ -310,7 +501,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 try:
                     results[i] = settle(moment, turn, tools, store, records, i, cases[i], window=window,
                                         answers=answers, reserve=reserve, cap=cap, step_seconds=step_seconds,
-                                        route=route)
+                                        route=route, session=served, private=private)
                 except reader.Stuck as stuck:  # recorded; the case has no file, so continuing does it again
                     write(private / "stopped.json", {"case": i, "cause": "a route did not end after its time limit"})
                     raise RehearsalError(str(stuck)) from None
@@ -320,6 +511,14 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 write(private / "inflight.json", {"moment": None})
         check_moment(built, turn, hashes[turn], private)
         write(private / "inflight.json", {"moment": None})
+    controls = {}
+    if len(results) == len(cases) and hashes:
+        try:
+            controls = run_control(built, hashes, private, results, route, cap=cap, answers=answers,
+                                   step_seconds=step_seconds, session=session)
+        except reader.Stuck as stuck:
+            write(private / "stopped.json", {"control": True, "cause": "a route did not end after its time limit"})
+            raise RehearsalError(str(stuck)) from None
     judged = load(private / JUDGED, {})
     ids = {(i, arm): line["id"] for i, r in results.items() for arm, line in r["arms"].items()}
     pending = {(i, arm): line["reply"] or "" for i, r in results.items() for arm, line in r["arms"].items()
@@ -336,18 +535,26 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
                 **{item["id"]: back[item["id"]] for item in items}}
     if load(private / "judge-key.json") != key_back:
         write(private / "judge-key.json", key_back)
+    if getattr(judge, "session_judge", False):
+        judge.private = private  # its raw streams, private (R4)
     for item in items:
-        cause = None
+        cause, judge.last = None, None
+        if getattr(judge, "session_judge", False):
+            count_session(private, "judge")
         try:
             given = judge.mark(dict(item))
+        except reader.Stuck as error:
+            raise RehearsalError(f"judge cleanup incomplete: {error}") from None
         except Exception as error:  # noqa: BLE001 - private cause; public record carries only the failed outcome
             given = None
             cause = f"{type(error).__name__}: {error}"
+            if judge.last is None and getattr(error, "usage", None):
+                judge.last = {"usage": error.usage}
         judged[item["id"]] = {"case": back[item["id"]], "item": item,
                               "mark": given if given in item["marks"] else None,
-                              **({"cause": cause} if cause else {})}
-    if items:  # the judge's marks, private
-        write(private / JUDGED, judged)
+                              **({"cause": cause} if cause else {}),
+                              **({"usage": judge_counts(judge.last)} if judge.last else {})}
+        write(private / JUDGED, judged)  # whole after each call: an interrupted judging pays only what is left
     table = []
     for i, case in enumerate(cases):
         result = results.get(i, {"row": {}, "arms": {}})
@@ -355,6 +562,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         for arm, line in result["arms"].items():
             entry = dict(line["entry"])
             if line["id"] in judged:
+                entry.update(judged[line["id"]].get("usage", {}))
                 mark = judged[line["id"]]["mark"]
                 entry.update({"mark": marks.FAILED, "by": "judge", "outcome": "judge error"}
                              if "cause" in judged[line["id"]] else
@@ -391,12 +599,29 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     record = {"reader": route.name, "judge": judge.name, "counter": kind, "window": window, "answers": answers,
               "reserve": reserve, "cap": cap, "step_seconds": step_seconds, "seed": SEED, "cases_sha256": cases_sha,
               "complete": complete, "drawn_for_person": drawn, "cases": table}
+    if controls:
+        record["control"] = [controls[arm]["entry"] for arm in prompt.ARMS if arm in controls]
+    if session is not None or getattr(judge, "session_judge", False):
+        started = load(private / SESSIONS, {})
+        record.update(
+            sessions_started={k: started.get(k, 0) if isinstance(started, dict) else 0 for k in KINDS_OF_SESSION},
+            sessions_counted={
+                "reader": sum(entry.get("sessions", 0) for row in table for entry in row["arms"].values()),
+                "control": sum(entry.get("sessions", 0) for entry in record.get("control", [])),
+                "judge": sum(1 for entry in judged.values() if entry.get("usage"))},
+            subscription_login=any(getattr(getattr(r, "account", None), "kind", None) == "claude.ai"
+                                   for r in (route, judge)))
     read.validate(record, RUN, PUBLIC)
     text = json.dumps(record, sort_keys=True, indent=1) + "\n"
     if not (out / PUBLIC).exists() or (out / PUBLIC).read_text(encoding="utf-8") != text:
         with whole(out / PUBLIC) as stream:
             stream.write(text)
         (out / PUBLIC).chmod(0o644)  # the public record
+    from .reading import render
+    report, path = render(record), out / "reading.txt"  # reporting access survives a checkout rollback
+    if not path.exists() or path.read_text(encoding="utf-8") != report:
+        with whole(path) as stream:
+            stream.write(report)
     return record
 
 

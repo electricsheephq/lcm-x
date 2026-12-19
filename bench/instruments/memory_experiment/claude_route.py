@@ -1,0 +1,957 @@
+"""The real route (R1 to R10): one ``claude -p`` session for each case and arm, the model given only the arm's tools
+through the gate's tool server, and a tool-less ``claude -p`` call as the judge.
+
+Each child gets an environment built from nothing (R4): PATH, the home folder (an argument, or the password
+database), the locale, its own temp folder, the user, and the privacy switches; no variable of the surrounding process
+whose name starts with ANTHROPIC_ or CLAUDE_. Its working folder is a new folder with a random name under the temp
+folder (R9.2). The session's first message is required and must list the gate's tools and server and nothing else
+(R3, R10.4); every abnormal end is a failure with its cause, never a reply (R10.5); the result event decides, never
+the exit code (R9.6). A call outside the arm's list fails the session (R11.1), and every listed call in the stream
+must have its one entry in the gate's log (R11.2). Nothing is replaced in any text (R10): the
+login check is read only for the kind of login, the organisation's id and the plan; no address is read."""
+
+import json
+import os
+import pwd
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from hashlib import sha256
+from pathlib import Path
+
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
+
+from .marks import Judge
+from .reader import LIMIT, OMITTED, SessionResult, SessionRoute, Stuck
+from .prompt import whole
+
+MODEL = "claude-opus-5-5"
+SERVER = "store"  # one server name for every arm (R2)
+PREFIX = f"mcp__{SERVER}__"
+SWITCHES = {"DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}
+LOCALE = "en_US.UTF-8"
+STOP_GRACE = (10.0, 5.0)  # after an interrupt, after a termination; then the child's group is killed
+KILL_GRACE = 5.0
+PERSISTED = "<persisted-output>"  # the command line's preview in place of a long tool answer (R9.5)
+GATE_STOPS = ("call limit", "room used up")  # the gate's own ends: in the pair, shown apart
+BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
+             "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
+OUTSIDE = "a call outside the list"
+CALL_ID = re.compile(r"[A-Za-z0-9_]{1,64}")  # a plain id of a call: letters, digits, underscore
+KNOWN_EVENTS = ("system", "assistant", "user", "result", "stream_event", "rate_limit_event")
+BUILTIN_AGENTS = {"claude", "Explore", "general-purpose", "Plan", "statusline-setup"}  # 2.1.348; no tool reaches them
+LOGIN_KEYS = ("loggedIn", "authMethod", "orgId", "subscriptionType")  # all that is read of the login check (R10.1)
+JUDGE_SYSTEM = ("You mark one reply to a question against the expected answer and, where given, the stale answer it "
+                "replaced. Give exactly one of the marks offered, as the schema asks.")
+
+
+class RouteError(RuntimeError):
+    """A failed session or judge call; ``usage`` holds what the provider reported."""
+
+    def __init__(self, cause, usage=None):
+        super().__init__(cause)
+        self.usage = usage or {}
+
+
+def password_home():
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+DARWIN_USER_TEMP_DIR = 65537  # _CS_DARWIN_USER_TEMP_DIR of macOS <unistd.h>; Python 3.11 lacks the name, not the call
+
+
+def system_temp():
+    """The account's own temp folder on macOS (the per-user folder ``confstr`` names), never one a surrounding variable
+    names (which may name the person or the project) and never the shared ``/tmp``. Where there is none (Linux), the
+    route refuses: a folder under the run's own folder would put the run's path in every session's added text (R9.2);
+    ``--claude-temp`` names a folder instead."""
+    found = None
+    if sys.platform == "darwin":
+        for name in ("CS_DARWIN_USER_TEMP_DIR", DARWIN_USER_TEMP_DIR):
+            try:
+                found = os.confstr(name)
+            except (ValueError, OSError, TypeError):
+                continue
+            if found:
+                break
+    if not (found and os.path.isdir(found) and os.path.realpath(found) not in SHARED_TEMP):
+        raise RehearsalError("no per-user temp folder for claude-p's working folders; name one with --claude-temp")
+    return found
+
+
+SHARED_TEMP = ("/tmp", "/private/tmp")
+
+
+def checked_temp(path, *, named):
+    """The folder the working folders are made in, the default or one named with ``--claude-temp``: it exists, is a
+    folder owned by this user, is not writable by group or others, and is not the shared temp folder. A failed check
+    is refused, naming the condition and never the path. Returns the folder's real path."""
+    which = "the folder named with --claude-temp" if named else "the account's own temp folder"
+    try:
+        info = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        raise RehearsalError(f"{which} does not exist") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise RehearsalError(f"{which} is not a folder")
+    if os.path.realpath(path) in SHARED_TEMP:
+        raise RehearsalError(f"{which} is the shared temp folder")
+    if info.st_uid != os.getuid():
+        raise RehearsalError(f"{which} is not owned by this user")
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise RehearsalError(f"{which} is writable by group or others")
+    return Path(os.path.realpath(path))
+
+
+def child_env(claude, tmp, home):
+    """R4: built from nothing; the only CLAUDE_ names are the fixed switches, none comes from the parent."""
+    user = pwd.getpwuid(os.getuid()).pw_name
+    env = {"PATH": f"{os.path.dirname(os.path.abspath(claude))}:/usr/bin:/bin", "HOME": str(home),
+           "LANG": LOCALE, "LC_ALL": LOCALE, "TMPDIR": str(tmp), "USER": user, "LOGNAME": user, **SWITCHES}
+    if any(key.startswith(("ANTHROPIC_", "CLAUDE_")) and key not in SWITCHES for key in env):
+        raise RehearsalError("the child's environment holds a variable it must not")
+    return env
+
+
+def private_write(path, text):
+    """A new private file, mode 600 whatever the umask; a path that exists already is refused (R11.6)."""
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.fchmod(descriptor, 0o600)
+    with open(descriptor, "wb" if isinstance(text, bytes) else "w",
+              **({} if isinstance(text, bytes) else {"encoding": "utf-8"})) as stream:
+        stream.write(text)
+
+
+def _remove_empty(path):
+    """A folder of the route, removed only when it is empty (never a tree)."""
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _remove_file(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+class Account:
+    """R5, R10.1: the login the route runs under, checked before a run. Only the kind of login, the organisation's id
+    and the plan are read; the run is bound to a hash of the last two, kept in the private state."""
+
+    def __init__(self, claude, kind, version, identity, home, temp):
+        self.claude, self.kind, self.version, self.identity = claude, kind, version, identity
+        self.home, self.temp = str(Path(home).resolve()), str(Path(temp).resolve())
+        self.ended_at = None  # when the last session of any route under this login ended (the spacing's clock)
+
+    def __repr__(self):
+        return f"Account(kind={self.kind!r})"
+
+    @classmethod
+    def check(cls, claude, *, home=None, temp=None):
+        home = Path(home or password_home()).resolve()
+        temp = checked_temp(temp if temp is not None else system_temp(), named=temp is not None)
+        if not claude or not os.path.isfile(claude) or not os.access(claude, os.X_OK):
+            raise RehearsalError("the command line `claude` was not found")
+        claude = os.path.abspath(claude)
+        tmp = tempfile.mkdtemp(dir=temp)
+        try:
+            env = child_env(claude, tmp, home)
+            status = subprocess.run([claude, "auth", "status", "--json"], env=env, cwd=tmp, capture_output=True,
+                                    text=True, timeout=60)
+            version = subprocess.run([claude, "--version"], env=env, cwd=tmp, capture_output=True, text=True,
+                                     timeout=60).stdout.strip()
+            found = login_fields(status.stdout)
+            status = None  # the raw output is dropped at once, the four keys kept
+        except (OSError, subprocess.SubprocessError):
+            raise RehearsalError("the command line's login check failed") from None
+        finally:
+            _remove_empty(tmp)
+        if not isinstance(found, dict) or found.get("loggedIn") is not True or found.get("authMethod") != "claude.ai":
+            raise RehearsalError("the command line is not signed in with a subscription login")
+        org, plan = found.get("orgId"), found.get("subscriptionType")
+        if not (isinstance(org, str) and org and isinstance(plan, str) and plan):
+            raise RehearsalError("the login check names no organisation or no plan")
+        identity = sha256(f"memory-experiment login\0{org}\0{plan}".encode()).hexdigest()
+        return cls(claude, "claude.ai", version, identity, home, temp)
+
+
+def login_fields(text):
+    """The login check's four keys; every other field is dropped as it is parsed (R10.1)."""
+    try:
+        found = json.loads(text, object_pairs_hook=lambda pairs: {k: v for k, v in pairs if k in LOGIN_KEYS})
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def session_folder(cwd, home):
+    """The command line's own session folder for a working folder (names are counted there, no file is opened)."""
+    return Path(home) / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(cwd))
+
+
+def count_files(folder):
+    folder = Path(folder)
+    if not folder.is_dir():
+        return 0
+    return sum(len(files) for _, _, files in os.walk(folder))
+
+
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(block.get("text", "") for block in content if isinstance(block, dict))
+    return ""
+
+
+def read_event(line):
+    """One line of the stream as an event, or None when it is not a JSON object."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def cleanup_budget():
+    return sum(STOP_GRACE) + KILL_GRACE + 1.0
+
+
+class Child:
+    """One ``claude -p`` process. It is started and recorded before anything is written to it; its input is written
+    by a thread, so that a child that does not read is still stopped at its limit. Its stream is read as bytes as it
+    comes: a line that is not UTF-8 or not JSON is counted, and a crash of the reading thread is recorded (R10.5). It
+    is stopped by interrupt, termination and kill (R6.4)."""
+
+    def __init__(self, command, env, cwd):
+        self.cwd = cwd  # the working folder made for this session (R11.4)
+        self.events, self.errors, self.stopping = [], [], threading.Event()
+        self.stopped = threading.Event()
+        self.stop_lock = threading.Lock()
+        self.stop_started = None
+        self.raw, self.stopper = [], None
+        self.artifact_error = False
+        self.bad_lines = self.bad_bytes = 0
+        self.failed = None  # the route's own handler failed on an event (its type name)
+        self.timed_out = self.cancelled = False  # step 1: decided at the limit, whatever arrives after it
+        self.crashed = None  # the thread that reads the stream failed (its type name)
+        self.threads = []  # cleanup is valid before the stream readers have started
+        self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, start_new_session=True)
+
+    def start(self, stdin_text, on_event):
+        def write():
+            try:
+                self.proc.stdin.write(stdin_text.encode("utf-8"))
+                self.proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+        def read():
+            try:
+                for raw in self.proc.stdout:
+                    self.raw.append(raw)
+                    if not raw.strip():
+                        continue
+                    try:
+                        line = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        self.bad_bytes += 1
+                        continue
+                    event = read_event(line)
+                    if event is None:
+                        self.bad_lines += 1
+                        continue
+                    self.events.append(event)
+                    try:
+                        on_event(event, self)
+                    except Exception as error:  # noqa: BLE001 - a broken handler stops the session
+                        self.failed = self.failed or type(error).__name__
+                        self.stop()
+            except BaseException as error:  # noqa: BLE001 - the session is a failure, never a reply
+                self.crashed = type(error).__name__
+                self.stop()
+
+        def drain():
+            size = 0
+            for line in self.proc.stderr:
+                if size < 64_000:
+                    self.errors.append(line.decode("utf-8", "replace"))
+                    size += len(line)
+
+        self.threads = [threading.Thread(target=f, daemon=True) for f in (read, drain, write)]
+        for thread in self.threads:
+            thread.start()
+
+    def stop(self):
+        """Interrupt, then terminate, then kill the group; nothing of a stopped session is counted as a reply."""
+        with self.stop_lock:
+            if self.stopper is not None and self.stopper.ident is not None:
+                return
+            if self.stop_started is None:
+                self.stop_started = time.monotonic()
+            self.stopping.set()
+            self.stopper = threading.Thread(target=self._stop, daemon=True)
+            self.stopper.start()
+
+    def _stop(self):
+        try:
+            self._stop_group()
+        finally:
+            self.stopped.set()
+
+    def _stop_group(self):
+        for sig, wait in ((signal.SIGINT, STOP_GRACE[0]), (signal.SIGTERM, STOP_GRACE[1]), (signal.SIGKILL, KILL_GRACE)):
+            try:
+                self.proc.poll()  # reap the leader before testing the group's lifetime
+                os.killpg(self.proc.pid, 0)
+                if sig == signal.SIGINT and self.proc.returncode is None:
+                    self.proc.send_signal(sig)
+                else:
+                    os.killpg(self.proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                return
+            if sig == signal.SIGKILL:
+                return
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                self.proc.poll()
+                try:
+                    os.killpg(self.proc.pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    return
+                time.sleep(0.02)
+
+    def kill(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.proc.wait(KILL_GRACE)
+
+    def wait(self, deadline):
+        """Wait until ``deadline`` (monotonic); True when the child ended by itself in time."""
+        try:
+            self.proc.wait(max(0.0, deadline - time.monotonic()))
+            self.timed_out = self.timed_out or (time.monotonic() > deadline and
+                                               (self.stop_started is None or self.stop_started > deadline))
+            ended = not self.stopping.is_set() and not self.timed_out
+            if self.timed_out:
+                self.stop()
+        except subprocess.TimeoutExpired:
+            self.timed_out = self.timed_out or self.stop_started is None or self.stop_started > deadline
+            self.stop()
+            ended = False
+        cleanup = time.monotonic() + cleanup_budget()
+        try:
+            self.proc.wait(max(0.0, cleanup - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.kill()
+            raise Stuck("the child did not exit within the cleanup budget") from None
+        for thread in self.threads[:2]:
+            thread.join(min(10, max(0.0, cleanup - time.monotonic())))
+        if any(thread.is_alive() for thread in self.threads[:2]):
+            self.crashed = self.crashed or "IncompleteDrain"
+            self.stop()
+        if self.stopper is not None and not self.stopped.wait(max(0.0, cleanup - time.monotonic())):
+            self.kill()
+            raise Stuck("the process group did not finish cleanup")
+        return ended
+
+
+def mapped_usage(result, first):
+    """R8: the provider's usage as the harness counts it. Input that was not read from the cache, cache reads apart,
+    output; the first request's whole input beside the harness's count of the prompt. A result without usage, or with
+    none on an error, is "usage unknown"."""
+    usage = (result or {}).get("usage")
+    malformed = (usage is not None and not isinstance(usage, dict)) or \
+        (first is not None and not isinstance(first, dict))
+    usage = usage if isinstance(usage, dict) else {}
+    numbers = {key: usage.get(key) if type(usage.get(key)) is int else 0 for key in (
+        "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")}
+    found = {"input_tokens": numbers["input_tokens"] + numbers["cache_creation_input_tokens"],
+             "cached_tokens": numbers["cache_read_input_tokens"], "output_tokens": numbers["output_tokens"],
+             "retries": 0, "sessions": 1}
+    first = first if isinstance(first, dict) else {}
+    found["provider_prompt_tokens"] = sum(first.get(key) if type(first.get(key)) is int else 0 for key in (
+        "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    found["usage_unknown"] = int(not usage or not any(numbers.values()))
+    found["usage_malformed"] = int(malformed)
+    return found
+
+
+def _names(value):
+    """Agents or plugins in either shape the command line may send: names, or objects that carry a name."""
+    if not isinstance(value, list):
+        return None
+    found = []
+    for item in value:
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("name"), str):
+            found.append(item["name"])
+        else:
+            return None
+    return found
+
+
+def _builtin_plugin(item):
+    if isinstance(item, str):
+        return item.endswith("@builtin")
+    return isinstance(item, dict) and item.get("path", "builtin") == "builtin" and \
+        str(item.get("source", "")).endswith("@builtin") and set(item) <= {"name", "path", "source"}
+
+
+def _empty_memory(value):
+    """The memory folder the command line names holds no file (that folder only, never its parent)."""
+    return isinstance(value, dict) and set(value) <= {"auto"} and all(
+        isinstance(path, str) and not count_files(Path(path)) for path in value.values())
+
+
+def _text(value):
+    return isinstance(value, str)
+
+
+def _flag(value):
+    return isinstance(value, bool)
+
+
+# R10.4: every field of the first message the route knows, with what it must hold. A field not listed refuses the
+# session; the first seven must be there. ``tools`` and ``mcp_servers`` are checked against the session's own.
+INIT_FIELDS = {
+    "type": lambda v: v == "system", "subtype": lambda v: v == "init", "tools": None, "mcp_servers": None,
+    "model": lambda v: v == MODEL, "permissionMode": lambda v: v == "dontAsk", "apiKeySource": lambda v: v == "none",
+    "skills": lambda v: v == [], "slash_commands": lambda v: v == [], "additional_directories": lambda v: v == [],
+    "agents": lambda v: _names(v) is not None and set(_names(v)) <= BUILTIN_AGENTS,
+    "plugins": lambda v: isinstance(v, list) and all(_builtin_plugin(item) for item in v),
+    "memory_paths": _empty_memory, "output_style": lambda v: v == "default",
+    "analytics_disabled": lambda v: v is True, "product_feedback_disabled": lambda v: v is True,
+    "sandbox_enabled": _flag, "served_by_anthropic": _flag, "per_turn_effort_active": _flag,
+    "ultrathink_available": _flag, "ultrathink_typed_raises": _flag,
+    "capabilities": lambda v: isinstance(v, list) and all(isinstance(item, str) for item in v),
+    "claude_code_version": _text, "cwd": _text, "original_cwd": _text, "session_id": _text, "uuid": _text,
+    "written_at": _text, "messaging_socket_path": _text, "fast_mode_state": _text,
+    "fast_mode_disabled_reason": _text, "view_mode": _text,
+}
+REQUIRED = ("type", "subtype", "tools", "mcp_servers", "model", "permissionMode", "apiKeySource", "cwd")
+
+
+def _field(name):
+    return name if re.fullmatch(r"[A-Za-z0-9_]{1,64}", str(name)) else "a field with an unusual name"
+
+
+def proof(init, *, tools, servers, cwd=None):
+    """R3, R10.4: the first message holds only fields the route knows, each as it must be: exactly ``tools`` and
+    ``servers`` (name, status), and nothing a session could use besides (no skill, command, extra folder or output
+    style; built-in plugins and agents only, no tool reaches an agent; no key source; the model and the permission
+    mode as set; an empty memory folder), and the working folder made for this session, ``cwd`` (R11.4, compared
+    after resolving links on both sides). Returns the cause, naming fields and never their values, or None."""
+    if not isinstance(init, dict):
+        return "the session gave no first message"
+    unknown = sorted(_field(key) for key in init if key not in INIT_FIELDS)
+    if unknown:
+        return f"the first message has fields the route does not know ({', '.join(unknown)})"
+    missing = [key for key in REQUIRED if key not in init]
+    if missing:
+        return f"the first message lacks fields ({', '.join(missing)})"
+    listed = init["mcp_servers"]
+    listed = [(item.get("name"), item.get("status")) if isinstance(item, dict) else item
+              for item in listed] if isinstance(listed, list) else None
+    bad = [key for key, check in INIT_FIELDS.items() if key in init and check is not None and not check(init[key])]
+    if not (isinstance(init["tools"], list) and sorted(map(str, init["tools"])) == sorted(tools)):
+        bad.append("tools")
+    if listed != servers:
+        bad.append("mcp_servers")
+    for key in ("cwd", "original_cwd"):  # R11.4: the session's own folder, where the first message names one
+        if cwd is not None and key in init and not (
+                isinstance(init[key], str) and os.path.realpath(init[key]) == os.path.realpath(cwd)):
+            bad.append(key)
+    return f"the first message holds what it may not ({', '.join(sorted(bad))})" if bad else None
+
+
+def kind_of(event):
+    """An event's kind for a cause: its type and subtype when they are plain words, never other values."""
+    kind = event.get("type") if event.get("type") in KNOWN_EVENTS else "an unknown"
+    sub = event.get("subtype")
+    return f"{kind}/{sub}" if isinstance(sub, str) and re.fullmatch(r"[a-z_]{1,40}", sub) else kind
+
+
+def first_message(state, event, child, *, tools, servers):
+    """R10.4: the first event of the stream must be the first message, and the only one. True when ``event`` is
+    handled here (the first message, or anything that refuses the session)."""
+    state["seen"] += 1
+    is_init = event.get("type") == "system" and event.get("subtype") == "init"
+    if state["seen"] == 1:
+        state["proof"] = proof(event, tools=tools, servers=servers, cwd=child.cwd) if is_init else \
+            f"an event came before the first message ({kind_of(event)})"
+    elif is_init:
+        state["proof"] = state["proof"] or "the stream gave a second first message"
+    if state["proof"]:
+        child.stop()
+        return True
+    return is_init
+
+
+def _compacting(event):
+    return event.get("type") == "system" and any(
+        "compact" in str(event.get(key, "")).lower() for key in ("subtype", "status"))
+
+
+def _hook(event):
+    return any("hook" in str(event.get(key, "")).lower() for key in ("type", "subtype"))
+
+
+def stream_fault(child):
+    """Step 2 of the order: a stream that is not sound, with its cause; None for a sound one."""
+    events = child.events
+    if child.crashed:
+        return f"the thread that reads the stream failed ({child.crashed})"
+    if child.failed:
+        return f"the route failed on an event of the stream ({child.failed})"
+    if child.artifact_error:
+        return "the private stream could not be written"
+    if child.bad_bytes:
+        return f"{child.bad_bytes} lines of the stream are not UTF-8"
+    if child.bad_lines:
+        return f"{child.bad_lines} lines of the stream could not be read"
+    if any(_compacting(e) for e in events):
+        return "the command line compacted the session"
+    if any(_hook(e) for e in events):
+        return "a hook ran in the session"
+    results = [e for e in events if e.get("type") == "result"]
+    if len(results) > 1:
+        return f"the session gave {len(results)} results"
+    return None
+
+
+def end_fault(child, ends=("end_turn",)):
+    """Step 6 of the order (R11.3): only a stop reason in ``ends`` is a clean end (the ordinary end of a turn for the
+    reader, the structured-output call for the judge); returns the cause of any other end, or None."""
+    events = child.events
+    results = [e for e in events if e.get("type") == "result"]
+    if not results:
+        return "the session gave no result"
+    result = results[0]
+    stops = [result.get("stop_reason")] + [(e.get("message") or {}).get("stop_reason") for e in events
+                                           if e.get("type") == "assistant"]
+    if any(stop is not None and not isinstance(stop, str) for stop in stops):
+        return "the session gave a malformed stop reason"
+    bad = next((stop for stop in stops if stop in BAD_STOPS), None)
+    if bad:
+        return f"the session stopped with {BAD_STOPS[bad]}"
+    if result.get("stop_reason") not in ends:
+        return "the session's stop reason is not the end of a turn" if result.get("stop_reason") is None else \
+            f"the session stopped with {_field(result.get('stop_reason'))}, not {' or '.join(ends)}"
+    if result.get("subtype") != "success" or result.get("is_error"):
+        return f"the session ended with {result.get('subtype')}"
+    return None
+
+
+def abnormal(child, ends=("end_turn",)):
+    """R10.5: every end that is not a clean answer, with its cause; None for a clean one."""
+    return stream_fault(child) or end_fault(child, ends)
+
+
+class _Claude:
+    """What the reader and the judge share: the command line, the account, the folders it uses, the spacing between
+    sessions (outside every limit; one clock, the account's, for reader, control and judge) and the session now
+    running."""
+
+    def __init__(self, account, *, spacing=0.0, python=None):
+        self.account, self.claude, self.spacing = account, account.claude, float(spacing)
+        self.home, self.temp = account.home, account.temp
+        self.python = python or sys.executable
+        self.current, self.last = None, None
+
+    def pause(self):
+        """The spacing since the last session of any kind; called before a session's clock starts."""
+        ended_at = getattr(self.account, "ended_at", None)
+        if ended_at is not None:
+            left = ended_at + self.spacing - time.monotonic()
+            if left > 0:
+                time.sleep(left)
+
+    def cancel(self):
+        current = self.current
+        if current is not None:
+            current["cancelled"].set()
+            if current.get("child") is not None:
+                current["child"].stop()
+
+    @property
+    def cleanup_grace(self):
+        return cleanup_budget()
+
+    def force_stop(self):
+        if self.current is not None and self.current.get("child") is not None:
+            self.current["child"].kill()
+
+    def base_flags(self):
+        return ["-p", "--model", MODEL, "--output-format", "stream-json", "--verbose", "--input-format", "text",
+                "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none",
+                "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
+
+    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None):
+        """One child within the session's deadline (or ``seconds`` from now), input writing included.
+        Returns (child, ended by itself, files the command line kept for the folder, the folder's name)."""
+        deadline = time.monotonic() + seconds if deadline is None else deadline
+        current = self.current = self.current or {"cancelled": threading.Event(), "child": None}
+        cwd = tempfile.mkdtemp(dir=self.temp)
+        tmp = tempfile.mkdtemp(dir=self.temp)
+        folder = session_folder(cwd, self.home)
+        marker = Path(raw_path).parent / f"child-{secrets.token_hex(6)}.process.json" if raw_path else None
+        cleaned = False
+        try:
+            if count_files(folder):
+                raise RouteError("the command line's session folder for a new working folder is not empty")
+            if current["cancelled"].is_set():
+                raise RouteError("cancelled before the command line started")
+            if marker:
+                private_write(marker, json.dumps({"pid": None}))  # an interrupted launch stays uncertain
+            child = current["child"] = Child([self.claude, *flags], child_env(self.claude, tmp, self.home), cwd)
+            if marker:
+                with whole(marker) as stream:
+                    json.dump({"pid": child.proc.pid}, stream)
+            child.start(stdin_text, on_event)
+            if current["cancelled"].is_set():
+                child.stop()
+            ended = child.wait(deadline) and not current["cancelled"].is_set()
+            cleaned = True
+            child.cancelled = current["cancelled"].is_set() and not child.timed_out
+            kept = count_files(folder)
+            init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
+            auto = (init.get("memory_paths") or {}).get("auto") if isinstance(init.get("memory_paths"), dict) else None
+            if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder):
+                kept += count_files(Path(auto))  # the memory folder only, never its parent
+            if raw_path is not None:  # private, as the command line gave it (nothing is replaced, R10)
+                try:
+                    private_write(raw_path, b"".join(child.raw))
+                    private_write(str(raw_path) + ".stderr", "".join(child.errors))
+                except OSError:
+                    child.artifact_error = True  # step 2; mapping and the timeout decision still run
+            return child, ended, kept, Path(cwd).name
+        except BaseException as error:
+            if current.get("child") is not None:
+                cleanup = time.monotonic() + cleanup_budget()
+                while time.monotonic() < cleanup:
+                    try:
+                        current["child"].stop()
+                        current["child"].wait(cleanup)
+                        cleaned = True
+                        break
+                    except KeyboardInterrupt:
+                        continue
+                if not cleaned:
+                    current["child"].kill()
+                    raise Stuck("the process group did not finish interrupt cleanup") from error
+            raise
+        finally:
+            if marker and cleaned:
+                _remove_file(marker)
+            self.current, self.account.ended_at = None, time.monotonic()
+            _remove_empty(cwd)
+            _remove_empty(tmp)
+
+
+class ClaudeReader(_Claude, SessionRoute):
+    """The reader route ``claude-p``: one fresh, unsaved session for each case and arm (R1, R3, R4)."""
+    name = "claude-p"
+
+    def flags(self, config, system):
+        return [*self.base_flags(), "--mcp-config", config, "--allowedTools", f"{PREFIX}*",
+                "--max-turns", str(LIMIT + 2), "--system-prompt", system]
+
+    def fingerprint(self):
+        """The model, the command line's version, the exact flags, the login's private identity, the spacing."""
+        shape = {"model": MODEL, "version": self.account.version, "flags": self.flags("<config>", "<system>"),
+                 "switches": SWITCHES, "server": SERVER, "login": self.account.identity, "spacing": self.spacing}
+        return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
+
+    def server_config(self, spec_path, home):
+        server = str(Path(__file__).resolve().with_name("gate_server.py"))
+        return json.dumps({"mcpServers": {SERVER: {"command": self.python, "args": ["-I", "-B", server, spec_path],
+                                                   "env": {"HOME": home, "HERMES_HOME": home}}}})
+
+    def session(self, prompt, tools, spec, seconds):
+        started = time.monotonic()
+        self.current = {"cancelled": threading.Event(), "child": None}
+        try:
+            return self._session(prompt, tools, spec, seconds, started)
+        finally:
+            self.current = None
+
+    def _session(self, prompt, tools, spec, seconds, started):
+        spec = {k: str(Path(v).resolve()) if k in ("private", "home", "root", "folder", "export") and v else v
+                for k, v in spec.items()}
+        names = [PREFIX + tool["name"] for tool in tools]
+        work = Path(spec["private"])
+        tag = secrets.token_hex(6)
+        log_path, spec_path = work / f"gate-{tag}.jsonl", work / f"gate-{tag}.json"
+        private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
+                                             "definitions": tools, "log": str(log_path)}))
+        state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
+                 "requests": [], "histories": [], "first": None, "read": 0, "gate": [], "outside": False,
+                 "twice": False, "bad_id": False,
+                 "names": names}
+
+        def gate_entries():
+            if log_path.exists():  # whole lines only: the gate may be writing one
+                with open(log_path, "rb") as stream:
+                    stream.seek(state["read"])
+                    lines = stream.read().split(b"\n")[:-1]
+                state["read"] += sum(len(line) + 1 for line in lines)
+                state["gate"] += [entry for entry in (json.loads(line) for line in lines if line.strip())
+                                  if "started" not in entry]
+            for entry in state["gate"]:
+                if entry.get("stop") and not state["stop"]:
+                    state["stop"] = entry["stop"]
+            return state["gate"]
+
+        def on_event(event, child):
+            if first_message(state, event, child, tools=names, servers=[(SERVER, "connected")]):
+                return
+            kind = event.get("type")
+            if kind == "assistant":
+                message = event.get("message") or {}
+                if message.get("id") not in state["requests"]:
+                    state["requests"].append(message.get("id"))
+                    state["histories"].append([use_id for use_id, _, _ in state["results"]])
+                    if state["first"] is None:
+                        state["first"] = message.get("usage", {}) if message.get("usage") is not None else {}
+                for block in message.get("content") or []:
+                    if not (isinstance(block, dict) and block.get("type") == "tool_use"):
+                        continue
+                    name, arguments, use_id = block.get("name"), block.get("input"), block.get("id")
+                    if name not in names:  # R11.1: decided from the model's own block, not from what follows
+                        state["outside"] = True
+                        child.stop()
+                    if not (isinstance(use_id, str) and CALL_ID.fullmatch(use_id)):  # step 3
+                        state["bad_id"] = True
+                        child.stop()
+                        continue
+                    if use_id in state["uses"]:  # step 3: an id twice fails the session
+                        state["twice"] = True
+                        child.stop()
+                        continue
+                    state["uses"][use_id] = (name, arguments)
+            elif kind == "user":
+                for block in (event.get("message") or {}).get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        state["results"].append((block.get("tool_use_id"), _content_text(block.get("content")),
+                                                  bool(block.get("is_error"))))
+            gate_entries()
+            if state["stop"]:
+                child.stop()
+
+        command = self.flags(self.server_config(str(spec_path), spec["home"]), prompt.system)
+        try:
+            child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
+                                                        work / f"stream-{tag}.jsonl", deadline=started + seconds)
+        finally:
+            _remove_file(spec_path)
+        gate_entries()
+        result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
+        usage = mapped_usage(result, state["first"])
+        outcome, reply, cause = self.outcome(state, child, result, ended, kept, time.monotonic() - started, seconds)
+        exchange, exchange_ids = [], []
+        log = [{"request": i + 1} for i in range(len(state["requests"]))] + state["gate"]
+        if cause:  # private: why the session is not an answer
+            log.append({"failed": outcome, "cause": cause})
+        by_id = {use_id: (text, error) for use_id, text, error in state["results"] if isinstance(use_id, str)}
+        served = [entry for entry in state["gate"] if entry.get("listed") and "sha256" in entry]
+        for use_id, (name, arguments) in state["uses"].items():
+            text, error = by_id.get(use_id, ("", False))
+            entry = {"name": name[len(PREFIX):] if str(name).startswith(PREFIX) else name,
+                     "arguments": arguments if isinstance(arguments, dict) else {}, "result": text,
+                     "refused": error or name not in names}
+            gated = next((g for g in served if g["sha256"] == sha256(text.encode()).hexdigest()), None)
+            if gated is not None and gated.get("elided"):
+                entry.update(name=OMITTED, arguments={})
+            if gated is not None and gated.get("notice"):
+                entry["notice"] = gated["notice"]
+                suffix = "\n\n" + gated["notice"]
+                if text.endswith(suffix):
+                    entry["result"] = text[:-len(suffix)]
+            exchange.append(entry)
+            exchange_ids.append(use_id)
+        usage["folder_quoted"] = int(isinstance(reply, str) and folder in reply)  # R10.2: counted, never replaced
+        usage["outside_list"] = int(state["outside"])  # R11.1: counted for each arm, whatever decided the outcome
+        last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
+        gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
+        size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
+        sizes = [size + len(json.dumps([entry for use_id, entry in zip(exchange_ids, exchange)
+                                      if use_id in history]).encode("utf-8")) for history in state["histories"]]
+        return SessionResult(outcome, reply, exchange, log, usage, gate, len(state["requests"]),
+                             sum(sizes) if sizes else size + 2, cause)
+
+    @staticmethod
+    def to_match(state):
+        """Step 4: the listed calls of the stream that are matched. When the gate stopped the session at the limit
+        of calls or at the room, a call that comes after the stop's own call in the stream and has no gate entry
+        (the rest of a request the harness then ended) is left out; every other listed call is matched."""
+        order = [use_id for use_id, (name, _) in state["uses"].items() if name in state["names"]]
+        entries = [entry for entry in state["gate"] if "sha256" in entry or entry.get("stop")]
+        entered = {entry.get("call") for entry in entries}
+        stop = next((entry.get("call") for entry in entries if entry.get("stop") in GATE_STOPS), None)
+        if stop in order:
+            cut = order.index(stop)
+            order = [use_id for i, use_id in enumerate(order) if i <= cut or use_id in entered]
+        return order, entries
+
+    @staticmethod
+    def unmatched(state, order, entries):
+        """Step 5 (R11.2): each listed call has its one entry in the gate's log, and each entry its call, matched by
+        the call's id and the tool's name; a call answered with the stop at the limit or the room logs its stop
+        entry, matched the same way. Every answer needs a unique call in the stream; answers for matched calls
+        are compared with their own gate entries by hash. Calls left out after a gate stop need no entry.
+        Returns the cause of a difference, or None."""
+        calls = {use_id: state["uses"][use_id][0][len(PREFIX):] for use_id in order}
+        ids = [entry.get("call") for entry in entries]
+        if len(set(ids)) != len(ids):
+            return "the gate's log holds a call twice"
+        for entry in entries:
+            if entry.get("call") not in calls:
+                return "the gate's log holds an entry without its call in the stream"
+            if entry.get("tool") != calls[entry["call"]]:
+                return "the gate ran another tool than the stream's call"
+        if set(calls) - set(ids):
+            return "a listed call in the stream has no entry in the gate's log"
+        seen = {}
+        for use_id, text, _ in state["results"]:
+            if not isinstance(use_id, str) or use_id not in state["uses"]:
+                return "the stream holds an answer without its matched call"
+            if use_id in seen:
+                return "an answer for a call appears twice in the stream"
+            seen[use_id] = text
+        for entry in entries:
+            text = seen.get(entry["call"])
+            if text is None:
+                if entry.get("stop") in GATE_STOPS:  # only this stop's answer may not have been shown
+                    continue
+                return "a listed call has no answer in the stream"
+            if text.startswith(PERSISTED):
+                return "a tool answer was replaced by the command line's preview"
+            if sha256(text.encode()).hexdigest() != entry.get("sha256"):
+                return "the answer the model saw for a call is not the one the gate gave it"
+        return None
+
+    def outcome(self, state, child, result, ended, kept, took, seconds):
+        """The one order of decisions; the first that applies decides (the README gives the same order):
+        1. the session went over its time limit (or was cancelled): "timeout", whatever arrives after the limit;
+        2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of its reader, a compaction,
+           a hook, more than one result, an event before the first message, a failed first-message proof, files the
+           command line kept, a failure of the gate): a failure with its cause;
+        3. a call outside the list, or a call id that is missing, not a plain id or twice in the stream: a failure;
+        4. the gate stopped the session at the limit of calls or with the room used up: that outcome, once the
+           calls up to the stop match as in 5 (calls after the stop with no gate entry are left out);
+        5. every listed call matched with its own gate entry by id and tool name, and each answer by hash: a
+           difference is a failure;
+        6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
+        Returns (outcome, reply, private cause)."""
+        if child.timed_out or child.cancelled or took > seconds:  # 1
+            return "timeout", None, ("the session was over its time limit"
+                                     if child.timed_out or took > seconds else "cancelled")
+        cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
+            stream_fault(child) or \
+            (f"the command line kept {kept} files for the session" if kept else None) or \
+            ("the gate failed" if any(entry.get("stop") == "gate error" for entry in state["gate"]) else None)
+        if cause:  # 2
+            return "route error", None, cause
+        if state["outside"]:  # 3
+            return "route error", None, OUTSIDE
+        if state["bad_id"]:
+            return "route error", None, "a call id is missing or not a plain id"
+        if state["twice"]:
+            return "route error", None, "a call id appears twice in the stream"
+        order, entries = self.to_match(state)
+        cause = self.unmatched(state, order, entries)
+        if state["stop"] in GATE_STOPS:  # 4
+            return ("route error", None, cause) if cause else (state["stop"], None, None)
+        if cause:  # 5
+            return "route error", None, cause
+        if not ended:  # the route stopped it for none of the reasons above: never a reply
+            return "route error", None, "the session was stopped"
+        cause = end_fault(child)  # 6
+        if cause:
+            return "route error", None, cause
+        reply = result.get("result")
+        if not isinstance(reply, str) or not reply.strip():
+            return "route error", None, "the session gave an empty result"
+        return "reply", reply, None
+
+
+def judge_text(item):
+    """What the judge reads: what the scripted judge gets, in the same order, never the arm."""
+    return (f"Question: {item['question']}\nExpected answer: {item['expected']}\n"
+            f"Stale answer: {item['stale'] or '(none)'}\nReply: {item['reply']}\n"
+            f"Marks: {'; '.join(item['marks'])}\nGive the one mark that fits the reply.")
+
+
+class ClaudeJudge(_Claude, Judge):
+    """The judge route ``claude-p`` (R7): one call for each reply, no tool server, its one tool the command line's
+    structured-output tool, the answer bound to the list of marks by a schema. Its first message is proved as the
+    reader's is. ``last`` holds the usage and time of the latest call; ``private``, when the chain sets it, is the
+    folder where each call's raw stream and error output are kept (mode 600)."""
+    name = "claude-p"
+    session_judge = True
+    private = None
+
+    def flags(self, schema):
+        return [*self.base_flags(), "--max-turns", "3", "--system-prompt", JUDGE_SYSTEM, "--json-schema", schema]
+
+    def fingerprint(self):
+        shape = {"model": MODEL, "version": self.account.version, "flags": self.flags("<schema>"),
+                 "switches": SWITCHES, "login": self.account.identity, "spacing": self.spacing}
+        return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
+
+    def mark(self, item, seconds=600.0):
+        self.pause()
+        started = time.monotonic()
+        schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
+                             "required": ["mark"], "additionalProperties": False})
+        state = {"proof": "the judge gave no first message", "seen": 0, "first": None, "outside": False}
+
+        def on_event(event, child):
+            if first_message(state, event, child, tools=["StructuredOutput"], servers=[]):
+                return
+            if event.get("type") == "assistant":
+                message = event.get("message") or {}
+                if state["first"] is None:
+                    state["first"] = message.get("usage", {}) if message.get("usage") is not None else {}
+                if any(isinstance(block, dict) and block.get("type") == "tool_use"
+                       and block.get("name") != "StructuredOutput" for block in message.get("content") or []):
+                    state["outside"] = True  # R11.1 for the judge: a valid mark after it does not count
+                    child.stop()
+
+        raw = Path(self.private) / f"judge-stream-{secrets.token_hex(6)}.jsonl" if self.private else None
+        try:
+            child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw,
+                                                  deadline=started + seconds)
+        except RouteError as error:
+            self.last = ({"usage": error.usage, "seconds": round(time.monotonic() - started, 3)}
+                         if error.usage.get("sessions") else None)
+            raise
+        result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
+        usage = mapped_usage(result, state["first"])
+        took = time.monotonic() - started
+        self.last = {"usage": usage, "seconds": round(took, 3)}
+        answer = (result or {}).get("structured_output")
+        given = answer.get("mark") if isinstance(answer, dict) else None
+        cause = ("the call was over its time limit" if child.timed_out or child.cancelled or took > seconds else None) or \
+            stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \
+            (OUTSIDE if state["outside"] else None) or \
+            ("the call was stopped" if not ended else None) or end_fault(child, ends=("tool_use",)) or \
+            (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark") or \
+            (None if given in item["marks"] else "the judge gave a mark outside the list")  # R11.5
+        if cause:
+            raise RouteError(cause, usage)
+        return given

@@ -23,7 +23,13 @@ from .asof import HOME, MOMENT, PAYLOADS, STORE
 # fixed reserve every arm sets aside for an arm's own added text (N's opened summaries, X's text).
 WINDOW, ANSWERS, RESERVE = 200_000, 32_000, 20_000
 SYSTEM = ("You are the assistant of the conversation below, at the moment of the person's last message. Answer that "
-          "message as briefly as you can. Use a tool when what you see does not hold what you need.")
+          "message as briefly as you can. Use a tool when what you see does not hold what you need. Answer the "
+          "question only; do not say which tools you used or how you searched.")  # the last sentence: R10.3
+# R9.1: a real route's command line adds the real date of the run; the system text names the date of T, the same
+# words in every arm, and says whose any other date is.
+TODAY = ("Today's date is {date} (UTC). Any other date given as today's date outside the conversation below "
+         "belongs to the test machinery, not to this conversation.")
+CONTROL = "What is today's date? Answer with the date only."  # the run's control case (R9.1), asked of every arm
 SEPARATOR = "\n\n---\n\n"  # the assembler's, between summary parts
 EXTRA_HEAD = "[Given with this moment, written before it]\n"
 QUESTION_HEAD = "user: "
@@ -75,6 +81,17 @@ class Refused(RehearsalError):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
+
+
+def day_of(t_time):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(t_time, timezone.utc).strftime("%Y-%m-%d")
+
+
+def system_text(t_time):
+    """The fixed system text with the date of T, the same in every arm."""
+    return SYSTEM + " " + TODAY.format(date=day_of(t_time))
 
 
 def changed(arm):
@@ -412,7 +429,7 @@ def evidence(moment, case, tools, *, window=WINDOW, answers=ANSWERS, reserve=RES
     question = case.get("question")
     if not question:
         raise Refused(NO_QUESTION)
-    fixed = max(count(SYSTEM + "\n\n" + note_for(arm)) for arm in ARMS.values()) + \
+    fixed = max(count(system_text(moment.t_time) + "\n\n" + note_for(arm)) for arm in ARMS.values()) + \
         max(count(json.dumps(tools[name])) for name in ARMS) + count(QUESTION_HEAD + question) + 2
     room = window - answers - reserve - fixed
     if room <= 0:
@@ -448,13 +465,21 @@ def render(moment, found, arm_name, case, tools):
     if arm_name in found.refused:
         raise Refused(found.refused[arm_name])
     arm = ARMS[arm_name]
-    sections = {"system": SYSTEM, "note": note_for(arm), "summaries": summaries(moment, found.nodes, arm),
+    sections = {"system": system_text(moment.t_time), "note": note_for(arm),
+                "summaries": summaries(moment, found.nodes, arm),
                 "extra": extra_text(arm, case, moment.t_time), "tail": found.tail_text(arm),
                 "question": QUESTION_HEAD + found.question}
     shown = Prompt(sections, tools)
     if shown.tokens() > found.window - found.answers:  # held, not only planned
         raise Refused(OVER)
     return shown
+
+
+def control(t_time, arm_name, tools):
+    """The run's control case for one arm (R9.1): the system text and the arm's note and tools, and only the question
+    of today's date; no summary and no message of the store."""
+    return Prompt({"system": system_text(t_time), "note": note_for(ARMS[arm_name]), "summaries": "", "extra": "",
+                   "tail": "", "question": QUESTION_HEAD + CONTROL}, tools)
 
 
 def export(moment, path):

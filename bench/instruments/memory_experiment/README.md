@@ -5,8 +5,8 @@ closed copy of an LCM-X store, its folder of saved tool results and a file of ca
 store for each moment T (the point just before a person's message), holding what the copy held at T. Stage 2
 (D4 to D8 and "Reading", [below](#stage-2-prompt-arms-reader-marks)): on those stores it builds each arm's prompt,
 lets a reader answer with the arm's tools, marks the reply and reads the result. No product code change; every
-step opens the stores with the product's read-only classes. In this checkout the reader and the judge are
-scripted stand-ins: no model, no network.
+step opens the stores with the product's read-only classes. The scripted routes use no model and no network.
+The `claude-p` route sends the prompts and tool answers of a case to its provider.
 
 ## What it does
 
@@ -267,22 +267,86 @@ wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every produc
 - Deadlines (`time.monotonic`) still bound work. The one that could change a prompt, the 100 ms date lookup of
   arm A, is lifted, and a case whose A summary lacks its date is left out.
 
-**What a real route needs** that this checkout does not give: a reader route that starts `claude -p` (or another
-model) for each case with no session saved, turning `step` into one request and its result into a `Step`, with
-the tool list as text or through an MCP shim around the gate; its usage taken from the route's own result, also
-on an error (as the error's `usage`); a `cancel()` that ends a step quickly; a `fingerprint()` naming its model id
-and settings; a judge route the same way. Each must be added to the fixed name lists and named for the run; there is no default,
-and a run without both stops before anything is built. The command line installs a socket block for the whole
-process and an isolated home without credentials, so a real route needs its own process with network access and a
-home that holds its credentials, outside the store's folders; this interface replays the whole exchange on each
-step, so one session per case needs the loop turned around an MCP shim on the gate.
+**The real route `claude-p`** (`claude_route.py`, `gate_server.py`; design R1 to R11). One `claude -p` session for
+each case and arm, with the model pinned as `claude-opus-5-5`, unsaved, in a new folder with a random name under the
+account's own temp folder (on macOS the per-user folder, never the shared `/tmp`; elsewhere `--claude-temp` names
+one, or the route refuses); the prompt goes in on standard input. The model gets no built-in tool and no tool server of
+the user's configuration: only the gate, which the command line starts as a tool server over standard input and
+output (`gate_server.py`, server name `store` in every arm, so the model sees `mcp__store__<tool>`). The server is the
+same `Gate` as the scripted loop (`Gate.turn` decides every call in both); it clears its environment to PATH, HOME,
+HERMES_HOME, the locale and the temp folder, blocks sockets in itself, sets every clock to T for each call, declares
+the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
+text (of a name not in the list, only that it was refused). A session in which the model calls a tool that is not
+on the arm's list (with the server's prefix or without, decided from the model's own call) fails with the cause "a
+call outside the list"; it is out of the pair and counted for each arm (`outside_list`, R11.1). The scripted loop
+keeps its counted refusal. The route checks each session: its first message is required, must be the first event of
+the stream, and may hold only the fields the route knows (an unknown field refuses the session): the gate's tools and
+server and nothing else (no skill, command, extra folder or output style, no key source, the model, the permission
+mode, built-in plugins and agents only, an empty memory folder), and the working folder made for the session; every
+listed call in the stream must have exactly one entry in the gate's log and the other way round; every answer the
+model saw must be one the gate gave; the command line's session folder for the working folder must hold no file; the
+result event decides the outcome, never the exit code. Every abnormal end is a route error with its private cause,
+never a reply: a stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a
+compaction or a compacting status, a hook, any stop reason but the ordinary end of a turn (`end_turn`; for the judge
+its structured-output call), an error result, an empty result, no result or more than one. The reader and control
+use `--step-seconds` (1200 by default for `claude-p`); `judge.mark` uses the judge's 600-second deadline
+regardless of `--step-seconds`. A session over its limit (the writing of the prompt included, the pause between sessions not, one spacing clock for reader,
+control and judge) is interrupted, then terminated,
+then killed; a call past the limit of calls or after the room was used up stops it. The child's environment is
+built from nothing (PATH, the home folder from `--claude-home` or the password database, the locale, its temp
+folder, the user and four privacy switches); no variable of the surrounding process named `ANTHROPIC_*` or
+`CLAUDE_*` reaches it. Before a run, `claude auth status` must report a subscription login with an organisation and
+a plan; only those fields are read, and the run is bound to a hash of the two in its private state. Nothing in any
+reply, call, answer, stream or sheet is replaced. The judge `claude-p` is one call per reply, its first message
+proved as strictly (its one tool the command line's structured-output tool, no tool server), bound to the list of
+marks by a schema; a mark outside the list is a failed judging; its marks are written after each call, and its
+raw stream and error output are kept as private files. Every file of the route and the gate server is created new
+with mode 600 and none is written again after it is removed. Counted besides the scripted counts: the provider's
+input (uncached and cache writes), cache reads and output, the provider's count of the first request
+(`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions set up
+(`sessions_started`; a session refused before its process was launched is in it) against sessions counted by kind
+(reader, control, judge; a case done again is paid twice), replies that quote the
+working folder's random name (`folder_quoted`), replies that name one of the arm's tools (`tool_named`), and the
+judge's usage and time. Sessions are spaced by `--spacing` (2 s). The route's fingerprint (model, the command line's
+version, the flags, the switches, the login's private identity, the spacing) is bound in the run's state. **The
+command line adds text of its own to every session that nothing switches off under a subscription login** (an
+agent-kit line, the account's address, the working folder, platform, shell, OS version, the real date): hence the
+random folder, its count, and the date of T in the system text ("Today's date is ... (UTC)", the same words in every
+arm) with a control case: once for every arm of the run on its first moment, the arm's system text, note and tools
+and only the question of today's date; the reading shows which date each arm gave (`control`, not paired, not
+marked). The system text of every arm also asks the model to answer the question only and not to say which tools
+it used or how it searched.
 
-**Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm. Dates reach every
+**The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
+1. the session went over its time limit, or was cancelled: "timeout", whatever arrives after the limit;
+2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of the thread that reads it, a
+   compaction, a hook, more than one result, an event before the first message, a failed first-message proof, files
+   the command line kept, a failure of the gate): a failure with its cause;
+3. a call outside the list, or a call id that is missing, not a plain id (letters, digits, underscore, up to 64) or
+   twice in the stream: a failure;
+4. the gate stopped the session at the limit of calls or with the room used up: that outcome, in the pair and shown
+   apart, once the calls up to the stop match as in 5; a call after the stop's own call with no gate entry (the rest
+   of a request the harness then ended) is left out;
+5. every listed call matched with its own gate entry by id and tool name, and each answer the model saw compared by
+   hash with its own call's entry: a difference is a failure;
+6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; anything else is a failure.
+
+The judge follows the same order (its ordinary end is its structured-output call). The gate's log holds a call's
+id only as a plain id; anything else the command line sent there is logged as "invalid id". The control's date is
+read in the usual written forms (ISO, numeric, month names short or long before or after the day, with or without
+an ordinal, with or without the year).
+
+**Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm; the system
+text asks it not to, and `tool_named` counts the replies that still do, in any letter case. The count is not
+comparable for arm G, whose tool names (`search`, `read`) are ordinary words. What the command line adds (the account's
+address among it) reaches the model and can appear in a reply, which is kept as given. Dates reach every
 arm alike, arm 0 included, through saved-result names in the tail and the tools (`ref=20270115_080018_...`) and
 through the tools' answers (message timestamps, a summary's earliest and latest times); dates written inside a
-summary's body stay in arm 0 too. The system text carries no date of T. The tail is rebuilt from the store, not
+summary's body stay in arm 0 too. The system text names the date of T (R9.1); a real route's command line
+adds the real date too, so the model sees two dates. The tail is rebuilt from the store, not
 from the host's messages of that day. Arm G's search is a plain search in Python, not `rg`. A refused call counts
-toward the 20. Each moment's export is about a third of its store's size. The room charged for a call counts its
+toward the 20 in the scripted loop; in a session a call outside the list fails it, so an arm whose reader often
+reaches for a tool it does not have loses those cases from its pairs (`outside_list` shows how many). Each moment's export is about a third of its store's size. The room charged for a call counts its
 name, arguments, a notice and its answer as JSON; a route's own framing of the exchange is not counted. A killed
 case is asked again from the start and its first requests are not counted, so the cost of an interrupted run is
 understated by the repeated cases; a kill during judging repeats the pending judge calls. G's export holds no
@@ -302,6 +366,19 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 
 Optional chain settings are `--window TOKENS`, `--answers TOKENS`, `--reserve TOKENS`, `--cap TOKENS` and
 `--step-seconds SECONDS`; read accepts `--person FILLED_SHEET` for a completed private sheet.
+
+The real route, reader and judge (a subscription login of the command line on PATH, or `--claude PATH`):
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run chain \
+  --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --judge claude-p --spacing 2
+```
+
+`tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
+the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the
+login check, the first message's proof for reader and judge, every abnormal end, calls refused by the command line
+against the scripted loop, stopping and the time limit, the control case and the whole chain through `run.py`;
+the route's home and temp folders are injected, so no test but the live one reaches the real ones. One live test, `LCMX_MEMORY_LIVE=1`, runs the fixture's one case through the model; CI never sets it.
 
 `tests/test_stage2.py` proves it on the generated conversations: every arm's prompt is the same for the
 conversation stopped at T and for the one rebuilt as of T (a summary repaired after T differs in its wording
@@ -323,3 +400,9 @@ invalid and cannot be continued, even after the moment is restored; start in a f
 Saved cases and exports are checked against their moment hashes before reuse. An export records its source
 hash before reading and checks it after reading; its private binding also covers the export's bytes.
 Judge exceptions are failed runs; their causes stay in the private judged record.
+A run admits one invocation at a time. Each launched child has a private process-group receipt; a continuation
+refuses a group still present or an uncertain launch. Verify that group has stopped before retrying; remove an
+uncertain receipt only after independently establishing cleanup. No old reply is reused.
+Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
+which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
+rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.
