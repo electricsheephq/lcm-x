@@ -55,6 +55,59 @@ _COPY_WINDOW = 8000  # store ids before the scanned prefix; a lookup miss leaves
 _CONTIGUITY = "leaf input cannot form a contiguous stored prefix"
 # What Python's str.strip() takes off, as legacy padded conversation ids need it.
 _OWNER_WHITESPACE = "".join(char for char in map(chr, range(0x3001)) if char.isspace())
+_MESSAGE_WEIGHT = "CASE WHEN m.token_estimate > 0 THEN m.token_estimate ELSE COALESCE(LENGTH(m.content), 0) / 4 END"
+
+
+@dataclass
+class _CoverNoteWalk:
+    rows: list = field(default_factory=list)
+    truncated: bool = False
+    stopped: bool = False
+
+
+
+def _cover_note_prefix(walk, view, full_map, scan):
+    """Use a combined source limit and end before any partly covered tool group."""
+    messages = [message for message, _ in walk]
+    end = tool_group_safe_end(messages, min(_SCAN_LIMIT, len(messages)))
+    end = min(end, _SCAN_LIMIT)
+    source_ids = {sid for _, ids in walk[:end] for sid in ids}
+    callers, answers = {}, {}
+    shown_answers = []
+    live_calls = set()
+    for message in view:
+        if message.get("role") in ("user", "system"):
+            live_calls.clear()
+        if message.get("role") == "assistant":
+            live_calls.update(_tool_call_id(call) for call in message.get("tool_calls") or ())
+        if message.get("role") == "tool":
+            call_id = str(message.get("tool_call_id") or "").strip()
+            sid = full_map.get(id(message))
+            if call_id and (sid or call_id not in live_calls):
+                shown_answers.append((call_id, sid))
+    for message, sid in [
+        *((row, int(row["store_id"])) for row in scan.rows),
+        *((row, full_map[id(row)]) for row in view if id(row) in full_map),
+    ]:
+        for call in message.get("tool_calls") or ():
+            callers.setdefault(_tool_call_id(call), set()).add(sid)
+        if message.get("role") == "tool" and (call_id := str(message.get("tool_call_id") or "").strip()):
+            answers.setdefault(call_id, set()).add(sid)
+    for call_id, sid in shown_answers:
+        answers.setdefault(call_id, set()).add(sid)
+    callers = {call_id: sorted(ids) for call_id, ids in callers.items()}
+    for index, (message, ids) in enumerate(walk[:end]):
+        for call in message.get("tool_calls") or ():
+            if not (call_id := _tool_call_id(call)):
+                continue
+            sid = ids[0]  # The empty-chunk walk gives each source its own store ID.
+            positions = callers.get(call_id, ())
+            following = bisect_right(positions, sid)
+            stop = positions[following] if following < len(positions) else float("inf")
+            group = {answer for answer in answers.get(call_id, ()) if answer is None or sid < answer < stop}
+            if not group or not group <= source_ids:
+                return walk[:index]
+    return walk[:end]
 
 
 @dataclass
@@ -153,20 +206,33 @@ class StoreCompleteMixin:
         """Bound the hidden backlog using the walk's ownership and the returned view."""
         try:
             first_visible = min((sid for sid in (visible_ids or {}).values() if sid > frontier), default=None)
-            if first_visible is None or ownership is None:
-                return None
-            carry, provisional_owners = ownership
-            session = str(self._session_id)
-            end = first_visible - 1
-            ranges = [(session, frontier, end, provisional_owners.get(session, []))]
-            ranges.extend(
-                (source, max(start, frontier), min(stop, end), provisional_owners.get(source, []))
-                for source, start, stop in carry
-                if source != session and max(start, frontier) < min(stop, end)
-            )
-            with self._store._write_lock:
-                return self._store.connection.execute(
-                    """
+            return self._hidden_rows_value(frontier, first_visible, ownership)
+        except Exception:
+            logger.debug("LCM hidden rows left count failed", exc_info=True)
+            return None
+
+    def _hidden_rows_value(self, frontier, first_visible, ownership, *, tokens=False, next_row=False):
+        if first_visible is None or ownership is None:
+            return None
+        carry, provisional_owners = ownership
+        session = str(self._session_id)
+        end = first_visible - 1
+        ranges = [(session, frontier, end, provisional_owners.get(session, []))]
+        ranges.extend(
+            (source, max(start, frontier), min(stop, end), provisional_owners.get(source, []))
+            for source, start, stop in carry
+            if source != session and max(start, frontier) < min(stop, end)
+        )
+        selection, join = "COUNT(*)", ""
+        if tokens or next_row:
+            join = " AS hidden JOIN messages AS m USING (store_id)"
+            selection = f"COALESCE(SUM({_MESSAGE_WEIGHT}), 0)"
+        if next_row:
+            selection = "m.store_id, m.role, m.tool_call_id"
+            join += " ORDER BY m.store_id LIMIT 1"
+        with self._store._write_lock:
+            value = self._store.connection.execute(
+                f"""
                     WITH hidden_ranges AS (
                         SELECT json_extract(value, '$[0]') AS session_id, json_extract(value, '$[1]') AS start_id,
                                json_extract(value, '$[2]') AS end_id, json_extract(value, '$[3]') AS owners
@@ -181,7 +247,7 @@ class StoreCompleteMixin:
                           AND COALESCE(m.source, '') != :delegate AND m.role != 'system'
                           AND COALESCE(TRIM(m.conversation_id, :whitespace), '') NOT IN ('', :chat)
                     )
-                    SELECT COUNT(*) FROM (
+                    SELECT {selection} FROM (
                         SELECT m.store_id FROM hidden_ranges AS r
                         CROSS JOIN messages AS m INDEXED BY idx_msg_session
                         WHERE m.session_id = r.session_id AND m.role != 'system'
@@ -194,14 +260,12 @@ class StoreCompleteMixin:
                             WHERE node.source_type = 'messages' AND node.node_id != 0
                               AND source.value IN (SELECT store_id FROM provisional)
                         )
-                    )
+                    ){join}
                     """,
-                    {"ranges": json.dumps(ranges), "chat": str(self._conversation_id or "").strip(),
-                     "whitespace": _OWNER_WHITESPACE, "delegate": _DELEGATE_SOURCE},
-                ).fetchone()[0]
-        except Exception:
-            logger.debug("LCM hidden rows left count failed", exc_info=True)
-            return None
+                {"ranges": json.dumps(ranges), "chat": str(self._conversation_id or "").strip(),
+                 "whitespace": _OWNER_WHITESPACE, "delegate": _DELEGATE_SOURCE},
+            ).fetchone()
+        return value if next_row else value[0]
 
     def _store_complete_node_covered(self, store_ids) -> set:
         """Rows an existing message-sourced summary (any session) already covers: never reclaimed."""
@@ -543,7 +607,7 @@ class StoreCompleteMixin:
                               lift_allowed: bool = True, prefix_retry: bool = True,
                               retry_allowed: Optional[bool] = None, retry_budget: Optional[int] = None, *,
                               prepared_end: Optional[int] = None, fresh_tail_start: Optional[int] = None,
-                              hidden_budget: Optional[int] = None) -> Optional[list]:
+                              hidden_budget: Optional[int] = None, note_walk: _CoverNoteWalk | None = None) -> Optional[list]:
         """``[(input_row, [store_id, ...]), ...]`` in walk order (when the host reordered the leaf,
         ``_store_complete_order`` holds each input row's store-order rank); ``[]`` when the leaf cannot start
         (a retained occurrence, no source rows, or a contiguity cut); None: today's input."""
@@ -581,6 +645,8 @@ class StoreCompleteMixin:
         rows, truncated = scanned if scanned is not None else (
             self._store_complete_owned_rows(frontier, end, carry, scale, passive)
             if end is None or end > frontier else ([], False))
+        if note_walk is not None:
+            note_walk.rows, note_walk.truncated = rows, truncated
         loose = [row for row in rows if int(row["store_id"]) not in
                  taken | passive | (set() if escape_retained else set(full_map.values()))]
         ignored = {int(row["store_id"]) for row in loose if self._matches_ignore_message_patterns(row, stored_row=True)}
@@ -636,7 +702,7 @@ class StoreCompleteMixin:
 
         stamped = getattr(self._config, "summary_input_stamps", False) and self._stamp_budget_enabled()
         cost = None
-        if stamped and prepared_end is None:
+        if stamped and prepared_end is None and note_walk is None:
             direct = {id(message): full_map.get(id(message)) for message in chunk}
             direct.update((id(message), sid) for sid, message in text.items())
             cost = self._stamped_budget_cost(direct, claims)
@@ -813,6 +879,8 @@ class StoreCompleteMixin:
             if any(ids_of(m, i) for m, i in out[:group[1]]):
                 del out[group[1]:]
                 complete = False
+            elif note_walk is not None:
+                return []
             elif scale == 1:  # a first group is never deferred: one bounded larger scan reads its results
                 call = min(ids_of(*out[group[1]]), default=frontier + 1)
                 extended, truncated = self._store_complete_owned_rows(max(frontier, call - 1), end, carry, _SCAN_EXTEND)
@@ -911,7 +979,7 @@ class StoreCompleteMixin:
                     pending = pending_caller() if recognize else None
                 if pending is not None:
                     i, caller_id, count = pending
-                    if restore:
+                    if restore and note_walk is None:
                         key = self._hold_conversation_key()
                         logged = self.__dict__.setdefault("_open_tool_group_cut_logged", set())
                         if key in logged:
@@ -924,7 +992,7 @@ class StoreCompleteMixin:
                         complete = False
                         continue
                     scope = _UID_DROP_INPUT.get()
-                    if restore or scope is None or not scope.open_tool_group_logged:
+                    if note_walk is None and (restore or scope is None or not scope.open_tool_group_logged):
                         logger.info("LCM store-complete leaf: first tool group remains open caller_store_id=%d pending=%d%s",
                                     caller_id, count, " reason=contiguity" if restore else "")
                         if scope is not None and scope.owner is self:
@@ -936,7 +1004,7 @@ class StoreCompleteMixin:
                 out = []
                 self._store_complete_empty_reason = "leaf input cannot form a contiguous stored prefix"
                 hole_stop = (hole, len(taken - accounted))
-        if copy_proofs and not any(ids_of(m, ids) for m, ids in out):
+        if note_walk is None and copy_proofs and not any(ids_of(m, ids) for m, ids in out):
             return self._store_complete_input(chunk, given_claims, full_map, view, raw_chunk, frontier, carry,
                                               budget, accounted_ids, scale=scale, scanned=(rows, truncated), copy_lookup=({}, set()),
                                               escape_retained=escape_retained, allow_retained_escape=allow_retained_escape,
@@ -971,8 +1039,8 @@ class StoreCompleteMixin:
             end = tool_group_safe_end(chunk, index) if holder is not None else 0
             retry = (prefix_retry and holder is not None and retry_allowed
                      and self._retained_escape_enabled)  # Refs #2815: escape frames too, top caller permitting
-            logged = self.__dict__.setdefault("_contiguity_hole_logged", set())
-            if str(self._conversation_id or "") not in logged:
+            logged = self.__dict__.setdefault("_contiguity_hole_logged", set()) if note_walk is None else ()
+            if note_walk is None and str(self._conversation_id or "") not in logged:
                 logged.add(str(self._conversation_id or ""))
                 logger.info(
                     "LCM contiguity hole: conversation=%s hole_store_id=%d role=%s taken_not_emitted=%d "
@@ -1079,9 +1147,12 @@ class StoreCompleteMixin:
         self._store_complete_excluded = [store_id for store_id in excluded if store_id < last]
         self._store_complete_copy_exclusion_proofs = {c: t for c, t in copy_proofs.items() if c < last}
         self._store_complete_cut = emitted < len(chunk) or not complete
-        logger.info(
-            "LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s",
-            frontier, last, len(out), emitted, len(chunk), len(out) - emitted,
-            len(self._store_complete_excluded), len(self._store_complete_copy_exclusion_proofs), self._store_complete_cut,
-        )
+        if note_walk is None:
+            logger.info(
+                "LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s",
+                frontier, last, len(out), emitted, len(chunk), len(out) - emitted,
+                len(self._store_complete_excluded), len(self._store_complete_copy_exclusion_proofs), self._store_complete_cut,
+            )
+        else:
+            note_walk.stopped = not complete
         return out

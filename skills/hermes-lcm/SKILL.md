@@ -30,6 +30,7 @@ Reference map:
 Working rules:
 
 - Raw stored messages are authoritative; summaries are bounded recall cues. Compaction summarizes older turns; it does not by itself erase their original text.
+- A cover note records a stretch of unsummarised messages. Before answering from that stretch, page through the note with `lcm_expand` or search with `lcm_grep`.
 - Keep conversation recall apart from document indexing. A report saved to disk, an attachment path or a helper's summary does not show that the document's full text is stored or indexed; run the coverage checks below before saying it is.
 - Prefer newer source-backed evidence when it conflicts with an older summary.
 - Start with the narrowest useful scope and expand only when exact detail is needed.

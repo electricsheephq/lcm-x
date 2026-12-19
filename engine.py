@@ -12247,7 +12247,8 @@ class LCMEngine(
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
-            uncondensed = [node for node in uncondensed if not is_cover_note(node.summary)]
+            if any(is_cover_note(node.summary) for node in uncondensed):
+                uncondensed = self._dag.get_uncondensed_at_depth_without_cover_notes(self._session_id, depth)
             if len(uncondensed) < fanin:
                 continue
 

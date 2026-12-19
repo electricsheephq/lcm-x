@@ -95,6 +95,7 @@ CONFIG_ROWS = (
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
     ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', False),
     ('local_days', 'LCM_LOCAL_DAYS', 'bool', False),
+    ('cover_notes_enabled', 'LCM_COVER_NOTES_ENABLED', 'bool', False),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
     ('critical_budget_pressure_ratio', 'LCM_CRITICAL_BUDGET_PRESSURE_RATIO', 'float', 0.0),
