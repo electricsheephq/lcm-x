@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -255,3 +256,33 @@ def test_staged_stub_first_exit_only_without_a_written_note(make_engine, engine,
         outcomes.append(count_messages_tokens(result))
 
     assert outcomes[0] < outcomes[1]
+
+
+def test_declined_probe_does_not_arm_the_rest_of_the_sweep(engine, monkeypatch):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    instance._config.threshold_full_sweep_enabled = True
+    instance._compiled_ignore_message_patterns = [SimpleNamespace(search=lambda text, timeout: "IGNORE ME" in text)]
+    ignored = _text("IGNORE ME " * 120, "user")
+    hidden = [*_history(5), *([ignored] * 100)]
+    _append(instance, hidden)
+    view = _history(100)[-110:]
+    _append(instance, view)
+    instance._ingest_cursor = len(view)
+    observed = []
+    probe = instance._probe_cover_note
+
+    def observe(state, leaf):
+        frontier = instance._store_complete_frontier()
+        probes = probe(state, leaf)
+        observed.append((frontier, state.cover_note_declined_at, probes is not None))
+        return probes
+
+    monkeypatch.setattr(instance, "_probe_cover_note", observe)
+    _compact(instance, view)
+
+    assert not _notes(instance)
+    assert len(observed) >= 2
+    assert observed[0] == (0, 0, False)
+    assert observed[1][0] > 0
+    assert observed[1][2] is False
