@@ -6300,16 +6300,21 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
     }
 
 
-def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, Any]:
+def _summary_quality_stats(engine: "LCMEngine", session_id: str, *, known_empty: bool = False) -> dict[str, Any]:
     """Return read-only summary compression quality diagnostics for one session."""
     conn = engine._dag.connection
     if conn is None:
         raise RuntimeError("LCM DAG connection is not initialized")
+    clause = ""
+    params: tuple = (session_id,)
+    if not known_empty and engine._dag.cover_note_stats(session_id)["nodes"]:
+        clause = " AND substr(summary, 1, ?) != ?"
+        params += (len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX)
     rows = conn.execute(
-        """
+        f"""
         SELECT node_id, session_id, depth, token_count, source_token_count
         FROM summary_nodes
-        WHERE session_id = ? AND source_token_count > 0 AND substr(summary, 1, ?) != ?
+        WHERE session_id = ? AND source_token_count > 0{clause}
         ORDER BY
             CASE WHEN token_count <= 0 THEN 1 ELSE 0 END DESC,
             CASE WHEN token_count > 0
@@ -6318,10 +6323,10 @@ def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, An
             END DESC
         LIMIT 5
         """,
-        (session_id, len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX),
+        params,
     ).fetchall()
     totals = conn.execute(
-        """
+        f"""
         SELECT
             COUNT(*),
             COALESCE(SUM(source_token_count), 0),
@@ -6332,9 +6337,9 @@ def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, An
                       AND CAST(source_token_count AS REAL) / token_count >= 400
                      THEN 1 ELSE 0 END)
         FROM summary_nodes
-        WHERE session_id = ? AND substr(summary, 1, ?) != ?
+        WHERE session_id = ?{clause}
         """,
-        (session_id, len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX),
+        params,
     ).fetchone()
     total_nodes = int(totals[0] or 0)
     total_source_tokens = int(totals[1] or 0)
@@ -7073,8 +7078,10 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         })
 
     # 3. Orphaned DAG nodes (nodes referencing store_ids that don't exist)
+    known_empty = False
     try:
         all_nodes = engine._dag.get_session_nodes(session_id)
+        known_empty = not all_nodes
         orphaned = 0
         for node in all_nodes:
             if node.source_type == "messages":
@@ -7096,7 +7103,7 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         })
 
     try:
-        summary_quality = _summary_quality_stats(engine, session_id)
+        summary_quality = _summary_quality_stats(engine, session_id, known_empty=known_empty)
         degraded_count = (
             summary_quality.get("extreme_ratio_nodes", 0)
             + summary_quality.get("tiny_large_source_nodes", 0)

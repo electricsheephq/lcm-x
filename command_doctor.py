@@ -517,7 +517,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         other_window_compaction=other_window_compaction,
         stub_first_exit=stub_first_exit,
         after_pass_prompt=after_pass_prompt,
-        cover_notes=cover_note_observation(engine),
+        cover_notes=cover_note_observation(engine) if isinstance(total_nodes, int) and total_nodes else "",
         inactive_process=inactive_process,
         inactive_action=inactive_action,
         embedding_check=embedding_check,
