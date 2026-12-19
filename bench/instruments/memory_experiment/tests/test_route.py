@@ -1757,7 +1757,7 @@ def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built
 @pytest.mark.parametrize("stop", [[], {}, 1])
 def test_malformed_stop_keeps_launched_usage(built, tmp_path, places, kind, where, stop):
     steps = [{"reply": "right" if kind == "judge" else "row 1", where: {"stop_reason": stop}}]
-    cause = "malformed stop reason" if where == "message" else "field of the wrong type"  # fix4 2: unsound first
+    cause = "field of the wrong type"  # fix4/fix5: a read field of a wrong type makes the stream unsound first
     if kind == "reader":
         (outcome, _, _, usage, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
         assert outcome == "route error" and cause in log[-1]["cause"]

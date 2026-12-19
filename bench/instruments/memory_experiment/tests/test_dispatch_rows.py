@@ -546,3 +546,78 @@ def test_a_session_stopped_by_its_provider_when_an_interrupt_is_handled_is_count
     for name in chain.KINDS_OF_SESSION:
         assert record["sessions_started"][name] == record["sessions_counted"][name] + \
             record["abandoned"]["sessions"][name], name
+
+
+_RETRY_429 = {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"}
+
+
+@pytest.mark.parametrize("event", [{**_RETRY_429, "usage_limit": []}, {**_RETRY_429, "error_status": {}},
+                                   {"type": "rate_limit_event", "rate_limit_info": []}])
+def test_a_read_field_of_a_wrong_type_on_any_event_is_unsound(built, tmp_path, places, event):
+    """Fix5: every field the route reads, of every event kind, goes through the one typed accessor: a wrong type on
+    an ``api_retry`` or rate-limit event beside status 429 makes the stream unsound (a failed session that keeps its
+    count), never a provider stop."""
+    rules = [{"steps": [{"event": event}, {"reply": "", "result": {"is_error": True, "api_error_status": 429}}]}]
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert outcome == "route error" and reply is None and counts["sessions"] == 1
+    assert any("wrong type" in str(entry.get("cause")) for entry in log)
+
+
+def test_thinking_tokens_is_a_known_event(built, tmp_path, places):
+    """Fix5: the command line's ``system/thinking_tokens`` event (seen live) is neither a hook nor a compaction nor
+    unsound, and names no failure."""
+    event = {"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 40, "estimated_tokens_delta": 8}
+    assert not claude_route._hook(event) and not claude_route._compacting(event) and not claude_route.mistyped(event)
+    assert claude_route.classify(SimpleNamespace(events=[event]))[0] is None
+    (outcome, reply, *_), _, _ = session_of(tmp_path, places, built, [{"steps": [{"event": event}, {"reply": "Row 1."}]}])
+    assert outcome == "reply" and reply == "Row 1."
+
+
+def test_decisions_read_events_only_through_the_typed_accessor():
+    """Fix5, by construction: the functions that decide an outcome, a cause, a count or a stop's details read no field
+    of an event except through ``claude_route.field``: no ``.get(`` and no subscript by a constant there (the only
+    receivers allowed are named: the cause table, the bad stops, the first request's usage, which is the route's own
+    read of the stream, and the counts already read through ``field``); in the reader's order of decisions and the judge's mark, no direct read of a field
+    named in ``FIELDS``."""
+    import ast
+    import inspect
+    import textwrap
+
+    declared = {name for table in claude_route.FIELDS.values() for key in table
+                for name in (key if isinstance(key, tuple) else (key,))}
+
+    def reads(function, nested=True):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        body = tree.body[0]
+        nodes = ast.walk(body) if nested else [n for stmt in body.body for n in _direct(stmt)]
+        for node in nodes:
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                yield ast.unparse(node.func.value), (ast.unparse(node.args[0]) if node.args else "")
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and \
+                    isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                yield ast.unparse(node.value), repr(node.slice.value)
+
+    allowed = {"CAUSES", "BAD_STOPS", "first", "numbers"}  # ``numbers``: values already read through ``field``
+    assert list(reads(_a_raw_read)) and [r for r in reads(_a_raw_read, nested=False) if r[1] == "'error'"]
+    for function in (claude_route.classify, claude_route.retries, claude_route._compacting, claude_route._hook,
+                     claude_route.stream_fault, claude_route.end_fault, claude_route.mapped_usage):
+        raw = [read for read in reads(function) if read[0] not in allowed]
+        assert not raw, (function.__name__, raw)
+    for function in (claude_route.ClaudeReader.outcome, claude_route.ClaudeJudge.mark):
+        raw = [read for read in reads(function, nested=False) if read[1].strip("'\"") in declared]
+        assert not raw, (function.__name__, raw)
+
+
+def _a_raw_read(event):  # the structural test's positive control
+    return event.get("error") or event["error"]
+
+
+def _direct(node):
+    """The nodes of ``node`` outside nested functions (a mark's stream callback reads for its own checks)."""
+    import ast
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return
+    yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _direct(child)
