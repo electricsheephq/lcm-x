@@ -1602,8 +1602,9 @@ class MessageStore:
             return self.get_batch(store_ids)
         ids = sorted(set(store_ids))
         rows = {}
-        for start in range(0, len(ids), 500):
-            rows.update(self.get_batch(ids[start:start + 500]))
+        with self._read_snapshot():
+            for start in range(0, len(ids), 500):
+                rows.update(self.get_batch(ids[start:start + 500]))
         return rows
 
     @contextmanager

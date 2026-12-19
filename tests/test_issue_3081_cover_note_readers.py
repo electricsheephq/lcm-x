@@ -290,3 +290,27 @@ def test_chunked_reads_preserve_batch_rows_and_order(engine, insert_node):
     assert len(expected) == 2000
     store.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
     assert list(store.get_batch_chunked(ids).items()) == expected
+
+
+@pytest.mark.parametrize("note,count,batches", [(False, 501, [501]), (True, 2000, [500] * 4)])
+def test_stuck_window_batches_only_a_verified_note(engine, insert_node, monkeypatch, note, count, batches):
+    from hermes_lcm.stuck_window import _scan
+
+    instance, _ = engine
+    node = insert_node(instance, note=note, count=count)
+    conn = instance._store.connection
+    original = "Synthetic carrier original."
+    with conn:
+        conn.execute("UPDATE messages SET content = ? WHERE store_id = ?", (original, node.source_ids[0]))
+    head = {"role": "user", "content": instance._render_summary_part(node) + "\n\n" + original}
+    monkeypatch.setattr(instance, "_retained_escape_memo_strict", lambda: (True, {}))
+    monkeypatch.setattr(instance, "_host_uid_lineage_key", lambda: ("fixture", None))
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    trace = []
+    conn.set_trace_callback(trace.append)
+    try:
+        assert _scan(instance, [head], [head], {}, max(node.source_ids), 0, 1) == ({}, 1, "no_boundary")
+    finally:
+        conn.set_trace_callback(None)
+    selects = [sql.rsplit("IN (", 1)[-1] for sql in trace if "FROM messages WHERE store_id IN (" in sql]
+    assert [sql.count(",") + 1 for sql in selects] == batches

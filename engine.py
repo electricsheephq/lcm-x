@@ -8252,7 +8252,9 @@ class LCMEngine(
         against its DAG node; None when the content does not start with one."""
         return self._verified_lcm_summary_prefix(content)[0]
 
-    def _verified_lcm_summary_prefix(self, content: str, trial_lines=None) -> tuple[Optional[int], list[int]]:
+    def _verified_lcm_summary_prefix(
+        self, content: str, trial_lines=None, *, loaded_nodes: dict | None = None,
+    ) -> tuple[Optional[int], list[int]]:
         """(end offset, node ids) of the verified leading LCM summary parts, else (None, [])."""
         if not content.startswith("[") or "[Expand for details:" not in content:
             return None, []
@@ -8260,8 +8262,15 @@ class LCMEngine(
         session_id = getattr(self, "_session_id", "")
         if dag is None or not session_id:
             return None, []
+        get_node = self._summary_prefix_getter(content, trial_lines)
+        lookup_node = get_node
+        if loaded_nodes is not None:
+            def lookup_node(node_id):
+                node = get_node(node_id)
+                loaded_nodes[node_id] = node
+                return node
         return self._verify_summary_prefix(
-            content, self._summary_prefix_getter(content, trial_lines), lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
+            content, lookup_node, lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
         )
 
     def _summary_prefix_getter(self, content, trial_lines=None):
