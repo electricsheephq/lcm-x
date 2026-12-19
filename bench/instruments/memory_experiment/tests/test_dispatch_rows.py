@@ -57,7 +57,7 @@ def test_provider_order(fault):
                             timed_out=True, cancelled=False, crashed=None, failed=None, artifact_error=False,
                             bad_lines=int(fault == "bad_lines"), bad_bytes=int(fault == "bad_bytes"))
     state = {"proof": "failed proof" if fault == "proof" else None, "gate": []}
-    got = claude_route.ClaudeReader.outcome(None, state, child, child.events[0], False, 0, 3, 2)
+    got = claude_route.ClaudeReader.outcome(None, state, child, child.events[0], False, 0)
     assert got[0] == ("provider stop" if fault == "none" else "timeout")
 
 

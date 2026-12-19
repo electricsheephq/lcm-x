@@ -358,8 +358,9 @@ class Child:
             self.kill()
             raise Stuck("the child did not exit within the cleanup budget") from None
         for thread in self.threads[:2]:
-            thread.join(min(10, max(0.0, cleanup - time.monotonic())))
-        if any(thread.is_alive() for thread in self.threads[:2]):
+            if thread.ident is not None:  # a reader made and never started (an interrupted start) is not joined
+                thread.join(min(10, max(0.0, cleanup - time.monotonic())))
+        if any(thread.ident is None or thread.is_alive() for thread in self.threads[:2]):
             self.crashed = self.crashed or "IncompleteDrain"
             self.stop()
         if self.stopper is not None and not self.stopped.wait(max(0.0, cleanup - time.monotonic())):
@@ -665,6 +666,12 @@ class _Claude:
                 child.stop()
             with INTERRUPTS.armed():
                 ended = child.wait(deadline) and not current["cancelled"].is_set()
+            # The one reading of the clock that decides step 1: the limit covers the session from its start through
+            # its preparation, the launch, the child's run and the reading of its end, and nothing after. A stop the
+            # harness began before the deadline (a gate stop, a call outside the list) is not a timeout.
+            ended_at = time.monotonic()
+            child.timed_out = ended_at > deadline and (child.stop_started is None or child.stop_started > deadline)
+            ended = ended and not child.timed_out
             cleaned = True
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
             kept = count_files(folder)
@@ -802,7 +809,7 @@ class ClaudeReader(_Claude, SessionRoute):
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         usage["retries"] = retries(child)
-        outcome, reply, cause = self.outcome(state, child, result, ended, kept, time.monotonic() - started, seconds)
+        outcome, reply, cause = self.outcome(state, child, result, ended, kept)
         if outcome == "provider stop":
             raise provider_failure(child)
         exchange, exchange_ids = [], []
@@ -855,7 +862,8 @@ class ClaudeReader(_Claude, SessionRoute):
         """Step 5 (R11.2): each listed call has its one entry in the gate's log, and each entry its call, matched by
         the call's id and the tool's name; a call answered with the stop at the limit or the room logs its stop
         entry, matched the same way. Every answer needs a unique call in the stream; answers for matched calls
-        are compared with their own gate entries by hash. Calls left out after a gate stop need no entry.
+        are compared with their own gate entries by hash. Calls left out after a gate stop need no entry, and an
+        answer for one must be an error result.
         Returns the cause of a difference, or None."""
         calls = {use_id: state["uses"][use_id][0][len(PREFIX):] for use_id in order}
         ids = [entry.get("call") for entry in entries]
@@ -869,11 +877,13 @@ class ClaudeReader(_Claude, SessionRoute):
         if set(calls) - set(ids):
             return "a listed call in the stream has no entry in the gate's log"
         seen = {}
-        for use_id, text, _ in state["results"]:
+        for use_id, text, error in state["results"]:
             if not isinstance(use_id, str) or use_id not in state["uses"]:
                 return "the stream holds an answer without its matched call"
             if use_id in seen:
                 return "an answer for a call appears twice in the stream"
+            if use_id not in calls and not error:  # left out after a gate stop: only an error may answer it
+                return "the stream holds a successful answer for a call left out after the gate's stop"
             seen[use_id] = text
         for entry in entries:
             text = seen.get(entry["call"])
@@ -887,12 +897,13 @@ class ClaudeReader(_Claude, SessionRoute):
                 return "the answer the model saw for a call is not the one the gate gave it"
         return None
 
-    def outcome(self, state, child, result, ended, kept, took, seconds):
+    def outcome(self, state, child, result, ended, kept):
         """The one order of decisions; the first that applies decides (the README gives the same order):
         0. provider stop, after sound-stream and first-message proof, before timeout and end checks:
            provider evidence must be trustworthy; a failed provider request says nothing about an arm.
            Reader and control share this order; the judge uses the same provider precedence.
-        1. the session went over its time limit (or was cancelled): "timeout", whatever arrives after the limit;
+        1. the session went over its time limit (or was cancelled): "timeout", whatever arrives after the limit; the
+           limit runs from the session's start to the reading of the child's end, and the clock is read once, there;
         2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of its reader, a compaction,
            a hook, more than one result, an event before the first message, a failed first-message proof, files the
            command line kept, a failure of the gate): a failure with its cause;
@@ -906,9 +917,8 @@ class ClaudeReader(_Claude, SessionRoute):
         stopped = provider_failure(child)
         if stopped and not (state["proof"] or stream_fault(child) or kept):
             return "provider stop", None, str(stopped)
-        if child.timed_out or child.cancelled or took > seconds:  # 1
-            return "timeout", None, ("the session was over its time limit"
-                                     if child.timed_out or took > seconds else "cancelled")
+        if child.timed_out or child.cancelled:  # 1: decided by run_child's one reading of the clock
+            return "timeout", None, "the session was over its time limit" if child.timed_out else "cancelled"
         cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
             stream_fault(child) or \
             (f"the command line kept {kept} files for the session" if kept else None) or \
@@ -988,21 +998,23 @@ class ClaudeJudge(_Claude, Judge):
         try:
             child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw,
                                                   deadline=started + seconds)
-        except RouteError as error:
-            self.last = ({"usage": error.usage, "seconds": round(time.monotonic() - started, 3)}
-                         if error.usage.get("sessions") else None)
+        except (RouteError, OSError) as error:
+            usage = getattr(error, "usage", {})
+            self.last = ({"usage": usage, "seconds": round(time.monotonic() - started, 3)}
+                         if usage.get("sessions") else None)
+            if time.monotonic() > started + seconds:  # the clock decides first: a failure after the deadline is a timeout
+                raise RouteError("the call was over its time limit", usage) from error
             raise
         result = next((e for e in reversed(child.events) if e.get("type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         usage["retries"] = retries(child)
-        took = time.monotonic() - started
-        self.last = {"usage": usage, "seconds": round(took, 3)}
+        self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}
         answer = (result or {}).get("structured_output")
         given = answer.get("mark") if isinstance(answer, dict) else None
         stopped = provider_failure(child)
         if stopped and not (state["proof"] or stream_fault(child) or kept):
             raise stopped
-        cause = ("the call was over its time limit" if child.timed_out or child.cancelled or took > seconds else None) or \
+        cause = ("the call was over its time limit" if child.timed_out or child.cancelled else None) or \
             stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \
             (OUTSIDE if state["outside"] else None) or \
             ("the call was stopped" if not ended else None) or end_fault(child, ends=("tool_use",)) or \

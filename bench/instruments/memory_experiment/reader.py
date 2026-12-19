@@ -486,7 +486,7 @@ def _cancel_and_wait(route, done, grace=None):
 def _bounded(route, prompt, tools, exchange, seconds, grace):
     """One step within ``seconds``: (step, outcome, usage). On time out the route is cancelled and the step must end
     within ``grace``, before anything else runs at T; else ``Stuck``."""
-    box, done = {}, threading.Event()
+    box, done, started = {}, threading.Event(), time.monotonic()
 
     def run():
         try:
@@ -495,6 +495,7 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
             box["stuck"] = error
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+            box["late"] = time.monotonic() - started > seconds  # the clock decides first: a late failure is a timeout
         finally:
             done.set()
 
@@ -519,7 +520,7 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
         late = box.get("step").usage if isinstance(box.get("step"), Step) else box.get("error")
         return None, "timeout", late if isinstance(late, dict) else {}
     if "error" in box:
-        return None, "route error", box["error"] if isinstance(box["error"], dict) else {}
+        return None, "timeout" if box.get("late") else "route error", box["error"] if isinstance(box["error"], dict) else {}
     step = box.get("step")
     usage = step.usage if isinstance(step, Step) and isinstance(step.usage, dict) else {}
     valid = isinstance(step, Step) and isinstance(step.usage, dict) and (
@@ -585,6 +586,7 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
             box["stuck"] = error
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
             box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+            box["late"] = time.monotonic() - started > seconds  # the clock decides first: a late failure is a timeout
         finally:
             done.set()
 
@@ -617,7 +619,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
         counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                        if type(value := reported.get(key, 0)) is int and value >= 0})
         counts.update(requests=1, seconds=round(time.monotonic() - started, 3))
-        outcome = "timeout" if timed_out else "route error" if "error" in box or result is None else "bad reply"
+        outcome = "timeout" if timed_out or box.get("late") else "route error" if "error" in box or result is None \
+            else "bad reply"
         return outcome, None, [], counts, [{"failed": outcome, "cause": box.get("cause", "no result")}]
     counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                    if type(value := result.usage.get(key, 0)) is int and value >= 0})
