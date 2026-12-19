@@ -13,7 +13,7 @@ from hermes_lcm import command, tools
 from hermes_lcm.compaction import _LeafState
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.summary_prefix import COVER_NOTE_PREFIX
-from hermes_lcm.tokens import count_messages_tokens
+from hermes_lcm.tokens import count_messages_tokens, count_tokens
 from tests.test_issue_1124_copy_exclusion import _tagged_segment
 from tests.test_issue_3081_cover_note import (
     _append,
@@ -304,3 +304,21 @@ def test_r3b_declines_at_an_unmapped_shown_occurrence(engine):
 
     assert instance._probe_cover_note(state, _LeafState()) is None
     assert state.cover_note_declined_at == 0
+
+
+def test_note_text_has_no_repeat_payload(engine):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    planted = ("PLANTEDPAYLOAD", "HIDDENMARKER")
+    rows = [_text((word + " ") * 120, "user") for word in planted]
+    _append(instance, rows * 1000)
+    view = _history(4)
+    _append(instance, view)
+    instance._ingest_cursor = len(view)
+    _compact(instance, view)
+
+    note, = _notes(instance)
+    assert len(note.source_ids) == 2000
+    assert "2,000 stored messages (2 different texts;" in note.summary
+    assert all(word not in note.summary for word in planted)
+    assert count_tokens(note.summary) <= 120
