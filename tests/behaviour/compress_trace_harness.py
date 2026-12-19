@@ -1577,7 +1577,9 @@ def observe(case: Scenario, root: Path) -> Trace:
                                 events.append("refused-input snapshot restored including the ignored row")
                             if case.name == "stop-overflow-no-leaf":
                                 assert engine._foreground_budget.leaves == 0 and provider.calls == 0
-                                assert engine._last_compression_status == "overflow_recovery"
+                                # #3072: the bounded overhead leaves room for the whole prompt.
+                                assert returned == view and engine._last_compression_status == "noop"
+                                assert not engine._last_overflow_recovery_failed
                             if case.name == "stop-scaffold-equal":
                                 expected = [row for row in view if "IGNORE THIS ROW" not in row["content"]]
                                 assert returned == expected and engine._last_compression_status == "noop"
@@ -1669,7 +1671,7 @@ def observe(case: Scenario, root: Path) -> Trace:
                             view = returned
                     final = state(engine, canonical)
                     for name, value in final.items():
-                        if value != initial[name]:
+                        if value != initial.get(name):
                             events.append(f"attr {name}={compact(value)}")
                     events.append(f"attrs count={len(final)} sha256={hashlib.sha256(encoded(final).encode()).hexdigest()}")
                     for name, reason in sorted(canonical.excluded.items()):

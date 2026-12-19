@@ -883,8 +883,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "deferred-critical-small-backlog": {
-      "outcome_sha": "55b5a5c91917dcc4fb0362ba4fe76d477726f21ec3d7f84d7a1885037d7f9957",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "a4f4573660cdd7701dc659757b59e4ebc49f1f14831f869b82471b776af4e774",
+      "reason": "#3072. The observed 190,000 exceeds the effective 100,000 cap even though the list counts 5,147. B2 raises recovery cap 1 → 50,000, so committed assembly writes replay metadata before debt clears."
     },
     "deferred-maintenance": {
       "outcome_sha": "a1707609cf02871cfaef0afb00698151007077615adf5703a0fd8a684236221f",
@@ -899,8 +899,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "dynamic-forced-overflow": {
-      "outcome_sha": "cf681755f2050ffdafee44fa07ec8212edc3b42dd140bd485fcee4415dcaa3fd",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "88574cb23b5c93ca7c4d7db85f996e26cb858362264238bbd452f7af58991e69",
+      "reason": "#3072. B2 raises recovery cap 1 → 1,000, allowing the committed view and its replay metadata to precede the leaf-finish log."
     },
     "dynamic-fresh-tail-yield": {
       "outcome_sha": "51fb168979a37bc564500038a8d65d6a02bf482bc71dc0fd5fe07b151548fdfc",
@@ -963,8 +963,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "forced-overflow": {
-      "outcome_sha": "cf681755f2050ffdafee44fa07ec8212edc3b42dd140bd485fcee4415dcaa3fd",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "88574cb23b5c93ca7c4d7db85f996e26cb858362264238bbd452f7af58991e69",
+      "reason": "#3072. B2 raises recovery cap 1 → 1,000, allowing the committed view and its replay metadata to precede the leaf-finish log."
     },
     "fresh-tail-yield": {
       "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
@@ -1043,8 +1043,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "objective-cap-too-small": {
-      "outcome_sha": "131ef76cb32415b848d926c47fa783a88562dcaf94f6aafcaf0234ecc699e96e",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "50d190112bd69930ae7f32acabda669c1180205093437f0b78c159a67637df45",
+      "reason": "#3072. The cap still cannot fit the newest user in the committed view. The floor logs a shortfall and returns recovery context."
     },
     "optional-extraction-host-unavailable": {
       "outcome_sha": "69bbaa297438df668781db47d55da0bbdf3265277f9cce8cf88ba6fdfd755583",
@@ -1163,8 +1163,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "selection-prepared-overflow": {
-      "outcome_sha": "dd722ecaec8a92df291f78c0687e463ac64f939189730f4abbf93226b94ecb86",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "236121d3124dcdd00e31f53212bf44f953458ad6e523a4e817f5db2b4f1b010f",
+      "reason": "#3072. B2 leaves room for the prepared leaf's assembled view, which writes replay metadata before the leaf-finish log."
     },
     "selection-prepared-split": {
       "outcome_sha": "6e8ab0d3dd719fd1f11b8352742f734c645cb55a0951b04189f80fa97b89f6cb",
@@ -1229,6 +1229,26 @@
     "stop-resumed-anchor": {
       "outcome_sha": "142e3a8e0968bfef2d3498414025a94c2a068aa23b6ddbb36d1f27e94c93dcb4",
       "reason": "#3586: generated rows carry display_metadata.model_only, as on Hermes >=1.0.3"
+    },
+    "stop-hang-False-True-False": {
+      "outcome_sha": "5319c278cc903af125643514d9e336b64557c3367dc0c31feb3fab28b34ed8d0",
+      "reason": "#3072. B2 leaves room for the caller's view after the hang, so the no-leaf exit returns it without trimming."
+    },
+    "stop-hang-False-True-True": {
+      "outcome_sha": "5319c278cc903af125643514d9e336b64557c3367dc0c31feb3fab28b34ed8d0",
+      "reason": "#3072. B2 leaves room for the caller's view after the hang, so the no-leaf exit returns it without trimming."
+    },
+    "stop-hang-True-True-False": {
+      "outcome_sha": "eddb36fac9662fc3844d083ffd22775e6dccaed077be953471f17a8ba0337338",
+      "reason": "#3072. B2 leaves room for the caller's view after the hang, so the no-leaf exit returns it without trimming."
+    },
+    "stop-hang-True-True-True": {
+      "outcome_sha": "eddb36fac9662fc3844d083ffd22775e6dccaed077be953471f17a8ba0337338",
+      "reason": "#3072. B2 leaves room for the caller's view after the hang, so the no-leaf exit returns it without trimming."
+    },
+    "stop-overflow-no-leaf": {
+      "outcome_sha": "d336c277795492d737e3c3e21b2b09c856b2d58627556bff8fc33aaf1f1698cc",
+      "reason": "#3072. B2 raises recovery cap 1 → 1,000 and the whole one-turn view fits. The no-leaf exit returns it without trimming."
     }
   },
   "reconcile": {
