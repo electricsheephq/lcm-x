@@ -520,9 +520,10 @@ def _wait_worker(route, done, box, seconds, grace):
         INTERRUPTS.wait(done, max(grace, getattr(route, "cleanup_grace", 0.0)))
     if INTERRUPTS.pending():
         _cancel_and_wait(route, done)
+    finished = done.is_set()  # read first: a worker's ``Stuck`` is in ``box`` before it is done, so it goes first
     if "stuck" in box:
         raise box["stuck"]
-    if done.is_set():  # what ran, a provider's stop too, for an interrupt handled from here to the call's end
+    if finished:  # what ran, a provider's stop too, for an interrupt handled from here to the call's end
         got = box.get("result", box.get("step", box.get("provider")))
         INTERRUPTS.ran = {"usage": getattr(got, "usage", box.get("error")) or {}, "outcome": getattr(
             got, "outcome", "provider stop" if "provider" in box else "interrupted")}

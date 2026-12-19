@@ -204,20 +204,23 @@ class Account:
 
 def _polled(args, env, cwd, seconds=60):
     """A set-up check's output. Its wait polls the count: one counted before starts nothing, one during (or its time
-    limit) kills its own process group, which is proven gone as a session's child's is, else ``Stuck``."""
+    limit) ends it. On every way out its own process group is killed and proven gone, as a session's child's is (a
+    descendant may outlive a leader that ended by itself), else ``Stuck``."""
     if not INTERRUPTS.pending():
         with subprocess.Popen(args, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               text=True, start_new_session=True) as proc:
-            for _ in range(math.ceil(seconds / POLL)):
-                try:
-                    return proc.communicate(timeout=POLL)[0]
-                except subprocess.TimeoutExpired:
-                    if INTERRUPTS.pending():
-                        break
             held = SimpleNamespace(proc=proc)
-            Child.kill(held)
-            if not Child.group_gone(held, time.monotonic() + KILL_GRACE):
-                raise Stuck("a set-up check's process group is not proven gone")
+            try:
+                for _ in range(math.ceil(seconds / POLL)):
+                    try:
+                        return proc.communicate(timeout=POLL)[0]
+                    except subprocess.TimeoutExpired:
+                        if INTERRUPTS.pending():
+                            break
+            finally:
+                Child.kill(held)
+                if not Child.group_gone(held, time.monotonic() + KILL_GRACE):
+                    raise Stuck("a set-up check's process group is not proven gone")
     if INTERRUPTS.pending():
         INTERRUPTS.end()
     raise subprocess.TimeoutExpired(args, seconds)
@@ -686,7 +689,7 @@ def classify(child):
         if not tail:
             return None, {}
         last = tail[-1]
-        named = _named(*_evidence(last)[:2])
+        named = _named(*_evidence(last))  # its stop reason too, as with a result
         kind = named if field(last, "type") == "assistant" or named == "session" else "provider"
         if kind is None:
             return None, {}
@@ -994,7 +997,8 @@ class ClaudeReader(_Claude, SessionRoute):
         try:
             if outcome == "provider stop":
                 raise provider_failure(child)
-            self.bound_unknown(child, outcome == "route error", not (state["proof"] or stream_fault(child) or kept))
+            self.bound_unknown(child, outcome == "route error", not (state["proof"] or stream_fault(child) or kept or any(
+                entry.get("stop") == "gate error" for entry in state["gate"])))  # a session whose gate failed: none
         except ProviderStop as stop:
             stop.usage, self.account.unknown_in_a_row = usage, 0  # III: counted apart; a stop starts the streak again
             raise

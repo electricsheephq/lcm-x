@@ -889,3 +889,99 @@ def test_a_set_up_check_whose_group_is_not_proven_gone_is_stuck(tmp_path, places
     finally:
         signal.signal(signal.SIGINT, previous)
     reader.INTERRUPTS.count = 0
+
+
+# Bot round 1, the re-read (four named changes): each case below failed at 615a5deb9.
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_a_set_up_checks_group_is_proven_gone_on_every_way_out(tmp_path, monkeypatch, interrupted):
+    """A set-up check whose leader ends by itself (an interrupt counted meanwhile, or none) while a descendant
+    lives on: the check returns only once its whole process group is gone."""
+    import os
+    import time
+
+    program = tmp_path / "check"
+    program.write_text("#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $!\n" + ("kill -INT $PPID\n" if interrupted else "")
+                       + "exit 0\n", encoding="utf-8")
+    program.chmod(0o755)
+    with reader.INTERRUPTS.installed():
+        output = claude_route._polled([str(program)], {"PATH": "/usr/bin:/bin"}, str(tmp_path))
+        for _ in range(100):  # the counted interrupt, when sent, has reached the handler
+            if reader.INTERRUPTS.pending() or not interrupted:
+                break
+            time.sleep(0.02)
+        assert reader.INTERRUPTS.pending() == interrupted
+    reader.INTERRUPTS.count = 0
+    pid = int(output.strip())
+    for _ in range(250):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the set-up check's descendant outlived it")
+
+
+def test_a_worker_stuck_as_the_interrupt_comes_stays_stuck():
+    """The worker reports ``Stuck`` and ends just as an interrupt is counted after the wait's last look: its
+    ``Stuck`` goes first; the run never ends by the interrupt with the group unproven."""
+    import signal
+
+    box = {}
+
+    class Done:
+        calls = 0
+
+        def wait(self, seconds):
+            return False
+
+        def is_set(self):
+            Done.calls += 1
+            if Done.calls == 3:  # the worker's last moment: its ``Stuck`` in the box, then done; the interrupt
+                box["stuck"] = reader.Stuck("group unproven")
+                reader.INTERRUPTS._handler(signal.SIGINT, None)
+                return True
+            return False
+
+    route = SimpleNamespace(cancel=lambda: None, cleanup_grace=0.0)
+    with reader.INTERRUPTS.installed():
+        with pytest.raises(BaseException) as caught:  # before: a KeyboardInterrupt, which would end the test run
+            reader._wait_worker(route, Done(), box, reader.POLL, reader.POLL)
+    reader.INTERRUPTS.count = 0
+    assert isinstance(caught.value, reader.Stuck), repr(caught.value)
+
+
+@pytest.mark.parametrize("with_result", [False, True])
+def test_the_last_output_decides_first_with_or_without_a_result(with_result):
+    """An assistant error that carries a provider's status and word and a refusal of its own: the session's
+    failure, with a result and without one (before, without a result it was the provider's)."""
+    error = {"type": "assistant", "error": "rate_limit", "api_error_status": 429,
+             "message": {"content": [], "stop_reason": "refusal"}}
+    result = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+    events = [error, result] if with_result else [error]
+    assert claude_route.classify(SimpleNamespace(events=events))[0] == "session"
+
+
+def test_sessions_whose_gate_failed_start_no_unknown_streak(built, tmp_path, places):
+    """Three sessions in a row whose gate failed, each with an error result that names nothing: failed sessions,
+    never a provider's stop with the word "unknown"."""
+    rules = [{"steps": [{"server_only": "lcm_grep", "arguments": {"query": "row"}},
+                        {"event": {"type": "result", "subtype": "success", "is_error": True}}]}]
+    route = claude_route.ClaudeReader(login(fake(tmp_path, rules), places))
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    for name in ("private", "home"):
+        fixtures.private_folder(tmp_path / name, exist_ok=True)
+    export = tmp_path / "export.jsonl"
+    export.write_text("", encoding="utf-8")
+    spec = {"root": str(fixtures.REPO), "home": str(tmp_path / "home"), "counter": chain.counter(),
+            "private": str(tmp_path / "private"), "folder": str(built.folder), "arm": "A", "cap": reader.CAP,
+            "budget": prompt.ANSWERS, "definitions": tools, "export": str(export), "export_sha256": "0" * 64}
+    for _ in range(claude_route.UNKNOWN_IN_A_ROW):
+        outcome, _, _, _, log = reader.ask_session(route, fixtures.shown_for(moment, "A", tools), spec,
+                                                   seconds=60.0, grace=2.0)  # the gate fails at its first call
+        assert (outcome, log[-1].get("cause")) == ("route error", "the gate failed")
+        assert route.account.unknown_in_a_row == 0
