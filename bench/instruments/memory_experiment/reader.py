@@ -110,6 +110,16 @@ def check_seconds(seconds):
         raise RehearsalError("the time limit of a step must be finite, positive and supported by threading")
 
 
+def check_spacing(spacing):
+    if type(spacing) not in (int, float) or not math.isfinite(spacing) or spacing < 0:
+        raise RehearsalError("the spacing between sessions must be a finite number of seconds, zero or more")
+
+
+def check_tokens(window, reserve):
+    if type(window) is not int or type(reserve) is not int or window <= 0 or reserve < 0:
+        raise RehearsalError("the window must be a whole number of tokens above zero, the reserve zero or more")
+
+
 def check_room(answers):
     """The set-aside must hold at least that entry, so that no call can pass it; else the run is refused."""
     if answers <= margin():
@@ -417,7 +427,7 @@ class _Interrupts:
     the caller's handler is back is the caller's own and cannot be held: it may replace the call's outcome."""
 
     def __init__(self):
-        self.count, self.depth, self.previous = 0, 0, None
+        self.count, self.depth, self.previous, self.ran = 0, 0, None, None
 
     def _handler(self, signum, frame):  # counts, nothing else: the main thread may be anywhere when it runs
         self.count += 1
@@ -428,7 +438,8 @@ class _Interrupts:
         main = threading.current_thread() is threading.main_thread()
         outer = main and self.depth == 0
         if outer:
-            self.count, self.previous = 0, signal.signal(signal.SIGINT, self._handler)
+            self.count = 0  # before the handler is in: one it counts at once is never reset
+            self.previous = signal.signal(signal.SIGINT, self._handler)
         self.depth += main
         try:
             yield
@@ -445,6 +456,8 @@ class _Interrupts:
         """A call's outcome: ``Stuck`` as it is; else, with an interrupt counted (up to the handler's restoring),
         ``KeyboardInterrupt`` from ``end``, also after a normal return, when its child is gone; else as it ended."""
         main = threading.current_thread() is threading.main_thread()
+        if main:
+            self.ran = None  # what the call's session ran (``ran``): a late interrupt counts it apart
         with self.installed():
             try:
                 yield
@@ -452,10 +465,12 @@ class _Interrupts:
                 raise
             except BaseException as error:
                 if self.pending() and not isinstance(error, KeyboardInterrupt):
-                    self.end(error)
+                    stop = {"usage": getattr(error, "usage", None) or (self.ran or {}).get("usage"),
+                            "outcome": "provider stop"} if isinstance(error, ProviderStop) else {}
+                    self.end(error, **{**(self.ran or {}), **stop})
                 raise
         if main and self.count:
-            self.end()
+            self.end(**(self.ran or {}))
 
     def pending(self):  # only inside a region: a count left by an earlier call is never read
         return bool(self.count) and self.depth > 0 and threading.current_thread() is threading.main_thread()
@@ -505,13 +520,14 @@ def _wait_worker(route, done, box, seconds, grace):
         INTERRUPTS.wait(done, max(grace, getattr(route, "cleanup_grace", 0.0)))
     if INTERRUPTS.pending():
         _cancel_and_wait(route, done)
-        if "stuck" in box:
-            raise box["stuck"]
-        got = box.get("result", box.get("step", box.get("provider")))  # a provider's stop too: the session ran
-        INTERRUPTS.end(usage=getattr(got, "usage", box.get("error")), outcome=getattr(
-            got, "outcome", "provider stop" if "provider" in box else "interrupted"))
     if "stuck" in box:
         raise box["stuck"]
+    if done.is_set():  # what ran, a provider's stop too, for an interrupt handled from here to the call's end
+        got = box.get("result", box.get("step", box.get("provider")))
+        INTERRUPTS.ran = {"usage": getattr(got, "usage", box.get("error")) or {}, "outcome": getattr(
+            got, "outcome", "provider stop" if "provider" in box else "interrupted")}
+        if INTERRUPTS.pending():  # a worker not done is the caller's: stuck, never an interrupt's end
+            INTERRUPTS.end(**INTERRUPTS.ran)
     return not ended
 
 
@@ -594,8 +610,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
     before the clock starts: it is in no limit and in no reported time."""
     getattr(route, "pause", lambda: None)()
-    if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once
-        INTERRUPTS.end()
+    if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once, set up, no tokens
+        INTERRUPTS.end(usage={})
     if interval is not None:
         interval.append(time.time())
     box, started, done = {}, time.monotonic(), threading.Event()

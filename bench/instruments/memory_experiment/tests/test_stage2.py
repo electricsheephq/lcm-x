@@ -998,7 +998,7 @@ def test_the_person_sheet_reads_back(ran, tmp_path):
     for row in rows:
         row["person"] = key[row["id"]]["mark"] if row is not rows[0] else row["marks"][-1]
     filled.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    found = chain.person(ran.out, filled)
+    found = chain.person(ran.out, filled, json.loads((ran.out / chain.PUBLIC).read_text()))
     counted = [row for row in rows if key[row["id"]]["mark"] not in (marks.LIMIT, None)]
     assert sum(compared for compared, _ in found.values()) == len(counted)
     assert "Person against" in chain.reading(ran.out, filled)
@@ -1546,7 +1546,7 @@ def test_unicode_line_files_survive_kill_and_resume(main, tmp_path, separator):
     filled = tmp_path / "filled.jsonl"
     with filled.open("w") as stream:
         marks.write_lines(stream, sheet)
-    assert chain.person(out, filled) == {"judge": (1, 0)}
+    assert chain.person(out, filled, json.loads((out / chain.PUBLIC).read_text())) == {"judge": (1, 0)}
     assert chain.chain(built, path, out, route, judge) == record
 
 
@@ -2056,7 +2056,7 @@ def test_person_rejects_rows_missing_from_key(ran, tmp_path):
     filled = tmp_path / "filled.jsonl"
     filled.write_text(json.dumps(row) + "\n")
     with pytest.raises(RehearsalError, match="row.*key"):
-        chain.person(ran.out, filled)
+        chain.person(ran.out, filled, json.loads((ran.out / chain.PUBLIC).read_text()))
 
 
 @pytest.mark.parametrize("content", ["{", "[]", "null", "{}", '{"session":"s"}', b"\xff"])
@@ -2078,3 +2078,51 @@ def test_malformed_moment_read_invalidates_even_after_restoration(ran, tmp_path,
     monkeypatch.setattr(Path, "read_text", reading)
     with pytest.raises(RehearsalError, match="invalid"):
         invoke()
+
+
+# Bot round 1 (pull request 3713): each case below failed on the head the round reviewed.
+
+
+def test_a_failed_judging_of_a_case_done_anew_is_not_repeated_under_its_old_id(ran, tmp_path, monkeypatch):
+    """A case done anew gets new blind ids: a failed judging saved under an old id stays in the record of
+    judgings and is not tried again (before, the continued run failed on it every time)."""
+    out = tmp_path / "run"
+    private = out / chain.PRIVATE
+
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+    real = marks.ScriptedJudge.mark
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", lambda self, item: (_ for _ in ()).throw(ValueError("fault")))
+    invoke()
+    path = private / chain.CASES / "case-0.json"
+    old = {line["id"] for line in chain.load(path)["arms"].values()}
+    assert any("cause" in chain.load(private / chain.JUDGED)[i] for i in old & set(chain.load(private / chain.JUDGED)))
+    saved = chain.load(path)
+    saved["sha256"] = {}  # case 0 is done anew
+    chain.write(path, saved)
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", real)
+    before = chain.load(private / chain.JUDGED)
+    record = invoke()
+    new = {line["id"] for line in chain.load(path)["arms"].values()}
+    judged = chain.load(private / chain.JUDGED)
+    assert old.isdisjoint(new) and all("cause" not in judged[i] for i in new & set(judged))
+    assert {i: judged[i] for i in old & set(before)} == {i: before[i] for i in old & set(before)}  # kept as they were
+    assert record["complete"]
+
+
+def test_a_person_key_ahead_of_its_record_is_refused(ran, tmp_path):
+    """The person's key and the published record must hold the same machine marks: a key written ahead of its
+    record (a continued run read in between, or cut off there) is refused, never compared half new."""
+    out = tmp_path / "copy"
+    shutil.copytree(ran.out, out)
+    key = json.loads((out / chain.PRIVATE / "person-key.json").read_text())
+    rows = [json.loads(line) for line in (out / chain.PRIVATE / "person-sheet.jsonl").read_text().splitlines()]
+    filled = tmp_path / "filled.jsonl"
+    filled.write_text("".join(json.dumps({**row, "person": row["marks"][0]}) + "\n" for row in rows))
+    assert "Person against" in chain.reading(out, filled)
+    first = rows[0]["id"]
+    key[first] = {**key[first], "mark": next(m for m in rows[0]["marks"] if m != key[first]["mark"]), "by": "judge"}
+    chain.write(out / chain.PRIVATE / "person-key.json", key)
+    with pytest.raises(RehearsalError, match="differ"):
+        chain.reading(out, filled)

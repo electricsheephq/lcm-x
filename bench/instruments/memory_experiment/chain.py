@@ -457,6 +457,7 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
           reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS):
     """Run every case of every built moment on every arm, mark the replies and write the records."""
     reader.check_seconds(step_seconds)
+    reader.check_tokens(window, reserve)
     out = Path(out).resolve()
     refuse_output(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -590,8 +591,9 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             write(private / "stopped.json", {"control": True, "cause": "a route did not end after its time limit"})
             raise reader.StuckRun(str(stuck)) from None
     judged = load(private / JUDGED, {})
-    repeated = {line_id for line_id, entry in judged.items() if "cause" in entry}
     ids = {(i, arm): line["id"] for i, r in results.items() for arm, line in r["arms"].items()}
+    repeated = {line_id for line_id, entry in judged.items()  # a reply of this run only: a case done anew has new ids
+                if "cause" in entry and line_id in ids.values()}
     pending = {(i, arm): line["reply"] or "" for i, r in results.items() for arm, line in r["arms"].items()
                if "mark" not in line["entry"] and "reason" not in line["entry"] and line["id"] not in judged}
     items = marks.judge_items(pending, cases, ids) + [judged[k]["item"] for k in repeated]
@@ -724,11 +726,16 @@ def session_record(record, private, judged):
                       "judge": sum(bool(a.get("usage")) for e in judged.values() for a in [*e.get("earlier", []), e])})
 
 
-def person(out, filled):
-    """The person's filled sheet against the machine's marks: (rows compared, rows that differ) by who marked."""
+def person(out, filled, record):
+    """The person's filled sheet against the machine's marks: (rows compared, rows that differ) by who marked. The
+    key's marks must be those of the published record: a key written ahead of its record is refused, not mixed."""
     if not (Path(out) / PRIVATE / "person-key.json").is_file():
         raise RehearsalError("the person's key is missing from this run folder")
     key = json.loads((Path(out) / PRIVATE / "person-key.json").read_text(encoding="utf-8"))
+    published = {(row["case"], arm): (e.get("mark"), e.get("by")) for row in record["cases"]
+                 for arm, e in row["arms"].items()}
+    if any(published.get((e["case"], e["arm"])) != (e["mark"], e["by"]) for e in key.values()):
+        raise RehearsalError("the person's key and the run's record differ; run the same command to continue the run")
     found = {}
     with open(filled, encoding="utf-8") as stream:
         for line in stream:
@@ -751,4 +758,4 @@ def reading(out, filled=None):
     if (Path(out) / PRIVATE / "invalid.json").exists():
         raise RehearsalError("this run folder is marked invalid and cannot be read")
     record = read.load_public(Path(out) / PUBLIC, RUN)
-    return render(record, person(out, filled) if filled else None)
+    return render(record, person(out, filled, record) if filled else None)

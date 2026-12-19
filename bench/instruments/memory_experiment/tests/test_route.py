@@ -1742,16 +1742,22 @@ def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone
 def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built, tmp_path, places, first, kind):
     steps = [{"event": {"type": "assistant", "message": {"id": "first", "usage": first, "content": []}}},
              {"reply": "right" if kind == "judge" else "row 1"}]
+    malformed = isinstance(first, list)  # bot round 1: a message's usage is read, so a wrong type is unsound
     if kind == "reader":
         (outcome, _, _, usage, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
-        assert outcome == "reply", log
+        assert (outcome, "wrong type" in str(log[-1].get("cause"))) == (("route error", True) if malformed else
+                                                                        ("reply", False)), log
     else:
         judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": steps}]), places))
-        assert judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
-                           "marks": list(marks.MARKS)}) == "right"
+        item = {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}
+        if malformed:
+            with pytest.raises(claude_route.RouteError, match="wrong type"):
+                judge.mark(item)
+        else:
+            assert judge.mark(item) == "right"
         usage = judge.last["usage"]
-    assert usage["provider_prompt_tokens"] == 0
-    assert usage["usage_malformed"] == int(isinstance(first, list))
+    assert usage["provider_prompt_tokens"] == 0 and usage["sessions"] == 1
+    assert usage["usage_malformed"] == int(malformed)
 
 
 @pytest.mark.parametrize("kind", ["reader", "judge"])
@@ -2723,8 +2729,10 @@ def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
     import signal
     import threading
 
-    program = tmp_path / "slow-claude"
-    program.write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+    program = tmp_path / "slow-claude"  # bot round 1: it outlives every grace, and it has a descendant
+    ready, descendant = tmp_path / "ready", tmp_path / "descendant"
+    program.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {descendant}\ntouch {ready}\nexec sleep 30\n",
+                       encoding="utf-8")
     program.chmod(0o755)
     started, real_popen, main = [], subprocess.Popen, threading.main_thread()
 
@@ -2740,11 +2748,30 @@ def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
                 if when == "before":
                     signal.raise_signal(signal.SIGINT)
                 else:
-                    threading.Timer(0.3, signal.pthread_kill, (main.ident, signal.SIGINT)).start()
+                    def when_ready():  # the check's child runs, its descendant too: then the interrupt
+                        for _ in range(400):
+                            if ready.exists():
+                                break
+                            time.sleep(0.025)
+                        signal.pthread_kill(main.ident, signal.SIGINT)
+
+                    threading.Thread(target=when_ready, daemon=True).start()
                 claude_route.Account.check(str(program), home=places.home, temp=places.temp)
     finally:
         signal.signal(signal.SIGINT, previous)
-    assert (not started) if when == "before" else time.monotonic() - begun < sum(claude_route.STOP_GRACE) + 1
+    if when == "before":
+        assert not started
+        return
+    assert ready.exists() and time.monotonic() - begun < 10  # not the child's own end, 30 s away
+    pid = int(descendant.read_text())
+    for _ in range(250):  # its whole group: the descendant is gone too
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("the set-up check's descendant outlived the interrupt")
 
 
 def test_the_command_never_puts_the_handler_back(built, tmp_path, monkeypatch):

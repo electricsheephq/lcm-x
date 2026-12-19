@@ -25,11 +25,12 @@ import threading
 import time
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .reader import INTERRUPTS, LIMIT, OMITTED, POLL, SessionResult, SessionRoute, Stuck, ProviderStop
+from .reader import INTERRUPTS, LIMIT, OMITTED, POLL, SessionResult, SessionRoute, Stuck, ProviderStop, check_spacing
 from .prompt import whole
 
 MODEL = "claude-opus-5-5"
@@ -47,7 +48,7 @@ BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_tu
 OUTSIDE = "a call outside the list"
 # Every field of a stream's events that the route reads to decide an outcome, a cause, a count or a stop's details,
 # by event type and key (a pair: a key inside an object), with its type; absent or null is allowed. ``field`` is the
-# only reader, and returns nothing for a pair not declared here; ``stream_fault`` checks them all (a wrong type: unsound).
+# only reader, and refuses a pair not declared here; ``stream_fault`` checks them all (a wrong type: unsound).
 WORD, NUM, COUNT, MAP = (str,), (int, float), (int,), (dict,)
 TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 FIELDS = {
@@ -58,7 +59,8 @@ FIELDS = {
     "system": {"status": WORD, "attempt": COUNT, "error_status": NUM, "error": WORD, "usage_limit": MAP,
                ("usage_limit", "resets_at"): NUM},
     "assistant": {"error": WORD, "api_error_status": NUM, "message": MAP, ("message", "content"): (list,),
-                  ("message", "stop_reason"): WORD},
+                  ("message", "stop_reason"): WORD, ("message", "usage"): MAP,
+                  **{("message", "usage", key): COUNT for key in TOKENS}},
     "rate_limit_event": {"rate_limit_info": MAP, ("rate_limit_info", "status"): WORD,
                          ("rate_limit_info", "resetsAt"): NUM},
 }
@@ -201,17 +203,21 @@ class Account:
 
 
 def _polled(args, env, cwd, seconds=60):
-    """A set-up check's output. Its wait polls the count: one counted before starts nothing, one during kills it."""
+    """A set-up check's output. Its wait polls the count: one counted before starts nothing, one during (or its time
+    limit) kills its own process group, which is proven gone as a session's child's is, else ``Stuck``."""
     if not INTERRUPTS.pending():
         with subprocess.Popen(args, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              text=True) as proc:
+                              text=True, start_new_session=True) as proc:
             for _ in range(math.ceil(seconds / POLL)):
                 try:
                     return proc.communicate(timeout=POLL)[0]
                 except subprocess.TimeoutExpired:
                     if INTERRUPTS.pending():
                         break
-            proc.kill()
+            held = SimpleNamespace(proc=proc)
+            Child.kill(held)
+            if not Child.group_gone(held, time.monotonic() + KILL_GRACE):
+                raise Stuck("a set-up check's process group is not proven gone")
     if INTERRUPTS.pending():
         INTERRUPTS.end()
     raise subprocess.TimeoutExpired(args, seconds)
@@ -449,10 +455,10 @@ def mapped_usage(result, first):
     """R8: the provider's usage as the harness counts it. Input that was not read from the cache, cache reads apart,
     output; the first request's whole input beside the harness's count of the prompt. A result without usage, or with
     none on an error, is "usage unknown"."""
-    usage = field(result, "usage") or {}
+    usage = field(result, "usage", "result") or {}
     malformed = any("usage" in (key, key[0]) for key in mistyped(result)) or \
         (first is not None and not isinstance(first, dict))  # the first request's usage: the route's own read
-    numbers = {key: field(result, ("usage", key)) or 0 for key in TOKENS}
+    numbers = {key: field(result, ("usage", key), "result") or 0 for key in TOKENS}
     found = {"input_tokens": numbers["input_tokens"] + numbers["cache_creation_input_tokens"],
              "cached_tokens": numbers["cache_read_input_tokens"], "output_tokens": numbers["output_tokens"],
              "retries": 0, "sessions": 1}
@@ -591,7 +597,7 @@ UNKNOWN_IN_A_ROW = 3
 
 
 def retries(child):
-    return max((field(e, "attempt") or 0 for e in child.events if field(e, "type") == "system" and
+    return max((field(e, "attempt", "system") or 0 for e in child.events if field(e, "type") == "system" and
                 field(e, "subtype") == "api_retry"), default=0)
 
 
@@ -606,8 +612,13 @@ def _declared(event):
     return {**FIELDS["*"], **FIELDS.get(kind, {})} if isinstance(kind, str) else FIELDS["*"]
 
 
-def field(event, key):  # the value; None when absent, null, of a wrong type (unsound) or not declared
-    value, kinds = _raw(event, key), _declared(event).get(key, ())
+def field(event, key, kind="*"):
+    """The value of ``key`` on an event of type ``kind``; None when absent, null, of a wrong type (unsound) or on an
+    event of another type. A pair the table does not declare is refused, whatever the event: a mistake, never None."""
+    kinds = {**FIELDS["*"], **FIELDS.get(kind, {})}.get(key) if kind in FIELDS else None
+    if kinds is None:
+        raise LookupError(f"the route reads an undeclared field ({kind}, {key})")
+    value = _raw(event, key) if kind == "*" or _raw(event, "type") == kind else None
     return value if type(value) in kinds else None
 
 
@@ -629,6 +640,13 @@ def _named(status=None, error=None, terminal=None, stop=None, subtype=None):
     return None
 
 
+def _evidence(event):
+    """(status, word, None, stop reason) of a retry or an assistant error, each read under its own kind's key."""
+    return (field(event, "error_status", "system") or field(event, "api_error_status", "assistant"),
+            field(event, "error", "system") or field(event, "error", "assistant"), None,
+            field(event, ("message", "stop_reason"), "assistant"))
+
+
 def classify(child):
     """(kind, details): "provider", "session", "unknown" or None (no error evidence). Only evidence AFTER the
     model's last output counts besides the result: a failure the command line recovered from says nothing. With a
@@ -643,21 +661,21 @@ def classify(child):
     stop = getattr(child, "events_at_stop", None)
     events = [e for e in (child.events if stop is None else child.events[:stop]) if isinstance(e, dict)]
     result = next((e for e in reversed(events) if field(e, "type") == "result"), None)
-    output = max((i for i, e in enumerate(events) if field(e, "type") == "assistant" and not field(e, "error") and
-                  field(e, ("message", "content"))), default=-1)
-    if output >= 0 and _named(stop=field(events[output], ("message", "stop_reason"))) == "session":
+    output = max((i for i, e in enumerate(events) if field(e, "type") == "assistant" and
+                  not field(e, "error", "assistant") and field(e, ("message", "content"), "assistant")), default=-1)
+    if output >= 0 and _named(stop=field(events[output], ("message", "stop_reason"), "assistant")) == "session":
         return "session", {}  # the last output decides first: a refusal or a limit of its own
     after = events[output + 1:]
     retry = [e for e in after if field(e, "type") == "system" and field(e, "subtype") == "api_retry"]
     rejected = [e for e in after if field(e, "type") == "rate_limit_event" and
-                field(e, ("rate_limit_info", "status")) == "rejected"]
-    errors = [e for e in after if field(e, "type") == "assistant" and field(e, "error")]
+                field(e, ("rate_limit_info", "status"), "rate_limit_event") == "rejected"]
+    errors = [e for e in after if field(e, "error", "assistant")]
     if result is not None:
-        status, terminal, subtype = (field(result, key) for key in ("api_error_status", "terminal_reason", "subtype"))
-        named = [_named(status, None, terminal, field(result, "stop_reason"), subtype),
-                 *[_named(field(e, "error_status"), field(e, "error"), None, field(e, ("message", "stop_reason")))
-                   for e in reversed(after) if e in retry or e in errors]]
-        if not (field(result, "is_error") is True or status is not None or terminal == "api_error" or
+        status, terminal, subtype = (field(result, "api_error_status", "result"),
+                                     field(result, "terminal_reason", "result"), field(result, "subtype"))
+        named = [_named(status, None, terminal, field(result, "stop_reason", "result"), subtype),
+                 *[_named(*_evidence(e)) for e in reversed(after) if e in retry or e in errors]]
+        if not (field(result, "is_error", "result") is True or status is not None or terminal == "api_error" or
                 subtype != "success" or "session" in named):
             return None, {}
         kind = "session" if "session" in named else \
@@ -668,18 +686,19 @@ def classify(child):
         if not tail:
             return None, {}
         last = tail[-1]
-        named = _named(field(last, "error_status"), field(last, "error"))
+        named = _named(*_evidence(last)[:2])
         kind = named if field(last, "type") == "assistant" or named == "session" else "provider"
         if kind is None:
             return None, {}
     details = {}
     for e in after:  # like the kind: nothing from before the model's last output
-        status = field(e, "api_error_status") or field(e, "error_status")
+        status, error = field(e, "api_error_status", "result") or _evidence(e)[0], _evidence(e)[1]
         if status is not None:
             details["status"] = status
-        if field(e, "error") in PROVIDER_ERRORS:
-            details["error"] = field(e, "error")
-        reset = field(e, ("usage_limit", "resets_at")) or field(e, ("rate_limit_info", "resetsAt"))
+        if error in PROVIDER_ERRORS:
+            details["error"] = error
+        reset = field(e, ("usage_limit", "resets_at"), "system") or \
+            field(e, ("rate_limit_info", "resetsAt"), "rate_limit_event")
         if reset is not None:
             details["reset"] = reset
     return kind, details
@@ -693,12 +712,12 @@ def provider_failure(child):
 
 def _compacting(event):
     return field(event, "type") == "system" and field(event, "subtype") != "api_retry" and any(
-        "compact" in str(field(event, key) or "").lower() for key in ("subtype", "status"))
+        "compact" in str(value or "").lower() for value in (field(event, "subtype"), field(event, "status", "system")))
 
 
 def _hook(event):
-    return field(event, "subtype") != "api_retry" and any("hook" in str(field(event, key) or "").lower()
-                                                           for key in ("type", "subtype"))
+    return field(event, "subtype") != "api_retry" and any("hook" in str(value or "").lower()
+                                                           for value in (field(event, "type"), field(event, "subtype")))
 
 
 def stream_fault(child):
@@ -734,15 +753,15 @@ def end_fault(child, ends=("end_turn",)):
     if not results:
         return "the session gave no result"
     result = results[0]
-    stops = [field(result, "stop_reason")] + [field(e, ("message", "stop_reason")) for e in events
-                                              if field(e, "type") == "assistant"]
+    stops = [field(result, "stop_reason", "result")] + [field(e, ("message", "stop_reason"), "assistant")
+                                                        for e in events]
     bad = next((stop for stop in stops if stop in BAD_STOPS), None)
     if bad:
         return f"the session stopped with {BAD_STOPS[bad]}"
-    if field(result, "stop_reason") not in ends:
-        return "the session's stop reason is not the end of a turn" if field(result, "stop_reason") is None else \
-            f"the session stopped with {_field(field(result, 'stop_reason'))}, not {' or '.join(ends)}"
-    if field(result, "subtype") != "success" or field(result, "is_error"):
+    if field(result, "stop_reason", "result") not in ends:
+        return "the session's stop reason is not the end of a turn" if field(result, "stop_reason", "result") is None \
+            else f"the session stopped with {_field(field(result, 'stop_reason', 'result'))}, not {' or '.join(ends)}"
+    if field(result, "subtype") != "success" or field(result, "is_error", "result"):
         return f"the session ended with {field(result, 'subtype')}"
     if classify(child)[0] is not None:  # a session cause, or any error the result reports, with an ordinary end
         return "the session's result reports an error"
@@ -760,6 +779,7 @@ class _Claude:
     running."""
 
     def __init__(self, account, *, spacing=0.0, python=None):
+        check_spacing(spacing)
         self.account, self.claude, self.spacing = account, account.claude, float(spacing)
         self.home, self.temp = account.home, account.temp
         self.python = python or sys.executable
@@ -1081,14 +1101,15 @@ class ClaudeReader(_Claude, SessionRoute):
         6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
         Returns (outcome, reply, private cause)."""
         stopped = provider_failure(child)
-        if stopped and not (state["proof"] or stream_fault(child) or kept):
+        gate_failed = any(entry.get("stop") == "gate error" for entry in state["gate"])
+        if stopped and not (state["proof"] or stream_fault(child) or kept or gate_failed):
             return "provider stop", None, str(stopped)
         if child.timed_out or child.cancelled:  # 1: decided by run_child's one reading of the clock
             return "timeout", None, "the session was over its time limit" if child.timed_out else "cancelled"
         cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
             stream_fault(child) or \
             (f"the command line kept {kept} files for the session" if kept else None) or \
-            ("the gate failed" if any(entry.get("stop") == "gate error" for entry in state["gate"]) else None)
+            ("the gate failed" if gate_failed else None)
         if cause:  # 2
             return "route error", None, cause
         if state["outside"]:  # 3
@@ -1108,7 +1129,7 @@ class ClaudeReader(_Claude, SessionRoute):
         cause = end_fault(child)  # 6
         if cause:
             return "route error", None, cause
-        reply = field(result, "result")
+        reply = field(result, "result", "result")
         if not reply or not reply.strip():
             return "route error", None, "the session gave an empty result"
         return "reply", reply, None
@@ -1142,8 +1163,8 @@ class ClaudeJudge(_Claude, Judge):
     def mark(self, item, seconds=600.0):
         """Provider stop follows sound-stream proof and precedes timeout/end checks, as for reader/control."""
         self.pause()
-        if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once
-            INTERRUPTS.end()
+        if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once, set up, no tokens
+            INTERRUPTS.end(usage={})
         started = time.monotonic()
         schema = json.dumps({"type": "object", "properties": {"mark": {"type": "string", "enum": list(item["marks"])}},
                              "required": ["mark"], "additionalProperties": False})
@@ -1169,18 +1190,18 @@ class ClaudeJudge(_Claude, Judge):
             raise
         except Exception as error:  # a launch, a thread start or a route error: the clock decides first
             usage = getattr(error, "usage", None) or {}
-            self.last = ({"usage": usage, "seconds": round(time.monotonic() - started, 3)}
-                         if usage.get("sessions") else None)
+            self.last, INTERRUPTS.ran = ({"usage": usage, "seconds": round(time.monotonic() - started, 3)}
+                                         if usage.get("sessions") else None), {"usage": usage}
             if time.monotonic() > started + seconds:  # the clock decides first: a failure after the deadline is a timeout
                 raise RouteError("the call was over its time limit", usage) from error
             raise
         result = next((e for e in reversed(child.events) if field(e, "type") == "result"), None)
         usage = mapped_usage(result, state["first"])
         usage["retries"] = retries(child)
-        self.last = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}
+        self.last, INTERRUPTS.ran = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}, {"usage": usage}
         if INTERRUPTS.pending():  # its own wait saw it: the group is proven gone; the judging ran, counted apart
             INTERRUPTS.end(usage=usage)
-        given = field(result, ("structured_output", "mark"))
+        given = field(result, ("structured_output", "mark"), "result")
         stopped = provider_failure(child)
         if stopped and not (state["proof"] or stream_fault(child) or kept):
             stopped.usage, self.account.unknown_in_a_row = usage, 0

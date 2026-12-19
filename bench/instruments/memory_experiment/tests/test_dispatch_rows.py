@@ -621,3 +621,271 @@ def _direct(node):
     yield node
     for child in ast.iter_child_nodes(node):
         yield from _direct(child)
+
+
+# Bot round 1 (pull request 3713): each case below failed on the head the round reviewed.
+
+
+def test_every_field_the_route_reads_is_declared_and_an_undeclared_one_is_refused():
+    """By construction: every call of ``field`` names a (kind, key) pair the table declares, and the accessor
+    refuses an undeclared pair whatever the event, so a read under another kind's key (an assistant's status read
+    as ``error_status``) is a mistake that fails here, never a silent nothing."""
+    import ast
+    import inspect
+
+    with pytest.raises(LookupError):
+        claude_route.field({"type": "assistant", "error_status": 429}, "error_status", "assistant")
+    assert claude_route.field({"type": "assistant", "api_error_status": 429}, "api_error_status", "assistant") == 429
+    assert claude_route.field({"type": "system", "api_error_status": 429}, "api_error_status", "assistant") is None
+    calls = [node for node in ast.walk(ast.parse(inspect.getsource(claude_route)))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "field"]
+    assert len(calls) > 30
+    for node in calls:
+        kind = ast.literal_eval(node.args[2]) if len(node.args) > 2 else "*"
+        try:
+            keys = [ast.literal_eval(node.args[1])]
+        except ValueError:  # a key built from the token names: each of them
+            keys = [eval(ast.unparse(node.args[1]), {"key": token}) for token in claude_route.TOKENS]
+        for key in keys:
+            assert key in {**claude_route.FIELDS["*"], **claude_route.FIELDS[kind]}, ast.unparse(node)
+
+
+def _events_of_every_kind():
+    full = {"subtype": "api_retry", "status": "x", "attempt": 1, "error_status": 429, "error": "rate_limit",
+            "api_error_status": 429, "message": {"content": [{"type": "text", "text": "x"}], "stop_reason": "end_turn",
+                                                  "usage": {"input_tokens": 1}},
+            "rate_limit_info": {"status": "rejected", "resetsAt": 1}, "usage_limit": {"resets_at": 1},
+            "is_error": True, "terminal_reason": "api_error", "stop_reason": "end_turn", "result": "x",
+            "usage": {"input_tokens": 1}, "structured_output": {"mark": "right"}}
+    kinds = (*claude_route.KNOWN_EVENTS, "other")
+    return [*({"type": kind} for kind in kinds), *({**full, "type": kind} for kind in kinds), {}, 5, None, []]
+
+
+def test_every_decision_reads_events_of_every_kind_in_every_role():
+    """The accessor's refusal fires only on a mistake of the code, never on what a stream holds: every decision
+    function reads events of every kind, an unknown kind, a type-less event and a non-object, before and after the
+    model's last output, as the result and with no result, without an error."""
+    output = {"type": "assistant", "message": {"content": [{"type": "text", "text": "x"}], "stop_reason": "end_turn"}}
+    result = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+    for event in _events_of_every_kind():
+        for events in ([event], [output, event], [event, output], [output, event, result], [event, result]):
+            child = SimpleNamespace(events=events, crashed=None, failed=None, artifact_error=None, bad_bytes=0,
+                                    bad_lines=0)
+            claude_route.classify(child), claude_route.stream_fault(child), claude_route.end_fault(child)
+            claude_route.retries(child), claude_route.provider_failure(child)
+            claude_route.mapped_usage(event if isinstance(event, dict) else None, None)
+            claude_route._hook(event if isinstance(event, dict) else {})
+
+
+@pytest.mark.parametrize("status, want", [(429, "provider"), (400, "session")])
+@pytest.mark.parametrize("with_result", [True, False])
+def test_an_assistant_error_status_reaches_the_classification(status, want, with_result):
+    """An assistant error after the last output carries its status as ``api_error_status``: 429 names the
+    provider and 400 the session, with a result and without one (before, the status was read under the system
+    retry's key and was lost)."""
+    error = {"type": "assistant", "error": "unknown", "api_error_status": status, "message": {"content": []}}
+    result = {"type": "result", "subtype": "success", "is_error": True, "terminal_reason": "api_error"} \
+        if status == 400 else {"type": "result", "subtype": "error_during_execution", "is_error": True}
+    events = [error, result] if with_result else [error]
+    kind, details = claude_route.classify(SimpleNamespace(events=events))
+    assert (kind, details.get("status")) == (want, status)
+
+
+def test_a_count_made_as_the_handler_is_installed_is_kept(monkeypatch):
+    """An interrupt counted in the instant after the counting handler is installed is not reset to zero."""
+    import signal
+
+    real = signal.signal
+
+    def installing(signum, handler):
+        previous = real(signum, handler)
+        if handler == reader.INTERRUPTS._handler:
+            handler(signum, None)  # a SIGINT handled right after the install
+        return previous
+
+    monkeypatch.setattr(signal, "signal", installing)
+    with reader.INTERRUPTS.installed():
+        assert reader.INTERRUPTS.pending()
+    reader.INTERRUPTS.count = 0
+
+
+@pytest.mark.parametrize("window, kind", [(w, k) for w in ("pause", "late") for k in ("reader", "control", "judge")]
+                         + [("provider", "reader"), ("provider", "judge")])
+def test_a_session_set_up_or_finished_when_a_late_interrupt_comes_is_counted_apart(built, tmp_path, places,
+                                                                                    monkeypatch, window, kind):
+    """An interrupt in the pause before a session (set up, never launched: no tokens) or after the main thread's
+    last look at the count (the session finished, or stopped by its provider: its usage and outcome kept): after a
+    continued run, started = counted + abandoned for readers, controls and judgings."""
+    import signal
+    import threading
+
+    stop = {"mode": "provider_status", "steps": []}
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              stop if (window, kind) == ("provider", "reader") else {"steps": [{"reply": "row 9"}]}],
+                   [stop if (window, kind) == ("provider", "judge") else {"steps": [{"reply": "wrong"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    judge = claude_route.ClaudeJudge(route.account)
+    out, sent, main = tmp_path / "run", [], threading.main_thread()
+    real_ask, real_pause, real_wait = reader.ask_session, claude_route._Claude.pause, reader._wait_worker
+    real_failure = claude_route.provider_failure
+    current = {"kind": None}
+
+    def ask_session(route_, shown, *args, **kwargs):
+        current["kind"] = "control" if prompt.CONTROL in shown.user else "reader"
+        return real_ask(route_, shown, *args, **kwargs)
+
+    def due():
+        if not sent and current["kind"] == kind:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+    def pause(self):
+        current["kind"] = "judge" if isinstance(self, claude_route.ClaudeJudge) else current["kind"]
+        if window == "pause":
+            due()
+        return real_pause(self)
+
+    def wait_worker(*args):
+        got = real_wait(*args)
+        if window != "pause":
+            due()  # after the main thread's last look at the count, during the result's conversion
+        return got
+
+    def provider_failure(child):
+        if window != "pause" and current["kind"] == "judge" and threading.current_thread() is main:
+            due()  # the judge's: after its own look at the count
+        return real_failure(child)
+
+    monkeypatch.setattr(reader, "ask_session", ask_session)
+    monkeypatch.setattr(claude_route._Claude, "pause", pause)
+    monkeypatch.setattr(reader, "_wait_worker", wait_worker)
+    monkeypatch.setattr(claude_route, "provider_failure", provider_failure)
+    with pytest.raises(KeyboardInterrupt):
+        chain.chain(built.base / "built", built.path, out, route, judge)
+    monkeypatch.undo()
+    fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                    {"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "wrong"}]}])
+    record = chain.chain(built.base / "built", built.path, out, route, judge)
+    assert sent and record["abandoned"]["sessions"][kind] >= 1
+    if window == "pause":
+        assert sum(record["abandoned"]["tokens"][kind].values()) == 0
+    if window == "provider":
+        assert record["abandoned"]["outcomes"].get("provider stop") == 1
+    for name in chain.KINDS_OF_SESSION:
+        assert record["sessions_started"][name] == record["sessions_counted"][name] + \
+            record["abandoned"]["sessions"][name], name
+
+
+def test_an_interrupt_after_the_last_look_while_the_worker_is_not_done_is_the_callers(monkeypatch):
+    """The worker has not ended and an interrupt is counted after the wait's last look at the count: the wait
+    returns its time-out (the caller then stops as stuck); it never ends the run by the interrupt first."""
+    import signal
+
+    class Done:  # never set; the interrupt comes as the wait reads, the third time, whether the worker is done
+        calls = 0
+
+        def wait(self, seconds):
+            return False
+
+        def is_set(self):
+            Done.calls += 1
+            if Done.calls == 3:
+                reader.INTERRUPTS._handler(signal.SIGINT, None)
+            return False
+
+    route = SimpleNamespace(cancel=lambda: None, cleanup_grace=0.0)
+    with reader.INTERRUPTS.installed():
+        assert reader._wait_worker(route, Done(), {}, reader.POLL, reader.POLL) is True
+        assert reader.INTERRUPTS.pending() and Done.calls == 3
+    reader.INTERRUPTS.count = 0
+
+
+@pytest.mark.parametrize("usage", ["bad", {"input_tokens": "3"}])
+def test_a_mistyped_usage_of_a_message_is_unsound_beside_a_provider_status(built, tmp_path, places, usage):
+    """A message's usage, or one of its token counts, of a wrong type makes the stream unsound: a failed session
+    that keeps its count, never a provider stop with a status of 429."""
+    rules = [{"steps": [{"event": {"type": "assistant", "message": {"id": "m", "usage": usage, "content": []}}},
+                        {"reply": "", "result": {"is_error": True, "api_error_status": 429}}]}]
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, rules)
+    assert outcome == "route error" and counts["sessions"] == 1
+    assert "wrong type" in str(log[-1].get("cause"))
+
+
+def test_a_failure_of_the_gate_beside_a_retry_in_a_session_is_the_gates(built, tmp_path, places):
+    """Through a session: the gate fails on a call, and the event on which the route sees its entry is a retry
+    with status 429 (evidence: it is in the stream before the harness's stop). The gate's failure decides."""
+    retry = {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"}
+    rules = [{"steps": [{"server_only": "lcm_grep", "arguments": {"query": "row"}},
+                        {"event": retry}, {"reply": "", "result": {"is_error": True, "api_error_status": 429}}]}]
+    route = claude_route.ClaudeReader(login(fake(tmp_path, rules), places))
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    for name in ("private", "home"):
+        fixtures.private_folder(tmp_path / name, exist_ok=True)
+    export = tmp_path / "export.jsonl"
+    export.write_text("", encoding="utf-8")
+    spec = {"root": str(fixtures.REPO), "home": str(tmp_path / "home"), "counter": chain.counter(),
+            "private": str(tmp_path / "private"), "folder": str(built.folder), "arm": "A", "cap": reader.CAP,
+            "budget": prompt.ANSWERS, "definitions": tools, "export": str(export), "export_sha256": "0" * 64}
+    outcome, _, _, counts, log = reader.ask_session(route, fixtures.shown_for(moment, "A", tools), spec,
+                                                    seconds=60.0, grace=2.0)  # the gate fails at its first call
+    assert any(entry.get("stop") == "gate error" for entry in log), log
+    assert (outcome, log[-1].get("cause")) == ("route error", "the gate failed") and counts["sessions"] == 1
+
+
+def test_a_failure_of_the_gate_is_not_a_provider_stop():
+    """Step 0 asks for a sound stream as step 2 (and the README's order) defines it, a failure of the gate
+    included: provider evidence beside a gate's failure is the gate's failure."""
+    retry = {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"}
+    child = SimpleNamespace(events=[retry], events_at_stop=None, crashed=None, failed=None, artifact_error=None,
+                            bad_bytes=0, bad_lines=0, timed_out=False, cancelled=False)
+    state = {"proof": None, "gate": [{"stop": "gate error", "cause": "RuntimeError"}], "outside": False,
+             "bad_id": False, "twice": False, "stop": "gate error"}
+    route = claude_route.ClaudeReader.__new__(claude_route.ClaudeReader)
+    assert route.outcome(state, child, None, False, 0) == ("route error", None, "the gate failed")
+
+
+@pytest.mark.parametrize("option, value", [("--spacing", "nan"), ("--spacing", "inf"), ("--spacing", "-1"),
+                                           ("--step-seconds", "nan"), ("--step-seconds", "inf"),
+                                           ("--step-seconds", "0"), ("--window", "0"), ("--reserve", "-1")])
+def test_a_number_of_the_command_that_cannot_work_is_refused_before_anything_starts(built, tmp_path, monkeypatch,
+                                                                                   capsys, option, value):
+    """Every number of the chain command is refused at the start, before a set-up check starts a child or the run
+    binds anything: a spacing or a time limit that is not a finite number, or a token count that cannot hold."""
+    started = []
+    monkeypatch.setattr(claude_route.Account, "check", lambda *a, **k: started.append(True) or pytest.fail("checked"))
+    code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                     str(tmp_path / "run"), "--reader", "claude-p", "--judge", "claude-p", option, value])
+    assert code == 2 and not started and not (tmp_path / "run").exists()
+    assert "memory experiment failed" in capsys.readouterr().err
+
+
+def test_a_set_up_check_whose_group_is_not_proven_gone_is_stuck(tmp_path, places, monkeypatch):
+    """An interrupt during a set-up check whose process group cannot be proven gone stops as stuck, never as an
+    interrupt."""
+    import signal
+    import threading
+    import time
+
+    program, ready = tmp_path / "slow-claude", tmp_path / "ready"
+    program.write_text(f"#!/bin/sh\ntouch {ready}\nexec sleep 30\n", encoding="utf-8")
+    program.chmod(0o755)
+    monkeypatch.setattr(claude_route.Child, "group_gone", lambda self, until: False)
+    main = threading.main_thread()
+
+    def when_ready():
+        for _ in range(400):
+            if ready.exists():
+                break
+            time.sleep(0.025)
+        signal.pthread_kill(main.ident, signal.SIGINT)
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(claude_route.Stuck):
+            with reader.INTERRUPTS.installed():
+                threading.Thread(target=when_ready, daemon=True).start()
+                claude_route.Account.check(str(program), home=places.home, temp=places.temp)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    reader.INTERRUPTS.count = 0

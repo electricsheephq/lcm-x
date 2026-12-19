@@ -318,10 +318,11 @@ def _run(args):
             elif args.command == "chain":
                 from . import chain
 
-                from .reader import SESSION_SECONDS, STEP_SECONDS
+                from .reader import SESSION_SECONDS, STEP_SECONDS, check_seconds, check_spacing, check_tokens
 
                 seconds = args.step_seconds if args.step_seconds is not None else \
                     SESSION_SECONDS if args.reader == "claude-p" else STEP_SECONDS
+                check_seconds(seconds), check_spacing(args.spacing), check_tokens(args.window, args.reserve)  # first
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
                                      JUDGES[args.judge](args), window=args.window, answers=args.answers,
                                      reserve=args.reserve, cap=args.cap, step_seconds=seconds)
