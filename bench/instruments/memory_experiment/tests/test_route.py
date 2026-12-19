@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -692,7 +693,7 @@ def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
     {"steps": [{"event": {"type": "system", "subtype": "status", "status": "compacting"}}, {"reply": "x"}]},
 ], ids=lambda rule: re.sub(r"\W+", "_", json.dumps(rule))[:60])
 def test_every_abnormal_session_is_a_failure_with_its_cause(built, tmp_path, places, rule):
-    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])  # an unknown error result too
     assert (outcome, reply) == ("route error", None) and log[-1]["cause"]
     assert "my-agent" not in log[-1]["cause"] and "mine@market" not in log[-1]["cause"]  # fields, never values
 
@@ -1219,17 +1220,18 @@ def test_outer_timeout_keeps_late_usage_and_log(monkeypatch, error):
 
 @pytest.mark.parametrize("path", ["session", "step"])
 def test_interrupted_reader_cancels_and_waits(monkeypatch, path):
+    import signal
     import threading
 
     done, settled = threading.Event(), threading.Event()
-    real_join = threading.Thread.join
+    real_wait = reader.INTERRUPTS.wait
     joins = []
 
-    def interrupted(thread, timeout=None):
-        joins.append(timeout)
+    def interrupted(event, seconds):  # an interrupt in the main thread's wait: counted, then handled there
+        joins.append(seconds)
         if len(joins) == 1:
-            raise KeyboardInterrupt
-        return real_join(thread, timeout)
+            signal.raise_signal(signal.SIGINT)
+        return real_wait(event, seconds)
 
     class Waiting(reader.SessionRoute):
         def cancel(self):
@@ -1242,7 +1244,7 @@ def test_interrupted_reader_cancels_and_waits(monkeypatch, path):
 
         step = session
 
-    monkeypatch.setattr(threading.Thread, "join", interrupted)
+    monkeypatch.setattr(reader.INTERRUPTS, "wait", interrupted)
     try:
         with pytest.raises(KeyboardInterrupt):
             if path == "session":
@@ -1319,7 +1321,11 @@ def test_stop_escalates_after_the_cli_exits(tmp_path, places, monkeypatch):
 def test_a_live_stdout_reader_prevents_acceptance(tmp_path, places, monkeypatch):
     import threading
 
-    command = [sys.executable, "-c", "import os,time; p=os.fork(); time.sleep(1) if p==0 else None"]
+    # The leader exits; its child keeps stdout and outlives the stop's first two signals, so the reader is still
+    # running when the drain is checked (the group is then stopped and proven gone).
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    command = [sys.executable, "-c", "import os,signal,time; p=os.fork(); (signal.signal(2, signal.SIG_IGN), "
+               "signal.signal(15, signal.SIG_IGN), time.sleep(1)) if p==0 else None"]
     child = claude_route.Child(command, claude_route.child_env(sys.executable, places.temp, places.home), places.temp)
     child.start("", lambda *a: None)
     real_join = threading.Thread.join
@@ -1441,16 +1447,19 @@ def test_unknown_answer_ids_fail_at_matching_not_during_accounting(built, tmp_pa
 
 
 @pytest.mark.parametrize("stop", ["call limit", "room used up"])
-@pytest.mark.parametrize("answer", ["pending", "unknown", "twice"])
+@pytest.mark.parametrize("answer", ["pending", "unknown", "twice", "success", "string"])
 def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, stop, answer):
+    """Row 33: a call left out of the matching after a gate stop may be answered only by an error result."""
     before = [GREP] * (reader.LIMIT - 2) if stop == "call limit" else []
     request = len(before) + 1
     pending = f"use{request}_3"
     event = {"type": "user", "message": {"content": [
         {"type": "tool_result", "tool_use_id": "unknown" if answer == "unknown" else pending,
-         "content": "interrupted", "is_error": True}]}}
+         "content": "interrupted", "is_error": {"success": False, "string": "false"}.get(answer, True)}]}}
     late = [{"event": event}] * (2 if answer == "twice" else 1)
-    rule = {"steps": before + [{"calls": [GREP] * 4, "pause": 0.1}], "interrupt": late}
+    # The stand-in waits for the route's signal after the stop's call (no fourth call can run first), and writes the
+    # late answers from its handler, which never runs inside one of its own writes.
+    rule = {"steps": before + [{"calls": [GREP] * 4, "hold_after": 2}], "interrupt": late}
     (outcome, reply, exchange, _, log), _, _ = session_of(
         tmp_path, places, built, [rule], **({} if stop == "call limit" else ROOM))
     assert any(entry.get("stop") == stop and entry.get("call") == f"use{request}_2" for entry in log), log
@@ -1461,112 +1470,272 @@ def test_answers_after_the_third_of_four_calls_stops(built, tmp_path, places, st
         assert outcome == stop, log[-1]
     else:
         assert outcome == "route error"
-        assert log[-1]["cause"] == ("the stream holds an answer without its matched call" if answer == "unknown"
-                                    else "an answer for a call appears twice in the stream")
+        assert log[-1]["cause"] == {
+            "unknown": "the stream holds an answer without its matched call",
+            "twice": "an answer for a call appears twice in the stream",
+            "success": "the stream holds a successful answer for a call left out after the gate's stop",
+            "string": "an event has a field of the wrong type"}[answer]  # bot round 2: unsound, before any stop
 
 
-@pytest.mark.parametrize("path", ["session", "step", "judge"])
-@pytest.mark.parametrize("again", [False, True])
-def test_interrupt_waits_for_an_unresponsive_child_group(tmp_path, places, monkeypatch, path, again):
+INTERRUPT_COUNT = {"start": 1, "wait": 1, "cleanup": 3, "after": 1, "exit": 1, "error": 1, "pause": 1, "launch": 1,
+                   "launched": 1, "readers": 1, "entry": 2, "stuck": 1, "custom": 1, "ignored": 1, "descendant": 1}
+INTERRUPT_CASES = [(window, path) for window in ("start", "wait", "cleanup", "after", "exit", "launch", "launched",
+                                                 "readers", "entry", "custom", "ignored")
+                   for path in ("session", "step", "judge")] + [("error", "judge"), ("pause", "session"),
+                                                                ("pause", "judge"), ("stuck", "session"),
+                                                                ("stuck", "step"), ("descendant", "session"),
+                                                                ("descendant", "judge")]
+DESCENDANT = ("import os, time\nif os.fork() == 0:\n    null = os.open(os.devnull, os.O_RDWR)\n"
+              "    for n in (0, 1, 2):\n        os.dup2(null, n)\n    time.sleep(30)\n")
+
+
+@pytest.mark.parametrize(("window", "path"), INTERRUPT_CASES)
+def test_an_interrupt_anywhere_ends_in_keyboardinterrupt_after_the_group_is_gone(tmp_path, places, monkeypatch, path,
+                                                                                window):
+    """No asynchronous interrupt (``reader._Interrupts``), one window at a time: told only after the group is proven
+    gone, else ``Stuck``. Each SIGINT is raised on the main
+    thread at a point the test chooses (``signal.raise_signal`` runs the handler before it returns), never from a
+    racing thread: ``start`` before the route registered its child; ``wait`` in the one wait, once the stand-in has
+    said it is up; ``cleanup`` the same, then a second and a third during the cleanup, where the old code's
+    ``try`` did not reach; ``after`` once the child ended, inside a finalizer, which drops what a handler raises;
+    ``exit`` as the call puts Python's handler back; ``error`` as ``after``, with a judging that then fails;
+    ``pause`` in the spacing before a session, where nothing may start after it; and the child's partly built
+    states (row 32): ``launch`` in its construction before the process starts, ``launched`` in its construction
+    after the process started, ``readers`` after its first stream reader started and before the others. In the
+    reader's worker these go to the main thread, and the worker goes on once the cancel has come. From the review of
+    the follow-up (I): ``entry`` on the first line of the wait's region where the handler may raise, then one more
+    as the cleanup starts; ``stuck`` a worker that cannot end its child, whose ``Stuck`` must reach the caller;
+    ``custom`` and ``ignored`` with another SIGINT handler installed, which must be put back; ``descendant`` a leader
+    that exits while a member of its group stays."""
     import signal
     import threading
 
-    ready = tmp_path / "ready"
-    code = ("import os, signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
-            "server = os.fork(); "
-            f"open({str(ready)!r}, 'w').write(str(server)) if server else None; time.sleep(30)")
-    children, sent, errors = [], [], []
-    waiting, finished, settled = threading.Event(), threading.Event(), threading.Event()
-    real_start, real_join, real_wait = claude_route.Child.start, threading.Thread.join, claude_route.Child.wait
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
+    children, ready, deaf, reap = watch_cleanup_child(monkeypatch)
+    quick = {"steps": [{"reply": "maybe" if window == "error" else "right" if path == "judge" else "row 1"}]}
+    rule = deaf if window in ("start", "wait", "cleanup", "launch", "launched", "readers", "entry", "stuck", "custom",
+                              "ignored") else quick
+    account = login(fake(tmp_path, [rule], [rule]), places)
+    if window == "descendant":
+        account = claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp)
+    main, sent, settled, cancelled = threading.main_thread(), [], threading.Event(), threading.Event()
 
-    def started(child, *args):
-        children.append(child)
-        return real_start(child, *args)
+    def deliver():
+        sent.append(True)
+        signal.raise_signal(signal.SIGINT)
 
-    def joined(thread, timeout=None):
-        if threading.current_thread() is threading.main_thread():
-            waiting.set()
-        return real_join(thread, timeout)
+    class Finalized:
+        def __del__(self):
+            deliver()
 
-    def waited(child, deadline):
-        if threading.current_thread() is threading.main_thread():
-            waiting.set()
-        return real_wait(child, deadline)
+    def stage(name):  # in the thread that builds the child: the main thread (judge) or the reader's worker
+        if window != name or sent or (threading.current_thread() is main) != (path == "judge"):
+            return
+        if path == "judge":
+            deliver()
+        else:
+            sent.append(True)
+            signal.pthread_kill(main.ident, signal.SIGINT)
+            assert cancelled.wait(10), "no cancel came"
 
-    def server_id():
-        try:
-            return int(ready.read_text())  # its tool-server stand-in belongs to the same group
-        except (OSError, ValueError):
-            return 0
+    procs, real_popen, real_thread_start = [], claude_route.subprocess.Popen, threading.Thread.start
 
-    def interrupt():
-        try:
-            deadline = time.monotonic() + 5
-            while not (waiting.is_set() and server_id() > 0) and time.monotonic() < deadline:
-                if finished.wait(0.01):
-                    return
-            # the file exists before its content does: go on only once the id can be read
-            assert waiting.is_set() and server_id() > 0, "stand-in child did not become ready"
-            if finished.wait(0.05):
-                return
-            sent.append(signal.SIGINT)
-            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-            if again:
-                while not children[0].stopping.is_set() and time.monotonic() < deadline:
-                    if finished.wait(0.01):
-                        return
-                assert children[0].stopping.is_set()
-                if not finished.wait(0.05):
-                    sent.append(signal.SIGINT)
-                    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        except Exception as error:
-            errors.append(error)
+    def popen(*args, **kwargs):
+        stage("launch")
+        proc = real_popen(*args, **kwargs)
+        procs.append(proc)
+        stage("launched")
+        return proc
+
+    def thread_start(thread):
+        real_thread_start(thread)
+        if getattr(getattr(thread, "_target", None), "__name__", None) == "read":
+            stage("readers")
+
+    def once(name, function):  # wrap ``function`` so that its first main-thread call runs ``name``'s delivery
+        def wrapped(*args, **kwargs):
+            if threading.current_thread() is main and name not in hooks_run:
+                hooks_run.add(name)
+                return hooks[name](function, *args, **kwargs)
+            return function(*args, **kwargs)
+        return wrapped
+
+    def after_start(function, *args):
+        function(*args)
+        if path == "judge":
+            children.append(args[0])  # launched, not yet registered with the route
+        deliver()
+
+    def in_wait(function, *args):
+        assert ready.wait(10), "the stand-in never said it was up"
+        deliver()
+        return function(*args)
+
+    def in_cleanup():  # the second and the third interrupt, at the next two cleanup points after the first
+        if window in ("cleanup", "entry") and threading.current_thread() is main and \
+                1 <= len(sent) < INTERRUPT_COUNT[window]:
+            deliver()
+
+    def started_ready(function, *args):  # the worker's child is up before the main thread enters its wait
+        function(*args)
+        assert ready.wait(10), "the stand-in never said it was up"
+
+    waits = (reader._Interrupts.wait.__code__, claude_route.Child._leader.__code__)
+
+    def at_entry(frame, event, arg):  # the first line of the main thread's polling wait, once the child is up
+        def line(frame, event, arg):
+            if event == "line" and children and not sent:
+                deliver()
+            return line
+        return line if frame.f_code in waits and threading.current_thread() is main else None
+
+    hooks, hooks_run = {"start": after_start, "custom": after_start, "ignored": after_start, "wait": in_wait,
+                        "entry": started_ready}, set()
+
+    class Late(reader.SessionResult):
+        def __getattribute__(self, name):
+            if name == "requests" and window in ("after", "descendant") and threading.current_thread() is main \
+                    and not sent:
+                Finalized()
+            return super().__getattribute__(name)
+
+    class LateStep(reader.Step):
+        def __getattribute__(self, name):
+            if name == "reply" and window in ("after", "descendant") and threading.current_thread() is main \
+                    and not sent:
+                Finalized()
+            return super().__getattribute__(name)
 
     class Waiting(claude_route.ClaudeReader):
         def session(self, *args):
             try:
-                self.run_child(["-c", code], "", 30, lambda *a: None)
-                return reader.SessionResult("reply", "late")
+                if window in ("start", "custom", "ignored"):  # the worker registers its child after the first cancel
+                    assert cancelled.wait(10), "no cancel came"
+                self.run_child(["-c", DESCENDANT] if window == "descendant" else [], "stand-in input", 30,
+                               lambda *a: None)
+                if window == "stuck":
+                    raise reader.Stuck("the stand-in's group could not be ended")
+                return Late("reply", "late")
             finally:
                 settled.set()
 
-        step = session
+        def step(self, *args):
+            self.session(*args)
+            return LateStep(reply="late", usage={})
 
-    account = claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp)
+        def pause(self):
+            if window == "pause":
+                deliver()
+            super().pause()
+
+        @property
+        def cleanup_grace(self):  # read once, where the cleanup sets its deadline
+            in_cleanup()
+            return claude_route.cleanup_budget()
+
+        def cancel(self):
+            in_cleanup()
+            super().cancel()
+            cancelled.set()
+
+    if window in ("start", "custom", "ignored"):
+        if path == "judge":
+            monkeypatch.setattr(claude_route.Child, "__init__", once(window, claude_route.Child.__init__))
+        else:
+            monkeypatch.setattr(threading.Thread, "start", once(window, threading.Thread.start))
+    if window == "entry" and path != "judge":
+        monkeypatch.setattr(threading.Thread, "start", once("entry", threading.Thread.start))
+    if window == "entry" and path == "judge":
+        budget = claude_route.cleanup_budget
+        monkeypatch.setattr(claude_route, "cleanup_budget", lambda: in_cleanup() or budget())
+    if window in ("wait", "cleanup", "stuck"):
+        if path == "judge":
+            monkeypatch.setattr(claude_route.Child, "wait", once("wait", claude_route.Child.wait))
+            if window == "cleanup":  # the judge's cleanup points: its stop sequence and the budget it reads
+                budget, stop = claude_route.cleanup_budget, claude_route.Child.stop
+                monkeypatch.setattr(claude_route, "cleanup_budget", lambda: in_cleanup() or budget())
+                monkeypatch.setattr(claude_route.Child, "stop", lambda child: in_cleanup() or stop(child))
+        else:
+            monkeypatch.setattr(reader.INTERRUPTS, "wait", once("wait", reader.INTERRUPTS.wait))
+    if window == "descendant" and path == "judge":
+        monkeypatch.setattr(claude_route.ClaudeJudge, "flags", lambda self, schema: ["-c", DESCENDANT])
+    if window in ("launch", "launched", "readers"):
+        monkeypatch.setattr(claude_route.subprocess, "Popen", popen)
+        monkeypatch.setattr(threading.Thread, "start", thread_start)
+    if window in ("after", "error", "descendant") and path == "judge":
+        mapped = claude_route.mapped_usage
+        monkeypatch.setattr(claude_route, "mapped_usage", lambda *args: (Finalized(), mapped(*args))[1])
+    if window == "exit":
+        real_signal = signal.signal
+
+        def restoring(signum, handler):  # the call that puts Python's handler back
+            if not sent and signum == signal.SIGINT and threading.current_thread() is main and \
+                    signal.getsignal(signal.SIGINT) == reader.INTERRUPTS._handler:
+                deliver()
+            return real_signal(signum, handler)
+
+        monkeypatch.setattr(signal, "signal", restoring)
+
     route = claude_route.ClaudeJudge(account) if path == "judge" else Waiting(account)
-    if path == "judge":
-        monkeypatch.setattr(route, "flags", lambda schema: ["-c", code])
-    monkeypatch.setattr(claude_route.Child, "start", started)
-    monkeypatch.setattr(claude_route.Child, "wait", waited)
-    monkeypatch.setattr(threading.Thread, "join", joined)
-    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.2, 0.2))
-    sender = threading.Thread(target=interrupt)
-    sender.start()
+    if window == "pause" and path == "judge":
+        spacing = route.pause
+        monkeypatch.setattr(route, "pause", lambda: deliver() or spacing())
+    caught, alive = None, []
+    def custom(signum, frame):
+        raise KeyboardInterrupt
+
+    installed = {"custom": custom, "ignored": signal.SIG_IGN}.get(window, signal.default_int_handler)
+    inherited = signal.signal(signal.SIGINT, installed)  # a background job starts with it ignored
     try:
-        with pytest.raises(KeyboardInterrupt):
+        try:
+            if window == "entry":
+                sys.settrace(at_entry)
             if path == "session":
                 reader.ask_session(route, None, {"definitions": []}, seconds=30, grace=0.01)
             elif path == "step":
                 reader._bounded(route, None, [], [], 30, 0.01)
             else:
-                route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
-                            "marks": list(marks.MARKS)})
-        with pytest.raises(ProcessLookupError):
-            os.killpg(children[0].proc.pid, 0)
-        assert route.current is None and (path == "judge" or settled.is_set())
-        assert not errors and len(sent) == 1 + again
-    finally:
-        finished.set()
-        real_join(sender, 6)
-        for child in children:
+                route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)},
+                           seconds=20)
+        except BaseException as error:  # noqa: BLE001 - what reached the caller is the finding
+            caught = error
+        finally:
+            sys.settrace(None)
+        finished = settled.is_set()
+        put_back = signal.getsignal(signal.SIGINT)
+        for pid in {child.proc.pid for child in children} | {proc.pid for proc in procs}:  # when it reached the caller
             try:
-                os.killpg(child.proc.pid, signal.SIGKILL)
+                os.killpg(pid, 0)
+                alive.append(pid)
             except ProcessLookupError:
                 pass
-            real_wait(child, time.monotonic() + 3)
-        if path != "judge":
-            assert settled.wait(3), "route worker did not finish cleanup"
+        assert sent, "the test did not deliver its interrupt"
+        if window == "stuck":  # the worker's Stuck is never dropped for the interrupt
+            assert isinstance(caught, reader.Stuck), repr(caught)
+        else:
+            assert isinstance(caught, KeyboardInterrupt), repr(caught)
+        assert put_back is installed, "the handler that was there was not put back"
+        assert not alive, "the interrupt reached the caller before the child's group was gone"
+        if window == "pause":
+            assert not children and not finished, "a session started after an interrupt in the pause"
+        else:
+            assert path == "judge" or finished, "the interrupt reached the caller while the route's worker still ran"
+        assert route.current is None
+        if window in ("wait", "cleanup", "launched", "readers", "stuck", "entry") or \
+                (window in ("launch", "custom", "ignored") and path == "judge"):
+            assert children and not children[0].timed_out, "the session ran to its limit instead of being stopped"
+        assert len(sent) == INTERRUPT_COUNT[window], "the test did not deliver all its interrupts"
+    finally:
+        signal.signal(signal.SIGINT, inherited)
+        for proc in procs:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(5)
+        reap()
+        if path != "judge" and window != "pause":
+            assert settled.wait(10), "the route's worker did not finish"
 
 
 @pytest.mark.parametrize("first", [None, [], [1]])
@@ -1574,16 +1743,22 @@ def test_interrupt_waits_for_an_unresponsive_child_group(tmp_path, places, monke
 def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built, tmp_path, places, first, kind):
     steps = [{"event": {"type": "assistant", "message": {"id": "first", "usage": first, "content": []}}},
              {"reply": "right" if kind == "judge" else "row 1"}]
+    malformed = isinstance(first, list)  # bot round 1: a message's usage is read, so a wrong type is unsound
     if kind == "reader":
         (outcome, _, _, usage, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
-        assert outcome == "reply", log
+        assert (outcome, "wrong type" in str(log[-1].get("cause"))) == (("route error", True) if malformed else
+                                                                        ("reply", False)), log
     else:
         judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": steps}]), places))
-        assert judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
-                           "marks": list(marks.MARKS)}) == "right"
+        item = {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}
+        if malformed:
+            with pytest.raises(claude_route.RouteError, match="wrong type"):
+                judge.mark(item)
+        else:
+            assert judge.mark(item) == "right"
         usage = judge.last["usage"]
-    assert usage["provider_prompt_tokens"] == 0
-    assert usage["usage_malformed"] == int(isinstance(first, list))
+    assert usage["provider_prompt_tokens"] == 0 and usage["sessions"] == 1
+    assert usage["usage_malformed"] == int(malformed)
 
 
 @pytest.mark.parametrize("kind", ["reader", "judge"])
@@ -1591,12 +1766,13 @@ def test_missing_or_malformed_first_usage_stays_bound_to_the_first_request(built
 @pytest.mark.parametrize("stop", [[], {}, 1])
 def test_malformed_stop_keeps_launched_usage(built, tmp_path, places, kind, where, stop):
     steps = [{"reply": "right" if kind == "judge" else "row 1", where: {"stop_reason": stop}}]
+    cause = "field of the wrong type"  # fix4/fix5: a read field of a wrong type makes the stream unsound first
     if kind == "reader":
         (outcome, _, _, usage, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
-        assert outcome == "route error" and "malformed stop reason" in log[-1]["cause"]
+        assert outcome == "route error" and cause in log[-1]["cause"]
     else:
         judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": steps}]), places))
-        with pytest.raises(claude_route.RouteError, match="malformed stop reason"):
+        with pytest.raises(claude_route.RouteError, match=cause):
             judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
         usage = judge.last["usage"]
     assert usage["sessions"] == 1 and usage["input_tokens"] == 103
@@ -1628,25 +1804,26 @@ def test_notifications_with_invalid_params_are_silent():
 @pytest.mark.parametrize("path", ["session", "step"])
 @pytest.mark.parametrize("where", ["grace", "cancel"])
 def test_interrupt_during_timeout_cleanup_waits_for_completion(monkeypatch, path, where):
+    import signal
     import threading
 
     released, settled = threading.Event(), threading.Event()
-    real_join = threading.Thread.join
+    real_wait = reader.INTERRUPTS.wait
     joins, cancels = [], []
 
-    def join(thread, timeout=None):
-        joins.append(timeout)
+    def wait(event, seconds):  # the first wait times out; an interrupt in the grace's wait is counted
+        joins.append(seconds)
         if len(joins) == 1:
-            return
+            return False
         if len(joins) == 2 and where == "grace":
-            raise KeyboardInterrupt
-        return real_join(thread, timeout)
+            signal.raise_signal(signal.SIGINT)
+        return real_wait(event, seconds)
 
     class Waiting(reader.SessionRoute):
         def cancel(self):
             cancels.append(True)
             if where == "cancel" and len(cancels) == 1:
-                raise KeyboardInterrupt
+                signal.raise_signal(signal.SIGINT)
             if len(cancels) > 1:
                 released.set()
 
@@ -1657,7 +1834,7 @@ def test_interrupt_during_timeout_cleanup_waits_for_completion(monkeypatch, path
 
         step = session
 
-    monkeypatch.setattr(threading.Thread, "join", join)
+    monkeypatch.setattr(reader.INTERRUPTS, "wait", wait)
     try:
         with pytest.raises(KeyboardInterrupt):
             if path == "session":
@@ -1681,14 +1858,14 @@ def test_interrupt_cleanup_has_one_deadline(monkeypatch):
             waits.append(seconds)
             if seconds is None:
                 raise AssertionError("unbounded interrupt cleanup")
-            now[0] += 0.4
-            raise KeyboardInterrupt
+            now[0] += seconds
+            return False
 
     monkeypatch.setattr(reader.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(reader, "GRACE", 1.0)
     with pytest.raises(reader.Stuck, match="cleanup"):
         reader._cancel_and_wait(SimpleNamespace(cancel=lambda: None), NeverDone())
-    assert len(waits) == 3 and waits[0] > waits[1] > waits[2]
+    assert now[0] == pytest.approx(1.0) and len(waits) > 1 and max(waits) <= reader.POLL
 
 
 def synthetic_child(monkeypatch):
@@ -1696,9 +1873,13 @@ def synthetic_child(monkeypatch):
 
     proc = SimpleNamespace(pid=987654, wait=lambda timeout=None: 0, poll=lambda: 0, returncode=0)
     monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
-    monkeypatch.setattr(os, "killpg", lambda group, sig: None)
+    def killpg(group, sig):  # the stand-in's group is gone: a probe answers "no such process"
+        if sig == 0:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", killpg)
     child = claude_route.Child([], {}, ".")
-    child.threads = [SimpleNamespace(join=lambda seconds: None, is_alive=lambda: False)] * 2
+    child.threads = [SimpleNamespace(join=lambda seconds: None, ident=1, is_alive=lambda: False)] * 2
     return child, threading
 
 
@@ -1707,6 +1888,141 @@ def test_already_exited_child_does_not_prove_deadline(monkeypatch):
     child._stop_group = lambda: None
     assert child.wait(time.monotonic() - 1) is False
     assert child.timed_out
+
+
+def test_cleanup_of_a_child_whose_readers_were_made_but_not_started(monkeypatch):
+    """Row 32: a stream reader made and never started (a start cut short) is not joined; the drain is incomplete."""
+    child, threading = synthetic_child(monkeypatch)
+    child._stop_group = lambda: None
+    child.threads = [threading.Thread(target=lambda: None, daemon=True) for _ in range(3)]
+    child.stop()
+    assert child.wait(time.monotonic() + 5) is False
+    assert child.crashed == "IncompleteDrain"
+
+
+@pytest.mark.parametrize("stage", ["construction", "readers"])
+def test_a_launch_cut_short_signals_only_a_process_that_exists(tmp_path, places, monkeypatch, stage):
+    """Row 32: a process that was never launched is never signalled; one launched before the start of its readers
+    failed is stopped, and the failure reaches the caller."""
+    account = login(fake(tmp_path), places)
+    signalled, launched = [], []
+    real_killpg = os.killpg
+
+    def popen(*args, **kwargs):
+        if stage == "construction":
+            raise OSError("no process")
+        proc = SimpleNamespace(pid=987654, returncode=None, poll=lambda: None, send_signal=lambda sig: None)
+        proc.wait = lambda timeout=None: setattr(proc, "returncode", -9) or -9
+        launched.append(proc)
+        return proc
+
+    def killpg(group, sig):
+        if group == 987654:
+            signalled.append(sig)
+            raise ProcessLookupError
+        return real_killpg(group, sig)
+
+    def start(child, *args):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(claude_route.subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    judge = claude_route.ClaudeJudge(account)
+    with pytest.raises(OSError if stage == "construction" else RuntimeError):
+        judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+    assert (signalled == []) if stage == "construction" else (launched and signalled)
+    assert judge.current is None
+
+
+@pytest.mark.parametrize("path", ["session", "step", "judge"])
+@pytest.mark.parametrize("late", [False, True])
+def test_a_failure_after_the_deadline_is_a_timeout(tmp_path, places, monkeypatch, path, late):
+    """Row 35: a failure to launch (or any route error) that arrives after the deadline is a timeout; the clock
+    decides first. Before the deadline it stays a route error."""
+    account = login(fake(tmp_path), places)
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep, time=time.time)
+    monkeypatch.setattr(reader, "time", clock)
+    monkeypatch.setattr(claude_route, "time", clock)
+
+    def launch(*args, **kwargs):
+        now[0] += 6.0 if late else 1.0
+        raise FileNotFoundError("no command line")
+
+    monkeypatch.setattr(claude_route.subprocess, "Popen", launch)
+
+    class Launching(claude_route.ClaudeReader):
+        def session(self, *args):
+            self.run_child([], "input", 5.0, lambda *a: None)
+
+        step = session
+
+    if path == "judge":
+        with pytest.raises(claude_route.RouteError if late else FileNotFoundError,
+                           match="over its time limit" if late else "no command line"):
+            claude_route.ClaudeJudge(account).mark(
+                {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}, seconds=5.0)
+        return
+    if path == "session":
+        got = reader.ask_session(Launching(account), None, {"definitions": []}, seconds=5.0, grace=0.01)[0]
+    else:
+        got = reader._bounded(Launching(account), None, [], [], 5.0, 0.01)[1]
+    assert got == ("timeout" if late else "route error")
+
+
+def test_a_judge_thread_failure_after_the_deadline_is_a_timeout(tmp_path, places, monkeypatch):
+    """IV: a judge's failure to start a stream thread that arrives after the deadline is a timeout, as on the
+    reader's path."""
+    account = login(fake(tmp_path), places)
+    now = [100.0]
+    monkeypatch.setattr(claude_route, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    proc = SimpleNamespace(pid=987654, returncode=0, poll=lambda: 0, wait=lambda timeout=None: 0)
+    monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: proc)
+    real_killpg = os.killpg
+
+    def killpg(group, sig):
+        if group == 987654:
+            raise ProcessLookupError
+        return real_killpg(group, sig)
+
+    def start(child, *args):
+        now[0] += 6.0
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(claude_route.Child, "start", start)
+    with pytest.raises(claude_route.RouteError, match="over its time limit"):
+        claude_route.ClaudeJudge(account).mark(
+            {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}, seconds=5.0)
+
+
+@pytest.mark.parametrize("path", ["session", "judge"])
+def test_a_real_session_off_the_main_thread_is_refused(tmp_path, places, monkeypatch, path):
+    """I: only the main thread can hold an interrupt until the child's group is proven gone, so a real session started
+    on another thread is refused before anything is launched."""
+    import threading
+
+    account = login(fake(tmp_path, [{"steps": [{"reply": "x"}]}], [{"steps": [{"reply": "right"}]}]), places)
+    launched, got = [], []
+    real_popen = claude_route.subprocess.Popen
+    monkeypatch.setattr(claude_route.subprocess, "Popen", lambda *a, **k: launched.append(a) or real_popen(*a, **k))
+
+    def run():
+        try:
+            if path == "session":
+                reader.ask_session(claude_route.ClaudeReader(account), None, {"definitions": []}, seconds=5)
+            else:
+                claude_route.ClaudeJudge(account).mark(
+                    {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)})
+        except BaseException as error:  # noqa: BLE001 - what the caller got is the finding
+            got.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(30)
+    assert got and isinstance(got[0], RehearsalError) and "main thread" in str(got[0]), got
+    assert not launched
 
 
 def test_stop_initiation_can_be_retried(monkeypatch):
@@ -1730,7 +2046,7 @@ def test_stop_initiation_can_be_retried(monkeypatch):
 @pytest.mark.parametrize("finishes", [True, False])
 def test_incomplete_drain_waits_for_new_escalation(monkeypatch, finishes):
     child, _ = synthetic_child(monkeypatch)
-    child.threads = [SimpleNamespace(join=lambda seconds: None, is_alive=lambda: True)] * 2
+    child.threads = [SimpleNamespace(join=lambda seconds: None, ident=1, is_alive=lambda: True)] * 2
     waited = []
     child.stop = lambda: setattr(child, "stopper", object())
     child.stopped = SimpleNamespace(wait=lambda seconds: waited.append(seconds) or finishes)
@@ -1883,16 +2199,23 @@ def test_a_late_stop_does_not_hide_the_deadline(monkeypatch):
     assert child.timed_out, "a late gate stop hid a timeout"
 
 
-@pytest.mark.parametrize("path", ["reader", "judge"])
-@pytest.mark.parametrize("phase", ["prelude", "drain", "result"])
+@pytest.mark.parametrize(("phase", "path"), [(phase, path) for phase in ("prelude", "launch", "drain", "result")
+                                              for path in ("reader", "ask_session", "judge")]
+                         + [("matching", "reader"), ("matching", "ask_session")])
 def test_one_deadline_covers_preparation_and_reading(built, tmp_path, places, monkeypatch, path, phase):
+    """Row 34: the limit runs from the session's start through its preparation, the launch, the child's run and the
+    reading of its end; the clock is read once, there. Time spent before that reading is a timeout; the harness's own
+    checking after an in-time end (the matching, the building of the result) is never cut off."""
     rule = {"steps": [{"reply": "right"}]}
     account = login(fake(tmp_path, [rule], [rule]), places)
-    route = (claude_route.ClaudeReader if path == "reader" else claude_route.ClaudeJudge)(account)
+    route = (claude_route.ClaudeJudge if path == "judge" else claude_route.ClaudeReader)(account)
     now = [100.0]
-    monkeypatch.setattr(claude_route, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
-    target, name = {"prelude": (route, "flags"), "drain": (claude_route.Child, "wait"),
-                    "result": (claude_route, "mapped_usage")}[phase]
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep, time=time.time)
+    monkeypatch.setattr(claude_route, "time", clock)
+    monkeypatch.setattr(reader, "time", clock)
+    target, name = {"prelude": (route, "flags"), "launch": (claude_route.Child, "__init__"),
+                    "drain": (claude_route.Child, "wait"), "result": (claude_route, "mapped_usage"),
+                    "matching": (claude_route.ClaudeReader, "to_match")}[phase]
     original = getattr(target, name)
 
     def delayed(*args, **kwargs):
@@ -1900,18 +2223,31 @@ def test_one_deadline_covers_preparation_and_reading(built, tmp_path, places, mo
         now[0] += 6.0  # one session's five seconds have elapsed, without a wall-clock race
         return value
 
-    monkeypatch.setattr(target, name, delayed)
-    if path == "reader":
+    monkeypatch.setattr(target, name, staticmethod(delayed) if name == "to_match" else delayed)
+    late = phase not in ("result", "matching")
+    if path == "ask_session":  # the harness's own call; its outer limit (seconds + 3 x grace) is not reached here
+        spec_path, _, moment = server_spec(tmp_path, built.folder, "A")
+        spec = json.loads(spec_path.read_text())
+        spec["private"] = str(tmp_path)
+        got = reader.ask_session(route, shown_for(moment, "A", spec["definitions"]), spec, seconds=5.0, grace=1.0)
+        assert got[:2] == (("timeout", None) if late else ("reply", "right")), got[4]
+    elif path == "reader":
         spec_path, _, moment = server_spec(tmp_path, built.folder, "A")
         spec = json.loads(spec_path.read_text())
         spec["private"] = str(tmp_path)
         got = route.session(shown_for(moment, "A", spec["definitions"]), spec["definitions"], spec, 5.0)
-        assert got.outcome == "timeout" and got.reply is None, got
-        assert got.cause == "the session was over its time limit"
-    else:
+        if late:
+            assert got.outcome == "timeout" and got.reply is None, got
+            assert got.cause == "the session was over its time limit"
+        else:
+            assert got.outcome == "reply" and got.reply == "right", got
+    elif late:
         with pytest.raises(claude_route.RouteError, match="over its time limit"):
             route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": ["right"]},
                        seconds=5.0)
+    else:
+        assert route.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": ["right"]},
+                          seconds=5.0) == "right"
 
 
 @pytest.mark.parametrize("path", ["reader", "judge"])
@@ -2070,16 +2406,20 @@ def test_outer_timeout_waits_for_deaf_child_group(tmp_path, places, monkeypatch,
 
 @pytest.mark.parametrize("kind", [claude_route.ClaudeReader, claude_route.ClaudeJudge])
 def test_cancel_wait_budget_tracks_stop_constants(monkeypatch, kind):
-    waits = []
+    now, budgets = [0.0], []
     route = object.__new__(kind)
     route.current = None
-    done = SimpleNamespace(wait=lambda seconds: waits.append(seconds) or True)
+    done = SimpleNamespace(wait=lambda seconds: now.__setitem__(0, now[0] + seconds) or False)
+    monkeypatch.setattr(reader.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(reader, "GRACE", 0.01)
     for delays in ((2.0, 3.0), (7.0, 11.0)):
         monkeypatch.setattr(claude_route, "STOP_GRACE", delays)
-        reader._cancel_and_wait(route, done)
-        assert waits[-1] >= sum(delays) + 5.9
-    assert waits[1] - waits[0] == pytest.approx(13.0, abs=0.01)
+        start = now[0]
+        with pytest.raises(reader.Stuck, match="cleanup"):
+            reader._cancel_and_wait(route, done)
+        budgets.append(now[0] - start)
+        assert budgets[-1] >= sum(delays) + 5.9
+    assert budgets[1] - budgets[0] == pytest.approx(13.0, abs=0.01)
 
 
 def test_expired_judge_cleanup_kills_deaf_child_group(tmp_path, places, monkeypatch):
@@ -2125,3 +2465,497 @@ def test_expired_outer_cleanup_forces_group_stop(monkeypatch):
     with pytest.raises(reader.Stuck, match="cleanup"):
         reader._cancel_and_wait(route, SimpleNamespace(wait=lambda seconds: False), grace=0.001)
     assert calls[-1] == "kill"
+
+
+
+class _GroupRoute:
+    """A session route whose session owns a real process group, ended when the route is cancelled (fix2, I)."""
+
+    def __init__(self, on_ready=lambda: None, on_cleanup=lambda: None, stuck=False):
+        import threading
+
+        self.ready, self.released, self.finished = (threading.Event() for _ in range(3))
+        self.procs, self.on_ready, self.on_cleanup, self.stuck = [], on_ready, on_cleanup, stuck
+
+    def session(self, *_):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.procs.append(proc)
+        self.ready.set()
+        try:
+            self.on_ready()
+            self.released.wait(10)
+        finally:
+            proc.terminate()
+            proc.wait(5)
+            self.finished.set()
+        if self.stuck:
+            raise reader.Stuck("the stand-in's group could not be ended")
+        return reader.SessionResult("reply", "late")
+
+    def cancel(self):
+        self.released.set()
+
+    @property
+    def cleanup_grace(self):
+        self.on_cleanup()
+        return 5.0
+
+    def group_alive(self):
+        try:
+            os.killpg(self.procs[0].pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+
+def _interrupted_session(route, on_line):
+    """``ask_session`` on the main thread with Python's handler installed and ``on_line(handled)`` traced on each
+    line the main thread runs in the reader, ``handled`` the interrupts its handler has taken so far (the handler's
+    own lines excepted); returns (what reached the caller, group alive)."""
+    import signal
+
+    handled = []
+
+    def tracer(frame, event, arg):
+        if frame.f_code.co_filename != reader.__file__:
+            return None
+        if frame.f_code.co_name == "_handler":
+            handled.append(True)
+            return None
+
+        def line(frame, event, arg):
+            if event == "line":
+                on_line(len(handled))
+            return line
+        return line
+
+    previous, caught = signal.signal(signal.SIGINT, signal.default_int_handler), None
+    try:
+        sys.settrace(tracer)
+        try:
+            reader.ask_session(route, None, {"definitions": []}, seconds=10, grace=1)
+        except BaseException as error:  # noqa: BLE001 - what reached the caller is the finding
+            caught = error
+        finally:
+            sys.settrace(None)
+        alive = route.group_alive()
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, "the handler was not put back"
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        route.released.set()
+        route.finished.wait(10)
+    return caught, alive
+
+
+@pytest.mark.parametrize("later", range(1, 9))
+def test_three_interrupts_across_the_wait_and_the_cleanup_start(later):
+    """Fix2 I (review): one interrupt in the wait, one on the ``later``-th line the main thread runs in the reader
+    once the handler has taken the first (a sweep over the end of the wait and the start of the cleanup), one as
+    the cleanup reads its budget. The caller is told only after the session's group is gone."""
+    import signal
+    import threading
+
+    main, sent, lines = threading.main_thread(), [], []
+
+    def deliver(at):
+        if len(sent) == at:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+    def first():  # from the worker, once the session is up: the main thread is in its wait
+        sent.append(True)
+        signal.pthread_kill(main.ident, signal.SIGINT)
+
+    route = _GroupRoute(on_ready=first, on_cleanup=lambda: deliver(2))
+    caught, alive = _interrupted_session(route, lambda handled: handled and (lines.append(True) or
+                                                                          len(lines) == later and deliver(1)))
+    assert len(sent) == 3, "the test did not deliver its three interrupts"
+    assert isinstance(caught, KeyboardInterrupt), repr(caught)
+    assert not alive and route.finished.is_set(), "the caller was told while the session's group was alive"
+
+
+@pytest.mark.parametrize("ending", ["reply", "stuck"])
+def test_an_interrupt_right_after_the_end_of_a_session(ending):
+    """Fix2 I (review): an interrupt on the first line the main thread runs after the session ended ends the call
+    with ``KeyboardInterrupt`` (the group is gone); a worker's ``Stuck`` is never replaced by it."""
+    import signal
+
+    sent, route = [], _GroupRoute(stuck=ending == "stuck")
+    route.cancel()  # the session ends at once, by itself
+
+    def deliver(handled):
+        if route.finished.is_set() and not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+    caught, alive = _interrupted_session(route, deliver)
+    assert sent, "the test did not deliver its interrupt"
+    assert isinstance(caught, reader.Stuck if ending == "stuck" else KeyboardInterrupt), repr(caught)
+    assert not alive
+
+
+def test_a_kill_that_is_not_permitted_is_stuck(monkeypatch):
+    """Fix2 I (review): a group that never answers "no such process" and whose kill fails with "not permitted" is
+    not proven gone: ``Stuck``, never the ``PermissionError``."""
+    child, _ = synthetic_child(monkeypatch)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.01, 0.01))
+    monkeypatch.setattr(claude_route, "KILL_GRACE", 0.01)
+
+    def killpg(group, sig):
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(claude_route.Stuck):
+        child.wait(time.monotonic() + 1)
+
+
+@pytest.mark.parametrize("ending", ["interrupt", "stuck", "stuck-then-interrupt"])
+def test_the_command_ends_in_one_place(built, tmp_path, monkeypatch, capsys, ending):
+    """Fix2 I: the chain command counts SIGINT with one handler; an interrupt exits 130 with one line, a group not
+    proven gone exits 3 with one line naming no path, and an interrupt right after the handler is put back changes
+    neither; the handler that was there is put back."""
+    import signal
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    def chained(*args, **kwargs):  # the run itself, inside the command's real ``chain``
+        if ending == "interrupt":
+            signal.raise_signal(signal.SIGINT)  # counted: the run goes on to its one end
+            return {"cases": []}
+        raise reader.Stuck(f"the process group of {tmp_path} is not proven gone")
+
+    real_signal = signal.signal
+
+    def restoring(signum, handler):  # an interrupt right after the run's handler is put back
+        got = real_signal(signum, handler)
+        if ending == "stuck-then-interrupt" and handler is signal.default_int_handler:
+            signal.raise_signal(signal.SIGINT)
+        return got
+
+    monkeypatch.setattr(claude_route.Account, "check", lambda program, **kw: SimpleNamespace(
+        claude=program, home=kw["home"], temp=kw["temp"], ended_at=None, version="fake", identity="invented"))
+    monkeypatch.setattr(chain, "_chain", chained)
+    previous = real_signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        monkeypatch.setattr(signal, "signal", restoring)
+        code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                         str(tmp_path / "out"), "--reader", "claude-p", "--judge", "claude-p", "--claude",
+                         str(tmp_path / "fake-only"), "--claude-home", str(tmp_path / "h"), "--claude-temp",
+                         str(tmp_path)])
+        monkeypatch.setattr(signal, "signal", real_signal)
+        put_back = signal.getsignal(signal.SIGINT)
+    finally:
+        real_signal(signal.SIGINT, previous)
+    err = capsys.readouterr().err
+    assert code == (130 if ending == "interrupt" else 3)
+    assert len(err.splitlines()) == 1 and ("interrupted" if ending == "interrupt" else "stuck") in err
+    assert str(tmp_path) not in err and put_back is signal.default_int_handler
+
+
+@pytest.mark.parametrize("ending", ["reply", "stuck"])
+def test_an_interrupt_right_after_the_handler_is_put_back(monkeypatch, ending):
+    """Fix2 I (review): an interrupt right after a direct call puts the caller's handler back never replaces the
+    call's outcome: a worker's ``Stuck`` stays, and after a session that ended by itself it is counted and ends the
+    call with ``KeyboardInterrupt`` (the group is gone), never lost."""
+    import signal
+
+    route, sent, real_signal = _GroupRoute(stuck=ending == "stuck"), [], signal.signal
+    route.cancel()  # the session ends at once, by itself
+
+    def restoring(signum, handler):
+        got = real_signal(signum, handler)
+        if handler is signal.default_int_handler and got == reader.INTERRUPTS._handler and not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+        return got
+
+    monkeypatch.setattr(signal, "signal", restoring)
+    caught, alive = _interrupted_session(route, lambda handled: None)
+    monkeypatch.setattr(signal, "signal", real_signal)
+    assert sent, "the test did not deliver its interrupt"
+    assert isinstance(caught, reader.Stuck if ending == "stuck" else KeyboardInterrupt), repr(caught)
+    assert not alive
+
+
+def test_a_count_left_by_an_interrupted_call_is_never_read(tmp_path, places):
+    """Fix2 I: the count is read only inside a region; a later direct session on the main thread is not cancelled
+    by an interrupt an earlier call already ended with."""
+    import signal
+
+    route = _GroupRoute()
+
+    def deliver(handled):
+        if route.ready.is_set() and not handled:
+            signal.raise_signal(signal.SIGINT)
+
+    caught, _ = _interrupted_session(route, deliver)
+    assert isinstance(caught, KeyboardInterrupt)
+    assert not reader.INTERRUPTS.pending()
+    claude = claude_route.ClaudeReader(login(fake(tmp_path, [{"steps": [{"reply": "row 1"}]}]), places))
+    child, ended, _, _ = claude.run_child([], "stand-in input", 30, lambda *a: None)
+    assert ended and not child.cancelled
+
+
+def test_a_leader_that_cannot_be_reaped_after_its_kill_is_stuck(monkeypatch):
+    """Fix3 1: a kill that succeeds while the leader cannot be reaped (``TimeoutExpired``) is "stuck", never the
+    error itself."""
+    child, _ = synthetic_child(monkeypatch)
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.01, 0.01))
+    monkeypatch.setattr(claude_route, "KILL_GRACE", 0.01)
+    killed = []
+
+    def killpg(group, sig):
+        if sig == 0:
+            raise PermissionError("not yet")  # never proven gone
+        killed.append(sig)
+
+    def wait(timeout=None):
+        if killed:
+            raise subprocess.TimeoutExpired("claude", timeout)
+        return 0
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    child.proc.wait = wait
+    with pytest.raises(claude_route.Stuck):
+        child.wait(time.monotonic() + 1)
+
+
+def test_a_kill_whose_reap_does_not_come_is_stuck_by_that_reap(monkeypatch):
+    """Bot round 2: ``Child.kill`` itself, its group signal answered: the bounded reap ran, and its time out is the
+    "stuck" (apart from the test above, where the group's probe alone could make it)."""
+    import signal
+
+    child, _ = synthetic_child(monkeypatch)
+    signals, waits = [], []
+    monkeypatch.setattr(os, "killpg", lambda group, sig: signals.append(sig))
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        raise subprocess.TimeoutExpired("claude", timeout)
+
+    child.proc.wait = wait
+    with pytest.raises(claude_route.Stuck) as caught:
+        child.kill()
+    assert signals == [signal.SIGKILL] and waits == [claude_route.KILL_GRACE]
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_the_set_up_checks_poll_the_count(tmp_path, places, monkeypatch, when):
+    """Fix3 5: the version and login checks poll the count: one counted before starts neither, one that arrives
+    during them ends the check within the stop sequence's time."""
+    import signal
+    import threading
+
+    program = tmp_path / "slow-claude"  # bot round 1: it outlives every grace, and it has a descendant
+    ready, descendant = tmp_path / "ready", tmp_path / "descendant"
+    program.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {shlex.quote(str(descendant))}\n"
+                       f"touch {shlex.quote(str(ready))}\nexec sleep 30\n",
+                       encoding="utf-8")
+    program.chmod(0o755)
+    started, real_popen, main = [], subprocess.Popen, threading.main_thread()
+
+    def popen(*args, **kwargs):
+        started.append(True)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    def when_ready():  # the check's child runs, its descendant too: then the interrupt; never one when it does not
+        for _ in range(400):
+            if ready.exists():
+                signal.pthread_kill(main.ident, signal.SIGINT)
+                return
+            time.sleep(0.025)
+
+    sender = threading.Thread(target=when_ready, daemon=True)
+    previous, begun = signal.signal(signal.SIGINT, signal.default_int_handler), time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with reader.INTERRUPTS.installed():
+                if when == "before":
+                    signal.raise_signal(signal.SIGINT)
+                else:
+                    sender.start()
+                claude_route.Account.check(str(program), home=places.home, temp=places.temp)
+    finally:
+        if sender.ident is not None:
+            sender.join(15)  # no interrupt from this test after it, whatever happened
+        signal.signal(signal.SIGINT, previous)
+    if when == "before":
+        assert not started
+        return
+    assert ready.exists() and time.monotonic() - begun < 10  # not the child's own end, 30 s away
+    pid = int(descendant.read_text())
+    for _ in range(250):  # its whole group: the descendant is gone too
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("the set-up check's descendant outlived the interrupt")
+
+
+def test_the_command_never_puts_the_handler_back(built, tmp_path, monkeypatch):
+    """Fix3 7: run as the command, ``chain`` keeps its counting handler until the process ends, so an interrupt
+    right after the run's end cannot replace its "stuck" exit."""
+    import runpy
+    import signal
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(claude_route.Account, "check", lambda program, **kw: SimpleNamespace(
+        claude=program, home=kw["home"], temp=kw["temp"], ended_at=None, version="fake", identity="invented"))
+    monkeypatch.setattr(chain, "_chain", lambda *a, **k: (_ for _ in ()).throw(reader.Stuck("not proven gone")))
+    monkeypatch.setattr(sys, "argv", ["run.py", "chain", "--built", str(built.base / "built"), "--cases",
+                                      str(built.path), "--out", str(tmp_path / "out"), "--reader", "claude-p",
+                                      "--judge", "claude-p", "--claude", str(tmp_path / "fake-only"),
+                                      "--claude-home", str(tmp_path / "h"), "--claude-temp", str(tmp_path)])
+    sent, returns = [], []
+
+    def tracer(frame, event, arg):  # an interrupt as the run's handler region ends (its second return: the first
+        if frame.f_code.co_name == "installed" and frame.f_code.co_filename == reader.__file__:  # is the yield)
+            def at_return(frame, event, arg):
+                if event == "return" and len(returns.append(True) or returns) == 2:
+                    sent.append(True)
+                    signal.raise_signal(signal.SIGINT)
+                return at_return
+            return at_return
+        return None
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    caught = None
+    try:
+        sys.settrace(tracer)
+        try:
+            runpy.run_module("bench.instruments.memory_experiment.run", run_name="__main__")
+        except BaseException as error:  # noqa: BLE001
+            caught = error
+        finally:
+            sys.settrace(None)
+        kept = signal.getsignal(signal.SIGINT)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert sent and isinstance(caught, SystemExit) and caught.code == 3, repr(caught)
+    assert kept == reader.INTERRUPTS._handler
+
+
+def test_an_interrupt_counted_in_set_up_ends_as_the_interrupt(built, tmp_path, monkeypatch, capsys):
+    """Fix3 8: an error that reaches the command's top level in set-up after an interrupt was counted ends as the
+    interrupt (130), not as a refusal (2)."""
+    import signal
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    def refused(program, **kwargs):
+        signal.raise_signal(signal.SIGINT)
+        raise RehearsalError("the command line `claude` was not found")
+
+    monkeypatch.setattr(claude_route.Account, "check", refused)
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                         str(tmp_path / "out"), "--reader", "claude-p", "--judge", "claude-p", "--claude",
+                         str(tmp_path / "fake-only"), "--claude-home", str(tmp_path / "h"), "--claude-temp",
+                         str(tmp_path)])
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    err = capsys.readouterr().err
+    assert code == 130 and len(err.splitlines()) == 1 and "interrupted" in err
+
+
+def test_a_receipt_stays_while_a_descendant_of_an_ended_leader_is_alive(tmp_path, places, monkeypatch):
+    """Fix4 3 (row 22): the leader exited and its pipes are drained while a descendant of its group stays alive (here
+    one that no signal of the stop sequence ends): the process receipt is NOT cleared and the call ends "stuck", so
+    no later session of the run starts; the continuation refuses while the group is present
+    (``test_resume_checks_previous_process_group``)."""
+    import signal
+
+    monkeypatch.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+    monkeypatch.setattr(claude_route, "KILL_GRACE", 0.1)
+    account = claude_route.Account(sys.executable, "test", "test", "test", places.home, places.temp)
+    monkeypatch.setattr(claude_route.ClaudeJudge, "flags", lambda self, schema: ["-c", DESCENDANT])
+    real_killpg, groups = os.killpg, []
+
+    def killpg(group, sig):  # the member survives every signal; the probe (signal 0) is real
+        groups.append(group)
+        if sig == 0:
+            return real_killpg(group, 0)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    judge = claude_route.ClaudeJudge(account)
+    judge.private = tmp_path
+    try:
+        with pytest.raises(claude_route.Stuck):
+            judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)},
+                       seconds=10)
+        receipts = list(tmp_path.glob("*.process.json"))
+        assert len(receipts) == 1 and json.loads(receipts[0].read_text())["pid"] == groups[0]
+    finally:
+        monkeypatch.setattr(os, "killpg", real_killpg)
+        for group in set(groups):
+            try:
+                real_killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.parametrize("when", ["before-the-child", "between-sessions"])
+def test_an_interrupt_before_a_child_or_between_sessions_starts_none(built, tmp_path, places, monkeypatch, capsys,
+                                                                     when):
+    """Fix4 4 (row 25): an interrupt after the worker started and before the session registered its child, and one
+    between two sessions, each end the run through the command (exit 130, one line) with no further session."""
+    import signal
+    import threading
+
+    home = tmp_path / "home"
+    private_folder(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    program = fake(tmp_path, [{"steps": [{"reply": "row 1"}]}], [{"steps": [{"reply": "right"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    main, sent, pauses = threading.main_thread(), [], []
+    real_run_child, real_pause = claude_route.ClaudeReader.run_child, claude_route.ClaudeReader.pause
+
+    def run_child(self, *args, **kwargs):  # in the worker, before the child exists
+        if when == "before-the-child" and not sent:
+            sent.append(True)
+            signal.pthread_kill(main.ident, signal.SIGINT)
+            assert self.current["cancelled"].wait(10), "no cancel came"
+        return real_run_child(self, *args, **kwargs)
+
+    def pause(self):  # the second session's pause: the first has ended
+        pauses.append(True)
+        if when == "between-sessions" and len(pauses) == 2 and not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGINT)
+        return real_pause(self)
+
+    real_init, launched = claude_route.Child.__init__, []
+
+    def counted(child, *args, **kwargs):  # every process the route launches, whether or not it reports
+        launched.append(True)
+        return real_init(child, *args, **kwargs)
+
+    monkeypatch.setattr(claude_route.Child, "__init__", counted)
+    monkeypatch.setattr(claude_route.ClaudeReader, "run_child", run_child)
+    monkeypatch.setattr(claude_route.ClaudeReader, "pause", pause)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: route})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: claude_route.ClaudeJudge(route.account)})
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        code = run.main(["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out",
+                         str(tmp_path / "run"), "--reader", "claude-p", "--judge", "claude-p"])
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    err = capsys.readouterr().err
+    assert sent and code == 130 and len(err.splitlines()) == 1 and "interrupted" in err
+    assert len(launched) == (0 if when == "before-the-child" else 1)
