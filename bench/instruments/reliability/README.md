@@ -467,8 +467,8 @@ audit now looks for them (#3586). The audit observes the host's flushes there: i
 and upstream-main (60f02fd5), `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and
 `p8-control/none` PASS; upstream-v1.0.5, upstream-v1.0.7 and the 1eb1c8f2 main pin have not run them yet.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
-stay on LCM-X v0.32.x. upstream-v1.0.7 is the newest Hermes release (364f6582), following the 2026-12-16 pin
-of upstream-v1.0.5 (e84079c3). Both release pins are available in real-host.yml and host-suite.yml. The nightly
+stay on LCM-X v0.32.x. upstream-v1.0.7 is the newest Hermes release (364f6582, pinned 2026-12-19), following the 2026-12-16 pin
+of upstream-v1.0.5 (e84079c3). The v1.0.5 and v1.0.7 pins run in real-host.yml and host-suite.yml. The nightly
 uses the matrix above. upstream-main is a recent upstream main commit (1eb1c8f2 since 2026-12-16; the floor
 re-pinned it to 60f02fd5); the September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated
 upstream head and the 0.21.x hosts (the 0.21.3 floor and the 0.21.5 and r34 hosts) were retired then, and no
