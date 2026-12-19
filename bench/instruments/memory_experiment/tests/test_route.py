@@ -1200,6 +1200,8 @@ def test_outer_timeout_keeps_late_usage_and_log(monkeypatch, error):
     done = threading.Event()
 
     class Late(reader.SessionRoute):
+        cleanup_grace = 2.0  # the woken worker gets time to end on a loaded machine; 10 ms could miss it
+
         def cancel(self):
             done.set()
 
