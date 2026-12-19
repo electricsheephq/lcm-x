@@ -322,3 +322,22 @@ def test_note_text_has_no_repeat_payload(engine):
     assert "2,000 stored messages (2 different texts;" in note.summary
     assert all(word not in note.summary for word in planted)
     assert count_tokens(note.summary) <= 120
+
+
+def test_note_leaf_ignores_substitutes_from_a_prior_walk(engine, monkeypatch):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    view = _view(instance, 150, visible=8)
+    boundary = instance._store.get_session_count(instance._session_id) - len(view) + 1
+    state = _probe_state(instance, view, dict(zip(map(id, view), range(boundary, boundary + len(view)))))
+    leaf = _LeafState()
+    leaf.cover_note = instance._probe_cover_note(state, leaf)
+    assert leaf.cover_note is not None
+    row, claims = leaf.cover_note.anchored_input[0]
+    # Simulate Python reusing the numeric identity of a prior walk's row.
+    instance._store_complete_substitutes = {id(row): _text("stale substitute", row["role"])}
+
+    assert instance._prepare_leaf_input(state, leaf, set(), None) == ("next", None)
+    assert leaf.summary_input_chunk[0] is row
+    assert leaf.anchor_claims[id(row)] == claims

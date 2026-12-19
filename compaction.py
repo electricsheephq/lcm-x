@@ -5923,6 +5923,7 @@ class CompactionMixin:
             leaf.publication_excluded_store_ids.extend(note.excluded)
             self._store_complete_cut = False
             self._store_complete_copy_exclusion_proofs = note.copy_proofs
+            self._store_complete_substitutes = {}
             state.budget.hidden_count_ownership = note.ownership
             leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(note.anchored_input, [])
             return "next", None
