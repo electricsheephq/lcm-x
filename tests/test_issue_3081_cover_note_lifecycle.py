@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import command, tools
+from hermes_lcm.compaction import _LeafState
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.summary_prefix import COVER_NOTE_PREFIX
 from hermes_lcm.tokens import count_messages_tokens
@@ -19,6 +20,7 @@ from tests.test_issue_3081_cover_note import (
     _compact,
     _content_counts,
     _notes,
+    _probe_state,
     _text,
     _view,
 )
@@ -286,3 +288,19 @@ def test_declined_probe_does_not_arm_the_rest_of_the_sweep(engine, monkeypatch):
     assert observed[0] == (0, 0, False)
     assert observed[1][0] > 0
     assert observed[1][2] is False
+
+
+def test_r3b_declines_at_an_unmapped_shown_occurrence(engine):
+    instance, _ = engine
+    instance._config.cover_notes_enabled = True
+    earlier = _text("unmapped visible occurrence", "user")
+    ignored = _text("IGNORE ME " * 120, "user")
+    instance._compiled_ignore_message_patterns = [SimpleNamespace(search=lambda text, timeout: "IGNORE ME" in text)]
+    _append(instance, [_text("real source", "user"), *([ignored] * 100), earlier, *_history(20)])
+    later = _text("mapped visible occurrence", "user")
+    boundary, = _append(instance, [later])
+    state = _probe_state(instance, [later, earlier], {id(later): boundary})
+    assert instance._cover_note_threshold() < instance._hidden_rows_value(0, boundary, ([], {}), tokens=True)
+
+    assert instance._probe_cover_note(state, _LeafState()) is None
+    assert state.cover_note_declined_at == 0
