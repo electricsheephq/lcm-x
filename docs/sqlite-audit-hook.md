@@ -46,6 +46,11 @@ checks until they release their locks or Hermes restarts. Versions that never
 remove checks can leave them registered after release. The older hook retains
 its original module globals until Hermes restarts.
 
+If Python does not add the hook, for example because an audit policy refuses
+new hooks, or its setup fails, LCM-X takes none of these extra locks in that
+process until Hermes restarts. The stores still open and work as they did
+before #3534.
+
 ## Shared stores and links
 
 When two processes or profiles share a store, each process locks only its own
