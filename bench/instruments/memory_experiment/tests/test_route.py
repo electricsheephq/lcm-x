@@ -697,7 +697,7 @@ def test_a_crash_of_the_reading_thread_is_a_failure(built, tmp_path, places, mon
 
     def breaking(line):
         event = real(line)
-        if event and event.get("type") == "result":
+        if event and event.get("type") == "system":  # before any event is read (after one: the run's stop)
             raise RuntimeError("generated")
         return event
 

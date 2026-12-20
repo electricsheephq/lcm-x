@@ -3111,3 +3111,48 @@ def test_a_memory_folder_that_cannot_be_resolved_stops_the_run(built, tmp_path, 
     assert code == 78 and capsys.readouterr().err == reader.RouteStop("memory folder").line + "\n"
     (lines,) = entries_of(tmp_path / "run" / chain.PRIVATE / reader.LEFT).values()
     assert "clean" not in [line.get("state") for line in lines]
+
+
+NESTED = "[" * 200_000 + "]" * 200_000  # a JSON line nested too deep to read: the reading of the stream fails
+
+
+def test_a_model_stream_whose_reading_failed_stops_the_run(built, tmp_path, places, monkeypatch, capsys):
+    """Last round of #3739, 1 (the reviewer's shape): after a sound first message an event crashes the thread that
+    reads the model's stream; every later event is unread: the route is unproven, the run stops (exit 78, "fields")
+    after one launch, in a reader and in a judging."""
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"steps": [{"raw": NESTED}, {"reply": "row 9"}]}], [{"steps": [{"reply": "right"}]}])
+    routes_of(program, places, monkeypatch)
+    code = run.main(chain_args(built, tmp_path))
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    assert code == 78 and capsys.readouterr().err == reader.RouteStop("fields").line + "\n"
+    (tmp_path / "judge").mkdir()
+    judge = judge_on(tmp_path / "judge", places, [{"steps": [{"raw": NESTED}, {"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="fields"):
+        judge.mark(judged_item())
+
+
+def test_a_stderr_that_is_not_drained_stays_the_sessions_failure(built, tmp_path, places, monkeypatch):
+    """Last round of #3739, 2 (the reviewer's shape): only the model's stream decides an unproven route. The model's
+    stream is sound and read to its end; the command line's error output is not drained within the clean-up: the
+    session fails, the run does not stop."""
+    import time
+
+    start = claude_route.Child.start
+
+    class Slow:
+        def __init__(self, real):
+            self.real = real
+
+        def __iter__(self):
+            time.sleep(3)  # longer than the clean-up waits for it
+            return iter(self.real)
+
+    def started(child, text, watch):
+        child.proc.stderr = Slow(child.proc.stderr)
+        start(child, text, watch)
+
+    monkeypatch.setattr(claude_route.Child, "start", started)
+    monkeypatch.setattr(claude_route, "cleanup_budget", lambda: 1.5)
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [{"steps": [{"reply": "row 1"}]}])
+    assert (outcome, reply) == ("route error", None) and "IncompleteDrain" in log[-1]["cause"]

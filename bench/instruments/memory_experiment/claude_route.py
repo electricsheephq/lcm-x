@@ -423,6 +423,7 @@ class Child:
         self.failed = None  # the route's own handler failed on an event (its type name)
         self.timed_out = self.cancelled = False  # step 1: decided at the limit, whatever arrives after it
         self.crashed = None  # the thread that reads the stream failed (its type name)
+        self.unread = False  # the model's stream (stdout) was not read to its end (its reading failed or never ended)
         self.threads = []  # cleanup is valid before the stream readers have started
         self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True)
@@ -471,7 +472,7 @@ class Child:
                         self.failed = self.failed or type(error).__name__
                         self.stop()
             except BaseException as error:  # noqa: BLE001 - the session is a failure, never a reply
-                self.crashed = type(error).__name__
+                self.crashed, self.unread = type(error).__name__, True
                 self.stop()
 
         def drain():
@@ -594,6 +595,7 @@ class Child:
                 thread.join(min(10, max(0.0, cleanup - time.monotonic())))
         if any(thread.ident is None or thread.is_alive() for thread in self.threads[:2]):
             self.crashed = self.crashed or "IncompleteDrain"
+            self.unread = self.unread or self.threads[0].ident is None or self.threads[0].is_alive()  # stdout's
             self.stop()
         if self.stopper is not None and not self.stopped.wait(max(0.0, cleanup - time.monotonic())):
             self.kill()
@@ -753,12 +755,13 @@ def other_model(event):
 
 def route_stop(state, child, usage, account):
     """The run's stop when a session did not prove the approved route: a first message that came and failed its
-    proof, or a message of another model; or a stream that gave events and was not drained to its end, so that its
-    proof may not have finished ("fields": its fields were not all proved). ``child`` is None when the session's end
-    could not be read. The session's usage goes with it, and the "unknown" streak starts again."""
+    proof, or a message of another model; or a model's stream that gave events and was not read to its end (its
+    reading failed or did not end), so that a proof may be unread or unfinished ("fields": not all proved).
+    ``child`` is None when the session's end could not be read. The session's usage goes with it, and the
+    "unknown" streak starts again."""
     word = "model" if state.get("other") or child is not None and any(other_model(e) for e in child.events) else \
         getattr(state["proof"], "word", None) or \
-        ("fields" if state["seen"] and getattr(child, "crashed", None) == "IncompleteDrain" else None)
+        ("fields" if state["seen"] and getattr(child, "unread", False) else None)
     if word:
         stop, account.unknown_in_a_row = RouteStop(word), 0
         stop.usage = usage
