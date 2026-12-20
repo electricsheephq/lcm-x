@@ -92,21 +92,21 @@ profile or inside this repository.
 Found by running the reader's five tools under a traced `time.time` and by searching the modules they load
 for `time.time`, `time_ns`, `datetime.now`, `utcnow`, `strftime('%s','now')`, `unixepoch(`, `CURRENT_TIMESTAMP`
 and `datetime('now')`; `time_ns` used only to name new files is left out:
-- Python wall clock in ranking: `store.py:390`, `store.py:407`, `store.py:419` (message hybrid and FTS sort keys),
-  `dag.py:94`, `dag.py:110`, `dag.py:123` (summary sort keys), `tools.py:158` (combined sort key),
-  `tools.py:4983` and `tools.py:5794` (`lcm_recall`).
-- The database's own clock, `strftime('%s','now')`, in hybrid ranking SQL: `store.py:367`, `store.py:3783`,
+- Python wall clock in ranking: `store.py:391`, `store.py:408`, `store.py:420` (message hybrid and FTS sort keys),
+  `dag.py:94`, `dag.py:110`, `dag.py:123` (summary sort keys), `tools.py:159` (combined sort key),
+  `tools.py:4989` and `tools.py:5800` (`lcm_recall`).
+- The database's own clock, `strftime('%s','now')`, in hybrid ranking SQL: `store.py:368`, `store.py:3806`,
   `dag.py:79`. Freezing Python's clock does not change these.
 - Calendar "now" for relative dates and day windows: `rollup_periods.py:367`, `recent.py:480` (`lcm_recent`),
   `summary_stamps.py:203` (dated summary lines in the prompt), `inspect_tools.py:349` (stale-rollup age).
 - Saved-result lookup by call id: `externalize.py:1436` (`time_ns`, which decides whether a file has settled).
-- File times: `tools.py:1779` orders old-style saved-result names (without a date in the name) by the file's
+- File times: `tools.py:1785` orders old-style saved-result names (without a date in the name) by the file's
   modification time; the build keeps those times when it copies.
-- Not on the five tools' path, listed for stage 2 to judge: `tools.py:6266` and `tools.py:6286` (embedding
+- Not on the five tools' path, listed for stage 2 to judge: `tools.py:6272` and `tools.py:6292` (embedding
   health, read by the doctor command), `adaptive_retrieval.py:771` (how long an adaptive retrieval state lives,
-  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:619`
+  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:622`
   (retention scan). Stamps that only write a new row's time are left out.
-- Deadlines use `time.monotonic` (for example `tools.py:496`); they bound work, not what counts as now.
+- Deadlines use `time.monotonic` (for example `tools.py:497`); they bound work, not what counts as now.
 
 ## What the copy needs
 
@@ -122,7 +122,7 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 `PAYLOADS` the copied `lcm-large-outputs` folder, `CASES` the private case file and a fresh `$SCRATCH/out`:
 
 ```bash
-sqlite3 -init /dev/null -readonly "$STORE" "PRAGMA temp_store=MEMORY; PRAGMA integrity_check; \
+sqlite3 -init /dev/null -readonly "file:$STORE?mode=ro&immutable=1" "PRAGMA temp_store=MEMORY; PRAGMA integrity_check; \
   SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null || echo "the SQLite check failed"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
   --store "$STORE" --cases "$CASES"
@@ -145,12 +145,14 @@ The `--cases` option for `survey` is optional. To also scan for marker words, ad
 to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
 The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
-error text (an error can name the path): a failure is the one line "the SQLite check failed". A command whose
-arguments are not valid prints one fixed line and exits with code 2; it never repeats a value it was given. No
-text of a store goes to a temp folder: every command, and the gate's tool server, before it loads the product or
-opens a store, makes every connection of its process (the product's included) keep SQLite's temporary tables,
-statement journals and sorts in memory (`temp_store=MEMORY`, through `sqlite3.connect`). A setting of the folder would not
-do: some SQLite versions read `SQLITE_TMPDIR` and `TMPDIR` only once, as `import sqlite3` initialises the library.
+error text (an error can name the path): a failure is the one line "the SQLite check failed". It opens the copy as
+stage 1 does, read-only and immutable, so a copy whose header still says write-ahead mode is checked without a
+`-wal` or `-shm` file; a path holding `?`, `#` or `%` is written with them escaped (`%3f`, `%23`, `%25`).
+Immutable, it does not see a `-wal` beside the copy: `asof` refuses a copy with one. A command whose arguments are
+not valid prints one fixed line and exits with code 2; it never repeats a value it was given. No text of a store
+goes to a temp folder: every command, and the gate's tool server, before it loads the product or opens a store,
+makes every connection of its process (the product's included) keep SQLite's temporary tables, statement journals
+and sorts in memory (`temp_store=MEMORY`, through `sqlite3.connect`).
 
 ## Disk and time
 
@@ -162,16 +164,17 @@ word took 13 s. Reserve about the store's size times half the number of moments,
 
 ## A large store
 
-Measured on this Mac (M4 Pro, 64 GB) on a generated store of 4.7 GB (767,222 messages, 7,106 summaries), every
-connection keeping SQLite's temporary data in memory: stage 1 at a late moment peaks at 4.0 GB of resident memory
-(142 s; with the temporary data on disk it would be 0.35 GB, and 3 GB on disk); arm G's export of that moment is
-2.9 GB and building it peaks at 8.0 GB; one case's prompt at 5.0 GB; arm A's tool server at 0.7 GB; arm G's tool
-server holds the export's records in memory for the length of each of its sessions: 12.3 GB when it read the
-file whole, 3.9 GB now that it reads it one line at a time (the whole process tree, the main process included,
-at most 10.0 GB during an arm-G session). Two options
+Measured on this Mac (M4 Pro, 64 GB) on a generated store of 4.7 GB (767,222 messages, 7,106 summaries), as the
+resident memory of the whole process tree, every connection keeping SQLite's temporary data in memory: stage 1's
+rebuild of a late moment peaks at 4.0 GB for 140 s; stage 2 from the run's start up to its first session (that
+moment's export of 2.9 GB made) at 6.2 GB for 31 s; then about 6.7 GB outside arm G and about 10 GB during an
+arm-G session, whose tool server holds the export's records (3.9 GB) for the length of the session. The main
+process keeps the tail rows (the messages no summary covers) of one moment at a time, those of the last moment
+until the run ends (through the controls and the judging). Two options
 of `chain` guard such a run, both off unless given: `--memory-pressure-gate` reads the system's memory pressure
-(macOS: `kern.memorystatus_vm_pressure_level`) before each session's process is launched and waits, reading again
-every 15 seconds, while it is not normal; after 600 seconds the run stops with exit code 76 and one fixed line,
+(macOS: `kern.memorystatus_vm_pressure_level`) before each session's process is launched and starts a session only
+when it reads normal; while it does not, it reads again every 15 seconds, and once 600 seconds have passed without a
+normal reading the run stops, whatever a later reading says, with exit code 76 and one fixed line,
 counted as a provider stop with the word "memory pressure" (the same command does the case again); where no reading
 is available the option refuses to start the run. It applies to claude-p's sessions; the scripted routes launch none. `--max-export-bytes N` makes (or keeps) every moment's export
 before any session and stops with exit code 77 and one line of numbers when one is larger than N; neither stage
@@ -290,14 +293,14 @@ record about a mark or who gave it. It prints no verdict on an arm and no size f
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
 `strftime`, `datetime`, `date`, `time`, `julianday` and `unixepoch` with "now" on every connection opened meanwhile
 (the chain opens each moment inside it; a product module first loaded inside it raises an error):
-- Python wall clock in ranking (`store.py`, `dag.py`, `tools.py:158`, `lcm_recall`'s two): set to T.
-- The database's clock in hybrid ranking (`store.py:367`, `store.py:3783`, `dag.py:79`): set to T.
+- Python wall clock in ranking (`store.py`, `dag.py`, `tools.py:159`, `lcm_recall`'s two): set to T.
+- The database's clock in hybrid ranking (`store.py:368`, `store.py:3806`, `dag.py:79`): set to T.
 - Calendar "now": `rollup_periods.py:367` set to T; `recent.py:480` and `inspect_tools.py:349` off in every arm
   (`lcm_recent` and the inspect tools are not served; rollups are empty); `summary_stamps.py:203` set to T (it
   only dates a new summary's input; the prompt's coverage lines read no "now").
 - `externalize.py:1436` (`time_ns`): set to T.
-- File times (`tools.py:1779`): the build kept them; no clock.
-- `tools.py:6266`, `6286`, `adaptive_retrieval.py:771`, `query_view_store.py:586`, `command.py:619`: off in every
+- File times (`tools.py:1785`): the build kept them; no clock.
+- `tools.py:6272`, `6292`, `adaptive_retrieval.py:771`, `query_view_store.py:586`, `command.py:622`: off in every
   arm (no doctor, no engine retrieval state, query views empty, no retention scan).
 - Deadlines (`time.monotonic`) still bound work. The one that could change a prompt, the 100 ms date lookup of
   arm A, is lifted, and a case whose A summary lacks its date is left out.
@@ -361,10 +364,12 @@ does not finish, or a refusal because the session folder could not be inspected 
 (an interrupted session whose cleanup finished is clean: nothing of it is left). A memory folder the first message
 names outside the session folder is added under `look` (never `delete`) as soon as that message arrives, whether or
 not it exists yet (one inside the session folder, where the command line keeps it by default, is covered by the
-session folder's entry); one that holds files the command line kept fails the session. An append that finds a line cut short (a full disk) ends it first; a line that
-cannot be read counts as one session pending. A file left in the working or temp folder does not fail the session:
-it stays listed and counted. The public record counts the entries that are not clean (`left_by_command_line`), the
-reading prints "Left by the command line: N sessions", and the route deletes nothing under the command line's
+session folder's entry); one that holds files the command line kept fails the session. When its line cannot be
+written, the session is stopped as a failure, its entry stays pending, and its end lists the folder where it exists.
+An append that finds a line cut short (a full disk) ends it first; a line that cannot be read counts as one session
+pending. A file left in the working or temp folder does not fail the session: it stays listed and counted. The
+public record counts the entries that are not clean (`left_by_command_line`), the reading prints "Left by the
+command line: N sessions", and the route deletes nothing under the command line's
 home. The login and version checks, which run before a run folder exists, list their own working folder the same
 way in `$SCRATCH/home/left-by-command-line.jsonl` (the isolated home), clean only when their process groups were
 proven gone. Counted besides the scripted counts: the provider's

@@ -958,14 +958,16 @@ class _Claude:
                 break
             time.sleep(min(POLL, left))
             left -= POLL
-        waiting = time.monotonic()
-        while self.pressure_gate and not INTERRUPTS.pending() and memory_pressure() != 1:  # a part of the pause
-            if time.monotonic() - waiting >= PRESSURE_WAIT:  # elapsed, readings included: nothing is launched
+        end = time.monotonic() + PRESSURE_WAIT
+        while self.pressure_gate and not INTERRUPTS.pending():  # a part of the pause
+            level = memory_pressure()
+            if time.monotonic() >= end:  # elapsed, readings included, before any reading counts: nothing is launched
                 raise MemoryPressure()
-            for _ in range(math.ceil(PRESSURE_POLL / POLL)):
-                if INTERRUPTS.pending():
-                    break
-                time.sleep(POLL)
+            if level == 1:
+                break
+            until = min(time.monotonic() + PRESSURE_POLL, end)  # the next reading: at most at the end of the wait
+            while not INTERRUPTS.pending() and time.monotonic() < until:
+                time.sleep(max(0.0, min(POLL, until - time.monotonic())))
 
     def cancel(self):
         current = self.current
@@ -1016,10 +1018,9 @@ class _Claude:
         def watched(event, child):  # the memory folder a first message names is listed at once (under look)
             if listed and not named and event.get("type") == "system" and event.get("subtype") == "init":
                 named["auto"] = memory_folder(event, folder)
-                if named["auto"]:
-                    with contextlib.suppress(OSError):
-                        note_left(left, entry, self.home, look=[("memory folder", named["auto"])])
-                        named["listed"] = True
+                if named["auto"]:  # a line that cannot be written fails the handler: the child is stopped
+                    note_left(left, entry, self.home, look=[("memory folder", named["auto"])])
+                    named["listed"] = True
             on_event(event, child)
 
         try:
@@ -1090,12 +1091,13 @@ class _Claude:
             gone = [_remove_empty(cwd), _remove_empty(tmp)]
             launched = current.get("child") is not None
             auto = auto or named.get("auto")
+            unlisted = named.get("auto") and not named.get("listed")  # its line failed: never clean
             look = [("memory folder", auto)] if auto and not named.get("listed") and os.path.lexists(auto) else []
             if listed:  # never in place of the session's own end (a stop, an interrupt): else it stays pending
                 with contextlib.suppress(OSError):  # clean: inspected empty, group gone, folders gone, none kept
-                    if all(gone) and inspected and (not launched or (counted and not kept)):
+                    if all(gone) and inspected and not unlisted and (not launched or (counted and not kept)):
                         note_left(left, entry, self.home, "clean")
-                    elif look and (kept or not cleaned):
+                    elif look:  # a memory folder not yet on the list (counted or not): listed now
                         note_left(left, entry, self.home, look=look)
 
 

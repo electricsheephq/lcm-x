@@ -2287,6 +2287,62 @@ def test_the_pressure_wait_is_elapsed_time(tmp_path, places, monkeypatch):
     assert time.monotonic() - started < 1.5 and len(readings) <= 4
 
 
+def test_a_normal_reading_after_the_gate_s_deadline_stops_the_run(tmp_path, places, monkeypatch):
+    """Last round, point 1: not normal until just past the deadline, then normal: the run stops, nothing is
+    launched; the wait before the next reading is capped by the time left."""
+    import time
+
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    seen = pressure(monkeypatch, 4, 1)
+    monkeypatch.setattr(claude_route, "PRESSURE_POLL", 5)
+    monkeypatch.setattr(claude_route, "PRESSURE_WAIT", 0.2)
+    launched = []
+
+    def launch(*args):
+        launched.append(1)
+        raise RuntimeError("generated: a launch")
+
+    monkeypatch.setattr(claude_route.Child, "__init__", launch)
+    started = time.monotonic()
+    with pytest.raises(reader.MemoryPressure):
+        judge.mark(judged_item())
+    assert seen == [4, 1] and not launched and time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("end", ["counted", "a stuck first wait"])
+def test_a_memory_folder_whose_line_fails_stops_the_session(tmp_path, places, monkeypatch, end):
+    """Last round, point 2: the pending line was written, the memory folder's line was not: the handler fails, the
+    child is stopped, the session is a failure and its entry stays pending; the end lists the folder, also for a
+    launched child that was not counted."""
+    memory = tmp_path / "memory-outside"
+    memory.mkdir()
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "right"}]}])
+    note, wait, failed, waits = claude_route.note_left, claude_route.Child.wait, [], []
+
+    def noted(path, entry, home, state=None, **found):
+        if not failed and ("memory folder", str(memory)) in found.get("look", []):
+            failed.append(1)
+            raise OSError("generated")
+        return note(path, entry, home, state, **found)
+
+    def waited(child, deadline):
+        waits.append(wait(child, deadline))  # the child's end is read: the first one then raises in its place
+        if end != "counted" and len(waits) == 1:
+            raise reader.Stuck("generated")
+        return waits[-1]
+
+    monkeypatch.setattr(claude_route, "note_left", noted)
+    monkeypatch.setattr(claude_route.Child, "wait", waited)
+    counted = end == "counted"  # a counted end fails for its handler; the stuck one raises its own Stuck
+    with pytest.raises(claude_route.RouteError if counted else reader.Stuck,
+                       match="failed on an event" if counted else "generated"):
+        judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert failed and states(lines) == ["pending"]
+    assert [place_of(place, places.home) for line in lines for place in line.get("look", [])] == [memory]
+
+
 def test_the_login_check_lists_its_own_folder(tmp_path, places):
     """Point 2: the login and version checks make a working folder (and the command line may make its session
     folder): listed pending before, clean after, in the list it is given (the isolated home's, from run.py)."""
