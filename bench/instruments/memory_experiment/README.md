@@ -92,21 +92,21 @@ profile or inside this repository.
 Found by running the reader's five tools under a traced `time.time` and by searching the modules they load
 for `time.time`, `time_ns`, `datetime.now`, `utcnow`, `strftime('%s','now')`, `unixepoch(`, `CURRENT_TIMESTAMP`
 and `datetime('now')`; `time_ns` used only to name new files is left out:
-- Python wall clock in ranking: `store.py:390`, `store.py:407`, `store.py:419` (message hybrid and FTS sort keys),
-  `dag.py:94`, `dag.py:110`, `dag.py:123` (summary sort keys), `tools.py:158` (combined sort key),
-  `tools.py:4983` and `tools.py:5794` (`lcm_recall`).
-- The database's own clock, `strftime('%s','now')`, in hybrid ranking SQL: `store.py:367`, `store.py:3783`,
+- Python wall clock in ranking: `store.py:391`, `store.py:408`, `store.py:420` (message hybrid and FTS sort keys),
+  `dag.py:94`, `dag.py:110`, `dag.py:123` (summary sort keys), `tools.py:159` (combined sort key),
+  `tools.py:4989` and `tools.py:5800` (`lcm_recall`).
+- The database's own clock, `strftime('%s','now')`, in hybrid ranking SQL: `store.py:368`, `store.py:3806`,
   `dag.py:79`. Freezing Python's clock does not change these.
 - Calendar "now" for relative dates and day windows: `rollup_periods.py:367`, `recent.py:480` (`lcm_recent`),
   `summary_stamps.py:203` (dated summary lines in the prompt), `inspect_tools.py:349` (stale-rollup age).
 - Saved-result lookup by call id: `externalize.py:1436` (`time_ns`, which decides whether a file has settled).
-- File times: `tools.py:1779` orders old-style saved-result names (without a date in the name) by the file's
+- File times: `tools.py:1785` orders old-style saved-result names (without a date in the name) by the file's
   modification time; the build keeps those times when it copies.
-- Not on the five tools' path, listed for stage 2 to judge: `tools.py:6266` and `tools.py:6286` (embedding
+- Not on the five tools' path, listed for stage 2 to judge: `tools.py:6272` and `tools.py:6292` (embedding
   health, read by the doctor command), `adaptive_retrieval.py:771` (how long an adaptive retrieval state lives,
-  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:619`
+  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:622`
   (retention scan). Stamps that only write a new row's time are left out.
-- Deadlines use `time.monotonic` (for example `tools.py:496`); they bound work, not what counts as now.
+- Deadlines use `time.monotonic` (for example `tools.py:497`); they bound work, not what counts as now.
 
 ## What the copy needs
 
@@ -122,7 +122,8 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 `PAYLOADS` the copied `lcm-large-outputs` folder, `CASES` the private case file and a fresh `$SCRATCH/out`:
 
 ```bash
-sqlite3 -readonly "$STORE" "PRAGMA integrity_check; SELECT value FROM metadata WHERE key='schema_version';"
+sqlite3 -init /dev/null -readonly "file:$STORE?mode=ro&immutable=1" "PRAGMA temp_store=MEMORY; PRAGMA integrity_check; \
+  SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null || echo "the SQLite check failed"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
   --store "$STORE" --cases "$CASES"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
@@ -143,12 +144,42 @@ many of the person's turns (or of the cases' turns) this store would lose to the
 The `--cases` option for `survey` is optional. To also scan for marker words, add `--words "$PRIVATE_WORDS_FILE"`
 to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
+The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
+error text (an error can name the path): a failure is the one line "the SQLite check failed". It opens the copy as
+stage 1 does, read-only and immutable, so a copy whose header still says write-ahead mode is checked without a
+`-wal` or `-shm` file; a path holding `?`, `#` or `%` is written with them escaped (`%3f`, `%23`, `%25`).
+Immutable, it does not see a `-wal` beside the copy: `asof` refuses a copy with one. A command whose arguments are
+not valid prints one fixed line and exits with code 2; it never repeats a value it was given. No text of a store
+goes to a temp folder: every command, and the gate's tool server, before it loads the product or opens a store,
+makes every connection of its process (the product's included) keep SQLite's temporary tables, statement journals
+and sorts in memory (`temp_store=MEMORY`, through `sqlite3.connect`).
+
 ## Disk and time
 
 Each moment costs about one copy of the store up to T, word indexes included. A generated store of 300,000
 messages (103 MiB, 3,298 summaries, 100 saved results) with 20 evenly spread moments, on an M4 Pro: `asof` took
-27 s in all (0.1 to 2.4 s a moment, 220 MiB memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
+27 s in all (0.1 to 2.4 s a moment, 220 MiB memory; about 260 MiB since SQLite's temporary data stays in
+memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
 word took 13 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
+
+## A large store
+
+Measured on this Mac (M4 Pro, 64 GB) on a generated store of 4.7 GB (767,222 messages, 7,106 summaries), as the
+resident memory of the whole process tree, every connection keeping SQLite's temporary data in memory: stage 1's
+rebuild of a late moment peaks at 4.0 GB for 140 s; stage 2 from the run's start up to its first session (that
+moment's export of 2.9 GB made) at 6.2 GB for 31 s; then about 6.7 GB outside arm G and about 10 GB during an
+arm-G session, whose tool server holds the export's records (3.9 GB) for the length of the session. The main
+process keeps the tail rows (the messages no summary covers) of one moment at a time, those of the last moment
+until the run ends (through the controls and the judging). Two options
+of `chain` guard such a run, both off unless given: `--memory-pressure-gate` reads the system's memory pressure
+(macOS: `kern.memorystatus_vm_pressure_level`) before each session's process is launched and starts a session only
+when it reads normal; while it does not, it reads again every 15 seconds, and once 600 seconds have passed without a
+normal reading the run stops, whatever a later reading says, with exit code 76 and one fixed line,
+counted as a provider stop with the word "memory pressure" (the same command does the case again); where no reading
+is available the option refuses to start the run. It applies to claude-p's sessions; the scripted routes launch none. `--max-export-bytes N` makes (or keeps) every moment's export
+before any session and stops with exit code 77 and one line of numbers when one is larger than N; neither stage
+prints the export's size otherwise. Run a large store with an outside watchdog on the whole process tree's total
+resident memory (the main process, the tool server and whatever they start), not on one process.
 
 ## Proof
 
@@ -262,14 +293,14 @@ record about a mark or who gave it. It prints no verdict on an arm and no size f
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
 `strftime`, `datetime`, `date`, `time`, `julianday` and `unixepoch` with "now" on every connection opened meanwhile
 (the chain opens each moment inside it; a product module first loaded inside it raises an error):
-- Python wall clock in ranking (`store.py`, `dag.py`, `tools.py:158`, `lcm_recall`'s two): set to T.
-- The database's clock in hybrid ranking (`store.py:367`, `store.py:3783`, `dag.py:79`): set to T.
+- Python wall clock in ranking (`store.py`, `dag.py`, `tools.py:159`, `lcm_recall`'s two): set to T.
+- The database's clock in hybrid ranking (`store.py:368`, `store.py:3806`, `dag.py:79`): set to T.
 - Calendar "now": `rollup_periods.py:367` set to T; `recent.py:480` and `inspect_tools.py:349` off in every arm
   (`lcm_recent` and the inspect tools are not served; rollups are empty); `summary_stamps.py:203` set to T (it
   only dates a new summary's input; the prompt's coverage lines read no "now").
 - `externalize.py:1436` (`time_ns`): set to T.
-- File times (`tools.py:1779`): the build kept them; no clock.
-- `tools.py:6266`, `6286`, `adaptive_retrieval.py:771`, `query_view_store.py:586`, `command.py:619`: off in every
+- File times (`tools.py:1785`): the build kept them; no clock.
+- `tools.py:6272`, `6292`, `adaptive_retrieval.py:771`, `query_view_store.py:586`, `command.py:622`: off in every
   arm (no doctor, no engine retrieval state, query views empty, no retention scan).
 - Deadlines (`time.monotonic`) still bound work. The one that could change a prompt, the 100 ms date lookup of
   arm A, is lifted, and a case whose A summary lacks its date is left out.
@@ -281,7 +312,8 @@ one, or the route refuses); the prompt goes in on standard input. The model gets
 the user's configuration: only the gate, which the command line starts as a tool server over standard input and
 output (`gate_server.py`, server name `store` in every arm, so the model sees `mcp__store__<tool>`). The server is the
 same `Gate` as the scripted loop (`Gate.turn` decides every call in both); it clears its environment to PATH, HOME,
-HERMES_HOME, the locale and the temp folder, blocks sockets in itself, sets every clock to T for each call, declares
+HERMES_HOME, the locale and the temp folder, keeps SQLite's temporary data in memory (above), blocks sockets in
+itself, sets every clock to T for each call, declares
 the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
 text (of a name not in the list, only that it was refused). A call outside the arm's list (with the server's prefix
 or without, decided from the model's own call) is counted for each arm (`outside_list`, R11.1); when that check
@@ -289,9 +321,10 @@ decides the session's outcome, it fails with the cause "a call outside the list"
 scripted loop keeps its counted refusal. The route checks each session: its first message is required, must be the
 first event of the stream, and may hold only the fields the route knows (an unknown field refuses the session): the gate's tools and
 server and nothing else (no skill, command, extra folder or output style, no key source, the model, the permission
-mode, built-in plugins and agents only, an empty memory folder), and the working folder made for the session;
-listed calls and answers must match the gate's log, with the gate-stop exception below; the command line's session
-folder for the working folder must hold no file; the result event is checked, never the exit code, in the order
+mode, built-in plugins and agents only, an empty memory folder, `served_by_anthropic` true where it is given), and
+the working folder made for the session; listed calls and answers must match the gate's log, with the gate-stop
+exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
+be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
 stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a compaction
 or a compacting status, a hook, a declared field of the stream of the wrong type (a number that is not
@@ -319,7 +352,27 @@ proved as strictly (its one tool the command line's structured-output tool, no t
 marks by a schema; another tool call or a mark outside the list is a failed judging; its marks are written
 after each call, and its
 raw stream and error output are kept as private files. Every file of the route and the gate server is created new
-with mode 600 and none is written again after it is removed. Counted besides the scripted counts: the provider's
+with mode 600 and none is written again after it is removed, except one, appended to: before each session's
+launch the route writes to `private/left-by-command-line.jsonl` (mode 600) an entry "pending" with the folders the
+run made for it (`delete`: the working folder, its temp folder, and the project-session folder under the command
+line's home when it was seen not to exist before the launch, written relative to that home) and, under `look`, that
+project-session folder when it existed before or when the tool cannot tell (its parent cannot be read); a list that
+cannot be written refuses the session before its launch. The entry is marked "clean" only when the session folder
+was inspected and found empty before the launch, the child's process group was proven gone, both folders were
+removed and no file was kept (none counted in the session and memory folders); a stuck end, a kill, a cleanup that
+does not finish, or a refusal because the session folder could not be inspected or was not empty leaves it pending
+(an interrupted session whose cleanup finished is clean: nothing of it is left). A memory folder the first message
+names outside the session folder is added under `look` (never `delete`) as soon as that message arrives, whether or
+not it exists yet (one inside the session folder, where the command line keeps it by default, is covered by the
+session folder's entry); one that holds files the command line kept fails the session. When its line cannot be
+written, the session is stopped as a failure, its entry stays pending, and its end lists the folder where it exists.
+An append that finds a line cut short (a full disk) ends it first; a line that cannot be read counts as one session
+pending. A file left in the working or temp folder does not fail the session: it stays listed and counted. The
+public record counts the entries that are not clean (`left_by_command_line`), the reading prints "Left by the
+command line: N sessions", and the route deletes nothing under the command line's
+home. The login and version checks, which run before a run folder exists, list their own working folder the same
+way in `$SCRATCH/home/left-by-command-line.jsonl` (the isolated home), clean only when their process groups were
+proven gone. Counted besides the scripted counts: the provider's
 input (uncached and cache writes), cache reads and output, the provider's count of the first request
 (`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions set up
 (`sessions_started`; a session refused before its process was launched is in it) against sessions counted by kind
@@ -426,7 +479,9 @@ first: a refusal or an output limit there fails the session even if a provider e
 are status 401, 403, 429 or 500 to 599; a named rate limit, overload, failed sign-in, billing or account hold, server
 or cloud-credential error; an API error with no session cause; or retries or a rejected rate limit with no
 session cause when the result reports an error. Only evidence after the model's last output counts, apart
-from the result; without a result the last retry, rejected rate limit or assistant error decides. A
+from the result; without a result the last retry, rejected rate limit or assistant error decides. An assistant
+error is one with an error word or with a status and no word; it is evidence of the status's kind and never the
+model's last output. A
 refusal, the session's own turn limit, a prompt too long, an output limit, an invalid request, an unknown
 model, or status 400, 404, 413 or 422 is a session cause and fails the session even with a reply and an
 ordinary end. A failed result subtype with no provider evidence also fails its session. An error result
@@ -440,7 +495,7 @@ during judging it keeps the reader's reply. No public record is written at the s
 private audit until the next public record is written. Retries followed by an ordinary successful result
 with no session cause are counted and do not change its outcome.
 If an interrupt is counted while a provider stop leaves the run, the command ends with exit code 130 instead
-of 75.
+of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77.
 
 `tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
 the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the
@@ -458,10 +513,13 @@ and each rule of D6 to D8 and the reading.
 ### Interrupted creation and checkout identity
 
 A crash before the new run folder is renamed can leave a hidden sibling named
-`.<run-name>.<random>.new`. It is unused by subsequent starts and may be kept for inspection.
+`.<run-name>.<random>.new`. It is unused by subsequent starts; it holds private files, and is deleted as the
+section "After a reading" says.
 Saved state privately binds the Git commit and the current Python source of the harness and product, including
 uncommitted and untracked files. Outside a Git checkout the commit is unavailable (`null`); the source hash still
-binds a continuation. Missing Git or Git directory overrides inside a checkout stop with a clear refusal.
+binds a continuation. Missing Git or Git directory overrides inside a checkout stop with a clear refusal. Git runs with an environment
+built from nothing (PATH and Git's two settings that turn off its system and global configuration), so no
+configuration of the operator's, system, global or XDG, is read.
 Saved work also binds the moment file hashes. An in-progress marker makes an interrupted moment rebuild
 its export and unfinished case before they can be reused; completed, hash-checked cases are kept. If the final moment check fails, the run is marked
 invalid and cannot be continued, even after the moment is restored; start in a fresh output folder.
@@ -490,3 +548,40 @@ a reader's or a control's session runs in a worker of that call.
 Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
 which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
 rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.
+
+## After a reading: what to delete
+
+A reading leaves private copies of the person's history on the disk. When the reading is done, and the same way
+after a run that was interrupted, stopped as stuck or given up, delete all of the following. Before a stuck run's
+folders, verify that its process groups have stopped (see the section above).
+
+1. **What the command line left:** read `$RUN/private/left-by-command-line.jsonl` and
+   `$SCRATCH/home/left-by-command-line.jsonl` (the login and version checks') before you delete those folders.
+   Each line names an `entry`; an entry with a line marked "clean" left nothing. For every other entry, delete
+   each folder under `delete`: the folders the run made for that session (its working folder and its temp folder,
+   under `--claude-temp`, else the account's own temp folder, and the project-session folder under the command
+   line's home, `.claude/projects/` followed by the working folder's full real path with every character other
+   than a letter or a digit replaced by `-`, so `/private/var/.../T/tmpe8_6g3ji` gives
+   `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
+   line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
+   exists is gone already. A folder under `look` existed before the session (or the tool could not tell, or the
+   first message named it as a memory folder outside the session folder): look at what the command line saved there, do not delete it. Each entry is written before its session starts, so a kill, a stuck end or a
+   cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut short) tells you to
+   look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
+2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
+   prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
+   store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the
+   run's private key, the counts of sessions and stops, the raw streams and error output of every session
+   (`route/stream-*`, `judge-stream-*`), abandoned ones included, the gate's logs (`route/gate-*.jsonl`) and any
+   specification a kill left (`route/gate-*.json`), launch receipts (`child-*.process.json`), files half written
+   when an interrupt or a kill came (`*.new`) and the list of step 1. Beside `$RUN`: the lock `.<run-name>.lock`
+   and any hidden `.<run-name>.<random>.new` folder.
+3. **The output of stage 1,** `$SCRATCH/out` (`$OUT`), whole: each moment's rebuilt store (`moment-*/store.sqlite3`,
+   with any `-wal`, `-shm` or `-journal` beside it), its saved results (`moment-*/home/`) and moment file.
+4. **The isolated home,** `$SCRATCH/home`, whole: it holds the login check's list of step 1.
+5. **The copies and private inputs:** the store's copy `$STORE` (with any `-wal`, `-shm` or `-journal` beside it),
+   the copied saved results `$PAYLOADS`, the case file `$CASES`, the scripted reader's rules `$RULES`, a file of
+   marker words, and the person's filled sheet wherever it was filled in or copied.
+
+What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
+`record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.

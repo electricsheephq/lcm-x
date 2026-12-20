@@ -3,6 +3,7 @@ folder, and every fixture of any scope, off the real home, the real temp folder 
 
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,9 +12,11 @@ import pytest
 
 GIT = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}  # Git reads no system and no global config
 NAMES = ("HOME", "HERMES_HOME", "XDG_CONFIG_HOME")
+CREATED = None  # the session's folder, when this process made it (it alone removes it, at the session's end)
 if "MEMORY_EXPERIMENT_TEST_HOME" not in os.environ:  # at this file's import: before the test modules, in every worker
     os.environ["MEMORY_EXPERIMENT_TEST_REAL"] = json.dumps({n: os.environ.get(n) for n in (*NAMES, *GIT)})  # first
-    os.environ.update(dict.fromkeys((*NAMES, "MEMORY_EXPERIMENT_TEST_HOME"), tempfile.mkdtemp(prefix="me-home")), **GIT)
+    CREATED = tempfile.mkdtemp(prefix="me-home")  # mode 700
+    os.environ.update(dict.fromkeys((*NAMES, "MEMORY_EXPERIMENT_TEST_HOME"), CREATED), **GIT)
 SAVED = json.loads(os.environ["MEMORY_EXPERIMENT_TEST_REAL"])  # the real values, handed on to the workers too
 from bench.instruments.history_card.run import load_cells  # noqa: E402 - after the environment is set
 
@@ -34,16 +37,36 @@ def opted_out(node):
     return (Path(str(node.path)).resolve(), node.originalname) in OPTED_OUT
 
 
+if getattr(claude_route.password_home, "real", None) is None:  # at import too, once: before any module or fixture
+    refuse.real = SimpleNamespace(password_home=claude_route.password_home, system_temp=claude_route.system_temp)
+    claude_route.password_home = claude_route.system_temp = refuse
+REAL = claude_route.password_home.real  # the real functions, saved before any refusal (a later import of this file)
+REFUSAL = claude_route.password_home  # the one refusal of this process
+
+
+def refusing():
+    return claude_route.password_home is REFUSAL and claude_route.system_temp is REFUSAL
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session):
+    """The session's folder, removed by the process that made it, by the literal path it made, after every
+    fixture's end (under xdist, the controller, after its workers)."""
+    if CREATED is not None:
+        shutil.rmtree(CREATED, ignore_errors=True)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def hermetic_session():
     """Before any fixture of a narrower scope (``built``, ``stores``, ``ran``...): HOME, HERMES_HOME and
     XDG_CONFIG_HOME a private folder of the session, Git kept off any system or global config, and the real home and
     the real temp folder refuse. Returns what it replaced (the live test's, and only its)."""
     saved = SimpleNamespace(home=Path(os.environ["MEMORY_EXPERIMENT_TEST_HOME"]), environ=SAVED,  # set at import
-                            password_home=claude_route.password_home, system_temp=claude_route.system_temp)
-    patch = pytest.MonkeyPatch()
-    patch.setattr(claude_route, "password_home", refuse)
-    patch.setattr(claude_route, "system_temp", refuse)
+                            password_home=REAL.password_home, system_temp=REAL.system_temp)  # saved before refusing
+    patch = pytest.MonkeyPatch()  # installed at this file's import; again here, as before
+    patch.setattr(claude_route, "password_home", REFUSAL)
+    patch.setattr(claude_route, "system_temp", REFUSAL)
+    assert refusing()
     yield saved
     patch.undo()
 
@@ -52,7 +75,7 @@ def hermetic_session():
 def hermetic_module(hermetic_session):
     """Every module's own fixtures run with the session's folder and the refusals in place (checked here, first)."""
     assert os.environ.get("HOME") == str(hermetic_session.home) == os.environ.get("HERMES_HOME")
-    assert claude_route.password_home is refuse and claude_route.system_temp is refuse
+    assert refusing()
     assert all(os.environ.get(name) == value for name, value in GIT.items())
 
 

@@ -1576,3 +1576,946 @@ def test_a_provider_stop_leaving_its_worker_as_an_interrupt_comes_is_counted_onc
     record = chain.chain(built.base / "built", built.path, out, route, marks.ScriptedJudge())
     assert sent and record["abandoned"]["outcomes"].get("provider stop") == 1
     assert record["provider_stops"]["reader"] == 1 and record["last_provider_stop"] == {"status": 429}
+
+
+# The follow-up before a run on real text: seven points of a whole-range read and two listed rows.
+
+# Point E: a fresh process, whose temp folder (TMPDIR and SQLITE_TMPDIR) is the watched one from its first
+# instruction, so it is the folder SQLite really uses whatever its version (some read both once, as ``import
+# sqlite3`` initialises the library); a file made there is seen by the folder's time and, for a file that never
+# gets a name there (Linux's O_TMPFILE), by the process's open files. The control turns off the protection of the
+# connections that are not the tool's own (the product's).
+WATCH = """
+import fcntl, json, os, sys, threading, time
+watched, out, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+seen, done = set(), threading.Event()
+fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+
+def look():
+    while not done.is_set():
+        for n in map(int, os.listdir(fds)):
+            try:
+                path = os.readlink(f"/proc/self/fd/{n}") if os.path.isdir("/proc/self/fd") else \\
+                    fcntl.fcntl(n, 50, bytes(1024)).split(b"\\0")[0].decode()
+            except (OSError, ValueError):
+                continue
+            if path.startswith(watched + os.sep):
+                seen.add(n)
+        time.sleep(0.002)
+
+threading.Thread(target=look, daemon=True).start()
+from bench.instruments.memory_experiment import asof, run
+if mode == "product":  # the control: only the tool's own connections protected
+    asof.temp_in_memory = run.temp_in_memory = lambda: (lambda: None)
+
+def touched(step):  # [a file was made in the watched folder, what the step returned]
+    seen.clear()
+    before = os.stat(watched).st_mtime_ns
+    code = step()
+    time.sleep(0.05)
+    return [bool(seen) or os.stat(watched).st_mtime_ns != before or bool(os.listdir(watched)), code]
+"""
+
+MAIN = WATCH + """
+stages = json.loads(sys.argv[4])
+found = {name: touched(lambda: run.main(argv)) for name, argv in stages.items()}
+from hermes_lcm import diagnostics
+found["the product's own name for connect is the protected one"] = diagnostics.connect is not __import__("sqlite3").connect
+done.set()
+open(out, "w").write(json.dumps(found))
+"""
+
+GATE = WATCH + """
+import io
+from bench.instruments.memory_experiment import gate_server
+sys.stdout = protocol = io.StringIO()  # the gate's answers, read back below
+found = touched(lambda: gate_server.main([sys.argv[4]]))
+answers = [json.loads(line) for line in protocol.getvalue().splitlines() if line.strip()]
+found.append(len(answers) == int(sys.argv[5]) and all(
+    "error" not in a and not a.get("result", {}).get("isError") for a in answers))  # every call answered, no error
+done.set()
+open(out, "w").write(json.dumps(found))
+"""
+
+
+def spilling_store(tmp_path):
+    """A generated store large enough to spill (about 4 MB of generated text), one case, its scripted reader."""
+    import sqlite3
+    from contextlib import closing
+
+    from bench.instruments.memory_experiment import fixture
+
+    source, home = tmp_path / "store.sqlite3", tmp_path / "source-home"
+    home.mkdir(mode=0o700)
+    turn = fixture.continued(source, home)["turns"]["turn"]
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE messages SET content = ? WHERE store_id < ?", ("GENERATED_SPILL_MARKER beans " * 15_000,
+                                                                          turn))
+    cases, rules = tmp_path / "cases.jsonl", tmp_path / "rules.json"
+    cases.write_text(json.dumps({"turn": turn, "question": fixtures.QUESTION, "expected": "row 1", "holds": 1,
+                                 "kind": "old fact"}) + "\n")
+    rules.write_text(json.dumps([{"question": fixtures.QUESTION, "steps": [
+        {"call": "lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}]}]))
+    return SimpleNamespace(source=source, payloads=home / "lcm_payloads", cases=cases, rules=rules, turn=turn)
+
+
+def fresh(script, tmp_path, name, mode, *arguments, stdin=None):
+    """``script`` in a new process whose HOME is private and whose temp folder is the watched one; the product is
+    loaded only by the command (or the gate) itself, as when it runs alone."""
+    import subprocess
+    import sys
+
+    watched, home, out = tmp_path / f"temp-{name}", tmp_path / f"home-{name}", tmp_path / f"{name}.json"
+    watched.mkdir(mode=0o700)
+    home.mkdir(mode=0o700)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "HERMES_HOME": str(home), "TMPDIR": str(watched),
+           "SQLITE_TMPDIR": str(watched), "PYTHONPATH": os.pathsep.join(
+               [str(fixtures.REPO), *[p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]]),
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, "-c", script, str(watched), str(out), mode, *map(str, arguments)],
+                          input=stdin, env=env, cwd=fixtures.REPO, capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.returncode
+    return json.loads(out.read_text())
+
+
+def test_no_text_of_a_store_reaches_a_temp_folder_stage_1_stage_2_and_read(tmp_path):
+    """Point E: with the protection, nothing reaches the temp folder SQLite would use in stage 1, stage 2 with the
+    gate, and ``read``; the control (the same run without the product's protection) puts files there."""
+    store = spilling_store(tmp_path)
+
+    def stages(name):
+        built, out = tmp_path / f"built-{name}", tmp_path / f"run-{name}"
+        return json.dumps({
+            "stage 1": ["asof", "--store", str(store.source), "--payloads", str(store.payloads), "--cases",
+                        str(store.cases), "--out", str(built), "--rule", str(run.Path(run.__file__).with_name("RULE.md"))],
+            "stage 2": ["chain", "--built", str(built), "--cases", str(store.cases), "--out", str(out), "--reader",
+                        "scripted", "--reader-script", str(store.rules), "--judge", "scripted"],
+            "read": ["read", "--out", str(out)]})
+
+    control = fresh(MAIN, tmp_path, "control", "product", stages("control"))
+    assert control["stage 2"] == [True, 0], control  # the product's connections spill there without it, seen
+    protected = fresh(MAIN, tmp_path, "protected", "on", stages("protected"))
+    assert protected == {"stage 1": [False, 0], "stage 2": [False, 0], "read": [False, 0],  # each command succeeded
+                         "the product's own name for connect is the protected one": True}
+
+
+def test_the_gates_connections_keep_their_temporary_data_out_of_its_temp_folder(tmp_path):
+    """Point E in the gate's own process: the temp folder the command line hands it gets nothing; the control
+    (the gate without the product's protection) puts files there."""
+    store = spilling_store(tmp_path)
+    run.asof(store.source, store.payloads, store.cases, tmp_path / "built")
+    spec, _, _ = fixtures.server_spec(tmp_path, run.folder(tmp_path / "built", store.turn), "A")
+    calls = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+             *[{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "lcm_grep", "arguments": {
+                 "query": query}}} for i, query in ((2, "beans"),)]]
+    lines = "".join(json.dumps(call) + "\n" for call in calls)
+    assert fresh(GATE, tmp_path, "gate-control", "product", spec, len(calls), stdin=lines) == [True, 0, True]
+    run.Path(spec).with_name("gate-A.jsonl").unlink()  # the gate's log is made new by each server
+    assert fresh(GATE, tmp_path, "gate-protected", "on", spec, len(calls), stdin=lines) == [False, 0, True]
+
+
+def judged_item():
+    return {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}
+
+
+def left_lines(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def entries_of(path):
+    """The list's entries by id: their lines, in order."""
+    found = {}
+    for line in left_lines(path):
+        found.setdefault(line["entry"], []).append(line)
+    return found
+
+
+def place_of(place, home):
+    return home / place["home_relative"] if "home_relative" in place else run.Path(place["path"])
+
+
+def judge_on(tmp_path, places, rules=({"steps": [{"reply": "right"}]},)):
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=list(rules)), places))
+    judge.private = tmp_path / "private"
+    judge.private.mkdir(mode=0o700)
+    return judge
+
+
+def saving(places, *, session=False, working=False, then=None):
+    """A command line that saves its session, or leaves a file in its working folder, as it starts."""
+    start = claude_route.Child.start
+
+    def started(child, text, on_event):
+        if session:
+            folder = claude_route.session_folder(child.cwd, places.home)
+            folder.mkdir(parents=True)
+            (folder / "generated-session").write_text("generated")
+        if working:
+            (run.Path(child.cwd) / "generated-file").write_text("generated")
+        result = start(child, text, on_event)
+        if then:
+            raise then
+        return result
+
+    return started
+
+
+def states(lines):
+    """The states of an entry's lines; a line that only adds a place to look at (a memory folder named by the first
+    message, written as soon as it is known) has none and is left out here."""
+    return [line.get("state") for line in lines if set(line) != {"entry", "look"}]
+
+
+def test_what_the_command_line_leaves_is_listed_privately_and_nothing_is_deleted(tmp_path, places, monkeypatch):
+    """Points 1 and 2: the folders this session owns are listed before its launch, pending (mode 600, one under the
+    command line's home relative to it); a saved session fails the call and the entry stays pending; the tool
+    deletes none of them."""
+    judge = judge_on(tmp_path, places)
+    with monkeypatch.context() as m:
+        m.setattr(claude_route.Child, "start", saving(places, session=True, working=True))
+        with pytest.raises(claude_route.RouteError, match="kept 1 files"):
+            judge.mark(judged_item())
+    still_hermetic(tmp_path)
+    listed = judge.private / reader.LEFT
+    [lines] = entries_of(listed).values()
+    assert listed.stat().st_mode & 0o777 == 0o600 and states(lines) == ["pending"]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder", "session folder"]
+    assert place_of(lines[0]["delete"][0], places.home).exists()  # nothing was deleted: the file is still there
+    assert place_of(lines[0]["delete"][2], places.home).exists()
+    assert str(places.home.resolve()) not in listed.read_text()
+
+
+@pytest.mark.parametrize("end", ["stuck", "a failure after the launch"])
+def test_an_end_that_is_not_clean_leaves_the_entry_pending(tmp_path, places, monkeypatch, end):
+    """Point 2: a stuck child, or one that failed after its launch, leaves the entry pending, with no further
+    write: the list was right before the launch."""
+    judge = judge_on(tmp_path, places)
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+        if end == "stuck":
+            m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
+        else:
+            m.setattr(claude_route.Child, "start", saving(places, session=True, then=ValueError("generated")))
+        with pytest.raises(reader.Stuck if end == "stuck" else claude_route.RouteError):
+            judge.mark(judged_item())
+    still_hermetic(tmp_path)
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert states(lines) == ["pending"]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder", "session folder"]
+
+
+def test_the_entry_is_pending_before_the_launch_and_clean_after_a_clean_end(tmp_path, places, monkeypatch):
+    """Point 2: the entry is written before the child exists, and marked clean once its folders are removed and
+    nothing was kept; the record counts nothing."""
+    judge = judge_on(tmp_path, places)
+    seen, start = [], claude_route.Child.start
+
+    def started(child, text, on_event):
+        seen.append(left_lines(judge.private / reader.LEFT))
+        return start(child, text, on_event)
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_route.Child, "start", started)
+        assert judge.mark(judged_item()) == "right"
+    [[before]] = seen
+    assert before["state"] == "pending" and len(before["delete"]) == 3
+    assert states(left_lines(judge.private / reader.LEFT)) == ["pending", "clean"]
+    assert "left_by_command_line" not in chain.audit_of(judge.private)
+
+
+def test_a_list_that_cannot_be_written_refuses_the_session_before_its_launch(tmp_path, places):
+    """Point 2: never silently: no list, no launch."""
+    program = fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}])
+    judge = claude_route.ClaudeJudge(login(program, places))
+    judge.private = tmp_path / "missing" / "private"
+    launched = len(records_of(program))
+    with pytest.raises(claude_route.RouteError, match="could not be written"):
+        judge.mark(judged_item())
+    assert len(records_of(program)) == launched
+
+
+def test_a_folder_that_existed_before_is_listed_to_look_at_never_to_delete(tmp_path, places):
+    """Point 1: a memory folder the first message names, which existed before and holds a file, fails the call
+    and is listed under ``look`` (existed before: look, do not delete), never under ``delete``."""
+    memory = tmp_path / "memory-before"
+    memory.mkdir()
+    (memory / "generated").write_text("generated")
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "right"}]}])
+    with pytest.raises(claude_route.RouteError):
+        judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    deleted = [place_of(place, places.home) for line in lines for place in line.get("delete", [])]
+    looked = [place_of(place, places.home) for line in lines for place in line.get("look", [])]
+    assert memory not in deleted and looked == [memory] and (memory / "generated").exists()
+
+
+@pytest.mark.parametrize("end", ["stuck", "a failure after the launch"])
+def test_a_session_folder_that_existed_before_is_on_the_list_from_the_start(tmp_path, places, monkeypatch, end):
+    """Point A: a project-session folder that exists before the launch is in the pending entry, under ``look``
+    (never under ``delete``), so a stuck end or a failure after the launch does not lose it."""
+    judge = judge_on(tmp_path, places)
+    existing = places.home / ".claude" / "projects" / "existed-before"
+    existing.mkdir(parents=True)
+    start = claude_route.Child.start
+
+    def started(child, text, on_event):
+        (existing / "generated-session").write_text("generated")  # the command line saves into it
+        result = start(child, text, on_event)
+        if end != "stuck":
+            raise ValueError("generated")
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+        m.setattr(claude_route, "session_folder", lambda cwd, home: existing)
+        m.setattr(claude_route.Child, "start", started)
+        if end == "stuck":
+            m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
+        with pytest.raises(reader.Stuck if end == "stuck" else claude_route.RouteError):
+            judge.mark(judged_item())
+    still_hermetic(tmp_path)
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert states(lines) == ["pending"]
+    assert [place_of(place, places.home) for place in lines[0]["look"]] == [existing]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder"]
+
+
+def test_a_set_up_check_left_stuck_stays_pending(tmp_path, places, monkeypatch):
+    """Point B: a login check whose process group is not proven gone (``Stuck``) leaves its entry pending."""
+    listed = tmp_path / "home-list.jsonl"
+
+    def stuck(*args, **kwargs):
+        raise reader.Stuck("a set-up check's process group is not proven gone")
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "_polled", stuck)
+        with pytest.raises(reader.Stuck):
+            claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp, left=listed)
+    assert [line.get("state") for line in left_lines(listed)] == ["pending"]
+
+
+def test_a_half_written_line_never_stops_the_record_and_counts_as_pending(tmp_path):
+    """Point C: an append that a full disk cut short leaves part of a line; the next append ends it first, and the
+    count reads it as one session pending (a clean line cut short keeps its session pending)."""
+    private = tmp_path / "private"
+    private.mkdir()
+    listed = private / reader.LEFT
+    claude_route.note_left(listed, "a", tmp_path, "pending", delete=[("working folder", tmp_path / "a")])
+    claude_route.note_left(listed, "b", tmp_path, "pending", delete=[("working folder", tmp_path / "b")])
+    with open(listed, "a", encoding="utf-8") as stream:
+        stream.write('{"entry": "b", "sta')  # the clean line of b, cut short
+    claude_route.note_left(listed, "a", tmp_path, "clean")
+    assert listed.read_text().splitlines()[-2:] == ['{"entry": "b", "sta', '{"entry": "a", "state": "clean"}']
+    assert chain.audit_of(private)["left_by_command_line"] == 2  # b pending, and the line that cannot be read
+    write = os.write
+    with pytest.MonkeyPatch.context() as m:  # a full disk that takes only part of a line, with no error
+        m.setattr(claude_route.os, "write", lambda descriptor, data: write(descriptor, data[:7]))
+        with pytest.raises(OSError):  # a failed write: the session it was for is refused before its launch
+            claude_route.note_left(listed, "c", tmp_path, "pending", delete=[("working folder", tmp_path / "c")])
+    claude_route.note_left(listed, "c", tmp_path, "clean")  # the next append ends the cut line first
+    assert listed.read_text().splitlines()[-2:] == ['{"entry', '{"entry": "c", "state": "clean"}']
+    assert chain.audit_of(private)["left_by_command_line"] == 3
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="a folder's mode does not bind the superuser")
+@pytest.mark.parametrize("check", ["the login check", "a session"])
+def test_a_folder_whose_earlier_existence_cannot_be_told_is_only_looked_at(tmp_path, places, monkeypatch, check):
+    """Round 4, point 1 (and 3): when the projects folder cannot be read, the tool cannot tell whether the session
+    folder existed before: it is listed under look, never under delete, and the entry stays pending."""
+    projects = places.home / ".claude" / "projects"
+    projects.mkdir(parents=True)
+    listed = tmp_path / "home-list.jsonl"
+    judge = judge_on(tmp_path, places) if check == "a session" else None
+    projects.chmod(0)
+    try:
+        with monkeypatch.context() as m:
+            if check == "the login check":
+                m.setattr(claude_route, "_polled", lambda *a, **k: (_ for _ in ()).throw(reader.Stuck("generated")))
+                with pytest.raises(reader.Stuck):
+                    claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp, left=listed)
+            else:
+                with pytest.raises(claude_route.RouteError, match="could not be inspected"):
+                    judge.mark(judged_item())
+                listed = judge.private / reader.LEFT
+    finally:
+        projects.chmod(0o700)
+    [lines] = entries_of(listed).values()
+    assert states(lines) == ["pending"]
+    assert [place["location"] for place in lines[0]["look"]] == ["session folder"]
+    assert "session folder" not in [place["location"] for place in lines[0]["delete"]]
+
+
+def test_a_memory_folder_named_by_the_first_message_is_listed_at_once(tmp_path, places, monkeypatch):
+    """Round 4, point 2: the memory folder the first message names (outside the session folder) is on the list as
+    soon as that message arrives, under look, so a stuck end after it does not lose it."""
+    judge = judge_on(tmp_path, places)
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+        m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
+        with pytest.raises(reader.Stuck):
+            judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert states(lines) == ["pending"]
+    assert [(place["location"], place.get("path")) for line in lines for place in line.get("look", [])] == [
+        ("memory folder", "/nonexistent/fake/memory")]
+
+
+def test_a_session_refused_before_its_launch_for_its_folder_stays_pending(tmp_path, places, monkeypatch):
+    """Round 4, point 3: a session refused before its launch because its folder was not empty is not clean."""
+    judge = judge_on(tmp_path, places)
+    existing = places.home / ".claude" / "projects" / "existed-before"
+    existing.mkdir(parents=True)
+    (existing / "generated-session").write_text("generated")
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "session_folder", lambda cwd, home: existing)
+        with pytest.raises(claude_route.RouteError, match="not empty"):
+            judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert states(lines) == ["pending"] and chain.audit_of(judge.private)["left_by_command_line"] == 1
+
+
+def run_built(tmp_path):
+    """The continued conversation built for one case (stage 1), as the route's tests build it."""
+    from bench.instruments.memory_experiment import fixture
+
+    base = tmp_path / "built-source"
+    (base / "home").mkdir(mode=0o700, parents=True)
+    info = fixture.continued(base / "store.sqlite3", base / "home")
+    cases = base / "cases.jsonl"
+    cases.write_text(json.dumps({"turn": info["turns"]["turn"], "question": fixtures.QUESTION, "expected": "row 1",
+                                 "holds": 1, "kind": "old fact"}) + "\n", encoding="utf-8")
+    run.asof(base / "store.sqlite3", base / "home" / "lcm_payloads", cases, base / "out")
+    return SimpleNamespace(out=base / "out", cases=cases, turn=info["turns"]["turn"])
+
+
+def pressure(monkeypatch, *levels):
+    """A stand-in for the system's reading: the levels in turn (the last one repeats); the waits are short."""
+    seen = []
+
+    def read():
+        seen.append(levels[min(len(seen), len(levels) - 1)])
+        return seen[-1]
+
+    monkeypatch.setattr(claude_route, "memory_pressure", read)
+    monkeypatch.setattr(claude_route, "PRESSURE_POLL", 0.02)
+    monkeypatch.setattr(claude_route, "POLL", 0.01)
+    return seen
+
+
+@pytest.mark.parametrize("levels", [(1,), (4, 2, 1)])
+def test_the_memory_pressure_gate_waits_for_a_normal_reading(tmp_path, places, monkeypatch, levels):
+    """Round 4, point 5: normal, the session runs; not normal, then normal, it runs after the wait."""
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    seen = pressure(monkeypatch, *levels)
+    assert judge.mark(judged_item()) == "right" and seen == list(levels)
+
+
+def test_the_memory_pressure_gate_stops_the_run_when_it_stays_high(tmp_path, places, monkeypatch, capsys):
+    """Round 4, point 5: not normal for the whole wait: nothing is launched, the command exits 76 with its one line,
+    as at a provider stop with its own word in the audit and no public record; the same command then continues."""
+    built = run_built(tmp_path)
+    program = fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}])
+    argv = ["chain", "--built", str(built.out), "--cases", str(built.cases), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--claude", program, "--claude-home", str(places.home),
+            "--claude-temp", str(places.temp), "--spacing", "0", "--memory-pressure-gate"]
+    pressure(monkeypatch, 4)
+    monkeypatch.setattr(claude_route, "PRESSURE_WAIT", 0.05)
+    assert run.main(argv) == 76 and capsys.readouterr().err == reader.MemoryPressure.line + "\n"
+    audit = json.loads((tmp_path / "run" / chain.PRIVATE / "audit.json").read_text())
+    assert audit["last_provider_stop"] == {"error": "memory pressure"} and audit["provider_stops"]["reader"] == 1
+    assert not (tmp_path / "run" / chain.PUBLIC).exists()
+    assert not [r for r in records_of(program) if "-p" in r["args"]]  # nothing was launched
+    pressure(monkeypatch, 1)
+    assert run.main(argv) == 0
+    record = chain.read.load_public(tmp_path / "run" / chain.PUBLIC, chain.RUN)
+    assert record["complete"] and record["last_provider_stop"] == {"error": "memory pressure"}
+
+
+def test_the_memory_pressure_gate_is_refused_without_a_reading(tmp_path, monkeypatch, capsys):
+    """Round 4, point 5: where the system gives no reading the option refuses to start the run."""
+    monkeypatch.setattr(claude_route, "memory_pressure", lambda: None)
+    checked = []  # refused before the login check launches anything
+    monkeypatch.setattr(claude_route.Account, "check", lambda *a, **k: checked.append(1))
+    assert run.main(["chain", "--built", str(tmp_path), "--cases", str(tmp_path / "c"), "--out", str(tmp_path / "o"),
+                     "--reader", "claude-p", "--judge", "claude-p", "--memory-pressure-gate"]) == 2
+    assert capsys.readouterr().err == ("memory experiment failed: --memory-pressure-gate needs the system's memory "
+                                       "pressure, and this system gives none\n") and not checked
+
+
+def test_an_interrupt_ends_the_memory_pressure_wait(tmp_path, places, monkeypatch):
+    """Round 4, point 5: a counted interrupt in the wait ends it like any pause; nothing is launched."""
+    import signal
+    import time
+
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    pressure(monkeypatch, 4)
+    monkeypatch.setattr(claude_route, "memory_pressure", lambda: signal.raise_signal(signal.SIGINT) or 4)
+    launched = []
+    monkeypatch.setattr(claude_route.Child, "start", lambda *a: launched.append(1))
+    started = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        judge.mark(judged_item())
+    assert not launched and time.monotonic() - started < 5
+
+
+def test_the_export_limit_stops_the_run_before_any_session(tmp_path, capsys):
+    """Round 4, point 6: an export over --max-export-bytes stops the run before any session, exit 77 and one line
+    of numbers; one under or at the limit runs."""
+    built = run_built(tmp_path)
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps([{"question": fixtures.QUESTION, "steps": [{"reply": "row 1"}]}]), encoding="utf-8")
+
+    def chained(name, limit):
+        return run.main(["chain", "--built", str(built.out), "--cases", str(built.cases), "--out", str(tmp_path / name),
+                         "--reader", "scripted", "--reader-script", str(rules), "--judge", "scripted",
+                         "--max-export-bytes", str(limit)])
+
+    assert chained("first", 10 ** 12) == 0
+    size = (tmp_path / "first" / chain.PRIVATE / f"export-{built.turn}.jsonl").stat().st_size
+    capsys.readouterr()
+    assert [chained(name, limit) for name, limit in (("under", size + 1), ("equal", size))] == [0, 0]
+    assert chained("over", size - 1) == 77
+    assert capsys.readouterr().err == (f"memory experiment stopped: a moment's export is {size} bytes, over the limit "
+                                       f"of {size - 1} bytes\n")
+    assert not list((tmp_path / "over" / chain.PRIVATE / chain.CASES).iterdir())  # no case was run
+    assert not (tmp_path / "over" / chain.PUBLIC).exists()
+
+
+def test_the_command_line_route_never_loads_the_export(tmp_path, places, monkeypatch):
+    """Round 4, point 7: on the command-line route the main process builds and checks the export but never loads
+    its records (the tool server reads the file); the scripted route still does."""
+    built = run_built(tmp_path)
+    judge = judge_on(tmp_path, places)
+    loaded, load = [], prompt.load_export
+    monkeypatch.setattr(prompt, "load_export", lambda path: loaded.append(path) or load(path))
+    chain.chain(built.out, built.cases, tmp_path / "run", claude_route.ClaudeReader(judge.account), judge)
+    assert not loaded and (tmp_path / "run" / chain.PRIVATE / f"export-{built.turn}.jsonl").exists()
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps([{"question": fixtures.QUESTION, "steps": [{"reply": "row 1"}]}]), encoding="utf-8")
+    assert run.main(["chain", "--built", str(built.out), "--cases", str(built.cases), "--out", str(tmp_path / "s"),
+                     "--reader", "scripted", "--reader-script", str(rules), "--judge", "scripted"]) == 0
+    assert len(loaded) == 2  # the scripted route: the case's moment and the controls'
+
+
+@pytest.mark.parametrize("text", ["", '{"id": 1}\n{"id": 2}\n', '{"id": 1}\n{"id": 2}', "x" * (3 << 20)])
+def test_the_streamed_hash_is_the_whole_files_hash(tmp_path, text):
+    """Round 4, point 8: the export's hash read in blocks equals the hash of the whole file: empty, whole lines,
+    a last line without its newline, and more than one block."""
+    import hashlib
+
+    path = tmp_path / "export.jsonl"
+    path.write_text(text, encoding="utf-8")
+    assert prompt.file_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def old_export_parse(path, expected):
+    """Arm G's tool server's parse before round 5 (the whole file's bytes, text, lines and records at once), kept
+    here only to compare the line-by-line reading with."""
+    import hashlib
+
+    data = open(path, "rb").read()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise RuntimeError("the export is not the one the chain checked")
+    return [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
+
+
+def parsed(parse, path, expected):
+    try:
+        return ["records", parse(path, expected)]
+    except Exception as error:  # noqa: BLE001 - both refuse, with the same kind of error
+        return ["refused", type(error).__name__, str(error) if isinstance(error, RuntimeError) else ""]
+
+
+WRITTEN = {  # what the writer can make (json.dumps, ensure_ascii=False, one record and "\n" a line) ...
+    "whole lines": '{"text": "a"}\n{"text": "b"}\n',
+    "an empty export": "",
+    "a carriage return inside a string (written escaped)": json.dumps({"text": "a\rb"}) + "\n",
+    "U+2028 inside a string (written raw)": json.dumps({"text": "a\u2028b"}, ensure_ascii=False) + "\n",
+    "U+2029 inside a string (written raw)": json.dumps({"text": "a\u2029b"}, ensure_ascii=False) + "\n",
+    "U+0085 inside a string (written raw)": json.dumps({"text": "a\x85b"}, ensure_ascii=False) + "\n",
+    "a very long line": json.dumps({"text": "generated " * 600_000}) + "\n",
+}
+MADE = {  # ... and what it never makes
+    "no final newline": '{"text": "a"}\n{"text": "b"}',
+    "blank lines": '{"text": "a"}\n\n   \n{"text": "b"}\n',
+    "a raw carriage return between records and a CRLF end": '{"text": "a"}\r{"text": "b"}\r\n',
+    "a raw carriage return inside a string": '{"text": "a\rb"}\n',
+}
+
+
+@pytest.mark.parametrize("name", [*WRITTEN, *MADE, "bytes that are not UTF-8", "a wrong hash"])
+def test_the_servers_line_by_line_reading_gives_todays_records(tmp_path, name):
+    """Round 5, points 1 and 7: arm G's tool server reads the export one line at a time; where today's parse reads
+    it, the records are the same; where today's parse refuses a line the writer wrote with U+0085, U+2028 or U+2029
+    raw in a string, the record is the one written; where it refuses for any other reason, both refuse alike."""
+    import hashlib
+
+    from bench.instruments.memory_experiment import gate_server
+
+    path = tmp_path / "export.jsonl"
+    path.write_bytes(b'{"text": "\xff"}\n' if name.startswith("bytes") else (
+        WRITTEN | MADE | {"a wrong hash": WRITTEN["whole lines"]})[name].encode("utf-8"))
+    expected = "0" * 64 if name == "a wrong hash" else hashlib.sha256(path.read_bytes()).hexdigest()
+    if "(written raw)" in name:
+        assert parsed(old_export_parse, path, expected)[:2] == ["refused", "JSONDecodeError"]
+        assert parsed(gate_server.export_records, path, expected) == ["records", [json.loads(WRITTEN[name])]]
+    else:
+        assert parsed(gate_server.export_records, path, expected) == parsed(old_export_parse, path, expected)
+
+
+def test_the_servers_reading_of_a_real_export_gives_todays_records(tmp_path):
+    """Round 5, point 1, on an export the writer made from a generated store."""
+    import hashlib
+
+    from bench.instruments.memory_experiment import gate_server
+
+    built = run_built(tmp_path)
+    path = prompt.export(prompt.Moment.from_folder(run.folder(built.out, built.turn)), tmp_path / "export.jsonl")
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    records = gate_server.export_records(path, expected)
+    assert records and records == old_export_parse(path, expected)
+
+
+@pytest.mark.parametrize("text", ["", '{"id": 1}\n{"id": 2}\n', '{"id": 1}\n{"id": 2}',
+                                  "".join(json.dumps({"id": i, "text": "x" * 5000}) + "\n" for i in range(2000))])
+def test_the_servers_streamed_hash_is_the_whole_files_hash(tmp_path, text):
+    """Round 5, point 2: the server's hash, taken while it reads, accepts exactly the whole file's hash (empty,
+    whole lines, no final newline, many blocks); one other hash still refuses before a record is used."""
+    import hashlib
+
+    from bench.instruments.memory_experiment import gate_server
+
+    path = tmp_path / "export.jsonl"
+    path.write_text(text, encoding="utf-8")
+    whole = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert gate_server.export_records(path, whole) == old_export_parse(path, whole)
+    with pytest.raises(RuntimeError, match="not the one the chain checked"):
+        gate_server.export_records(path, whole[:-1] + ("0" if whole[-1] != "0" else "1"))
+
+
+LINE_ENDS = {"U+0085": "\x85", "U+2028": "\u2028", "U+2029": "\u2029", "U+000B": "\x0b", "U+000C": "\x0c",
+             "U+001C": "\x1c", "U+001D": "\x1d", "U+001E": "\x1e"}  # what str.splitlines ends a line at, \n and \r aside
+
+
+def test_a_store_text_holding_any_line_end_reaches_arm_g_whole(tmp_path):
+    """Round 5, point 7: messages holding each character that ``str.splitlines`` takes for a line end: stage 2's
+    export keeps them (the writer leaves U+0085, U+2028 and U+2029 raw and escapes the rest), arm G's tool server
+    finds each message by search and returns it with its character intact, and the scripted route's reader reads
+    the same records."""
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    from bench.instruments.memory_experiment import gate_server
+
+    built = run_built(tmp_path)
+    source = tmp_path / "built-source"
+    with closing(sqlite3.connect(source / "store.sqlite3")) as db, db:
+        rows = [r for (r,) in db.execute("SELECT store_id FROM messages WHERE store_id < ? ORDER BY store_id",
+                                          (built.turn,))][:len(LINE_ENDS)]
+        for store_id, (name, end) in zip(rows, LINE_ENDS.items()):
+            db.execute("UPDATE messages SET content = ? WHERE store_id = ?",
+                       (f"zqlineend{name[2:].lower()} before{end}after", store_id))
+    run.asof(source / "store.sqlite3", source / "home" / "lcm_payloads", built.cases, tmp_path / "again")
+    folder = run.folder(tmp_path / "again", built.turn)
+    export = prompt.export(prompt.Moment.from_folder(folder), tmp_path / "export.jsonl")
+    raw = export.read_text(encoding="utf-8")
+    assert {name for name, end in LINE_ENDS.items() if end in raw} == {"U+0085", "U+2028", "U+2029"}  # left raw
+    expected = hashlib.sha256(export.read_bytes()).hexdigest()
+    assert gate_server.export_records(export, expected) == prompt.load_export(export)  # the scripted route's reader
+    spec, _, _ = fixtures.server_spec(tmp_path, folder, "G", export=export)
+    server = fixtures.Protocol(spec)
+    try:
+        server.ask("initialize")
+        for name, end in LINE_ENDS.items():  # the search finds it (its snippet folds white space); read returns it
+            text, error = server.call("search", {"query": f"zqlineend{name[2:].lower()}"})
+            assert not error and json.loads(text)["total"] == 1, name
+            found = json.loads(text)["hits"][0].split(" \u00b7 ")[0]
+            text, error = server.call("read", {"id": found})
+            assert not error and f"before{end}after" in json.loads(text)["content"], name
+    finally:
+        server.close()
+
+
+def test_no_new_line_split_reads_the_export():
+    """Round 5, point 7: the export's readers split records at the newline byte; a ``splitlines`` in the tool's
+    code is allowed only where it is now (the server's reading of a line that is not one document, and the private
+    list, which is written ASCII only), so that a new one fails here."""
+    from pathlib import Path
+
+    found = {path.name: path.read_text(encoding="utf-8").count(".splitlines(")
+             for path in Path(run.__file__).parent.glob("*.py")}
+    assert {name: n for name, n in found.items() if n} == {"gate_server.py": 1, "chain.py": 1}
+
+
+def test_a_repeated_judging_the_pressure_gate_stops_counts_no_repeat(built, tmp_path, places, monkeypatch):
+    """Round 5, point 4: a judging done again that the memory-pressure gate stops before its launch counts no
+    repeat; the count is what it is without the gate."""
+    program = fake(tmp_path, [{"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "invalid"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    out = tmp_path / "run"
+    first = chain.chain(built.base / "built", built.path, out, route, claude_route.ClaudeJudge(route.account))
+    failures = sum(e.get("outcome") == "judge error" for c in first["cases"] for e in c["arms"].values())
+    assert failures
+    with monkeypatch.context() as m:
+        pressure(m, 4)
+        m.setattr(claude_route, "PRESSURE_WAIT", 0.05)
+        with pytest.raises(reader.MemoryPressure):
+            chain.chain(built.base / "built", built.path, out, route,
+                        claude_route.ClaudeJudge(route.account, pressure_gate=True))
+    assert chain.load(out / chain.PRIVATE / "audit.json").get("judgings_repeated", 0) == 0
+    again = chain.chain(built.base / "built", built.path, out, route, claude_route.ClaudeJudge(route.account))
+    assert again["judgings_repeated"] == failures
+
+
+def test_the_pressure_wait_is_elapsed_time(tmp_path, places, monkeypatch):
+    """Round 5, point 5: the gate's wait is elapsed time on the monotonic clock: a reading that takes long cannot
+    stretch it past the limit."""
+    import time
+
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    readings = []
+    pressure(monkeypatch, 4)
+    monkeypatch.setattr(claude_route, "memory_pressure", lambda: readings.append(time.sleep(0.2)) or 4)
+    monkeypatch.setattr(claude_route, "PRESSURE_WAIT", 0.5)
+    started = time.monotonic()
+    with pytest.raises(reader.MemoryPressure):
+        judge.mark(judged_item())
+    assert time.monotonic() - started < 1.5 and len(readings) <= 4
+
+
+def test_a_normal_reading_after_the_gate_s_deadline_stops_the_run(tmp_path, places, monkeypatch):
+    """Last round, point 1: not normal until just past the deadline, then normal: the run stops, nothing is
+    launched; the wait before the next reading is capped by the time left."""
+    import time
+
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    seen = pressure(monkeypatch, 4, 1)
+    monkeypatch.setattr(claude_route, "PRESSURE_POLL", 5)
+    monkeypatch.setattr(claude_route, "PRESSURE_WAIT", 0.2)
+    launched = []
+
+    def launch(*args):
+        launched.append(1)
+        raise RuntimeError("generated: a launch")
+
+    monkeypatch.setattr(claude_route.Child, "__init__", launch)
+    started = time.monotonic()
+    with pytest.raises(reader.MemoryPressure):
+        judge.mark(judged_item())
+    assert seen == [4, 1] and not launched and time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("end", ["counted", "a stuck first wait"])
+def test_a_memory_folder_whose_line_fails_stops_the_session(tmp_path, places, monkeypatch, end):
+    """Last round, point 2: the pending line was written, the memory folder's line was not: the handler fails, the
+    child is stopped, the session is a failure and its entry stays pending; the end lists the folder, also for a
+    launched child that was not counted."""
+    memory = tmp_path / "memory-outside"
+    memory.mkdir()
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "right"}]}])
+    note, wait, failed, waits = claude_route.note_left, claude_route.Child.wait, [], []
+
+    def noted(path, entry, home, state=None, **found):
+        if not failed and ("memory folder", str(memory)) in found.get("look", []):
+            failed.append(1)
+            raise OSError("generated")
+        return note(path, entry, home, state, **found)
+
+    def waited(child, deadline):
+        waits.append(wait(child, deadline))  # the child's end is read: the first one then raises in its place
+        if end != "counted" and len(waits) == 1:
+            raise reader.Stuck("generated")
+        return waits[-1]
+
+    monkeypatch.setattr(claude_route, "note_left", noted)
+    monkeypatch.setattr(claude_route.Child, "wait", waited)
+    counted = end == "counted"  # a counted end fails for its handler; the stuck one raises its own Stuck
+    with pytest.raises(claude_route.RouteError if counted else reader.Stuck,
+                       match="failed on an event" if counted else "generated"):
+        judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert failed and states(lines) == ["pending"]
+    assert [place_of(place, places.home) for line in lines for place in line.get("look", [])] == [memory]
+
+
+def test_the_login_check_lists_its_own_folder(tmp_path, places):
+    """Point 2: the login and version checks make a working folder (and the command line may make its session
+    folder): listed pending before, clean after, in the list it is given (the isolated home's, from run.py)."""
+    listed = tmp_path / "home-list.jsonl"
+    claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp, left=listed)
+    lines = left_lines(listed)
+    assert states(lines) == ["pending", "clean"]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "session folder"]
+
+
+@pytest.mark.parametrize("where, fails", [("working", False), ("session", True)])
+def test_a_file_left_in_the_working_folder_is_listed_and_a_saved_session_fails(tmp_path, places, monkeypatch,
+                                                                                 where, fails):
+    """Point 3, both halves: a file left in the working or temp folder does not fail the session; it stays listed
+    (owned, to delete) and counted. A file saved as a session (or as a memory) fails it."""
+    judge = judge_on(tmp_path, places)
+    with monkeypatch.context() as m:
+        m.setattr(claude_route.Child, "start", saving(places, **{where: True}))
+        if fails:
+            with pytest.raises(claude_route.RouteError, match="kept 1 files"):
+                judge.mark(judged_item())
+        else:
+            assert judge.mark(judged_item()) == "right"
+    assert chain.audit_of(judge.private)["left_by_command_line"] == 1
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert states(lines) == ["pending"]
+
+
+def test_the_record_counts_the_entries_that_are_not_clean(tmp_path):
+    """Point 2: counted in the audit and the reading, never named."""
+    from bench.instruments.memory_experiment import reading
+
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / reader.LEFT).write_text("".join(json.dumps(line) + "\n" for line in [
+        {"entry": "a", "state": "pending", "delete": []}, {"entry": "b", "state": "pending", "delete": []},
+        {"entry": "c", "state": "pending", "delete": []}, {"entry": "c", "state": "clean"}]))
+    audit = chain.audit_of(private)
+    assert audit["left_by_command_line"] == 2
+    record = {"reader": "claude-p", "judge": "claude-p", "counter": "exact", "window": 1, "answers": 1, "cases": [],
+              **audit}
+    assert "Left by the command line: 2 sessions" in reading.render(record)
+
+
+def status_error(status):
+    return {"event": {"type": "assistant", "api_error_status": status,
+                      "message": {"content": [{"type": "text", "text": "API Error"}]}}}
+
+
+@pytest.mark.parametrize("route", ["reader", "judge"])
+def test_a_session_cause_wins_over_a_later_provider_status_without_a_result(built, tmp_path, places, route):
+    """Point 4: a status-only error of the session's own kind (400) followed by a provider's (429), with no
+    result, is the session's failure, as with a result; never a provider stop."""
+    rule = {"steps": [status_error(400), status_error(429)]}
+    events = [{"type": "system", "subtype": "init"}, status_error(400)["event"], status_error(429)["event"]]
+    assert claude_route.classify(SimpleNamespace(events=events))[0] == "session"
+    if route == "reader":
+        assert session_of(tmp_path, places, built, [rule], seconds=10)[0][0] == "route error"
+    else:
+        with pytest.raises(claude_route.RouteError):
+            judge_on(tmp_path, places, [rule]).mark(judged_item(), seconds=10)
+
+
+needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="a folder's mode does not bind the superuser")
+
+
+@needs_permissions
+def test_a_folder_that_cannot_be_read_is_never_empty(tmp_path, places):
+    """Point 4: a memory folder the command line names that cannot be listed (mode 0300, holding a file) fails
+    the call: an inspection that could not look is not "empty"."""
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    (memory / "generated").write_text("generated")
+    memory.chmod(0o300)
+    try:
+        with pytest.raises(OSError):
+            claude_route.count_files(memory)
+        assert claude_route.count_files(tmp_path / "missing") == 0
+        judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{
+            "init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "pass"}]}]), places))
+        with pytest.raises(claude_route.RouteError, match="memory_paths"):
+            judge.mark({**judged_item(), "marks": ["pass"]})
+    finally:
+        memory.chmod(0o700)
+
+
+@needs_permissions
+def test_a_session_folder_that_cannot_be_read_after_the_run_fails_the_call(tmp_path, places, monkeypatch):
+    """Point 4: after the run, a session folder that cannot be walked fails the call as a failed inspection."""
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
+    start, made = claude_route.Child.start, []
+
+    def unreadable(child, text, on_event):
+        folder = claude_route.session_folder(child.cwd, places.home)
+        folder.mkdir(parents=True)
+        (folder / "generated").write_text("generated")
+        folder.chmod(0o300)
+        made.append(folder)
+        return start(child, text, on_event)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(claude_route.Child, "start", unreadable)
+            with pytest.raises(claude_route.RouteError, match="could not be inspected"):
+                judge.mark(judged_item())
+    finally:
+        for folder in made:
+            folder.chmod(0o700)
+    still_hermetic(tmp_path)
+
+
+@pytest.mark.parametrize("argv", [["read", "--out", "{p}", "--person", "x", "{p}/sheet"],
+                                  ["chain", "--built", "{p}", "--cases", "{p}", "--out", "{p}", "--reader", "{p}",
+                                   "--judge", "scripted"],
+                                  ["chain", "--built", "{p}", "--cases", "{p}", "--out", "{p}", "--reader", "scripted",
+                                   "--judge", "scripted", "--window", "{p}"]],
+                         ids=["an extra path", "a choice", "a number"])
+def test_an_argument_error_prints_no_value(tmp_path, capsys, argv):
+    """Point 5: a usage error is one fixed line and exit code 2; the value given (here a path) is never echoed."""
+    path = str(tmp_path / "generated-private-path")
+    with pytest.raises(SystemExit) as end:
+        run.main([part.replace("{p}", path) for part in argv])
+    printed = capsys.readouterr()
+    assert end.value.code == 2 and "generated-private-path" not in printed.out + printed.err
+    assert printed.err == "memory experiment: the command's arguments are not valid; see --help\n"
+
+
+def test_git_reads_no_configuration_of_the_operator(tmp_path, monkeypatch):
+    """Point 6: a broken system, global or XDG Git configuration of the surrounding environment changes nothing."""
+    expected = chain.checkout_commit()
+    if expected is None:
+        pytest.skip("outside a Git checkout")
+    broken = tmp_path / "broken-config"
+    broken.write_text("invalid [example\n")
+    (tmp_path / "xdg" / "git").mkdir(parents=True)
+    (tmp_path / "xdg" / "git" / "config").write_text("invalid [example\n")
+    (tmp_path / "cli-home" / ".gitconfig").write_text("invalid [example\n")
+    with monkeypatch.context() as m:
+        for name in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"):
+            m.delenv(name, raising=False)
+        m.setenv("GIT_CONFIG_SYSTEM", str(broken))
+        m.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        assert chain.checkout_commit() == expected
+    still_hermetic(tmp_path)
+
+
+def test_a_first_message_that_says_it_was_not_served_by_anthropic_fails(tmp_path, places):
+    """Point 7: ``served_by_anthropic``, when present, must be true (319 real first messages: all true)."""
+    init = {"type": "system", "subtype": "init", "tools": [], "mcp_servers": [], "model": claude_route.MODEL,
+            "permissionMode": "dontAsk", "apiKeySource": "none", "cwd": str(tmp_path)}
+    assert claude_route.proof({**init, "served_by_anthropic": True}, tools=[], servers=[], cwd=tmp_path) is None
+    assert claude_route.proof(init, tools=[], servers=[], cwd=tmp_path) is None
+    assert "served_by_anthropic" in claude_route.proof({**init, "served_by_anthropic": False}, tools=[], servers=[],
+                                                       cwd=tmp_path)
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{
+        "init": {"served_by_anthropic": False}, "steps": [{"reply": "pass"}]}]), places))
+    with pytest.raises(claude_route.RouteError, match="served_by_anthropic"):
+        judge.mark({**judged_item(), "marks": ["pass"]})
+
+
+ANSWERED = {"type": "assistant", "message": {"content": [{"type": "text", "text": "row 1"}]}}
+FAILED_RESULT = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+
+
+@pytest.mark.parametrize("status, kind, result", [
+    *[(status, "provider", None) for status in (429, 529, 401, 403)],
+    *[(status, "session", None) for status in (400, 404, 413, 422)],
+    *[(status, "provider", FAILED_RESULT) for status in (429, 529, 401, 403)]])
+def test_an_assistant_error_with_a_status_and_no_word_is_evidence(status, kind, result):
+    """Row 54: an assistant error with a status and no error word is evidence of its kind, with no result or with
+    a generic failed result, and it is not the model's last output."""
+    error = {"type": "assistant", "api_error_status": status,
+             "message": {"content": [{"type": "text", "text": "API Error"}]}}
+    events = [{"type": "system", "subtype": "init"}, ANSWERED, error, *([result] if result else [])]
+    found, details = claude_route.classify(SimpleNamespace(events=events))
+    assert found == kind and details.get("status") == status

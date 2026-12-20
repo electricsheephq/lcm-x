@@ -32,7 +32,8 @@ from types import SimpleNamespace
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .reader import INTERRUPTS, LIMIT, OMITTED, POLL, SessionResult, SessionRoute, Stuck, ProviderStop, check_spacing
+from .reader import (INTERRUPTS, LEFT, LIMIT, OMITTED, POLL, MemoryPressure, SessionResult, SessionRoute, Stuck,
+                     ProviderStop, check_spacing)
 from .prompt import whole
 
 MODEL = "claude-opus-5-5"
@@ -151,11 +152,14 @@ def private_write(path, text):
 
 
 def _remove_empty(path):
-    """A folder of the route, removed only when it is empty (never a tree)."""
+    """A folder of the route, removed only when it is empty (never a tree); True when it is gone."""
     try:
         os.rmdir(path)
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError:
+        return False
+    return True
 
 
 def _remove_file(path):
@@ -178,23 +182,37 @@ class Account:
         return f"Account(kind={self.kind!r})"
 
     @classmethod
-    def check(cls, claude, *, home=None, temp=None):
+    def check(cls, claude, *, home=None, temp=None, left=None):
         home = Path(home or password_home()).resolve()
         temp = checked_temp(temp if temp is not None else system_temp(), named=temp is not None)
         if not claude or not os.path.isfile(claude) or not os.access(claude, os.X_OK):
             raise RehearsalError("the command line `claude` was not found")
         claude = os.path.abspath(claude)
         tmp = tempfile.mkdtemp(dir=temp)
+        folder, entry, stuck = session_folder(tmp, home), secrets.token_hex(6), False
+        before = [] if existed(folder) is False else [("session folder", folder)]  # or cannot tell: look only
+        try:  # ``left``: the list of the checks' own folders (made before the run folder; README)
+            if left is not None:
+                note_left(left, entry, home, "pending", delete=[("working folder", tmp), *([] if before else [
+                    ("session folder", folder)])], **({"look": before} if before else {}))
+        except OSError:
+            _remove_empty(tmp)
+            raise RehearsalError("the list of the login check's folders could not be written") from None
         try:
             env = child_env(claude, tmp, home)
             status = _polled([claude, "auth", "status", "--json"], env, tmp)
             version = _polled([claude, "--version"], env, tmp).strip()
             found = login_fields(status)
             status = None  # the raw output is dropped at once, the four keys kept
+        except Stuck:
+            stuck = True  # a check's process group is not proven gone
+            raise
         except (OSError, subprocess.SubprocessError):
             raise RehearsalError("the command line's login check failed") from None
-        finally:
-            _remove_empty(tmp)
+        finally:  # clean only when no group was left unproven (Stuck): its folders gone, none there before
+            if not stuck and _remove_empty(tmp) and existed(folder) is False and left is not None:
+                with contextlib.suppress(OSError):  # else the entry stays pending
+                    note_left(left, entry, home, "clean")
         if not isinstance(found, dict) or found.get("loggedIn") is not True or found.get("authMethod") != "claude.ai":
             raise RehearsalError("the command line is not signed in with a subscription login")
         org, plan = found.get("orgId"), found.get("subscriptionType")
@@ -288,10 +306,68 @@ def session_folder(cwd, home):
 
 
 def count_files(folder):
-    folder = Path(folder)
-    if not folder.is_dir():
+    """The files under ``folder`` (none when it does not exist). A folder that cannot be read or walked raises
+    OSError: an inspection that could not look is never "empty"."""
+    try:
+        if not stat.S_ISDIR(os.stat(folder).st_mode):
+            return 0
+    except (FileNotFoundError, NotADirectoryError):
         return 0
-    return sum(len(files) for _, _, files in os.walk(folder))
+
+    def failed(error):
+        raise error
+
+    return sum(len(files) for _, _, files in os.walk(folder, onerror=failed))
+
+
+UNINSPECTED = -1  # the count of a session whose folders could not be inspected: a failure, as kept files are
+
+
+def kept_cause(kept, what):
+    if kept == UNINSPECTED:
+        return "the command line's folders could not be inspected"
+    return f"the command line kept {kept} files for the {what}" if kept else None
+
+
+def existed(place):
+    """True or False as seen; None when the look failed (say, an inaccessible parent): listed only to look at."""
+    try:
+        os.lstat(place)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def memory_folder(init, folder):
+    """The memory folder a first message names, when it lies outside the session folder (else None)."""
+    paths = init.get("memory_paths") if isinstance(init, dict) else None
+    auto = paths.get("auto") if isinstance(paths, dict) else None
+    return auto if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder) else None
+
+
+def note_left(path, entry, home, state=None, **places):
+    """One line of the private list of where the command line may leave files (README, "After a reading"), for
+    the session ``entry``: ``delete``, the folders this run made for it, written "pending" before its launch;
+    ``look``, folders that existed before (look, do not delete); "clean" once it ended with none left. A location
+    under the command line's home is written relative to it. Appended to, mode 600; nothing is deleted here."""
+    def where(place):
+        place, under = Path(place), Path(place).is_relative_to(home)
+        return {("home_relative" if under else "path"): str(place.relative_to(home) if under else place)}
+
+    line = {"entry": entry, **({"state": state} if state else {}),
+            **{key: [{"location": what, **where(place)} for what, place in found] for key, found in places.items()}}
+    descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+    try:  # a line a failed append cut short (a full disk) is ended first, so it never joins this one
+        os.fchmod(descriptor, 0o600)
+        size = os.fstat(descriptor).st_size
+        tail = b"\n" if size and os.pread(descriptor, 1, size - 1) != b"\n" else b""
+        data = tail + (json.dumps(line) + "\n").encode("utf-8")
+        if os.write(descriptor, data) != len(data):
+            raise OSError("the list was written in part")
+    finally:
+        os.close(descriptor)
 
 
 def _content_text(content):
@@ -544,9 +620,13 @@ def _builtin_plugin(item):
 
 
 def _empty_memory(value):
-    """The memory folder the command line names holds no file (that folder only, never its parent)."""
-    return isinstance(value, dict) and set(value) <= {"auto"} and all(
-        isinstance(path, str) and not count_files(Path(path)) for path in value.values())
+    """The memory folder the command line names holds no file (that folder only, never its parent); one that
+    cannot be read is not empty."""
+    try:
+        return isinstance(value, dict) and set(value) <= {"auto"} and all(
+            isinstance(path, str) and not count_files(Path(path)) for path in value.values())
+    except OSError:
+        return False
 
 
 def _text(value):
@@ -567,7 +647,7 @@ INIT_FIELDS = {
     "plugins": lambda v: isinstance(v, list) and all(_builtin_plugin(item) for item in v),
     "memory_paths": _empty_memory, "output_style": lambda v: v == "default",
     "analytics_disabled": lambda v: v is True, "product_feedback_disabled": lambda v: v is True,
-    "sandbox_enabled": _flag, "served_by_anthropic": _flag, "per_turn_effort_active": _flag,
+    "sandbox_enabled": _flag, "served_by_anthropic": lambda v: v is True, "per_turn_effort_active": _flag,
     "ultrathink_available": _flag, "ultrathink_typed_raises": _flag,
     "capabilities": lambda v: isinstance(v, list) and all(isinstance(item, str) for item in v),
     "claude_code_version": _text, "cwd": _text, "original_cwd": _text, "session_id": _text, "uuid": _text,
@@ -707,6 +787,11 @@ def _evidence(event):
             field(event, ("message", "stop_reason"), "assistant"))
 
 
+def _assistant_error(event):
+    """An assistant error: one with an error word, or with a status and no word."""
+    return bool(field(event, "error", "assistant")) or field(event, "api_error_status", "assistant") is not None
+
+
 def classify(child):
     """(kind, details): "provider", "session", "unknown" or None (no error evidence). Only evidence AFTER the
     model's last output counts besides the result: a failure the command line recovered from says nothing. With a
@@ -722,14 +807,14 @@ def classify(child):
     events = [e for e in (child.events if stop is None else child.events[:stop]) if isinstance(e, dict)]
     result = next((e for e in reversed(events) if field(e, "type") == "result"), None)
     output = max((i for i, e in enumerate(events) if field(e, "type") == "assistant" and
-                  not field(e, "error", "assistant") and field(e, ("message", "content"), "assistant")), default=-1)
+                  not _assistant_error(e) and field(e, ("message", "content"), "assistant")), default=-1)
     if output >= 0 and _named(stop=field(events[output], ("message", "stop_reason"), "assistant")) == "session":
         return "session", {}  # the last output decides first: a refusal or a limit of its own
     after = events[output + 1:]
     retry = [e for e in after if field(e, "type") == "system" and field(e, "subtype") == "api_retry"]
     rejected = [e for e in after if field(e, "type") == "rate_limit_event" and
                 field(e, ("rate_limit_info", "status"), "rate_limit_event") == "rejected"]
-    errors = [e for e in after if field(e, "error", "assistant")]
+    errors = [e for e in after if _assistant_error(e)]
     if result is not None:
         status, terminal, subtype = (field(result, "api_error_status", "result"),
                                      field(result, "terminal_reason", "result"), field(result, "subtype"))
@@ -747,7 +832,8 @@ def classify(child):
             return None, {}
         last = tail[-1]
         named = _named(*_evidence(last))  # its stop reason too, as with a result
-        kind = named if field(last, "type") == "assistant" or named == "session" else "provider"
+        kind = "session" if any(_named(*_evidence(e)) == "session" for e in tail) else \
+            named if field(last, "type") == "assistant" else "provider"  # a session cause wins, as with a result
         if kind is None:
             return None, {}
     details = {}
@@ -833,14 +919,28 @@ def abnormal(child, ends=("end_turn",)):
     return stream_fault(child) or end_fault(child, ends)
 
 
+PRESSURE_POLL, PRESSURE_WAIT = 15, 600  # seconds between two readings; the longest wait before a session
+
+
+def memory_pressure():
+    """The kernel's memory pressure level (macOS; 1 is normal), or None where the system gives no reading."""
+    try:
+        done = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
+                              text=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
+        return int(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 class _Claude:
     """What the reader and the judge share: the command line, the account, the folders it uses, the spacing between
     sessions (outside every limit; one clock, the account's, for reader, control and judge) and the session now
     running."""
 
-    def __init__(self, account, *, spacing=0.0, python=None):
+    def __init__(self, account, *, spacing=0.0, python=None, pressure_gate=False):
         check_spacing(spacing)
         self.account, self.claude, self.spacing = account, account.claude, float(spacing)
+        self.pressure_gate = pressure_gate
         self.home, self.temp = account.home, account.temp
         self.python = python or sys.executable
         self.current, self.last = None, None
@@ -858,6 +958,16 @@ class _Claude:
                 break
             time.sleep(min(POLL, left))
             left -= POLL
+        end = time.monotonic() + PRESSURE_WAIT
+        while self.pressure_gate and not INTERRUPTS.pending():  # a part of the pause
+            level = memory_pressure()
+            if time.monotonic() >= end:  # elapsed, readings included, before any reading counts: nothing is launched
+                raise MemoryPressure()
+            if level == 1:
+                break
+            until = min(time.monotonic() + PRESSURE_POLL, end)  # the next reading: at most at the end of the wait
+            while not INTERRUPTS.pending() and time.monotonic() < until:
+                time.sleep(max(0.0, min(POLL, until - time.monotonic())))
 
     def cancel(self):
         current = self.current
@@ -890,19 +1000,45 @@ class _Claude:
                 "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
 
-    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None):
+    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None, left=None):
         """One child within the session's deadline (or ``seconds`` from now), input writing included.
-        Returns (child, ended by itself, files the command line kept for the folder, the folder's name)."""
+        Returns (child, ended by itself, files the command line kept for the folder or ``UNINSPECTED``, the folder's
+        name). Before the launch the folders this session owns are written to ``left`` as pending (a list that cannot
+        be written refuses the session); they are marked clean only when the folders were removed and nothing was
+        kept; folders that existed before and hold kept files are added to look at, never to delete."""
         deadline = time.monotonic() + seconds if deadline is None else deadline
         current = self.current = self.current or {"cancelled": threading.Event(), "child": None}
         cwd = tempfile.mkdtemp(dir=self.temp)
         tmp = tempfile.mkdtemp(dir=self.temp)
         folder = session_folder(cwd, self.home)
         marker = Path(raw_path).parent / f"child-{secrets.token_hex(6)}.process.json" if raw_path else None
-        cleaned = False
+        cleaned, counted, kept, auto, listed, entry = False, False, 0, None, False, secrets.token_hex(6)
+        owned, inspected, named = [("working folder", cwd), ("temp folder", tmp)], False, {}
+
+        def watched(event, child):  # the memory folder a first message names is listed at once (under look)
+            if listed and not named and event.get("type") == "system" and event.get("subtype") == "init":
+                named["auto"] = memory_folder(event, folder)
+                if named["auto"]:  # a line that cannot be written fails the handler: the child is stopped
+                    note_left(left, entry, self.home, look=[("memory folder", named["auto"])])
+                    named["listed"] = True
+            on_event(event, child)
+
         try:
-            if count_files(folder):
+            before = [] if existed(folder) is False else [("session folder", folder)]  # or cannot tell: look only
+            owned += [] if before else [("session folder", folder)]  # made by this session, if at all
+            if left is not None:
+                try:
+                    note_left(left, entry, self.home, "pending", delete=owned, **({"look": before} if before else {}))
+                except OSError:
+                    raise RouteError("the list of what the command line may leave could not be written") from None
+                listed = True
+            try:
+                found = count_files(folder)
+            except OSError:
+                raise RouteError("the command line's session folder could not be inspected") from None
+            if found:
                 raise RouteError("the command line's session folder for a new working folder is not empty")
+            inspected = True  # seen, and empty
             if current["cancelled"].is_set() or INTERRUPTS.pending():
                 raise RouteError("cancelled before the command line started")
             if marker:
@@ -911,7 +1047,7 @@ class _Claude:
             if marker:
                 with whole(marker) as stream:
                     json.dump({"pid": child.proc.pid}, stream)
-            child.start(stdin_text, on_event)
+            child.start(stdin_text, watched)
             if current["cancelled"].is_set():
                 child.stop()
             ended = child.wait(deadline) and not current["cancelled"].is_set()
@@ -923,11 +1059,13 @@ class _Claude:
             ended = ended and not child.timed_out
             cleaned = True
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
-            kept = count_files(folder)
             init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
-            auto = (init.get("memory_paths") or {}).get("auto") if isinstance(init.get("memory_paths"), dict) else None
-            if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder):
-                kept += count_files(Path(auto))  # the memory folder only, never its parent
+            auto = memory_folder(init, folder)
+            try:
+                kept = count_files(folder) + (count_files(Path(auto)) if auto else 0)  # that memory folder only
+            except OSError:
+                kept = UNINSPECTED
+            counted = True
             if raw_path is not None:  # private, as the command line gave it (nothing is replaced, R10)
                 try:
                     private_write(raw_path, b"".join(child.raw))
@@ -950,8 +1088,17 @@ class _Claude:
             if marker and cleaned:
                 _remove_file(marker)
             self.current, self.account.ended_at = None, time.monotonic()
-            _remove_empty(cwd)
-            _remove_empty(tmp)
+            gone = [_remove_empty(cwd), _remove_empty(tmp)]
+            launched = current.get("child") is not None
+            auto = auto or named.get("auto")
+            unlisted = named.get("auto") and not named.get("listed")  # its line failed: never clean
+            look = [("memory folder", auto)] if auto and not named.get("listed") and os.path.lexists(auto) else []
+            if listed:  # never in place of the session's own end (a stop, an interrupt): else it stays pending
+                with contextlib.suppress(OSError):  # clean: inspected empty, group gone, folders gone, none kept
+                    if all(gone) and inspected and not unlisted and (not launched or (counted and not kept)):
+                        note_left(left, entry, self.home, "clean")
+                    elif look:  # a memory folder not yet on the list (counted or not): listed now
+                        note_left(left, entry, self.home, look=look)
 
 
 class ClaudeReader(_Claude, SessionRoute):
@@ -1047,7 +1194,8 @@ class ClaudeReader(_Claude, SessionRoute):
         command = self.flags(self.server_config(str(spec_path), spec["home"]), prompt.system)
         try:
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
-                                                        work / f"stream-{tag}.jsonl", deadline=started + seconds)
+                                                        work / f"stream-{tag}.jsonl", deadline=started + seconds,
+                                                        left=work.parent / LEFT)
         finally:
             _remove_file(spec_path)
         gate_entries()
@@ -1173,7 +1321,7 @@ class ClaudeReader(_Claude, SessionRoute):
             return "timeout", None, "the session was over its time limit" if child.timed_out else "cancelled"
         cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
             stream_fault(child) or \
-            (f"the command line kept {kept} files for the session" if kept else None) or \
+            kept_cause(kept, "session") or \
             ("the gate failed" if gate_failed else None)
         if cause:  # 2
             return "route error", None, cause
@@ -1250,7 +1398,8 @@ class ClaudeJudge(_Claude, Judge):
         raw = Path(self.private) / f"judge-stream-{secrets.token_hex(6)}.jsonl" if self.private else None
         try:
             child, ended, kept, _ = self.run_child(self.flags(schema), judge_text(item), seconds, on_event, raw,
-                                                  deadline=started + seconds)
+                                                  deadline=started + seconds,
+                                                  left=Path(self.private) / LEFT if self.private else None)
         except (Stuck, ProviderStop):
             raise
         except Exception as error:  # a launch, a thread start or a route error: the clock decides first
@@ -1272,7 +1421,7 @@ class ClaudeJudge(_Claude, Judge):
             stopped.usage, self.account.unknown_in_a_row = usage, 0
             raise stopped
         cause = ("the call was over its time limit" if child.timed_out or child.cancelled else None) or \
-            stream_fault(child) or state["proof"] or ("the command line kept files for the call" if kept else None) or \
+            stream_fault(child) or state["proof"] or kept_cause(kept, "call") or \
             (OUTSIDE if state["outside"] else None) or \
             ("the call was stopped" if not ended else None) or end_fault(child, ends=("tool_use",)) or \
             (None if isinstance(given, str) and given.strip() else "the judge gave no structured mark") or \

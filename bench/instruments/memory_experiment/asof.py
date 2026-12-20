@@ -444,6 +444,26 @@ def plan(index, turn, session, conversation, t_time):
             "namers": namers, "dropped": dropped, "left": left, "absent_references": absent}
 
 
+def temp_in_memory():
+    """From here on every connection this process opens through ``sqlite3.connect``, the product's included (also
+    through a name bound to it after this call), keeps SQLite's temporary tables, statement journals and sorts in memory: no
+    temp folder is used, whatever a SQLite version reads from the environment and when (some read SQLITE_TMPDIR and
+    TMPDIR once, as ``import sqlite3`` initialises the library). Returns the call that puts the original back."""
+    connect = sqlite3.connect
+
+    def connected(*args, **kwargs):
+        return in_memory(connect(*args, **kwargs))
+
+    sqlite3.connect = connected
+    return lambda: setattr(sqlite3, "connect", connect)
+
+
+def in_memory(conn):
+    """A connection of the tool's own keeps its temporary data in memory."""
+    conn.execute("PRAGMA temp_store=MEMORY")
+    return conn
+
+
 def columns(conn, schema, table):
     return [row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({quote(table)})")]
 
@@ -577,6 +597,7 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
     refuse_output(out)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
     with ExitStack() as stack, holder as (conn, _):
+        in_memory(conn)
         index = index or Index(conn, payloads)
         decided = decided or prepare(index, turn)
         stack.enter_context(new_output(out))
@@ -584,7 +605,7 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         (out / HOME / PAYLOADS).mkdir(mode=0o700)
         db = out / STORE
         create_empty(db, out / HOME)
-        with closing(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None)) as target:
+        with closing(in_memory(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None))) as target:
             if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                 raise AsofError("the new store did not leave WAL mode")
             target.execute("ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro&immutable=1",))

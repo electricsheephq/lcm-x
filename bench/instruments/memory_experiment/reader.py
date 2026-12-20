@@ -26,6 +26,7 @@ from .prompt import ARMS
 LIMIT = 20
 STEP_SECONDS, GRACE = 600.0, 10.0  # the time a route may take for one step; the time it gets to end after cancel()
 SESSION_SECONDS = 1200.0  # the time a session route may take for a whole case and arm (R8)
+LEFT = "left-by-command-line.jsonl"  # private, in the run folder: where a command line may have left files
 CAP = 8_000  # tokens of one tool answer, in every arm; a longer answer is cut and says how to get the rest
 NAMES = ("scripted", "claude-p")  # the reader routes a run may name; there is no default
 HITS, LINE = 200, 400  # arm G's search: the most hits of one call (lcm_grep's cap; default 10), characters of a hit
@@ -158,6 +159,29 @@ class ProviderStop(RuntimeError):
         super().__init__("provider refused or failed a request" +
                          "".join(f"; {key} {value}" for key, value in details.items()) +
                          "; run the same command to continue the run")
+
+
+MEMORY_PRESSURE = "memory pressure"  # the audit's word for the stop of --memory-pressure-gate
+
+
+class MemoryPressure(ProviderStop):
+    """--memory-pressure-gate: the system's memory pressure was not normal for the whole wait before a session; the
+    run stops as at a provider stop, with its own word, and the same command does the case in work again whole."""
+    code, line = 76, ("memory experiment stopped: the system's memory pressure was not normal for 600 seconds before "
+                      "a session; run the same command to continue the run")
+
+    def __init__(self):
+        super().__init__({"error": MEMORY_PRESSURE})
+
+
+class ExportTooLarge(RuntimeError):
+    """--max-export-bytes: a moment's export is larger than the limit; the run stops before any session."""
+
+    code = 77
+
+    def __init__(self, size, limit):
+        self.line = f"memory experiment stopped: a moment's export is {size} bytes, over the limit of {limit} bytes"
+        super().__init__(self.line)
 
 
 class Stuck(RuntimeError):

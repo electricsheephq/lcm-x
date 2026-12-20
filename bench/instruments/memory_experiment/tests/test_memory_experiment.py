@@ -1227,9 +1227,7 @@ def pytest_collection_modifyitems(session, config, items):
 '''
 
 
-@pytest.fixture(scope="module")
-def seen_at_module_scope():
-    """What code at module scope sees (as ``built``, ``stores`` or ``ran`` do), before any test's own fixture."""
+def refusing_now():
     from bench.instruments.memory_experiment import claude_route
 
     refused = []
@@ -1238,7 +1236,22 @@ def seen_at_module_scope():
             getattr(claude_route, name)()
         except AssertionError:
             refused.append(name)
-    return SimpleNamespace(home=os.environ.get("HOME"), hermes_home=os.environ.get("HERMES_HOME"), refused=refused,
+    return refused
+
+
+REFUSED_AT_IMPORT = refusing_now()  # at this module's import: before any fixture of any scope
+
+
+def test_the_real_folders_refuse_from_the_conftests_import():
+    """Row 59: a module's own top level sees the real home and temp folder refuse (the conftest refuses at its
+    import, in every worker), not only code that runs inside a fixture."""
+    assert REFUSED_AT_IMPORT == ["password_home", "system_temp"]
+
+
+@pytest.fixture(scope="module")
+def seen_at_module_scope():
+    """What code at module scope sees (as ``built``, ``stores`` or ``ran`` do), before any test's own fixture."""
+    return SimpleNamespace(home=os.environ.get("HOME"), hermes_home=os.environ.get("HERMES_HOME"), refused=refusing_now(),
                            git={name: os.environ.get(name) for name in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")})
 
 
@@ -1259,8 +1272,9 @@ def test_every_test_of_the_folder_runs_off_the_real_home(tmp_path, tmp_path_fact
     (tmp_path / "hermetic_probe.py").write_text(PROBE, encoding="utf-8")
     folder = Path(__file__).resolve().parent
     files = sorted({os.path.realpath(path) for pattern in ("test_*.py", "*_test.py") for path in folder.rglob(pattern)})
-    out = tmp_path / "probe.json"
-    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "HERMES_HOME": os.environ["HOME"],
+    out, temp = tmp_path / "probe.json", tmp_path / "temp"
+    temp.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "HERMES_HOME": os.environ["HOME"], "TMPDIR": str(temp),
            "PYTHONPATH": os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")]),
            "PYTHONDONTWRITEBYTECODE": "1", "HERMETIC_PROBE_OUT": str(out),
            "HERMETIC_CONFTEST": os.path.realpath(folder / "conftest.py")}
@@ -1268,6 +1282,7 @@ def test_every_test_of_the_folder_runs_off_the_real_home(tmp_path, tmp_path_fact
                            "no:cacheprovider", "-p", "no:xdist", *files],
                           cwd=folder.parents[3], env=env, capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.returncode
+    assert not list(temp.glob("me-home*"))  # its session's folder, made at the conftest's import, removed at its end
     found = json.loads(out.read_text())
     assert sorted(found) == files  # every test file found is collected and checked: a new one included
     for name, entry in found.items():  # the opt-out is by file and name inside the fixture: every test takes it

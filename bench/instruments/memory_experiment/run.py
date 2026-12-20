@@ -23,7 +23,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
-from .asof import LEFT, REASONS, sqlite_int
+from .asof import LEFT, REASONS, in_memory, sqlite_int, temp_in_memory
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
@@ -40,7 +40,7 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "ee78da78995750b1a524a6bf3e7c06e0914c283fb82f81ac194c9c86c91b301e"
+RULE_HASH = "fe1e7662268639ce9801e0e67f7e5b5738950ecb3d3d079e9cf50cf599544da4"
 
 
 def _scripted_reader(path, args=None):
@@ -61,23 +61,34 @@ def _account(args):
     import shutil
 
     from .claude_route import Account
+    from .reader import LEFT
 
     path = args.claude or shutil.which("claude")
     if not hasattr(args, "account"):  # one parsed invocation; shared by its reader and judge only
-        args.account = Account.check(path, home=args.claude_home, temp=args.claude_temp)
+        args.account = Account.check(path, home=args.claude_home, temp=args.claude_temp,
+                                     left=Path(os.environ["HOME"]) / LEFT)  # the isolated home: no run folder yet
     return args.account
+
+
+def _pressure(args):
+    """--memory-pressure-gate is refused where the system gives no reading of its memory pressure."""
+    from .claude_route import memory_pressure
+
+    if args.memory_pressure_gate and memory_pressure() is None:
+        raise RehearsalError("--memory-pressure-gate needs the system's memory pressure, and this system gives none")
+    return args.memory_pressure_gate
 
 
 def _claude_reader(path, args):
     from .claude_route import ClaudeReader
 
-    return ClaudeReader(_account(args), spacing=args.spacing)
+    return ClaudeReader(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
 
 
 def _claude_judge(args):
     from .claude_route import ClaudeJudge
 
-    return ClaudeJudge(_account(args), spacing=args.spacing)
+    return ClaudeJudge(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
 
 
 # The routes a run may name (reader.NAMES, marks.NAMES); a run names both, and there is no default.
@@ -145,7 +156,7 @@ def asof(store, payloads, cases_path, out):
     entries = [{"case": i, "turn": case["turn"]} for i, case in enumerate(cases)]
     moments = []
     with new_output(out), source_store(store) as (conn, _):
-        index = Index(conn, payloads)
+        index = Index(in_memory(conn), payloads)
         for turn in dict.fromkeys(case["turn"] for case in cases):
             members = [i for i, case in enumerate(cases) if case["turn"] == turn]
             try:
@@ -179,6 +190,7 @@ def survey(store, cases_path=None):
 
     wanted = {case["turn"] for case in read_cases(cases_path)} if cases_path else None
     with source_store(store) as (conn, _):
+        in_memory(conn)
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         imported = imports(conn, tables, "lcm_imported_messages", "target_store_id")
         rows = conn.execute("SELECT store_id, role, ingested_at FROM messages ORDER BY store_id").fetchall()
@@ -251,8 +263,15 @@ def verify(out, words_path=None):
     return "\n".join(lines) + "\n", failed
 
 
+class Parser(argparse.ArgumentParser):
+    """A usage error is one fixed line and exit code 2: the value given (a path, perhaps) is never repeated."""
+
+    def error(self, message):
+        self.exit(2, "memory experiment: the command's arguments are not valid; see --help\n")
+
+
 def main(argv=None, *, command=False):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("asof")
     for name in ("store", "payloads", "cases", "out", "rule"):
@@ -281,6 +300,9 @@ def main(argv=None, *, command=False):
                                            "home from the password database; never a surrounding HOME)")
     ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own temp folder on "
                                            "macOS; required elsewhere)")
+    ask.add_argument("--memory-pressure-gate", action="store_true",
+                     help="before each session, wait while the system's memory pressure is not normal (macOS)")
+    ask.add_argument("--max-export-bytes", type=int, help="stop before any session when a moment's export is larger")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -301,13 +323,14 @@ def _interrupted():
 def _run(args):
     from bench.instruments.exact_rerun_rehearsal.run import isolated_home
 
-    from .reader import INTERRUPTS, ProviderStop, Stuck
+    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, Stuck
 
-    guard = None
+    guard, undo = None, None
     try:
         isolated_home()
         guard = SocketGuard().install()
         os.umask(0o077)
+        undo = temp_in_memory()  # before the product is loaded and before any store is opened
         logging.disable(logging.CRITICAL)
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
             from bench.instruments.history_card.run import load_cells
@@ -325,7 +348,8 @@ def _run(args):
                 check_seconds(seconds), check_spacing(args.spacing), check_tokens(args.window, args.reserve)  # first
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
                                      JUDGES[args.judge](args), window=args.window, answers=args.answers,
-                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds)
+                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds,
+                                     max_export_bytes=args.max_export_bytes)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "read":
                 from . import chain
@@ -340,6 +364,11 @@ def _run(args):
             guard.check()
         print(report, end="")
         return int(failed)
+    except (MemoryPressure, ExportTooLarge) as error:  # the large-store guards (README, "A large store")
+        if INTERRUPTS.pending():
+            return _interrupted()
+        print(error.line, file=sys.stderr)
+        return error.code
     except ProviderStop as error:
         line = str(error)  # made first: an interrupt counted on the stop's way out ends the run as the interrupt
         if INTERRUPTS.pending():
@@ -362,6 +391,9 @@ def _run(args):
         blocked = guard is not None and guard.attempted.is_set()
         print("memory experiment failed: " + ("socket attempt blocked" if blocked else
               f"during {args.command} ({type(error).__name__})"), file=sys.stderr)
+    finally:
+        if undo is not None:
+            undo()  # this command's alone, not of a process that called it
     return 2
 
 
