@@ -1,4 +1,5 @@
 """Dispatch regressions: generated stores and the fake command line only."""
+import contextlib
 import json
 import os
 import re
@@ -2323,7 +2324,7 @@ def test_a_memory_folder_whose_line_fails_stops_the_session(tmp_path, places, mo
     note, wait, failed, waits = claude_route.note_left, claude_route.Child.wait, [], []
 
     def noted(path, entry, home, state=None, **found):
-        if not failed and ("memory folder", str(memory)) in [place[:2] for place in found.get("look", [])]:
+        if not failed and ("memory folder", os.path.realpath(memory)) in [place[:2] for place in found.get("look", [])]:
             failed.append(1)
             raise OSError("generated")
         return note(path, entry, home, state, **found)
@@ -2342,7 +2343,8 @@ def test_a_memory_folder_whose_line_fails_stops_the_session(tmp_path, places, mo
         judge.mark(judged_item())
     [lines] = entries_of(judge.private / reader.LEFT).values()
     assert failed and states(lines) == ["pending"]
-    assert [place_of(place, places.home) for line in lines for place in line.get("look", [])] == [memory]
+    assert [place_of(place, places.home) for line in lines for place in line.get("look", [])] == [
+        run.Path(os.path.realpath(memory))]  # by its real path
 
 
 def test_the_login_check_lists_its_own_folder(tmp_path, places):
@@ -2859,3 +2861,112 @@ def test_an_interrupt_while_a_judges_route_stop_leaves_keeps_its_word(tmp_path, 
     with pytest.raises(KeyboardInterrupt) as raised:
         judge.mark(judged_item())
     assert raised.value.outcome == "route stop" and isinstance(raised.value.__cause__, reader.RouteStop)
+
+
+HOOK = {"type": "system", "subtype": "hook_started", "hook_name": "generated"}
+NOT_SERVED = {"type": "system", "subtype": "init", "served_by_anthropic": False}
+
+
+@pytest.mark.parametrize("rule, word", [
+    ({"before": [HOOK], "init": {"served_by_anthropic": False}, "steps": [{"reply": "row 9"}]}, "provider"),
+    ({"steps": [{"event": NOT_SERVED}, {"reply": "row 9"}]}, "fields")])
+def test_every_first_message_is_proved_whatever_its_place(built, tmp_path, places, monkeypatch, capsys, rule, word):
+    """Review of the merged folder, 1 (the reviewer's two shapes): an event before a first message that fails its
+    proof, and a sound first message followed by one that fails: the run stops (exit 78, the failed check's word)
+    after one session, for the reader and the judge; a sound stream out of order stays the session's failure."""
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, rule],
+                   [{"steps": [{"reply": "right"}]}])
+    account = login(program, places)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: claude_route.ClaudeReader(account)})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: claude_route.ClaudeJudge(account)})
+    args = ["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--spacing", "0"]
+    assert run.main(args) == 78 and capsys.readouterr().err == reader.RouteStop(word).line + "\n"
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    (tmp_path / "judge").mkdir()
+    judge = judge_on(tmp_path / "judge", places, [{**rule, "steps": [*rule["steps"][:-1], {"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match=word):
+        judge.mark(judged_item())
+    for i, (sound, cause) in enumerate([({"before": [HOOK], "steps": [{"reply": "row 1"}]}, "came before the first"),
+                                        ({"twice": True, "steps": [{"reply": "row 1"}]}, "a second first message")]):
+        (tmp_path / f"sound{i}").mkdir()
+        (outcome, _, _, _, log), _, _ = session_of(tmp_path / f"sound{i}", places, built, [sound])
+        assert outcome == "route error" and cause in log[-1]["cause"]
+
+
+def test_a_route_stop_survives_a_failure_after_the_sessions_end(built, tmp_path, places, monkeypatch, capsys):
+    """Review of the merged folder, 2 (the reviewer's shape): the gate's log cannot be read after the session AND
+    its first message failed its proof: the run stops (exit 78) after one session. A failure while the judge's
+    end is read keeps its stop too (usage unknown)."""
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"init": {"served_by_anthropic": False}, "steps": [{"reply": "row 9"}]}],
+                   [{"steps": [{"reply": "right"}]}])
+    account = login(program, places)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: claude_route.ClaudeReader(account)})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: claude_route.ClaudeJudge(account)})
+    real_open = open
+
+    def failing(path, *args, **kwargs):
+        if isinstance(path, run.Path) and path.match("gate-*.jsonl") and args[:1] == ("rb",):
+            raise OSError("generated")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(claude_route, "open", failing, raising=False)
+    args = ["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--spacing", "0"]
+    assert run.main(args) == 78 and capsys.readouterr().err == reader.RouteStop("provider").line + "\n"
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    monkeypatch.setattr(claude_route, "mapped_usage", lambda *a: 1 / 0)
+    (tmp_path / "judge").mkdir()
+    judge = judge_on(tmp_path / "judge", places, [{"init": {"served_by_anthropic": False},
+                                                   "steps": [{"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="provider") as stop:
+        judge.mark(judged_item())
+    assert stop.value.usage == {"sessions": 1, "usage_unknown": 1}
+
+
+@pytest.mark.parametrize("shape", ["second first message", "through ..", "relative"])
+def test_every_memory_folder_named_is_resolved_and_accounted_for(tmp_path, places, monkeypatch, shape):
+    """Review of the merged folder, 3 (the reviewer's three shapes): a memory folder named by a second first
+    message, one reached through ".." from the session's folder, and a relative one (from the working folder):
+    the command line leaves a generated file in each; the session's entry is never marked clean, and the folder
+    is on the list by its real path."""
+    session = places.home / ".claude" / "projects" / "generated-session"  # the session folder, known beforehand
+    monkeypatch.setattr(claude_route, "session_folder", lambda cwd, home: session)
+    outside = {"second first message": tmp_path / "other-second", "through ..": session.parent / "other-dotdot",
+               "relative": places.temp / "other-relative"}[shape]
+    named = {"second first message": "/nonexistent/fake/memory/", "through ..": str(session / ".." / "other-dotdot"),
+             "relative": "../other-relative"}[shape]
+    steps = [{"reply": "right"}]
+    if shape == "second first message":
+        steps.insert(0, {"event": {"type": "system", "subtype": "init", "memory_paths": {"auto": str(outside)}}})
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": named}}, "steps": steps}])
+    start = claude_route.Child.start
+
+    def started(child, text, watch):
+        def handler(event, c):
+            watch(event, c)
+            if event.get("type") == "result":  # the command line keeps a file in the folder it named
+                outside.mkdir(parents=True, exist_ok=True)
+                (outside / "generated").write_text("generated")
+        start(child, text, handler)
+
+    monkeypatch.setattr(claude_route.Child, "start", started)
+    with contextlib.suppress(Exception):  # a second first message stops the run; the list is what is looked at
+        judge.mark(judged_item())
+    (lines,) = entries_of(judge.private / reader.LEFT).values()
+    assert "clean" not in [line.get("state") for line in lines]
+    looked = [place_of(place, places.home) for line in lines for place in line.get("look", [])]
+    assert os.path.realpath(outside) in [os.path.realpath(p) for p in looked]
+
+
+def test_a_relative_memory_folder_is_proved_where_the_session_runs(tmp_path, places):
+    """Review of the merged folder, 3: the proof's look at the memory folder a first message names resolves a
+    relative one from the session's working folder: one that already holds a file there fails the proof."""
+    full = places.temp / "other-full"
+    full.mkdir()
+    (full / "generated").write_text("generated")
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": "../other-full"}},
+                                         "steps": [{"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="memory folder"):
+        judge.mark(judged_item())

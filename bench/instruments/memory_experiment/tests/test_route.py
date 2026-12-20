@@ -655,7 +655,7 @@ def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
     {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}, "preview": True}, {"reply": "x"}]},
     {"before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "x"}]},
     {"before": [{"type": "assistant", "message": {"id": "m0", "content": []}}], "steps": [{"reply": "x"}]},
-    {"steps": [{"event": {"type": "system", "subtype": "init"}}, {"reply": "x"}]},
+    {"twice": True, "steps": [{"reply": "x"}]},  # a second first message that holds its proof
     {"steps": [{"event": {"type": "system", "subtype": "hook_response"}}, {"reply": "x"}]},
     {"steps": [{"reply": "x"}, {"bytes": "c3283a"}]},
     {"steps": [{"reply": "x"}, {"event": {"type": "result", "subtype": "error_during_execution", "is_error": True}}]},

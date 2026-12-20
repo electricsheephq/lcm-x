@@ -150,6 +150,8 @@ def session(args, text):
         for key in rule.get("drop", []):
             init.pop(key, None)
         emit(init)
+        if rule.get("twice"):  # the same first message again
+            emit(init)
     stopped = {"by": None}
 
     def interrupted(signum, frame):

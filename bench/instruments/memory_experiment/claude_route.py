@@ -343,11 +343,16 @@ def existed(place):
         return None
 
 
-def memory_folder(init, folder):
-    """The memory folder a first message names, when it lies outside the session folder (else None)."""
+def memory_folder(init, folder, cwd):
+    """The memory folder a first message names, when it lies outside the session folder (else None); both real paths,
+    a relative one from the working folder; one that cannot be resolved (a NUL) is returned as named: never clean."""
     paths = init.get("memory_paths") if isinstance(init, dict) else None
     auto = paths.get("auto") if isinstance(paths, dict) else None
-    return auto if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder) else None
+    try:
+        place = os.path.realpath(os.path.join(cwd, auto)) if isinstance(auto, str) and auto else None
+    except ValueError:
+        return auto
+    return place if place and not Path(place).is_relative_to(os.path.realpath(folder)) else None
 
 
 def note_left(path, entry, home, state=None, **places):
@@ -641,12 +646,12 @@ def _builtin_plugin(item):
         str(item.get("source", "")).endswith("@builtin") and set(item) <= {"name", "path", "source"}
 
 
-def _empty_memory(value):
+def _empty_memory(value, cwd=None):
     """The memory folder the command line names holds no file (that folder only, never its parent); one that
     cannot be read is not empty."""
     try:
         return isinstance(value, dict) and set(value) <= {"auto"} and all(
-            isinstance(path, str) and not count_files(Path(path)) for path in value.values())
+            isinstance(path, str) and not count_files(Path(cwd or "", path)) for path in value.values())
     except (OSError, ValueError):  # ValueError: a path that cannot be looked at (a NUL in it)
         return False
 
@@ -667,7 +672,7 @@ INIT_FIELDS = {
     "skills": lambda v: v == [], "slash_commands": lambda v: v == [], "additional_directories": lambda v: v == [],
     "agents": lambda v: _names(v) is not None and set(_names(v)) <= BUILTIN_AGENTS,
     "plugins": lambda v: isinstance(v, list) and all(_builtin_plugin(item) for item in v),
-    "memory_paths": _empty_memory, "output_style": lambda v: v == "default",
+    "memory_paths": None, "output_style": lambda v: v == "default",
     "analytics_disabled": lambda v: v is True, "product_feedback_disabled": lambda v: v is True,
     "sandbox_enabled": _flag, "served_by_anthropic": lambda v: v is True, "per_turn_effort_active": _flag,
     "ultrathink_available": _flag, "ultrathink_typed_raises": _flag,
@@ -722,6 +727,7 @@ def proof(init, *, tools, servers, cwd=None):
     listed = [(item.get("name"), item.get("status")) if isinstance(item, dict) else item
               for item in listed] if isinstance(listed, list) else None
     bad = [key for key, check in INIT_FIELDS.items() if key in init and check is not None and not check(init[key])]
+    bad += ["memory_paths"] if "memory_paths" in init and not _empty_memory(init["memory_paths"], cwd) else []
     if not (isinstance(init["tools"], list) and sorted(map(str, init["tools"])) == sorted(tools)):
         bad.append("tools")
     if listed != servers:
@@ -759,12 +765,15 @@ def kind_of(event):
 
 def first_message(state, event, child, *, tools, servers):
     """R10.4: the first event of the stream must be the first message, and the only one. True when ``event`` is
-    handled here (the first message, or anything that refuses the session)."""
+    handled here (the first message, or anything that refuses the session). Every first message is proved, whatever
+    its place; the first failed proof with a route word is kept over a stream out of order."""
     state["seen"] += 1
     is_init = event.get("type") == "system" and event.get("subtype") == "init"
-    if state["seen"] == 1:
-        state["proof"] = proof(event, tools=tools, servers=servers, cwd=child.cwd) if is_init else \
-            f"an event came before the first message ({kind_of(event)})"
+    checked = proof(event, tools=tools, servers=servers, cwd=child.cwd) if is_init else None
+    if getattr(checked, "word", None) and not getattr(state["proof"], "word", None):
+        state["proof"] = checked  # the run's stop (``route_stop``), whatever else is wrong with the stream
+    elif state["seen"] == 1:
+        state["proof"] = checked if is_init else f"an event came before the first message ({kind_of(event)})"
     elif is_init:
         state["proof"] = state["proof"] or "the stream gave a second first message"
     if state["proof"] or other_model(event):  # either stops the run after the session (``route_stop``)
@@ -1076,7 +1085,7 @@ class _Claude:
         tmp = tempfile.mkdtemp(dir=self.temp)
         folder = session_folder(cwd, self.home)
         marker = Path(raw_path).parent / f"child-{secrets.token_hex(6)}.process.json" if raw_path else None
-        cleaned, counted, kept, auto, listed, entry = False, False, 0, None, False, secrets.token_hex(6)
+        cleaned, counted, kept, places, listed, entry = False, False, 0, set(), False, secrets.token_hex(6)
         owned, inspected, named, since = [("working folder", cwd), ("temp folder", tmp)], False, {}, None
 
         def placed(what, place):  # a place to look at: the files it holds now and the launch's second
@@ -1088,11 +1097,12 @@ class _Claude:
             try:  # a line that cannot be written fails the handler (the child is stopped), never hides a failed proof
                 on_event(event, child)
             finally:
-                if listed and not named and event.get("type") == "system" and event.get("subtype") == "init":
-                    named["auto"] = memory_folder(event, folder)
-                    if named["auto"]:
-                        note_left(left, entry, self.home, look=[placed("memory folder", named["auto"])])
-                        named["listed"] = True
+                if listed and event.get("type") == "system" and event.get("subtype") == "init":  # each one's
+                    place = memory_folder(event, folder, cwd)
+                    if place and place not in named:
+                        named[place] = False  # True once its line is written: else never clean
+                        note_left(left, entry, self.home, look=[placed("memory folder", place)])
+                        named[place] = True
 
         try:
             before = [] if existed(folder) is False else [("session folder", folder)]  # or cannot tell: look only
@@ -1136,10 +1146,10 @@ class _Claude:
             ended = ended and not child.timed_out
             cleaned = True
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
-            init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
-            auto = memory_folder(init, folder)
+            places = {memory_folder(e, folder, cwd) for e in child.events
+                      if e.get("type") == "system" and e.get("subtype") == "init"} - {None}  # every first message's
             try:
-                kept = count_files(folder) + (count_files(Path(auto)) if auto else 0)  # that memory folder only
+                kept = count_files(folder) + sum(count_files(Path(place)) for place in places)  # those folders only
             except (OSError, ValueError):
                 kept = UNINSPECTED
             counted = True
@@ -1167,10 +1177,10 @@ class _Claude:
             self.current, self.account.ended_at = None, time.monotonic()
             gone = [_remove_empty(cwd), _remove_empty(tmp)]
             launched = current.get("child") is not None
-            auto = auto or named.get("auto")
-            unlisted = named.get("auto") and not named.get("listed")  # its line failed: never clean
-            look = [("memory folder", auto, {"since": since})] if auto and not named.get("listed") and \
-                os.path.lexists(auto) else []  # its files before are not known here
+            places |= set(named)
+            unlisted = not all(named.values())  # its line failed: never clean
+            look = [("memory folder", place, {"since": since}) for place in sorted(places) if not named.get(place)
+                    and os.path.lexists(place)]  # not on the list yet; its files before are not known here
             if listed:  # never in place of the session's own end (a stop, an interrupt): else it stays pending
                 with contextlib.suppress(OSError):  # clean: inspected empty, group gone, folders gone, none kept
                     if all(gone) and inspected and not unlisted and (not launched or (counted and not kept)):
@@ -1276,13 +1286,16 @@ class ClaudeReader(_Claude, SessionRoute):
                                                         left=work.parent / LEFT)
         finally:
             _remove_file(spec_path)
+        usage = {"sessions": 1, "usage_unknown": 1}  # the stop's, when the session's end cannot be read
+        try:  # the route's stop first: no step after the child's end may turn a rejected proof into a failure
+            result = next((e for e in reversed(child.events) if field(e, "type") == "result"), None)
+            usage = mapped_usage(result, state["first"])
+            usage["retries"] = retries(child)
+        finally:
+            route_stop(state, child, usage, self.account)
         gate_entries()
-        result = next((e for e in reversed(child.events) if field(e, "type") == "result"), None)
-        usage = mapped_usage(result, state["first"])
-        usage["retries"] = retries(child)
         outcome, reply, cause = self.outcome(state, child, result, ended, kept)
         try:
-            route_stop(state, child, usage, self.account)
             if outcome == "provider stop":
                 raise provider_failure(child)
             self.bound_unknown(child, outcome == "route error", not (state["proof"] or stream_fault(child) or kept or any(
@@ -1489,11 +1502,15 @@ class ClaudeJudge(_Claude, Judge):
             if time.monotonic() > started + seconds:  # the clock decides first: a failure after the deadline is a timeout
                 raise RouteError("the call was over its time limit", usage) from error
             raise
-        result = next((e for e in reversed(child.events) if field(e, "type") == "result"), None)
-        usage = mapped_usage(result, state["first"])
-        usage["retries"] = retries(child)
-        self.last, INTERRUPTS.ran = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}, {"usage": usage}
-        route_stop(state, child, usage, self.account)  # first: an interrupt counted meanwhile keeps the stop's cause
+        usage = {"sessions": 1, "usage_unknown": 1}  # the stop's, when the session's end cannot be read
+        try:
+            result = next((e for e in reversed(child.events) if field(e, "type") == "result"), None)
+            usage = mapped_usage(result, state["first"])
+            usage["retries"] = retries(child)
+            self.last, INTERRUPTS.ran = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}, \
+                {"usage": usage}
+        finally:  # first, and whatever failed above: an interrupt counted meanwhile keeps the stop's cause
+            route_stop(state, child, usage, self.account)
         if INTERRUPTS.pending():  # its own wait saw it: the group is proven gone; the judging ran, counted apart
             INTERRUPTS.end(usage=usage)
         given = field(result, ("structured_output", "mark"), "result")
