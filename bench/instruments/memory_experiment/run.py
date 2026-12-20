@@ -23,7 +23,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
-from .asof import LEFT, REASONS, in_memory, private_temp, sqlite_int
+from .asof import LEFT, REASONS, in_memory, sqlite_int, temp_in_memory
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
@@ -313,12 +313,12 @@ def _run(args):
 
     from .reader import INTERRUPTS, ProviderStop, Stuck
 
-    guard = None
+    guard, undo = None, None
     try:
-        home = isolated_home()
+        isolated_home()
         guard = SocketGuard().install()
         os.umask(0o077)
-        private_temp(home)  # before any connection: no store text in the system's temp folder
+        undo = temp_in_memory()  # before the product is loaded and before any store is opened
         logging.disable(logging.CRITICAL)
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
             from bench.instruments.history_card.run import load_cells
@@ -373,6 +373,9 @@ def _run(args):
         blocked = guard is not None and guard.attempted.is_set()
         print("memory experiment failed: " + ("socket attempt blocked" if blocked else
               f"during {args.command} ({type(error).__name__})"), file=sys.stderr)
+    finally:
+        if undo is not None:
+            undo()  # this command's alone, not of a process that called it
     return 2
 
 

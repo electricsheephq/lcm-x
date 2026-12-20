@@ -147,9 +147,10 @@ to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
 error text (an error can name the path): a failure is the one line "the SQLite check failed". A command whose
 arguments are not valid prints one fixed line and exits with code 2; it never repeats a value it was given. No
-text of a store goes to the system's temp folder: the tool's own connections keep SQLite's temporary data in
-memory, and every command, and the gate's tool server, sets `SQLITE_TMPDIR` to `$SCRATCH/home/sqlite-temp` (made
-with mode 700) before it opens a store, for the product's connections.
+text of a store goes to a temp folder: every command, and the gate's tool server, before it loads the product or
+opens a store, makes every connection of its process (the product's included) keep SQLite's temporary tables,
+statement journals and sorts in memory (`temp_store=MEMORY`, through `sqlite3.connect`). A setting of the folder would not
+do: some SQLite versions read `SQLITE_TMPDIR` and `TMPDIR` only once, as `import sqlite3` initialises the library.
 
 ## Disk and time
 
@@ -290,8 +291,8 @@ one, or the route refuses); the prompt goes in on standard input. The model gets
 the user's configuration: only the gate, which the command line starts as a tool server over standard input and
 output (`gate_server.py`, server name `store` in every arm, so the model sees `mcp__store__<tool>`). The server is the
 same `Gate` as the scripted loop (`Gate.turn` decides every call in both); it clears its environment to PATH, HOME,
-HERMES_HOME, the locale and the temp folder, adds `SQLITE_TMPDIR` (the private `sqlite-temp` folder in that home),
-blocks sockets in itself, sets every clock to T for each call, declares
+HERMES_HOME, the locale and the temp folder, keeps SQLite's temporary data in memory (above), blocks sockets in
+itself, sets every clock to T for each call, declares
 the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
 text (of a name not in the list, only that it was refused). A call outside the arm's list (with the server's prefix
 or without, decided from the model's own call) is counted for each arm (`outside_list`, R11.1); when that check
@@ -333,15 +334,19 @@ raw stream and error output are kept as private files. Every file of the route a
 with mode 600 and none is written again after it is removed, except one, appended to: before each session's
 launch the route writes to `private/left-by-command-line.jsonl` (mode 600) an entry "pending" with the folders the
 run made for it (`delete`: the working folder, its temp folder, and the project-session folder under the command
-line's home when it did not exist before the launch, written relative to that home); a list that cannot be written
-refuses the session before its launch. After an end with both folders removed and no file kept, the entry is
-marked "clean"; a stuck end, a kill, an interrupt or a failed cleanup leaves it pending. A folder that existed
-before and holds files the command line kept (a memory folder the first message names) is added under `look`,
-never under `delete`, and the session fails. A file left in the working or temp folder does not fail the session:
+line's home when it did not exist before the launch, written relative to that home) and, under `look`, that
+project-session folder when it did exist before; a list that cannot be written refuses the session before its
+launch. The entry is marked "clean" only when the child's process group was proven gone, both folders were
+removed and no file was kept (none counted in the session and memory folders); a stuck end, a kill or a cleanup
+that does not finish leaves it pending (an interrupted session whose cleanup finished is clean: nothing of it is left).
+A memory folder the first message names that holds files the command line kept is added under `look`, never under
+`delete`, and the session fails. An append that finds a line cut short (a full disk) ends it first; a line that
+cannot be read counts as one session pending. A file left in the working or temp folder does not fail the session:
 it stays listed and counted. The public record counts the entries that are not clean (`left_by_command_line`), the
 reading prints "Left by the command line: N sessions", and the route deletes nothing under the command line's
 home. The login and version checks, which run before a run folder exists, list their own working folder the same
-way in `$SCRATCH/home/left-by-command-line.jsonl` (the isolated home). Counted besides the scripted counts: the provider's
+way in `$SCRATCH/home/left-by-command-line.jsonl` (the isolated home), clean only when their process groups were
+proven gone. Counted besides the scripted counts: the provider's
 input (uncached and cache writes), cache reads and output, the provider's count of the first request
 (`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions set up
 (`sessions_started`; a session refused before its process was launched is in it) against sessions counted by kind
@@ -534,8 +539,9 @@ folders, verify that its process groups have stopped (see the section above).
    `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
    line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
    exists is gone already. A folder under `look` existed before the session: look at what the command line saved
-   there, do not delete the folder. Each entry is written before its session starts, so a kill or a stuck end
-   leaves it pending and listed. The tool deletes nothing there itself.
+   there, do not delete the folder. Each entry is written before its session starts, so a kill, a stuck end or a
+   cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut short) tells you to
+   look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
 2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
    prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
    store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the
@@ -546,7 +552,7 @@ folders, verify that its process groups have stopped (see the section above).
    and any hidden `.<run-name>.<random>.new` folder.
 3. **The output of stage 1,** `$SCRATCH/out` (`$OUT`), whole: each moment's rebuilt store (`moment-*/store.sqlite3`,
    with any `-wal`, `-shm` or `-journal` beside it), its saved results (`moment-*/home/`) and moment file.
-4. **The isolated home,** `$SCRATCH/home`, whole: it holds SQLite's temporary folder `sqlite-temp`.
+4. **The isolated home,** `$SCRATCH/home`, whole: it holds the login check's list of step 1.
 5. **The copies and private inputs:** the store's copy `$STORE` (with any `-wal`, `-shm` or `-journal` beside it),
    the copied saved results `$PAYLOADS`, the case file `$CASES`, the scripted reader's rules `$RULES`, a file of
    marker words, and the person's filled sheet wherever it was filled in or copied.

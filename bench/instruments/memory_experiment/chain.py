@@ -733,11 +733,16 @@ def audit_of(private):
     stop = audit.get("last_provider_stop")
     if isinstance(stop, dict) and "status" in stop and not read.number(stop["status"]):
         del stop["status"]
-    if (private / reader.LEFT).exists():  # the sessions whose entry is not clean
-        lines = [json.loads(line) for line in open(private / reader.LEFT, encoding="utf-8") if line.strip()]
-        left = {line["entry"] for line in lines} - {line["entry"] for line in lines if line.get("state") == "clean"}
-        if left:
-            audit["left_by_command_line"] = len(left)
+    if (private / reader.LEFT).exists():  # the sessions whose entry is not clean; a line that cannot be read is one
+        entries, clean, unread = set(), set(), 0
+        for text in (private / reader.LEFT).read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                line = json.loads(text) if text.strip() else None
+                (clean if line.get("state") == "clean" else entries).add(line["entry"]) if line is not None else None
+            except (ValueError, KeyError, TypeError, AttributeError):  # a line cut short, or not an entry's
+                unread += 1
+        if len(entries - clean) + unread:
+            audit["left_by_command_line"] = len(entries - clean) + unread
     return audit
 
 

@@ -6,7 +6,6 @@ the build takes today's state limited to what existed before T (see README, "Wha
 """
 
 import json
-import os
 import re
 import shutil
 import sqlite3
@@ -445,15 +444,18 @@ def plan(index, turn, session, conversation, t_time):
             "namers": namers, "dropped": dropped, "left": left, "absent_references": absent}
 
 
-def private_temp(home):
-    """SQLite's temporary tables and sorts, of every connection of this process (the product's included: SQLite reads
-    SQLITE_TMPDIR when it makes such a file), go to the folder ``sqlite-temp`` (mode 700) in the run's isolated home,
-    never to the system's temp folder."""
-    folder = Path(home) / "sqlite-temp"
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    folder.chmod(0o700)
-    os.environ["SQLITE_TMPDIR"] = str(folder)
-    return folder
+def temp_in_memory():
+    """From here on every connection this process opens through ``sqlite3.connect``, the product's included (also
+    through a name bound to it after this call), keeps SQLite's temporary tables, statement journals and sorts in memory: no
+    temp folder is used, whatever a SQLite version reads from the environment and when (some read SQLITE_TMPDIR and
+    TMPDIR once, as ``import sqlite3`` initialises the library). Returns the call that puts the original back."""
+    connect = sqlite3.connect
+
+    def connected(*args, **kwargs):
+        return in_memory(connect(*args, **kwargs))
+
+    sqlite3.connect = connected
+    return lambda: setattr(sqlite3, "connect", connect)
 
 
 def in_memory(conn):

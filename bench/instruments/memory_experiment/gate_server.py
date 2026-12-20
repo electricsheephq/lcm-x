@@ -20,7 +20,7 @@ import sys
 import time
 from hashlib import sha256
 
-KEEP = ("PATH", "LANG", "LC_ALL", "TMPDIR")  # with HOME and HERMES_HOME from the spec, and SQLITE_TMPDIR (R9.4)
+KEEP = ("PATH", "LANG", "LC_ALL", "TMPDIR")  # with HOME and HERMES_HOME from the spec; nothing else (R9.4)
 LIMIT_META = {"anthropic/maxResultSizeChars": 500_000}  # R9.5: the command line's preview never replaces an answer
 PROTOCOL = "2025-06-18"
 
@@ -152,13 +152,12 @@ def main(argv=None):
     logging.disable(logging.CRITICAL)
     from bench.instruments.exact_rerun_rehearsal.safety import SocketGuard
     from bench.instruments.history_card.run import load_cells
+    from bench.instruments.memory_experiment.asof import temp_in_memory
 
     SocketGuard().install()
+    temp_in_memory()  # before the product is loaded and before the store is opened: no temp folder is used
     load_cells()
-    from bench.instruments.memory_experiment.asof import private_temp
     from bench.instruments.memory_experiment.chain import fixed_counter
-
-    private_temp(spec["home"])  # before the store is opened: SQLite's temporary data in the run's private folder
 
     server = Server(spec)
     server.log({"started": True, "environment": sorted(os.environ)})

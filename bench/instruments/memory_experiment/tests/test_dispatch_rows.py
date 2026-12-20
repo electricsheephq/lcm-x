@@ -1580,60 +1580,133 @@ def test_a_provider_stop_leaving_its_worker_as_an_interrupt_comes_is_counted_onc
 
 # The follow-up before a run on real text: seven points of a whole-range read and two listed rows.
 
-def test_no_text_of_a_store_reaches_the_system_temp_folder(tmp_path, monkeypatch):
-    """Point 1: SQLite's temporary tables, statement journals and sorts (``etilqs_`` files, unlinked as soon as they
-    are made) never go to the system's temp folder, which the surrounding environment names here: stage 1, stage 2
-    with the gate, and ``read``, on a generated store large enough to spill. A file made in a folder, even one
-    unlinked at once, changes the folder's time."""
+# Point E: a fresh process, whose temp folder (TMPDIR and SQLITE_TMPDIR) is the watched one from its first
+# instruction, so it is the folder SQLite really uses whatever its version (some read both once, as ``import
+# sqlite3`` initialises the library); a file made there is seen by the folder's time and, for a file that never
+# gets a name there (Linux's O_TMPFILE), by the process's open files. The control turns off the protection of the
+# connections that are not the tool's own (the product's).
+WATCH = """
+import fcntl, json, os, sys, threading, time
+watched, out, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+seen, done = set(), threading.Event()
+fds = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+
+def look():
+    while not done.is_set():
+        for n in map(int, os.listdir(fds)):
+            try:
+                path = os.readlink(f"/proc/self/fd/{n}") if os.path.isdir("/proc/self/fd") else \\
+                    fcntl.fcntl(n, 50, bytes(1024)).split(b"\\0")[0].decode()
+            except (OSError, ValueError):
+                continue
+            if path.startswith(watched + os.sep):
+                seen.add(n)
+        time.sleep(0.002)
+
+threading.Thread(target=look, daemon=True).start()
+from bench.instruments.memory_experiment import asof, run
+if mode == "product":  # the control: only the tool's own connections protected
+    asof.temp_in_memory = run.temp_in_memory = lambda: (lambda: None)
+
+def touched(step):
+    seen.clear()
+    before = os.stat(watched).st_mtime_ns
+    step()
+    time.sleep(0.05)
+    return bool(seen) or os.stat(watched).st_mtime_ns != before or bool(os.listdir(watched))
+"""
+
+MAIN = WATCH + """
+stages = json.loads(sys.argv[4])
+found = {name: touched(lambda: run.main(argv)) for name, argv in stages.items()}
+from hermes_lcm import diagnostics
+found["the product's own name for connect is the protected one"] = diagnostics.connect is not __import__("sqlite3").connect
+done.set()
+open(out, "w").write(json.dumps(found))
+"""
+
+GATE = WATCH + """
+from bench.instruments.memory_experiment import gate_server
+found = touched(lambda: gate_server.main([sys.argv[4]]))
+done.set()
+open(out, "w").write(json.dumps(found))
+"""
+
+
+def spilling_store(tmp_path):
+    """A generated store large enough to spill (about 4 MB of generated text), one case, its scripted reader."""
     import sqlite3
     from contextlib import closing
 
     from bench.instruments.memory_experiment import fixture
 
-    import tempfile
-
-    system = tmp_path / "system-temp"
-    system.mkdir(mode=0o700)
-    monkeypatch.setenv("TMPDIR", str(system))
-    monkeypatch.setenv("SQLITE_TMPDIR", str(system))
-    monkeypatch.setattr(tempfile, "tempdir", None)  # Python's own temp files would go there too
     source, home = tmp_path / "store.sqlite3", tmp_path / "source-home"
     home.mkdir(mode=0o700)
     turn = fixture.continued(source, home)["turns"]["turn"]
-    with closing(sqlite3.connect(source)) as db, db:  # generated text only, about 4 MB of it
+    with closing(sqlite3.connect(source)) as db, db:
         db.execute("UPDATE messages SET content = ? WHERE store_id < ?", ("GENERATED_SPILL_MARKER beans " * 15_000,
                                                                           turn))
-    question = fixtures.QUESTION
     cases, rules = tmp_path / "cases.jsonl", tmp_path / "rules.json"
-    cases.write_text(json.dumps({"turn": turn, "question": question, "expected": "row 1", "holds": 1,
+    cases.write_text(json.dumps({"turn": turn, "question": fixtures.QUESTION, "expected": "row 1", "holds": 1,
                                  "kind": "old fact"}) + "\n")
-    rules.write_text(json.dumps([{"question": question, "steps": [
+    rules.write_text(json.dumps([{"question": fixtures.QUESTION, "steps": [
         {"call": "lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}]}]))
-    built, out = tmp_path / "built", tmp_path / "run"
-    stages = {"stage 1": ["asof", "--store", source, "--payloads", home / "lcm_payloads", "--cases", cases, "--out",
-                          built, "--rule", run.Path(run.__file__).with_name("RULE.md")],
-              "stage 2": ["chain", "--built", built, "--cases", cases, "--out", out, "--reader", "scripted",
-                          "--reader-script", rules, "--judge", "scripted"],
-              "read": ["read", "--out", out]}
-    touched = []
-    for stage, argv in stages.items():
-        before = os.stat(system).st_mtime_ns
-        assert run.main([str(arg) for arg in argv]) == 0, stage
-        if os.stat(system).st_mtime_ns != before or list(system.iterdir()):
-            touched.append(stage)
-    assert touched == []
+    return SimpleNamespace(source=source, payloads=home / "lcm_payloads", cases=cases, rules=rules, turn=turn)
 
 
-def test_the_gate_keeps_sqlites_temporary_data_in_the_runs_private_folder(built, tmp_path):
-    """Point 1 in the gate's own process: SQLite's temporary data goes to the private folder in the harness's
-    home (mode 700), not to the temp folder the command line hands the gate."""
-    spec_path, _, _ = fixtures.server_spec(tmp_path, built.folder, "A")
-    server = fixtures.Protocol(spec_path, env={"PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path)})
-    server.ask("initialize", {"protocolVersion": "2025-06-18"})
-    server.call("lcm_grep", {"query": "beans"})
-    server.close()
-    folder = tmp_path / "home" / "sqlite-temp"
-    assert folder.is_dir() and folder.stat().st_mode & 0o777 == 0o700
+def fresh(script, tmp_path, name, mode, *arguments, stdin=None):
+    """``script`` in a new process whose HOME is private and whose temp folder is the watched one; the product is
+    loaded only by the command (or the gate) itself, as when it runs alone."""
+    import subprocess
+    import sys
+
+    watched, home, out = tmp_path / f"temp-{name}", tmp_path / f"home-{name}", tmp_path / f"{name}.json"
+    watched.mkdir(mode=0o700)
+    home.mkdir(mode=0o700)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "HERMES_HOME": str(home), "TMPDIR": str(watched),
+           "SQLITE_TMPDIR": str(watched), "PYTHONPATH": os.pathsep.join(
+               [str(fixtures.REPO), *[p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]]),
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, "-c", script, str(watched), str(out), mode, *map(str, arguments)],
+                          input=stdin, env=env, cwd=fixtures.REPO, capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.returncode
+    return json.loads(out.read_text())
+
+
+def test_no_text_of_a_store_reaches_a_temp_folder_stage_1_stage_2_and_read(tmp_path):
+    """Point E: with the protection, nothing reaches the temp folder SQLite would use in stage 1, stage 2 with the
+    gate, and ``read``; the control (the same run without the product's protection) puts files there."""
+    store = spilling_store(tmp_path)
+
+    def stages(name):
+        built, out = tmp_path / f"built-{name}", tmp_path / f"run-{name}"
+        return json.dumps({
+            "stage 1": ["asof", "--store", str(store.source), "--payloads", str(store.payloads), "--cases",
+                        str(store.cases), "--out", str(built), "--rule", str(run.Path(run.__file__).with_name("RULE.md"))],
+            "stage 2": ["chain", "--built", str(built), "--cases", str(store.cases), "--out", str(out), "--reader",
+                        "scripted", "--reader-script", str(store.rules), "--judge", "scripted"],
+            "read": ["read", "--out", str(out)]})
+
+    control = fresh(MAIN, tmp_path, "control", "product", stages("control"))
+    assert control["stage 2"], control  # the product's connections spill there without it, and the watch sees it
+    protected = fresh(MAIN, tmp_path, "protected", "on", stages("protected"))
+    assert protected == {"stage 1": False, "stage 2": False, "read": False,
+                         "the product's own name for connect is the protected one": True}
+
+
+def test_the_gates_connections_keep_their_temporary_data_out_of_its_temp_folder(tmp_path):
+    """Point E in the gate's own process: the temp folder the command line hands it gets nothing; the control
+    (the gate without the product's protection) puts files there."""
+    store = spilling_store(tmp_path)
+    run.asof(store.source, store.payloads, store.cases, tmp_path / "built")
+    spec, _, _ = fixtures.server_spec(tmp_path, run.folder(tmp_path / "built", store.turn), "A")
+    calls = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+             *[{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "lcm_grep", "arguments": {
+                 "query": query}}} for i, query in ((2, "beans"),)]]
+    lines = "".join(json.dumps(call) + "\n" for call in calls)
+    assert fresh(GATE, tmp_path, "gate-control", "product", spec, stdin=lines) is True
+    run.Path(spec).with_name("gate-A.jsonl").unlink()  # the gate's log is made new by each server
+    assert fresh(GATE, tmp_path, "gate-protected", "on", spec, stdin=lines) is False
 
 
 def judged_item():
@@ -1763,6 +1836,74 @@ def test_a_folder_that_existed_before_is_listed_to_look_at_never_to_delete(tmp_p
     deleted = [place_of(place, places.home) for line in lines for place in line.get("delete", [])]
     looked = [place_of(place, places.home) for line in lines for place in line.get("look", [])]
     assert memory not in deleted and looked == [memory] and (memory / "generated").exists()
+
+
+@pytest.mark.parametrize("end", ["stuck", "a failure after the launch"])
+def test_a_session_folder_that_existed_before_is_on_the_list_from_the_start(tmp_path, places, monkeypatch, end):
+    """Point A: a project-session folder that exists before the launch is in the pending entry, under ``look``
+    (never under ``delete``), so a stuck end or a failure after the launch does not lose it."""
+    judge = judge_on(tmp_path, places)
+    existing = places.home / ".claude" / "projects" / "existed-before"
+    existing.mkdir(parents=True)
+    start = claude_route.Child.start
+
+    def started(child, text, on_event):
+        (existing / "generated-session").write_text("generated")  # the command line saves into it
+        result = start(child, text, on_event)
+        if end != "stuck":
+            raise ValueError("generated")
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+        m.setattr(claude_route, "session_folder", lambda cwd, home: existing)
+        m.setattr(claude_route.Child, "start", started)
+        if end == "stuck":
+            m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
+        with pytest.raises(reader.Stuck if end == "stuck" else claude_route.RouteError):
+            judge.mark(judged_item())
+    still_hermetic(tmp_path)
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert [line.get("state") for line in lines] == ["pending"]
+    assert [place_of(place, places.home) for place in lines[0]["look"]] == [existing]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder"]
+
+
+def test_a_set_up_check_left_stuck_stays_pending(tmp_path, places, monkeypatch):
+    """Point B: a login check whose process group is not proven gone (``Stuck``) leaves its entry pending."""
+    listed = tmp_path / "home-list.jsonl"
+
+    def stuck(*args, **kwargs):
+        raise reader.Stuck("a set-up check's process group is not proven gone")
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "_polled", stuck)
+        with pytest.raises(reader.Stuck):
+            claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp, left=listed)
+    assert [line.get("state") for line in left_lines(listed)] == ["pending"]
+
+
+def test_a_half_written_line_never_stops_the_record_and_counts_as_pending(tmp_path):
+    """Point C: an append that a full disk cut short leaves part of a line; the next append ends it first, and the
+    count reads it as one session pending (a clean line cut short keeps its session pending)."""
+    private = tmp_path / "private"
+    private.mkdir()
+    listed = private / reader.LEFT
+    claude_route.note_left(listed, "a", tmp_path, "pending", delete=[("working folder", tmp_path / "a")])
+    claude_route.note_left(listed, "b", tmp_path, "pending", delete=[("working folder", tmp_path / "b")])
+    with open(listed, "a", encoding="utf-8") as stream:
+        stream.write('{"entry": "b", "sta')  # the clean line of b, cut short
+    claude_route.note_left(listed, "a", tmp_path, "clean")
+    assert listed.read_text().splitlines()[-2:] == ['{"entry": "b", "sta', '{"entry": "a", "state": "clean"}']
+    assert chain.audit_of(private)["left_by_command_line"] == 2  # b pending, and the line that cannot be read
+    write = os.write
+    with pytest.MonkeyPatch.context() as m:  # a full disk that takes only part of a line, with no error
+        m.setattr(claude_route.os, "write", lambda descriptor, data: write(descriptor, data[:7]))
+        with pytest.raises(OSError):  # a failed write: the session it was for is refused before its launch
+            claude_route.note_left(listed, "c", tmp_path, "pending", delete=[("working folder", tmp_path / "c")])
+    claude_route.note_left(listed, "c", tmp_path, "clean")  # the next append ends the cut line first
+    assert listed.read_text().splitlines()[-2:] == ['{"entry', '{"entry": "c", "state": "clean"}']
+    assert chain.audit_of(private)["left_by_command_line"] == 3
 
 
 def test_the_login_check_lists_its_own_folder(tmp_path, places):

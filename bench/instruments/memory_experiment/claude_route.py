@@ -189,11 +189,12 @@ class Account:
             raise RehearsalError("the command line `claude` was not found")
         claude = os.path.abspath(claude)
         tmp = tempfile.mkdtemp(dir=temp)
-        folder, entry = session_folder(tmp, home), secrets.token_hex(6)
-        owned = [("working folder", tmp), *([] if os.path.lexists(folder) else [("session folder", folder)])]
+        folder, entry, stuck = session_folder(tmp, home), secrets.token_hex(6), False
+        before = [("session folder", folder)] if os.path.lexists(folder) else []  # existed before: look only
         try:  # ``left``: the list of the checks' own folders (made before the run folder; README)
             if left is not None:
-                note_left(left, entry, home, "pending", delete=owned)
+                note_left(left, entry, home, "pending", delete=[("working folder", tmp), *([] if before else [
+                    ("session folder", folder)])], **({"look": before} if before else {}))
         except OSError:
             _remove_empty(tmp)
             raise RehearsalError("the list of the login check's folders could not be written") from None
@@ -203,10 +204,13 @@ class Account:
             version = _polled([claude, "--version"], env, tmp).strip()
             found = login_fields(status)
             status = None  # the raw output is dropped at once, the four keys kept
+        except Stuck:
+            stuck = True  # a check's process group is not proven gone
+            raise
         except (OSError, subprocess.SubprocessError):
             raise RehearsalError("the command line's login check failed") from None
-        finally:
-            if _remove_empty(tmp) and not os.path.lexists(folder) and left is not None:
+        finally:  # clean only when no group was left unproven (Stuck): its folders gone, none there before
+            if not stuck and _remove_empty(tmp) and not os.path.lexists(folder) and left is not None:
                 with contextlib.suppress(OSError):  # else the entry stays pending
                     note_left(left, entry, home, "clean")
         if not isinstance(found, dict) or found.get("loggedIn") is not True or found.get("authMethod") != "claude.ai":
@@ -336,10 +340,16 @@ def note_left(path, entry, home, state=None, **places):
 
     line = {"entry": entry, **({"state": state} if state else {}),
             **{key: [{"location": what, **where(place)} for what, place in found] for key, found in places.items()}}
-    descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-    os.fchmod(descriptor, 0o600)
-    with open(descriptor, "a", encoding="utf-8") as stream:
-        stream.write(json.dumps(line) + "\n")
+    descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
+    try:  # a line a failed append cut short (a full disk) is ended first, so it never joins this one
+        os.fchmod(descriptor, 0o600)
+        size = os.fstat(descriptor).st_size
+        tail = b"\n" if size and os.pread(descriptor, 1, size - 1) != b"\n" else b""
+        data = tail + (json.dumps(line) + "\n").encode("utf-8")
+        if os.write(descriptor, data) != len(data):
+            raise OSError("the list was written in part")
+    finally:
+        os.close(descriptor)
 
 
 def _content_text(content):
@@ -963,6 +973,14 @@ class _Claude:
         cleaned, counted, kept, auto, listed, entry = False, False, 0, None, False, secrets.token_hex(6)
         owned = [("working folder", cwd), ("temp folder", tmp)]
         try:
+            before = [("session folder", folder)] if os.path.lexists(folder) else []  # existed before: look only
+            owned += [] if before else [("session folder", folder)]  # made by this session, if at all
+            if left is not None:
+                try:
+                    note_left(left, entry, self.home, "pending", delete=owned, **({"look": before} if before else {}))
+                except OSError:
+                    raise RouteError("the list of what the command line may leave could not be written") from None
+                listed = True
             try:
                 found = count_files(folder)
             except OSError:
@@ -971,13 +989,6 @@ class _Claude:
                 raise RouteError("the command line's session folder for a new working folder is not empty")
             if current["cancelled"].is_set() or INTERRUPTS.pending():
                 raise RouteError("cancelled before the command line started")
-            owned += [] if os.path.lexists(folder) else [("session folder", folder)]  # made by this session, if at all
-            if left is not None:
-                try:
-                    note_left(left, entry, self.home, "pending", delete=owned)
-                except OSError:
-                    raise RouteError("the list of what the command line may leave could not be written") from None
-                listed = True
             if marker:
                 private_write(marker, json.dumps({"pid": None}))  # an interrupted launch stays uncertain
             child = current["child"] = Child([self.claude, *flags], child_env(self.claude, tmp, self.home), cwd)
@@ -1028,11 +1039,10 @@ class _Claude:
             self.current, self.account.ended_at = None, time.monotonic()
             gone = [_remove_empty(cwd), _remove_empty(tmp)]
             launched = current.get("child") is not None
-            look = [(what, place) for what, place in (("session folder", folder), ("memory folder", auto))
-                    if place and ("session folder", place) not in owned and os.path.lexists(place)]
+            look = [("memory folder", auto)] if auto and os.path.lexists(auto) else []  # named by the first message
             if listed:  # never in place of the session's own end (a stop, an interrupt): else it stays pending
                 with contextlib.suppress(OSError):
-                    if all(gone) and (not launched or (counted and not kept)):
+                    if all(gone) and (not launched or (counted and not kept)):  # group gone, folders gone, none kept
                         note_left(left, entry, self.home, "clean")
                     elif look and (kept or not cleaned):
                         note_left(left, entry, self.home, look=look)
