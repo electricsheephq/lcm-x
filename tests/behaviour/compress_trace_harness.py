@@ -97,6 +97,8 @@ SCENARIOS = (
              overrides=(("ignore_message_patterns", ["IGNORE THIS ROW"]),)),
     Scenario("stop-overflow-no-leaf", turns=1, current_tokens=250000,
              overrides=(("max_assembly_tokens", 2000), ("fresh_tail_pressure_yield_enabled", False))),
+    Scenario("stop-overflow-no-leaf-trim", turns=1, current_tokens=660,
+             overrides=(("max_assembly_tokens", 500), ("fresh_tail_pressure_yield_enabled", False))),
     Scenario("stop-scaffold-equal", shape="ignored-no-system", setup="stored",
              overrides=(("ignore_message_patterns", ["IGNORE THIS ROW"]), ("leaf_chunk_tokens", 20000))),
     Scenario("stop-resumed-anchor", setup="resume-anchor", mode="open-circuit"),
@@ -515,6 +517,7 @@ OBSERVED_ATTRIBUTES = (
     "_primary_summary_route",
     "_rebind_after_unadopted_compaction_commit",
     "_record_successful_compaction_telemetry",
+    "_recovery_floor_shortfall",
     "_recovery_streak",
     "_refresh_raw_backlog_debt",
     "_remember_generated_ignored_dependent_reply",
@@ -894,7 +897,7 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
             continue  # Only UID-recognition passes can populate this scratch map.
         if name in THREAD_LOCAL_ATTRIBUTES:
             continue
-        if name == "_recovery_streak" and not getattr(engine, name, None):
+        if name in {"_recovery_floor_shortfall", "_recovery_streak"} and not getattr(engine, name, None):
             continue
         if name in {"_store_complete_larger", "_store_complete_larger_stamp_charge"}:
             continue  # #3081: scratch of one choice. The larger leaf has its own regressions.
@@ -1576,7 +1579,13 @@ def observe(case: Scenario, root: Path) -> Trace:
                                 events.append("refused-input snapshot restored including the ignored row")
                             if case.name == "stop-overflow-no-leaf":
                                 assert engine._foreground_budget.leaves == 0 and provider.calls == 0
+                                # #3072: the bounded overhead leaves room for the whole prompt.
+                                assert returned == view and engine._last_compression_status == "noop"
+                                assert not engine._last_overflow_recovery_failed
+                            if case.name == "stop-overflow-no-leaf-trim":
+                                assert engine._foreground_budget.leaves == 0 and provider.calls == 0
                                 assert engine._last_compression_status == "overflow_recovery"
+                                assert returned == view[:2] and not engine._last_overflow_recovery_failed
                             if case.name == "stop-scaffold-equal":
                                 expected = [row for row in view if "IGNORE THIS ROW" not in row["content"]]
                                 assert returned == expected and engine._last_compression_status == "noop"
@@ -1668,7 +1677,7 @@ def observe(case: Scenario, root: Path) -> Trace:
                             view = returned
                     final = state(engine, canonical)
                     for name, value in final.items():
-                        if value != initial[name]:
+                        if value != initial.get(name):
                             events.append(f"attr {name}={compact(value)}")
                     events.append(f"attrs count={len(final)} sha256={hashlib.sha256(encoded(final).encode()).hexdigest()}")
                     for name, reason in sorted(canonical.excluded.items()):
