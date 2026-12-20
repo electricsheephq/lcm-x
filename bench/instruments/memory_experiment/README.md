@@ -347,8 +347,8 @@ result or the usage is read, or in the session's own clean-up (saving its stream
 it (its usage is then unknown); only an interrupt (exit 130) or a process group not proven gone (exit 3) comes first.
 When the model's stream (the command line's output) gave events and was not read to its end, because its reading
 failed or did not end within the clean-up, a proof may be unread or unfinished: the route is unproven and the run
-stops too, with the word `fields`. Error output that is not drained, with the model's stream read to its end, stays
-that session's own failure. Listed calls and
+stops too, with the word `fields`. Error output whose reading did not end within the clean-up, with the model's stream read to its end, stays
+that session's own failure; a reading of the error output that fails by itself is not noticed (a known limit). Listed calls and
 answers must match the gate's log, with the gate-stop
 exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
 be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
@@ -395,8 +395,8 @@ names outside the session folder is added under `look` (never `delete`) as soon 
 not it exists yet; this holds for every first message that comes, and the folder is the real path a relative or
 linked location reaches from the session's working folder (`..` that leaves the session folder is outside; one
 that cannot be resolved, a NUL in it or a chain of links too long, is listed as named and the entry is never clean;
-the proof's look resolves it the same way; a location is resolved by the operating system's own resolution, and a
-link that loops through itself can still resolve to an absent folder, counted as empty: a known limit); every
+the proof's look resolves it the same way; a location is resolved by Python's `os.path.realpath`, which follows each link itself and reports no
+lookup failure, so a link that loops through itself can still resolve to an absent folder, counted as empty: a known limit); every
 location, as resolved when its first message came and at the end,
 is counted before the entry is marked clean (one inside the session folder, where
 the command line keeps it by default, is covered by the
