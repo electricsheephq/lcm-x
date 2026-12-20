@@ -14528,6 +14528,9 @@ class LCMEngine(
         source = ([retained_user_message] if retained_user_message is not None else []) + tail_messages
         if self._assembled_keeps_newest_user(candidate, newest, source):
             return candidate
+
+        # The note explains the missing turn, so it still reports a shortfall.
+        self._recovery_floor_shortfall = True
         newest_tokens = count_message_tokens(newest)
         note_text = _OVERFLOW_RECOVERY_OVERCAP_NOTE.format(tokens=newest_tokens, cap=cap)
         if newest_tokens > cap and any(
@@ -14537,7 +14540,6 @@ class LCMEngine(
         ):
             return candidate
 
-        self._recovery_floor_shortfall = True
         self._pending_emission_candidates = []
         head = [system_msg] if system_msg is not None else []
         group = list(itertools.takewhile(

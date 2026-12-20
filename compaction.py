@@ -3023,9 +3023,10 @@ class CompactionMixin:
              if newest_user.get(key) and all(row.get(key) != newest_user[key] for row in older)),
             None,
         )
-        objective = (
-            f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\n{content}" if isinstance(content, str) and content else None
-        )
+        # A same-turn recovery can receive the previous assembly's objective row.
+        objective = self._preserved_objective_context_content(newest_user).lstrip()
+        if not objective and isinstance(content, str) and content:
+            objective = f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\n{content}"
         for row in reversed(assembled):
             if row.get("role") != "user":
                 continue
@@ -3034,7 +3035,7 @@ class CompactionMixin:
             if repeated:
                 continue  # Equal text alone cannot identify a repeated turn.
             # A verbatim preserved objective already carries the user's turn.
-            if objective is not None:
+            if objective:
                 preserved = self._preserved_objective_context_content(row).lstrip()
                 if preserved == objective or preserved.startswith(objective + "\n\n---\n\n"):
                     return True
