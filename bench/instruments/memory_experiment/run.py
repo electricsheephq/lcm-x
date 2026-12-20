@@ -9,12 +9,16 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
     run.py read --out RUN [--person FILLED_SHEET]
 """
+import signal
+import sys
 
+if __name__ == "__main__":  # an interrupt before the run's own handler: the fixed line and 130, never a trace
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(print("memory experiment interrupted; run the same command to "
+                                                           "continue the run", file=sys.__stderr__) or 130))
 import argparse
 import json
 import logging
 import os
-import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
@@ -40,7 +44,7 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "fe1e7662268639ce9801e0e67f7e5b5738950ecb3d3d079e9cf50cf599544da4"
+RULE_HASH = "dd8339e54f3ab745db5feb25d24b8774c54c08fa16f7b434738bb303f28ac9ad"
 
 
 def _scripted_reader(path, args=None):
@@ -271,6 +275,13 @@ class Parser(argparse.ArgumentParser):
 
 
 def main(argv=None, *, command=False):
+    try:
+        return _main(argv, command)
+    except KeyboardInterrupt:  # before the run's handler is installed (arguments, set-up): the fixed line, never a trace
+        return _interrupted()
+
+
+def _main(argv, command):
     parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("asof")
@@ -323,7 +334,7 @@ def _interrupted():
 def _run(args):
     from bench.instruments.exact_rerun_rehearsal.run import isolated_home
 
-    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, Stuck
+    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck
 
     guard, undo = None, None
     try:
@@ -364,7 +375,7 @@ def _run(args):
             guard.check()
         print(report, end="")
         return int(failed)
-    except (MemoryPressure, ExportTooLarge) as error:  # the large-store guards (README, "A large store")
+    except (MemoryPressure, ExportTooLarge, RouteStop) as error:  # the large-store guards; the route's own stop
         if INTERRUPTS.pending():
             return _interrupted()
         print(error.line, file=sys.stderr)

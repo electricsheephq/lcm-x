@@ -153,6 +153,7 @@ def unwrap(text):
 
 class ProviderStop(RuntimeError):
     """A provider failure stops the invocation, never an arm's settled result."""
+    outcome = "provider stop"  # the word of its session among the abandoned ones (a route stop has its own)
 
     def __init__(self, details):
         self.details, self.kind = details, "reader"
@@ -172,6 +173,24 @@ class MemoryPressure(ProviderStop):
 
     def __init__(self):
         super().__init__({"error": MEMORY_PRESSURE})
+
+
+# The words of a route stop: the check of the first message that failed (or another model's message), never a value.
+ROUTE_WORDS = ("provider", "model", "key source", "permission", "tools", "servers", "working folder", "memory folder",
+               "settings", "fields")
+
+
+class RouteStop(ProviderStop):
+    """Evidence that a session did not run on the approved route (this command line, this model, this provider): a
+    first message that fails its proof, or a message of another model. The run stops there and launches nothing
+    more; the same command does the case in work again whole. Counted apart from the provider stops."""
+    code, outcome = 78, "route stop"
+
+    def __init__(self, word):
+        self.word, self.line = word, (f"memory experiment stopped: a session did not prove the approved route "
+                                      f"({word}); run the same command to continue the run once the route is right")
+        super().__init__({"error": word})
+        self.args = (self.line,)
 
 
 class ExportTooLarge(RuntimeError):
@@ -493,7 +512,7 @@ class _Interrupts:
                 caught = None
         if main and self.count:
             stop = {"usage": getattr(caught, "usage", None) or (self.ran or {}).get("usage"),
-                    "outcome": "provider stop"} if isinstance(caught, ProviderStop) else {}
+                    "outcome": caught.outcome} if isinstance(caught, ProviderStop) else {}
             self.end(caught, **{**(self.ran or {}), **stop})
         if caught is not None:
             raise caught

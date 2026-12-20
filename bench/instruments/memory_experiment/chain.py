@@ -56,6 +56,7 @@ RUN = {
     "complete": bool, "drawn_for_person": int, "judgings_repeated?": int, "left_by_command_line?": int,
     "provider_stops?": {kind: int for kind in KINDS_OF_SESSION},
     "last_provider_stop?": {"status?": read.number, "error?": (*PROVIDER_ERRORS, reader.MEMORY_PRESSURE)},
+    "route_stops?": {kind: int for kind in KINDS_OF_SESSION}, "last_route_stop?": {"check": reader.ROUTE_WORDS},
     "cases": [{"case": int, "kind": KINDS, "moment?": int, "reason?": REASONS + prompt.CASE_REASONS,
                "summaries_left?": int, "tail_left?": int,
                "arms": {f"{arm}?": {"mark?": marks.MARKS + marks.ACTION_MARKS + (marks.FAILED, marks.LIMIT, marks.ROOM),
@@ -72,7 +73,8 @@ RUN = {
     # III: what ran in a case a stop cut off (done again, counted once above) and a session a provider stop ended.
     "abandoned?": {"sessions": {kind: int for kind in KINDS_OF_SESSION},
                    "tokens": {kind: {k: int for k in reader.USAGE} for kind in KINDS_OF_SESSION},
-                   "outcomes": {f"{o}?": int for o in (*reader.OUTCOMES, "provider stop", "interrupted")}},
+                   "outcomes": {f"{o}?": int for o in (*reader.OUTCOMES, "provider stop", reader.RouteStop.outcome,
+                                                     "interrupted")}},
 }
 
 
@@ -497,9 +499,11 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             if not (isinstance(stop, reader.ProviderStop) and getattr(error, "kind", None)):  # a stop is counted,
                 raise  # an interrupt on its way out or not
             audit = load(private / "audit.json", {})
-            stops = audit.setdefault("provider_stops", dict.fromkeys(KINDS_OF_SESSION, 0))
+            route = isinstance(stop, reader.RouteStop)  # the route's own stop: its own key, never a provider's
+            stops = audit.setdefault("route_stops" if route else "provider_stops", dict.fromkeys(KINDS_OF_SESSION, 0))
             stops[error.kind] += 1
-            audit["last_provider_stop"] = {k: v for k, v in stop.details.items() if k in ("status", "error")}
+            audit["last_route_stop" if route else "last_provider_stop"] = {"check": stop.word} if route else {
+                k: v for k, v in stop.details.items() if k in ("status", "error")}
             write(private / "audit.json", audit)  # private; the next record written carries it
             raise  # III: no public record at a stop; one written then would lack the judgings done and the login
         except MomentChanged:

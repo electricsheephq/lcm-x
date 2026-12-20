@@ -598,9 +598,9 @@ def test_only_the_end_of_a_turn_is_a_reply(built, tmp_path, places, stop):
 
 
 def test_the_first_message_names_the_sessions_own_folder(built, tmp_path, places):
-    (outcome, _, _, _, log), _, _ = session_of(tmp_path, places, built, [
-        {"init": {"cwd": str(tmp_path)}, "steps": [{"reply": "row 1"}]}])
-    assert outcome == "route error" and "cwd" in log[-1]["cause"]
+    with pytest.raises(reader.RouteStop) as stop:  # another folder: the route's own stop
+        session_of(tmp_path, places, built, [{"init": {"cwd": str(tmp_path)}, "steps": [{"reply": "row 1"}]}])
+    assert stop.value.word == "working folder"
     (tmp_path / "linked").mkdir()
     (outcome, reply, _, _, log), _, _ = session_of(tmp_path / "linked", places, built, [{"steps": [
         {"reply": "row 1"}]}], cwd_link=str(tmp_path / "linked" / "link"))
@@ -617,9 +617,9 @@ def test_the_judge_fails_on_any_other_call(tmp_path, places):
 
 
 def test_the_first_messages_original_folder_must_be_the_sessions(built, tmp_path, places):
-    (outcome, _, _, _, log), _, _ = session_of(tmp_path, places, built, [
-        {"init": {"original_cwd": str(tmp_path)}, "steps": [{"reply": "row 1"}]}])
-    assert outcome == "route error" and "original_cwd" in log[-1]["cause"]
+    with pytest.raises(reader.RouteStop) as stop:
+        session_of(tmp_path, places, built, [{"init": {"original_cwd": str(tmp_path)}, "steps": [{"reply": "row 1"}]}])
+    assert stop.value.word == "working folder"
 
 
 def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
@@ -643,16 +643,6 @@ def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
 
 @pytest.mark.parametrize("rule", [
     {"init": None, "steps": [{"reply": "x"}]},
-    {"init": {"tools": ["Bash", "mcp__store__lcm_grep"]}, "steps": [{"reply": "x"}]},
-    {"init": {"apiKeySource": "ANTHROPIC_API_KEY"}, "steps": [{"reply": "x"}]},
-    {"init": {"mcp_servers": [{"name": "store", "status": "connected"}, {"name": "o", "status": "connected"}]},
-     "steps": [{"reply": "x"}]},
-    {"init": {"plugins": ["loose"]}, "steps": [{"reply": "x"}]},
-    {"init": {"plugins": [{"name": "u", "path": "/u", "source": "u@market"}]}, "steps": [{"reply": "x"}]},
-    {"init": {"agents": ["claude", "my-agent"]}, "steps": [{"reply": "x"}]},
-    {"init": {"hooks": {"PreToolUse": ["x"]}}, "steps": [{"reply": "x"}]},
-    {"init": {"additional_directories": ["/x"]}, "steps": [{"reply": "x"}]},
-    {"init": {"permissionMode": "default"}, "steps": [{"reply": "x"}]},
     {"steps": [{"raw": "not json"}, {"reply": "x"}]},
     {"steps": [{"event": {"type": "system", "subtype": "compact_boundary"}}, {"reply": "x"}]},
     {"steps": [{"reply": "x", "result": {"stop_reason": "refusal"}}]},
@@ -665,10 +655,6 @@ def test_every_file_of_the_route_is_private_and_new(built, tmp_path, places):
     {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "row"}, "preview": True}, {"reply": "x"}]},
     {"before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "x"}]},
     {"before": [{"type": "assistant", "message": {"id": "m0", "content": []}}], "steps": [{"reply": "x"}]},
-    {"init": {"claude_md_files": []}, "steps": [{"reply": "x"}]},
-    {"init": {"agents": [{"name": "my-agent"}]}, "steps": [{"reply": "x"}]},
-    {"init": {"plugins": ["mine@market"]}, "steps": [{"reply": "x"}]},
-    {"drop": ["apiKeySource"], "steps": [{"reply": "x"}]},
     {"steps": [{"event": {"type": "system", "subtype": "init"}}, {"reply": "x"}]},
     {"steps": [{"event": {"type": "system", "subtype": "hook_response"}}, {"reply": "x"}]},
     {"steps": [{"reply": "x"}, {"bytes": "c3283a"}]},
@@ -685,7 +671,6 @@ def test_every_abnormal_session_is_a_failure_with_its_cause(built, tmp_path, pla
 
 def test_the_causes_name_what_happened(built, tmp_path, places):
     cases = {"refusal": {"steps": [{"reply": "x", "message": {"stop_reason": "refusal"}}]},
-             "claude_md_files": {"init": {"claude_md_files": []}, "steps": [{"reply": "x"}]},
              "before the first message (system/hook_started)": {
                  "before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "x"}]},
              "not UTF-8": {"steps": [{"reply": "x"}, {"bytes": "ff"}]},
@@ -735,22 +720,19 @@ def test_a_memory_folder_with_a_file_is_refused(built, tmp_path, places):
     memory.mkdir()
     (memory / "MEMORY.md").write_text("generated")
     rule = {"init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "x"}]}
-    (outcome, _, _, _, log), _, _ = session_of(tmp_path, places, built, [rule])
-    assert outcome == "route error" and "memory" in log[-1]["cause"]
+    with pytest.raises(reader.RouteStop) as stop:
+        session_of(tmp_path, places, built, [rule])
+    assert stop.value.word == "memory folder"
 
 
 @pytest.mark.parametrize("rule", [
     {"init": None, "steps": [{"reply": "right"}]},
-    {"init": {"plugins": [{"name": "u", "path": "/u", "source": "u@market"}]}, "steps": [{"reply": "right"}]},
-    {"init": {"permissionMode": "acceptEdits"}, "steps": [{"reply": "right"}]},
-    {"init": {"tools": ["StructuredOutput", "Read"]}, "steps": [{"reply": "right"}]},
     {"steps": [{"reply": "right", "result": {"stop_reason": "refusal"}}]},
     {"steps": [{"raw": "{"}, {"reply": "right"}]},
     {"steps": [{"event": {"type": "system", "subtype": "compact_boundary"}}, {"reply": "right"}]},
     {"steps": []},
     {"steps": [{"reply": ""}]},
     {"before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "right"}]},
-    {"init": {"betas": []}, "steps": [{"reply": "right"}]},
     {"steps": [{"reply": "right"}, {"bytes": "c3283a"}]},
     {"steps": [{"event": {"type": "result", "subtype": "error_during_execution", "is_error": True}},
                {"reply": "right"}]},
