@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
-from .diagnostics import cover_note_opportunity, hidden_rows_left_observation
+from .diagnostics import cover_note_opportunity, format_utc_iso_timestamp, hidden_rows_left_observation
 
 
 logger = logging.getLogger(__name__)
@@ -107,6 +107,8 @@ def render_status(facts: StatusFacts) -> str:
     db_size = facts.db_size
     session_bound = bool(facts.session_id)
     defer_ceiling_tokens = status.get("turn_start_defer_ceiling_tokens") if session_bound else None
+    overflow_failed = bool(status.get("overflow_recovery_failed"))
+    overflow_failed_at = format_utc_iso_timestamp(status.get("overflow_recovery_failed_at"))
     source_stats = status.get("source_lineage") or {}
     runtime_identity = status.get("runtime_identity") or {}
     source_stats = {
@@ -167,6 +169,10 @@ def render_status(facts: StatusFacts) -> str:
         ] if hidden_streak >= 1 else []),
         *([f"last_compression_failure_reason: {status['last_compression_failure_reason']}"]
           if status.get("last_compression_failure_reason") else []),
+        *([
+            f"overflow_recovery_failed: {_fmt_bool(overflow_failed)}",
+            f"overflow_recovery_failed_at: {overflow_failed_at or '(unknown)'}",
+        ] if overflow_failed or overflow_failed_at is not None else []),
         f"context_length: {facts.context_length if session_bound else '(uninitialized)'}",
         f"raw_context_length: {status.get('raw_context_length', 0) if session_bound else '(uninitialized)'}",
         f"context_length_source: {context_length_source}",

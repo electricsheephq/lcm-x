@@ -52,6 +52,7 @@ from .diagnostics import (
     _has_lifecycle_fragmentation,
     _state_db_path_for_engine,
     doctor_guidance_for_checks,
+    format_utc_iso_timestamp,
     sqlite_wal_reset_check,
     survival_fit_count,
 )
@@ -7389,6 +7390,10 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         ),
         "last_compression_status": full_status.get("last_compression_status", "idle"),
         "last_compression_noop_reason": full_status.get("last_compression_noop_reason", ""),
+        "overflow_recovery_failed": bool(full_status.get("overflow_recovery_failed", False)),
+        "overflow_recovery_failed_at": format_utc_iso_timestamp(
+            full_status.get("overflow_recovery_failed_at")
+        ),
         "last_survival_fit": full_status.get("last_survival_fit"),
         "threshold_full_sweep": full_status.get("threshold_full_sweep"),
         "last_stub_first_exit": full_status.get("last_stub_first_exit"),
@@ -7923,6 +7928,18 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         "status": "warn" if hidden_warning or zero_leaf_warning else "pass",
         "detail": detail,
     })
+
+    if bool(getattr(engine, "_last_overflow_recovery_failed", False)):
+        checks.append({
+            "check": "overflow_recovery",
+            "status": "warn",
+            "detail": {
+                "overflow_recovery_failed": True,
+                "overflow_recovery_failed_at": format_utc_iso_timestamp(
+                    getattr(engine, "_last_overflow_recovery_failed_at", None)
+                ),
+            },
+        })
 
     if sqlite_wal_reset_affected():
         checks.append(sqlite_wal_reset_check(sqlite3.sqlite_version))

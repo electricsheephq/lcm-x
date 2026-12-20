@@ -335,6 +335,7 @@ def test_3081_e_zero_streak_before_and_after_normal_compaction(engine):
         "ignored_config_yaml_lcm_keys", "session_filters", "source_lineage", "ingest_protection",
         "preset_suggestion", "ingest_reconciliation", "runtime_identity", "token_counter",
         "identity_migration", "lifecycle", "lifecycle_fragmentation", "summary_route", "embeddings",
+        "overflow_recovery_failed", "overflow_recovery_failed_at",
     }
     for status in (before, after):
         assert set(status) == base_keys | {"hidden_only_streak"}

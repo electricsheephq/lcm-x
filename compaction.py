@@ -2991,7 +2991,7 @@ class CompactionMixin:
             time.perf_counter() - compress_started
         ) * 1000.0
         if recovery_assembly_cap is not None:
-            self._last_overflow_recovery_failed = (
+            self._set_overflow_recovery_failed(
                 getattr(self, "_recovery_floor_shortfall", False)
                 or count_messages_tokens(fallback) > recovery_assembly_cap + self._kept_reply_tokens(fallback)
             )
@@ -5222,9 +5222,9 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return messages
         if state.recovery_assembly_cap is None:
-            self._last_overflow_recovery_failed = False
+            self._set_overflow_recovery_failed(False)
         else:
-            self._last_overflow_recovery_failed = (
+            self._set_overflow_recovery_failed(
                 getattr(self, "_recovery_floor_shortfall", False)
                 or count_messages_tokens(compressed) > state.recovery_assembly_cap + self._kept_reply_tokens(compressed)
             )
@@ -6514,7 +6514,7 @@ class CompactionMixin:
                     self._ingest_cursor = len(result)
                     self._last_compression_status = "sanitized"
                     if recovery_assembly_cap is not None:
-                        self._last_overflow_recovery_failed = (
+                        self._set_overflow_recovery_failed(
                             self._recovery_floor_shortfall
                             or count_messages_tokens(result) > recovery_assembly_cap + self._kept_reply_tokens(result)
                         )
