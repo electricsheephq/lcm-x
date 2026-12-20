@@ -14566,13 +14566,13 @@ class LCMEngine(
                 self._remember_compacted_active_replay_snapshot(anchored_head)
                 return anchored_head
         if count_messages_tokens(result) <= cap:
+            # Choose the head before budgeting the optional tool group.
             if anchored_head and count_messages_tokens(anchored_head + result) <= cap:
-                # Prefer the retained user over the optional tool group.
                 head = anchored_head
-            else:
-                anchored_head = []
+            elif count_messages_tokens(head + result) > cap:
+                head = []
             paired = self._sanitize_active_context_messages(result + group, preserve_head_carriers=True)
-            if count_messages_tokens(anchored_head + paired) <= cap:
+            if count_messages_tokens(head + paired) <= cap:
                 result = paired
         else:
             note = {"role": "user", "content": note_text}
