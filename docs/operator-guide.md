@@ -388,11 +388,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-For v0.33.1, output with all three opt-in flags enabled is:
+For v0.33.2, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.33.1 (16 tools)
+  ✓ hermes-lcm-x v0.33.2 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -400,17 +400,17 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. v0.33.1 is a patch release on [v0.33.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.33.0),
-cut from `main` at `edbb2dc0` on `release/v0.33.1`. The `v0.33.1-rc1` tag carries it
-first. It requires Hermes 1.0.3 or newer, as v0.33.0 does.
+and tag. v0.33.2 is a patch release on [v0.33.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.33.1),
+built on `release/v0.33.1`. The `v0.33.2-rc1` tag carries it
+first. It requires Hermes 1.0.3 or newer, as v0.33.1 does.
 The gauntlet runs at the last rc tag, and the GA tree must be that rc tree plus the GA release-notes file.
 
 ### Going back to an earlier release
 
-At the v0.33.1 cut, the latest stable release was v0.33.0, tagged at
-`d18b04269cb91cc24a801ee8bc420b46e32481f9`. v0.33.1 changes no tables or columns.
-Reinstall v0.33.0 with `--force --ref d18b04269cb91cc24a801ee8bc420b46e32481f9` and keep the database.
-If `LCM_LOCAL_DAYS` is on, switch it off and let one maintenance pass run first.
+At the v0.33.2 cut, the latest stable release was v0.33.1, tagged at
+`f0451d3bda79182092a8f4b3ea578e595acaa41d`. v0.33.2 changes no tables or columns.
+Reinstall v0.33.1 with `--force --ref f0451d3bda79182092a8f4b3ea578e595acaa41d` and keep the database; nothing else is needed.
+To go back to v0.33.0 (`d18b04269cb91cc24a801ee8bc420b46e32481f9`) instead: if `LCM_LOCAL_DAYS` is on, switch it off and let one maintenance pass run first.
 If `LCM_SUMMARY_COVERAGE_LINE_LEGACY` is on, switch it off and let one compaction run or start a new chat with `/new` first.
 v0.33.0 does not recognise a summary shown with the added line.
 

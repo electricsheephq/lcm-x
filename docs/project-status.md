@@ -1,6 +1,6 @@
 # LCM-X project state
 
-This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. The [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) names the current release. The v0.33.1-rc1 identity below records the release cut.
+This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. The [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) names the current release. The v0.33.2-rc1 identity below records the release cut.
 
 ## Naming and compatibility
 
@@ -12,13 +12,15 @@ The project is **LCM-X — Lossless Context Memory eXtension**. From v0.24.0 (#4
 | Plugin manifest and install directory | `hermes-lcm-x` (legacy, v0.23.x and earlier: `hermes-lcm`) |
 | Runtime context engine | `lcm-x` (legacy alias `lcm` accepted with a deprecation warning) |
 | Bundled skill | `hermes-lcm` (unchanged) |
-| Latest stable at the v0.33.1 cut | `v0.33.0@d18b04269cb91cc24a801ee8bc420b46e32481f9` (ships `hermes-lcm-x` / `lcm-x`) |
+| Latest stable at the v0.33.2 cut | `v0.33.1@f0451d3bda79182092a8f4b3ea578e595acaa41d` (ships `hermes-lcm-x` / `lcm-x`) |
 
 The rename is a breaking change with a documented migration path; see the operator guide's migration section. Historical notes and upstream evidence retain the names and identities used when they were created.
 
 ## Released product and development source
 
 Each release since v0.27.0 has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) goes back to v0.16.
+
+v0.33.2 is a patch release on [v0.33.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.33.1). It requires Hermes 1.0.3 or newer, as v0.33.1 does. Defaults stay the same. It scopes LCM-X's SQLite audit hook to its own stores: an opening of any other file costs one name comparison, and the hook keeps no state on Python's shared `sqlite3` module ([SQLite audit hook](sqlite-audit-hook.md), #3723). No tables or columns change. Reinstall v0.33.1 with `--force --ref f0451d3bda79182092a8f4b3ea578e595acaa41d` and keep the database.
 
 v0.33.1 is a patch release on [v0.33.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.33.0). It requires Hermes 1.0.3 or newer, as v0.33.0 does. Defaults stay the same. Three new settings are off by default. `LCM_LOCAL_DAYS` uses days in `LCM_SUMMARY_TIME_ZONE` for rollups, `lcm_recent` and plain dates in `lcm_grep` and `lcm_recall`. `LCM_SUMMARY_COVERAGE_LINE_LEGACY` adds a dated `Covers:` line to older summaries that lack one. `LCM_ROLLUP_FROM_FIRST_LEVEL` builds day rollups from first-level summaries. Cloud restore asks Hermes for its home folder when checking restore targets (#3398). No tables or columns change. Reinstall v0.33.0 with `--force --ref d18b04269cb91cc24a801ee8bc420b46e32481f9` and keep the database. If `LCM_LOCAL_DAYS` is on, switch it off and let one maintenance pass run first. If `LCM_SUMMARY_COVERAGE_LINE_LEGACY` is on, switch it off and let one compaction run or start a new chat with `/new` first. v0.33.0 does not recognise a summary shown with the added line.
 
