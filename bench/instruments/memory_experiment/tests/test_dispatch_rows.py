@@ -74,7 +74,7 @@ def test_provider_shapes(built, tmp_path, places, monkeypatch, mode, kind):
 def test_provider_order(fault):
     child = SimpleNamespace(events=[{"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429}],
                             timed_out=True, cancelled=False, crashed=None, failed=None, artifact_error=False,
-                            bad_lines=int(fault == "bad_lines"), bad_bytes=int(fault == "bad_bytes"))
+                            undelivered=False, bad_lines=int(fault == "bad_lines"), bad_bytes=int(fault == "bad_bytes"))
     state = {"proof": "failed proof" if fault == "proof" else None, "gate": []}
     got = claude_route.ClaudeReader.outcome(None, state, child, child.events[0], False, 0)
     assert got[0] == ("provider stop" if fault == "none" else "timeout")
@@ -682,8 +682,8 @@ def test_every_decision_reads_events_of_every_kind_in_every_role():
     result = {"type": "result", "subtype": "error_during_execution", "is_error": True}
     for event in _events_of_every_kind():
         for events in ([event], [output, event], [event, output], [output, event, result], [event, result]):
-            child = SimpleNamespace(events=events, crashed=None, failed=None, artifact_error=None, bad_bytes=0,
-                                    bad_lines=0)
+            child = SimpleNamespace(events=events, crashed=None, failed=None, artifact_error=None,
+                                    undelivered=False, bad_bytes=0, bad_lines=0)
             claude_route.classify(child), claude_route.stream_fault(child), claude_route.end_fault(child)
             claude_route.retries(child), claude_route.provider_failure(child)
             claude_route.mapped_usage(event if isinstance(event, dict) else None, None)
@@ -851,7 +851,7 @@ def test_a_failure_of_the_gate_is_not_a_provider_stop():
     included: provider evidence beside a gate's failure is the gate's failure."""
     retry = {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"}
     child = SimpleNamespace(events=[retry], events_at_stop=None, crashed=None, failed=None, artifact_error=None,
-                            bad_bytes=0, bad_lines=0, timed_out=False, cancelled=False)
+                            undelivered=False, bad_bytes=0, bad_lines=0, timed_out=False, cancelled=False)
     state = {"proof": None, "gate": [{"stop": "gate error", "cause": "RuntimeError"}], "outside": False,
              "bad_id": False, "twice": False, "stop": "gate error"}
     route = claude_route.ClaudeReader.__new__(claude_route.ClaudeReader)
@@ -1188,7 +1188,7 @@ def test_a_status_that_is_not_a_finite_number_is_unsound_before_any_stop(status)
     events = [{"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"},
               {"type": "result", "subtype": "success", "is_error": True, "api_error_status": status}]
     child = SimpleNamespace(events=events, timed_out=False, cancelled=False, crashed=None, failed=None,
-                            artifact_error=False, bad_lines=0, bad_bytes=0)
+                            artifact_error=False, undelivered=False, bad_lines=0, bad_bytes=0)
     got = claude_route.ClaudeReader.outcome(None, {"proof": None, "gate": []}, child, events[-1], False, 0)
     if status == 429:
         assert got[0] == "provider stop"
@@ -1206,7 +1206,7 @@ def test_a_tool_results_flag_of_a_wrong_kind_is_unsound_before_any_stop(flag):
               {"type": "system", "subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"},
               {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429}]
     child = SimpleNamespace(events=events, timed_out=False, cancelled=False, crashed=None, failed=None,
-                            artifact_error=False, bad_lines=0, bad_bytes=0)
+                            artifact_error=False, undelivered=False, bad_lines=0, bad_bytes=0)
     got = claude_route.ClaudeReader.outcome(None, {"proof": None, "gate": []}, child, events[-1], False, 0)
     assert got[0] == ("provider stop" if type(flag) is bool or flag == "absent" else "route error"), got
 
@@ -2571,7 +2571,7 @@ def test_a_message_of_another_model_stops_the_run(built, tmp_path, places, model
         assert session_of(tmp_path, places, built, [rule])[0][:2] == ("reply", "row 1")
     assert claude_route.stream_fault(SimpleNamespace(
         events=[{"type": "assistant", "message": {"model": model}}], crashed=None, failed=None, artifact_error=None,
-        bad_bytes=0, bad_lines=0)) == ("a message came from another model" if stops else None)
+        undelivered=False, bad_bytes=0, bad_lines=0)) == ("a message came from another model" if stops else None)
     for error in ({"error": "model_not_found"}, {"api_error_status": 404}):  # the marker on an error message: allowed
         assert not claude_route.other_model({"type": "assistant", "message": {"model": "<synthetic>"}, **error})
 
@@ -2753,6 +2753,79 @@ def test_no_prompt_is_written_after_a_rejected_proof(tmp_path):
                                                                                       servers=[]))
     child.wait(time.monotonic() + 30)
     assert state["proof"] and [e.get("got") for e in child.events if e.get("type") == "receipt"] in ([], [""])
+
+
+def test_the_marker_on_a_message_with_an_empty_error_word_stops_the_run(built, tmp_path, places):
+    """Review of the route order, 2x, the reviewer's shape: the command line's marker on a message whose error word is
+    empty and that has no status is no error message: reader and judge stop the run with the word "model"."""
+    marker = {"event": {"type": "assistant", "error": "", "message": {
+        "id": "made", "model": "<synthetic>", "content": [{"type": "text", "text": "generated"}]}}}
+    with pytest.raises(reader.RouteStop, match="model"):
+        session_of(tmp_path, places, built, [{"steps": [marker, {"reply": "row 1"}]}])
+    (tmp_path / "judge").mkdir()
+    judge = judge_on(tmp_path / "judge", places, [{"steps": [marker, {"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="model"):
+        judge.mark(judged_item())
+    assert claude_route.other_model(marker["event"]) and not claude_route.other_model({**marker["event"], "error": "x"})
+
+
+@pytest.mark.parametrize("init, word", [({"cwd": "/generated\x00folder"}, "working folder"),
+                                        ({"original_cwd": "/generated\x00folder"}, "working folder"),
+                                        ({"memory_paths": {"auto": "/generated\x00memory"}}, "memory folder")])
+def test_a_reported_folder_that_cannot_be_resolved_is_a_failed_proof(built, tmp_path, places, init, word):
+    """Bot thread on ``proof``: a first message whose working folder or memory folder holds U+0000 (no path can be
+    resolved or looked at) fails its proof, and the run stops with exit code 78 and that check's word."""
+    with pytest.raises(reader.RouteStop) as stop:
+        session_of(tmp_path, places, built, [{"init": init, "steps": [{"reply": "row 1"}]}])
+    assert (stop.value.word, stop.value.code) == (word, 78)
+
+
+def test_an_interrupt_before_the_judges_route_stop_keeps_its_word(tmp_path, places, monkeypatch):
+    """Bot thread on ``ClaudeJudge.mark``: an interrupt counted while the judge's session is cleaned up after a
+    rejected proof (before the judge looks at the count) ends as an interrupt that keeps the word "route stop"."""
+    import signal
+
+    judge = judge_on(tmp_path, places, [{"init": {"served_by_anthropic": False}, "steps": [{"reply": "right"}]}])
+    usage = claude_route.mapped_usage
+
+    def interrupted(*args):
+        signal.raise_signal(signal.SIGINT)  # after the session's end, before the judge's own look at the count
+        return usage(*args)
+
+    monkeypatch.setattr(claude_route, "mapped_usage", interrupted)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        judge.mark(judged_item())
+    assert raised.value.outcome == "route stop" and isinstance(raised.value.__cause__, reader.RouteStop)
+
+
+@pytest.mark.parametrize("read_bytes", [4096, None])
+def test_a_prompt_that_was_not_delivered_whole_gives_no_reply(built, tmp_path, places, read_bytes):
+    """Review of the prompt's writing, the reviewer's shape: a child that closes its input after 4,096 bytes of a
+    long prompt and then answers well-formed fails its session ("prompt not delivered"), for the reader and the
+    judge; a child that reads all of it and then closes gives its reply as before."""
+    plan = {"read_bytes": read_bytes} if read_bytes else {}
+    program = fake(tmp_path, [{"steps": [{"reply": "row 1"}]}], [{"steps": [{"reply": "right"}]}], **plan)
+    route = claude_route.ClaudeReader(login(program, places))
+    moment = prompt.Moment.from_folder(built.folder)
+    tools = reader.Gate("A", moment).definitions
+    for name in ("private", "home"):
+        fixtures.private_folder(tmp_path / name, exist_ok=True)
+    spec = {"root": str(fixtures.REPO), "home": str(tmp_path / "home"), "counter": chain.counter(),
+            "private": str(tmp_path / "private"), "folder": str(built.folder), "arm": "A", "cap": reader.CAP,
+            "budget": prompt.ANSWERS, "definitions": tools, "export": None, "export_sha256": None}
+    shown = fixtures.shown_for(moment, "A", tools)
+    shown.sections["tail"] = "user: a generated line of the conversation\n" * 40_000  # far over a pipe's buffer
+    outcome, reply, _, _, log = reader.ask_session(route, shown, spec, seconds=60.0, grace=2.0)
+    judge = claude_route.ClaudeJudge(route.account)
+    judge.private = tmp_path / "private"
+    item = {**judged_item(), "reply": "a generated reply line\n" * 40_000}
+    if read_bytes:
+        assert (outcome, reply) == ("route error", None) and "prompt not delivered" in json.dumps(log)
+        with pytest.raises(Exception, match="prompt not delivered"):
+            judge.mark(item)
+    else:
+        assert (outcome, reply) == ("reply", "row 1")
+        assert judge.mark(item) == "right"
 
 
 def test_an_interrupt_during_a_route_stop_keeps_its_word():

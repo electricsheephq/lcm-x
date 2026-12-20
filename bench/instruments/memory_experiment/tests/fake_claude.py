@@ -285,7 +285,14 @@ def main():
         return 0
     if PLAN.get("no_read"):  # a child that does not read its input for a while
         time.sleep(PLAN["no_read"])
-    text = sys.stdin.read()
+    if PLAN.get("read_bytes"):  # a child that closes its input after so many bytes of it, then answers as usual
+        got = b""
+        while len(got) < PLAN["read_bytes"] and (piece := os.read(0, PLAN["read_bytes"] - len(got))):
+            got += piece
+        os.close(0)
+        text = got.decode("utf-8", "replace")
+    else:
+        text = sys.stdin.read()
     if "-p" in args and not text:
         print("Error: Input must be provided", file=sys.stderr)
         return 1

@@ -409,7 +409,7 @@ class Child:
         self.stop_lock = threading.Lock()
         self.stop_started = self.events_at_stop = None  # what came after the harness's stop is not the session's
         self.raw, self.stopper = [], None
-        self.artifact_error = False
+        self.artifact_error = self.undelivered = False  # undelivered: the prompt was not written whole (no stop)
         self.bad_lines = self.bad_bytes = 0
         self.failed = None  # the route's own handler failed on an event (its type name)
         self.timed_out = self.cancelled = False  # step 1: decided at the limit, whatever arrives after it
@@ -430,7 +430,10 @@ class Child:
                         with contextlib.suppress(BlockingIOError):
                             data = data[os.write(pipe, data[:65536]):]
                     select.select([], [pipe], [], POLL)
-            except (BrokenPipeError, OSError, ValueError, AttributeError):  # a closed pipe, or none (a stand-in)
+            except (BrokenPipeError, OSError, ValueError):  # the child closed its input, or a write failed
+                with self.stop_lock:  # a stop decided before stays the session's cause
+                    self.undelivered = not self.stopping.is_set()
+            except AttributeError:  # no pipe (a stand-in)
                 pass
             finally:
                 with contextlib.suppress(OSError, ValueError):
@@ -590,6 +593,10 @@ class Child:
             self.kill()
             if not self.group_gone(time.monotonic() + KILL_GRACE):
                 raise Stuck("the process group is not proven gone")
+        if len(self.threads) > 2 and self.threads[2].ident is not None:  # with the group gone, its next write ends it
+            self.threads[2].join(1.0)
+            with self.stop_lock:
+                self.undelivered = self.undelivered or (self.threads[2].is_alive() and not self.stopping.is_set())
         return ended
 
 
@@ -640,7 +647,7 @@ def _empty_memory(value):
     try:
         return isinstance(value, dict) and set(value) <= {"auto"} and all(
             isinstance(path, str) and not count_files(Path(path)) for path in value.values())
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a path that cannot be looked at (a NUL in it)
         return False
 
 
@@ -690,6 +697,13 @@ def _field(name):
     return name if re.fullmatch(r"[A-Za-z0-9_]{1,64}", str(name)) else "a field with an unusual name"
 
 
+def _same_folder(reported, cwd):  # a reported folder that cannot be resolved (a NUL in it) is not the session's
+    try:
+        return isinstance(reported, str) and os.path.realpath(reported) == os.path.realpath(cwd)
+    except ValueError:
+        return False
+
+
 def proof(init, *, tools, servers, cwd=None):
     """R3, R10.4: the first message holds only fields the route knows, each as it must be: exactly ``tools`` and
     ``servers`` (name, status), and nothing a session could use besides (no skill, command, extra folder or output
@@ -713,8 +727,7 @@ def proof(init, *, tools, servers, cwd=None):
     if listed != servers:
         bad.append("mcp_servers")
     for key in ("cwd", "original_cwd"):  # R11.4: the session's own folder, where the first message names one
-        if cwd is not None and key in init and not (
-                isinstance(init[key], str) and os.path.realpath(init[key]) == os.path.realpath(cwd)):
+        if cwd is not None and key in init and not _same_folder(init[key], cwd):
             bad.append(key)
     word = next((CHECKS[key] for key in CHECKS if key in bad), "settings")
     return Refusal(f"the first message holds what it may not ({', '.join(sorted(bad))})", word) if bad else None
@@ -724,8 +737,7 @@ def other_model(event):
     """An assistant message that names a model other than the pinned one, or the command line's own marker on a
     message that carries no error (the marker is allowed only on an error message the command line wrote itself)."""
     model = _raw(event, ("message", "model")) if _raw(event, "type") == "assistant" else None  # any type
-    error = _raw(event, "error") is not None or _raw(event, "api_error_status") is not None
-    return model is not None and model != MODEL and not (model == SYNTHETIC and error)
+    return model is not None and model != MODEL and not (model == SYNTHETIC and _assistant_error(event))
 
 
 def route_stop(state, child, usage, account):
@@ -923,6 +935,8 @@ def stream_fault(child):
         return f"the route failed on an event of the stream ({child.failed})"
     if child.artifact_error:
         return "the private stream could not be written"
+    if child.undelivered:  # what the model then gave answers a part of the prompt
+        return "prompt not delivered"
     if child.bad_bytes:
         return f"{child.bad_bytes} lines of the stream are not UTF-8"
     if child.bad_lines:
@@ -1066,7 +1080,7 @@ class _Claude:
         owned, inspected, named, since = [("working folder", cwd), ("temp folder", tmp)], False, {}, None
 
         def placed(what, place):  # a place to look at: the files it holds now and the launch's second
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, ValueError):
                 return what, place, {"files": count_files(place), "since": since}
             return what, place, {"since": since}
 
@@ -1126,7 +1140,7 @@ class _Claude:
             auto = memory_folder(init, folder)
             try:
                 kept = count_files(folder) + (count_files(Path(auto)) if auto else 0)  # that memory folder only
-            except OSError:
+            except (OSError, ValueError):
                 kept = UNINSPECTED
             counted = True
             if raw_path is not None:  # private, as the command line gave it (nothing is replaced, R10)
@@ -1479,10 +1493,10 @@ class ClaudeJudge(_Claude, Judge):
         usage = mapped_usage(result, state["first"])
         usage["retries"] = retries(child)
         self.last, INTERRUPTS.ran = {"usage": usage, "seconds": round(time.monotonic() - started, 3)}, {"usage": usage}
+        route_stop(state, child, usage, self.account)  # first: an interrupt counted meanwhile keeps the stop's cause
         if INTERRUPTS.pending():  # its own wait saw it: the group is proven gone; the judging ran, counted apart
             INTERRUPTS.end(usage=usage)
         given = field(result, ("structured_output", "mark"), "result")
-        route_stop(state, child, usage, self.account)
         stopped = provider_failure(child)
         if stopped and not (state["proof"] or stream_fault(child) or kept):
             stopped.usage, self.account.unknown_in_a_row = usage, 0

@@ -333,14 +333,17 @@ the permission mode, built-in plugins and agents only, an empty memory folder, `
 given), and the working folder made for the session.
 A first message that comes and fails any of these checks is not one
 session's failure but the route's: the run stops (below, exit code 78). So does an assistant message whose `model` is
-neither the pinned model nor, on a message that carries an error, `<synthetic>` (the marker the command line puts on
+neither the pinned model nor, on a message that carries an error (a word that is not empty, or a status),
+`<synthetic>` (the marker the command line puts on
 an error message it writes itself); such a stream is unsound. The proof is checked before anything else is done with
 a first message, and once a session's stop is decided no more of its prompt is written to it. Listed calls and
 answers must match the gate's log, with the gate-stop
 exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
 be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
-stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a compaction
+prompt that could not be written whole to the command line (it closed its input, or a write failed:
+"prompt not delivered"; a stop decided before keeps its own cause), a stream line that cannot be read or is not
+UTF-8, a crash of the thread that reads the stream, a compaction
 or a compacting status, a hook, a declared field of the stream of the wrong type (a number that is not
 finite included), a tool result's error flag that is not a boolean, any stop reason but the
 ordinary end of a turn (`end_turn`; for the judge its structured-output call), an error result, an empty result, no result or more than
@@ -423,7 +426,8 @@ it used or how it searched.
    kept and the gate did not fail: "provider stop", before the time limit and end checks;
 1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
    after the deadline is a timeout too;
-2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of the thread that reads it, a
+2. the stream is not sound (a prompt not written whole, a line that cannot be read or is not UTF-8, a crash of the
+   thread that reads it, a
    compaction, a hook, more than one result, a declared field of the stream of the wrong type (a number that is
    not finite included), a tool result's error flag that is not a boolean, an event before
    the first message, no first message or a second one, files the command line kept, a failure of the gate): a
