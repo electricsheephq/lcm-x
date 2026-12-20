@@ -40,7 +40,7 @@ RECORD = {
 RECORD_NAME = "record.json"
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "bd30d7dbe5f733aef576263955a7c9f35c695dcf1667bdbb2a1506a431928cde"
+RULE_HASH = "ee78da78995750b1a524a6bf3e7c06e0914c283fb82f81ac194c9c86c91b301e"
 
 
 def _scripted_reader(path, args=None):
@@ -251,9 +251,7 @@ def verify(out, words_path=None):
     return "\n".join(lines) + "\n", failed
 
 
-def main(argv=None):
-    from bench.instruments.exact_rerun_rehearsal.run import isolated_home
-
+def main(argv=None, *, command=False):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("asof")
@@ -287,6 +285,24 @@ def main(argv=None):
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
+    if args.command != "chain":
+        return _run(args)
+    from .reader import INTERRUPTS
+
+    with INTERRUPTS.installed(keep=command):  # the run's one handler; as the command, never put back
+        return _run(args)
+
+
+def _interrupted():
+    print("memory experiment interrupted; run the same command to continue the run", file=sys.stderr)
+    return 130
+
+
+def _run(args):
+    from bench.instruments.exact_rerun_rehearsal.run import isolated_home
+
+    from .reader import INTERRUPTS, ProviderStop, Stuck
+
     guard = None
     try:
         isolated_home()
@@ -302,10 +318,11 @@ def main(argv=None):
             elif args.command == "chain":
                 from . import chain
 
-                from .reader import SESSION_SECONDS, STEP_SECONDS
+                from .reader import SESSION_SECONDS, STEP_SECONDS, check_seconds, check_spacing, check_tokens
 
                 seconds = args.step_seconds if args.step_seconds is not None else \
                     SESSION_SECONDS if args.reader == "claude-p" else STEP_SECONDS
+                check_seconds(seconds), check_spacing(args.spacing), check_tokens(args.window, args.reserve)  # first
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
                                      JUDGES[args.judge](args), window=args.window, answers=args.answers,
                                      reserve=args.reserve, cap=args.cap, step_seconds=seconds)
@@ -323,9 +340,25 @@ def main(argv=None):
             guard.check()
         print(report, end="")
         return int(failed)
+    except ProviderStop as error:
+        line = str(error)  # made first: an interrupt counted on the stop's way out ends the run as the interrupt
+        if INTERRUPTS.pending():
+            return _interrupted()
+        print(line, file=sys.stderr)
+        return 75
+    except KeyboardInterrupt:  # after the child's group was proven gone
+        return _interrupted()
+    except Stuck:
+        print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
+              "then run the same command to continue the run", file=sys.stderr)
+        return 3
     except RehearsalError as error:
+        if INTERRUPTS.pending():  # an interrupt counted in set-up ends the run as the interrupt
+            return _interrupted()
         print(f"memory experiment failed: {error}", file=sys.stderr)
     except Exception as error:  # Fail without printing store-derived exception text.
+        if INTERRUPTS.pending():
+            return _interrupted()
         blocked = guard is not None and guard.attempted.is_set()
         print("memory experiment failed: " + ("socket attempt blocked" if blocked else
               f"during {args.command} ({type(error).__name__})"), file=sys.stderr)
@@ -333,4 +366,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(command=True))

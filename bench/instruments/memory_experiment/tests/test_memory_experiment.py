@@ -1204,3 +1204,91 @@ def test_unknown_rows_stop_before_an_invalid_turn(main, tmp_path, batch):
         else:
             asof.build(db, main.b_payloads, 999999, tmp_path / "out")
     assert not (tmp_path / "out").exists()
+
+
+PROBE = '''import json, os
+
+FIXTURES = ("hermetic_session", "hermetic_module", "hermetic")
+
+
+def pytest_collection_modifyitems(session, config, items):
+    found = {}
+    for item in items:
+        def ours(name):
+            defs = item._fixtureinfo.name2fixturedefs.get(name) or ()
+            closest = os.path.realpath(defs[-1].func.__code__.co_filename) if defs else None
+            return name in item.fixturenames and closest == os.environ["HERMETIC_CONFTEST"]
+
+        entry = found.setdefault(os.path.realpath(str(item.path)), {"tests": 0, "covered": 0})
+        entry["tests"] += 1
+        entry["covered"] += all(ours(name) for name in FIXTURES)
+    with open(os.environ["HERMETIC_PROBE_OUT"], "w") as stream:
+        json.dump(found, stream)
+'''
+
+
+@pytest.fixture(scope="module")
+def seen_at_module_scope():
+    """What code at module scope sees (as ``built``, ``stores`` or ``ran`` do), before any test's own fixture."""
+    from bench.instruments.memory_experiment import claude_route
+
+    refused = []
+    for name in ("password_home", "system_temp"):
+        try:
+            getattr(claude_route, name)()
+        except AssertionError:
+            refused.append(name)
+    return SimpleNamespace(home=os.environ.get("HOME"), hermes_home=os.environ.get("HERMES_HOME"), refused=refused,
+                           git={name: os.environ.get(name) for name in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL")})
+
+
+def test_every_test_of_the_folder_runs_off_the_real_home(tmp_path, tmp_path_factory, seen_at_module_scope):
+    """Owner ruling: no test of this folder, and no fixture of any scope, runs with the shell's own home. Code at
+    module scope saw the session's private folder, refusing real-folder functions and Git kept off any system or
+    global config; this test's HOME is its own; and every test file of the folder (nested folders and both naming
+    forms included) is collected, and each of its tests takes the folder's three fixtures (the conftest's, not
+    stand-ins of the same names). The live test opts out of the per-test HOME only, by its file and name."""
+    from bench.instruments.memory_experiment.tests import conftest
+
+    base = os.environ["MEMORY_EXPERIMENT_TEST_HOME"]  # the session's folder, set at the conftest's import
+    seen = seen_at_module_scope
+    assert seen.home == base and not Path(seen.home).is_relative_to(tmp_path), seen.home
+    assert seen.hermes_home == seen.home and seen.refused == ["password_home", "system_temp"]
+    assert seen.git == {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    assert Path(os.environ["HOME"]).is_relative_to(tmp_path) and os.environ["HERMES_HOME"] == os.environ["HOME"]
+    (tmp_path / "hermetic_probe.py").write_text(PROBE, encoding="utf-8")
+    folder = Path(__file__).resolve().parent
+    files = sorted({os.path.realpath(path) for pattern in ("test_*.py", "*_test.py") for path in folder.rglob(pattern)})
+    out = tmp_path / "probe.json"
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "HERMES_HOME": os.environ["HOME"],
+           "PYTHONPATH": os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")]),
+           "PYTHONDONTWRITEBYTECODE": "1", "HERMETIC_PROBE_OUT": str(out),
+           "HERMETIC_CONFTEST": os.path.realpath(folder / "conftest.py")}
+    done = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "hermetic_probe", "-p",
+                           "no:cacheprovider", "-p", "no:xdist", *files],
+                          cwd=folder.parents[3], env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.returncode
+    found = json.loads(out.read_text())
+    assert sorted(found) == files  # every test file found is collected and checked: a new one included
+    for name, entry in found.items():  # the opt-out is by file and name inside the fixture: every test takes it
+        assert entry["tests"] and entry["covered"] == entry["tests"], (name, entry)
+    assert conftest.OPTED_OUT == ((folder / "test_route.py", "test_live_one_case_through_the_whole_chain"),)
+
+
+def test_live_one_case_through_the_whole_chain(tmp_path):
+    """The live test's name in another file: not exempt (the opt-out is its file and its name together); this test
+    runs with its own temporary HOME and the refusals, as every other test does."""
+    from bench.instruments.memory_experiment import claude_route
+
+    assert os.environ.get("HOME") == os.environ.get("HERMES_HOME") == str(tmp_path / "hermetic-home")
+    for name in ("password_home", "system_temp"):
+        with pytest.raises(AssertionError, match="a test reached for a real folder"):
+            getattr(claude_route, name)()
+
+
+def test_the_live_tests_exemption_is_this_folders_own_file_only():
+    from bench.instruments.memory_experiment.tests import conftest
+
+    here, name = Path(__file__).resolve().parent, "test_live_one_case_through_the_whole_chain"
+    assert conftest.opted_out(SimpleNamespace(path=here / "test_route.py", originalname=name))
+    assert not conftest.opted_out(SimpleNamespace(path=here / "nested" / "test_route.py", originalname=name))
