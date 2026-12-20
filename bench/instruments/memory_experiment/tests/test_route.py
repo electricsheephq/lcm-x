@@ -990,10 +990,13 @@ def test_the_whole_chain_through_the_fake_command_line(built, tmp_path, places, 
 
 
 @pytest.mark.skipif(os.environ.get("LCMX_MEMORY_LIVE") != "1", reason="live model run: set LCMX_MEMORY_LIVE=1")
-def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch):
+def test_live_one_case_through_the_whole_chain(built, tmp_path, monkeypatch, hermetic_session):
     """With the model, within 3 sessions: the fixture's one case through the reader on arm A only, the control on
     arm A and one judge call; every other session is refused here before it starts (recorded as a route error,
-    counted as started by the chain, never run). Generated text only."""
+    counted as started by the chain, never run). Generated text only. The one test that takes the real home and
+    temp folder back (the real command line's login), from what the session fixture saved."""
+    monkeypatch.setattr(claude_route, "password_home", hermetic_session.password_home)
+    monkeypatch.setattr(claude_route, "system_temp", hermetic_session.system_temp)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
