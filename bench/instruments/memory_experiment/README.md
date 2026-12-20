@@ -47,7 +47,9 @@ folder of saved results (names, bytes, file times), and a hash of the moment's o
 folder that does not match them, an entry whose counts do not match their hash, and counts that differ from what
 the rebuilt store shows by itself; a copy of the output must keep the file times.
 Everything else in the output folder is private (mode 600/700). The output folder may not lie inside a live
-profile or inside this repository.
+profile or inside this repository. To tell, the commands test whether a file named `config.yaml` exists in each
+folder above the store's copy, the saved results and the output folder (the account's home among them when the
+scratch folder lies under it): an existence test only, nothing is opened (`exact_rerun_rehearsal/safety.py:55`).
 
 ## What a store cannot show (today's state, limited to what existed before T)
 
@@ -122,8 +124,11 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 `PAYLOADS` the copied `lcm-large-outputs` folder, `CASES` the private case file and a fresh `$SCRATCH/out`:
 
 ```bash
-sqlite3 -init /dev/null -readonly "file:$STORE?mode=ro&immutable=1" "PRAGMA temp_store=MEMORY; PRAGMA integrity_check; \
-  SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null || echo "the SQLite check failed"
+sqlite3 -init /dev/null -readonly "file:$STORE?mode=ro&immutable=1" "PRAGMA temp_store=MEMORY; SELECT CASE \
+  WHEN (SELECT group_concat(integrity_check) FROM pragma_integrity_check) = 'ok' AND v GLOB '[0-9]*' AND NOT v \
+  GLOB '*[^0-9]*' AND length(v) < 10 THEN 'integrity ok; schema version ' || v ELSE 'the SQLite check failed' END \
+  FROM (SELECT (SELECT value FROM metadata WHERE key = 'schema_version') AS v);" 2>/dev/null \
+  || echo "the SQLite check failed"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
   --store "$STORE" --cases "$CASES"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
@@ -145,9 +150,11 @@ The `--cases` option for `survey` is optional. To also scan for marker words, ad
 to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
 The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
-error text (an error can name the path): a failure is the one line "the SQLite check failed". It opens the copy as
-stage 1 does, read-only and immutable, so a copy whose header still says write-ahead mode is checked without a
-`-wal` or `-shm` file; a path holding `?`, `#` or `%` is written with them escaped (`%3f`, `%23`, `%25`).
+error text (an error can name the path). It prints one of two lines: "integrity ok; schema version N", where N is
+the store's schema version checked to be a number of up to nine digits, or "the SQLite check failed" for anything
+else (an integrity problem, a version that is not such a number, an error); no other value of the store. It opens
+the copy as stage 1 does, read-only and immutable, so a copy whose header still says write-ahead mode is checked
+without a `-wal` or `-shm` file; a path holding `?`, `#` or `%` is written with them escaped (`%3f`, `%23`, `%25`).
 Immutable, it does not see a `-wal` beside the copy: `asof` refuses a copy with one. A command whose arguments are
 not valid prints one fixed line and exits with code 2; it never repeats a value it was given. No text of a store
 goes to a temp folder: every command, and the gate's tool server, before it loads the product or opens a store,
@@ -319,10 +326,14 @@ text (of a name not in the list, only that it was refused). A call outside the a
 or without, decided from the model's own call) is counted for each arm (`outside_list`, R11.1); when that check
 decides the session's outcome, it fails with the cause "a call outside the list" and is out of the pair. The
 scripted loop keeps its counted refusal. The route checks each session: its first message is required, must be the
-first event of the stream, and may hold only the fields the route knows (an unknown field refuses the session): the gate's tools and
-server and nothing else (no skill, command, extra folder or output style, no key source, the model, the permission
-mode, built-in plugins and agents only, an empty memory folder, `served_by_anthropic` true where it is given), and
-the working folder made for the session; listed calls and answers must match the gate's log, with the gate-stop
+first event of the stream, and may hold only the fields the route knows (an unknown field fails the proof): the
+gate's tools and server and nothing else (no skill, command, extra folder or output style, no key source, the model,
+the permission mode, built-in plugins and agents only, an empty memory folder, `served_by_anthropic` true where it is
+given), and the working folder made for the session.
+A first message that comes and fails any of these checks is not one
+session's failure but the route's: the run stops (below, exit code 78). So does an assistant message whose `model`
+is neither the pinned model nor `<synthetic>`, the marker the command line puts on a message it makes itself (an
+error's); such a stream is unsound. Listed calls and answers must match the gate's log, with the gate-stop
 exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
 be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
@@ -364,7 +375,8 @@ does not finish, or a refusal because the session folder could not be inspected 
 (an interrupted session whose cleanup finished is clean: nothing of it is left). A memory folder the first message
 names outside the session folder is added under `look` (never `delete`) as soon as that message arrives, whether or
 not it exists yet (one inside the session folder, where the command line keeps it by default, is covered by the
-session folder's entry); one that holds files the command line kept fails the session. When its line cannot be
+session folder's entry); one that holds files at the first message stops the run (below), and files the command
+line kept there fail the session. When its line cannot be
 written, the session is stopped as a failure, its entry stays pending, and its end lists the folder where it exists.
 An append that finds a line cut short (a full disk) ends it first; a line that cannot be read counts as one session
 pending. A file left in the working or temp folder does not fail the session: it stays listed and counted. The
@@ -384,7 +396,8 @@ stops by session kind (`provider_stops`, including the stop after three unknown 
 again on a continued run (`judgings_repeated`, counted after an attempt returns, raises a judge error or stops
 at its provider, or is interrupted after launch; an interrupt in its pause counts no repeat); the last
 provider stop keeps only a finite numeric status and an error word from a fixed list when present, never
-its text. Sessions of a case cut off by a stop, the
+its text; route stops are counted apart by session kind (`route_stops`) with the last one's word
+(`last_route_stop`). Sessions of a case cut off by a stop, the
 provider-stop session itself, and the session an interrupt ended (reader, control or judge, including one set
 up whose pause the interrupt ended, with no tokens) are kept privately and counted apart as `abandoned`:
 sessions, tokens and retries by kind, and the discarded outcomes.
@@ -401,6 +414,8 @@ marked). The system text of every arm also asks the model to answer the question
 it used or how it searched.
 
 **The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
+- before all of these: a first message that came and failed its proof, or a message of another model, stops the
+   run (exit code 78);
 0. a provider's failure, only when the first message's proof holds, the stream is sound, no session files were
    kept and the gate did not fail: "provider stop", before the time limit and end checks;
 1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
@@ -408,7 +423,7 @@ it used or how it searched.
 2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of the thread that reads it, a
    compaction, a hook, more than one result, a declared field of the stream of the wrong type (a number that is
    not finite included), a tool result's error flag that is not a boolean, an event before
-   the first message, a failed first-message proof, files the command line kept, a failure of the gate): a
+   the first message, no first message or a second one, files the command line kept, a failure of the gate): a
    failure with its cause;
 3. a call outside the list, or a call id that is missing, not a plain id (letters, digits, underscore, up to 64) or
    twice in the stream: a failure;
@@ -494,6 +509,13 @@ arms anew even if one had failed. The discarded outcomes and sessions stay priva
 during judging it keeps the reader's reply. No public record is written at the stop; its counts stay in the
 private audit until the next public record is written. Retries followed by an ordinary successful result
 with no session cause are counted and do not change its outcome.
+A first message that comes and fails its proof, or an assistant message of another model, stops the command with
+exit code 78 and one fixed line naming the check that failed by one word of a fixed list (`provider`, `model`, `key
+source`, `permission`, `tools`, `servers`, `working folder`, `memory folder`, `settings`, `fields`), never a
+value: the session ran on a route that is not the approved one. Nothing more is launched in that invocation (no
+other arm, control or judging); as at a provider stop, no public record is written, the case in work is done again
+whole by the same command once the route is right, and the session is kept with the abandoned ones under the
+outcome "route stop". A stream that ends without any first message stays that session's failure.
 If an interrupt is counted while a provider stop leaves the run, the command ends with exit code 130 instead
 of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77.
 
@@ -537,6 +559,10 @@ wait polls the count. The login and version checks also poll it, run in their ow
 prove those groups gone after an interrupt or timeout; otherwise the command stops as stuck with exit code 3.
 Their output is taken only once it has ended and the check's leader has exited; one that closes its output
 and keeps running times out.
+An interrupt before the run's handler is installed (while the arguments are read or any command is set up,
+`read` included, and while the command's own module loads) ends the command with the same fixed line and exit
+code 130, never a trace. Only one in Python's own start, or in the module's first few lines before that handler, is
+still Python's: the process ends without a line, or with Python's trace (which names the checkout's path).
 An interrupt handled during a session cancels the session, stops the child and proves that its whole process
 group is gone (its id answers "no such process"). The command then ends with exit code 130
 and one line; repeated interrupts do not shorten cleanup. If that proof fails or the worker could not end
@@ -565,7 +591,13 @@ folders, verify that its process groups have stopped (see the section above).
    `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
    line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
    exists is gone already. A folder under `look` existed before the session (or the tool could not tell, or the
-   first message named it as a memory folder outside the session folder): look at what the command line saved there, do not delete it. Each entry is written before its session starts, so a kill, a stuck end or a
+   first message named it as a memory folder outside the session folder): do not delete it. Its line gives, once
+   known, `files`, the files it held when listed, and `since`, the launch's second (seconds since 1970). The run
+   made nothing there before that second, so remove only files born in or after it, and leave everything older.
+   List them on macOS with `find "$PLACE" -type f -newerBt "$(date -r $((SINCE - 1)) '+%Y-%m-%d %H:%M:%S')"`
+   (birth time; with GNU tools, `-newerct` and `date -d @$((SINCE - 1))`, which also lists an older file changed
+   since). Remove what it lists only if the files there now, less `files`, are as many as it lists; otherwise look
+   at each one first. Each entry is written before its session starts, so a kill, a stuck end or a
    cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut short) tells you to
    look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
 2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the

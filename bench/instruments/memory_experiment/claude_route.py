@@ -27,13 +27,14 @@ import threading
 import time
 from hashlib import sha256
 from pathlib import Path
+from time import CLOCK_REALTIME, clock_gettime
 from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
 from .reader import (INTERRUPTS, LEFT, LIMIT, OMITTED, POLL, MemoryPressure, SessionResult, SessionRoute, Stuck,
-                     ProviderStop, check_spacing)
+                     ProviderStop, RouteStop, check_spacing)
 from .prompt import whole
 
 MODEL = "claude-opus-5-5"
@@ -45,6 +46,7 @@ LOCALE = "en_US.UTF-8"
 STOP_GRACE = (10.0, 5.0)  # after an interrupt, after a termination; then the child's group is killed
 KILL_GRACE = 5.0
 PERSISTED = "<persisted-output>"  # the command line's preview in place of a long tool answer (R9.5)
+SYNTHETIC = "<synthetic>"  # the model the command line names on a message it makes itself (an error's), not a model's
 GATE_STOPS = ("call limit", "room used up")  # the gate's own ends: in the pair, shown apart
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
              "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
@@ -62,6 +64,7 @@ FIELDS = {
     "system": {"status": WORD, "attempt": COUNT, "error_status": NUM, "error": WORD, "usage_limit": MAP,
                ("usage_limit", "resets_at"): NUM},
     "assistant": {"error": WORD, "api_error_status": NUM, "message": MAP, ("message", "content"): (list,),
+                  ("message", "model"): WORD,
                   ("message", "stop_reason"): WORD, ("message", "usage"): MAP,
                   **{("message", "usage", key): COUNT for key in TOKENS}},
     "rate_limit_event": {"rate_limit_info": MAP, ("rate_limit_info", "status"): WORD,
@@ -350,14 +353,16 @@ def memory_folder(init, folder):
 def note_left(path, entry, home, state=None, **places):
     """One line of the private list of where the command line may leave files (README, "After a reading"), for
     the session ``entry``: ``delete``, the folders this run made for it, written "pending" before its launch;
-    ``look``, folders that existed before (look, do not delete); "clean" once it ended with none left. A location
-    under the command line's home is written relative to it. Appended to, mode 600; nothing is deleted here."""
+    ``look``, folders that existed before (look, do not delete), each with the files it held when listed and the
+    launch's second (``files``, ``since``) once known; "clean" once it ended with none left. A location under the
+    command line's home is written relative to it. Appended to, mode 600; nothing is deleted here."""
     def where(place):
         place, under = Path(place), Path(place).is_relative_to(home)
         return {("home_relative" if under else "path"): str(place.relative_to(home) if under else place)}
 
     line = {"entry": entry, **({"state": state} if state else {}),
-            **{key: [{"location": what, **where(place)} for what, place in found] for key, found in places.items()}}
+            **{key: [{"location": what, **where(place), **dict(*extra)} for what, place, *extra in found]
+               for key, found in places.items()}}
     descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR, 0o600)
     try:  # a line a failed append cut short (a full disk) is ended first, so it never joins this one
         os.fchmod(descriptor, 0o600)
@@ -655,6 +660,20 @@ INIT_FIELDS = {
     "fast_mode_disabled_reason": _text, "view_mode": _text,
 }
 REQUIRED = ("type", "subtype", "tools", "mcp_servers", "model", "permissionMode", "apiKeySource", "cwd")
+# The word of a route stop for each field of the first message (``reader.ROUTE_WORDS``), the first that failed in
+# this order; any other field is "settings", a field unknown or missing "fields".
+CHECKS = {"served_by_anthropic": "provider", "model": "model", "apiKeySource": "key source",
+          "permissionMode": "permission", "tools": "tools", "mcp_servers": "servers", "cwd": "working folder",
+          "original_cwd": "working folder", "memory_paths": "memory folder"}
+
+
+class Refusal(str):
+    """A failed proof of a first message that came: its cause (field names, never values) and its route word."""
+
+    def __new__(cls, text, word):
+        made = super().__new__(cls, text)
+        made.word = word
+        return made
 
 
 def _field(name):
@@ -671,10 +690,10 @@ def proof(init, *, tools, servers, cwd=None):
         return "the session gave no first message"
     unknown = sorted(_field(key) for key in init if key not in INIT_FIELDS)
     if unknown:
-        return f"the first message has fields the route does not know ({', '.join(unknown)})"
+        return Refusal(f"the first message has fields the route does not know ({', '.join(unknown)})", "fields")
     missing = [key for key in REQUIRED if key not in init]
     if missing:
-        return f"the first message lacks fields ({', '.join(missing)})"
+        return Refusal(f"the first message lacks fields ({', '.join(missing)})", "fields")
     listed = init["mcp_servers"]
     listed = [(item.get("name"), item.get("status")) if isinstance(item, dict) else item
               for item in listed] if isinstance(listed, list) else None
@@ -687,7 +706,24 @@ def proof(init, *, tools, servers, cwd=None):
         if cwd is not None and key in init and not (
                 isinstance(init[key], str) and os.path.realpath(init[key]) == os.path.realpath(cwd)):
             bad.append(key)
-    return f"the first message holds what it may not ({', '.join(sorted(bad))})" if bad else None
+    word = next((CHECKS[key] for key in CHECKS if key in bad), "settings")
+    return Refusal(f"the first message holds what it may not ({', '.join(sorted(bad))})", word) if bad else None
+
+
+def other_model(event):
+    """An assistant message that names a model other than the pinned one or the command line's own marker."""
+    model = _raw(event, ("message", "model")) if _raw(event, "type") == "assistant" else None  # any type
+    return model is not None and model not in (MODEL, SYNTHETIC)
+
+
+def route_stop(state, child, usage, account):
+    """The run's stop when a session did not prove the approved route: a first message that came and failed its
+    proof, or a message of another model; the session's usage goes with it, and the "unknown" streak starts again."""
+    word = "model" if any(other_model(e) for e in child.events) else getattr(state["proof"], "word", None)
+    if word:
+        stop, account.unknown_in_a_row = RouteStop(word), 0
+        stop.usage = usage
+        raise stop
 
 
 def kind_of(event):
@@ -707,7 +743,7 @@ def first_message(state, event, child, *, tools, servers):
             f"an event came before the first message ({kind_of(event)})"
     elif is_init:
         state["proof"] = state["proof"] or "the stream gave a second first message"
-    if state["proof"]:
+    if state["proof"] or other_model(event):  # either stops the run after the session (``route_stop``)
         child.stop()
         return True
     return is_init
@@ -883,6 +919,8 @@ def stream_fault(child):
         return "the command line compacted the session"
     if any(_hook(e) for e in events):
         return "a hook ran in the session"
+    if any(other_model(e) for e in events):
+        return "a message came from another model"
     results = [e for e in events if field(e, "type") == "result"]
     if len(results) > 1:
         return f"the session gave {len(results)} results"
@@ -1013,13 +1051,18 @@ class _Claude:
         folder = session_folder(cwd, self.home)
         marker = Path(raw_path).parent / f"child-{secrets.token_hex(6)}.process.json" if raw_path else None
         cleaned, counted, kept, auto, listed, entry = False, False, 0, None, False, secrets.token_hex(6)
-        owned, inspected, named = [("working folder", cwd), ("temp folder", tmp)], False, {}
+        owned, inspected, named, since = [("working folder", cwd), ("temp folder", tmp)], False, {}, None
+
+        def placed(what, place):  # a place to look at: the files it holds now and the launch's second
+            with contextlib.suppress(OSError):
+                return what, place, {"files": count_files(place), "since": since}
+            return what, place, {"since": since}
 
         def watched(event, child):  # the memory folder a first message names is listed at once (under look)
             if listed and not named and event.get("type") == "system" and event.get("subtype") == "init":
                 named["auto"] = memory_folder(event, folder)
                 if named["auto"]:  # a line that cannot be written fails the handler: the child is stopped
-                    note_left(left, entry, self.home, look=[("memory folder", named["auto"])])
+                    note_left(left, entry, self.home, look=[placed("memory folder", named["auto"])])
                     named["listed"] = True
             on_event(event, child)
 
@@ -1039,6 +1082,12 @@ class _Claude:
             if found:
                 raise RouteError("the command line's session folder for a new working folder is not empty")
             inspected = True  # seen, and empty
+            since = int(clock_gettime(CLOCK_REALTIME))  # files' own clock (the clock at T never moves it)
+            if before and listed:  # a folder only to look at: what it held before the launch, and the launch's time
+                try:
+                    note_left(left, entry, self.home, look=[placed(*before[0])])
+                except OSError:
+                    raise RouteError("the list of what the command line may leave could not be written") from None
             if current["cancelled"].is_set() or INTERRUPTS.pending():
                 raise RouteError("cancelled before the command line started")
             if marker:
@@ -1092,7 +1141,8 @@ class _Claude:
             launched = current.get("child") is not None
             auto = auto or named.get("auto")
             unlisted = named.get("auto") and not named.get("listed")  # its line failed: never clean
-            look = [("memory folder", auto)] if auto and not named.get("listed") and os.path.lexists(auto) else []
+            look = [("memory folder", auto, {"since": since})] if auto and not named.get("listed") and \
+                os.path.lexists(auto) else []  # its files before are not known here
             if listed:  # never in place of the session's own end (a stop, an interrupt): else it stays pending
                 with contextlib.suppress(OSError):  # clean: inspected empty, group gone, folders gone, none kept
                     if all(gone) and inspected and not unlisted and (not launched or (counted and not kept)):
@@ -1204,6 +1254,7 @@ class ClaudeReader(_Claude, SessionRoute):
         usage["retries"] = retries(child)
         outcome, reply, cause = self.outcome(state, child, result, ended, kept)
         try:
+            route_stop(state, child, usage, self.account)
             if outcome == "provider stop":
                 raise provider_failure(child)
             self.bound_unknown(child, outcome == "route error", not (state["proof"] or stream_fault(child) or kept or any(
@@ -1304,8 +1355,9 @@ class ClaudeReader(_Claude, SessionRoute):
         1. the session went over its time limit (or was cancelled): "timeout", whatever arrives after the limit; the
            limit runs from the session's start to the reading of the child's end, and the clock is read once, there;
         2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of its reader, a compaction,
-           a hook, more than one result, an event before the first message, a failed first-message proof, files the
-           command line kept, a failure of the gate): a failure with its cause;
+           a hook, more than one result, an event before the first message, no first message or a second one, files
+           the command line kept, a failure of the gate): a failure with its cause. Before all of these, a first
+           message that came and failed its proof, or another model's message, stops the run (``route_stop``);
         3. a call outside the list, or a call id that is missing, not a plain id or twice in the stream: a failure;
         4. the gate stopped the session at the limit of calls or with the room used up: that outcome, once the
            calls up to the stop match as in 5 (calls after the stop with no gate entry are left out);
@@ -1416,6 +1468,7 @@ class ClaudeJudge(_Claude, Judge):
         if INTERRUPTS.pending():  # its own wait saw it: the group is proven gone; the judging ran, counted apart
             INTERRUPTS.end(usage=usage)
         given = field(result, ("structured_output", "mark"), "result")
+        route_stop(state, child, usage, self.account)
         stopped = provider_failure(child)
         if stopped and not (state["proof"] or stream_fault(child) or kept):
             stopped.usage, self.account.unknown_in_a_row = usage, 0
