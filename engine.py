@@ -14510,8 +14510,57 @@ class LCMEngine(
         tail_messages: List[Dict[str, Any]],
         assembly_cap_override: Optional[int] = None,
         retained_user_message: Optional[Dict[str, Any]] = None,
+        *,
+        preserve_latest_user: bool = False,
     ) -> List[Dict[str, Any]]:
         tail_messages = self._without_known_head_copies(tail_messages, preserve_carriers=True)
+        candidate = self._assemble_overflow_recovery_candidate(
+            system_msg, tail_messages, assembly_cap_override, retained_user_message,
+        )
+        if not preserve_latest_user:
+            return candidate
+        cap = assembly_cap_override
+        newest_index = next((i for i in range(len(tail_messages) - 1, -1, -1)
+                             if tail_messages[i].get("role") == "user"), None)
+        if cap is None or newest_index is None:
+            return candidate
+        newest = tail_messages[newest_index]
+        source = ([retained_user_message] if retained_user_message is not None else []) + tail_messages
+        if self._assembled_keeps_newest_user(candidate, newest, source):
+            return candidate
+        newest_tokens = count_message_tokens(newest)
+        note_text = _OVERFLOW_RECOVERY_OVERCAP_NOTE.format(tokens=newest_tokens, cap=cap)
+        if newest_tokens > cap and any(
+            entry["kind"] == "recovery" and entry["row"].get("content") == note_text
+            and any(row is entry["row"] for row in candidate)
+            for entry in getattr(self, "_pending_emission_candidates", ())
+        ):
+            return candidate
+
+        self._recovery_floor_shortfall = True
+        self._pending_emission_candidates = []
+        head = [system_msg] if system_msg is not None else []
+        group = list(itertools.takewhile(
+            lambda row: row.get("role") == "tool" or row.get("tool_calls"),
+            tail_messages[newest_index + 1:],
+        ))
+        result = self._sanitize_active_context_messages([newest], preserve_head_carriers=True)
+        if count_messages_tokens(result) <= cap:
+            paired = self._sanitize_active_context_messages(result + group, preserve_head_carriers=True)
+            if count_messages_tokens(paired) <= cap:
+                result = paired
+        else:
+            note = {"role": "user", "content": note_text}
+            if count_message_tokens(note) <= cap:
+                result = [self._register_overflow_overcap_note(note, head)]
+        if count_messages_tokens(head + result) <= cap:
+            result = head + result
+        self._remember_compacted_active_replay_snapshot(result)
+        return result
+
+    def _assemble_overflow_recovery_candidate(
+        self, system_msg, tail_messages, assembly_cap_override, retained_user_message,
+    ):
         if tail_messages:
             first = tail_messages[0]
             content = first.get("content") or ""
@@ -14605,12 +14654,7 @@ class LCMEngine(
                                     tokens=skipped_user_tokens, cap=cap
                                 ),
                             }
-                            self._mint_engine_uids([(note, "overflow_note", None, "overflow_note")],
-                                                   taken=(row.get("message_uid") for row in option + fallback[:-1]))
-                            self._pending_emission_candidates.append({
-                                "kind": "recovery", "span": note["content"],
-                                "full_identity": _emission_identity(note), "row": note,
-                            })
+                            self._register_overflow_overcap_note(note, option + fallback[:-1])
                             # Hermes restores the latest visible reply before the note; keep it
                             # here when it fits so the proof records the note's adopted position.
                             reply = next((m for m in reversed(tail_messages[idx + 1:])
@@ -14658,6 +14702,15 @@ class LCMEngine(
             })
             return self._sanitize_active_context_messages(fallback[:-1]) + [placeholder]
         return candidate
+
+    def _register_overflow_overcap_note(self, note, other_rows):
+        self._mint_engine_uids([(note, "overflow_note", None, "overflow_note")],
+                               taken=(row.get("message_uid") for row in other_rows))
+        self._pending_emission_candidates.append({
+            "kind": "recovery", "span": note["content"],
+            "full_identity": _emission_identity(note), "row": note,
+        })
+        return note
 
     def _matches_overflow_summary_head(self, held, rendered):
         if held == rendered:

@@ -2885,6 +2885,7 @@ class CompactionMixin:
                 active_context[0] if leading_anchor_count else None,
                 active_context[leading_anchor_count:],
                 assembly_cap_override=recovery_assembly_cap,
+                preserve_latest_user=True,
                 **(
                     {"retained_user_message": active_context[1]}
                     if leading_anchor_count == 2
@@ -2990,11 +2991,14 @@ class CompactionMixin:
                 **({"_choose_stub_replay": choose_stub_replay} if choose_stub_replay is not None else {}),
                 **retained,
             )
-            if recovery_assembly_cap is not None and persist:
+            # Stub-first uses sys.maxsize to prevent tail eviction, outside forced recovery.
+            if recovery_assembly_cap not in (None, sys.maxsize) and persist:
                 newest_user = next((row for row in reversed(tail) if row.get("role") == "user"), None)
                 if (
                     not any(row.get("role") not in {"system", "tool"} for row in assembled)
-                    or (newest_user is not None and not self._assembled_keeps_newest_user(assembled, newest_user))
+                    or (newest_user is not None and not self._assembled_keeps_newest_user(
+                        assembled, newest_user, working_messages,
+                    ))
                 ):
                     self._recovery_floor_shortfall = True
                     logger.warning(
@@ -3002,7 +3006,7 @@ class CompactionMixin:
                         recovery_assembly_cap,
                     )
                     return self._assemble_overflow_recovery_context(
-                        system, tail, assembly_cap_override=recovery_assembly_cap, **retained,
+                        system, tail, assembly_cap_override=recovery_assembly_cap, preserve_latest_user=True, **retained,
                     )
             return assembled
         finally:
@@ -3010,14 +3014,25 @@ class CompactionMixin:
             if no_write is not None:
                 ingest_payload_writes.reset(no_write)
 
-    def _assembled_keeps_newest_user(self, assembled, newest_user) -> bool:
+    def _assembled_keeps_newest_user(self, assembled, newest_user, source_rows) -> bool:
         content = newest_user.get("content")
+        older = [row for row in source_rows if row is not newest_user and row.get("role") == "user"]
+        repeated = any(row.get("content") == content for row in older)
+        identity = next(
+            ((key, newest_user[key]) for key in ("store_id", "message_uid")
+             if newest_user.get(key) and all(row.get(key) != newest_user[key] for row in older)),
+            None,
+        )
         objective = (
             f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\n{content}" if isinstance(content, str) and content else None
         )
         for row in reversed(assembled):
             if row.get("role") != "user":
                 continue
+            if row is newest_user or (identity is not None and row.get(identity[0]) == identity[1]):
+                return True
+            if repeated:
+                continue  # Equal text alone cannot identify a repeated turn.
             # A verbatim preserved objective already carries the user's turn.
             if objective is not None:
                 preserved = self._preserved_objective_context_content(row).lstrip()
@@ -4668,6 +4683,7 @@ class CompactionMixin:
                     state.working_messages[0] if leading_anchor_count else None,
                     state.working_messages[leading_anchor_count:],
                     assembly_cap_override=state.recovery_assembly_cap,
+                    preserve_latest_user=True,
                     **(
                         {"retained_user_message": state.working_messages[1]}
                         if leading_anchor_count == 2
@@ -6168,6 +6184,11 @@ class CompactionMixin:
                     )
                     self._ingest_cursor = len(result)
                     self._last_compression_status = "sanitized"
+                    if recovery_assembly_cap is not None:
+                        self._last_overflow_recovery_failed = (
+                            self._recovery_floor_shortfall
+                            or count_messages_tokens(result) > recovery_assembly_cap + self._kept_reply_tokens(result)
+                        )
                     return result
                 _strict_reset_attribution.set(self)
                 self._compress_run.store_ids_by_message_id = reset.full_map
