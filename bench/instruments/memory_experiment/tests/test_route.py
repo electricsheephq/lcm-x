@@ -372,7 +372,8 @@ def test_the_child_environment_is_built_from_nothing(monkeypatch, tmp_path):
     assert set(env) == {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", *claude_route.SWITCHES}
     assert env["HOME"] == str(tmp_path / "given")  # the home given, never a surrounding variable
     assert {"DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-            "CLAUDE_CODE_SKIP_PROMPT_HISTORY"} == set(claude_route.SWITCHES)
+            "CLAUDE_CODE_SKIP_PROMPT_HISTORY", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
+            "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK", "CLAUDE_CODE_DISABLE_FAST_MODE"} == set(claude_route.SWITCHES)
     assert all(env[key] == value for key, value in claude_route.SWITCHES.items())
 
 
@@ -670,7 +671,7 @@ def test_every_abnormal_session_is_a_failure_with_its_cause(built, tmp_path, pla
 
 
 def test_the_causes_name_what_happened(built, tmp_path, places):
-    cases = {"refusal": {"steps": [{"reply": "x", "message": {"stop_reason": "refusal"}}]},
+    cases = {"the model refused the request": {"steps": [{"reply": "x", "message": {"stop_reason": "refusal"}}]},
              "before the first message (system/hook_started)": {
                  "before": [{"type": "system", "subtype": "hook_started"}], "steps": [{"reply": "x"}]},
              "not UTF-8": {"steps": [{"reply": "x"}, {"bytes": "ff"}]},
@@ -2929,3 +2930,98 @@ def test_an_interrupt_before_a_child_or_between_sessions_starts_none(built, tmp_
     err = capsys.readouterr().err
     assert sent and code == 130 and len(err.splitlines()) == 1 and "interrupted" in err
     assert len(launched) == (0 if when == "before-the-child" else 1)
+
+
+# The command line's automatic model fallback is switched off (harness11): the shapes of the live facts of 2.1.353.
+NO_FALLBACK = {"type": "system", "subtype": "model_refusal_no_fallback", "original_model": claude_route.MODEL,
+               "api_refusal_category": "invented"}
+REFUSED = [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}}, {"event": NO_FALLBACK},
+           {"event": {"type": "assistant", "error": "invalid_request", "is_api_error_message": True, "message": {
+               "id": "refused", "model": claude_route.SYNTHETIC, "role": "assistant", "stop_reason": "refusal",
+               "content": [{"type": "text", "text": "The request was refused."}],
+               "usage": {"input_tokens": 1, "output_tokens": 1}}}},
+           {"event": {"type": "result", "subtype": "success", "is_error": True, "stop_reason": "refusal",
+                      "terminal_reason": "api_error", "result": "The request was refused.", "num_turns": 2,
+                      "usage": {"input_tokens": 3, "output_tokens": 1}}}]
+SWITCHED_OFF = ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK",
+                "CLAUDE_CODE_DISABLE_FAST_MODE")
+
+
+def test_every_child_of_every_kind_runs_with_the_fallback_switched_off(built, tmp_path, places, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    plan, rules = chain_plan(built)
+    program = fake(tmp_path, rules, [{"steps": [{"reply": "wrong"}]}], **plan)
+    chain.chain(built.base / "built", built.path, tmp_path / "run", claude_route.ClaudeReader(login(program, places)),
+                claude_route.ClaudeJudge(login(program, places)))
+    seen = records_of(program)
+    kinds = [("auth" if "auth" in e["args"] else "version" if "--version" in e["args"] else
+              "judge" if "--json-schema" in e["args"] else "reader or control") for e in seen]
+    assert set(kinds) == {"auth", "version", "reader or control", "judge"} and kinds.count("reader or control") >= 10
+    assert all(e["env"].get(name) == "1" for e in seen for name in SWITCHED_OFF)
+
+
+def test_a_refused_session_is_its_own_outcome_and_the_run_goes_on(built, tmp_path, places, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    plan, rules = chain_plan(built)
+    second = {**built.case, "question": "Which shelf holds the jars?", "expected": "shelf 2", "stale": ""}
+    cases = tmp_path / "cases.jsonl"  # the refused case, then a case at the same moment that is answered
+    cases.write_text(json.dumps(built.case) + "\n" + json.dumps(second) + "\n", encoding="utf-8")
+    run.asof(built.base / "store.sqlite3", built.base / "home" / "lcm_payloads", cases, tmp_path / "built")
+    rules[1:] = [{"if": QUESTION, "steps": REFUSED[1:]}, {"steps": [{"reply": "shelf 2"}]}]  # on the pinned model
+    program = fake(tmp_path, rules, [{"steps": [{"reply": "wrong"}]}], **plan)
+    out = tmp_path / "run"
+    record = chain.chain(tmp_path / "built", cases, out, claude_route.ClaudeReader(login(program, places)),
+                         claude_route.ClaudeJudge(login(program, places)))
+    first, then = (case["arms"] for case in record["cases"])
+    refused = [a for a in first if "outcome" in first[a]]
+    assert len(refused) == 4 and all(first[a]["outcome"] == "route error" and first[a]["mark"] == marks.FAILED and
+                                     first[a]["by"] == "code" and first[a]["model_refusals"] == 1 for a in refused)
+    assert all(then[a]["outcome"] == "reply" and then[a]["mark"] == "right" and then[a]["by"] == "code" and
+               then[a]["model_refusals"] == 0 for a in refused)  # the run went on to the next case
+    assert record["complete"] and len(record["control"]) == len(prompt.ARMS)  # and to its end
+    assert not [e for e in records_of(program) if "--json-schema" in e["args"]]  # no judge call
+    assert record["sessions_started"] == record["sessions_counted"] == {"reader": 8, "control": 6, "judge": 0}
+    assert "abandoned" not in record and not any(record.get("provider_stops", {}).values())
+    private = json.loads((out / chain.PRIVATE / chain.CASES / "case-0.json").read_text())
+    assert {private["arms"][a]["log"][-1]["cause"] for a in refused} == {"the model refused the request"}
+
+
+@pytest.mark.parametrize("sign", [
+    {"event": {"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal", "direction": "retry",
+               "scope": "session", "original_model": claude_route.MODEL, "fallback_model": "claude-opus-5"}},
+    {"event": {"type": "assistant", "message": {"id": "f", "model": claude_route.MODEL, "role": "assistant",
+                                                "content": [{"type": "fallback"}], "usage": {"input_tokens": 1}}}},
+], ids=["the fallback event", "a fallback content block"])
+def test_a_sign_of_the_fallback_stops_the_run_with_no_other_models_message(built, tmp_path, places, sign):
+    with pytest.raises(reader.RouteStop) as stop:
+        session_of(tmp_path, places, built, [{"steps": [sign, {"reply": "row 1"}]}])
+    assert stop.value.word == "model"
+
+
+def test_a_sign_of_the_fallback_in_the_judges_stream_stops_the_run(tmp_path, places):
+    sign = {"type": "system", "subtype": "model_refusal_fallback", "original_model": claude_route.MODEL}
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"event": sign},
+                                                                                  {"reply": "right"}]}]), places))
+    item = {"id": "j1", "question": "Which door?", "expected": "blue", "stale": "", "reply": "blue",
+            "marks": list(marks.MARKS)}
+    with pytest.raises(reader.RouteStop) as stop:
+        judge.mark(item)
+    assert stop.value.word == "model"
+
+
+def test_a_refusal_with_no_fallback_event_is_no_route_stop(built, tmp_path, places):
+    (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": REFUSED}])
+    assert (outcome, reply, log[-1]["cause"], counts["model_refusals"]) == (
+        "route error", None, "the model refused the request", 1)
+
+
+@pytest.mark.parametrize("steps, cause, count", [
+    (REFUSED[:3], "the session gave no result", 1),  # cut after the command line's refusal message: its cause stays
+    (REFUSED[:1] + REFUSED[2:3], "the session gave no result", 1),  # the message alone, with no event
+    (REFUSED[:2], "the session gave no result", 1),  # the event alone, with no message
+    (REFUSED, "the model refused the request", 1),  # a whole refusal: counted once, not once per sign
+    (REFUSED[:1], "the session gave no result", 0),  # a cut stream with no sign of a refusal
+], ids=["message and event", "message", "event", "whole", "no refusal"])
+def test_a_refusal_is_counted_from_its_evidence_even_with_no_result(built, tmp_path, places, steps, cause, count):
+    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    assert (outcome, log[-1]["cause"], counts["model_refusals"]) == ("route error", cause, count)
