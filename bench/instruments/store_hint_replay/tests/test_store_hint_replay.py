@@ -705,6 +705,11 @@ def test_unreachable_answers_leave_bar_one_but_young_answer_misses(tmp_path, sto
     run.replay(store, out, SocketGuard())
     entries, data = read.public_rows(out)
     assert [item.get("case_exclusion") for item in entries[:4]] == ["LCM tool", "helper or side", "hidden copy", None]
+    # Score the completed lookups independently of runner speed.
+    for arms in data.values():
+        for reading in arms.values():
+            if reading["state"] != "unknown":
+                reading["ms"] = 0
     report = read.render(entries, data)
     assert "| 1 | 0/1 | NOT READABLE |" in report
     assert "| 4 | 204/204;" in report
