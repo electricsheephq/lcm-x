@@ -85,8 +85,8 @@ These have an order but no dates. Each gets its date when the release before it 
 
 ## How a release works
 
-- **Patches** ship when they are ready. A fix for a lost message or a stuck chat does not wait for other work.
-- **A minor** comes about every two weeks and has one theme. It does not wait for a feature that has not passed its test.
+- **Patches** ship when they are ready: a ready fix waits at most 14 days for its release, and a fix for a lost message or a stuck chat does not wait for other work.
+- **A minor** is cut from main when its milestone's test passes. We aim for one about every two weeks, each with one theme. It does not wait for a feature that has not passed its test.
 - **A new feature starts behind a setting, off.** It becomes the default in its own change, after its own test.
 - **Every Hermes release with product code** is a release candidate first. The candidate runs on the reference agent, a real agent with a long history, for a window that the release manager sets (24 hours for v0.33.0 and v0.33.1) before the release ships. LCM-X for Claude Code has its own gate in the release specification.
 - **A test runs when the code it measures has changed.** The release notes list every test that did not run, and why.
@@ -103,7 +103,7 @@ These have an order but no dates. Each gets its date when the release before it 
 | The features work together | one test of all of them on a default install, in a real session: does the agent find and use what it stored? |
 | A new default is better | a paired test before it turns on: the same questions with the setting on and off |
 | No waiting | the time a turn waits for a compaction; the goal is 5 seconds or less for nine out of ten |
-| The right evidence | the public memory benchmarks in the [README](README.md), read by current models; no release may be worse than the one before |
+| The right evidence | the public memory benchmarks in the [README](README.md), read by current models; a release that changes what they measure may not score significantly worse than the one before (a paired test against the previous release, row D4 of the [release spec](bench/specs/RELEASE-READINESS-V1.md)) |
 
 **The memory test that is running now.** It asks which memory set-up answers best. A tool rebuilds a store as it stood at an earlier moment, asks the same question under six memory set-ups, and has a judge mark each answer without knowing the set-up ([#3695](https://github.com/electricsheephq/lcm-x/pull/3695), [#3699](https://github.com/electricsheephq/lcm-x/pull/3699), [#3710](https://github.com/electricsheephq/lcm-x/pull/3710)). So far it has run on generated text only. Its first run on real conversations waits for one more change to the tool, and then for a yes from the reference agent's owner. Its results decide the order of the recall work above, and which set-ups become defaults.
 
