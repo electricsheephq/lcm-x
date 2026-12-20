@@ -13,10 +13,10 @@ Set `context.engine: lcm-x` in your Hermes configuration, then restart Hermes.
 Local semantic recall needs the companion below; without it, recall uses full text.
 
 ```sh
-hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref f0451d3bda79182092a8f4b3ea578e595acaa41d
+hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref 3b2d094688f90c4b4703ffb4e85a0c5b6882951a
 ```
 
-- [Setup and configuration](https://github.com/electricsheephq/lcm-x/blob/f0451d3bda79182092a8f4b3ea578e595acaa41d/README.md)
-- [Embedding setup](https://github.com/electricsheephq/lcm-x/blob/f0451d3bda79182092a8f4b3ea578e595acaa41d/docs/embeddings-setup.md)
-- [Catalog payload and provenance](https://github.com/electricsheephq/lcm-x/blob/f0451d3bda79182092a8f4b3ea578e595acaa41d/docs/operations/catalog-payload.md)
-- [License](https://github.com/electricsheephq/lcm-x/blob/f0451d3bda79182092a8f4b3ea578e595acaa41d/LICENSE)
+- [Setup and configuration](https://github.com/electricsheephq/lcm-x/blob/3b2d094688f90c4b4703ffb4e85a0c5b6882951a/README.md)
+- [Embedding setup](https://github.com/electricsheephq/lcm-x/blob/3b2d094688f90c4b4703ffb4e85a0c5b6882951a/docs/embeddings-setup.md)
+- [Catalog payload and provenance](https://github.com/electricsheephq/lcm-x/blob/3b2d094688f90c4b4703ffb4e85a0c5b6882951a/docs/operations/catalog-payload.md)
+- [License](https://github.com/electricsheephq/lcm-x/blob/3b2d094688f90c4b4703ffb4e85a0c5b6882951a/LICENSE)
