@@ -146,8 +146,10 @@ def test_a_busy_write_lock_skips_and_the_next_commit_catches_up(tmp_path, affect
         conn.execute("INSERT INTO rows VALUES (?)", ("x" * 50_000,))
         checkpoints.clear()
         real = bootstrap.held_checkpoint
+        waits = []
 
         def while_busy(target, wait=0.2):
+            waits.append(wait)
             other.execute("BEGIN IMMEDIATE")
             try:
                 real(target, wait)
@@ -157,7 +159,9 @@ def test_a_busy_write_lock_skips_and_the_next_commit_catches_up(tmp_path, affect
         monkeypatch.setattr(bootstrap, "held_checkpoint", while_busy)
         started = time.monotonic()
         conn.commit()
-        assert checkpoints == [] and time.monotonic() - started < 0.15  # a commit never waits for the lock
+        assert waits and all(wait == 0 for wait in waits), waits
+        assert checkpoints == []
+        assert time.monotonic() - started < 2
         started = time.monotonic()
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             while_busy(conn)  # a close waits a moment, then leaves the WAL as it is
