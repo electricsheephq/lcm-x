@@ -38,6 +38,7 @@ from .db_bootstrap import (
     mark_migration_step_complete,
     hold_store_locks,
     put_store_on_host_list,
+    register_store_check_name,
     release_store_locks,
     refuse_schema_version_too_new,
     run_versioned_migrations,
@@ -1035,6 +1036,9 @@ class MessageStore:
         self._ingest_prelock_state = None
         self.db_path = Path(db_path)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
+        if str(self.db_path) != ":memory:":
+            register_store_check_name(self.db_path)
+            register_store_check_name(self.db_identity)  # the owner probe opens the resolved path
         if store_guard is not None:
             store_guard(self.db_identity)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)

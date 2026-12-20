@@ -267,7 +267,15 @@ def _isolate_embedding_process_state(request):
 
 
 @pytest.fixture(autouse=True)
-def _drain_background_maintenance(monkeypatch, _isolate_embedding_process_state):
+def _isolate_configured_store_names(monkeypatch):
+    """A test's configured filenames belong to that test's synthetic profiles."""
+    bootstrap = sys.modules.get("hermes_lcm.db_bootstrap")
+    if bootstrap is not None:
+        monkeypatch.setattr(bootstrap, "_configured_store_names", set())
+
+
+@pytest.fixture(autouse=True)
+def _drain_background_maintenance(monkeypatch, _isolate_embedding_process_state, _isolate_configured_store_names):
     """#1013 part B: temporal rollups are on by default, and their worker is process-wide.
 
     A job a test schedules must finish inside that test, while its fakes are still installed;
