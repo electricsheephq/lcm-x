@@ -14542,18 +14542,43 @@ class LCMEngine(
 
         self._pending_emission_candidates = []
         head = [system_msg] if system_msg is not None else []
+        anchor = retained_user_message
+        anchored_head = []
+        if anchor is not None and anchor is not newest and not any(
+            anchor.get(key) and anchor[key] == newest.get(key) for key in ("store_id", "message_uid")
+        ):
+            anchored_head = head + [anchor]
         group = list(itertools.takewhile(
             lambda row: row.get("role") == "tool" or row.get("tool_calls"),
             tail_messages[newest_index + 1:],
         ))
         result = self._sanitize_active_context_messages([newest], preserve_head_carriers=True)
+        if anchored_head and count_messages_tokens(anchored_head) <= cap < count_messages_tokens(anchored_head + result):
+            # A standalone recovery notice can yield to the real user turn.
+            content = newest.get("content")
+            note_pattern = (
+                re.escape(_OVERFLOW_RECOVERY_OVERCAP_NOTE)
+                .replace(r"\{tokens\}", r"\d+").replace(r"\{cap\}", r"\d+")
+            )
+            if content == _OVERFLOW_RECOVERY_PLACEHOLDER or (
+                isinstance(content, str) and re.fullmatch(note_pattern, content)
+            ):
+                self._remember_compacted_active_replay_snapshot(anchored_head)
+                return anchored_head
         if count_messages_tokens(result) <= cap:
+            if anchored_head and count_messages_tokens(anchored_head + result) <= cap:
+                # Prefer the retained user over the optional tool group.
+                head = anchored_head
+            else:
+                anchored_head = []
             paired = self._sanitize_active_context_messages(result + group, preserve_head_carriers=True)
-            if count_messages_tokens(paired) <= cap:
+            if count_messages_tokens(anchored_head + paired) <= cap:
                 result = paired
         else:
             note = {"role": "user", "content": note_text}
             if count_message_tokens(note) <= cap:
+                if anchored_head and count_messages_tokens(anchored_head + [note]) <= cap:
+                    head = anchored_head
                 result = [self._register_overflow_overcap_note(note, head)]
         if count_messages_tokens(head + result) <= cap:
             result = head + result
