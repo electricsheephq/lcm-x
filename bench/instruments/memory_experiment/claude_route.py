@@ -41,13 +41,18 @@ MODEL = "claude-opus-5-5"
 SERVER = "store"  # one server name for every arm (R2)
 PREFIX = f"mcp__{SERVER}__"
 SWITCHES = {"DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",
+            # the pinned model only: no automatic fallback after a refusal or a model the account cannot use, no
+            # fast mode (2.1.353, live: a refusal then ends the session on the pinned model)
+            "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK": "1",
+            "CLAUDE_CODE_DISABLE_FAST_MODE": "1"}
 LOCALE = "en_US.UTF-8"
 STOP_GRACE = (10.0, 5.0)  # after an interrupt, after a termination; then the child's group is killed
 KILL_GRACE = 5.0
 PERSISTED = "<persisted-output>"  # the command line's preview in place of a long tool answer (R9.5)
 SYNTHETIC = "<synthetic>"  # the model the command line names on a message it makes itself (an error's), not a model's
 GATE_STOPS = ("call limit", "room used up")  # the gate's own ends: in the pair, shown apart
+REFUSED = "the model refused the request"  # a session's own cause: never a reply, a provider stop or a judging
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
              "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
 OUTSIDE = "a call outside the list"
@@ -748,7 +753,13 @@ def proof(init, *, tools, servers, cwd=None):
 
 def other_model(event):
     """An assistant message that names a model other than the pinned one, or the command line's own marker on a
-    message that carries no error (the marker is allowed only on an error message the command line wrote itself)."""
+    message that carries no error (the marker is allowed only on an error message the command line wrote itself); or
+    a sign that the command line moved the session by itself: its `model_refusal_fallback` event or a content block of
+    type `fallback`, even with no other model's message."""
+    content = _raw(event, ("message", "content"))
+    if _raw(event, "subtype") == "model_refusal_fallback" or isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "fallback" for block in content):
+        return True
     model = _raw(event, ("message", "model")) if _raw(event, "type") == "assistant" else None  # any type
     return model is not None and model != MODEL and not (model == SYNTHETIC and _assistant_error(event))
 
@@ -992,7 +1003,7 @@ def end_fault(child, ends=("end_turn",)):
                                                         for e in events]
     bad = next((stop for stop in stops if stop in BAD_STOPS), None)
     if bad:
-        return f"the session stopped with {BAD_STOPS[bad]}"
+        return REFUSED if bad == "refusal" else f"the session stopped with {BAD_STOPS[bad]}"
     if field(result, "stop_reason", "result") not in ends:
         return "the session's stop reason is not the end of a turn" if field(result, "stop_reason", "result") is None \
             else f"the session stopped with {_field(field(result, 'stop_reason', 'result'))}, not {' or '.join(ends)}"
@@ -1350,6 +1361,7 @@ class ClaudeReader(_Claude, SessionRoute):
             exchange_ids.append(use_id)
         usage["folder_quoted"] = int(isinstance(reply, str) and folder in reply)  # R10.2: counted, never replaced
         usage["outside_list"] = int(state["outside"])  # R11.1: counted for each arm, whatever decided the outcome
+        usage["model_refusals"] = int(end_fault(child) == REFUSED)  # the model's own refusal, on the pinned model
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
         gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))

@@ -56,8 +56,9 @@ USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 # What a session route reports besides USAGE: the provider's count of the first request (R8, beside the harness's own
 # count of the prompt), a session whose provider gave no usage, the sessions it took, and a reply that quotes the
 # working folder's random name, which only the command line's own added text holds (R10.2; counted, never replaced),
-# and a session failed for a call outside the arm's list (R11.1).
-SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted", "outside_list")
+# a session failed for a call outside the arm's list (R11.1), and a session the model refused (its own failure).
+SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted",
+                  "outside_list", "model_refusals")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."

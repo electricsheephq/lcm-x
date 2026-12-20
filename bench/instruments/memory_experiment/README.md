@@ -373,8 +373,13 @@ even when the child finished in time and only the harness's checking took too lo
 A call past the limit of calls or after the room was used up stops
 the session. The child's environment is
 built from nothing (PATH, the home folder from `--claude-home` or the password database, the locale, its temp
-folder, the user and four privacy switches); no variable of the surrounding process named `ANTHROPIC_*` or
-`CLAUDE_*` reaches it. Before a run, `claude auth status` must report a subscription login with an organisation and
+folder, the user, four privacy switches and three that keep the session on the pinned model:
+`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK`, `CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK` and `CLAUDE_CODE_DISABLE_FAST_MODE`,
+each `1`, for every child: reader, control, judge and the login and version checks); no other variable of the
+surrounding process named `ANTHROPIC_*` or `CLAUDE_*` reaches it. Without the first, command line 2.1.353 re-ran a
+refused request by itself on another model (a `model_refusal_fallback` event, a `fallback` content block, messages of
+`claude-opus-5`); with the three, a refusal ends the session on the pinned model (a `model_refusal_no_fallback` event,
+the command line's own error message, a result with `stop_reason` "refusal"). Before a run, `claude auth status` must report a subscription login with an organisation and
 a plan; only those fields are read, and the run is bound to a hash of the two in its private state. Nothing in any
 reply, call, answer, stream or sheet is replaced. The judge `claude-p` is one session per judging, its first message
 proved as strictly (its one tool the command line's structured-output tool, no tool server), bound to the list of
@@ -439,8 +444,9 @@ marked). The system text of every arm also asks the model to answer the question
 it used or how it searched.
 
 **The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
-- before all of these: a first message that came and failed its proof, or a message of another model, stops the
-   run (exit code 78);
+- before all of these: a first message that came and failed its proof, a message of another model, or a sign that
+   the command line moved the session to another model by itself (a `model_refusal_fallback` event or a content
+   block of type `fallback`, even with no other model's message), stops the run (exit code 78, word `model`);
 0. a provider's failure, only when the first message's proof holds, the stream is sound, no session files were
    kept and the gate did not fail: "provider stop", before the time limit and end checks;
 1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
@@ -460,7 +466,11 @@ it used or how it searched.
 5. every listed call matched with its own gate entry by id and tool name, and each answer the model saw compared by
    hash with its own call's entry: a difference is a failure;
 6. the child ended by itself, the stop reason is the ordinary end of a turn and the result is successful,
-   without an error cause and with nonempty reply text: "reply"; anything else is a failure.
+   without an error cause and with nonempty reply text: "reply"; anything else is a failure. A refusal (stop reason
+   "refusal" in the result or a message) is a failure with its own cause, "the model refused the request": the
+   session's own end, so after the checks that say whether its evidence can be trusted (1 to 5); never a provider
+   stop (the model's last output decides first, below), never a reply, and the judge is not asked (its mark is
+   "the run failed", by code). Each arm counts it as `model_refusals` (0 or 1), whatever decided the outcome.
 
 The judge gives a trustworthy provider stop the same precedence, then checks the time limit, the stream and first
 message, kept files, calls outside its list, and its ordinary end (the structured-output call) with a valid mark.
@@ -535,7 +545,9 @@ arms anew even if one had failed. The discarded outcomes and sessions stay priva
 during judging it keeps the reader's reply. No public record is written at the stop; its counts stay in the
 private audit until the next public record is written. Retries followed by an ordinary successful result
 with no session cause are counted and do not change its outcome.
-A first message that comes and fails its proof, or an assistant message of another model, stops the command with
+A first message that comes and fails its proof, an assistant message of another model, or the command line's own
+sign that it moved the session to another model (a `model_refusal_fallback` event or a `fallback` content block, in
+any stream: reader, control or judge), stops the command with
 exit code 78 and one fixed line naming the check that failed by one word of a fixed list (`provider`, `model`, `key
 source`, `permission`, `tools`, `servers`, `working folder`, `memory folder`, `settings`, `fields`), never a
 value: the session ran on a route that is not the approved one. Nothing more is launched in that invocation (no
