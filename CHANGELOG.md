@@ -6,6 +6,12 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.33.2 (LCM-X's SQLite audit hook scoped to its own stores)
+
+A patch release on v0.33.1, on `release/v0.33.1`. No default or schema changes. It needs Hermes 1.0.3 or newer, as v0.33.1 does; the rollback target is v0.33.1.
+
+- Fix: Scope the SQLite audit hook to LCM-X's own store files. It keeps its registry off the `sqlite3` module, and each updated copy removes its check when it releases its last store locks (#3723).
+
 ## v0.33.1 (days in your own time zone, dated older summaries and day rollups from first-level summaries, each behind a setting; a cloud restore fix)
 
 A patch release on v0.33.0, cut from main on `release/v0.33.1`. No default changes: the three new settings are off by default. It needs Hermes 1.0.3 or newer, as v0.33.0 does; the rollback target is v0.33.0.
