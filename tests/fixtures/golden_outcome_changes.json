@@ -1249,6 +1249,10 @@
     "stop-overflow-no-leaf": {
       "outcome_sha": "d336c277795492d737e3c3e21b2b09c856b2d58627556bff8fc33aaf1f1698cc",
       "reason": "#3072. B2 raises recovery cap 1 → 1,000 and the whole one-turn view fits. The no-leaf exit returns it without trimming."
+    },
+    "stop-overflow-no-leaf-trim": {
+      "outcome_sha": "2020f31ff1e0f1987180eba47542f8b91f0b8512743ce1fb5b0f09bb28f38a4a",
+      "reason": "#3072: a forced cap below the whole view still takes the no-leaf trim and retains the latest user turn."
     }
   },
   "reconcile": {

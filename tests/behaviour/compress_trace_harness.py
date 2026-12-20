@@ -97,6 +97,8 @@ SCENARIOS = (
              overrides=(("ignore_message_patterns", ["IGNORE THIS ROW"]),)),
     Scenario("stop-overflow-no-leaf", turns=1, current_tokens=250000,
              overrides=(("max_assembly_tokens", 2000), ("fresh_tail_pressure_yield_enabled", False))),
+    Scenario("stop-overflow-no-leaf-trim", turns=1, current_tokens=660,
+             overrides=(("max_assembly_tokens", 500), ("fresh_tail_pressure_yield_enabled", False))),
     Scenario("stop-scaffold-equal", shape="ignored-no-system", setup="stored",
              overrides=(("ignore_message_patterns", ["IGNORE THIS ROW"]), ("leaf_chunk_tokens", 20000))),
     Scenario("stop-resumed-anchor", setup="resume-anchor", mode="open-circuit"),
@@ -1580,6 +1582,10 @@ def observe(case: Scenario, root: Path) -> Trace:
                                 # #3072: the bounded overhead leaves room for the whole prompt.
                                 assert returned == view and engine._last_compression_status == "noop"
                                 assert not engine._last_overflow_recovery_failed
+                            if case.name == "stop-overflow-no-leaf-trim":
+                                assert engine._foreground_budget.leaves == 0 and provider.calls == 0
+                                assert engine._last_compression_status == "overflow_recovery"
+                                assert returned == view[:2] and not engine._last_overflow_recovery_failed
                             if case.name == "stop-scaffold-equal":
                                 expected = [row for row in view if "IGNORE THIS ROW" not in row["content"]]
                                 assert returned == expected and engine._last_compression_status == "noop"
