@@ -333,14 +333,20 @@ the permission mode, built-in plugins and agents only, an empty memory folder, `
 given), and the working folder made for the session.
 Every first message that comes is checked, whatever its place in the stream; one that fails any of these checks
 is not one session's failure but the route's: the run stops (below, exit code 78), even when the stream is also out
-of order (an event before the first message, a second first message), which alone fails only the session.
+of order (an event before the first message, a second first message), which alone fails only the session. An event
+before the first message does not stop the child: the stream is read on until a first message comes, which is then
+proved (a sound one stops the child and fails the session); a stream that never sends one runs to its own end or its
+time limit, with the tokens and seconds of that session, and fails as that session's own.
 So does an assistant message whose `model` is
 neither the pinned model nor, on a message that carries an error (a word that is not empty, or a status),
 `<synthetic>` (the marker the command line puts on
 an error message it writes itself); such a stream is unsound. The proof is checked before anything else is done with
 a first message, and once a session's stop is decided no more of its prompt is written to it. After the session
-ends, the route's stop is decided before anything else is read (the gate's log, the result, the usage): a failure
-there cannot hide it; when the end cannot be read, the stop carries the session's usage as unknown. Listed calls and
+ends, the route's stop is raised before the gate's log is read and the outcome is worked out: a failure while the
+result or the usage is read, or in the session's own clean-up (saving its stream, counting its folders), cannot hide
+it (its usage is then unknown); only an interrupt (exit 130) or a process group not proven gone (exit 3) comes first.
+A stream that gave events and was not drained to its end leaves its proof unfinished: that stops the run too, with
+the word `fields` (its fields were not all proved). Listed calls and
 answers must match the gate's log, with the gate-stop
 exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
 be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
@@ -386,7 +392,9 @@ does not finish, or a refusal because the session folder could not be inspected 
 names outside the session folder is added under `look` (never `delete`) as soon as that message arrives, whether or
 not it exists yet; this holds for every first message that comes, and the folder is the real path a relative or
 linked location reaches from the session's working folder (`..` that leaves the session folder is outside; one
-that cannot be resolved is listed as named and the entry is never clean) (one inside the session folder, where
+that cannot be resolved, a NUL in it or a chain of links too long, is listed as named and the entry is never clean;
+the proof's look resolves it the same way); every location, as resolved when its first message came and at the end,
+is counted before the entry is marked clean (one inside the session folder, where
 the command line keeps it by default, is covered by the
 session folder's entry); one that holds files at the first message stops the run (below), and files the command
 line kept there fail the session. When its line cannot be

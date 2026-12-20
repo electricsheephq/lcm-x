@@ -343,15 +343,19 @@ def existed(place):
         return None
 
 
+class Unresolved(str):
+    """A location that cannot be resolved (a NUL in it, a chain of links too long): never clean."""
+
+
 def memory_folder(init, folder, cwd):
     """The memory folder a first message names, when it lies outside the session folder (else None); both real paths,
-    a relative one from the working folder; one that cannot be resolved (a NUL) is returned as named: never clean."""
+    a relative one from the working folder; one that cannot be resolved is returned as named (``Unresolved``)."""
     paths = init.get("memory_paths") if isinstance(init, dict) else None
     auto = paths.get("auto") if isinstance(paths, dict) else None
     try:
         place = os.path.realpath(os.path.join(cwd, auto)) if isinstance(auto, str) and auto else None
-    except ValueError:
-        return auto
+    except (ValueError, RecursionError):
+        return Unresolved(auto)
     return place if place and not Path(place).is_relative_to(os.path.realpath(folder)) else None
 
 
@@ -651,8 +655,9 @@ def _empty_memory(value, cwd=None):
     cannot be read is not empty."""
     try:
         return isinstance(value, dict) and set(value) <= {"auto"} and all(
-            isinstance(path, str) and not count_files(Path(cwd or "", path)) for path in value.values())
-    except (OSError, ValueError):  # ValueError: a path that cannot be looked at (a NUL in it)
+            isinstance(path, str) and not count_files(Path(os.path.realpath(os.path.join(cwd or "", path))))
+            for path in value.values())  # resolved as ``memory_folder`` resolves it
+    except (OSError, ValueError, RecursionError):  # a path that cannot be resolved or looked at (a NUL in it)
         return False
 
 
@@ -748,8 +753,12 @@ def other_model(event):
 
 def route_stop(state, child, usage, account):
     """The run's stop when a session did not prove the approved route: a first message that came and failed its
-    proof, or a message of another model; the session's usage goes with it, and the "unknown" streak starts again."""
-    word = "model" if any(other_model(e) for e in child.events) else getattr(state["proof"], "word", None)
+    proof, or a message of another model; or a stream that gave events and was not drained to its end, so that its
+    proof may not have finished ("fields": its fields were not all proved). ``child`` is None when the session's end
+    could not be read. The session's usage goes with it, and the "unknown" streak starts again."""
+    word = "model" if state.get("other") or child is not None and any(other_model(e) for e in child.events) else \
+        getattr(state["proof"], "word", None) or \
+        ("fields" if state["seen"] and getattr(child, "crashed", None) == "IncompleteDrain" else None)
     if word:
         stop, account.unknown_in_a_row = RouteStop(word), 0
         stop.usage = usage
@@ -766,9 +775,12 @@ def kind_of(event):
 def first_message(state, event, child, *, tools, servers):
     """R10.4: the first event of the stream must be the first message, and the only one. True when ``event`` is
     handled here (the first message, or anything that refuses the session). Every first message is proved, whatever
-    its place; the first failed proof with a route word is kept over a stream out of order."""
+    its place; the first failed proof with a route word is kept over a stream out of order. An event before the
+    first message does not stop the child: the stream is read on until a first message comes (then proved) or the
+    session ends by itself or at its limit."""
     state["seen"] += 1
     is_init = event.get("type") == "system" and event.get("subtype") == "init"
+    state["inits"] = state.get("inits", 0) + is_init
     checked = proof(event, tools=tools, servers=servers, cwd=child.cwd) if is_init else None
     if getattr(checked, "word", None) and not getattr(state["proof"], "word", None):
         state["proof"] = checked  # the run's stop (``route_stop``), whatever else is wrong with the stream
@@ -776,10 +788,11 @@ def first_message(state, event, child, *, tools, servers):
         state["proof"] = checked if is_init else f"an event came before the first message ({kind_of(event)})"
     elif is_init:
         state["proof"] = state["proof"] or "the stream gave a second first message"
-    if state["proof"] or other_model(event):  # either stops the run after the session (``route_stop``)
-        child.stop()
+    state["other"] = state.get("other") or other_model(event)  # kept: a stop after a failed end needs it
+    if getattr(state["proof"], "word", None) or state["other"] or state["proof"] and state["inits"]:
+        child.stop()  # a failed proof or another model stops the run after the session (``route_stop``)
         return True
-    return is_init
+    return is_init or bool(state["proof"])  # an event before the first message: recorded, nothing more
 
 
 # The one table of what ends a session (II). A PROVIDER cause stops the run and the case is done again; a SESSION
@@ -1147,8 +1160,11 @@ class _Claude:
             cleaned = True
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
             places = {memory_folder(e, folder, cwd) for e in child.events
-                      if e.get("type") == "system" and e.get("subtype") == "init"} - {None}  # every first message's
+                      if e.get("type") == "system" and e.get("subtype") == "init"} - {None} | set(named)  # as
+            # resolved at the end and as resolved when each first message came: every one counted before "clean"
             try:
+                if any(isinstance(place, Unresolved) for place in places):
+                    raise OSError("a memory folder that cannot be resolved")
                 kept = count_files(folder) + sum(count_files(Path(place)) for place in places)  # those folders only
             except (OSError, ValueError):
                 kept = UNINSPECTED
@@ -1284,6 +1300,11 @@ class ClaudeReader(_Claude, SessionRoute):
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
                                                         work / f"stream-{tag}.jsonl", deadline=started + seconds,
                                                         left=work.parent / LEFT)
+        except Exception as error:  # Stuck (3) and a stop keep their place; then the route's stop; then the rest
+            if not isinstance(error, (Stuck, ProviderStop)):
+                route_stop(state, None, getattr(error, "usage", None) or {"sessions": 1, "usage_unknown": 1},
+                           self.account)
+            raise
         finally:
             _remove_file(spec_path)
         usage = {"sessions": 1, "usage_unknown": 1}  # the stop's, when the session's end cannot be read
@@ -1497,6 +1518,7 @@ class ClaudeJudge(_Claude, Judge):
             raise
         except Exception as error:  # a launch, a thread start or a route error: the clock decides first
             usage = getattr(error, "usage", None) or {}
+            route_stop(state, None, usage or {"sessions": 1, "usage_unknown": 1}, self.account)  # a rejection first
             self.last, INTERRUPTS.ran = ({"usage": usage, "seconds": round(time.monotonic() - started, 3)}
                                          if usage.get("sessions") else None), {"usage": usage}
             if time.monotonic() > started + seconds:  # the clock decides first: a failure after the deadline is a timeout
