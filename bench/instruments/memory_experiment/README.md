@@ -126,9 +126,9 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 ```bash
 sqlite3 -init /dev/null -readonly "file:$STORE?mode=ro&immutable=1" "PRAGMA temp_store=MEMORY; SELECT CASE \
   WHEN (SELECT group_concat(integrity_check) FROM pragma_integrity_check) = 'ok' AND v GLOB '[0-9]*' AND NOT v \
-  GLOB '*[^0-9]*' AND length(v) < 10 THEN 'integrity ok; schema version ' || v ELSE 'the SQLite check failed' END \
-  FROM (SELECT (SELECT value FROM metadata WHERE key = 'schema_version') AS v);" 2>/dev/null \
-  || echo "the SQLite check failed"
+  GLOB '*[^0-9]*' AND length(v) < 10 AND length(CAST(v AS BLOB)) = length(v) THEN 'integrity ok; schema version ' \
+  || v ELSE 'the SQLite check failed' END FROM (SELECT (SELECT value FROM metadata WHERE key = 'schema_version') \
+  AS v);" 2>/dev/null || echo "the SQLite check failed"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
   --store "$STORE" --cases "$CASES"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
@@ -151,7 +151,8 @@ to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
 The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
 error text (an error can name the path). It prints one of two lines: "integrity ok; schema version N", where N is
-the store's schema version checked to be a number of up to nine digits, or "the SQLite check failed" for anything
+the store's schema version checked to be a number of up to nine digits (its bytes and its characters alike, so
+that no character hides after a NUL), or "the SQLite check failed" for anything
 else (an integrity problem, a version that is not such a number, an error); no other value of the store. It opens
 the copy as stage 1 does, read-only and immutable, so a copy whose header still says write-ahead mode is checked
 without a `-wal` or `-shm` file; a path holding `?`, `#` or `%` is written with them escaped (`%3f`, `%23`, `%25`).
@@ -331,9 +332,11 @@ gate's tools and server and nothing else (no skill, command, extra folder or out
 the permission mode, built-in plugins and agents only, an empty memory folder, `served_by_anthropic` true where it is
 given), and the working folder made for the session.
 A first message that comes and fails any of these checks is not one
-session's failure but the route's: the run stops (below, exit code 78). So does an assistant message whose `model`
-is neither the pinned model nor `<synthetic>`, the marker the command line puts on a message it makes itself (an
-error's); such a stream is unsound. Listed calls and answers must match the gate's log, with the gate-stop
+session's failure but the route's: the run stops (below, exit code 78). So does an assistant message whose `model` is
+neither the pinned model nor, on a message that carries an error, `<synthetic>` (the marker the command line puts on
+an error message it writes itself); such a stream is unsound. The proof is checked before anything else is done with
+a first message, and once a session's stop is decided no more of its prompt is written to it. Listed calls and
+answers must match the gate's log, with the gate-stop
 exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
 be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
@@ -591,15 +594,15 @@ folders, verify that its process groups have stopped (see the section above).
    `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
    line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
    exists is gone already. A folder under `look` existed before the session (or the tool could not tell, or the
-   first message named it as a memory folder outside the session folder): do not delete it. Its line gives, once
-   known, `files`, the files it held when listed, and `since`, the launch's second (seconds since 1970). The run
-   made nothing there before that second, so remove only files born in or after it, and leave everything older.
-   List them on macOS with `find "$PLACE" -type f -newerBt "$(date -r $((SINCE - 1)) '+%Y-%m-%d %H:%M:%S')"`
-   (birth time; with GNU tools, `-newerct` and `date -d @$((SINCE - 1))`, which also lists an older file changed
-   since). Remove what it lists only if the files there now, less `files`, are as many as it lists; otherwise look
-   at each one first. Each entry is written before its session starts, so a kill, a stuck end or a
-   cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut short) tells you to
-   look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
+   first message named it as a memory folder outside the session folder): do not delete it. The tool cannot tell
+   which files there are the run's. Its line gives, once known, `files`, the files it held when listed, and `since`,
+   the launch's second (seconds since 1970): aids, not a rule for deleting. List the files newer than `since` on
+   macOS with `find "$PLACE" -type f -newerBt "$(date -r $((SINCE - 1)) '+%Y-%m-%d %H:%M:%S')"` (birth time; with GNU
+   tools, `-newerct` and `date -d @$((SINCE - 1))`, which also lists an older file changed since), open each, and
+   remove only a file that holds the run's own text (a prompt, a reply, text of the store). Leave every other file;
+   when in doubt, leave it and say so in the reading's notes. Each entry is written before its session starts, so a
+   kill, a stuck end or a cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut
+   short) tells you to look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
 2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
    prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
    store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the

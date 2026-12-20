@@ -419,12 +419,22 @@ class Child:
                                      stderr=subprocess.PIPE, start_new_session=True)
 
     def start(self, stdin_text, on_event):
-        def write():
+        def write():  # in pieces that never block, each under the stop's lock: none after a stop is decided
             try:
-                self.proc.stdin.write(stdin_text.encode("utf-8"))
-                self.proc.stdin.close()
-            except (BrokenPipeError, OSError, ValueError):
+                data, pipe = stdin_text.encode("utf-8"), self.proc.stdin.fileno()
+                os.set_blocking(pipe, False)
+                while data:
+                    with self.stop_lock:
+                        if self.stopping.is_set():
+                            break
+                        with contextlib.suppress(BlockingIOError):
+                            data = data[os.write(pipe, data[:65536]):]
+                    select.select([], [pipe], [], POLL)
+            except (BrokenPipeError, OSError, ValueError, AttributeError):  # a closed pipe, or none (a stand-in)
                 pass
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    self.proc.stdin.close()
 
         def read():
             try:
@@ -711,9 +721,11 @@ def proof(init, *, tools, servers, cwd=None):
 
 
 def other_model(event):
-    """An assistant message that names a model other than the pinned one or the command line's own marker."""
+    """An assistant message that names a model other than the pinned one, or the command line's own marker on a
+    message that carries no error (the marker is allowed only on an error message the command line wrote itself)."""
     model = _raw(event, ("message", "model")) if _raw(event, "type") == "assistant" else None  # any type
-    return model is not None and model not in (MODEL, SYNTHETIC)
+    error = _raw(event, "error") is not None or _raw(event, "api_error_status") is not None
+    return model is not None and model != MODEL and not (model == SYNTHETIC and error)
 
 
 def route_stop(state, child, usage, account):
@@ -1058,13 +1070,15 @@ class _Claude:
                 return what, place, {"files": count_files(place), "since": since}
             return what, place, {"since": since}
 
-        def watched(event, child):  # the memory folder a first message names is listed at once (under look)
-            if listed and not named and event.get("type") == "system" and event.get("subtype") == "init":
-                named["auto"] = memory_folder(event, folder)
-                if named["auto"]:  # a line that cannot be written fails the handler: the child is stopped
-                    note_left(left, entry, self.home, look=[placed("memory folder", named["auto"])])
-                    named["listed"] = True
-            on_event(event, child)
+        def watched(event, child):  # the proof first; then the memory folder a first message names is listed at once
+            try:  # a line that cannot be written fails the handler (the child is stopped), never hides a failed proof
+                on_event(event, child)
+            finally:
+                if listed and not named and event.get("type") == "system" and event.get("subtype") == "init":
+                    named["auto"] = memory_folder(event, folder)
+                    if named["auto"]:
+                        note_left(left, entry, self.home, look=[placed("memory folder", named["auto"])])
+                        named["listed"] = True
 
         try:
             before = [] if existed(folder) is False else [("session folder", folder)]  # or cannot tell: look only

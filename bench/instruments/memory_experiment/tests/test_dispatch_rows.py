@@ -2552,11 +2552,12 @@ def test_a_first_message_that_fails_its_proof_stops_the_run(built, tmp_path, pla
         judge.mark(judged_item())
 
 
-@pytest.mark.parametrize("model, stops", [("claude-generated-other", True), ("<synthetic>", False),
+@pytest.mark.parametrize("model, stops", [("claude-generated-other", True), ("<synthetic>", True),
                                           (claude_route.MODEL, False), (7, True)])
 def test_a_message_of_another_model_stops_the_run(built, tmp_path, places, model, stops):
-    """Route order, point 2: every assistant message names the pinned model or the command line's own marker for a
-    message it makes itself; another model is unsound and stops the run with the word "model"."""
+    """Route order, point 2 (and 2x of its review): every assistant message names the pinned model, or the command
+    line's own marker on an error message it wrote itself; another model, or the marker on a message that carries no
+    error, is unsound and stops the run with the word "model"."""
     rule = {"steps": [{"call": "mcp__store__lcm_grep", "arguments": {"query": "beans"}},
                       {"reply": "row 1", "message": {"model": model}}]}
     if stops:
@@ -2571,6 +2572,8 @@ def test_a_message_of_another_model_stops_the_run(built, tmp_path, places, model
     assert claude_route.stream_fault(SimpleNamespace(
         events=[{"type": "assistant", "message": {"model": model}}], crashed=None, failed=None, artifact_error=None,
         bad_bytes=0, bad_lines=0)) == ("a message came from another model" if stops else None)
+    for error in ({"error": "model_not_found"}, {"api_error_status": 404}):  # the marker on an error message: allowed
+        assert not claude_route.other_model({"type": "assistant", "message": {"model": "<synthetic>"}, **error})
 
 
 def test_a_route_stop_stops_the_whole_invocation(built, tmp_path, places, monkeypatch, capsys):
@@ -2609,7 +2612,7 @@ def test_a_route_stop_stops_the_whole_invocation(built, tmp_path, places, monkey
 @pytest.mark.parametrize("where", ["session folder", "memory folder"])
 def test_a_place_to_look_at_records_its_files_and_the_launch(tmp_path, places, monkeypatch, where):
     """Route order, point 3: a place only to look at is listed with the files it held when listed and the launch's
-    second; the README's command lists what the run made there after it."""
+    second; the README's command (macOS) lists the files newer than it, which the reader then opens one by one."""
     import subprocess
     import time
 
@@ -2633,11 +2636,14 @@ def test_a_place_to_look_at_records_its_files_and_the_launch(tmp_path, places, m
     [lines] = entries_of(judge.private / reader.LEFT).values()
     [looked] = [p for line in lines for p in line.get("look", []) if p["location"] == where and "since" in p]
     assert looked["files"] == 0 and isinstance(looked["since"], int) and looked["since"] <= time.time()
-    newer = "-newerBt" if sys.platform == "darwin" else "-newerct"  # birth time; elsewhere the change time
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(looked["since"] - 1))  # in or after its second
-    listed = subprocess.run(["find", str(place), "-type", "f", newer, stamp],  # the README's command
-                            capture_output=True, text=True).stdout.split()
-    assert listed == [str(place / "made-by-the-run")] and states(lines) == ["pending"]
+    assert states(lines) == ["pending"]
+    readme = run.Path(run.__file__).with_name("README.md").read_text()
+    assert "remove only a file that holds the run's own text" in " ".join(readme.split())
+    if sys.platform == "darwin":  # the README's own command, as written there
+        command = re.search(r'`(find "\$PLACE" -type f -newerBt .+?)`', " ".join(readme.split())).group(1)
+        listed = subprocess.run(["/bin/bash", "-c", command], capture_output=True, text=True, env={
+            "PATH": "/usr/bin:/bin", "PLACE": str(place), "SINCE": str(looked["since"])}).stdout.split()
+        assert listed == [str(place / "made-by-the-run")]
 
 
 def test_an_interrupt_before_the_handler_ends_with_the_fixed_line(tmp_path, monkeypatch, capsys):
@@ -2658,7 +2664,8 @@ def test_an_interrupt_before_the_handler_ends_with_the_fixed_line(tmp_path, monk
 @pytest.mark.parametrize("version, shown", [("12", "integrity ok; schema version 12\n"),
                                             ("generated marker", "the SQLite check failed\n"),
                                             (None, "the SQLite check failed\n"),
-                                            ("1234567890", "the SQLite check failed\n")])
+                                            ("1234567890", "the SQLite check failed\n"),
+                                            ("12\x00generated marker", "the SQLite check failed\n")])
 def test_the_readmes_check_of_the_copy_prints_only_validated_values(tmp_path, version, shown):
     """Route order, point 5: the README's SQLite check prints a validated schema number and the integrity word,
     or one fixed line; never a value of the store."""
@@ -2697,3 +2704,85 @@ def test_an_interrupt_while_the_command_loads_ends_with_the_fixed_line(tmp_path)
     done = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, env=env, timeout=120)
     assert (done.returncode, done.stdout) == (130, "")
     assert done.stderr == "memory experiment interrupted; run the same command to continue the run\n"
+
+
+def test_a_failed_proof_stops_the_run_even_when_the_list_fails(built, tmp_path, places, monkeypatch, capsys):
+    """Review of the route order, 1a (the reviewer's case): the first message fails its proof AND the line for its
+    memory folder cannot be written: the proof is checked first, so the run stops at once (exit 78, one session)."""
+    memory = tmp_path / "memory-outside"
+    memory.mkdir()
+    rules = [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"init": {
+        "served_by_anthropic": False, "memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "row 9"}]}]
+    program = fake(tmp_path, rules, [{"steps": [{"reply": "right"}]}])
+    account = login(program, places)
+    route, judge = claude_route.ClaudeReader(account), claude_route.ClaudeJudge(account)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: route})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: judge})
+    note = claude_route.note_left
+
+    def failing(path, entry, home, state=None, **found):
+        if any(place[0] == "memory folder" for place in found.get("look", [])):
+            raise OSError("generated")
+        return note(path, entry, home, state, **found)
+
+    monkeypatch.setattr(claude_route, "note_left", failing)
+    args = ["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--spacing", "0"]
+    assert run.main(args) == 78 and capsys.readouterr().err == reader.RouteStop("provider").line + "\n"
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+
+
+def test_no_prompt_is_written_after_a_rejected_proof(tmp_path):
+    """Review of the route order, 1b: a stand-in that sends a rejected first message before it reads its input never
+    receives the prompt once the stop is decided (the writer is held until then, as the reviewer's probe did)."""
+    import time
+
+    stand_in = ("import json, os, signal, sys\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "print(json.dumps({'type': 'system', 'subtype': 'init', 'served_by_anthropic': False}), flush=True)\n"
+                "print(json.dumps({'type': 'receipt', 'got': sys.stdin.read()}), flush=True)\n")
+    child = claude_route.Child([sys.executable, "-B", "-c", stand_in], {"PATH": "/usr/bin:/bin"}, str(tmp_path))
+    state = {"seen": 0, "proof": None}
+
+    class Held(str):  # the writer reaches its prompt only once the proof was rejected and the stop decided
+        def encode(self, *args):
+            assert child.stopping.wait(5)
+            return super().encode(*args)
+
+    child.start(Held("generated prompt"), lambda event, c: claude_route.first_message(state, event, c, tools=[],
+                                                                                      servers=[]))
+    child.wait(time.monotonic() + 30)
+    assert state["proof"] and [e.get("got") for e in child.events if e.get("type") == "receipt"] in ([], [""])
+
+
+def test_an_interrupt_during_a_route_stop_keeps_its_word():
+    """Review of the route order, 1c: an interrupt counted while a stop is on its way out ends the run as an
+    interrupt, and the stopped session keeps its own word among the abandoned ones ("route stop", never "provider
+    stop"); a provider stop keeps "provider stop"."""
+    import signal
+
+    for stop, word in ((reader.RouteStop("provider"), "route stop"), (reader.ProviderStop({}), "provider stop")):
+        stop.usage = {"sessions": 1}
+        with pytest.raises(KeyboardInterrupt) as raised:
+            with reader.INTERRUPTS.counted():
+                signal.raise_signal(signal.SIGINT)  # counted by the run's handler, never raised
+                raise stop
+        assert raised.value.outcome == word and raised.value.usage == {"sessions": 1}
+
+
+def test_an_interrupt_while_a_judges_route_stop_leaves_keeps_its_word(tmp_path, places, monkeypatch):
+    """Review of the route order, 1c (bot threads on reader.py and on ``ClaudeJudge.mark``): an interrupt counted
+    while the judge's route stop is on its way out ends as an interrupt that keeps the word "route stop"."""
+    import signal
+
+    judge = judge_on(tmp_path, places, [{"init": {"served_by_anthropic": False}, "steps": [{"reply": "right"}]}])
+    stop = claude_route.route_stop
+
+    def interrupted(*args):
+        signal.raise_signal(signal.SIGINT)  # after the judge's own look at the count: the stop is leaving
+        return stop(*args)
+
+    monkeypatch.setattr(claude_route, "route_stop", interrupted)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        judge.mark(judged_item())
+    assert raised.value.outcome == "route stop" and isinstance(raised.value.__cause__, reader.RouteStop)

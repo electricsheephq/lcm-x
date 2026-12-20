@@ -153,6 +153,7 @@ def unwrap(text):
 
 class ProviderStop(RuntimeError):
     """A provider failure stops the invocation, never an arm's settled result."""
+    outcome = "provider stop"  # the word of its session among the abandoned ones (a route stop has its own)
 
     def __init__(self, details):
         self.details, self.kind = details, "reader"
@@ -511,7 +512,7 @@ class _Interrupts:
                 caught = None
         if main and self.count:
             stop = {"usage": getattr(caught, "usage", None) or (self.ran or {}).get("usage"),
-                    "outcome": "provider stop"} if isinstance(caught, ProviderStop) else {}
+                    "outcome": caught.outcome} if isinstance(caught, ProviderStop) else {}
             self.end(caught, **{**(self.ran or {}), **stop})
         if caught is not None:
             raise caught
