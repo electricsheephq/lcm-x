@@ -1608,12 +1608,12 @@ from bench.instruments.memory_experiment import asof, run
 if mode == "product":  # the control: only the tool's own connections protected
     asof.temp_in_memory = run.temp_in_memory = lambda: (lambda: None)
 
-def touched(step):
+def touched(step):  # [a file was made in the watched folder, what the step returned]
     seen.clear()
     before = os.stat(watched).st_mtime_ns
-    step()
+    code = step()
     time.sleep(0.05)
-    return bool(seen) or os.stat(watched).st_mtime_ns != before or bool(os.listdir(watched))
+    return [bool(seen) or os.stat(watched).st_mtime_ns != before or bool(os.listdir(watched)), code]
 """
 
 MAIN = WATCH + """
@@ -1626,8 +1626,13 @@ open(out, "w").write(json.dumps(found))
 """
 
 GATE = WATCH + """
+import io
 from bench.instruments.memory_experiment import gate_server
+sys.stdout = protocol = io.StringIO()  # the gate's answers, read back below
 found = touched(lambda: gate_server.main([sys.argv[4]]))
+answers = [json.loads(line) for line in protocol.getvalue().splitlines() if line.strip()]
+found.append(len(answers) == int(sys.argv[5]) and all(
+    "error" not in a and not a.get("result", {}).get("isError") for a in answers))  # every call answered, no error
 done.set()
 open(out, "w").write(json.dumps(found))
 """
@@ -1688,9 +1693,9 @@ def test_no_text_of_a_store_reaches_a_temp_folder_stage_1_stage_2_and_read(tmp_p
             "read": ["read", "--out", str(out)]})
 
     control = fresh(MAIN, tmp_path, "control", "product", stages("control"))
-    assert control["stage 2"], control  # the product's connections spill there without it, and the watch sees it
+    assert control["stage 2"] == [True, 0], control  # the product's connections spill there without it, seen
     protected = fresh(MAIN, tmp_path, "protected", "on", stages("protected"))
-    assert protected == {"stage 1": False, "stage 2": False, "read": False,
+    assert protected == {"stage 1": [False, 0], "stage 2": [False, 0], "read": [False, 0],  # each command succeeded
                          "the product's own name for connect is the protected one": True}
 
 
@@ -1704,9 +1709,9 @@ def test_the_gates_connections_keep_their_temporary_data_out_of_its_temp_folder(
              *[{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "lcm_grep", "arguments": {
                  "query": query}}} for i, query in ((2, "beans"),)]]
     lines = "".join(json.dumps(call) + "\n" for call in calls)
-    assert fresh(GATE, tmp_path, "gate-control", "product", spec, stdin=lines) is True
+    assert fresh(GATE, tmp_path, "gate-control", "product", spec, len(calls), stdin=lines) == [True, 0, True]
     run.Path(spec).with_name("gate-A.jsonl").unlink()  # the gate's log is made new by each server
-    assert fresh(GATE, tmp_path, "gate-protected", "on", spec, stdin=lines) is False
+    assert fresh(GATE, tmp_path, "gate-protected", "on", spec, len(calls), stdin=lines) == [False, 0, True]
 
 
 def judged_item():
@@ -1755,6 +1760,12 @@ def saving(places, *, session=False, working=False, then=None):
     return started
 
 
+def states(lines):
+    """The states of an entry's lines; a line that only adds a place to look at (a memory folder named by the first
+    message, written as soon as it is known) has none and is left out here."""
+    return [line.get("state") for line in lines if set(line) != {"entry", "look"}]
+
+
 def test_what_the_command_line_leaves_is_listed_privately_and_nothing_is_deleted(tmp_path, places, monkeypatch):
     """Points 1 and 2: the folders this session owns are listed before its launch, pending (mode 600, one under the
     command line's home relative to it); a saved session fails the call and the entry stays pending; the tool
@@ -1767,7 +1778,7 @@ def test_what_the_command_line_leaves_is_listed_privately_and_nothing_is_deleted
     still_hermetic(tmp_path)
     listed = judge.private / reader.LEFT
     [lines] = entries_of(listed).values()
-    assert listed.stat().st_mode & 0o777 == 0o600 and [line.get("state") for line in lines] == ["pending"]
+    assert listed.stat().st_mode & 0o777 == 0o600 and states(lines) == ["pending"]
     assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder", "session folder"]
     assert place_of(lines[0]["delete"][0], places.home).exists()  # nothing was deleted: the file is still there
     assert place_of(lines[0]["delete"][2], places.home).exists()
@@ -1789,7 +1800,7 @@ def test_an_end_that_is_not_clean_leaves_the_entry_pending(tmp_path, places, mon
             judge.mark(judged_item())
     still_hermetic(tmp_path)
     [lines] = entries_of(judge.private / reader.LEFT).values()
-    assert [line.get("state") for line in lines] == ["pending"]
+    assert states(lines) == ["pending"]
     assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder", "session folder"]
 
 
@@ -1808,7 +1819,7 @@ def test_the_entry_is_pending_before_the_launch_and_clean_after_a_clean_end(tmp_
         assert judge.mark(judged_item()) == "right"
     [[before]] = seen
     assert before["state"] == "pending" and len(before["delete"]) == 3
-    assert [line.get("state") for line in left_lines(judge.private / reader.LEFT)] == ["pending", "clean"]
+    assert states(left_lines(judge.private / reader.LEFT)) == ["pending", "clean"]
     assert "left_by_command_line" not in chain.audit_of(judge.private)
 
 
@@ -1864,7 +1875,7 @@ def test_a_session_folder_that_existed_before_is_on_the_list_from_the_start(tmp_
             judge.mark(judged_item())
     still_hermetic(tmp_path)
     [lines] = entries_of(judge.private / reader.LEFT).values()
-    assert [line.get("state") for line in lines] == ["pending"]
+    assert states(lines) == ["pending"]
     assert [place_of(place, places.home) for place in lines[0]["look"]] == [existing]
     assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder"]
 
@@ -1906,13 +1917,206 @@ def test_a_half_written_line_never_stops_the_record_and_counts_as_pending(tmp_pa
     assert chain.audit_of(private)["left_by_command_line"] == 3
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="a folder's mode does not bind the superuser")
+@pytest.mark.parametrize("check", ["the login check", "a session"])
+def test_a_folder_whose_earlier_existence_cannot_be_told_is_only_looked_at(tmp_path, places, monkeypatch, check):
+    """Round 4, point 1 (and 3): when the projects folder cannot be read, the tool cannot tell whether the session
+    folder existed before: it is listed under look, never under delete, and the entry stays pending."""
+    projects = places.home / ".claude" / "projects"
+    projects.mkdir(parents=True)
+    listed = tmp_path / "home-list.jsonl"
+    judge = judge_on(tmp_path, places) if check == "a session" else None
+    projects.chmod(0)
+    try:
+        with monkeypatch.context() as m:
+            if check == "the login check":
+                m.setattr(claude_route, "_polled", lambda *a, **k: (_ for _ in ()).throw(reader.Stuck("generated")))
+                with pytest.raises(reader.Stuck):
+                    claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp, left=listed)
+            else:
+                with pytest.raises(claude_route.RouteError, match="could not be inspected"):
+                    judge.mark(judged_item())
+                listed = judge.private / reader.LEFT
+    finally:
+        projects.chmod(0o700)
+    [lines] = entries_of(listed).values()
+    assert states(lines) == ["pending"]
+    assert [place["location"] for place in lines[0]["look"]] == ["session folder"]
+    assert "session folder" not in [place["location"] for place in lines[0]["delete"]]
+
+
+def test_a_memory_folder_named_by_the_first_message_is_listed_at_once(tmp_path, places, monkeypatch):
+    """Round 4, point 2: the memory folder the first message names (outside the session folder) is on the list as
+    soon as that message arrives, under look, so a stuck end after it does not lose it."""
+    judge = judge_on(tmp_path, places)
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+        m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
+        with pytest.raises(reader.Stuck):
+            judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert states(lines) == ["pending"]
+    assert [(place["location"], place.get("path")) for line in lines for place in line.get("look", [])] == [
+        ("memory folder", "/nonexistent/fake/memory")]
+
+
+def test_a_session_refused_before_its_launch_for_its_folder_stays_pending(tmp_path, places, monkeypatch):
+    """Round 4, point 3: a session refused before its launch because its folder was not empty is not clean."""
+    judge = judge_on(tmp_path, places)
+    existing = places.home / ".claude" / "projects" / "existed-before"
+    existing.mkdir(parents=True)
+    (existing / "generated-session").write_text("generated")
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "session_folder", lambda cwd, home: existing)
+        with pytest.raises(claude_route.RouteError, match="not empty"):
+            judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert states(lines) == ["pending"] and chain.audit_of(judge.private)["left_by_command_line"] == 1
+
+
+def run_built(tmp_path):
+    """The continued conversation built for one case (stage 1), as the route's tests build it."""
+    from bench.instruments.memory_experiment import fixture
+
+    base = tmp_path / "built-source"
+    (base / "home").mkdir(mode=0o700, parents=True)
+    info = fixture.continued(base / "store.sqlite3", base / "home")
+    cases = base / "cases.jsonl"
+    cases.write_text(json.dumps({"turn": info["turns"]["turn"], "question": fixtures.QUESTION, "expected": "row 1",
+                                 "holds": 1, "kind": "old fact"}) + "\n", encoding="utf-8")
+    run.asof(base / "store.sqlite3", base / "home" / "lcm_payloads", cases, base / "out")
+    return SimpleNamespace(out=base / "out", cases=cases, turn=info["turns"]["turn"])
+
+
+def pressure(monkeypatch, *levels):
+    """A stand-in for the system's reading: the levels in turn (the last one repeats); the waits are short."""
+    seen = []
+
+    def read():
+        seen.append(levels[min(len(seen), len(levels) - 1)])
+        return seen[-1]
+
+    monkeypatch.setattr(claude_route, "memory_pressure", read)
+    monkeypatch.setattr(claude_route, "PRESSURE_POLL", 0.02)
+    monkeypatch.setattr(claude_route, "POLL", 0.01)
+    return seen
+
+
+@pytest.mark.parametrize("levels", [(1,), (4, 2, 1)])
+def test_the_memory_pressure_gate_waits_for_a_normal_reading(tmp_path, places, monkeypatch, levels):
+    """Round 4, point 5: normal, the session runs; not normal, then normal, it runs after the wait."""
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    seen = pressure(monkeypatch, *levels)
+    assert judge.mark(judged_item()) == "right" and seen == list(levels)
+
+
+def test_the_memory_pressure_gate_stops_the_run_when_it_stays_high(tmp_path, places, monkeypatch, capsys):
+    """Round 4, point 5: not normal for the whole wait: nothing is launched, the command exits 76 with its one line,
+    as at a provider stop with its own word in the audit and no public record; the same command then continues."""
+    built = run_built(tmp_path)
+    program = fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}])
+    argv = ["chain", "--built", str(built.out), "--cases", str(built.cases), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--claude", program, "--claude-home", str(places.home),
+            "--claude-temp", str(places.temp), "--spacing", "0", "--memory-pressure-gate"]
+    pressure(monkeypatch, 4)
+    monkeypatch.setattr(claude_route, "PRESSURE_WAIT", 0.05)
+    assert run.main(argv) == 76 and capsys.readouterr().err == reader.MemoryPressure.line + "\n"
+    audit = json.loads((tmp_path / "run" / chain.PRIVATE / "audit.json").read_text())
+    assert audit["last_provider_stop"] == {"error": "memory pressure"} and audit["provider_stops"]["reader"] == 1
+    assert not (tmp_path / "run" / chain.PUBLIC).exists()
+    assert not [r for r in records_of(program) if "-p" in r["args"]]  # nothing was launched
+    pressure(monkeypatch, 1)
+    assert run.main(argv) == 0
+    record = chain.read.load_public(tmp_path / "run" / chain.PUBLIC, chain.RUN)
+    assert record["complete"] and record["last_provider_stop"] == {"error": "memory pressure"}
+
+
+def test_the_memory_pressure_gate_is_refused_without_a_reading(tmp_path, monkeypatch, capsys):
+    """Round 4, point 5: where the system gives no reading the option refuses to start the run."""
+    monkeypatch.setattr(claude_route, "memory_pressure", lambda: None)
+    checked = []  # refused before the login check launches anything
+    monkeypatch.setattr(claude_route.Account, "check", lambda *a, **k: checked.append(1))
+    assert run.main(["chain", "--built", str(tmp_path), "--cases", str(tmp_path / "c"), "--out", str(tmp_path / "o"),
+                     "--reader", "claude-p", "--judge", "claude-p", "--memory-pressure-gate"]) == 2
+    assert capsys.readouterr().err == ("memory experiment failed: --memory-pressure-gate needs the system's memory "
+                                       "pressure, and this system gives none\n") and not checked
+
+
+def test_an_interrupt_ends_the_memory_pressure_wait(tmp_path, places, monkeypatch):
+    """Round 4, point 5: a counted interrupt in the wait ends it like any pause; nothing is launched."""
+    import signal
+    import time
+
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    pressure(monkeypatch, 4)
+    monkeypatch.setattr(claude_route, "memory_pressure", lambda: signal.raise_signal(signal.SIGINT) or 4)
+    launched = []
+    monkeypatch.setattr(claude_route.Child, "start", lambda *a: launched.append(1))
+    started = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        judge.mark(judged_item())
+    assert not launched and time.monotonic() - started < 5
+
+
+def test_the_export_limit_stops_the_run_before_any_session(tmp_path, capsys):
+    """Round 4, point 6: an export over --max-export-bytes stops the run before any session, exit 77 and one line
+    of numbers; one under or at the limit runs."""
+    built = run_built(tmp_path)
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps([{"question": fixtures.QUESTION, "steps": [{"reply": "row 1"}]}]), encoding="utf-8")
+
+    def chained(name, limit):
+        return run.main(["chain", "--built", str(built.out), "--cases", str(built.cases), "--out", str(tmp_path / name),
+                         "--reader", "scripted", "--reader-script", str(rules), "--judge", "scripted",
+                         "--max-export-bytes", str(limit)])
+
+    assert chained("first", 10 ** 12) == 0
+    size = (tmp_path / "first" / chain.PRIVATE / f"export-{built.turn}.jsonl").stat().st_size
+    capsys.readouterr()
+    assert [chained(name, limit) for name, limit in (("under", size + 1), ("equal", size))] == [0, 0]
+    assert chained("over", size - 1) == 77
+    assert capsys.readouterr().err == (f"memory experiment stopped: a moment's export is {size} bytes, over the limit "
+                                       f"of {size - 1} bytes\n")
+    assert not list((tmp_path / "over" / chain.PRIVATE / chain.CASES).iterdir())  # no case was run
+    assert not (tmp_path / "over" / chain.PUBLIC).exists()
+
+
+def test_the_command_line_route_never_loads_the_export(tmp_path, places, monkeypatch):
+    """Round 4, point 7: on the command-line route the main process builds and checks the export but never loads
+    its records (the tool server reads the file); the scripted route still does."""
+    built = run_built(tmp_path)
+    judge = judge_on(tmp_path, places)
+    loaded, load = [], prompt.load_export
+    monkeypatch.setattr(prompt, "load_export", lambda path: loaded.append(path) or load(path))
+    chain.chain(built.out, built.cases, tmp_path / "run", claude_route.ClaudeReader(judge.account), judge)
+    assert not loaded and (tmp_path / "run" / chain.PRIVATE / f"export-{built.turn}.jsonl").exists()
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps([{"question": fixtures.QUESTION, "steps": [{"reply": "row 1"}]}]), encoding="utf-8")
+    assert run.main(["chain", "--built", str(built.out), "--cases", str(built.cases), "--out", str(tmp_path / "s"),
+                     "--reader", "scripted", "--reader-script", str(rules), "--judge", "scripted"]) == 0
+    assert len(loaded) == 2  # the scripted route: the case's moment and the controls'
+
+
+@pytest.mark.parametrize("text", ["", '{"id": 1}\n{"id": 2}\n', '{"id": 1}\n{"id": 2}', "x" * (3 << 20)])
+def test_the_streamed_hash_is_the_whole_files_hash(tmp_path, text):
+    """Round 4, point 8: the export's hash read in blocks equals the hash of the whole file: empty, whole lines,
+    a last line without its newline, and more than one block."""
+    import hashlib
+
+    path = tmp_path / "export.jsonl"
+    path.write_text(text, encoding="utf-8")
+    assert prompt.file_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def test_the_login_check_lists_its_own_folder(tmp_path, places):
     """Point 2: the login and version checks make a working folder (and the command line may make its session
     folder): listed pending before, clean after, in the list it is given (the isolated home's, from run.py)."""
     listed = tmp_path / "home-list.jsonl"
     claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp, left=listed)
     lines = left_lines(listed)
-    assert [line.get("state") for line in lines] == ["pending", "clean"]
+    assert states(lines) == ["pending", "clean"]
     assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "session folder"]
 
 
@@ -1931,7 +2135,7 @@ def test_a_file_left_in_the_working_folder_is_listed_and_a_saved_session_fails(t
             assert judge.mark(judged_item()) == "right"
     assert chain.audit_of(judge.private)["left_by_command_line"] == 1
     [lines] = entries_of(judge.private / reader.LEFT).values()
-    assert [line.get("state") for line in lines] == ["pending"]
+    assert states(lines) == ["pending"]
 
 
 def test_the_record_counts_the_entries_that_are_not_clean(tmp_path):

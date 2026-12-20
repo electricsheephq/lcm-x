@@ -55,7 +55,7 @@ RUN = {
     "reserve": int, "cap": int, "step_seconds": read.number, "seed": int, "cases_sha256": read.keyed_hash,
     "complete": bool, "drawn_for_person": int, "judgings_repeated?": int, "left_by_command_line?": int,
     "provider_stops?": {kind: int for kind in KINDS_OF_SESSION},
-    "last_provider_stop?": {"status?": read.number, "error?": PROVIDER_ERRORS},
+    "last_provider_stop?": {"status?": read.number, "error?": (*PROVIDER_ERRORS, reader.MEMORY_PRESSURE)},
     "cases": [{"case": int, "kind": KINDS, "moment?": int, "reason?": REASONS + prompt.CASE_REASONS,
                "summaries_left?": int, "tail_left?": int,
                "arms": {f"{arm}?": {"mark?": marks.MARKS + marks.ACTION_MARKS + (marks.FAILED, marks.LIMIT, marks.ROOM),
@@ -202,8 +202,9 @@ def open_run(out, state):
     return key
 
 
-def moment_records(moment, private, turn, reuse=True, expected=None):
-    """The moment's export, kept when whole, else built again."""
+def moment_records(moment, private, turn, reuse=True, expected=None, load=True):
+    """The moment's export, kept when whole, else built again; its records, loaded only with ``load`` (the scripted
+    route's gate in this process; a session's tool server reads the file itself)."""
     from .check import checked_fingerprint as fingerprint
 
     expected = expected if expected is not None else fingerprint(moment.db.parent)
@@ -212,7 +213,7 @@ def moment_records(moment, private, turn, reuse=True, expected=None):
         prompt.export(moment, path)
     if prompt.kept_export(path, expected) is None:
         raise MomentChanged("the export does not match its moment files")
-    return prompt.load_export(path)
+    return prompt.load_export(path) if load else None
 
 
 def check_moment(built, turn, expected, private):
@@ -436,9 +437,10 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
         with clock.at(moment.t_time):
             stack.enter_context(moment)
         store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
-        records = moment_records(moment, private, turn, expected=hashes[turn])
+        records = moment_records(moment, private, turn, expected=hashes[turn],
+                                 load=not isinstance(route, reader.SessionRoute))
         export = private / f"export-{turn}.jsonl"
-        base = {**(session or {}), "export": str(export), "export_sha256": sha256(export.read_bytes()).hexdigest()}
+        base = {**(session or {}), "export": str(export), "export_sha256": prompt.file_sha256(export)}
         for arm in todo:
             tools = reader.Gate(arm, moment).definitions
             shown = prompt.control(moment.t_time, arm, tools)
@@ -458,7 +460,7 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
 
 @reader.INTERRUPTS.counted()  # the run's one handler when nothing installed it; the run's outcome, decided once
 def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers=prompt.ANSWERS,
-          reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS):
+          reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS, max_export_bytes=None):
     """Run every case of every built moment on every arm, mark the replies and write the records."""
     reader.check_seconds(step_seconds)
     reader.check_tokens(window, reserve)
@@ -482,7 +484,7 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             raise RehearsalError("a previous process group is not proved stopped; verify cleanup before retrying")
         try:
             return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
-                          cap=cap, step_seconds=step_seconds, kind=kind)
+                          cap=cap, step_seconds=step_seconds, kind=kind, max_export_bytes=max_export_bytes)
         except (reader.ProviderStop, KeyboardInterrupt) as error:
             private = out / PRIVATE
             for owner in (route, judge):  # every stop of the run starts the "unknown" streak again
@@ -507,7 +509,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
             raise
 
 
-def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, cap, step_seconds, kind):
+def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, cap, step_seconds, kind,
+           max_export_bytes=None):
     from hermes_lcm.mcp_reader import StoreReader
 
     if getattr(route, "name", None) not in reader.NAMES or not isinstance(route, reader.Route) or \
@@ -543,6 +546,15 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         (private / "route").mkdir(mode=0o700, exist_ok=True)
         session = {"root": str(Path(__file__).resolve().parents[3]), "counter": kind, "private": str(private / "route"),
                    "home": os.environ.get("HERMES_HOME") or os.environ.get("HOME") or ""}
+    if max_export_bytes is not None:  # every export this run may use, made or kept and measured before any session
+        for turn in hashes:
+            with ExitStack() as stack:
+                moment = prompt.Moment.from_folder(folder(built, turn))
+                with clock.at(moment.t_time):
+                    stack.enter_context(moment)
+                moment_records(moment, private, turn, reuse=turn != interrupted, expected=hashes[turn], load=False)
+            if (size := (private / f"export-{turn}.jsonl").stat().st_size) > max_export_bytes:
+                raise reader.ExportTooLarge(size, max_export_bytes)
     for turn in dict.fromkeys(case["turn"] for case in cases):  # a missing tools.json is built again
         members = [i for i, entry in enumerate(stage1["cases"]) if entry["turn"] == turn and i not in results]
         for i in [i for i in members if "reason" in stage1["cases"][i]]:
@@ -563,10 +575,11 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             with clock.at(moment.t_time):  # the moment's connections are opened at T
                 stack.enter_context(moment)
             store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
-            records = moment_records(moment, private, turn, reuse=turn != interrupted, expected=hashes[turn])
+            records = moment_records(moment, private, turn, reuse=turn != interrupted, expected=hashes[turn],
+                                     load=not isinstance(route, reader.SessionRoute))
             export = private / f"export-{turn}.jsonl"
             served = session and {**session, "export": str(export),
-                                  "export_sha256": sha256(export.read_bytes()).hexdigest()}
+                                  "export_sha256": prompt.file_sha256(export)}
             tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
             tools_seen.update(tools)
             if load(private / "tools.json") != tools_seen:  # written whole before it is used

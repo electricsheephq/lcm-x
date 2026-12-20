@@ -70,16 +70,25 @@ def _account(args):
     return args.account
 
 
+def _pressure(args):
+    """--memory-pressure-gate is refused where the system gives no reading of its memory pressure."""
+    from .claude_route import memory_pressure
+
+    if args.memory_pressure_gate and memory_pressure() is None:
+        raise RehearsalError("--memory-pressure-gate needs the system's memory pressure, and this system gives none")
+    return args.memory_pressure_gate
+
+
 def _claude_reader(path, args):
     from .claude_route import ClaudeReader
 
-    return ClaudeReader(_account(args), spacing=args.spacing)
+    return ClaudeReader(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
 
 
 def _claude_judge(args):
     from .claude_route import ClaudeJudge
 
-    return ClaudeJudge(_account(args), spacing=args.spacing)
+    return ClaudeJudge(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
 
 
 # The routes a run may name (reader.NAMES, marks.NAMES); a run names both, and there is no default.
@@ -291,6 +300,9 @@ def main(argv=None, *, command=False):
                                            "home from the password database; never a surrounding HOME)")
     ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own temp folder on "
                                            "macOS; required elsewhere)")
+    ask.add_argument("--memory-pressure-gate", action="store_true",
+                     help="before each session, wait while the system's memory pressure is not normal (macOS)")
+    ask.add_argument("--max-export-bytes", type=int, help="stop before any session when a moment's export is larger")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -311,7 +323,7 @@ def _interrupted():
 def _run(args):
     from bench.instruments.exact_rerun_rehearsal.run import isolated_home
 
-    from .reader import INTERRUPTS, ProviderStop, Stuck
+    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, Stuck
 
     guard, undo = None, None
     try:
@@ -336,7 +348,8 @@ def _run(args):
                 check_seconds(seconds), check_spacing(args.spacing), check_tokens(args.window, args.reserve)  # first
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
                                      JUDGES[args.judge](args), window=args.window, answers=args.answers,
-                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds)
+                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds,
+                                     max_export_bytes=args.max_export_bytes)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "read":
                 from . import chain
@@ -351,6 +364,11 @@ def _run(args):
             guard.check()
         print(report, end="")
         return int(failed)
+    except (MemoryPressure, ExportTooLarge) as error:  # the large-store guards (README, "A large store")
+        if INTERRUPTS.pending():
+            return _interrupted()
+        print(error.line, file=sys.stderr)
+        return error.code
     except ProviderStop as error:
         line = str(error)  # made first: an interrupt counted on the stop's way out ends the run as the interrupt
         if INTERRUPTS.pending():

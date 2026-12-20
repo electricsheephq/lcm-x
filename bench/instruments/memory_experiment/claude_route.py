@@ -32,8 +32,8 @@ from types import SimpleNamespace
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .reader import (INTERRUPTS, LEFT, LIMIT, OMITTED, POLL, SessionResult, SessionRoute, Stuck, ProviderStop,
-                     check_spacing)
+from .reader import (INTERRUPTS, LEFT, LIMIT, OMITTED, POLL, MemoryPressure, SessionResult, SessionRoute, Stuck,
+                     ProviderStop, check_spacing)
 from .prompt import whole
 
 MODEL = "claude-opus-5-5"
@@ -190,7 +190,7 @@ class Account:
         claude = os.path.abspath(claude)
         tmp = tempfile.mkdtemp(dir=temp)
         folder, entry, stuck = session_folder(tmp, home), secrets.token_hex(6), False
-        before = [("session folder", folder)] if os.path.lexists(folder) else []  # existed before: look only
+        before = [] if existed(folder) is False else [("session folder", folder)]  # or cannot tell: look only
         try:  # ``left``: the list of the checks' own folders (made before the run folder; README)
             if left is not None:
                 note_left(left, entry, home, "pending", delete=[("working folder", tmp), *([] if before else [
@@ -210,7 +210,7 @@ class Account:
         except (OSError, subprocess.SubprocessError):
             raise RehearsalError("the command line's login check failed") from None
         finally:  # clean only when no group was left unproven (Stuck): its folders gone, none there before
-            if not stuck and _remove_empty(tmp) and not os.path.lexists(folder) and left is not None:
+            if not stuck and _remove_empty(tmp) and existed(folder) is False and left is not None:
                 with contextlib.suppress(OSError):  # else the entry stays pending
                     note_left(left, entry, home, "clean")
         if not isinstance(found, dict) or found.get("loggedIn") is not True or found.get("authMethod") != "claude.ai":
@@ -327,6 +327,24 @@ def kept_cause(kept, what):
     if kept == UNINSPECTED:
         return "the command line's folders could not be inspected"
     return f"the command line kept {kept} files for the {what}" if kept else None
+
+
+def existed(place):
+    """True or False as seen; None when the look failed (say, an inaccessible parent): listed only to look at."""
+    try:
+        os.lstat(place)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def memory_folder(init, folder):
+    """The memory folder a first message names, when it lies outside the session folder (else None)."""
+    paths = init.get("memory_paths") if isinstance(init, dict) else None
+    auto = paths.get("auto") if isinstance(paths, dict) else None
+    return auto if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder) else None
 
 
 def note_left(path, entry, home, state=None, **places):
@@ -901,14 +919,28 @@ def abnormal(child, ends=("end_turn",)):
     return stream_fault(child) or end_fault(child, ends)
 
 
+PRESSURE_POLL, PRESSURE_WAIT = 15, 600  # seconds between two readings; the longest wait before a session
+
+
+def memory_pressure():
+    """The kernel's memory pressure level (macOS; 1 is normal), or None where the system gives no reading."""
+    try:
+        done = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True,
+                              text=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
+        return int(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 class _Claude:
     """What the reader and the judge share: the command line, the account, the folders it uses, the spacing between
     sessions (outside every limit; one clock, the account's, for reader, control and judge) and the session now
     running."""
 
-    def __init__(self, account, *, spacing=0.0, python=None):
+    def __init__(self, account, *, spacing=0.0, python=None, pressure_gate=False):
         check_spacing(spacing)
         self.account, self.claude, self.spacing = account, account.claude, float(spacing)
+        self.pressure_gate = pressure_gate
         self.home, self.temp = account.home, account.temp
         self.python = python or sys.executable
         self.current, self.last = None, None
@@ -926,6 +958,15 @@ class _Claude:
                 break
             time.sleep(min(POLL, left))
             left -= POLL
+        waited = 0
+        while self.pressure_gate and not INTERRUPTS.pending() and memory_pressure() != 1:  # a part of the pause
+            if waited >= PRESSURE_WAIT:  # not normal (or no reading) for the whole wait: nothing is launched
+                raise MemoryPressure()
+            for _ in range(math.ceil(PRESSURE_POLL / POLL)):
+                if INTERRUPTS.pending():
+                    break
+                time.sleep(POLL)
+            waited += PRESSURE_POLL
 
     def cancel(self):
         current = self.current
@@ -971,9 +1012,19 @@ class _Claude:
         folder = session_folder(cwd, self.home)
         marker = Path(raw_path).parent / f"child-{secrets.token_hex(6)}.process.json" if raw_path else None
         cleaned, counted, kept, auto, listed, entry = False, False, 0, None, False, secrets.token_hex(6)
-        owned = [("working folder", cwd), ("temp folder", tmp)]
+        owned, inspected, named = [("working folder", cwd), ("temp folder", tmp)], False, {}
+
+        def watched(event, child):  # the memory folder a first message names is listed at once (under look)
+            if listed and not named and event.get("type") == "system" and event.get("subtype") == "init":
+                named["auto"] = memory_folder(event, folder)
+                if named["auto"]:
+                    with contextlib.suppress(OSError):
+                        note_left(left, entry, self.home, look=[("memory folder", named["auto"])])
+                        named["listed"] = True
+            on_event(event, child)
+
         try:
-            before = [("session folder", folder)] if os.path.lexists(folder) else []  # existed before: look only
+            before = [] if existed(folder) is False else [("session folder", folder)]  # or cannot tell: look only
             owned += [] if before else [("session folder", folder)]  # made by this session, if at all
             if left is not None:
                 try:
@@ -987,6 +1038,7 @@ class _Claude:
                 raise RouteError("the command line's session folder could not be inspected") from None
             if found:
                 raise RouteError("the command line's session folder for a new working folder is not empty")
+            inspected = True  # seen, and empty
             if current["cancelled"].is_set() or INTERRUPTS.pending():
                 raise RouteError("cancelled before the command line started")
             if marker:
@@ -995,7 +1047,7 @@ class _Claude:
             if marker:
                 with whole(marker) as stream:
                     json.dump({"pid": child.proc.pid}, stream)
-            child.start(stdin_text, on_event)
+            child.start(stdin_text, watched)
             if current["cancelled"].is_set():
                 child.stop()
             ended = child.wait(deadline) and not current["cancelled"].is_set()
@@ -1008,8 +1060,7 @@ class _Claude:
             cleaned = True
             child.cancelled = current["cancelled"].is_set() and not child.timed_out
             init = next((e for e in child.events if e.get("type") == "system" and e.get("subtype") == "init"), {})
-            auto = (init.get("memory_paths") or {}).get("auto") if isinstance(init.get("memory_paths"), dict) else None
-            auto = auto if isinstance(auto, str) and auto and not Path(auto).is_relative_to(folder) else None
+            auto = memory_folder(init, folder)
             try:
                 kept = count_files(folder) + (count_files(Path(auto)) if auto else 0)  # that memory folder only
             except OSError:
@@ -1039,10 +1090,11 @@ class _Claude:
             self.current, self.account.ended_at = None, time.monotonic()
             gone = [_remove_empty(cwd), _remove_empty(tmp)]
             launched = current.get("child") is not None
-            look = [("memory folder", auto)] if auto and os.path.lexists(auto) else []  # named by the first message
+            auto = auto or named.get("auto")
+            look = [("memory folder", auto)] if auto and not named.get("listed") and os.path.lexists(auto) else []
             if listed:  # never in place of the session's own end (a stop, an interrupt): else it stays pending
-                with contextlib.suppress(OSError):
-                    if all(gone) and (not launched or (counted and not kept)):  # group gone, folders gone, none kept
+                with contextlib.suppress(OSError):  # clean: inspected empty, group gone, folders gone, none kept
+                    if all(gone) and inspected and (not launched or (counted and not kept)):
                         note_left(left, entry, self.home, "clean")
                     elif look and (kept or not cleaned):
                         note_left(left, entry, self.home, look=look)

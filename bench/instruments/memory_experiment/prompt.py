@@ -487,8 +487,6 @@ def export(moment, path):
     folder, one JSON record per line, newest first: each message with its calls, their ids and the id it answers;
     each summary with its sources and the times it covers; each saved result. Private; written to a temporary name
     and renamed, then its hash beside it, so that an export without its hash is built again."""
-    import hashlib
-
     from hermes_lcm.message_content import normalize_content_value
     from hermes_lcm.store import _message_event_time_sql
 
@@ -548,7 +546,7 @@ def export(moment, path):
         for record in sorted(records, key=newest):
             record.pop("order")
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = file_sha256(path)
     with whole(path.with_name(path.name + ".sha256")) as stream:
         stream.write(digest)
     with whole(path.with_name(path.name + ".moment.json")) as stream:
@@ -569,13 +567,11 @@ def whole(path):
 
 def kept_export(path, moment_hash=None):
     """The export at ``path`` if it is whole (its hash beside it matches), else None."""
-    import hashlib
-
     path = Path(path)
     held = path.with_name(path.name + ".sha256")
     if not (path.exists() and held.exists()):
         return None
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = file_sha256(path)
     if moment_hash is not None:
         try:
             bound = json.loads(path.with_name(path.name + ".moment.json").read_bytes())
@@ -584,6 +580,14 @@ def kept_export(path, moment_hash=None):
         if bound != {"moment": moment_hash, "sha256": digest}:
             return None
     return path if digest == held.read_text(encoding="utf-8") else None
+
+
+def file_sha256(path):
+    """A file's sha256, read in blocks: an export is never held whole in memory for its hash."""
+    import hashlib
+
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def load_export(path):

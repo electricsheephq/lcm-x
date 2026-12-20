@@ -160,6 +160,22 @@ messages (103 MiB, 3,298 summaries, 100 saved results) with 20 evenly spread mom
 memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
 word took 13 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
 
+## A large store
+
+Measured on this Mac (M4 Pro, 64 GB) on a generated store of 4.7 GB (767,222 messages, 7,106 summaries), every
+connection keeping SQLite's temporary data in memory: stage 1 at a late moment peaks at 4.0 GB of resident memory
+(142 s; with the temporary data on disk it would be 0.35 GB, and 3 GB on disk); arm G's export of that moment is
+2.9 GB and building it peaks at 8.0 GB; one case's prompt at 5.0 GB; arm A's tool server at 0.7 GB; arm G's tool
+server at 12.3 GB, because it holds the whole export in memory for the length of each of its sessions. Two options
+of `chain` guard such a run, both off unless given: `--memory-pressure-gate` reads the system's memory pressure
+(macOS: `kern.memorystatus_vm_pressure_level`) before each session's process is launched and waits, reading again
+every 15 seconds, while it is not normal; after 600 seconds the run stops with exit code 76 and one fixed line,
+counted as a provider stop with the word "memory pressure" (the same command does the case again); where no reading
+is available the option refuses to start the run. It applies to claude-p's sessions; the scripted routes launch none. `--max-export-bytes N` makes (or keeps) every moment's export
+before any session and stops with exit code 77 and one line of numbers when one is larger than N; neither stage
+prints the export's size otherwise. Run a large store with an outside watchdog on the whole process tree's total
+resident memory (the main process, the tool server and whatever they start), not on one process.
+
 ## Proof
 
 `tests/` runs two generated conversations (one handed over twice, one whose conversation id goes on in a new
@@ -334,13 +350,15 @@ raw stream and error output are kept as private files. Every file of the route a
 with mode 600 and none is written again after it is removed, except one, appended to: before each session's
 launch the route writes to `private/left-by-command-line.jsonl` (mode 600) an entry "pending" with the folders the
 run made for it (`delete`: the working folder, its temp folder, and the project-session folder under the command
-line's home when it did not exist before the launch, written relative to that home) and, under `look`, that
-project-session folder when it did exist before; a list that cannot be written refuses the session before its
-launch. The entry is marked "clean" only when the child's process group was proven gone, both folders were
-removed and no file was kept (none counted in the session and memory folders); a stuck end, a kill or a cleanup
-that does not finish leaves it pending (an interrupted session whose cleanup finished is clean: nothing of it is left).
-A memory folder the first message names that holds files the command line kept is added under `look`, never under
-`delete`, and the session fails. An append that finds a line cut short (a full disk) ends it first; a line that
+line's home when it was seen not to exist before the launch, written relative to that home) and, under `look`, that
+project-session folder when it existed before or when the tool cannot tell (its parent cannot be read); a list that
+cannot be written refuses the session before its launch. The entry is marked "clean" only when the session folder
+was inspected and found empty before the launch, the child's process group was proven gone, both folders were
+removed and no file was kept (none counted in the session and memory folders); a stuck end, a kill, a cleanup that
+does not finish, or a refusal because the session folder could not be inspected or was not empty leaves it pending
+(an interrupted session whose cleanup finished is clean: nothing of it is left). A memory folder the first message
+names is added under `look` (never `delete`) as soon as that message arrives; one that holds files the command line
+kept fails the session. An append that finds a line cut short (a full disk) ends it first; a line that
 cannot be read counts as one session pending. A file left in the working or temp folder does not fail the session:
 it stays listed and counted. The public record counts the entries that are not clean (`left_by_command_line`), the
 reading prints "Left by the command line: N sessions", and the route deletes nothing under the command line's
@@ -469,7 +487,7 @@ during judging it keeps the reader's reply. No public record is written at the s
 private audit until the next public record is written. Retries followed by an ordinary successful result
 with no session cause are counted and do not change its outcome.
 If an interrupt is counted while a provider stop leaves the run, the command ends with exit code 130 instead
-of 75.
+of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77.
 
 `tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
 the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the
@@ -538,8 +556,8 @@ folders, verify that its process groups have stopped (see the section above).
    than a letter or a digit replaced by `-`, so `/private/var/.../T/tmpe8_6g3ji` gives
    `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
    line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
-   exists is gone already. A folder under `look` existed before the session: look at what the command line saved
-   there, do not delete the folder. Each entry is written before its session starts, so a kill, a stuck end or a
+   exists is gone already. A folder under `look` existed before the session (or the tool could not tell, or the
+   first message named it as the memory folder): look at what the command line saved there, do not delete it. Each entry is written before its session starts, so a kill, a stuck end or a
    cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut short) tells you to
    look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
 2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
