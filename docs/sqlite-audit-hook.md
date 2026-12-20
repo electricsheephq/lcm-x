@@ -55,5 +55,5 @@ in one process share one hook, and each checks only its own locks.
 If LCM-X opened the store through a link, both that opening name and the real
 filename are covered. If a backup replaces a locked store and other code then
 opens it through a link with a different filename, LCM-X's locks on the old
-files stay in place and the opening can damage the store. LCM-X and Hermes
-never open a store that way.
+files stay in place and the opening can damage the store. LCM-X itself never
+opens a store that way; other code that does is not covered.
