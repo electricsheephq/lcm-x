@@ -14571,7 +14571,12 @@ class LCMEngine(
             )
             if (
                 (newest.get("display_metadata") or {}).get(_MODEL_ONLY_DISPLAY_METADATA_KEY)
-                or self._looks_like_active_summary_blob(text_content_for_pattern_matching(content))
+                # Byte-exact copies of pure summaries count as scaffold in ingest reconciliation (#486).
+                or (
+                    isinstance(content, str)
+                    and (end := self._verified_lcm_summary_prefix_end(content)) is not None
+                    and not content[end:].strip()
+                )
                 or content == _OVERFLOW_RECOVERY_PLACEHOLDER
                 or (isinstance(content, str) and re.fullmatch(note_pattern, content))
             ):
