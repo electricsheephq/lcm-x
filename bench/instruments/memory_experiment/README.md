@@ -330,12 +330,18 @@ proved as strictly (its one tool the command line's structured-output tool, no t
 marks by a schema; another tool call or a mark outside the list is a failed judging; its marks are written
 after each call, and its
 raw stream and error output are kept as private files. Every file of the route and the gate server is created new
-with mode 600 and none is written again after it is removed, except one: when the command line kept files, a
-working or temp folder could not be emptied, or a session ended stuck, the route appends to
-`private/left-by-command-line.jsonl` (mode 600) the locations it may have left files in (the working folder, its
-temp folder, the project-session folder and the memory folder under the command line's home, the last two written
-relative to that home); the public record counts them (`left_by_command_line`), the reading prints "Left by the
-command line: N locations", and the route deletes nothing under the command line's home. Counted besides the scripted counts: the provider's
+with mode 600 and none is written again after it is removed, except one, appended to: before each session's
+launch the route writes to `private/left-by-command-line.jsonl` (mode 600) an entry "pending" with the folders the
+run made for it (`delete`: the working folder, its temp folder, and the project-session folder under the command
+line's home when it did not exist before the launch, written relative to that home); a list that cannot be written
+refuses the session before its launch. After an end with both folders removed and no file kept, the entry is
+marked "clean"; a stuck end, a kill, an interrupt or a failed cleanup leaves it pending. A folder that existed
+before and holds files the command line kept (a memory folder the first message names) is added under `look`,
+never under `delete`, and the session fails. A file left in the working or temp folder does not fail the session:
+it stays listed and counted. The public record counts the entries that are not clean (`left_by_command_line`), the
+reading prints "Left by the command line: N sessions", and the route deletes nothing under the command line's
+home. The login and version checks, which run before a run folder exists, list their own working folder the same
+way in `$SCRATCH/home/left-by-command-line.jsonl` (the isolated home). Counted besides the scripted counts: the provider's
 input (uncached and cache writes), cache reads and output, the provider's count of the first request
 (`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions set up
 (`sessions_started`; a session refused before its process was launched is in it) against sessions counted by kind
@@ -518,14 +524,18 @@ A reading leaves private copies of the person's history on the disk. When the re
 after a run that was interrupted, stopped as stuck or given up, delete all of the following. Before a stuck run's
 folders, verify that its process groups have stopped (see the section above).
 
-1. **What the command line left:** each location listed in `$RUN/private/left-by-command-line.jsonl`, if the file
-   exists (read it before you delete `$RUN`). A `home_relative` entry lies under the command line's home
-   (`--claude-home`, else the account's home); a `path` entry is a full path. They are the session's working
-   folder and its temp folder (under `--claude-temp`, else the account's own temp folder), the project-session
-   folder (`.claude/projects/<the working folder's name>`) and the memory folder in it. The tool deletes nothing
-   there itself. After a hard kill, and for the login check (it runs before a run folder exists), no list is
-   written: look in that temp folder for folders the run made (`tmp` and eight random characters) and under the
-   command line's home in `.claude/projects/` for folders named after them.
+1. **What the command line left:** read `$RUN/private/left-by-command-line.jsonl` and
+   `$SCRATCH/home/left-by-command-line.jsonl` (the login and version checks') before you delete those folders.
+   Each line names an `entry`; an entry with a line marked "clean" left nothing. For every other entry, delete
+   each folder under `delete`: the folders the run made for that session (its working folder and its temp folder,
+   under `--claude-temp`, else the account's own temp folder, and the project-session folder under the command
+   line's home, `.claude/projects/` followed by the working folder's full real path with every character other
+   than a letter or a digit replaced by `-`, so `/private/var/.../T/tmpe8_6g3ji` gives
+   `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
+   line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
+   exists is gone already. A folder under `look` existed before the session: look at what the command line saved
+   there, do not delete the folder. Each entry is written before its session starts, so a kill or a stuck end
+   leaves it pending and listed. The tool deletes nothing there itself.
 2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
    prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
    store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the

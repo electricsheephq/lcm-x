@@ -61,10 +61,12 @@ def _account(args):
     import shutil
 
     from .claude_route import Account
+    from .reader import LEFT
 
     path = args.claude or shutil.which("claude")
     if not hasattr(args, "account"):  # one parsed invocation; shared by its reader and judge only
-        args.account = Account.check(path, home=args.claude_home, temp=args.claude_temp)
+        args.account = Account.check(path, home=args.claude_home, temp=args.claude_temp,
+                                     left=Path(os.environ["HOME"]) / LEFT)  # the isolated home: no run folder yet
     return args.account
 
 

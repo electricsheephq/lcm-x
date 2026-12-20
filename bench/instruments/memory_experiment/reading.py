@@ -123,7 +123,7 @@ def render(record, person=None):
                   "| arm | outcome | date given |", "|---|---|---|"]
         lines += [f"| {entry['arm']} | {entry['outcome']} | {entry.get('date', '-')} |" for entry in record["control"]]
     if record.get("left_by_command_line"):  # their list is private; the README says to remove them
-        lines += ["", f"Left by the command line: {record['left_by_command_line']} locations (listed privately)."]
+        lines += ["", f"Left by the command line: {record['left_by_command_line']} sessions (listed privately)."]
     if "sessions_started" in record:  # R8: the provider's counts beside the harness's; R10.2, R10.3
         started, counted = record["sessions_started"], record["sessions_counted"]
         lines += ["", "Sessions (started, counted): " + "; ".join(f"{kind} {started[kind]}, {counted[kind]}"

@@ -728,14 +728,16 @@ def count_repeat(private):
 
 def audit_of(private):
     """The private audit as a record takes it: a saved stop's status that is not a finite number is left out; the
-    locations the command line may have left files in are counted, never named (``claude_route.note_left``)."""
+    sessions whose entry in the list of the command line's folders is not clean are counted, never named."""
     audit = load(private / "audit.json", {})
     stop = audit.get("last_provider_stop")
     if isinstance(stop, dict) and "status" in stop and not read.number(stop["status"]):
         del stop["status"]
-    if (private / reader.LEFT).exists():
-        audit["left_by_command_line"] = sum(1 for line in open(private / reader.LEFT, encoding="utf-8")
-                                            if line.strip())
+    if (private / reader.LEFT).exists():  # the sessions whose entry is not clean
+        lines = [json.loads(line) for line in open(private / reader.LEFT, encoding="utf-8") if line.strip()]
+        left = {line["entry"] for line in lines} - {line["entry"] for line in lines if line.get("state") == "clean"}
+        if left:
+            audit["left_by_command_line"] = len(left)
     return audit
 
 

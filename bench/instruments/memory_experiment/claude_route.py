@@ -182,13 +182,21 @@ class Account:
         return f"Account(kind={self.kind!r})"
 
     @classmethod
-    def check(cls, claude, *, home=None, temp=None):
+    def check(cls, claude, *, home=None, temp=None, left=None):
         home = Path(home or password_home()).resolve()
         temp = checked_temp(temp if temp is not None else system_temp(), named=temp is not None)
         if not claude or not os.path.isfile(claude) or not os.access(claude, os.X_OK):
             raise RehearsalError("the command line `claude` was not found")
         claude = os.path.abspath(claude)
         tmp = tempfile.mkdtemp(dir=temp)
+        folder, entry = session_folder(tmp, home), secrets.token_hex(6)
+        owned = [("working folder", tmp), *([] if os.path.lexists(folder) else [("session folder", folder)])]
+        try:  # ``left``: the list of the checks' own folders (made before the run folder; README)
+            if left is not None:
+                note_left(left, entry, home, "pending", delete=owned)
+        except OSError:
+            _remove_empty(tmp)
+            raise RehearsalError("the list of the login check's folders could not be written") from None
         try:
             env = child_env(claude, tmp, home)
             status = _polled([claude, "auth", "status", "--json"], env, tmp)
@@ -198,7 +206,9 @@ class Account:
         except (OSError, subprocess.SubprocessError):
             raise RehearsalError("the command line's login check failed") from None
         finally:
-            _remove_empty(tmp)
+            if _remove_empty(tmp) and not os.path.lexists(folder) and left is not None:
+                with contextlib.suppress(OSError):  # else the entry stays pending
+                    note_left(left, entry, home, "clean")
         if not isinstance(found, dict) or found.get("loggedIn") is not True or found.get("authMethod") != "claude.ai":
             raise RehearsalError("the command line is not signed in with a subscription login")
         org, plan = found.get("orgId"), found.get("subscriptionType")
@@ -315,17 +325,21 @@ def kept_cause(kept, what):
     return f"the command line kept {kept} files for the {what}" if kept else None
 
 
-def note_left(path, home, places):
-    """One private line for each location the command line may have left files in (README, "After a reading");
-    one under its home is written relative to that home. Appended to, mode 600; nothing is deleted here."""
+def note_left(path, entry, home, state=None, **places):
+    """One line of the private list of where the command line may leave files (README, "After a reading"), for
+    the session ``entry``: ``delete``, the folders this run made for it, written "pending" before its launch;
+    ``look``, folders that existed before (look, do not delete); "clean" once it ended with none left. A location
+    under the command line's home is written relative to it. Appended to, mode 600; nothing is deleted here."""
+    def where(place):
+        place, under = Path(place), Path(place).is_relative_to(home)
+        return {("home_relative" if under else "path"): str(place.relative_to(home) if under else place)}
+
+    line = {"entry": entry, **({"state": state} if state else {}),
+            **{key: [{"location": what, **where(place)} for what, place in found] for key, found in places.items()}}
     descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
     os.fchmod(descriptor, 0o600)
     with open(descriptor, "a", encoding="utf-8") as stream:
-        for what, place in places:
-            place = Path(place)
-            under = place.is_relative_to(home)
-            stream.write(json.dumps({"location": what, ("home_relative" if under else "path"):
-                                     str(place.relative_to(home) if under else place)}) + "\n")
+        stream.write(json.dumps(line) + "\n")
 
 
 def _content_text(content):
@@ -790,7 +804,8 @@ def classify(child):
             return None, {}
         last = tail[-1]
         named = _named(*_evidence(last))  # its stop reason too, as with a result
-        kind = named if field(last, "type") == "assistant" or named == "session" else "provider"
+        kind = "session" if any(_named(*_evidence(e)) == "session" for e in tail) else \
+            named if field(last, "type") == "assistant" else "provider"  # a session cause wins, as with a result
         if kind is None:
             return None, {}
     details = {}
@@ -936,15 +951,17 @@ class _Claude:
     def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None, left=None):
         """One child within the session's deadline (or ``seconds`` from now), input writing included.
         Returns (child, ended by itself, files the command line kept for the folder or ``UNINSPECTED``, the folder's
-        name). When files were kept, a folder could not be emptied, or a child that was launched was not counted
-        (its end not proven: stuck; or a failure after its launch), the locations are written to ``left``."""
+        name). Before the launch the folders this session owns are written to ``left`` as pending (a list that cannot
+        be written refuses the session); they are marked clean only when the folders were removed and nothing was
+        kept; folders that existed before and hold kept files are added to look at, never to delete."""
         deadline = time.monotonic() + seconds if deadline is None else deadline
         current = self.current = self.current or {"cancelled": threading.Event(), "child": None}
         cwd = tempfile.mkdtemp(dir=self.temp)
         tmp = tempfile.mkdtemp(dir=self.temp)
         folder = session_folder(cwd, self.home)
         marker = Path(raw_path).parent / f"child-{secrets.token_hex(6)}.process.json" if raw_path else None
-        cleaned, counted, kept, auto = False, False, 0, None
+        cleaned, counted, kept, auto, listed, entry = False, False, 0, None, False, secrets.token_hex(6)
+        owned = [("working folder", cwd), ("temp folder", tmp)]
         try:
             try:
                 found = count_files(folder)
@@ -954,6 +971,13 @@ class _Claude:
                 raise RouteError("the command line's session folder for a new working folder is not empty")
             if current["cancelled"].is_set() or INTERRUPTS.pending():
                 raise RouteError("cancelled before the command line started")
+            owned += [] if os.path.lexists(folder) else [("session folder", folder)]  # made by this session, if at all
+            if left is not None:
+                try:
+                    note_left(left, entry, self.home, "pending", delete=owned)
+                except OSError:
+                    raise RouteError("the list of what the command line may leave could not be written") from None
+                listed = True
             if marker:
                 private_write(marker, json.dumps({"pid": None}))  # an interrupted launch stays uncertain
             child = current["child"] = Child([self.claude, *flags], child_env(self.claude, tmp, self.home), cwd)
@@ -1004,15 +1028,14 @@ class _Claude:
             self.current, self.account.ended_at = None, time.monotonic()
             gone = [_remove_empty(cwd), _remove_empty(tmp)]
             launched = current.get("child") is not None
-            unproven = launched and not cleaned  # stuck: it may still write, so every location is listed
-            if left is not None and (kept or (launched and not counted) or not all(gone)):
-                places = [("working folder", cwd), ("temp folder", tmp), ("session folder", folder),
-                          ("memory folder", folder / "memory"), *([("memory folder", auto)] if auto else [])]
-                try:
-                    note_left(left, Path(self.home), [(what, place) for what, place in places
-                                                      if unproven or os.path.lexists(place)])
-                except OSError:  # never in place of the session's own end (a stop, an interrupt)
-                    pass
+            look = [(what, place) for what, place in (("session folder", folder), ("memory folder", auto))
+                    if place and ("session folder", place) not in owned and os.path.lexists(place)]
+            if listed:  # never in place of the session's own end (a stop, an interrupt): else it stays pending
+                with contextlib.suppress(OSError):
+                    if all(gone) and (not launched or (counted and not kept)):
+                        note_left(left, entry, self.home, "clean")
+                    elif look and (kept or not cleaned):
+                        note_left(left, entry, self.home, look=look)
 
 
 class ClaudeReader(_Claude, SessionRoute):

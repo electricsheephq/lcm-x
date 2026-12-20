@@ -777,8 +777,8 @@ def test_one_spacing_clock_for_reader_and_judge_and_the_judges_raw_files(built, 
     started = time.monotonic()
     assert judge.mark(item) == "right"
     assert time.monotonic() - started >= 1.9 and judge.last["seconds"] < 1.9  # the pause, outside the call's time
-    files = sorted(path.name.rsplit(".", 1)[-1] for path in judge.private.iterdir())
-    assert files == ["jsonl", "stderr"]
+    files = sorted(path.name.rsplit(".", 1)[-1] for path in judge.private.iterdir() if path.name != reader.LEFT)
+    assert files == ["jsonl", "stderr"]  # beside the list of the command line's folders
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in judge.private.iterdir())
 
 

@@ -1644,87 +1644,188 @@ def left_lines(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def test_what_the_command_line_leaves_is_listed_privately_and_nothing_is_deleted(tmp_path, places, monkeypatch):
-    """Point 3: files the command line kept fail the call and their locations are written to the run folder's
-    private list (mode 600), one under its home relative to that home; the tool deletes none of them."""
-    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
+def entries_of(path):
+    """The list's entries by id: their lines, in order."""
+    found = {}
+    for line in left_lines(path):
+        found.setdefault(line["entry"], []).append(line)
+    return found
+
+
+def place_of(place, home):
+    return home / place["home_relative"] if "home_relative" in place else run.Path(place["path"])
+
+
+def judge_on(tmp_path, places, rules=({"steps": [{"reply": "right"}]},)):
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=list(rules)), places))
     judge.private = tmp_path / "private"
     judge.private.mkdir(mode=0o700)
+    return judge
+
+
+def saving(places, *, session=False, working=False, then=None):
+    """A command line that saves its session, or leaves a file in its working folder, as it starts."""
     start = claude_route.Child.start
 
-    def keeping(child, text, on_event):  # what a command line that saves its session would leave
-        folder = claude_route.session_folder(child.cwd, places.home)
-        folder.mkdir(parents=True)
-        (folder / "generated-session").write_text("generated")
-        (run.Path(child.cwd) / "generated-file").write_text("generated")
-        return start(child, text, on_event)
+    def started(child, text, on_event):
+        if session:
+            folder = claude_route.session_folder(child.cwd, places.home)
+            folder.mkdir(parents=True)
+            (folder / "generated-session").write_text("generated")
+        if working:
+            (run.Path(child.cwd) / "generated-file").write_text("generated")
+        result = start(child, text, on_event)
+        if then:
+            raise then
+        return result
 
+    return started
+
+
+def test_what_the_command_line_leaves_is_listed_privately_and_nothing_is_deleted(tmp_path, places, monkeypatch):
+    """Points 1 and 2: the folders this session owns are listed before its launch, pending (mode 600, one under the
+    command line's home relative to it); a saved session fails the call and the entry stays pending; the tool
+    deletes none of them."""
+    judge = judge_on(tmp_path, places)
     with monkeypatch.context() as m:
-        m.setattr(claude_route.Child, "start", keeping)
+        m.setattr(claude_route.Child, "start", saving(places, session=True, working=True))
         with pytest.raises(claude_route.RouteError, match="kept 1 files"):
             judge.mark(judged_item())
     still_hermetic(tmp_path)
     listed = judge.private / reader.LEFT
-    lines = left_lines(listed)
-    assert listed.stat().st_mode & 0o777 == 0o600
-    assert {line["location"] for line in lines} == {"working folder", "session folder"}
-    for line in lines:
-        place = places.home / line["home_relative"] if "home_relative" in line else run.Path(line["path"])
-        assert place.exists()  # nothing was deleted
-        assert str(places.home.resolve()) not in json.dumps(line)
+    [lines] = entries_of(listed).values()
+    assert listed.stat().st_mode & 0o777 == 0o600 and [line.get("state") for line in lines] == ["pending"]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder", "session folder"]
+    assert place_of(lines[0]["delete"][0], places.home).exists()  # nothing was deleted: the file is still there
+    assert place_of(lines[0]["delete"][2], places.home).exists()
+    assert str(places.home.resolve()) not in listed.read_text()
 
 
-def test_a_session_that_ends_stuck_lists_every_location(tmp_path, places, monkeypatch):
-    """Point 3: a child whose end is not proven may still write: all four locations are listed."""
-    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
-    judge.private = tmp_path / "private"
-    judge.private.mkdir(mode=0o700)
+@pytest.mark.parametrize("end", ["stuck", "a failure after the launch"])
+def test_an_end_that_is_not_clean_leaves_the_entry_pending(tmp_path, places, monkeypatch, end):
+    """Point 2: a stuck child, or one that failed after its launch, leaves the entry pending, with no further
+    write: the list was right before the launch."""
+    judge = judge_on(tmp_path, places)
     with monkeypatch.context() as m:
         m.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
-        m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
-        with pytest.raises(reader.Stuck):
+        if end == "stuck":
+            m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
+        else:
+            m.setattr(claude_route.Child, "start", saving(places, session=True, then=ValueError("generated")))
+        with pytest.raises(reader.Stuck if end == "stuck" else claude_route.RouteError):
             judge.mark(judged_item())
     still_hermetic(tmp_path)
-    assert [line["location"] for line in left_lines(judge.private / reader.LEFT)] == [
-        "working folder", "temp folder", "session folder", "memory folder"]
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert [line.get("state") for line in lines] == ["pending"]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "temp folder", "session folder"]
 
 
-def test_a_failure_after_the_launch_lists_what_the_command_line_left(tmp_path, places, monkeypatch):
-    """Point 3: a launched session that fails before its files are counted (its group proven gone) lists the
-    locations that exist."""
-    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
-    judge.private = tmp_path / "private"
-    judge.private.mkdir(mode=0o700)
-    start = claude_route.Child.start
+def test_the_entry_is_pending_before_the_launch_and_clean_after_a_clean_end(tmp_path, places, monkeypatch):
+    """Point 2: the entry is written before the child exists, and marked clean once its folders are removed and
+    nothing was kept; the record counts nothing."""
+    judge = judge_on(tmp_path, places)
+    seen, start = [], claude_route.Child.start
 
-    def failing(child, text, on_event):
-        folder = claude_route.session_folder(child.cwd, places.home)
-        folder.mkdir(parents=True)
-        (folder / "generated-session").write_text("generated")
-        start(child, text, on_event)
-        raise ValueError("generated failure after the launch")
+    def started(child, text, on_event):
+        seen.append(left_lines(judge.private / reader.LEFT))
+        return start(child, text, on_event)
 
     with monkeypatch.context() as m:
-        m.setattr(claude_route.Child, "start", failing)
-        with pytest.raises(claude_route.RouteError, match="after its launch"):
-            judge.mark(judged_item())
-    still_hermetic(tmp_path)
-    assert [line["location"] for line in left_lines(judge.private / reader.LEFT)] == ["session folder"]
+        m.setattr(claude_route.Child, "start", started)
+        assert judge.mark(judged_item()) == "right"
+    [[before]] = seen
+    assert before["state"] == "pending" and len(before["delete"]) == 3
+    assert [line.get("state") for line in left_lines(judge.private / reader.LEFT)] == ["pending", "clean"]
+    assert "left_by_command_line" not in chain.audit_of(judge.private)
 
 
-def test_the_record_counts_the_locations_the_command_line_left(tmp_path):
-    """Point 3: counted in the audit and the reading, never named."""
+def test_a_list_that_cannot_be_written_refuses_the_session_before_its_launch(tmp_path, places):
+    """Point 2: never silently: no list, no launch."""
+    program = fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}])
+    judge = claude_route.ClaudeJudge(login(program, places))
+    judge.private = tmp_path / "missing" / "private"
+    launched = len(records_of(program))
+    with pytest.raises(claude_route.RouteError, match="could not be written"):
+        judge.mark(judged_item())
+    assert len(records_of(program)) == launched
+
+
+def test_a_folder_that_existed_before_is_listed_to_look_at_never_to_delete(tmp_path, places):
+    """Point 1: a memory folder the first message names, which existed before and holds a file, fails the call
+    and is listed under ``look`` (existed before: look, do not delete), never under ``delete``."""
+    memory = tmp_path / "memory-before"
+    memory.mkdir()
+    (memory / "generated").write_text("generated")
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "right"}]}])
+    with pytest.raises(claude_route.RouteError):
+        judge.mark(judged_item())
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    deleted = [place_of(place, places.home) for line in lines for place in line.get("delete", [])]
+    looked = [place_of(place, places.home) for line in lines for place in line.get("look", [])]
+    assert memory not in deleted and looked == [memory] and (memory / "generated").exists()
+
+
+def test_the_login_check_lists_its_own_folder(tmp_path, places):
+    """Point 2: the login and version checks make a working folder (and the command line may make its session
+    folder): listed pending before, clean after, in the list it is given (the isolated home's, from run.py)."""
+    listed = tmp_path / "home-list.jsonl"
+    claude_route.Account.check(fake(tmp_path), home=places.home, temp=places.temp, left=listed)
+    lines = left_lines(listed)
+    assert [line.get("state") for line in lines] == ["pending", "clean"]
+    assert [place["location"] for place in lines[0]["delete"]] == ["working folder", "session folder"]
+
+
+@pytest.mark.parametrize("where, fails", [("working", False), ("session", True)])
+def test_a_file_left_in_the_working_folder_is_listed_and_a_saved_session_fails(tmp_path, places, monkeypatch,
+                                                                                 where, fails):
+    """Point 3, both halves: a file left in the working or temp folder does not fail the session; it stays listed
+    (owned, to delete) and counted. A file saved as a session (or as a memory) fails it."""
+    judge = judge_on(tmp_path, places)
+    with monkeypatch.context() as m:
+        m.setattr(claude_route.Child, "start", saving(places, **{where: True}))
+        if fails:
+            with pytest.raises(claude_route.RouteError, match="kept 1 files"):
+                judge.mark(judged_item())
+        else:
+            assert judge.mark(judged_item()) == "right"
+    assert chain.audit_of(judge.private)["left_by_command_line"] == 1
+    [lines] = entries_of(judge.private / reader.LEFT).values()
+    assert [line.get("state") for line in lines] == ["pending"]
+
+
+def test_the_record_counts_the_entries_that_are_not_clean(tmp_path):
+    """Point 2: counted in the audit and the reading, never named."""
     from bench.instruments.memory_experiment import reading
 
     private = tmp_path / "private"
     private.mkdir()
-    (private / reader.LEFT).write_text("".join(json.dumps({"location": "working folder", "path": f"/x/{i}"}) + "\n"
-                                               for i in range(3)))
+    (private / reader.LEFT).write_text("".join(json.dumps(line) + "\n" for line in [
+        {"entry": "a", "state": "pending", "delete": []}, {"entry": "b", "state": "pending", "delete": []},
+        {"entry": "c", "state": "pending", "delete": []}, {"entry": "c", "state": "clean"}]))
     audit = chain.audit_of(private)
-    assert audit["left_by_command_line"] == 3
+    assert audit["left_by_command_line"] == 2
     record = {"reader": "claude-p", "judge": "claude-p", "counter": "exact", "window": 1, "answers": 1, "cases": [],
               **audit}
-    assert "Left by the command line: 3 locations" in reading.render(record)
+    assert "Left by the command line: 2 sessions" in reading.render(record)
+
+
+def status_error(status):
+    return {"event": {"type": "assistant", "api_error_status": status,
+                      "message": {"content": [{"type": "text", "text": "API Error"}]}}}
+
+
+@pytest.mark.parametrize("route", ["reader", "judge"])
+def test_a_session_cause_wins_over_a_later_provider_status_without_a_result(built, tmp_path, places, route):
+    """Point 4: a status-only error of the session's own kind (400) followed by a provider's (429), with no
+    result, is the session's failure, as with a result; never a provider stop."""
+    rule = {"steps": [status_error(400), status_error(429)]}
+    events = [{"type": "system", "subtype": "init"}, status_error(400)["event"], status_error(429)["event"]]
+    assert claude_route.classify(SimpleNamespace(events=events))[0] == "session"
+    if route == "reader":
+        assert session_of(tmp_path, places, built, [rule], seconds=10)[0][0] == "route error"
+    else:
+        with pytest.raises(claude_route.RouteError):
+            judge_on(tmp_path, places, [rule]).mark(judged_item(), seconds=10)
 
 
 needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="a folder's mode does not bind the superuser")
