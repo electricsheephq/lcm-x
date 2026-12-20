@@ -21,16 +21,18 @@ sees opens by other code in Hermes, such as a backup tool or another plugin.
 
 Python calls the hook for every audit event. It returns after one comparison
 for events other than `sqlite3.connect`. For a connect it walks the list of
-checks. Each check compares the filename, ignoring case, with the opening
-names and resolved file names of that copy's locked stores. Other names cause
-no filesystem calls, locking, or logging in the check. For a matching name,
-the check resolves the path and uses up to two `stat` calls to identify the
-database and its shared-memory file. If it finds a replacement, it releases
-LCM-X's own locks on the old store.
+checks. Each check takes the filename after stripping trailing separators and
+dot components, normalizes it to Unicode NFC, and ignores case when comparing
+it with the opening names and resolved file names of that copy's locked stores.
+Other names cause no filesystem calls, locking, or logging in the check.
+For a matching name, the check resolves the path and uses up to two `stat`
+calls to identify the database and its shared-memory file. If it finds a
+replacement, it releases LCM-X's own locks on the old store.
 
 A copy's check and file records last from its first store lock until its last
-store releases those locks, normally when the engine shuts down. When no
-LCM-X store holds locks, the check list is empty. After a runtime disable, an
+store releases those locks, normally when the engine shuts down. While no store
+of this copy holds locks, this copy's check is off the list. Adding or removing
+a check also prunes dead references. After a runtime disable, an
 engine that running agents still use keeps the store open until it shuts down
 or Hermes restarts.
 
@@ -39,9 +41,10 @@ until the process ends and has no reference to LCM-X's modules. Its check
 list lives in the private `sys.modules["_lcm_x_sqlite_audit"]` registry, and
 a reload reuses it. An in-place update from 0.33.1 or an older version that
 installed the hook adopts the previous list and refusal flag, removes both
-from `sqlite3`, and reuses the already-installed hook. Until Hermes restarts,
-that older hook retains its original module globals and any checks still
-registered by older copies.
+from `sqlite3`, and reuses the already-installed hook. Older copies keep their
+checks until they release their locks or Hermes restarts. Versions that never
+remove checks can leave them registered after release. The older hook retains
+its original module globals until Hermes restarts.
 
 ## Shared stores and links
 
@@ -50,5 +53,7 @@ handles. The hook never touches another process's locks. Two copies of LCM-X
 in one process share one hook, and each checks only its own locks.
 
 If LCM-X opened the store through a link, both that opening name and the real
-filename are covered. An opening through another link with a different
-filename is skipped unless that name also matches a held store.
+filename are covered. If a backup replaces a locked store and other code then
+opens it through a link with a different filename, LCM-X's locks on the old
+files stay in place and the opening can damage the store. LCM-X and Hermes
+never open a store that way.
