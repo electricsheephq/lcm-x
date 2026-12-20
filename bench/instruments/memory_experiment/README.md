@@ -122,7 +122,8 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 `PAYLOADS` the copied `lcm-large-outputs` folder, `CASES` the private case file and a fresh `$SCRATCH/out`:
 
 ```bash
-sqlite3 -readonly "$STORE" "PRAGMA integrity_check; SELECT value FROM metadata WHERE key='schema_version';"
+sqlite3 -init /dev/null -readonly "$STORE" "PRAGMA temp_store=MEMORY; PRAGMA integrity_check; \
+  SELECT value FROM metadata WHERE key='schema_version';" 2>/dev/null || echo "the SQLite check failed"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
   --store "$STORE" --cases "$CASES"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
@@ -143,11 +144,19 @@ many of the person's turns (or of the cases' turns) this store would lose to the
 The `--cases` option for `survey` is optional. To also scan for marker words, add `--words "$PRIVATE_WORDS_FILE"`
 to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
+The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
+error text (an error can name the path): a failure is the one line "the SQLite check failed". A command whose
+arguments are not valid prints one fixed line and exits with code 2; it never repeats a value it was given. No
+text of a store goes to the system's temp folder: the tool's own connections keep SQLite's temporary data in
+memory, and every command, and the gate's tool server, sets `SQLITE_TMPDIR` to `$SCRATCH/home/sqlite-temp` (made
+with mode 700) before it opens a store, for the product's connections.
+
 ## Disk and time
 
 Each moment costs about one copy of the store up to T, word indexes included. A generated store of 300,000
 messages (103 MiB, 3,298 summaries, 100 saved results) with 20 evenly spread moments, on an M4 Pro: `asof` took
-27 s in all (0.1 to 2.4 s a moment, 220 MiB memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
+27 s in all (0.1 to 2.4 s a moment, 220 MiB memory; about 260 MiB since SQLite's temporary data stays in
+memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
 word took 13 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
 
 ## Proof
@@ -281,7 +290,8 @@ one, or the route refuses); the prompt goes in on standard input. The model gets
 the user's configuration: only the gate, which the command line starts as a tool server over standard input and
 output (`gate_server.py`, server name `store` in every arm, so the model sees `mcp__store__<tool>`). The server is the
 same `Gate` as the scripted loop (`Gate.turn` decides every call in both); it clears its environment to PATH, HOME,
-HERMES_HOME, the locale and the temp folder, blocks sockets in itself, sets every clock to T for each call, declares
+HERMES_HOME, the locale and the temp folder, adds `SQLITE_TMPDIR` (the private `sqlite-temp` folder in that home),
+blocks sockets in itself, sets every clock to T for each call, declares
 the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
 text (of a name not in the list, only that it was refused). A call outside the arm's list (with the server's prefix
 or without, decided from the model's own call) is counted for each arm (`outside_list`, R11.1); when that check
@@ -289,9 +299,10 @@ decides the session's outcome, it fails with the cause "a call outside the list"
 scripted loop keeps its counted refusal. The route checks each session: its first message is required, must be the
 first event of the stream, and may hold only the fields the route knows (an unknown field refuses the session): the gate's tools and
 server and nothing else (no skill, command, extra folder or output style, no key source, the model, the permission
-mode, built-in plugins and agents only, an empty memory folder), and the working folder made for the session;
-listed calls and answers must match the gate's log, with the gate-stop exception below; the command line's session
-folder for the working folder must hold no file; the result event is checked, never the exit code, in the order
+mode, built-in plugins and agents only, an empty memory folder, `served_by_anthropic` true where it is given), and
+the working folder made for the session; listed calls and answers must match the gate's log, with the gate-stop
+exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
+be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
 below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
 stream line that cannot be read or is not UTF-8, a crash of the thread that reads the stream, a compaction
 or a compacting status, a hook, a declared field of the stream of the wrong type (a number that is not
@@ -319,7 +330,12 @@ proved as strictly (its one tool the command line's structured-output tool, no t
 marks by a schema; another tool call or a mark outside the list is a failed judging; its marks are written
 after each call, and its
 raw stream and error output are kept as private files. Every file of the route and the gate server is created new
-with mode 600 and none is written again after it is removed. Counted besides the scripted counts: the provider's
+with mode 600 and none is written again after it is removed, except one: when the command line kept files, a
+working or temp folder could not be emptied, or a session ended stuck, the route appends to
+`private/left-by-command-line.jsonl` (mode 600) the locations it may have left files in (the working folder, its
+temp folder, the project-session folder and the memory folder under the command line's home, the last two written
+relative to that home); the public record counts them (`left_by_command_line`), the reading prints "Left by the
+command line: N locations", and the route deletes nothing under the command line's home. Counted besides the scripted counts: the provider's
 input (uncached and cache writes), cache reads and output, the provider's count of the first request
 (`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions set up
 (`sessions_started`; a session refused before its process was launched is in it) against sessions counted by kind
@@ -426,7 +442,9 @@ first: a refusal or an output limit there fails the session even if a provider e
 are status 401, 403, 429 or 500 to 599; a named rate limit, overload, failed sign-in, billing or account hold, server
 or cloud-credential error; an API error with no session cause; or retries or a rejected rate limit with no
 session cause when the result reports an error. Only evidence after the model's last output counts, apart
-from the result; without a result the last retry, rejected rate limit or assistant error decides. A
+from the result; without a result the last retry, rejected rate limit or assistant error decides. An assistant
+error is one with an error word or with a status and no word; it is evidence of the status's kind and never the
+model's last output. A
 refusal, the session's own turn limit, a prompt too long, an output limit, an invalid request, an unknown
 model, or status 400, 404, 413 or 422 is a session cause and fails the session even with a reply and an
 ordinary end. A failed result subtype with no provider evidence also fails its session. An error result
@@ -458,10 +476,13 @@ and each rule of D6 to D8 and the reading.
 ### Interrupted creation and checkout identity
 
 A crash before the new run folder is renamed can leave a hidden sibling named
-`.<run-name>.<random>.new`. It is unused by subsequent starts and may be kept for inspection.
+`.<run-name>.<random>.new`. It is unused by subsequent starts; it holds private files, and is deleted as the
+section "After a reading" says.
 Saved state privately binds the Git commit and the current Python source of the harness and product, including
 uncommitted and untracked files. Outside a Git checkout the commit is unavailable (`null`); the source hash still
-binds a continuation. Missing Git or Git directory overrides inside a checkout stop with a clear refusal.
+binds a continuation. Missing Git or Git directory overrides inside a checkout stop with a clear refusal. Git runs with an environment
+built from nothing (PATH and Git's two settings that turn off its system and global configuration), so no
+configuration of the operator's, system, global or XDG, is read.
 Saved work also binds the moment file hashes. An in-progress marker makes an interrupted moment rebuild
 its export and unfinished case before they can be reused; completed, hash-checked cases are kept. If the final moment check fails, the run is marked
 invalid and cannot be continued, even after the moment is restored; start in a fresh output folder.
@@ -490,3 +511,35 @@ a reader's or a control's session runs in a worker of that call.
 Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
 which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
 rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.
+
+## After a reading: what to delete
+
+A reading leaves private copies of the person's history on the disk. When the reading is done, and the same way
+after a run that was interrupted, stopped as stuck or given up, delete all of the following. Before a stuck run's
+folders, verify that its process groups have stopped (see the section above).
+
+1. **What the command line left:** each location listed in `$RUN/private/left-by-command-line.jsonl`, if the file
+   exists (read it before you delete `$RUN`). A `home_relative` entry lies under the command line's home
+   (`--claude-home`, else the account's home); a `path` entry is a full path. They are the session's working
+   folder and its temp folder (under `--claude-temp`, else the account's own temp folder), the project-session
+   folder (`.claude/projects/<the working folder's name>`) and the memory folder in it. The tool deletes nothing
+   there itself. After a hard kill, and for the login check (it runs before a run folder exists), no list is
+   written: look in that temp folder for folders the run made (`tmp` and eight random characters) and under the
+   command line's home in `.claude/projects/` for folders named after them.
+2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
+   prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
+   store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the
+   run's private key, the counts of sessions and stops, the raw streams and error output of every session
+   (`route/stream-*`, `judge-stream-*`), abandoned ones included, the gate's logs (`route/gate-*.jsonl`) and any
+   specification a kill left (`route/gate-*.json`), launch receipts (`child-*.process.json`), files half written
+   when an interrupt or a kill came (`*.new`) and the list of step 1. Beside `$RUN`: the lock `.<run-name>.lock`
+   and any hidden `.<run-name>.<random>.new` folder.
+3. **The output of stage 1,** `$SCRATCH/out` (`$OUT`), whole: each moment's rebuilt store (`moment-*/store.sqlite3`,
+   with any `-wal`, `-shm` or `-journal` beside it), its saved results (`moment-*/home/`) and moment file.
+4. **The isolated home,** `$SCRATCH/home`, whole: it holds SQLite's temporary folder `sqlite-temp`.
+5. **The copies and private inputs:** the store's copy `$STORE` (with any `-wal`, `-shm` or `-journal` beside it),
+   the copied saved results `$PAYLOADS`, the case file `$CASES`, the scripted reader's rules `$RULES`, a file of
+   marker words, and the person's filled sheet wherever it was filled in or copied.
+
+What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
+`record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.

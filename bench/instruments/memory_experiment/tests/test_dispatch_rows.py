@@ -1576,3 +1576,267 @@ def test_a_provider_stop_leaving_its_worker_as_an_interrupt_comes_is_counted_onc
     record = chain.chain(built.base / "built", built.path, out, route, marks.ScriptedJudge())
     assert sent and record["abandoned"]["outcomes"].get("provider stop") == 1
     assert record["provider_stops"]["reader"] == 1 and record["last_provider_stop"] == {"status": 429}
+
+
+# The follow-up before a run on real text: seven points of a whole-range read and two listed rows.
+
+def test_no_text_of_a_store_reaches_the_system_temp_folder(tmp_path, monkeypatch):
+    """Point 1: SQLite's temporary tables, statement journals and sorts (``etilqs_`` files, unlinked as soon as they
+    are made) never go to the system's temp folder, which the surrounding environment names here: stage 1, stage 2
+    with the gate, and ``read``, on a generated store large enough to spill. A file made in a folder, even one
+    unlinked at once, changes the folder's time."""
+    import sqlite3
+    from contextlib import closing
+
+    from bench.instruments.memory_experiment import fixture
+
+    import tempfile
+
+    system = tmp_path / "system-temp"
+    system.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(system))
+    monkeypatch.setenv("SQLITE_TMPDIR", str(system))
+    monkeypatch.setattr(tempfile, "tempdir", None)  # Python's own temp files would go there too
+    source, home = tmp_path / "store.sqlite3", tmp_path / "source-home"
+    home.mkdir(mode=0o700)
+    turn = fixture.continued(source, home)["turns"]["turn"]
+    with closing(sqlite3.connect(source)) as db, db:  # generated text only, about 4 MB of it
+        db.execute("UPDATE messages SET content = ? WHERE store_id < ?", ("GENERATED_SPILL_MARKER beans " * 15_000,
+                                                                          turn))
+    question = fixtures.QUESTION
+    cases, rules = tmp_path / "cases.jsonl", tmp_path / "rules.json"
+    cases.write_text(json.dumps({"turn": turn, "question": question, "expected": "row 1", "holds": 1,
+                                 "kind": "old fact"}) + "\n")
+    rules.write_text(json.dumps([{"question": question, "steps": [
+        {"call": "lcm_grep", "arguments": {"query": "beans"}}, {"reply": "row 1"}]}]))
+    built, out = tmp_path / "built", tmp_path / "run"
+    stages = {"stage 1": ["asof", "--store", source, "--payloads", home / "lcm_payloads", "--cases", cases, "--out",
+                          built, "--rule", run.Path(run.__file__).with_name("RULE.md")],
+              "stage 2": ["chain", "--built", built, "--cases", cases, "--out", out, "--reader", "scripted",
+                          "--reader-script", rules, "--judge", "scripted"],
+              "read": ["read", "--out", out]}
+    touched = []
+    for stage, argv in stages.items():
+        before = os.stat(system).st_mtime_ns
+        assert run.main([str(arg) for arg in argv]) == 0, stage
+        if os.stat(system).st_mtime_ns != before or list(system.iterdir()):
+            touched.append(stage)
+    assert touched == []
+
+
+def test_the_gate_keeps_sqlites_temporary_data_in_the_runs_private_folder(built, tmp_path):
+    """Point 1 in the gate's own process: SQLite's temporary data goes to the private folder in the harness's
+    home (mode 700), not to the temp folder the command line hands the gate."""
+    spec_path, _, _ = fixtures.server_spec(tmp_path, built.folder, "A")
+    server = fixtures.Protocol(spec_path, env={"PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path)})
+    server.ask("initialize", {"protocolVersion": "2025-06-18"})
+    server.call("lcm_grep", {"query": "beans"})
+    server.close()
+    folder = tmp_path / "home" / "sqlite-temp"
+    assert folder.is_dir() and folder.stat().st_mode & 0o777 == 0o700
+
+
+def judged_item():
+    return {"question": "q", "expected": "e", "stale": "", "reply": "r", "marks": list(marks.MARKS)}
+
+
+def left_lines(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_what_the_command_line_leaves_is_listed_privately_and_nothing_is_deleted(tmp_path, places, monkeypatch):
+    """Point 3: files the command line kept fail the call and their locations are written to the run folder's
+    private list (mode 600), one under its home relative to that home; the tool deletes none of them."""
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
+    judge.private = tmp_path / "private"
+    judge.private.mkdir(mode=0o700)
+    start = claude_route.Child.start
+
+    def keeping(child, text, on_event):  # what a command line that saves its session would leave
+        folder = claude_route.session_folder(child.cwd, places.home)
+        folder.mkdir(parents=True)
+        (folder / "generated-session").write_text("generated")
+        (run.Path(child.cwd) / "generated-file").write_text("generated")
+        return start(child, text, on_event)
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_route.Child, "start", keeping)
+        with pytest.raises(claude_route.RouteError, match="kept 1 files"):
+            judge.mark(judged_item())
+    still_hermetic(tmp_path)
+    listed = judge.private / reader.LEFT
+    lines = left_lines(listed)
+    assert listed.stat().st_mode & 0o777 == 0o600
+    assert {line["location"] for line in lines} == {"working folder", "session folder"}
+    for line in lines:
+        place = places.home / line["home_relative"] if "home_relative" in line else run.Path(line["path"])
+        assert place.exists()  # nothing was deleted
+        assert str(places.home.resolve()) not in json.dumps(line)
+
+
+def test_a_session_that_ends_stuck_lists_every_location(tmp_path, places, monkeypatch):
+    """Point 3: a child whose end is not proven may still write: all four locations are listed."""
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
+    judge.private = tmp_path / "private"
+    judge.private.mkdir(mode=0o700)
+    with monkeypatch.context() as m:
+        m.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
+        m.setattr(claude_route.Child, "group_gone", lambda self, deadline: False)
+        with pytest.raises(reader.Stuck):
+            judge.mark(judged_item())
+    still_hermetic(tmp_path)
+    assert [line["location"] for line in left_lines(judge.private / reader.LEFT)] == [
+        "working folder", "temp folder", "session folder", "memory folder"]
+
+
+def test_a_failure_after_the_launch_lists_what_the_command_line_left(tmp_path, places, monkeypatch):
+    """Point 3: a launched session that fails before its files are counted (its group proven gone) lists the
+    locations that exist."""
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
+    judge.private = tmp_path / "private"
+    judge.private.mkdir(mode=0o700)
+    start = claude_route.Child.start
+
+    def failing(child, text, on_event):
+        folder = claude_route.session_folder(child.cwd, places.home)
+        folder.mkdir(parents=True)
+        (folder / "generated-session").write_text("generated")
+        start(child, text, on_event)
+        raise ValueError("generated failure after the launch")
+
+    with monkeypatch.context() as m:
+        m.setattr(claude_route.Child, "start", failing)
+        with pytest.raises(claude_route.RouteError, match="after its launch"):
+            judge.mark(judged_item())
+    still_hermetic(tmp_path)
+    assert [line["location"] for line in left_lines(judge.private / reader.LEFT)] == ["session folder"]
+
+
+def test_the_record_counts_the_locations_the_command_line_left(tmp_path):
+    """Point 3: counted in the audit and the reading, never named."""
+    from bench.instruments.memory_experiment import reading
+
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / reader.LEFT).write_text("".join(json.dumps({"location": "working folder", "path": f"/x/{i}"}) + "\n"
+                                               for i in range(3)))
+    audit = chain.audit_of(private)
+    assert audit["left_by_command_line"] == 3
+    record = {"reader": "claude-p", "judge": "claude-p", "counter": "exact", "window": 1, "answers": 1, "cases": [],
+              **audit}
+    assert "Left by the command line: 3 locations" in reading.render(record)
+
+
+needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="a folder's mode does not bind the superuser")
+
+
+@needs_permissions
+def test_a_folder_that_cannot_be_read_is_never_empty(tmp_path, places):
+    """Point 4: a memory folder the command line names that cannot be listed (mode 0300, holding a file) fails
+    the call: an inspection that could not look is not "empty"."""
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    (memory / "generated").write_text("generated")
+    memory.chmod(0o300)
+    try:
+        with pytest.raises(OSError):
+            claude_route.count_files(memory)
+        assert claude_route.count_files(tmp_path / "missing") == 0
+        judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{
+            "init": {"memory_paths": {"auto": str(memory)}}, "steps": [{"reply": "pass"}]}]), places))
+        with pytest.raises(claude_route.RouteError, match="memory_paths"):
+            judge.mark({**judged_item(), "marks": ["pass"]})
+    finally:
+        memory.chmod(0o700)
+
+
+@needs_permissions
+def test_a_session_folder_that_cannot_be_read_after_the_run_fails_the_call(tmp_path, places, monkeypatch):
+    """Point 4: after the run, a session folder that cannot be walked fails the call as a failed inspection."""
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{"steps": [{"reply": "right"}]}]), places))
+    start, made = claude_route.Child.start, []
+
+    def unreadable(child, text, on_event):
+        folder = claude_route.session_folder(child.cwd, places.home)
+        folder.mkdir(parents=True)
+        (folder / "generated").write_text("generated")
+        folder.chmod(0o300)
+        made.append(folder)
+        return start(child, text, on_event)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(claude_route.Child, "start", unreadable)
+            with pytest.raises(claude_route.RouteError, match="could not be inspected"):
+                judge.mark(judged_item())
+    finally:
+        for folder in made:
+            folder.chmod(0o700)
+    still_hermetic(tmp_path)
+
+
+@pytest.mark.parametrize("argv", [["read", "--out", "{p}", "--person", "x", "{p}/sheet"],
+                                  ["chain", "--built", "{p}", "--cases", "{p}", "--out", "{p}", "--reader", "{p}",
+                                   "--judge", "scripted"],
+                                  ["chain", "--built", "{p}", "--cases", "{p}", "--out", "{p}", "--reader", "scripted",
+                                   "--judge", "scripted", "--window", "{p}"]],
+                         ids=["an extra path", "a choice", "a number"])
+def test_an_argument_error_prints_no_value(tmp_path, capsys, argv):
+    """Point 5: a usage error is one fixed line and exit code 2; the value given (here a path) is never echoed."""
+    path = str(tmp_path / "generated-private-path")
+    with pytest.raises(SystemExit) as end:
+        run.main([part.replace("{p}", path) for part in argv])
+    printed = capsys.readouterr()
+    assert end.value.code == 2 and "generated-private-path" not in printed.out + printed.err
+    assert printed.err == "memory experiment: the command's arguments are not valid; see --help\n"
+
+
+def test_git_reads_no_configuration_of_the_operator(tmp_path, monkeypatch):
+    """Point 6: a broken system, global or XDG Git configuration of the surrounding environment changes nothing."""
+    expected = chain.checkout_commit()
+    if expected is None:
+        pytest.skip("outside a Git checkout")
+    broken = tmp_path / "broken-config"
+    broken.write_text("invalid [example\n")
+    (tmp_path / "xdg" / "git").mkdir(parents=True)
+    (tmp_path / "xdg" / "git" / "config").write_text("invalid [example\n")
+    (tmp_path / "cli-home" / ".gitconfig").write_text("invalid [example\n")
+    with monkeypatch.context() as m:
+        for name in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"):
+            m.delenv(name, raising=False)
+        m.setenv("GIT_CONFIG_SYSTEM", str(broken))
+        m.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        assert chain.checkout_commit() == expected
+    still_hermetic(tmp_path)
+
+
+def test_a_first_message_that_says_it_was_not_served_by_anthropic_fails(tmp_path, places):
+    """Point 7: ``served_by_anthropic``, when present, must be true (319 real first messages: all true)."""
+    init = {"type": "system", "subtype": "init", "tools": [], "mcp_servers": [], "model": claude_route.MODEL,
+            "permissionMode": "dontAsk", "apiKeySource": "none", "cwd": str(tmp_path)}
+    assert claude_route.proof({**init, "served_by_anthropic": True}, tools=[], servers=[], cwd=tmp_path) is None
+    assert claude_route.proof(init, tools=[], servers=[], cwd=tmp_path) is None
+    assert "served_by_anthropic" in claude_route.proof({**init, "served_by_anthropic": False}, tools=[], servers=[],
+                                                       cwd=tmp_path)
+    judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[{
+        "init": {"served_by_anthropic": False}, "steps": [{"reply": "pass"}]}]), places))
+    with pytest.raises(claude_route.RouteError, match="served_by_anthropic"):
+        judge.mark({**judged_item(), "marks": ["pass"]})
+
+
+ANSWERED = {"type": "assistant", "message": {"content": [{"type": "text", "text": "row 1"}]}}
+FAILED_RESULT = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+
+
+@pytest.mark.parametrize("status, kind, result", [
+    *[(status, "provider", None) for status in (429, 529, 401, 403)],
+    *[(status, "session", None) for status in (400, 404, 413, 422)],
+    *[(status, "provider", FAILED_RESULT) for status in (429, 529, 401, 403)]])
+def test_an_assistant_error_with_a_status_and_no_word_is_evidence(status, kind, result):
+    """Row 54: an assistant error with a status and no error word is evidence of its kind, with no result or with
+    a generic failed result, and it is not the model's last output."""
+    error = {"type": "assistant", "api_error_status": status,
+             "message": {"content": [{"type": "text", "text": "API Error"}]}}
+    events = [{"type": "system", "subtype": "init"}, ANSWERED, error, *([result] if result else [])]
+    found, details = claude_route.classify(SimpleNamespace(events=events))
+    assert found == kind and details.get("status") == status

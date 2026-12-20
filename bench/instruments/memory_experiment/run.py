@@ -23,7 +23,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
-from .asof import LEFT, REASONS, sqlite_int
+from .asof import LEFT, REASONS, in_memory, private_temp, sqlite_int
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
@@ -145,7 +145,7 @@ def asof(store, payloads, cases_path, out):
     entries = [{"case": i, "turn": case["turn"]} for i, case in enumerate(cases)]
     moments = []
     with new_output(out), source_store(store) as (conn, _):
-        index = Index(conn, payloads)
+        index = Index(in_memory(conn), payloads)
         for turn in dict.fromkeys(case["turn"] for case in cases):
             members = [i for i, case in enumerate(cases) if case["turn"] == turn]
             try:
@@ -179,6 +179,7 @@ def survey(store, cases_path=None):
 
     wanted = {case["turn"] for case in read_cases(cases_path)} if cases_path else None
     with source_store(store) as (conn, _):
+        in_memory(conn)
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         imported = imports(conn, tables, "lcm_imported_messages", "target_store_id")
         rows = conn.execute("SELECT store_id, role, ingested_at FROM messages ORDER BY store_id").fetchall()
@@ -251,8 +252,15 @@ def verify(out, words_path=None):
     return "\n".join(lines) + "\n", failed
 
 
+class Parser(argparse.ArgumentParser):
+    """A usage error is one fixed line and exit code 2: the value given (a path, perhaps) is never repeated."""
+
+    def error(self, message):
+        self.exit(2, "memory experiment: the command's arguments are not valid; see --help\n")
+
+
 def main(argv=None, *, command=False):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("asof")
     for name in ("store", "payloads", "cases", "out", "rule"):
@@ -305,9 +313,10 @@ def _run(args):
 
     guard = None
     try:
-        isolated_home()
+        home = isolated_home()
         guard = SocketGuard().install()
         os.umask(0o077)
+        private_temp(home)  # before any connection: no store text in the system's temp folder
         logging.disable(logging.CRITICAL)
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
             from bench.instruments.history_card.run import load_cells

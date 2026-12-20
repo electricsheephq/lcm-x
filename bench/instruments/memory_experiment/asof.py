@@ -6,6 +6,7 @@ the build takes today's state limited to what existed before T (see README, "Wha
 """
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -444,6 +445,23 @@ def plan(index, turn, session, conversation, t_time):
             "namers": namers, "dropped": dropped, "left": left, "absent_references": absent}
 
 
+def private_temp(home):
+    """SQLite's temporary tables and sorts, of every connection of this process (the product's included: SQLite reads
+    SQLITE_TMPDIR when it makes such a file), go to the folder ``sqlite-temp`` (mode 700) in the run's isolated home,
+    never to the system's temp folder."""
+    folder = Path(home) / "sqlite-temp"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    os.environ["SQLITE_TMPDIR"] = str(folder)
+    return folder
+
+
+def in_memory(conn):
+    """A connection of the tool's own keeps its temporary data in memory."""
+    conn.execute("PRAGMA temp_store=MEMORY")
+    return conn
+
+
 def columns(conn, schema, table):
     return [row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({quote(table)})")]
 
@@ -577,6 +595,7 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
     refuse_output(out)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
     with ExitStack() as stack, holder as (conn, _):
+        in_memory(conn)
         index = index or Index(conn, payloads)
         decided = decided or prepare(index, turn)
         stack.enter_context(new_output(out))
@@ -584,7 +603,7 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         (out / HOME / PAYLOADS).mkdir(mode=0o700)
         db = out / STORE
         create_empty(db, out / HOME)
-        with closing(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None)) as target:
+        with closing(in_memory(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None))) as target:
             if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                 raise AsofError("the new store did not leave WAL mode")
             target.execute("ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro&immutable=1",))

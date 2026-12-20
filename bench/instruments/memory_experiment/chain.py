@@ -53,7 +53,7 @@ BOUND = {"built": "stage 1 build", "cases_sha256": "case file", "reader": "reade
 RUN = {
     "reader": reader.NAMES, "judge": marks.NAMES, "counter": ("exact", "estimate"), "window": int, "answers": int,
     "reserve": int, "cap": int, "step_seconds": read.number, "seed": int, "cases_sha256": read.keyed_hash,
-    "complete": bool, "drawn_for_person": int, "judgings_repeated?": int,
+    "complete": bool, "drawn_for_person": int, "judgings_repeated?": int, "left_by_command_line?": int,
     "provider_stops?": {kind: int for kind in KINDS_OF_SESSION},
     "last_provider_stop?": {"status?": read.number, "error?": PROVIDER_ERRORS},
     "cases": [{"case": int, "kind": KINDS, "moment?": int, "reason?": REASONS + prompt.CASE_REASONS,
@@ -112,6 +112,10 @@ def fixed_counter(want=None):
         yield kind
 
 
+# Git's environment, built from nothing: no system, global or XDG configuration of the operator is read.
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
 def checkout_commit():
     """Identity of the checkout that supplies both harness and product; None outside Git."""
     root = Path(__file__).resolve().parents[3]
@@ -121,7 +125,7 @@ def checkout_commit():
         raise RehearsalError("cannot bind the checkout commit with Git directory overrides")
     try:
         result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
-                                timeout=10, check=True)
+                                timeout=10, check=True, env=GIT_ENV | {"PATH": os.environ.get("PATH", os.defpath)})
     except (OSError, subprocess.SubprocessError):
         raise RehearsalError("cannot read the checkout commit; Git is unavailable or failed") from None
     return result.stdout.strip()
@@ -723,11 +727,15 @@ def count_repeat(private):
 
 
 def audit_of(private):
-    """The private audit as a record takes it: a saved stop's status that is not a finite number is left out."""
+    """The private audit as a record takes it: a saved stop's status that is not a finite number is left out; the
+    locations the command line may have left files in are counted, never named (``claude_route.note_left``)."""
     audit = load(private / "audit.json", {})
     stop = audit.get("last_provider_stop")
     if isinstance(stop, dict) and "status" in stop and not read.number(stop["status"]):
         del stop["status"]
+    if (private / reader.LEFT).exists():
+        audit["left_by_command_line"] = sum(1 for line in open(private / reader.LEFT, encoding="utf-8")
+                                            if line.strip())
     return audit
 
 

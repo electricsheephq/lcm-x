@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-from .asof import HOME, MOMENT, PAYLOADS, STORE
+from .asof import HOME, MOMENT, PAYLOADS, STORE, in_memory
 
 # Tokens: the whole request; the part of it set aside for tool answers (the gate holds every arm to it); and the
 # fixed reserve every arm sets aside for an arm's own added text (N's opened summaries, X's text).
@@ -502,7 +502,7 @@ def export(moment, path):
     if shutil.disk_usage(path.parent).free < needed:
         raise RehearsalError("too little free disk for the export")
     records = []
-    with closing(sqlite3.connect(moment.db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+    with closing(in_memory(sqlite3.connect(moment.db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True))) as conn:
         # Times as the LCM-X search bounds them: a message by the product's event time (its trusted host time where
         # it has one, else its timestamp); a summary by the span it covers.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}

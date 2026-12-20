@@ -26,6 +26,7 @@ from .prompt import ARMS
 LIMIT = 20
 STEP_SECONDS, GRACE = 600.0, 10.0  # the time a route may take for one step; the time it gets to end after cancel()
 SESSION_SECONDS = 1200.0  # the time a session route may take for a whole case and arm (R8)
+LEFT = "left-by-command-line.jsonl"  # private, in the run folder: where a command line may have left files
 CAP = 8_000  # tokens of one tool answer, in every arm; a longer answer is cut and says how to get the rest
 NAMES = ("scripted", "claude-p")  # the reader routes a run may name; there is no default
 HITS, LINE = 200, 400  # arm G's search: the most hits of one call (lcm_grep's cap; default 10), characters of a hit

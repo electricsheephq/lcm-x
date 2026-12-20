@@ -11,7 +11,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .asof import HOME, MOMENT, PAYLOADS, REF, RELATIONS, ROTATION, STORE, AsofError, attached_when_stored, \
-    check_indexes, open_check, quote, stamp
+    check_indexes, in_memory, open_check, quote, stamp
 
 PRESENT = "(EXISTS (SELECT 1 FROM messages m WHERE m.session_id = {0}) OR {0} = :session)"
 PARENT = "(CASE WHEN json_valid(k.value) THEN json_extract(k.value, '$') END)"
@@ -42,7 +42,7 @@ LATER = (
 def indexes_match(db):
     """The word indexes' content check (FTS5 integrity-check, rank 1) inside a transaction that is never
     committed, so a stored artifact is checked as it is now and left unchanged."""
-    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+    with closing(in_memory(sqlite3.connect(db, isolation_level=None))) as conn:
         conn.execute("BEGIN")
         try:
             check_indexes(conn)
