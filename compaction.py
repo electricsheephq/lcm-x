@@ -3024,8 +3024,19 @@ class CompactionMixin:
             None,
         )
         # A same-turn recovery can receive the previous assembly's objective row.
-        objective = self._preserved_objective_context_content(newest_user).lstrip()
-        if not objective and isinstance(content, str) and content:
+        carried = self._preserved_objective_context_content(newest_user).lstrip()
+        objective = carried
+        if carried:
+            objective, _, _ = self._split_preserved_objective_summary_suffix(carried)
+            request = objective.removeprefix(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX).removeprefix("\n")
+            repeated = repeated or any(
+                row.get("content") == request
+                or self._split_preserved_objective_summary_suffix(
+                    self._preserved_objective_context_content(row).lstrip(),
+                )[0] == objective
+                for row in older
+            )
+        elif isinstance(content, str) and content:
             objective = f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\n{content}"
         for row in reversed(assembled):
             if row.get("role") != "user":
@@ -3034,10 +3045,13 @@ class CompactionMixin:
                 return True
             if repeated:
                 continue  # Equal text alone cannot identify a repeated turn.
-            # A verbatim preserved objective already carries the user's turn.
+            if carried and not request.strip():
+                continue
             if objective:
                 preserved = self._preserved_objective_context_content(row).lstrip()
-                if preserved == objective or preserved.startswith(objective + "\n\n---\n\n"):
+                if carried:
+                    preserved, _, _ = self._split_preserved_objective_summary_suffix(preserved)
+                if preserved == objective or (not carried and preserved.startswith(objective + "\n\n---\n\n")):
                     return True
             if (row.get("display_metadata") or {}).get("model_only"):
                 continue

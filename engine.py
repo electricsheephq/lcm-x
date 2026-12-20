@@ -12834,6 +12834,32 @@ class LCMEngine(
         candidates = self._latest_user_context_anchor_candidates(messages, selected_tail)
         return candidates[0] if candidates else None
 
+    def _split_preserved_objective_summary_suffix(
+        self, preserved_objective: str,
+    ) -> tuple[str, Optional[tuple[int, int]], Optional[int]]:
+        """Strip trailing verified summaries and locate runs for the anchor fallbacks."""
+        first_verified: Optional[tuple[int, int]] = None
+        last_verified_end: Optional[int] = None
+        verified_until = 0
+        for boundary in re.finditer("\n\n---\n\n", preserved_objective):
+            # Skip boundaries inside a verified run; a nested run straddling its end keeps
+            # the row whole (duplicate over loss).
+            if boundary.start() < verified_until or not self._LCM_SUMMARY_PART_HEADER_RE.match(
+                preserved_objective, boundary.end()
+            ):
+                continue
+            # Cut only at summary parts verified against this session's DAG; a quoted header is request text.
+            rest = preserved_objective[boundary.end():]
+            if (end := self._verified_lcm_summary_prefix_end(rest)) is not None:
+                verified_until = boundary.end() + end
+                if first_verified is None:
+                    first_verified = (boundary.start(), verified_until)
+                if not rest[end:].strip():
+                    preserved_objective = preserved_objective[:boundary.start()]
+                    break
+                last_verified_end = verified_until
+        return preserved_objective, first_verified, last_verified_end
+
     def _latest_user_context_anchor_candidates(
         self,
         messages: List[Dict[str, Any]],
@@ -12882,26 +12908,9 @@ class LCMEngine(
                     for selected in selected_tail_messages
                 ):
                     return []
-                first_verified: Optional[tuple[int, int]] = None
-                last_verified_end: Optional[int] = None
-                verified_until = 0
-                for boundary in re.finditer("\n\n---\n\n", preserved_objective):
-                    # Skip boundaries inside a verified run; a nested run straddling its end keeps
-                    # the row whole (duplicate over loss).
-                    if boundary.start() < verified_until or not self._LCM_SUMMARY_PART_HEADER_RE.match(
-                        preserved_objective, boundary.end()
-                    ):
-                        continue
-                    # Cut only at summary parts verified against this session's DAG; a quoted header is request text.
-                    rest = preserved_objective[boundary.end():]
-                    if (end := self._verified_lcm_summary_prefix_end(rest)) is not None:
-                        verified_until = boundary.end() + end
-                        if first_verified is None:
-                            first_verified = (boundary.start(), verified_until)
-                        if not rest[end:].strip():
-                            preserved_objective = preserved_objective[:boundary.start()]
-                            break
-                        last_verified_end = verified_until
+                preserved_objective, first_verified, last_verified_end = (
+                    self._split_preserved_objective_summary_suffix(preserved_objective)
+                )
                 # LCM's own parts end the scaffold. Text after the verified parts (a pasted summary, or a row the
                 # host merged onto the scaffold) keeps the whole row: a duplicate summary, never a lost request.
                 candidates = [preserved_objective]
@@ -14554,14 +14563,17 @@ class LCMEngine(
         ))
         result = self._sanitize_active_context_messages([newest], preserve_head_carriers=True)
         if anchored_head and count_messages_tokens(anchored_head) <= cap < count_messages_tokens(anchored_head + result):
-            # A standalone recovery notice can yield to the real user turn.
+            # Generated summaries and notices can yield to the retained user turn.
             content = newest.get("content")
             note_pattern = (
                 re.escape(_OVERFLOW_RECOVERY_OVERCAP_NOTE)
                 .replace(r"\{tokens\}", r"\d+").replace(r"\{cap\}", r"\d+")
             )
-            if content == _OVERFLOW_RECOVERY_PLACEHOLDER or (
-                isinstance(content, str) and re.fullmatch(note_pattern, content)
+            if (
+                (newest.get("display_metadata") or {}).get(_MODEL_ONLY_DISPLAY_METADATA_KEY)
+                or self._looks_like_active_summary_blob(text_content_for_pattern_matching(content))
+                or content == _OVERFLOW_RECOVERY_PLACEHOLDER
+                or (isinstance(content, str) and re.fullmatch(note_pattern, content))
             ):
                 self._remember_compacted_active_replay_snapshot(anchored_head)
                 return anchored_head
