@@ -85,7 +85,7 @@ These have an order but no dates. Each gets its date when the release before it 
 
 ## How a release works
 
-- **Patches** ship when they are ready: a ready fix waits at most 14 days for its release, and a fix for a lost message or a stuck chat does not wait for other work.
+- **Patches** ship when they are ready: a ready fix waits at most 14 days for its train's first release candidate, and a fix for a lost message or a stuck chat does not wait for other work.
 - **A minor** is cut from main when its milestone's test passes. We aim for one about every two weeks, each with one theme. It does not wait for a feature that has not passed its test.
 - **A new feature starts behind a setting, off.** It becomes the default in its own change, after its own test.
 - **Every Hermes release with product code** is a release candidate first. The candidate runs on the reference agent, a real agent with a long history, for a window that the release manager sets (24 hours for v0.33.0 and v0.33.1) before the release ships. LCM-X for Claude Code has its own gate in the release specification.
