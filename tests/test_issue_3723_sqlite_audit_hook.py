@@ -60,7 +60,8 @@ def test_other_names_do_no_work(tmp_path, monkeypatch, kind):
         with monkeypatch.context() as patch:
             patch.setattr(bootstrap, "os", SimpleNamespace(
                 fsdecode=bootstrap.os.fsdecode, stat=stat,
-                path=SimpleNamespace(realpath=realpath, basename=bootstrap.os.path.basename),
+                path=SimpleNamespace(realpath=realpath, basename=bootstrap.os.path.basename,
+                                     normpath=bootstrap.os.path.normpath),
             ))
             patch.setattr(bootstrap, "_store_locks_guard", guard)
             patch.setattr(bootstrap, "_lock_handles", lock_handles)

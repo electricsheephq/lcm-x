@@ -19,11 +19,12 @@ import struct
 import sys
 import threading
 import time
+import types
+import unicodedata
 import uuid
 import weakref
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from types import ModuleType
 from typing import Iterable, Sequence
 from urllib.parse import unquote
 
@@ -316,6 +317,10 @@ def _lock_handles(locks: _StoreLocks, kind: int) -> set:
     return found
 
 
+def _store_check_name(path: str) -> str:
+    return unicodedata.normalize("NFC", os.path.basename(os.path.normpath(path))).casefold()
+
+
 def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) -> None:
     """Hold SQLite's two long-lived locks on the store a second time, where no other code can drop them (#3534).
 
@@ -336,8 +341,8 @@ def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) ->
         for suffix, place in _STORE_LOCKS.items():
             file = os.stat(path + suffix)
             files[file.st_dev, file.st_ino] = place
-        names = frozenset(name.casefold() for name in (
-            os.path.basename(path), os.path.basename(os.path.realpath(path)), getattr(conn, "_lcm_opened_name", ""),
+        names = frozenset(_store_check_name(name) for name in (
+            path, os.path.realpath(path), getattr(conn, "_lcm_opened_name", ""),
         ) if name)
         with _store_locks_guard:
             _store_locks.append(locks)
@@ -385,7 +390,7 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         path = os.fsdecode(args[0])
         if path.startswith("file:"):
             path = _path_of_uri(path)
-        name = os.path.basename(path).casefold()
+        name = _store_check_name(path)
         if not any(name in names for names in tuple(_store_lock_names.values())):
             return
         path = os.path.realpath(path)  # as SQLite: links followed, "." and ".." taken out
@@ -424,24 +429,46 @@ def _path_of_uri(uri: str) -> str:
 
 _AUDIT_REGISTRY = "_lcm_x_sqlite_audit"
 _watching_for_replaced_stores = False
+_registered_store_checks: list[weakref.ReferenceType] | None = None
+
+
+def _prune_store_checks(checks: list, remove=None) -> None:
+    for ref in tuple(checks):
+        check = ref()
+        if check is None or check is remove:
+            with suppress(ValueError):
+                checks.remove(ref)
 
 
 def _stop_watching_if_idle() -> None:
-    global _watching_for_replaced_stores
+    global _registered_store_checks, _watching_for_replaced_stores
     if not _store_locks and _watching_for_replaced_stores:
-        checks = sys.modules[_AUDIT_REGISTRY]._lcm_x_store_checks
-        checks.remove(weakref.ref(_let_go_of_a_replaced_store))
+        checks, _registered_store_checks = _registered_store_checks, None
         _watching_for_replaced_stores = False
+        if checks is not None:
+            _prune_store_checks(checks, remove=_let_go_of_a_replaced_store)
+
+
+def _store_audit_hook(event, args, checks):
+    if event == "sqlite3.connect":
+        for ref in tuple(checks):
+            try:
+                check = ref()
+                if check is not None:
+                    check(event, args)
+            except BaseException:
+                pass  # a check must never veto a SQLite open
 
 
 def _watch_for_replaced_stores() -> None:
     """Register this copy with the process hook before taking its first store locks."""
-    global _watching_for_replaced_stores
+    global _registered_store_checks, _watching_for_replaced_stores
     if _watching_for_replaced_stores:
         return
     registry = sys.modules.get(_AUDIT_REGISTRY)
     if registry is None:
-        registry = ModuleType(_AUDIT_REGISTRY)
+        registry = types.ModuleType(_AUDIT_REGISTRY)
+        registry.__builtins__ = __builtins__
         registry.guard = threading.RLock()
         registry = sys.modules.setdefault(_AUDIT_REGISTRY, registry)
     with registry.guard:
@@ -454,42 +481,31 @@ def _watch_for_replaced_stores() -> None:
         checks = getattr(registry, "_lcm_x_store_checks", None)
         if checks is None:
             checks = []
-            registry._lcm_x_store_checks = checks
-            # The permanent hook must have the registry's globals, so it cannot pin this plugin copy.
-            exec("""
-def watch(event, args, checks=_lcm_x_store_checks):
-    if event == "sqlite3.connect":
-        for check in tuple(checks):
-            function = check()
-            if function is not None:
-                function(event, args)
-""", vars(registry))
-            try:
-                sys.addaudithook(registry.watch)
-            except BaseException:
-                del registry._lcm_x_store_checks
-                raise
             # addaudithook can return without adding a hook. Probe without opening a connection.
             heard = []
 
             def answer(event: str, args: tuple) -> None:
                 heard.append(event)
 
-            probe = weakref.ref(answer)
-            checks.append(probe)
             try:
+                # The hook keeps only registry globals and weak references to checks.
+                hook = types.FunctionType(_store_audit_hook.__code__, vars(registry), "watch", (checks,))
+                sys.addaudithook(hook)
+                checks.append(weakref.ref(answer))
                 sys.audit("sqlite3.connect", ":memory:")
-            except Exception:
-                pass  # another hook refused the event: as if not heard
-            finally:
-                checks.remove(probe)
                 if not heard:
-                    del registry._lcm_x_store_checks
-                    registry._lcm_x_store_hook_refused = True
-            if not heard:
-                raise RuntimeError("no audit hook")
+                    raise RuntimeError("no audit hook")
+            except BaseException:
+                registry._lcm_x_store_hook_refused = True
+                raise
+            finally:
+                checks.clear()
+            registry._lcm_x_store_checks = checks
+            registry._lcm_x_store_hook_refused = False
+        _prune_store_checks(checks)
         if not any(check() is _let_go_of_a_replaced_store for check in tuple(checks)):
             checks.append(weakref.ref(_let_go_of_a_replaced_store))
+        _registered_store_checks = checks
         _watching_for_replaced_stores = True
 
 
@@ -3635,7 +3651,7 @@ _FTS_CORRUPTION_SIGNATURES = (
 )
 
 # A single-quoted SQL string literal, with '' as the escaped quote.
-_SQL_STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+_SQL_STRING_LITERAL_PATTERN = r"'(?:[^']|'')*'"
 
 
 def _is_fts_corruption_error(detail: str) -> bool:
@@ -3974,7 +3990,7 @@ def _normalize_trigger_sql(sql: str) -> str:
     chunks: list[str] = []
     cursor = 0
     source = sql or ""
-    for literal in _SQL_STRING_LITERAL_RE.finditer(source):
+    for literal in re.finditer(_SQL_STRING_LITERAL_PATTERN, source):
         chunks.append(_normalize_trigger_sql_syntax(source[cursor:literal.start()]))
         chunks.append(literal.group(0))
         cursor = literal.end()
