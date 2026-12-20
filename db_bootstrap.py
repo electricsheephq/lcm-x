@@ -263,6 +263,7 @@ _File = tuple[int, int]  # device and inode
 _StoreLocks = dict[_File, tuple[int, int]]  # a store's files, each with the place to lock
 _store_locks: list[_StoreLocks] = []  # one entry for each store that this process has open
 _store_lock_names: dict[int, frozenset[str]] = {}  # keyed by the identity of each locks record
+_configured_store_names: set[str] = set()  # names this copy opens, even if it has no locks on them
 _store_locks_guard = threading.RLock()  # reentrant: a garbage collection while it is held can close a store
 _inherited_files: set[_File] = set()  # in a forked process: the files that its parent had locked
 
@@ -319,6 +320,18 @@ def _lock_handles(locks: _StoreLocks, kind: int) -> set:
 
 def _store_check_name(path: str) -> str:
     return unicodedata.normalize("NFC", os.path.basename(os.path.normpath(path))).casefold()
+
+
+def register_store_check_name(database: str | Path) -> None:
+    """Remember the name before a store open, including a first open through a link."""
+    path = os.fsdecode(database)
+    if path.startswith("file:"):
+        uri = path
+        path = _path_of_uri(uri)
+        if "mode=memory" in uri.partition("#")[0].partition("?")[2].split("&"):
+            return
+    if path and path != ":memory:":
+        _configured_store_names.add(_store_check_name(path))
 
 
 def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) -> None:
@@ -391,7 +404,9 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         if path.startswith("file:"):
             path = _path_of_uri(path)
         name = _store_check_name(path)
-        if not any(name in names for names in tuple(_store_lock_names.values())):
+        if name not in _configured_store_names and not any(
+            name in names for names in tuple(_store_lock_names.values())
+        ):
             return
         path = os.path.realpath(path)  # as SQLite: links followed, "." and ".." taken out
         with _store_locks_guard:  # the files as they are now, not before another thread changed the records
@@ -515,6 +530,7 @@ class _LinkedStoreConnection(sqlite3.Connection):
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     """``sqlite3.connect`` for a connection that can write to the store."""
+    register_store_check_name(database)
     linked = os.path.islink(database)
     affected = sqlite_wal_reset_affected()
     if not affected and (not linked or "factory" in kwargs):

@@ -23,7 +23,8 @@ Python calls the hook for every audit event. It returns after one comparison
 for events other than `sqlite3.connect`. For a connect it walks the list of
 checks. Each check takes the filename after stripping trailing separators and
 dot components, normalizes it to Unicode NFC, and ignores case when comparing
-it with the opening names and resolved file names of that copy's locked stores.
+it with the opening names and resolved file names of that copy's locked stores
+and with the names that copy has registered before opening its own stores.
 Other names cause no filesystem calls, locking, or logging in the check.
 For a matching name, the check resolves the path and uses up to two `stat`
 calls to identify the database and its shared-memory file. If it finds a
@@ -57,8 +58,8 @@ When two processes or profiles share a store, each process locks only its own
 handles. The hook never touches another process's locks. Two copies of LCM-X
 in one process share one hook, and each checks only its own locks.
 
-If LCM-X opened the store through a link, both that opening name and the real
-filename are covered. If a backup replaces a locked store and other code then
-opens it through a link with a different filename, LCM-X's locks on the old
-files stay in place and the opening can damage the store. LCM-X itself never
-opens a store that way; other code that does is not covered.
+LCM-X checks its own openings under any filename it is configured with,
+including the first opening through a link. If a backup replaces a locked
+store and other code then opens it through a link whose filename LCM-X does
+not use, LCM-X's locks on the old files stay in place and the opening can
+damage the store.
