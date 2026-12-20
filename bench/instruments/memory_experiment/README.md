@@ -166,7 +166,9 @@ Measured on this Mac (M4 Pro, 64 GB) on a generated store of 4.7 GB (767,222 mes
 connection keeping SQLite's temporary data in memory: stage 1 at a late moment peaks at 4.0 GB of resident memory
 (142 s; with the temporary data on disk it would be 0.35 GB, and 3 GB on disk); arm G's export of that moment is
 2.9 GB and building it peaks at 8.0 GB; one case's prompt at 5.0 GB; arm A's tool server at 0.7 GB; arm G's tool
-server at 12.3 GB, because it holds the whole export in memory for the length of each of its sessions. Two options
+server holds the export's records in memory for the length of each of its sessions: 12.3 GB when it read the
+file whole, 3.9 GB now that it reads it one line at a time (the whole process tree, the main process included,
+at most 10.0 GB during an arm-G session). Two options
 of `chain` guard such a run, both off unless given: `--memory-pressure-gate` reads the system's memory pressure
 (macOS: `kern.memorystatus_vm_pressure_level`) before each session's process is launched and waits, reading again
 every 15 seconds, while it is not normal; after 600 seconds the run stops with exit code 76 and one fixed line,
@@ -357,8 +359,9 @@ was inspected and found empty before the launch, the child's process group was p
 removed and no file was kept (none counted in the session and memory folders); a stuck end, a kill, a cleanup that
 does not finish, or a refusal because the session folder could not be inspected or was not empty leaves it pending
 (an interrupted session whose cleanup finished is clean: nothing of it is left). A memory folder the first message
-names is added under `look` (never `delete`) as soon as that message arrives; one that holds files the command line
-kept fails the session. An append that finds a line cut short (a full disk) ends it first; a line that
+names outside the session folder is added under `look` (never `delete`) as soon as that message arrives, whether or
+not it exists yet (one inside the session folder, where the command line keeps it by default, is covered by the
+session folder's entry); one that holds files the command line kept fails the session. An append that finds a line cut short (a full disk) ends it first; a line that
 cannot be read counts as one session pending. A file left in the working or temp folder does not fail the session:
 it stays listed and counted. The public record counts the entries that are not clean (`left_by_command_line`), the
 reading prints "Left by the command line: N sessions", and the route deletes nothing under the command line's
@@ -557,7 +560,7 @@ folders, verify that its process groups have stopped (see the section above).
    `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
    line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
    exists is gone already. A folder under `look` existed before the session (or the tool could not tell, or the
-   first message named it as the memory folder): look at what the command line saved there, do not delete it. Each entry is written before its session starts, so a kill, a stuck end or a
+   first message named it as a memory folder outside the session folder): look at what the command line saved there, do not delete it. Each entry is written before its session starts, so a kill, a stuck end or a
    cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut short) tells you to
    look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
 2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the

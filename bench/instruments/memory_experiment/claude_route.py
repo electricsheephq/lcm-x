@@ -958,15 +958,14 @@ class _Claude:
                 break
             time.sleep(min(POLL, left))
             left -= POLL
-        waited = 0
+        waiting = time.monotonic()
         while self.pressure_gate and not INTERRUPTS.pending() and memory_pressure() != 1:  # a part of the pause
-            if waited >= PRESSURE_WAIT:  # not normal (or no reading) for the whole wait: nothing is launched
+            if time.monotonic() - waiting >= PRESSURE_WAIT:  # elapsed, readings included: nothing is launched
                 raise MemoryPressure()
             for _ in range(math.ceil(PRESSURE_POLL / POLL)):
                 if INTERRUPTS.pending():
                     break
                 time.sleep(POLL)
-            waited += PRESSURE_POLL
 
     def cancel(self):
         current = self.current

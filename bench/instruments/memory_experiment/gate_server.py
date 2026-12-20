@@ -32,6 +32,36 @@ def clear_environment(home):
     os.environ.update(HOME=home, HERMES_HOME=home)
 
 
+def records_of(text):
+    """One line of the export, up to its newline byte, as records: the one document the writer wrote there, kept whole
+    whatever its strings hold (U+0085, U+2028 and U+2029, written raw, end no record); a line that is not one
+    document is read as before, at every line end ``str.splitlines`` knows (the writer never makes one)."""
+    try:
+        return [json.loads(text)]
+    except ValueError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def export_records(path, expected):
+    """Arm G's export, read one line of bytes at a time (never the whole file at once), records split at the newline
+    byte only: the hash covers the very bytes parsed and is checked before any record is used or a parse error is
+    raised."""
+    digest, records, failed = sha256(), [], None
+    with open(path, "rb") as stream:
+        for raw in stream:
+            digest.update(raw)
+            try:
+                if not failed and (text := raw.decode("utf-8")).strip():
+                    records += records_of(text)
+            except Exception as error:  # noqa: BLE001 - raised after the hash check, as before
+                failed = error
+    if digest.hexdigest() != expected:
+        raise RuntimeError("the export is not the one the chain checked")
+    if failed:
+        raise failed
+    return records
+
+
 def listed(definitions):
     """The tools as the server lists them: the gate's definitions, each with the larger answer limit."""
     return [{**definition, "_meta": {**definition.get("_meta", {}), **LIMIT_META}} for definition in definitions]
@@ -72,12 +102,7 @@ class Server:
 
         spec = self.spec
         moment = prompt.Moment.from_folder(spec["folder"])
-        records = []
-        if spec.get("export"):
-            data = open(spec["export"], "rb").read()
-            if sha256(data).hexdigest() != spec["export_sha256"]:
-                raise RuntimeError("the export is not the one the chain checked")
-            records = [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
+        records = export_records(spec["export"], spec["export_sha256"]) if spec.get("export") else []
         store = StoreReader(moment.db, moment.home, config=moment.config(), environ={})
         gate = reader.Gate(spec["arm"], moment, store, records, cap=spec["cap"], budget=spec["budget"])
         if json.dumps(gate.definitions, sort_keys=True) != json.dumps(spec["definitions"], sort_keys=True):

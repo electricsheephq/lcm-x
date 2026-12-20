@@ -2110,6 +2110,183 @@ def test_the_streamed_hash_is_the_whole_files_hash(tmp_path, text):
     assert prompt.file_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def old_export_parse(path, expected):
+    """Arm G's tool server's parse before round 5 (the whole file's bytes, text, lines and records at once), kept
+    here only to compare the line-by-line reading with."""
+    import hashlib
+
+    data = open(path, "rb").read()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise RuntimeError("the export is not the one the chain checked")
+    return [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
+
+
+def parsed(parse, path, expected):
+    try:
+        return ["records", parse(path, expected)]
+    except Exception as error:  # noqa: BLE001 - both refuse, with the same kind of error
+        return ["refused", type(error).__name__, str(error) if isinstance(error, RuntimeError) else ""]
+
+
+WRITTEN = {  # what the writer can make (json.dumps, ensure_ascii=False, one record and "\n" a line) ...
+    "whole lines": '{"text": "a"}\n{"text": "b"}\n',
+    "an empty export": "",
+    "a carriage return inside a string (written escaped)": json.dumps({"text": "a\rb"}) + "\n",
+    "U+2028 inside a string (written raw)": json.dumps({"text": "a\u2028b"}, ensure_ascii=False) + "\n",
+    "U+2029 inside a string (written raw)": json.dumps({"text": "a\u2029b"}, ensure_ascii=False) + "\n",
+    "U+0085 inside a string (written raw)": json.dumps({"text": "a\x85b"}, ensure_ascii=False) + "\n",
+    "a very long line": json.dumps({"text": "generated " * 600_000}) + "\n",
+}
+MADE = {  # ... and what it never makes
+    "no final newline": '{"text": "a"}\n{"text": "b"}',
+    "blank lines": '{"text": "a"}\n\n   \n{"text": "b"}\n',
+    "a raw carriage return between records and a CRLF end": '{"text": "a"}\r{"text": "b"}\r\n',
+    "a raw carriage return inside a string": '{"text": "a\rb"}\n',
+}
+
+
+@pytest.mark.parametrize("name", [*WRITTEN, *MADE, "bytes that are not UTF-8", "a wrong hash"])
+def test_the_servers_line_by_line_reading_gives_todays_records(tmp_path, name):
+    """Round 5, points 1 and 7: arm G's tool server reads the export one line at a time; where today's parse reads
+    it, the records are the same; where today's parse refuses a line the writer wrote with U+0085, U+2028 or U+2029
+    raw in a string, the record is the one written; where it refuses for any other reason, both refuse alike."""
+    import hashlib
+
+    from bench.instruments.memory_experiment import gate_server
+
+    path = tmp_path / "export.jsonl"
+    path.write_bytes(b'{"text": "\xff"}\n' if name.startswith("bytes") else (
+        WRITTEN | MADE | {"a wrong hash": WRITTEN["whole lines"]})[name].encode("utf-8"))
+    expected = "0" * 64 if name == "a wrong hash" else hashlib.sha256(path.read_bytes()).hexdigest()
+    if "(written raw)" in name:
+        assert parsed(old_export_parse, path, expected)[:2] == ["refused", "JSONDecodeError"]
+        assert parsed(gate_server.export_records, path, expected) == ["records", [json.loads(WRITTEN[name])]]
+    else:
+        assert parsed(gate_server.export_records, path, expected) == parsed(old_export_parse, path, expected)
+
+
+def test_the_servers_reading_of_a_real_export_gives_todays_records(tmp_path):
+    """Round 5, point 1, on an export the writer made from a generated store."""
+    import hashlib
+
+    from bench.instruments.memory_experiment import gate_server
+
+    built = run_built(tmp_path)
+    path = prompt.export(prompt.Moment.from_folder(run.folder(built.out, built.turn)), tmp_path / "export.jsonl")
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    records = gate_server.export_records(path, expected)
+    assert records and records == old_export_parse(path, expected)
+
+
+@pytest.mark.parametrize("text", ["", '{"id": 1}\n{"id": 2}\n', '{"id": 1}\n{"id": 2}',
+                                  "".join(json.dumps({"id": i, "text": "x" * 5000}) + "\n" for i in range(2000))])
+def test_the_servers_streamed_hash_is_the_whole_files_hash(tmp_path, text):
+    """Round 5, point 2: the server's hash, taken while it reads, accepts exactly the whole file's hash (empty,
+    whole lines, no final newline, many blocks); one other hash still refuses before a record is used."""
+    import hashlib
+
+    from bench.instruments.memory_experiment import gate_server
+
+    path = tmp_path / "export.jsonl"
+    path.write_text(text, encoding="utf-8")
+    whole = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert gate_server.export_records(path, whole) == old_export_parse(path, whole)
+    with pytest.raises(RuntimeError, match="not the one the chain checked"):
+        gate_server.export_records(path, whole[:-1] + ("0" if whole[-1] != "0" else "1"))
+
+
+LINE_ENDS = {"U+0085": "\x85", "U+2028": "\u2028", "U+2029": "\u2029", "U+000B": "\x0b", "U+000C": "\x0c",
+             "U+001C": "\x1c", "U+001D": "\x1d", "U+001E": "\x1e"}  # what str.splitlines ends a line at, \n and \r aside
+
+
+def test_a_store_text_holding_any_line_end_reaches_arm_g_whole(tmp_path):
+    """Round 5, point 7: messages holding each character that ``str.splitlines`` takes for a line end: stage 2's
+    export keeps them (the writer leaves U+0085, U+2028 and U+2029 raw and escapes the rest), arm G's tool server
+    finds each message by search and returns it with its character intact, and the scripted route's reader reads
+    the same records."""
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    from bench.instruments.memory_experiment import gate_server
+
+    built = run_built(tmp_path)
+    source = tmp_path / "built-source"
+    with closing(sqlite3.connect(source / "store.sqlite3")) as db, db:
+        rows = [r for (r,) in db.execute("SELECT store_id FROM messages WHERE store_id < ? ORDER BY store_id",
+                                          (built.turn,))][:len(LINE_ENDS)]
+        for store_id, (name, end) in zip(rows, LINE_ENDS.items()):
+            db.execute("UPDATE messages SET content = ? WHERE store_id = ?",
+                       (f"zqlineend{name[2:].lower()} before{end}after", store_id))
+    run.asof(source / "store.sqlite3", source / "home" / "lcm_payloads", built.cases, tmp_path / "again")
+    folder = run.folder(tmp_path / "again", built.turn)
+    export = prompt.export(prompt.Moment.from_folder(folder), tmp_path / "export.jsonl")
+    raw = export.read_text(encoding="utf-8")
+    assert {name for name, end in LINE_ENDS.items() if end in raw} == {"U+0085", "U+2028", "U+2029"}  # left raw
+    expected = hashlib.sha256(export.read_bytes()).hexdigest()
+    assert gate_server.export_records(export, expected) == prompt.load_export(export)  # the scripted route's reader
+    spec, _, _ = fixtures.server_spec(tmp_path, folder, "G", export=export)
+    server = fixtures.Protocol(spec)
+    try:
+        server.ask("initialize")
+        for name, end in LINE_ENDS.items():  # the search finds it (its snippet folds white space); read returns it
+            text, error = server.call("search", {"query": f"zqlineend{name[2:].lower()}"})
+            assert not error and json.loads(text)["total"] == 1, name
+            found = json.loads(text)["hits"][0].split(" \u00b7 ")[0]
+            text, error = server.call("read", {"id": found})
+            assert not error and f"before{end}after" in json.loads(text)["content"], name
+    finally:
+        server.close()
+
+
+def test_no_new_line_split_reads_the_export():
+    """Round 5, point 7: the export's readers split records at the newline byte; a ``splitlines`` in the tool's
+    code is allowed only where it is now (the server's reading of a line that is not one document, and the private
+    list, which is written ASCII only), so that a new one fails here."""
+    from pathlib import Path
+
+    found = {path.name: path.read_text(encoding="utf-8").count(".splitlines(")
+             for path in Path(run.__file__).parent.glob("*.py")}
+    assert {name: n for name, n in found.items() if n} == {"gate_server.py": 1, "chain.py": 1}
+
+
+def test_a_repeated_judging_the_pressure_gate_stops_counts_no_repeat(built, tmp_path, places, monkeypatch):
+    """Round 5, point 4: a judging done again that the memory-pressure gate stops before its launch counts no
+    repeat; the count is what it is without the gate."""
+    program = fake(tmp_path, [{"steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "invalid"}]}])
+    route = claude_route.ClaudeReader(login(program, places))
+    out = tmp_path / "run"
+    first = chain.chain(built.base / "built", built.path, out, route, claude_route.ClaudeJudge(route.account))
+    failures = sum(e.get("outcome") == "judge error" for c in first["cases"] for e in c["arms"].values())
+    assert failures
+    with monkeypatch.context() as m:
+        pressure(m, 4)
+        m.setattr(claude_route, "PRESSURE_WAIT", 0.05)
+        with pytest.raises(reader.MemoryPressure):
+            chain.chain(built.base / "built", built.path, out, route,
+                        claude_route.ClaudeJudge(route.account, pressure_gate=True))
+    assert chain.load(out / chain.PRIVATE / "audit.json").get("judgings_repeated", 0) == 0
+    again = chain.chain(built.base / "built", built.path, out, route, claude_route.ClaudeJudge(route.account))
+    assert again["judgings_repeated"] == failures
+
+
+def test_the_pressure_wait_is_elapsed_time(tmp_path, places, monkeypatch):
+    """Round 5, point 5: the gate's wait is elapsed time on the monotonic clock: a reading that takes long cannot
+    stretch it past the limit."""
+    import time
+
+    judge = judge_on(tmp_path, places)
+    judge.pressure_gate = True
+    readings = []
+    pressure(monkeypatch, 4)
+    monkeypatch.setattr(claude_route, "memory_pressure", lambda: readings.append(time.sleep(0.2)) or 4)
+    monkeypatch.setattr(claude_route, "PRESSURE_WAIT", 0.5)
+    started = time.monotonic()
+    with pytest.raises(reader.MemoryPressure):
+        judge.mark(judged_item())
+    assert time.monotonic() - started < 1.5 and len(readings) <= 4
+
+
 def test_the_login_check_lists_its_own_folder(tmp_path, places):
     """Point 2: the login and version checks make a working folder (and the command line may make its session
     folder): listed pending before, clean after, in the list it is given (the isolated home's, from run.py)."""

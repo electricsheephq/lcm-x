@@ -636,7 +636,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             given = judge.mark(dict(item))
         except (reader.ProviderStop, KeyboardInterrupt) as error:
             error.kind = "judge"
-            if item["id"] in repeated and (isinstance(error, reader.ProviderStop) or getattr(error, "usage", None)):
+            if item["id"] in repeated and (isinstance(error, reader.ProviderStop) and not isinstance(
+                    error, reader.MemoryPressure) or getattr(error, "usage", None)):  # the gate's stop launched nothing
                 count_repeat(private)  # it launched (a pause the interrupt ended has no usage): a repeat
             raise
         except reader.Stuck as error:
