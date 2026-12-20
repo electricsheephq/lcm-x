@@ -1,4 +1,5 @@
 """Dispatch regressions: generated stores and the fake command line only."""
+import contextlib
 import json
 import os
 import re
@@ -2323,7 +2324,7 @@ def test_a_memory_folder_whose_line_fails_stops_the_session(tmp_path, places, mo
     note, wait, failed, waits = claude_route.note_left, claude_route.Child.wait, [], []
 
     def noted(path, entry, home, state=None, **found):
-        if not failed and ("memory folder", str(memory)) in [place[:2] for place in found.get("look", [])]:
+        if not failed and ("memory folder", os.path.realpath(memory)) in [place[:2] for place in found.get("look", [])]:
             failed.append(1)
             raise OSError("generated")
         return note(path, entry, home, state, **found)
@@ -2342,7 +2343,8 @@ def test_a_memory_folder_whose_line_fails_stops_the_session(tmp_path, places, mo
         judge.mark(judged_item())
     [lines] = entries_of(judge.private / reader.LEFT).values()
     assert failed and states(lines) == ["pending"]
-    assert [place_of(place, places.home) for line in lines for place in line.get("look", [])] == [memory]
+    assert [place_of(place, places.home) for line in lines for place in line.get("look", [])] == [
+        run.Path(os.path.realpath(memory))]  # by its real path
 
 
 def test_the_login_check_lists_its_own_folder(tmp_path, places):
@@ -2859,3 +2861,298 @@ def test_an_interrupt_while_a_judges_route_stop_leaves_keeps_its_word(tmp_path, 
     with pytest.raises(KeyboardInterrupt) as raised:
         judge.mark(judged_item())
     assert raised.value.outcome == "route stop" and isinstance(raised.value.__cause__, reader.RouteStop)
+
+
+HOOK = {"type": "system", "subtype": "hook_started", "hook_name": "generated"}
+NOT_SERVED = {"type": "system", "subtype": "init", "served_by_anthropic": False}
+
+
+@pytest.mark.parametrize("rule, word", [
+    ({"before": [HOOK], "before_delay": 0.5, "init": {"served_by_anthropic": False}, "steps": [{"reply": "row 9"}]},
+     "provider"),  # the first message half a second after the hook: it is still read (bot thread 7GtJsJ)
+    ({"steps": [{"event": NOT_SERVED}, {"reply": "row 9"}]}, "fields")])
+def test_every_first_message_is_proved_whatever_its_place(built, tmp_path, places, monkeypatch, capsys, rule, word):
+    """Review of the merged folder, 1 (the reviewer's two shapes): an event before a first message that fails its
+    proof, and a sound first message followed by one that fails: the run stops (exit 78, the failed check's word)
+    after one session, for the reader and the judge; a sound stream out of order stays the session's failure."""
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, rule],
+                   [{"steps": [{"reply": "right"}]}])
+    account = login(program, places)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: claude_route.ClaudeReader(account)})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: claude_route.ClaudeJudge(account)})
+    args = ["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--spacing", "0"]
+    assert run.main(args) == 78 and capsys.readouterr().err == reader.RouteStop(word).line + "\n"
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    (tmp_path / "judge").mkdir()
+    judge = judge_on(tmp_path / "judge", places, [{**rule, "steps": [*rule["steps"][:-1], {"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match=word):
+        judge.mark(judged_item())
+    for i, (sound, cause) in enumerate([({"before": [HOOK], "steps": [{"reply": "row 1"}]}, "came before the first"),
+                                        ({"twice": True, "steps": [{"reply": "row 1"}]}, "a second first message")]):
+        (tmp_path / f"sound{i}").mkdir()
+        (outcome, _, _, _, log), _, _ = session_of(tmp_path / f"sound{i}", places, built, [sound])
+        assert outcome == "route error" and cause in log[-1]["cause"]
+
+
+def test_a_route_stop_survives_a_failure_after_the_sessions_end(built, tmp_path, places, monkeypatch, capsys):
+    """Review of the merged folder, 2 (the reviewer's shape): the gate's log cannot be read after the session AND
+    its first message failed its proof: the run stops (exit 78) after one session. A failure while the judge's
+    end is read keeps its stop too (usage unknown)."""
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"init": {"served_by_anthropic": False}, "steps": [{"reply": "row 9"}]}],
+                   [{"steps": [{"reply": "right"}]}])
+    account = login(program, places)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: claude_route.ClaudeReader(account)})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: claude_route.ClaudeJudge(account)})
+    real_open = open
+
+    def failing(path, *args, **kwargs):
+        if isinstance(path, run.Path) and path.match("gate-*.jsonl") and args[:1] == ("rb",):
+            raise OSError("generated")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(claude_route, "open", failing, raising=False)
+    args = ["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--spacing", "0"]
+    assert run.main(args) == 78 and capsys.readouterr().err == reader.RouteStop("provider").line + "\n"
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    monkeypatch.setattr(claude_route, "mapped_usage", lambda *a: 1 / 0)
+    (tmp_path / "judge").mkdir()
+    judge = judge_on(tmp_path / "judge", places, [{"init": {"served_by_anthropic": False},
+                                                   "steps": [{"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="provider") as stop:
+        judge.mark(judged_item())
+    assert stop.value.usage == {"sessions": 1, "usage_unknown": 1}
+
+
+@pytest.mark.parametrize("shape", ["second first message", "through ..", "relative"])
+def test_every_memory_folder_named_is_resolved_and_accounted_for(tmp_path, places, monkeypatch, shape):
+    """Review of the merged folder, 3 (the reviewer's three shapes): a memory folder named by a second first
+    message, one reached through ".." from the session's folder, and a relative one (from the working folder):
+    the command line leaves a generated file in each; the session's entry is never marked clean, and the folder
+    is on the list by its real path."""
+    session = places.home / ".claude" / "projects" / "generated-session"  # the session folder, known beforehand
+    monkeypatch.setattr(claude_route, "session_folder", lambda cwd, home: session)
+    outside = {"second first message": tmp_path / "other-second", "through ..": session.parent / "other-dotdot",
+               "relative": places.temp / "other-relative"}[shape]
+    named = {"second first message": "/nonexistent/fake/memory/", "through ..": str(session / ".." / "other-dotdot"),
+             "relative": "../other-relative"}[shape]
+    steps = [{"reply": "right"}]
+    if shape == "second first message":
+        steps.insert(0, {"event": {"type": "system", "subtype": "init", "memory_paths": {"auto": str(outside)}}})
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": named}}, "steps": steps}])
+    start = claude_route.Child.start
+
+    def started(child, text, watch):
+        def handler(event, c):
+            watch(event, c)
+            if event.get("type") == "result":  # the command line keeps a file in the folder it named
+                outside.mkdir(parents=True, exist_ok=True)
+                (outside / "generated").write_text("generated")
+        start(child, text, handler)
+
+    monkeypatch.setattr(claude_route.Child, "start", started)
+    with contextlib.suppress(Exception):  # a second first message stops the run; the list is what is looked at
+        judge.mark(judged_item())
+    (lines,) = entries_of(judge.private / reader.LEFT).values()
+    assert "clean" not in [line.get("state") for line in lines]
+    looked = [place_of(place, places.home) for line in lines for place in line.get("look", [])]
+    assert os.path.realpath(outside) in [os.path.realpath(p) for p in looked]
+
+
+def test_a_relative_memory_folder_is_proved_where_the_session_runs(tmp_path, places):
+    """Review of the merged folder, 3: the proof's look at the memory folder a first message names resolves a
+    relative one from the session's working folder: one that already holds a file there fails the proof."""
+    full = places.temp / "other-full"
+    full.mkdir()
+    (full / "generated").write_text("generated")
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": "../other-full"}},
+                                         "steps": [{"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="memory folder"):
+        judge.mark(judged_item())
+
+
+def chain_args(built, tmp_path):
+    return ["chain", "--built", str(built.base / "built"), "--cases", str(built.path), "--out", str(tmp_path / "run"),
+            "--reader", "claude-p", "--judge", "claude-p", "--spacing", "0"]
+
+
+def routes_of(program, places, monkeypatch):
+    account = login(program, places)
+    monkeypatch.setattr(run, "READERS", {"claude-p": lambda *_: claude_route.ClaudeReader(account)})
+    monkeypatch.setattr(run, "JUDGES", {"claude-p": lambda *_: claude_route.ClaudeJudge(account)})
+
+
+def test_a_proof_that_has_not_finished_stops_the_run(built, tmp_path, places, monkeypatch, capsys):
+    """Review round of #3739, 1 (the reviewer's shape): the memory folder's inspection is slow, the stream is not
+    drained when the session's clean-up ends, the proof has not returned: the route is unproven and the run stops
+    (exit 78, "fields") after one launch."""
+    import time
+
+    slow = tmp_path / "memory-slow"
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"init": {
+        "served_by_anthropic": False, "memory_paths": {"auto": str(slow)}}, "steps": [{"reply": "row 9"}]}],
+        [{"steps": [{"reply": "right"}]}])
+    routes_of(program, places, monkeypatch)
+    count, slept = claude_route.count_files, []
+
+    def slowly(folder):
+        if not slept and os.path.realpath(folder) == os.path.realpath(slow):
+            slept.append(1)
+            time.sleep(4)  # longer than the clean-up waits for the stream
+        return count(folder)
+
+    monkeypatch.setattr(claude_route, "count_files", slowly)
+    monkeypatch.setattr(claude_route, "cleanup_budget", lambda: 1.5)
+    code = run.main(chain_args(built, tmp_path))
+    assert slept and len([r for r in records_of(program) if "-p" in r["args"]]) == 1  # one launch only
+    assert code == 78 and capsys.readouterr().err == reader.RouteStop("fields").line + "\n"
+
+
+@pytest.mark.parametrize("fault", ["MemoryError", "Stuck", "interrupt"])
+def test_a_rejection_survives_a_failure_after_the_child_ran(built, tmp_path, places, monkeypatch, capsys, fault):
+    """Review round of #3739, 2 (the reviewer's shape): the first message failed its proof and saving its stream
+    fails with a MemoryError: the run stops (exit 78) after one launch, in a reader and in a judging; a Stuck clean-up
+    with a failed proof still exits 3, an interrupt 130."""
+    import signal
+
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"init": {
+        "served_by_anthropic": False}, "steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "right"}]}])
+    routes_of(program, places, monkeypatch)
+    write, wait = claude_route.private_write, claude_route.Child.wait
+
+    def failing(path, data):
+        if "stream-" in run.Path(path).name and not str(path).endswith(".stderr"):
+            if fault == "interrupt":
+                signal.raise_signal(signal.SIGINT)
+            else:
+                raise MemoryError("generated")
+        return write(path, data)
+
+    def stuck(child, deadline):
+        wait(child, deadline)
+        raise reader.Stuck("generated")
+
+    monkeypatch.setattr(claude_route, "private_write", failing)
+    if fault == "Stuck":
+        monkeypatch.setattr(claude_route.Child, "wait", stuck)
+    code = {"MemoryError": 78, "Stuck": 3, "interrupt": 130}[fault]
+    assert run.main(chain_args(built, tmp_path)) == code
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    if fault == "MemoryError":
+        assert capsys.readouterr().err == reader.RouteStop("provider").line + "\n"
+        (tmp_path / "judge").mkdir()
+        judge = judge_on(tmp_path / "judge", places, [{"init": {"served_by_anthropic": False},
+                                                       "steps": [{"reply": "right"}]}])
+        with pytest.raises(reader.RouteStop, match="provider"):
+            judge.mark(judged_item())
+
+
+def test_a_location_counted_at_its_first_message_stays_counted(tmp_path, places, monkeypatch):
+    """Review round of #3739, 3 (the reviewer's shape): the memory folder is named through a link; the command line
+    writes a file through it, then the link is removed: the file is still counted, the entry is not clean and the
+    folder is listed by its real path."""
+    target, link = tmp_path / "memory-target", tmp_path / "memory-link"
+    target.mkdir()
+    link.symlink_to(target)
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": str(link)}}, "steps": [{"reply": "right"}]}])
+    start = claude_route.Child.start
+
+    def started(child, text, watch):
+        def handler(event, c):
+            watch(event, c)
+            if event.get("type") == "result":
+                (link / "generated").write_text("generated")
+                link.unlink()
+        start(child, text, handler)
+
+    monkeypatch.setattr(claude_route.Child, "start", started)
+    with contextlib.suppress(Exception):
+        judge.mark(judged_item())
+    (lines,) = entries_of(judge.private / reader.LEFT).values()
+    assert "clean" not in [line.get("state") for line in lines] and (target / "generated").exists()
+    assert os.path.realpath(target) in [os.path.realpath(place_of(place, places.home))
+                                        for line in lines for place in line.get("look", [])]
+
+
+def test_the_proofs_look_at_a_memory_folder_resolves_like_its_listing(tmp_path, places, monkeypatch):
+    """Review round of #3739, 4 (the reviewer's shape): a first message names "<session folder>/../X" while the
+    session folder does not exist yet, and X holds a file: the proof fails ("memory folder")."""
+    session = places.home / ".claude" / "projects" / "generated-session"
+    monkeypatch.setattr(claude_route, "session_folder", lambda cwd, home: session)
+    full = session.parent / "X"
+    full.mkdir(parents=True)
+    (full / "generated").write_text("generated")
+    judge = judge_on(tmp_path, places, [{"init": {"memory_paths": {"auto": str(session / ".." / "X")}},
+                                         "steps": [{"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="memory folder"):
+        judge.mark(judged_item())
+
+
+def test_a_memory_folder_that_cannot_be_resolved_stops_the_run(built, tmp_path, places, monkeypatch, capsys):
+    """Bot thread 7GtJsE: resolving the memory folder a first message names raises RecursionError (a chain of links
+    too long): the proof fails ("memory folder"), the run stops (exit 78) after one launch, the entry is never
+    clean."""
+    deep = tmp_path / "memory-deep"
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]}, {"init": {
+        "memory_paths": {"auto": str(deep)}}, "steps": [{"reply": "row 9"}]}], [{"steps": [{"reply": "right"}]}])
+    routes_of(program, places, monkeypatch)
+    real = os.path.realpath
+
+    def resolving(path, *args, **kwargs):
+        if "memory-deep" in str(path):
+            raise RecursionError("generated")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", resolving)
+    code = run.main(chain_args(built, tmp_path))
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    assert code == 78 and capsys.readouterr().err == reader.RouteStop("memory folder").line + "\n"
+    (lines,) = entries_of(tmp_path / "run" / chain.PRIVATE / reader.LEFT).values()
+    assert "clean" not in [line.get("state") for line in lines]
+
+
+NESTED = "[" * 200_000 + "]" * 200_000  # a JSON line nested too deep to read: the reading of the stream fails
+
+
+def test_a_model_stream_whose_reading_failed_stops_the_run(built, tmp_path, places, monkeypatch, capsys):
+    """Last round of #3739, 1 (the reviewer's shape): after a sound first message an event crashes the thread that
+    reads the model's stream; every later event is unread: the route is unproven, the run stops (exit 78, "fields")
+    after one launch, in a reader and in a judging."""
+    program = fake(tmp_path, [{"if": prompt.CONTROL, "steps": [{"reply": "2026-01-01"}]},
+                              {"steps": [{"raw": NESTED}, {"reply": "row 9"}]}], [{"steps": [{"reply": "right"}]}])
+    routes_of(program, places, monkeypatch)
+    code = run.main(chain_args(built, tmp_path))
+    assert len([r for r in records_of(program) if "-p" in r["args"]]) == 1
+    assert code == 78 and capsys.readouterr().err == reader.RouteStop("fields").line + "\n"
+    (tmp_path / "judge").mkdir()
+    judge = judge_on(tmp_path / "judge", places, [{"steps": [{"raw": NESTED}, {"reply": "right"}]}])
+    with pytest.raises(reader.RouteStop, match="fields"):
+        judge.mark(judged_item())
+
+
+def test_a_stderr_that_is_not_drained_stays_the_sessions_failure(built, tmp_path, places, monkeypatch):
+    """Last round of #3739, 2 (the reviewer's shape): only the model's stream decides an unproven route. The model's
+    stream is sound and read to its end; the command line's error output is not drained within the clean-up: the
+    session fails, the run does not stop."""
+    import time
+
+    start = claude_route.Child.start
+
+    class Slow:
+        def __init__(self, real):
+            self.real = real
+
+        def __iter__(self):
+            time.sleep(3)  # longer than the clean-up waits for it
+            return iter(self.real)
+
+    def started(child, text, watch):
+        child.proc.stderr = Slow(child.proc.stderr)
+        start(child, text, watch)
+
+    monkeypatch.setattr(claude_route.Child, "start", started)
+    monkeypatch.setattr(claude_route, "cleanup_budget", lambda: 1.5)
+    (outcome, reply, _, _, log), _, _ = session_of(tmp_path, places, built, [{"steps": [{"reply": "row 1"}]}])
+    assert (outcome, reply) == ("route error", None) and "IncompleteDrain" in log[-1]["cause"]

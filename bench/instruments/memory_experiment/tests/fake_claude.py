@@ -140,6 +140,7 @@ def session(args, text):
             "memory_paths": {"auto": "/nonexistent/fake/memory/"}}
     for event in rule.get("before", []):  # events before the first message
         emit(event)
+    time.sleep(rule.get("before_delay", 0))  # the first message comes that much later
     if PLAN.get("cwd_link"):  # the working folder named through a link
         os.symlink(os.getcwd(), PLAN["cwd_link"])
         init["cwd"] = init["original_cwd"] = PLAN["cwd_link"]
@@ -150,6 +151,8 @@ def session(args, text):
         for key in rule.get("drop", []):
             init.pop(key, None)
         emit(init)
+        if rule.get("twice"):  # the same first message again
+            emit(init)
     stopped = {"by": None}
 
     def interrupted(signum, frame):
