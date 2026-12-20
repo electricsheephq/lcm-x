@@ -444,9 +444,10 @@ marked). The system text of every arm also asks the model to answer the question
 it used or how it searched.
 
 **The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
-- before all of these: a first message that came and failed its proof, a message of another model, or a sign that
-   the command line moved the session to another model by itself (a `model_refusal_fallback` event or a content
-   block of type `fallback`, even with no other model's message), stops the run (exit code 78, word `model`);
+- before all of these: a first message that came and failed its proof stops the run with exit code 78 and the
+   word of its own check; a message of another model, or a sign that the command line moved the session to another
+   model by itself (a `model_refusal_fallback` event or a content block of type `fallback`, even with no other
+   model's message), stops it with exit code 78 and the word `model`;
 0. a provider's failure, only when the first message's proof holds, the stream is sound, no session files were
    kept and the gate did not fail: "provider stop", before the time limit and end checks;
 1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
@@ -470,7 +471,9 @@ it used or how it searched.
    "refusal" in the result or a message) is a failure with its own cause, "the model refused the request": the
    session's own end, so after the checks that say whether its evidence can be trusted (1 to 5); never a provider
    stop (the model's last output decides first, below), never a reply, and the judge is not asked (its mark is
-   "the run failed", by code). Each arm counts it as `model_refusals` (0 or 1), whatever decided the outcome.
+   "the run failed", by code). Each arm counts it as `model_refusals` (0 or 1), whatever decided the outcome: a
+   stop reason "refusal" on the result or on a message (the command line's own refusal message included), or a
+   `model_refusal_no_fallback` event, counts once, also in a stream cut before its result (whose cause stays).
 
 The judge gives a trustworthy provider stop the same precedence, then checks the time limit, the stream and first
 message, kept files, calls outside its list, and its ordinary end (the structured-output call) with a valid mark.

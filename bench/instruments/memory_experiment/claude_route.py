@@ -991,6 +991,15 @@ def stream_fault(child):
     return None
 
 
+def refused(child):
+    """1 when the stream holds the model's refusal, whatever ended the session (a stream cut before its result
+    included): a stop reason "refusal" on the result or on a message (the command line's own refusal message
+    included), or its ``model_refusal_no_fallback`` event; 0 otherwise. A session counts once, whatever it holds."""
+    return int(any(field(e, "stop_reason", "result") == "refusal" if field(e, "type") == "result" else
+                   field(e, ("message", "stop_reason"), "assistant") == "refusal" if field(e, "type") == "assistant"
+                   else field(e, "subtype") == "model_refusal_no_fallback" for e in child.events))
+
+
 def end_fault(child, ends=("end_turn",)):
     """Step 6 of the order (R11.3): only a stop reason in ``ends`` is a clean end (the ordinary end of a turn for the
     reader, the structured-output call for the judge); returns the cause of any other end, or None."""
@@ -1361,7 +1370,7 @@ class ClaudeReader(_Claude, SessionRoute):
             exchange_ids.append(use_id)
         usage["folder_quoted"] = int(isinstance(reply, str) and folder in reply)  # R10.2: counted, never replaced
         usage["outside_list"] = int(state["outside"])  # R11.1: counted for each arm, whatever decided the outcome
-        usage["model_refusals"] = int(end_fault(child) == REFUSED)  # the model's own refusal, on the pinned model
+        usage["model_refusals"] = refused(child)  # the model's own refusal, on the pinned model, from its evidence
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
         gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))

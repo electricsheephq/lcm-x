@@ -3013,3 +3013,15 @@ def test_a_refusal_with_no_fallback_event_is_no_route_stop(built, tmp_path, plac
     (outcome, reply, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": REFUSED}])
     assert (outcome, reply, log[-1]["cause"], counts["model_refusals"]) == (
         "route error", None, "the model refused the request", 1)
+
+
+@pytest.mark.parametrize("steps, cause, count", [
+    (REFUSED[:3], "the session gave no result", 1),  # cut after the command line's refusal message: its cause stays
+    (REFUSED[:1] + REFUSED[2:3], "the session gave no result", 1),  # the message alone, with no event
+    (REFUSED[:2], "the session gave no result", 1),  # the event alone, with no message
+    (REFUSED, "the model refused the request", 1),  # a whole refusal: counted once, not once per sign
+    (REFUSED[:1], "the session gave no result", 0),  # a cut stream with no sign of a refusal
+], ids=["message and event", "message", "event", "whole", "no refusal"])
+def test_a_refusal_is_counted_from_its_evidence_even_with_no_result(built, tmp_path, places, steps, cause, count):
+    (outcome, _, _, counts, log), _, _ = session_of(tmp_path, places, built, [{"steps": steps}])
+    assert (outcome, log[-1]["cause"], counts["model_refusals"]) == ("route error", cause, count)
