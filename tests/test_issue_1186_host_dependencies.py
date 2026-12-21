@@ -121,7 +121,7 @@ def test_allocated_measurement_ignores_disappearing_files(tmp_path, monkeypatch)
         for directory, dirs, files in original_walk(root, *args, **kwargs):
             if vanishing.exists():
                 vanishing.unlink()
-            yield directory, dirs, files
+            yield directory, dirs, sorted(files, key=lambda name: name != "vanishing")
 
     monkeypatch.setattr(os, "walk", fake_walk)
     assert allocated_bytes(tmp_path) == first.stat().st_blocks * 512
