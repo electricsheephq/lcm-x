@@ -301,6 +301,8 @@ def _recover_candidate(engine_cls, config, home, db_path, state_path, conv, boun
 
 def _recover(engine_cls, config, home, db_path, state_path, conv, bound, platform, window, handle):
     try:
+        if db_path != ":memory:" and not Path(db_path).is_file():
+            return
         reason = _handle_reason(handle)
         patterns = [compile_session_patterns(config.ignore_session_patterns),
                     compile_session_patterns(config.stateless_session_patterns)]
@@ -318,8 +320,7 @@ def _recover(engine_cls, config, home, db_path, state_path, conv, bound, platfor
 class HostRowRecoveryMixin:
     def _enqueue_host_row_recovery(self, session_id, kwargs):
         try:
-            if (getattr(self, "_unloaded_from_plugin", False)
-                    or not self._config.host_row_recovery_enabled or kwargs.get("boundary_reason")
+            if (not self._config.host_row_recovery_enabled or kwargs.get("boundary_reason")
                     or not self._session_id or not self._conversation_id
                     or self._session_id != session_id
                     or self._session_ignored or self._session_stateless or self.side_channel_active

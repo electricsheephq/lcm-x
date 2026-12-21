@@ -1644,13 +1644,19 @@ class LCMEngine(
         budget-aware even before a compatible Hermes host calls update_model().
         """
         group = EngineUnloadGroup.for_engine(self)
-        if group is not None and group.closing.is_set():
-            raise RuntimeError("LCM plugin has been unloaded; cannot clone engine")
+        closing_at_start = bool(
+            self._unloaded_from_plugin or (group is not None and group.closing.is_set())
+        )
         clone = self._clone_for_agent()
         bind_engine_manager_registry(clone, self._manager_registry)
-        if group is not None and not group.register_engine(clone):
-            clone.shutdown()
-            raise RuntimeError("LCM plugin unloaded during clone_for_agent")
+        if closing_at_start or (group is not None and not group.register_engine(clone)):
+            if group is not None:
+                clone._unload_group = group
+            if self._db_seen_existing or self._storage_ready:
+                clone._db_seen_existing = True
+            if self._db_existed_before_unload:
+                clone._db_existed_before_unload = True
+            clone._begin_plugin_unload()
         return clone
 
     def _clone_for_agent(self) -> "LCMEngine":

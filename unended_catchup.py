@@ -102,6 +102,8 @@ def _store_candidate(engine_cls, config, home, db_path, row, messages, window):
 def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, window, handle, profile, bind_time,
               *, marker_home=None):
     try:
+        if db_path != ':memory:' and not Path(db_path).is_file():
+            return
         with closing(writer_connection(db_path, timeout=1.0)) as store, closing(sqlite3.connect(
                 Path(state_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)) as host:
             marker_home = home if marker_home is None else marker_home
@@ -177,8 +179,7 @@ def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, wi
 class UnendedCatchupMixin:
     def _enqueue_unended_catchup(self, session_id, kwargs):
         try:
-            if (getattr(self, '_unloaded_from_plugin', False)
-                    or not self._config.host_row_recovery_enabled or kwargs.get('boundary_reason')
+            if (not self._config.host_row_recovery_enabled or kwargs.get('boundary_reason')
                     or not self._session_id or not self._conversation_id or self._session_id != session_id
                     or self._session_ignored or self._session_stateless or self.side_channel_active
                     or self._thread_context_stateless() or self._thread_context_has_auxiliary_session(self._session_id)

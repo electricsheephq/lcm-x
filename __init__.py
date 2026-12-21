@@ -1280,7 +1280,6 @@ def _finish_register_plugin(
                 scope_fn = getattr(engine, "_hook_profile_scope", None)
                 ok, scope_home = scope_fn() if callable(scope_fn) else (True, "")
                 registry = getattr(engine, "_manager_registry", None)
-                group = getattr(engine, "_unload_group", None)
                 unloaded_fn = getattr(scope_fn, "unloaded_home", None)
                 unloaded_home = unloaded_fn() if callable(unloaded_fn) else ""
                 registry_kwargs = (
@@ -1322,47 +1321,33 @@ def _finish_register_plugin(
                         ok_now, scope_home_now = scope_fn() if callable(scope_fn) else (True, "")
                         if not ok_now:
                             return
-                        unloading_now = bool(
-                            getattr(engine, "_unloaded_from_plugin", False)
-                            or (group is not None and group.closing.is_set())
+                        cold_kwargs = (
+                            {**cold_registry_kwargs, "hermes_home": scope_home_now}
+                            if scope_home_now
+                            else cold_registry_kwargs
                         )
-                        if not unloading_now:
-                            cold_kwargs = (
-                                {**cold_registry_kwargs, "hermes_home": scope_home_now}
-                                if scope_home_now
-                                else cold_registry_kwargs
-                            )
-                            result = use_cold_lcm_engine(
-                                engine,
-                                _bind_and_ingest,
-                                timeout=None,
-                                **cold_kwargs,
-                            )
-                            if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
-                                ok_child, _ = scope_fn() if callable(scope_fn) else (True, "")
-                                unloading_child = bool(
-                                    getattr(engine, "_unloaded_from_plugin", False)
-                                    or (group is not None and group.closing.is_set())
-                                )
-                                if ok_child and not unloading_child:
-                                    def _store_delegate_child_if_live(target_engine):
-                                        if getattr(target_engine, "_unloaded_from_plugin", False):
-                                            return False
-                                        target_group = getattr(target_engine, "_unload_group", None)
-                                        if target_group is not None and target_group.closing.is_set():
-                                            return False
-                                        if callable(scope_fn) and not scope_fn()[0]:
-                                            return False
-                                        return _store_delegate_child(target_engine)
+                        result = use_cold_lcm_engine(
+                            engine,
+                            _bind_and_ingest,
+                            timeout=None,
+                            **cold_kwargs,
+                        )
+                        if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
+                            ok_child, _ = scope_fn() if callable(scope_fn) else (True, "")
+                            if ok_child:
+                                def _store_delegate_child_if_scoped(target_engine):
+                                    if callable(scope_fn) and not scope_fn()[0]:
+                                        return False
+                                    return _store_delegate_child(target_engine)
 
-                                    # No engine of the child's own: store its rows without binding one.
-                                    stored = use_lcm_engine(engine, _store_delegate_child_if_live, timeout=None)
-                                    if stored.used and stored.value:
-                                        logger.debug(
-                                            "LCM post_llm_call delegated child %s: rows stored without binding an engine",
-                                            session_id,
-                                        )
-                                        return
+                                # No engine of the child's own: store its rows without binding one.
+                                stored = use_lcm_engine(engine, _store_delegate_child_if_scoped, timeout=None)
+                                if stored.used and stored.value:
+                                    logger.debug(
+                                        "LCM post_llm_call delegated child %s: rows stored without binding an engine",
+                                        session_id,
+                                    )
+                                    return
 
                 if not result.used:
                     if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:

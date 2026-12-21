@@ -272,10 +272,10 @@ class EngineUnloadGroup:
     ) -> bool:
         with self._lock:
             if self.closing.is_set():
-                if not allow_after_unload or not self.unloaded.is_set():
+                if not allow_after_unload:
                     return False
-                # Unload has already completed; allow late foreground retrieval on
-                # retained clones to run ephemerally without sticking in _workers.
+                # Unload is draining or finished; allow foreground read workers on
+                # retained clones to run ephemerally under their caller's lease.
                 worker.start()
                 return True
             self._workers[worker] = cancel
@@ -291,11 +291,25 @@ class EngineUnloadGroup:
             self._workers.pop(worker, None)
 
     def schedule_host_recovery(self, scheduler: Any, key: tuple[str, str], job: Callable[[], None]) -> bool:
-        """Atomically enqueue host-row recovery owned by this group unless unload has started."""
+        """Enqueue host-row recovery owned by this group while live and self-draining after unload."""
         with self._lock:
-            if self.closing.is_set():
-                return False
-            return bool(scheduler.schedule(key, job, owner=self))
+            if not self.closing.is_set():
+                return bool(scheduler.schedule(key, job, owner=self))
+            unloaded = self.unloaded.is_set()
+
+        def _run_and_release() -> None:
+            try:
+                job()
+            finally:
+                if has_completed_unload_and_no_live_groups():
+                    scheduler.stop_if_idle(timeout=0.0)
+
+        scheduled = bool(
+            scheduler.schedule(key, _run_and_release, owner=None if unloaded else self)
+        )
+        if scheduled and unloaded and has_completed_unload_and_no_live_groups():
+            scheduler.stop_if_idle(timeout=0.0)
+        return scheduled
 
     def detach(self) -> None:
         """Disassociate tracked engines when a host lacks or rejects ``ctx.on_unload``."""
@@ -812,6 +826,29 @@ def resolve_active_lcm_engine(
             )
             if found is not None:
                 return found
+        # Check sibling manager registries (one lock at a time, filtered by home_key)
+        # so two managers serving the same profile and session share the bound engine
+        # instead of cold-binding a competing writer on the same lcm.db.
+        reg_lock, all_regs = _all_manager_registries_store()
+        with reg_lock:
+            other_regs = [reg for reg in all_regs if reg is not registry]
+        for other_reg in other_regs:
+            with other_reg.lock:
+                ok, home_key = _effective_home_key()
+                if not ok:
+                    return None
+                found = _resolve_in_maps(
+                    session_id,
+                    conversation_id,
+                    home_key,
+                    by_session=other_reg.by_session,
+                    by_conversation=other_reg.by_conversation,
+                    by_home_session=other_reg.by_home_session,
+                    by_home_conversation=other_reg.by_home_conversation,
+                    unloaded_home_key=unloaded_home_key,
+                )
+                if found is not None:
+                    return found
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
         ok, home_key = _effective_home_key()
         if not ok:
@@ -827,9 +864,8 @@ def resolve_active_lcm_engine(
             unloaded_home_key=unloaded_home_key,
         )
         if found is not None and registry is not None:
-            # Manager registries are authoritative for manager-owned engines; only
-            # unmanaged standalone engines may fall back to module-local maps.
-            if engine_manager_registry(found) is not None:
+            # Never resurrect a superseded engine belonging to this authoritative registry.
+            if engine_manager_registry(found) is registry:
                 return None
         return found
 
@@ -898,6 +934,20 @@ def has_resident_lcm_engine(
                 by_home_conversation=registry.by_home_conversation,
             ):
                 return True
+        if not legacy_maps_patched and not home_maps_patched:
+            reg_lock, all_regs = _all_manager_registries_store()
+            with reg_lock:
+                other_regs = [reg for reg in all_regs if reg is not registry]
+            for reg in other_regs:
+                with reg.lock:
+                    if _maps_have_resident(
+                        home_key,
+                        by_session=reg.by_session,
+                        by_conversation=reg.by_conversation,
+                        by_home_session=reg.by_home_session,
+                        by_home_conversation=reg.by_home_conversation,
+                    ):
+                        return True
     elif not legacy_maps_patched and not home_maps_patched:
         reg_lock, all_regs = _all_manager_registries_store()
         with reg_lock:
@@ -1081,6 +1131,7 @@ def _binding_still_selects(
     if not ok:
         return False
     if registry is not None:
+        engine_reg = engine_manager_registry(engine)
         with registry.lock:
             ok, home_key = _effective_home_key()
             if not ok:
@@ -1098,7 +1149,7 @@ def _binding_still_selects(
             ):
                 return True
             if (
-                engine_manager_registry(engine) is None
+                engine_reg is not registry
                 and _resolve_in_maps(
                     session_id,
                     conversation_id,
@@ -1111,13 +1162,50 @@ def _binding_still_selects(
                 )
                 is not None
             ):
-                # Manager registries take precedence over unmanaged module-local
-                # fallbacks whenever a managed engine now matches the request.
+                # Own manager registry takes precedence over sibling/unmanaged fallbacks.
                 return False
-        # A manager-bound engine is validated solely against its authoritative manager
-        # registry so a superseded generation can never be re-accepted via module-local maps.
-        if engine_manager_registry(engine) is not None:
+        # An engine owned by this authoritative manager is validated solely against it
+        # so a superseded generation can never be re-accepted via module-local maps.
+        if engine_reg is registry:
             return False
+        if engine_reg is not None:
+            with engine_reg.lock:
+                ok, home_key = _effective_home_key()
+                if not ok:
+                    return False
+                return _binding_selects_in_maps(
+                    engine,
+                    session_id=session_id,
+                    conversation_id=conversation_id,
+                    home_key=home_key,
+                    by_session=engine_reg.by_session,
+                    by_conversation=engine_reg.by_conversation,
+                    by_home_session=engine_reg.by_home_session,
+                    by_home_conversation=engine_reg.by_home_conversation,
+                    unloaded_home_key=unloaded_home_key,
+                )
+        reg_lock, all_regs = _all_manager_registries_store()
+        with reg_lock:
+            other_regs = [reg for reg in all_regs if reg is not registry]
+        for other_reg in other_regs:
+            with other_reg.lock:
+                ok, home_key = _effective_home_key()
+                if not ok:
+                    return False
+                if (
+                    _resolve_in_maps(
+                        session_id,
+                        conversation_id,
+                        home_key,
+                        by_session=other_reg.by_session,
+                        by_conversation=other_reg.by_conversation,
+                        by_home_session=other_reg.by_home_session,
+                        by_home_conversation=other_reg.by_home_conversation,
+                        unloaded_home_key=unloaded_home_key,
+                    )
+                    is not None
+                ):
+                    return False
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
         ok, home_key = _effective_home_key()
         if not ok:
@@ -1205,14 +1293,6 @@ def use_cold_lcm_engine(
     def claim_and_use(selected):
         from contextlib import nullcontext
 
-        def _is_unloading(target: Any) -> bool:
-            if getattr(target, "_unloaded_from_plugin", False):
-                return True
-            group = getattr(target, "_unload_group", None)
-            return group is not None and group.closing.is_set()
-
-        if _is_unloading(selected):
-            return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
         effective_home = hermes_home
         if callable(scope_fn):
             ok, live_home = scope_fn()
@@ -1225,8 +1305,6 @@ def use_cold_lcm_engine(
         )
         mgr_lock = effective_registry.cold_start_lock if effective_registry is not None else nullcontext()
         with mgr_lock, _ACTIVE_ENGINE_COLD_START_LOCK:
-            if _is_unloading(selected):
-                return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
             if callable(scope_fn):
                 ok, live_home = scope_fn()
                 if not ok:
@@ -1238,9 +1316,7 @@ def use_cold_lcm_engine(
                     ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
                 )
             # Re-check after has_resident_lcm_engine(), which may have blocked on a registry
-            # lock while plugin unload completed or the host switched profiles.
-            if _is_unloading(selected):
-                return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
+            # lock while the host switched profiles.
             if callable(scope_fn):
                 ok, live_home = scope_fn()
                 if not ok:
@@ -1251,8 +1327,6 @@ def use_cold_lcm_engine(
                         return ActiveEngineUseResult(
                             ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
                         )
-                    if _is_unloading(selected):
-                        return ActiveEngineUseResult(ActiveEngineUseStatus.CLOSED_ENGINE)
                     ok_after, _ = scope_fn()
                     if not ok_after:
                         return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)

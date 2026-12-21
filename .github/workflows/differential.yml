@@ -254,6 +254,20 @@ jobs:
             done < <(find "$RUNNER_TEMP/differential" -name summary.md -type f | sort)
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: Run plugin-unload main differential
+        if: steps.relevance.outputs.relevant == 'true'
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [[ -n "$PR_BASE_SHA" ]]; then
+            export LCMX_2230_BASE_REF="$PR_BASE_SHA"
+            export LCMX_2230_REQUIRE_BASE=1
+          elif origin_main=$(git rev-parse --verify --quiet "origin/main^{commit}") && [[ "$origin_main" != "$(git rev-parse HEAD)" ]]; then
+            export LCMX_2230_BASE_REF=origin/main
+            export LCMX_2230_REQUIRE_BASE=1
+          fi
+          python -m pytest tests/invariants/test_issue_2230_main_differential.py -q -rx -p no:randomly
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.relevance.outputs.relevant == 'true'
         with: {name: differential, path: '${{ runner.temp }}/differential', retention-days: 14}

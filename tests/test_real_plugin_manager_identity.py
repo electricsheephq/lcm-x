@@ -199,7 +199,8 @@ _RELOAD_PROBE = textwrap.dedent(
     notifications, delivery_errors = [], []
 
     def reload_plugin():
-        assert manager.reload(plugin)
+        assert plugins.get_plugin_context_engine() is None
+        plugins.discover_plugins(force=True)
         replacement = plugins.get_plugin_context_engine()
         assert replacement is not None and replacement is not original
         assert sys.modules[type(replacement).__module__] is not engine_module
