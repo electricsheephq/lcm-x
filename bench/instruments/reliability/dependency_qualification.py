@@ -11,7 +11,10 @@ import errno
 import json
 import os
 from pathlib import Path
-import pty
+try:  # Windows: pty is POSIX-only; guarded so import succeeds there (#3178).
+    import pty
+except ModuleNotFoundError:
+    pty = None
 import re
 import select
 import shutil

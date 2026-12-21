@@ -22,7 +22,9 @@ steps = re.search(r"(?m)^( *)steps:(?: &[\w-]+)? *$", text)
 if not steps:
     sys.exit(f"ci_step: no steps in {path}")
 # A step starts only at the step list's own indentation, so a "- name:" line inside a run
-# block never starts one.
+# block never starts one. A reused step may carry a YAML anchor on the "-" line with its
+# name on the next ("- &shared" then "  name: Shared"); an alias entry ("- *shared") has
+# no name of its own and is not a step start.
 indent = steps[1] + "  "
 
 
@@ -30,7 +32,9 @@ def depth(line):
     return len(line) - len(line.lstrip(" "))
 
 
-for body in re.split(r"(?m)^" + indent + "- name: ", text[steps.end():])[1:]:
+STEP_START = r"(?m)^" + indent + r"- (?:name: |&[A-Za-z0-9_-]+ *\n" + indent + r"  name: )"
+
+for body in re.split(STEP_START, text[steps.end():])[1:]:
     if not body.splitlines()[0].startswith(prefix):
         continue
     block = re.search(r"(?m)^" + indent + r"  run: (.*)\n", body)

@@ -270,6 +270,14 @@ def test_ci_step_reads_ci_and_fails_closed(tmp_path):
                         "          EOF\n      - name: Step\n        run: echo right\n")
     assert step_script(workflow, "Step").stdout == "echo right\n"
     assert step_script(workflow, "Write").stdout == "cat <<'EOF'\n- name: Step\n  run: echo wrong\nEOF\n"
+    # A step anchored for reuse ("- &shared" above its name) is still found by name, and
+    # an alias entry ("- *shared") neither hides it nor starts a step of its own.
+    workflow.write_text("jobs:\n  test:\n    steps:\n      - &shared\n        name: Shared\n"
+                        "        run: echo shared\n      - *shared\n"
+                        "      - name: After\n        run: echo after\n")
+    assert step_script(workflow, "Shared").stdout == "echo shared\n"
+    assert step_script(workflow, "After").stdout == "echo after\n"
+    assert "no run block for 'shared'" in step_script(workflow, "shared").stderr
     for run in ("|-\n          echo a", "| # note\n          echo a", ">\n          echo a",
                 '"echo a"', "echo a\n          continued", "|\n        env: {}"):
         workflow.write_text(f"jobs:\n  test:\n    steps:\n      - name: Step\n        run: {run}\n")
