@@ -6,6 +6,33 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.34.0 (a capped forced recovery no longer returns an empty list; cover notes and a retention preview, opt-in or read-only)
+
+A minor release, cut from main on `release/v0.34.0`. No existing setting's default changed: cover notes are off by default and the retention preview is read-only. It needs Hermes 1.0.3 or newer, as v0.33.2 does; the rollback target is v0.33.2.
+
+- Changed: the real-host CI checks now also run on Hermes 1.0.7. Hermes 1.0.3 stays the oldest supported Hermes.
+- Fix: With an assembly cap set (`LCM_MAX_ASSEMBLY_TOKENS` or
+  `LCM_RESERVE_TOKENS_FLOOR` above 0; both are off by default), forced overflow
+  recovery recognizes a preserved objective carried over from an earlier
+  assembly. It reports a recovery shortfall when assembly loses the newest user
+  turn, including when its over-budget note fits, unless the same pass's leaf
+  has just summarized it (#3745). Estimated host overhead can consume at most
+  half the assembly cap during forced recovery (#3072).
+- New: Opt into cover notes with `LCM_COVER_NOTES_ENABLED` (off by default).
+  When a large backlog of stored messages has already left the chat, a note records
+  the count and dates so compaction can reach the visible chat sooner. Daily
+  rollups omit the covered stretch. If the host sends a covered message again,
+  it leaves the prompt and remains available through `lcm_expand` and `lcm_grep`.
+- New: Read-only row-level retention analysis for `lcm.db`: `/lcm doctor retention archive` previews
+  which closed-session raw message rows are already covered by leaf summaries — only sessions that are closed,
+  summarized into the DAG, fully below the published frontier, aged past `LCM_RETENTION_ARCHIVE_DAYS`,
+  unpinned, unasserted, not sidecar lanes, and not bound by any live engine — and prints a per-table
+  footprint of the database (dbstat page bytes when available) plus the size of the externalized
+  payload store, so operators can see where growth lives before choosing a policy. Nothing is deleted
+  or modified; no row-level apply command ships in this build (there is no supported store reset:
+  `/lcm rotate` is a read-only preview and its apply is refused, #1141), because deliberate raw-row
+  deletion changes what recall and resume see and needs the archive-readback doctrine settled first.
+
 ## v0.33.2 (LCM-X's SQLite audit hook scoped to its own stores)
 
 A patch release on v0.33.1, on `release/v0.33.1`. No default or schema changes. It needs Hermes 1.0.3 or newer, as v0.33.1 does; the rollback target is v0.33.1.

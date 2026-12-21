@@ -1,5 +1,5 @@
 name: hermes-lcm-x
-version: 0.30.0
+version: 0.34.0
 description: "LCM-X — Lossless Context Memory eXtension for Hermes, with a recoverable DAG-based context engine OmniMemEval: BEAM 100K 1st of 12, BEAM 10M 1st of 12."
 author: "Voltropy / Hermes Community"
 requires_hermes: ">=1.0.3"   # the oldest Hermes LCM-X is tested on (#3586); older Hermes stays on LCM-X v0.32.x
