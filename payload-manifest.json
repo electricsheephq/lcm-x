@@ -1,6 +1,6 @@
 {
-  "source_sha": "3b2d094688f90c4b4703ffb4e85a0c5b6882951a",
-  "tooling_sha": "3b2d094688f90c4b4703ffb4e85a0c5b6882951a",
+  "source_sha": "b431b8db99a90be0eba150bbd99b41e4d1b83bbf",
+  "tooling_sha": "b431b8db99a90be0eba150bbd99b41e4d1b83bbf",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "2299438de3fe0ae3b721795cdd37732490af75ebe7cd79767b0837c9128c7e0e"
+      "sha256": "cc24662bd2afe4693ec12a543d52019f4510451bd35161c91d5bb98baa071f18"
     },
     {
       "path": "__init__.py",
