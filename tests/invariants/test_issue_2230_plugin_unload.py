@@ -1197,7 +1197,10 @@ def test_round3_failed_tail_reopen_preserves_unload_flag_and_pre_rebind_workers_
     from hermes_lcm.config import LCMConfig
 
     group = EngineUnloadGroup()
-    engine = LCMEngine(config=LCMConfig(), hermes_home=str(h_a))
+    engine = LCMEngine(
+        config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False),
+        hermes_home=str(h_a),
+    )
     group.register_engine(engine)
     engine.on_session_start("s3", platform="cli")
     engine.ingest([{"role": "user", "content": "m1"}])
@@ -1897,6 +1900,11 @@ def test_round5_cross_manager_cold_start_no_deadlock_and_unmanaged_command_auth(
     h2.mkdir()
     reg1 = engine_registry._ManagerEngineRegistry()
     reg2 = engine_registry._ManagerEngineRegistry()
+    assert engine_registry._ENGINE_REGISTRY_STATE in sys.modules
+    assert not [
+        name for name in vars(sqlite3)
+        if name.startswith("_lcm_x_manager") or name.startswith("_lcm_x_all_manager")
+    ]
     e1 = LCMEngine(
         config=LCMConfig(
             database_path=str(h1 / "a.db"),
@@ -2230,6 +2238,11 @@ def test_round6_profile_switch_within_registration_and_managed_852_refusal(unloa
     h_m2.mkdir()
     reg1 = engine_registry._ManagerEngineRegistry()
     reg2 = engine_registry._ManagerEngineRegistry()
+    assert engine_registry._ENGINE_REGISTRY_STATE in sys.modules
+    assert not [
+        name for name in vars(sqlite3)
+        if name.startswith("_lcm_x_manager") or name.startswith("_lcm_x_all_manager")
+    ]
     g1 = EngineUnloadGroup()
     g2 = EngineUnloadGroup()
     p1 = LCMEngine(config=LCMConfig(embeddings_enabled=False, temporal_rollups_enabled=False), hermes_home=str(h_m1))

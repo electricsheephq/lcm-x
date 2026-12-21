@@ -17,8 +17,10 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import threading
 import time
+import types
 import weakref
 from dataclasses import dataclass
 from enum import Enum
@@ -84,24 +86,29 @@ class _ManagerEngineRegistry:
             all_regs.add(self)
 
 
+_ENGINE_REGISTRY_STATE = "_lcm_x_engine_registry_state"
+
+
+def _engine_registry_state() -> types.ModuleType:
+    """Return the process-wide private state module shared across plugin reloads."""
+    state = sys.modules.get(_ENGINE_REGISTRY_STATE)
+    if state is None:
+        state = types.ModuleType(_ENGINE_REGISTRY_STATE)
+        state.lock = threading.RLock()
+        state.by_manager = weakref.WeakKeyDictionary()
+        state.all_registries = weakref.WeakSet()
+        state = sys.modules.setdefault(_ENGINE_REGISTRY_STATE, state)
+    return state
+
+
 def _all_manager_registries_store() -> tuple[threading.RLock, "weakref.WeakSet[_ManagerEngineRegistry]"]:
-    lock, _ = _manager_registry_store()
-    with lock:
-        all_regs = getattr(sqlite3, "_lcm_x_all_manager_registries", None)
-        if all_regs is None:
-            all_regs = weakref.WeakSet()
-            sqlite3._lcm_x_all_manager_registries = all_regs
-    return lock, all_regs
+    state = _engine_registry_state()
+    return state.lock, state.all_registries
 
 
 def _manager_registry_store() -> tuple[threading.RLock, "weakref.WeakKeyDictionary[Any, dict[str, _ManagerEngineRegistry]]"]:
-    lock = sqlite3.__dict__.setdefault("_lcm_x_manager_registries_rlock", threading.RLock())
-    with lock:
-        store = getattr(sqlite3, "_lcm_x_manager_registries", None)
-        if store is None:
-            store = weakref.WeakKeyDictionary()
-            sqlite3._lcm_x_manager_registries = store
-    return lock, store
+    state = _engine_registry_state()
+    return state.lock, state.by_manager
 
 
 def manager_engine_registry(ctx: Any) -> _ManagerEngineRegistry | None:

@@ -19,6 +19,15 @@ import textwrap
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_PROBE_JSON_PREFIX = "__LCM_PROBE_JSON__:"
+
+
+def _parse_probe_json(stdout: str) -> dict:
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(_PROBE_JSON_PREFIX):
+            return json.loads(line[len(_PROBE_JSON_PREFIX):])
+    return json.loads(stdout.strip().splitlines()[-1])
+
 
 _PROBE = textwrap.dedent(
     """
@@ -34,11 +43,11 @@ _PROBE = textwrap.dedent(
     loaded = {key: bool(p.enabled) for key, p in manager._plugins.items() if "lcm" in key}
     from agent.agent_init import _select_context_engine
     selected = _select_context_engine({"context": {"engine": os.environ["PROBE_ENGINE"]}})
-    print(json.dumps({
+    print("\\n__LCM_PROBE_JSON__:" + json.dumps({
         "loaded": loaded,
         "selected": getattr(selected, "name", None),
         "log": buf.getvalue(),
-    }))
+    }), flush=True)
     """
 )
 
@@ -106,7 +115,7 @@ def _run(
         check=False,
     )
     assert completed.returncode == 0, completed.stderr[-4000:]
-    return json.loads(completed.stdout.strip().splitlines()[-1])
+    return _parse_probe_json(completed.stdout)
 
 
 def test_new_install_selects_lcm_x_without_warning(tmp_path):
@@ -301,7 +310,7 @@ _RELOAD_PROBE = textwrap.dedent(
     database.unlink()
     notify(agent, messages, **meta)
     assert not database.exists()
-    print(json.dumps({"deleted_during_hermes": True}))
+    print("\\n__LCM_PROBE_JSON__:" + json.dumps({"deleted_during_hermes": True}), flush=True)
     """
 )
 
@@ -409,7 +418,7 @@ def _run_turns(tmp_path, *, enabled: list[str], engine: str) -> dict:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr[-4000:]
-    return json.loads(completed.stdout.strip().splitlines()[-1])
+    return _parse_probe_json(completed.stdout)
 
 
 def test_documented_migration_with_separate_legacy_checkout_runs_one_copy(tmp_path):
