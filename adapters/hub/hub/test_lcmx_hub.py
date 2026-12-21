@@ -1,5 +1,6 @@
 """Tests for the LCM-X dev-agent hub. From the repo root:
 
+    node adapters/eve/scripts/vendor-core.mjs
     uv run --no-project --python 3.12.16 --with pytest==9.1.1 pytest -c adapters/eve/writer/pytest.ini adapters/hub
 """
 from __future__ import annotations

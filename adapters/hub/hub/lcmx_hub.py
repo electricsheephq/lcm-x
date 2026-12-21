@@ -47,7 +47,7 @@ import lcmx_eve_host as eve_host  # noqa: E402
 import transcripts  # noqa: E402
 
 logger = logging.getLogger("lcmx-hub")
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SCAN_S = 10.0
 BACKLOG_QUIET_S = 60.0
 SOCKET = "run/hub.sock"
@@ -61,7 +61,7 @@ LEDGER_DDL = (
 
 
 def bootstrap() -> None:
-    eve_host.planner.bootstrap(str(REPO))
+    eve_host.planner.bootstrap(str(EVE_HOST.parent / "core"))
 
 
 class Hub:

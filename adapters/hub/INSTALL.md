@@ -10,6 +10,11 @@ The examples use the hub host name `hub`, the hub user `lcmx`, the checkout `/op
    the SSH protocol lines).
 2. Check out this repository at a pinned commit, for example `/opt/lcm-x`. If root owns the checkout, run git there
    as root (`sudo git -C /opt/lcm-x ...`); as another user, git stops with "dubious ownership".
+   Build the same pinned core that the Eve package uses before starting the hub.
+
+   ```bash
+   sudo node /opt/lcm-x/adapters/eve/scripts/vendor-core.mjs
+   ```
 3. As `lcmx`: install CPython 3.12 and a venv with FastEmbed:
 
    ```bash
