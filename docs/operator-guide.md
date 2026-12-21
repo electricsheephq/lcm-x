@@ -388,11 +388,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.34.0, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.34.0 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -400,15 +400,30 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. A `main` checkout reports the version in its `plugin.yaml`, which can be older than
-the latest release.
+and tag. v0.34.0 is a minor release cut from `main` at `52a6d9ea`
+on `release/v0.34.0`. The `v0.34.0-rc1` tag carries it first. It requires Hermes
+1.0.3 or newer, as v0.33.2 does. Real-host CI also checks Hermes 1.0.7 (#3716).
+The gauntlet runs at the last rc tag. The GA tree must be that rc tree plus the
+GA release-notes file.
 
 ### Going back to an earlier release
 
-The current stable release is the one marked **Latest** on the
-[releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
-release name the release to go back to and what changes on the way. Take a SQLite-safe backup
-first, reinstall the earlier release (`--force --ref <its commit>`) and keep the database as it is:
+At the v0.34.0 cut, the latest stable release was v0.33.2, tagged at
+`b431b8db99a90be0eba150bbd99b41e4d1b83bbf`. v0.34.0 changes no tables or columns.
+
+Stop every Hermes process, then reinstall v0.33.2 with
+`--force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf` and keep the database.
+If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.33.2`
+in that checkout in place of reinstalling. Then start the processes again.
+
+With cover notes enabled, an older version reads a cover note as an ordinary
+summary and folds it in at its next merge without storing anything twice
+(#3717 tested v0.31.5 and v0.33.1-rc1). On SQLite builds limited to 999
+variables, v0.33.2's `lcm_expand` fails for a cover note with more sources than
+that. Use a smaller `source_limit` to expand the note.
+
+Each release's notes name its rollback target and what changes on the way.
+Take a SQLite-safe backup before rollback and keep the current database:
 restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
 provenance through upgrade, rollback and re-upgrade.
 
@@ -634,7 +649,7 @@ raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
 Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
 `LCM_DEFERRED_MAINTENANCE_ENABLED` adds one deprecation warning on the same
-channel when enabled; it will be removed in v0.33.0. Its behavior is unchanged until
+channel when enabled; it will be removed in a later release. Its behavior is unchanged until
 removal (#1246), and `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it
 is on. The cache-friendly condensation and transcript GC keys were removed in
 v0.30.0; they are parsed and ignored, with one logger warning per process when

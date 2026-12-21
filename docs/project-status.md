@@ -1,6 +1,6 @@
 # LCM-X project state
 
-This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. The [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) names the current release; this page does not repeat it. The summaries below carry their own dates.
+This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. The [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) names the current release. The v0.34.0-rc1 identity below records the release cut.
 
 ## Naming and compatibility
 
@@ -12,7 +12,7 @@ The project is **LCM-X — Lossless Context Memory eXtension**. From v0.24.0 (#4
 | Plugin manifest and install directory | `hermes-lcm-x` (legacy, v0.23.x and earlier: `hermes-lcm`) |
 | Runtime context engine | `lcm-x` (legacy alias `lcm` accepted with a deprecation warning) |
 | Bundled skill | `hermes-lcm` (unchanged) |
-| Latest stable | The release marked **Latest** on the [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (ships `hermes-lcm-x` / `lcm-x`) |
+| Latest stable at the v0.34.0 cut | `v0.33.2@b431b8db99a90be0eba150bbd99b41e4d1b83bbf` (ships `hermes-lcm-x` / `lcm-x`) |
 
 The rename is a breaking change with a documented migration path; see the operator guide's migration section. Historical notes and upstream evidence retain the names and identities used when they were created.
 
@@ -20,7 +20,36 @@ The rename is a breaking change with a documented migration path; see the operat
 
 Each release since v0.27.0 has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) goes back to v0.16.
 
-The rest of this section is the summary of v0.30.0, kept from its GA (2026-11-12, `6260c31fbce11e4cd542878f1f6a37410d678ae8`). The stable release before it was `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
+v0.34.0 is a minor release cut from main. It requires Hermes 1.0.3 or newer,
+as v0.33.2 does. Real-host CI also checks Hermes 1.0.7 (#3716).
+
+- With a positive `LCM_MAX_ASSEMBLY_TOKENS` or `LCM_RESERVE_TOKENS_FLOOR`,
+  forced overflow recovery keeps the newest user turn unless that pass has
+  just summarized it. In that case, the summary stands in for the turn, as in
+  v0.33.2 (#3745). The host overhead estimate can use at most half the cap
+  (#3726, fixes #3072). Both settings are off by default. Without a cap, forced
+  recovery does not run.
+- With `LCM_COVER_NOTES_ENABLED` on, compaction can record the count and dates
+  of stored messages that have already left the chat. It writes up to eight
+  cover notes per pass to reach the visible chat sooner (#3715, #3717, #3718, #3720).
+- `/lcm doctor retention archive` previews retention without deleting or
+  changing data (#3196). Only that command reads `LCM_RETENTION_ARCHIVE_DAYS`.
+
+Existing defaults stay the same. `LCM_COVER_NOTES_ENABLED` defaults to off
+and `LCM_RETENTION_ARCHIVE_DAYS` defaults to 30. There are no table or column changes.
+
+Stop every Hermes process, then reinstall v0.33.2 with
+`--force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf` and keep the database.
+If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.33.2`
+in that checkout in place of reinstalling. Then start the processes again.
+
+With cover notes enabled, an older version reads a cover note as an ordinary
+summary and folds it in at its next merge without storing anything twice
+(#3717 tested v0.31.5 and v0.33.1-rc1). On SQLite builds limited to 999
+variables, v0.33.2's `lcm_expand` fails for a cover note with more sources than
+that. Use a smaller `source_limit` to expand the note.
+
+The following summary of v0.30.0 comes from its GA (2026-11-12, `6260c31fbce11e4cd542878f1f6a37410d678ae8`). The stable release before it was `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
 
 The [published GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.0) describe a minor release that works toward "nothing lost": storing each message once across retries, replays and restarts. The schema version stays 5, with no new columns in `messages`; the ingest ledger adds its own tables. Rolling back to v0.29.2 loses no rows; one case stores a copy (#2552). No answer-quality gain is claimed. Local semantic recall stays the shipped default, as from v0.29.0:
 
@@ -28,13 +57,13 @@ The [published GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v
 - **Helper agents:** delegated helper agents' sessions are stored (#1931), and an interrupted helper keeps its rows up to its last save, which runs before each of its model calls (#2482).
 - **Saved tool results:** a tool result that Hermes saved to a file is stored in full and recognised when Hermes sends its marker again (#2539).
 - **Recall and tools:** search and recall include the current session's delegated children; full-text search is retried once when it timed out and nothing else was found; the read-only `lcm-x mcp` reader (`scripts/lcm_x_mcp.py`, from a source checkout) serves recall to Claude Code over MCP (#1192). New recall presentation options stay off by default.
-- **Removed and deprecated:** cache-friendly follow-on condensation and transcript garbage collection are removed (their settings are parsed and ignored); deferred maintenance is deprecated. Those notes planned its removal for v0.31.0; it was not removed then, and the current target is v0.33.0.
+- **Removed and deprecated:** cache-friendly follow-on condensation and transcript garbage collection are removed (their settings are parsed and ignored); deferred maintenance is deprecated. Those notes planned its removal for v0.31.0; it was not removed then or in v0.33.0, and no release is set for it yet.
 - **Known issues:** the notes list every known exception, one line each. Among them: the busy-session check failed (#2293; its bar gates v0.30.1); a reply in flight at a host crash right after a rotation is in the host's database but not yet in the store (#2624); and the limits of saved-result matching and what a replay can still store again (#2544, #2604, #2605).
 - **Qualification:** on the final candidate, v0.30.0-rc6, which has the same code; no result carries over from an earlier candidate. Pass: the certifying driven run (0 lost rows; 1,166 rows expected, 1,174 stored, with 11 visible extra copies, and 3 stored rows each hold two expected rows; delegated helper agents 12 of 12), the required CI checks, the smoke stage (the reliability matrix on its second run; the fault-cell pairs with no regression, raw FAILs kept as known issues), Phase A, D1 with embeddings off (0 changes over 500 questions), the review sweep, D4/D8 as a paired sample of 100 questions (87 against 86 on v0.29.2), D7 (mean wait per turn 5.02 s), same-store recall latency and the host cells. Not green, each by a disclosed decision: the busy-session check (FAIL), the Phase B probe matrix (raw FAIL; the differential reading finds 0 worse cells) and host-suite comparison, two bars each of Phase C and D5-B, D2 and D3 (not run), D5 (not run), two test-kit rows (removed), and the D6 rows other than its `OFF` recall row, which run after the release with D1 with local embeddings and the full D4 and D8 rows (#2649).
 
 The source snapshot used for this reconciliation is `main@2c1ca2c9aa639cd00fc615680d3164e75a4c4e92`. Stable and main are different proof planes: stable is the released product baseline, while main contains later development and documentation work. Do not describe a main checkout as the installed stable release merely because it contains stable commits.
 
-v0.30.0 is its sixth candidate's tree plus the release notes. Its candidates were cut from main up to rc3 and from rc4 on the `release/v0.30.x` branch, so main stayed open during the gate. Later v0.30.x patch trains, starting with v0.30.1, are cut from that branch. Main still carries the identity `0.30.0` (`hermes-lcm-x`). The order after v0.30.0, including LCM-X for Claude Code as its own release unit and the cloud steps, is in the [roadmap](../ROADMAP.md#the-order-roadmap-v6). Releases with product code are rc-first under `bench/specs/RELEASE-READINESS-V1.md`; the release identity test keeps `plugin.yaml`, README, the operator guide, CHANGELOG and the bug-report template synchronized.
+v0.30.0 is its sixth candidate's tree plus the release notes. Its candidates were cut from main up to rc3 and from rc4 on the `release/v0.30.x` branch, so main stayed open during the gate. Later v0.30.x patch trains, starting with v0.30.1, are cut from that branch. This tree carries the identity `hermes-lcm-x v0.34.0`, cut from `main@52a6d9eabb18bbbd4f90b93c99a2a896f05b8837` on `release/v0.34.0`. The `v0.34.0-rc1` tag carries it first. The order after v0.30.0, including LCM-X for Claude Code as its own release unit and the cloud steps, is in the [roadmap](../ROADMAP.md#the-order-roadmap-v6). Releases with product code are rc-first under `bench/specs/RELEASE-READINESS-V1.md`; the release identity test keeps `plugin.yaml`, README, the operator guide, CHANGELOG and the bug-report template synchronized.
 
 ## Reference-agent acceptance state
 
