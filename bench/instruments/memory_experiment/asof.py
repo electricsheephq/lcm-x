@@ -101,11 +101,12 @@ def stamp(value):
     return float(value) if type(value) in (int, float) else LATE
 
 
-def refuse_output(out):
+def refuse_output(out, *, resolve_leaf=True):
     """Never write inside a live profile or inside this repository."""
     out = Path(out).absolute()
     refuse_live(out)
-    if REPO == out.resolve() or REPO in out.resolve().parents:
+    checked = out.resolve() if resolve_leaf else out
+    if REPO == checked or REPO in checked.parents:
         raise AsofError("the output folder is inside the repository")
 
 
@@ -713,15 +714,22 @@ def build(source, payloads, turn, out, *, index=None, decided=None, carry_vector
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
-    source, payloads, out = Path(source).resolve(), Path(payloads).resolve(), Path(out).resolve()
+    source, payloads, out = Path(source).resolve(), Path(payloads).resolve(), Path(out)
+    # Keep the last component for exclusive mkdir, even if it is a dangling symlink.
+    out = out.parent.resolve() / out.name
     refuse_live(payloads / "-")
-    refuse_output(out)
+    refuse_output(out, resolve_leaf=False)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
     with ExitStack() as stack, holder as (conn, _):
         in_memory(conn)
         index = index or Index(conn, payloads)
         decided = decided or prepare(index, turn)
-        stack.enter_context(new_output(out))
+        try:
+            stack.enter_context(new_output(out))
+        except FileExistsError:
+            if out.is_symlink():
+                raise AsofError("the moment path already exists") from None
+            raise
         (out / HOME).mkdir(mode=0o700)
         (out / HOME / PAYLOADS).mkdir(mode=0o700)
         db = out / STORE

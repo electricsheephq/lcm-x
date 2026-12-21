@@ -728,6 +728,39 @@ def test_each_moment_refuses_a_preexisting_next_folder(main, tmp_path, monkeypat
     assert not work.exists() and snapshot(outside) == before
 
 
+def test_each_moment_refuses_a_link_planted_during_prepare(main, tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    folder = work / f"moment-{main.turn}"
+    target = tmp_path / "missing"
+    before = snapshot(tmp_path)
+    prepare = asof.prepare
+
+    def plant(index, turn):
+        assert not os.path.lexists(folder)
+        folder.symlink_to(target, target_is_directory=True)
+        return prepare(index, turn)
+
+    monkeypatch.setattr(asof, "prepare", plant)
+    with pytest.raises(asof.AsofError, match="^the moment path already exists$"):
+        asof.each_moment(main.b, main.b_payloads, [main.turn], work, lambda *_: None)
+    assert not work.exists() and not target.exists() and snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("dangling", [True, False])
+def test_build_refuses_a_link_at_the_output_path(main, tmp_path, dangling):
+    target = tmp_path / "target"
+    if not dangling:
+        target.mkdir()
+        (target / "keep").write_text("outside")
+    out = tmp_path / "out"
+    out.symlink_to(target, target_is_directory=True)
+    before = snapshot(tmp_path)
+
+    with pytest.raises(asof.AsofError, match="^the moment path already exists$"):
+        asof.build(main.b, main.b_payloads, main.turn, out)
+    assert out.is_symlink() and out.readlink() == target and snapshot(tmp_path) == before
+
+
 def test_each_moment_removes_previous_folder_during_run(main, tmp_path):
     work = tmp_path / "work"
     visited = []
