@@ -1274,6 +1274,46 @@ def test_verify_rejects_vectors_without_kept_rows(main, tmp_path, table, columns
         asof.check_indexes(conn)
 
 
+@pytest.fixture
+def chunk_identity_source(tmp_path):
+    db, home = small_store(tmp_path / "s")
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        message = w.say("a", "a", "user", "ordinary fact")
+        turn = w.say("a", "a", "user", "cut")
+    chunk = f"{message}:0"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        asof.create_vector_tables(conn)
+        conn.execute("INSERT INTO lcm_chunk_meta (chunk_id, identity_hash, store_id) VALUES (?, ?, ?)",
+                     (chunk, "a", message))
+        conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (chunk, "a", b"a"))
+        conn.execute("INSERT INTO lcm_chunk_binary VALUES (?, ?, ?)", (chunk, "a", b"a"))
+    return db, home, turn, chunk
+
+
+def test_carry_chunk_vectors_requires_matching_identity(chunk_identity_source, tmp_path):
+    db, home, turn, chunk = chunk_identity_source
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (chunk, "b", b"b"))
+        conn.execute("INSERT INTO lcm_chunk_binary VALUES (?, ?, ?)", (chunk, "b", b"b"))
+    out = tmp_path / "out"
+    asof.build(db, home / asof.PAYLOADS, turn, out, carry_vectors=True)
+    for table in ("lcm_chunk_meta", "lcm_chunk_vectors", "lcm_chunk_binary"):
+        assert rows(out / asof.STORE, f"SELECT chunk_id, identity_hash FROM {table} ORDER BY 1, 2") == [(chunk, "a")]
+    assert check.verify(out) == []
+
+
+def test_verify_rejects_chunk_vector_without_matching_identity(chunk_identity_source, tmp_path):
+    db, home, turn, chunk = chunk_identity_source
+    out = tmp_path / "out"
+    asof.build(db, home / asof.PAYLOADS, turn, out, carry_vectors=True)
+    assert check.verify(out) == []
+    with closing(sqlite3.connect(out / asof.STORE)) as conn, conn:
+        conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (chunk, "b", b"b"))
+    assert "a chunk vector has no kept message" in check.verify(out)
+
+
 
 @pytest.mark.parametrize("witness", ["provenance", "import", "both"])
 @pytest.mark.parametrize("back", [True, False])

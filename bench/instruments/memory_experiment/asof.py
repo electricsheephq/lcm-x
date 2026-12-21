@@ -55,7 +55,7 @@ DROP = (
 SUMMARY_PARENT = "EXISTS (SELECT 1 FROM main.summary_nodes n WHERE n.node_id = s.embedded_id)"
 CHUNK_PARENT = "EXISTS (SELECT 1 FROM main.messages m WHERE m.store_id = s.store_id)"
 CHUNK_META = ("EXISTS (SELECT 1 FROM main.lcm_chunk_meta k JOIN main.messages m ON m.store_id = k.store_id "
-              "WHERE k.chunk_id = s.chunk_id)")
+              "WHERE k.chunk_id = s.chunk_id AND k.identity_hash = s.identity_hash)")
 VECTOR_PARENTS = {
     "lcm_embedding_profile": None,
     "lcm_embedding_meta": SUMMARY_PARENT,
