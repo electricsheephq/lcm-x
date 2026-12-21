@@ -3,7 +3,7 @@
 // the commit. Same file filter as the upstream Claude Code unit build (scripts/build_claude_code_unit.py):
 // the commit minus repository tooling, plus the reader entry script. Reads the commit, never the working tree.
 //   node scripts/vendor-core.mjs [commit]
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,12 @@ const isCore = (path) =>
 
 const ref = process.argv[2] ?? CORE_COMMIT;
 const git = (...args) => execFileSync("git", ["-C", repo, ...args], { maxBuffer: 1 << 30 });
+if (ref === CORE_COMMIT) {
+  const localCommit = spawnSync("git", ["-C", repo, "cat-file", "-e", `${ref}^{commit}`], { stdio: "ignore" });
+  if (localCommit.status !== 0) {
+    git("fetch", "--no-tags", "https://github.com/electricsheephq/lcm-x.git", CORE_COMMIT);
+  }
+}
 const commit = git("rev-parse", "--verify", `${ref}^{commit}`).toString().trim();
 const files = git("ls-tree", "-r", "--name-only", commit).toString().split("\n").filter(Boolean).filter(isCore);
 const out = join(pkg, "core");
