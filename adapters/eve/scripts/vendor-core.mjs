@@ -8,7 +8,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const CORE_COMMIT = "1c9ef0aed4923a07b5df2d5bba024918f79da781"; // v0.31.5
+export const CORE_COMMIT = "b431b8db99a90be0eba150bbd99b41e4d1b83bbf"; // upstream v0.33.2
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = join(here, "..");
 const repo = join(pkg, "..", "..");
