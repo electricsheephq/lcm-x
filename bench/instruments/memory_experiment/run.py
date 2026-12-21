@@ -219,8 +219,9 @@ def measure(store, payloads, cases_path, out, *, carry_vectors=False, limit=None
     if limit is not None and (type(limit) is not int or limit < 0):
         raise RehearsalError("the moment limit must be a nonnegative integer")
     turns = list(dict.fromkeys(case["turn"] for case in read_cases(cases_path)))[:limit]
-    out = Path(out).resolve()
-    refuse_output(out)
+    out = Path(out)
+    out = out.parent.resolve() / out.name
+    refuse_output(out, resolve_leaf=False)
     refuse_source_output(out, store, payloads)
     work = out / "work"
     moments, stopped, sampled_peak, completed_peak = [], Event(), 0, 0
@@ -381,6 +382,9 @@ def _main(argv, command):
         timing.add_argument(f"--{name}", required=True, type=Path)
     timing.add_argument("--carry-vectors", action="store_true", help="copy stored vectors for the kept rows")
     timing.add_argument("--limit", type=int, help="measure the first N distinct turns")
+    from . import stage0
+
+    stage0.arguments(commands)
     count = commands.add_parser("survey")
     count.add_argument("--store", required=True, type=Path)
     count.add_argument("--cases", type=Path)
@@ -413,6 +417,12 @@ def _main(argv, command):
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
     if args.command != "chain":
+        if args.command == "stage0":
+            previous = signal.signal(signal.SIGTERM, stage0.interrupt)
+            try:
+                return _run(args)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
         return _run(args)
     from .reader import INTERRUPTS
 
@@ -469,6 +479,15 @@ def _run(args):
                 record = measure(args.store, args.payloads, args.cases, args.out,
                                  carry_vectors=args.carry_vectors, limit=args.limit)
                 report, failed = f"{record['totals']['built']} moments measured, {record['totals']['left_out']} left out\n", False
+            elif args.command in ("stage0", "stage0-sample"):
+                from . import stage0
+
+                if args.command == "stage0":
+                    rule_hash(args.rule)
+                    stage0.run(args)
+                else:
+                    stage0.sample_command(args)
+                report, failed = "count-only record written\n", False
             else:
                 report, failed = verify(args.out, args.words)
             guard.check()

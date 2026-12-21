@@ -112,7 +112,10 @@ def refuse_output(out, *, resolve_leaf=True):
 
 def refuse_source_output(out, source, payloads):
     """Keep the one-at-a-time work and measurement output separate from both source folders."""
-    out = Path(out).resolve()
+    out = Path(out)
+    out = out.parent.resolve() / out.name
+    if out.is_symlink():
+        raise FileExistsError("the output folder already exists")
     roots = (Path(source).resolve().parent, Path(payloads).resolve())
 
     def contains(parent, child):
@@ -131,7 +134,10 @@ def new_output(out):
     try:
         yield
     except BaseException:
-        shutil.rmtree(out)
+        try:
+            shutil.rmtree(out)
+        except FileNotFoundError:  # an interruption just after removing an empty work folder
+            pass
         raise
 
 
@@ -765,17 +771,19 @@ def build(source, payloads, turn, out, *, index=None, decided=None, carry_vector
         return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}
 
 
-def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
+def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False, source_conn=None, remove_work=False):
     """Index a closed source once. Call visit(folder, public counts) synchronously for each verified moment;
     visit(None, counts with a fixed reason) for a LeftOut. The folder lives only for that call. Work must be new.
     Returns the seconds spent preparing the shared index. Unexpected build/check failures stop the run."""
     from .check import verify
 
-    source, payloads, work = Path(source).resolve(), Path(payloads).resolve(), Path(work).resolve()
-    refuse_output(work)
+    source, payloads, work = Path(source).resolve(), Path(payloads).resolve(), Path(work)
+    work = work.parent.resolve() / work.name
+    refuse_output(work, resolve_leaf=False)
     refuse_source_output(work, source, payloads)
     refuse_live(payloads / "-")
-    with new_output(work), source_store(source) as (conn, _):
+    holder = source_store(source) if source_conn is None else nullcontext((source_conn, None))
+    with new_output(work), holder as (conn, _):
         started = time.monotonic()
         index = Index(in_memory(conn), payloads)
         index_seconds = time.monotonic() - started
@@ -804,4 +812,6 @@ def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
             finally:
                 if created and folder.exists():
                     shutil.rmtree(folder)
+        if remove_work:
+            work.rmdir()
     return index_seconds
