@@ -411,10 +411,13 @@ GA release-notes file.
 At the v0.34.0 cut, the latest stable release was v0.33.2, tagged at
 `b431b8db99a90be0eba150bbd99b41e4d1b83bbf`. v0.34.0 changes no tables or columns.
 
-Stop every Hermes process, then reinstall v0.33.2 with
-`--force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf` and keep the database.
-If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.33.2`
-in that checkout in place of reinstalling. Then start the processes again.
+Take a SQLite-safe backup first, and keep the current database: restoring the
+backup instead drops the rows stored since. Stop every Hermes process, then
+reinstall v0.33.2 with
+`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf`
+and keep the database. If `scripts/install.sh` linked the plugin to a checkout,
+run `git checkout v0.33.2` in that checkout in place of reinstalling. Then start
+the processes again.
 
 With cover notes enabled, an older version reads a cover note as an ordinary
 summary and folds it in at its next merge without storing anything twice
@@ -423,9 +426,8 @@ variables, v0.33.2's `lcm_expand` fails for a cover note with more sources than
 that. Use a smaller `source_limit` to expand the note.
 
 Each release's notes name its rollback target and what changes on the way.
-Take a SQLite-safe backup before rollback and keep the current database:
-restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
-provenance through upgrade, rollback and re-upgrade.
+Compare ordered raw messages and summary provenance through upgrade, rollback
+and re-upgrade.
 
 - **If `scripts/install.sh` linked the plugin to a checkout,** Hermes refuses to replace it. Run
   `git checkout <tag>` in that checkout instead.

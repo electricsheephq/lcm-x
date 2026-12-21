@@ -27,7 +27,7 @@ as v0.33.2 does. Real-host CI also checks Hermes 1.0.7 (#3716).
   forced overflow recovery keeps the newest user turn unless that pass has
   just summarized it. In that case, the summary stands in for the turn, as in
   v0.33.2 (#3745). The host overhead estimate can use at most half the cap
-  (#3726, fixes #3072). Both settings are off by default. Without a cap, forced
+  (#3726, for #3072). Both settings are off by default. Without a cap, forced
   recovery does not run.
 - With `LCM_COVER_NOTES_ENABLED` on, compaction can record the count and dates
   of stored messages that have already left the chat. It writes up to eight
@@ -39,7 +39,8 @@ Existing defaults stay the same. `LCM_COVER_NOTES_ENABLED` defaults to off
 and `LCM_RETENTION_ARCHIVE_DAYS` defaults to 30. There are no table or column changes.
 
 Stop every Hermes process, then reinstall v0.33.2 with
-`--force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf` and keep the database.
+`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf`
+and keep the database.
 If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.33.2`
 in that checkout in place of reinstalling. Then start the processes again.
 
