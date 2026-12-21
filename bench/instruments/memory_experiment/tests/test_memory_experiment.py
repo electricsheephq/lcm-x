@@ -688,6 +688,100 @@ def test_each_moment_removes_on_caller_failure(main, tmp_path, error):
     assert not (work / f"moment-{main.turn}").exists()
 
 
+@pytest.mark.parametrize("collision", ["dangling link", "directory", "file", "link"])
+def test_each_moment_refuses_a_preexisting_next_folder(main, tmp_path, monkeypatch, collision):
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("outside")
+    before = snapshot(outside)
+    target = outside / "missing" if collision == "dangling link" else outside
+    next_folder = work / f"moment-{main.turn}"
+    cleanup, intact = [], []
+    rmtree = shutil.rmtree
+
+    def remove(path, *args, **kwargs):
+        cleanup.append(Path(path))
+        if Path(path) == work:  # inspect the collision before whole-work failure cleanup
+            if collision in ("dangling link", "link"):
+                intact.append(next_folder.is_symlink() and next_folder.readlink() == target)
+            elif collision == "directory":
+                intact.append((next_folder / "keep").read_text() == "inside")
+            else:
+                intact.append(next_folder.read_text() == "inside")
+        return rmtree(path, *args, **kwargs)
+
+    def visit(folder, counts):
+        if counts["turn"] == main.info["turns"]["early"]:
+            if collision in ("dangling link", "link"):
+                next_folder.symlink_to(target, target_is_directory=True)
+            elif collision == "directory":
+                next_folder.mkdir()
+                (next_folder / "keep").write_text("inside")
+            else:
+                next_folder.write_text("inside")
+
+    monkeypatch.setattr(shutil, "rmtree", remove)
+    with pytest.raises(asof.AsofError, match="the moment path already exists"):
+        asof.each_moment(main.b, main.b_payloads, [main.info["turns"]["early"], main.turn], work, visit)
+    assert intact == [True] and next_folder not in cleanup
+    assert not work.exists() and snapshot(outside) == before
+
+
+def test_each_moment_removes_previous_folder_during_run(main, tmp_path):
+    work = tmp_path / "work"
+    visited = []
+
+    def visit(folder, counts):
+        assert folder.is_dir()
+        assert all(not os.path.lexists(previous) for previous in visited)
+        visited.append(folder)
+
+    asof.each_moment(main.b, main.b_payloads, [main.info["turns"]["early"], main.turn], work, visit)
+    assert len(visited) == 2 and list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize("location", ["payloads", "store", "contains", "contains payloads", "alias", "case"])
+def test_each_moment_refuses_source_overlap(main, tmp_path, location):
+    source = tmp_path / "source"
+    source.mkdir()
+    store = source / main.b.name
+    shutil.copyfile(main.b, store)
+    payloads = tmp_path / "payload-parent" / "payloads"
+    shutil.copytree(main.b_payloads, payloads)
+    alias = tmp_path / "alias"
+    alias.symlink_to(payloads, target_is_directory=True)
+    upper = payloads.with_name("PAYLOADS")
+    if location == "case" and not upper.exists():
+        pytest.skip("case-sensitive filesystem")
+    work = {"payloads": payloads / "work", "store": source / "work", "contains": tmp_path,
+            "contains payloads": payloads.parent, "alias": alias / "work", "case": upper / "work"}[location]
+    before = snapshot(tmp_path)
+    with pytest.raises(asof.AsofError, match="the output folder overlaps the source copy"):
+        asof.each_moment(store, payloads, [main.turn], work,
+                         lambda *_: pytest.fail("visited an overlapping moment"))
+    assert snapshot(tmp_path) == before
+
+
+def test_measure_cli_refuses_output_inside_payloads(main, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    store = source / main.b.name
+    shutil.copyfile(main.b, store)
+    payloads = tmp_path / "payloads"
+    shutil.copytree(main.b_payloads, payloads)
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])
+    out = payloads / "measurement"
+    before = snapshot(payloads)
+    done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "measure",
+                           "--store", str(store), "--payloads", str(payloads), "--cases", str(cases),
+                           "--out", str(out), "--rule", str(Path(run.__file__).with_name("RULE.md"))],
+                          cwd=REPO, env=os.environ.copy(), capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout, done.stderr) == (
+        2, "", "memory experiment failed: the output folder overlaps the source copy\n")
+    assert not out.exists() and snapshot(payloads) == before
+
+
 def test_moment_payload_placement_and_fingerprint(main, tmp_path, monkeypatch):
     original = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in main.b_payloads.iterdir()}
     expected = check.fingerprint(main.rebuilt)

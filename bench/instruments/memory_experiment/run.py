@@ -214,13 +214,14 @@ def tree_bytes(folder):
 
 
 def measure(store, payloads, cases_path, out, *, carry_vectors=False, limit=None):
-    from .asof import each_moment, new_output, placement_counts, refuse_output
+    from .asof import each_moment, new_output, placement_counts, refuse_output, refuse_source_output
 
     if limit is not None and (type(limit) is not int or limit < 0):
         raise RehearsalError("the moment limit must be a nonnegative integer")
     turns = list(dict.fromkeys(case["turn"] for case in read_cases(cases_path)))[:limit]
     out = Path(out).resolve()
     refuse_output(out)
+    refuse_source_output(out, store, payloads)
     work = out / "work"
     moments, stopped, sampled_peak, completed_peak = [], Event(), 0, 0
     totals = {"built": 0, "left_out": 0, "build_seconds": 0.0, "verify_seconds": 0.0,

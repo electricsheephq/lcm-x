@@ -170,7 +170,9 @@ carry_vectors=False)` builds from one shared source index in the given order, in
 It checks each moment and calls `visit(folder, counts)` with the private moment folder and public counts;
 for a left-out turn it calls `visit(None, counts)` with the fixed reason. The folder is removed after the
 callback returns or raises (including an interrupt), before the next build. Unexpected build or verification
-errors stop the run. The empty work folder remains on success. The saved results on this path use copy-on-write
+errors stop the run, as does a pre-existing path for the next moment (including a dangling link).
+The empty work folder remains on success. On failure the whole work folder created by this call is removed,
+so the caller must write nothing of value there. The saved results on this path use copy-on-write
 file clones on a supporting filesystem (such as APFS), falling back to ordinary copies, with the original file
 times and independent files in both cases.
 
@@ -181,6 +183,8 @@ copy, vector counts when requested, totals and shared index time. `peak_work_byt
 size of the working folder observed every 50 ms and at completed moments, including any sidecars seen at those
 samples. It is a sampled peak, not a physical allocation or a count of all transient writes.
 The record says `"repaired_summaries": "unknown"` for the whole run.
+Both `each_moment` and `measure` require their work or output folder to be separate from the source
+store's containing folder and the source payloads folder, including through symbolic links.
 
 The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
 error text (an error can name the path). It prints one of two lines: "integrity ok; schema version N", where N is

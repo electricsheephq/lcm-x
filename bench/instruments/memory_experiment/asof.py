@@ -109,6 +109,20 @@ def refuse_output(out):
         raise AsofError("the output folder is inside the repository")
 
 
+def refuse_source_output(out, source, payloads):
+    """Keep the one-at-a-time work and measurement output separate from both source folders."""
+    out = Path(out).resolve()
+    roots = (Path(source).resolve().parent, Path(payloads).resolve())
+
+    def contains(parent, child):
+        # Existing ancestors may have different spellings on a case-insensitive filesystem.
+        return any(ancestor == parent or (parent.exists() and ancestor.exists() and parent.samefile(ancestor))
+                   for ancestor in (child, *child.parents))
+
+    if any(contains(root, out) or contains(out, root) for root in roots):
+        raise AsofError("the output folder overlaps the source copy")
+
+
 @contextmanager
 def new_output(out):
     """Remove only the folder this attempt created if the build fails."""
@@ -751,6 +765,7 @@ def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
 
     source, payloads, work = Path(source).resolve(), Path(payloads).resolve(), Path(work).resolve()
     refuse_output(work)
+    refuse_source_output(work, source, payloads)
     refuse_live(payloads / "-")
     with new_output(work), source_store(source) as (conn, _):
         started = time.monotonic()
@@ -758,13 +773,17 @@ def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
         index_seconds = time.monotonic() - started
         for turn in turns:
             folder = work / f"moment-{turn}" if sqlite_int(turn) else None
+            if folder is not None and os.path.lexists(folder):
+                raise AsofError("the moment path already exists")
             started = time.monotonic()
             placement = placement_counts()
+            created = False
             try:
                 try:
                     decided = prepare(index, turn)
                     counts = build(source, payloads, turn, folder, index=index, decided=decided,
                                    carry_vectors=carry_vectors, placement=placement)
+                    created = True  # build returned after exclusively creating the folder; it cleans up on failure
                 except LeftOut as left:
                     visit(None, {"turn": turn, "reason": left.reason, "build_seconds": time.monotonic() - started})
                     continue
@@ -775,6 +794,6 @@ def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
                 visit(folder, {**counts, "turn": turn, "build_seconds": build_seconds,
                                "verify_seconds": time.monotonic() - started, "saved_results": placement})
             finally:
-                if folder is not None and folder.exists():
+                if created and folder.exists():
                     shutil.rmtree(folder)
     return index_seconds
