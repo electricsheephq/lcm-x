@@ -217,6 +217,8 @@ def _raw_proof(conn, sid):
 
 
 def _recover_candidate(engine_cls, config, home, db_path, state_path, conv, bound, sid, platform, window, handle, reason):
+    if str(db_path) != ":memory:" and not Path(db_path).is_file():
+        return
     det = engine_cls(config=copy.deepcopy(config), hermes_home=home)
     det._discard_prepared_leaves = lambda: None
     try:

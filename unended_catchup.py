@@ -62,6 +62,8 @@ def _fingerprint(conn, sid, archived, revision):
 
 
 def _store_candidate(engine_cls, config, home, db_path, row, messages, window):
+    if str(db_path) != ':memory:' and not Path(db_path).is_file():
+        return False
     det = engine_cls(config=copy.deepcopy(config), hermes_home=home)
     det._discard_prepared_leaves = lambda: None
     try:

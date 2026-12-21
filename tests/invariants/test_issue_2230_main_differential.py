@@ -1841,12 +1841,14 @@ def test_r12_item1_inflight_compressorless_post_llm_call_across_unload(diff_tree
     _run_differential(diff_trees, monkeypatch, "r12-item1-inflight-cold-hook", scenario, exact=True)
 
 
-def test_r12_item2_surviving_clone_queues_host_recovery_and_unended_catchup_after_reload(diff_trees, monkeypatch):
-    """After plugin reload, a surviving clone still enqueues both host-row recovery and unended catch-up."""
+@pytest.mark.parametrize("window", ["during-drain", "after-reload"])
+def test_r12_item2_surviving_clone_queues_host_recovery_and_unended_catchup_after_reload(diff_trees, monkeypatch, window):
+    """During unload drain or after plugin reload, a surviving clone still enqueues host-row recovery and unended catch-up."""
     def scenario(env: _Env):
         env.monkeypatch.setenv("LCM_HOST_ROW_RECOVERY_ENABLED", "1")
         env.monkeypatch.setenv("LCM_FRESH_TAIL_COUNT", "2")
         env.monkeypatch.setenv("LCM_LEAF_CHUNK_TOKENS", "16")
+        env.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "2.0")
         tokens_mod = importlib.import_module(env.pkg.__name__ + ".tokens")
         esc_mod = importlib.import_module(env.pkg.__name__ + ".escalation")
         hrr_mod = importlib.import_module(env.pkg.__name__ + ".host_row_recovery")
@@ -1871,7 +1873,7 @@ def test_r12_item2_surviving_clone_queues_host_recovery_and_unended_catchup_afte
         assert len(out_msgs) < len(hist)
         seeder.shutdown()
 
-        # Build the cached agent's surviving clone before plugin reload.
+        # Build the cached agent's surviving clone before plugin unload/reload.
         survivor = proto.clone_for_agent()
         survivor.on_session_start("surv-init", platform="cli", conversation_id="hrr-conv")
         survivor.ingest([_msg("user", "init q", 10.0), _msg("assistant", "init a", 11.0)])
@@ -1880,10 +1882,6 @@ def test_r12_item2_surviving_clone_queues_host_recovery_and_unended_catchup_afte
             | set(sched_mod._HOST_ROW_RECOVERY_SCHEDULER._active_keys),
             timeout=5.0,
         )
-
-        # Plugin reload while survivor stays cached.
-        env.unload(ctx)
-        _, ctx2 = env.register(manager=ctx._manager)
 
         # Populate host state.db with BOTH a stranded host-row recovery suffix AND an unended failed turn.
         env.home.mkdir(parents=True, exist_ok=True)
@@ -1945,8 +1943,34 @@ def test_r12_item2_surviving_clone_queues_host_recovery_and_unended_catchup_afte
             def get_compression_tip(self, session_id):
                 return "other-tip"
 
-        survivor.bind_session_state(_HostHandle(), "surv-after")
-        survivor.on_session_start("surv-after", platform="cli", conversation_id="hrr-conv")
+        if window == "during-drain" and env.is_branch:
+            holder = proto.clone_for_agent()
+            lease_held, release_lease = threading.Event(), threading.Event()
+
+            def hold_lease():
+                with holder._storage_lease():
+                    lease_held.set()
+                    assert release_lease.wait(5)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                t_lease = pool.submit(hold_lease)
+                assert lease_held.wait(5)
+                t_unload = pool.submit(env.unload, ctx)
+                try:
+                    assert proto._unload_group.closing.wait(5)
+                    assert not proto._unload_group.unloaded.is_set()
+                    survivor.bind_session_state(_HostHandle(), "surv-after")
+                    survivor.on_session_start("surv-after", platform="cli", conversation_id="hrr-conv")
+                finally:
+                    release_lease.set()
+                t_lease.result(timeout=5)
+                t_unload.result(timeout=5)
+            _, ctx2 = env.register(manager=ctx._manager)
+        else:
+            env.unload(ctx)
+            _, ctx2 = env.register(manager=ctx._manager)
+            survivor.bind_session_state(_HostHandle(), "surv-after")
+            survivor.on_session_start("surv-after", platform="cli", conversation_id="hrr-conv")
 
         # Wait for the background recovery & unended-catchup jobs to finish.
         deadline = time.monotonic() + 5.0
@@ -1969,7 +1993,7 @@ def test_r12_item2_surviving_clone_queues_host_recovery_and_unended_catchup_afte
         _assert_handles_closed_and_no_recreate(env, lambda: survivor.on_session_end("surv-after", []))
         return {"rows": rows}
 
-    _run_differential(diff_trees, monkeypatch, "r12-item2-surviving-recovery", scenario, exact=True)
+    _run_differential(diff_trees, monkeypatch, f"r12-item2-surviving-recovery-{window}", scenario, exact=True)
 
 
 def test_r12_item3_reads_during_drain_return_full_results_and_release_vector_handles(diff_trees, monkeypatch):

@@ -99,6 +99,7 @@ class _RollupMaintenanceScheduler:
         delay: float = 0.0,
         handoff: bool = False,
         gate: Any = None,
+        allow_closing: bool = False,
     ) -> bool:
         global _EMBEDDING_EXIT_QUIESCE_REGISTERED
         with self._condition:
@@ -109,7 +110,7 @@ class _RollupMaintenanceScheduler:
                 return False
             if gate is not None and gate.is_set():
                 return False
-            if owner is not None:
+            if owner is not None and not allow_closing:
                 owner_closing = getattr(owner, "closing", None)
                 if owner_closing is not None and owner_closing.is_set():
                     return False

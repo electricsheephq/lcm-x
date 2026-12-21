@@ -305,9 +305,14 @@ class EngineUnloadGroup:
                     scheduler.stop_if_idle(timeout=0.0)
 
         scheduled = bool(
-            scheduler.schedule(key, _run_and_release, owner=None if unloaded else self)
+            scheduler.schedule(
+                key,
+                _run_and_release,
+                owner=None if unloaded else self,
+                allow_closing=not unloaded,
+            )
         )
-        if scheduled and unloaded and has_completed_unload_and_no_live_groups():
+        if scheduled and self.unloaded.is_set() and has_completed_unload_and_no_live_groups():
             scheduler.stop_if_idle(timeout=0.0)
         return scheduled
 
@@ -448,6 +453,9 @@ class EngineUnloadGroup:
                         release(deadline=deadline)
                     except Exception:
                         logger.debug("LCM plugin unload final release check failed", exc_info=True)
+
+            # Final drain for any host-row recovery / unended catch-up queued during the drain window.
+            maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(self, timeout=remaining())
 
             # When no live registration remains in this module, request idle worker exit and drop atexit hooks.
             with _LIVE_UNLOAD_GROUPS_LOCK:
