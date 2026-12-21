@@ -6,9 +6,12 @@ the build takes today's state limited to what existed before T (see README, "Wha
 """
 
 import json
+import os
 import re
 import shutil
 import sqlite3
+import sys
+import time
 from bisect import bisect_left, bisect_right
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
@@ -665,7 +668,34 @@ def prepare(index, turn):
     return {**plan(index, turn, session, conversation, turn_time(index, turn, written)), "session": session}
 
 
-def build(source, payloads, turn, out, *, index=None, decided=None, carry_vectors=False):
+def clone_file(source, destination):
+    """Try macOS's copy-on-write clone; a filesystem that cannot clone returns False."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+
+    clone = ctypes.CDLL(None).clonefile
+    clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+    clone.restype = ctypes.c_int
+    return clone(os.fsencode(source), os.fsencode(destination), 0) == 0
+
+
+def placement_counts():
+    return {method: {"files": 0, "bytes": 0} for method in ("cloned", "copied")}
+
+
+def place_payload(source, destination, placement):
+    if clone_file(source, destination):
+        shutil.copystat(source, destination)
+        method = "cloned"
+    else:
+        shutil.copy2(source, destination)
+        method = "copied"
+    placement[method]["files"] += 1
+    placement[method]["bytes"] += destination.stat().st_size
+
+
+def build(source, payloads, turn, out, *, index=None, decided=None, carry_vectors=False, placement=None):
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
@@ -700,7 +730,10 @@ def build(source, payloads, turn, out, *, index=None, decided=None, carry_vector
         if any(db.with_name(db.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
             raise AsofError("the new store kept a sidecar")
         for ref in decided["copy"]:  # with its file times: the product orders old-style names by them
-            shutil.copy2(payloads / ref, out / HOME / PAYLOADS / ref)
+            if placement is None:
+                shutil.copy2(payloads / ref, out / HOME / PAYLOADS / ref)
+            else:
+                place_payload(payloads / ref, out / HOME / PAYLOADS / ref, placement)
             (out / HOME / PAYLOADS / ref).chmod(0o600)
         db.chmod(0o600)
         open_check(db, out / HOME)
@@ -708,3 +741,40 @@ def build(source, payloads, turn, out, *, index=None, decided=None, carry_vector
             stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"],
                                      **imported, **({"vector_counts": counts["vector_counts"]} if carry_vectors else {})}))
         return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}
+
+
+def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
+    """Index a closed source once. Call visit(folder, public counts) synchronously for each verified moment;
+    visit(None, counts with a fixed reason) for a LeftOut. The folder lives only for that call. Work must be new.
+    Returns the seconds spent preparing the shared index. Unexpected build/check failures stop the run."""
+    from .check import verify
+
+    source, payloads, work = Path(source).resolve(), Path(payloads).resolve(), Path(work).resolve()
+    refuse_output(work)
+    refuse_live(payloads / "-")
+    with new_output(work), source_store(source) as (conn, _):
+        started = time.monotonic()
+        index = Index(in_memory(conn), payloads)
+        index_seconds = time.monotonic() - started
+        for turn in turns:
+            folder = work / f"moment-{turn}" if sqlite_int(turn) else None
+            started = time.monotonic()
+            placement = placement_counts()
+            try:
+                try:
+                    decided = prepare(index, turn)
+                    counts = build(source, payloads, turn, folder, index=index, decided=decided,
+                                   carry_vectors=carry_vectors, placement=placement)
+                except LeftOut as left:
+                    visit(None, {"turn": turn, "reason": left.reason, "build_seconds": time.monotonic() - started})
+                    continue
+                build_seconds = time.monotonic() - started
+                started = time.monotonic()
+                if verify(folder, counts=counts, turn=turn):
+                    raise AsofError("the rebuilt moment failed verification")
+                visit(folder, {**counts, "turn": turn, "build_seconds": build_seconds,
+                               "verify_seconds": time.monotonic() - started, "saved_results": placement})
+            finally:
+                if folder is not None and folder.exists():
+                    shutil.rmtree(folder)
+    return index_seconds
