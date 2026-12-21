@@ -207,11 +207,10 @@ messages (103 MiB, 3,298 summaries, 100 saved results) with 20 evenly spread mom
 memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
 word took 13 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
 
-On a generated 226.7 MB store (600,000 messages, 6,598 summaries, 200 saved results), ten spread-out `measure`
-moments without/with synthetic vectors wrote 1,087.9/1,137.2 MB of final databases in 25.03/24.64 s of building
-and 10.85/11.06 s of verification (shared index 1.85/1.84 s), cloned 1.11 MB of saved results in each run, and
-peaked at an observed 197.0/205.9 MB of logical working files, or 48.0%/50.2% of the source's database bytes
-written per moment on average, excluding temporary writes.
+What a rebuild costs follows from what it copies: a moment holds the source's rows before its turn, so its
+database is about that share of the source's database, and build and verification time grow with it. A moment
+near the end of a store is close to a full copy; one at a time bounds the space in use, not the bytes written.
+Run `measure` on the store at hand for figures; this file cites none.
 
 ## A large store
 
