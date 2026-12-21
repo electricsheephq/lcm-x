@@ -42,8 +42,10 @@ The `claude-p` route sends the prompts and tool answers of a case to its provide
   summary embedding metadata, vector and binary rows for kept node ids. Chunk metadata is copied for kept
   message store ids, and chunk vector and binary rows for chunk ids in that kept metadata. The product creates
   the seven tables. Nothing is embedded anew. This is a counterfactual: every kept row has the vector it has
-  in the source store today, whatever the date of embedding. Other embedding-related tables and catch-up
-  metadata stay empty or absent. The reader needs a matching embedding profile and query provider.
+  in the source store today, whatever the date of embedding. The source's `embedding_catchup:*` receipts are
+  copied verbatim; other embedding-related tables stay empty or absent. Build and verify refuse a moment when
+  the product's catch-up gate would disable recall for an active FastEmbed profile with kept corpus rows
+  (`carried vectors unavailable`). The reader needs a matching embedding profile and query provider.
 - **Indexes** are filled by the product's own triggers, checked with the full-text `integrity-check` (rank 1),
   and the store is closed in rollback-journal mode and opened once with `probe_capabilities`. Carried vectors
   are checked against the kept node and message ids.

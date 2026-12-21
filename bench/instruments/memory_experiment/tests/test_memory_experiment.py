@@ -1140,6 +1140,110 @@ def test_carry_vectors_recall(tmp_path, monkeypatch):
     assert failed and "the artifact does not match its record" in report
 
 
+@pytest.mark.parametrize("provider,missing_receipt", [
+    ("fastembed", False), ("voyage", False), ("fastembed", True), ("voyage", True),
+])
+def test_carried_vector_catchup(tmp_path, monkeypatch, provider, missing_receipt):
+    from bench.instruments.exact_rerun_rehearsal.recall import Stub, observe
+    from hermes_lcm import embedding_provider, tokens, tools
+    from hermes_lcm.command import _record_embedding_catchup
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.mcp_reader import ReaderEngine, StoreReader
+    from hermes_lcm.readonly_store import ReadOnlyMessageStore, ReadOnlySummaryDAG, open_readonly_connection
+    from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
+
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+    db, home = small_store(tmp_path / "s")
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        message = w.say("a", "a", "user", "ordinary fact")
+        node = w.summarize("a", [message], "remembered fact")
+        turn = w.say("a", "a", "user", "cut")
+
+    model = "BAAI/bge-small-en-v1.5" if provider == "fastembed" else "voyage-3.5"
+    chunk_model = embedding_provider.default_chunk_model(provider, model)
+    revision = "" if provider == "fastembed" else "privacy:off"
+    stubs = {name: Stub(provider, name, 2, (1.0, 0.0)) for name in (model, chunk_model)}
+    cfg = LCMConfig(embeddings_enabled=True, embeddings_enabled_explicit=True, embedding_provider=provider,
+                    embedding_model=model, embedding_storage_dtype="int8", embedding_privacy_enabled=False)
+    monkeypatch.setattr(embedding_provider, "resolve_provider", lambda config: stubs[config.embedding_model])
+    identities = {}
+    with closing(VectorStore(db, config=cfg)) as vectors:
+        for task, name in (("summary", model), ("chunk", chunk_model)):
+            identity = EmbeddingIdentity.canonical(provider, name, revision, 2, "int8", "little", task)
+            identities[task] = vectors.register_profile(name, provider, 2, revision=revision, dtype="int8", task=task)
+            vec = stubs[name].embed_query("fact")
+            if task == "summary":
+                vectors.record_embedding(str(node), task, name, vec, identity=identity)
+            else:
+                for store_id, content in rows(db, "SELECT store_id, content FROM messages"):
+                    vectors.record_chunk_embedding(f"{store_id}:0", name, vec, store_id=store_id, chunk_index=0,
+                                                   char_start=0, char_end=len(content), token_estimate=len(content.split()),
+                                                   identity=identity)
+    if not missing_receipt:
+        for task, identity in identities.items():
+            _record_embedding_catchup(db, task, identity, 0)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+
+    query = "xylophonically"
+    assert not rows(db, "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?", (query,))
+    assert not rows(db, "SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?", (query,))
+
+    def recall(path, reader_home):
+        # The host tool supports cloud identities; the MCP reader deliberately
+        # refuses cloud providers. Use its read-only engine/store classes directly.
+        config = LCMConfig(**{**vars(cfg), "database_path": str(path)})
+        with ExitStack() as stack, observe(stubs):
+            store_conn = stack.enter_context(closing(open_readonly_connection(path)))
+            dag_conn = stack.enter_context(closing(open_readonly_connection(path)))
+            engine = ReaderEngine(config=config,
+                                  store=ReadOnlyMessageStore(path, store_conn, config=config,
+                                                             hermes_home=str(reader_home), stem_usable=True),
+                                  dag=ReadOnlySummaryDAG(path, dag_conn), hermes_home=str(reader_home),
+                                  lifecycle=None, provider_caches={})
+            try:
+                return json.loads(tools.lcm_recall({"query": query, "include": "all"}, engine=engine))
+            finally:
+                StoreReader(path, reader_home, config=config, environ={})._evict_pooled_vector_store()
+
+    def assert_hits(answer):
+        assert all(answer["provenance"]["coverage"][arm] in {"full", "full_approx"}
+                   for arm in ("summary", "chunk")), answer
+        assert any(hit["node_id"] == node for hit in answer["hits"] if "summary" in hit["arms"]), answer
+        assert any(hit["store_id"] == message for hit in answer["hits"] if "chunk" in hit["arms"]), answer
+        assert not any("fts" in hit["arms"] for hit in answer["hits"]), answer
+        assert "catching up" not in answer.get("degraded_reason", ""), answer
+
+    receipt_sql = "SELECT key, value FROM metadata WHERE key LIKE 'embedding_catchup:%' ORDER BY key"
+    receipts = rows(db, receipt_sql)
+    assert len(receipts) == (0 if missing_receipt else 2)
+    source = recall(db, home)
+    out = tmp_path / "out"
+    before = db.read_bytes()
+    if provider == "fastembed" and missing_receipt:
+        assert not source["hits"] and all(source["provenance"]["coverage"][arm] == "none"
+                                          for arm in ("summary", "chunk"))
+        assert "catch-up receipt missing" in source["degraded_reason"]
+        with pytest.raises(asof.AsofError, match="carried vectors unavailable"):
+            asof.build(db, home / asof.PAYLOADS, turn, out, carry_vectors=True)
+    else:
+        assert_hits(source)
+        asof.build(db, home / asof.PAYLOADS, turn, out, carry_vectors=True)
+        built = out / asof.STORE
+        assert_hits(recall(built, out / asof.HOME))
+        assert rows(built, receipt_sql) == receipts
+        assert check.verify(out) == []
+        if provider == "fastembed":
+            with closing(sqlite3.connect(built)) as conn, conn:
+                conn.execute("DELETE FROM metadata WHERE key LIKE 'embedding_catchup:%'")
+            assert "carried vectors unavailable" in check.verify(out)
+    off = tmp_path / "off"
+    asof.build(db, home / asof.PAYLOADS, turn, off)
+    assert rows(off / asof.STORE, receipt_sql) == [] and check.verify(off) == []
+    assert db.read_bytes() == before
+
+
 @pytest.mark.parametrize("table,columns,values,reason", [
     ("lcm_embedding_meta", "embedded_id, embedded_kind, identity_hash", ("999999", "summary", "test"),
      "a summary vector has no kept node"),
