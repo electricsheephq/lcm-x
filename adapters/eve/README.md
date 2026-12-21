@@ -1,6 +1,6 @@
 # LCM-X for Eve (`lcmx-eve`)
 
-The LCM-X v0.31.5 engine runs beside each Eve agent. The package vendors the core at a fixed commit.
+The LCM-X v0.33.2 engine runs beside each Eve agent. The package vendors the core at a fixed commit.
 The adapter uses the engine in the same way as the Hermes plugin. It supports `eve@1.0.0-rc.6`.
 See [INSTALL.md](INSTALL.md).
 
@@ -46,8 +46,9 @@ Eve agent process                              <root>/scopes/<scope id>/
 
 ## Develop
 
+The vendor command fetches the pinned core if your checkout does not have it.
+
 ```bash
-git fetch https://github.com/electricsheephq/lcm-x.git refs/tags/v0.31.5
 cd adapters/eve
 npm ci
 npm run vendor
