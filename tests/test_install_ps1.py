@@ -106,7 +106,12 @@ def _rmtree(path: Path) -> None:
     def clear_and_retry(function, target, _error):
         os.chmod(target, stat.S_IWRITE)
         function(target)
-    shutil.rmtree(path, onexc=clear_and_retry)
+    # rmtree's error hook was renamed (onexc= takes the exception, onerror= the tuple)
+    # in 3.12; CI still runs the suite on 3.11, where onexc= raises TypeError.
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=clear_and_retry)
+    else:
+        shutil.rmtree(path, onerror=clear_and_retry)
 
 
 def _hermes_stub_dir() -> Path:
