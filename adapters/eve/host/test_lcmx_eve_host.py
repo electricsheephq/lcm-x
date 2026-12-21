@@ -18,9 +18,6 @@ sys.path.insert(0, str(HERE.parent / "writer"))
 import lcmx_eve_host as host_module  # noqa: E402
 from test_lcmx_eve_writer import Agent, assistant, framework, tool, user  # noqa: E402
 
-host_module.planner.bootstrap(None)
-
-
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")

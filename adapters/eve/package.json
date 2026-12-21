@@ -1,6 +1,6 @@
 {
   "name": "lcmx-eve",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "LCM-X for Eve agents: the LCM-X engine (lossless store, summary DAG, all default lcm_* tools) behind an Eve memory slot, driven as Hermes drives it.",
   "license": "MIT",

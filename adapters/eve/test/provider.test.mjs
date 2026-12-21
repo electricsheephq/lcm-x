@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -14,8 +14,10 @@ import { mockModel } from "eve/evals";
 import { createLcmxMemory, lcmxMemory } from "../dist/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const packageRoot = resolve(here, "..", "..", "..");
 const python = process.env.LCMX_PYTHON;
+const packageRoot = join(here, "..", "core");
+const hostScript = join(here, "..", "host", "lcmx_eve_host.py");
+const engine = { python, packageRoot, hostScript };
 
 function context(root, history, extra = {}) {
   return {
@@ -35,9 +37,8 @@ function homeOf(root) {
 }
 
 function audit(home) {
-  const host = join(packageRoot, "adapters", "eve", "host", "lcmx_eve_host.py");
   try {
-    return JSON.parse(execFileSync(python, ["-I", host, "audit", "--home", home], { encoding: "utf8" }));
+    return JSON.parse(execFileSync(python, ["-I", hostScript, "audit", "--home", home, "--core", packageRoot], { encoding: "utf8" }));
   } catch (error) {
     return JSON.parse(error.stdout);
   }
@@ -45,7 +46,7 @@ function audit(home) {
 
 test("capture, compaction and recall through the provider", { skip: !python && "LCMX_PYTHON is not set" }, async () => {
   const root = mkdtempSync(join(tmpdir(), "lcmx-eve-"));
-  const handle = createLcmxMemory({ root, python, packageRoot, embeddings: "off" });
+  const handle = createLcmxMemory({ root, ...engine, embeddings: "off" });
   const provider = handle.provider;
   try {
     const u1 = { role: "user", content: "Where is the invoice for ACME-7731?" };
@@ -258,7 +259,7 @@ test("LCM-X summaries run on the agent's model through the bridge, between turns
       return nonce ? `<lcm-summary nonce="${nonce}">\n${body}\n</lcm-summary>` : body;
     },
   });
-  const handle = createLcmxMemory({ root, python, packageRoot, model, embeddings: "off", contextLength: 8000 });
+  const handle = createLcmxMemory({ root, ...engine, model, embeddings: "off", contextLength: 8000 });
   try {
     const history = [];
     for (let index = 0; index < 40; index += 1) {
@@ -285,8 +286,8 @@ test("LCM-X summaries run on the agent's model through the bridge, between turns
 test("a new Eve process gets the store at once when the old one ended during a summary call", { skip: !python && "LCMX_PYTHON is not set" }, async () => {
   const root = mkdtempSync(join(tmpdir(), "lcmx-eve-handover-"));
   // A model that never answers in time: the summary call is still waiting when this "Eve process" ends.
-  const slow = mockModel({ respond: () => new Promise((resolve) => setTimeout(() => resolve("late"), 120_000)) });
-  const first = createLcmxMemory({ root, python, packageRoot, model: slow, embeddings: "off", contextLength: 8000 });
+  const slow = mockModel({ respond: () => new Promise(() => {}) });
+  const first = createLcmxMemory({ root, ...engine, model: slow, embeddings: "off", contextLength: 8000 });
   const history = [];
   for (let index = 0; index < 40; index += 1) {
     const note = { role: "user", content: `Note ${index}: item ${index} has code ZX-${index * 7}. ` + "filler words ".repeat(60) };
@@ -297,7 +298,7 @@ test("a new Eve process gets the store at once when the old one ended during a s
   await new Promise((resolve) => setTimeout(resolve, 3_000)); // the host drains and starts a summary call
   first.close(); // Eve's process ends: stdin closes
   const started = Date.now();
-  const second = createLcmxMemory({ root, python, packageRoot, embeddings: "off" });
+  const second = createLcmxMemory({ root, ...engine, embeddings: "off" });
   try {
     const tools = await second.provider.tools({ abortSignal: new AbortController().signal, memory: { scope: { key: "v1:agent:test", namespace: "test-agent", value: "agent" }, slot: "lcmx" }, session: { id: "sess-2" } });
     const found = await tools.grep.execute({ query: "ZX-21", session_scope: "all" }, {});

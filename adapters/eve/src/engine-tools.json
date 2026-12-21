@@ -1,5 +1,5 @@
 {
-  "core": "eafe8f314648e5cb786604a207fe3556a18667cd",
+  "core": "b431b8db99a90be0eba150bbd99b41e4d1b83bbf",
   "tools": [
     {
       "description": "Search the plugin-local LCM database for past conversation content using full-text, semantic, or hybrid retrieval. Default scope includes the active session and its delegated descendants, with raw messages and active-session summary nodes across all depths. Broader scopes ('all' or 'session') must be requested explicitly and exist for bounded archive recovery over rows already present in lcm.db, including externally backfilled rows that may carry source strings such as openclaw-lcm:* . In broader scopes only raw-message hits are returned; cross-session summary node expansion is intentionally deferred. Use lcm_expand(store_id=...) on a cross-session message hit to drill into its full content. Set content_scope='externalized' or 'both' to opt into bounded, active-session search over recoverable payload sidecars. For Hermes-tracked session history outside the LCM database, use session_search. For open-ended cross-conversation recall ('have we ever discussed\u2026'), prefer lcm_recall.",
@@ -108,7 +108,7 @@
                 "type": "string"
               }
             ],
-            "description": "Optional inclusive minimum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
+            "description": "Optional inclusive minimum message time. Uses the message's own time when the host gave a trustworthy one (not before 2000 and not more than 5 minutes after LCM stored it), else its stored time. Accepts Unix seconds (number or numeric string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns summaries whose covered span overlaps the window. Role or conversation filters return raw message hits only."
           },
           "time_to": {
             "anyOf": [
@@ -119,7 +119,7 @@
                 "type": "string"
               }
             ],
-            "description": "Optional inclusive maximum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
+            "description": "Optional inclusive maximum message time. Uses the message's own time when the host gave a trustworthy one (not before 2000 and not more than 5 minutes after LCM stored it), else its stored time. Accepts Unix seconds (number or numeric string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns summaries whose covered span overlaps the window. Role or conversation filters return raw message hits only."
           }
         },
         "required": [
@@ -129,7 +129,7 @@
       }
     },
     {
-      "description": "Search memory across ALL conversations and all time: semantic matching when embeddings are enabled, full-text matching otherwise. Returns the most relevant memories \u2014 summaries and verbatim excerpts \u2014 ranked by relevance, recency, and relatedness to the current conversation, each with an expand_hint handle to the original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). Not for retrieving exact/verbatim text within a known time range \u2014 use lcm_grep(mode='full_text') for that. Not for full transcripts \u2014 after locating the right conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft ranking boosts, not filters; explicit session exclusions are hard filters. For hard time bounds use lcm_grep time_from/time_to. Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact refs into answer-ready evidence windows without running another search.",
+      "description": "Search memory across ALL conversations and all time: semantic matching when embeddings are enabled, full-text matching otherwise. Returns the most relevant memories \u2014 summaries and verbatim excerpts \u2014 ranked by relevance, recency, and relatedness to the current conversation, each with an expand_hint handle to the original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). Not for retrieving exact/verbatim text within a known time range \u2014 use lcm_grep(mode='full_text') for that. Not for full transcripts \u2014 after locating the right conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft ranking boosts, not filters; explicit session exclusions are hard filters. Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact refs into answer-ready evidence windows without running another search.",
       "name": "lcm_recall",
       "parameters": {
         "properties": {
@@ -191,6 +191,28 @@
             },
             "maxItems": 100,
             "type": "array"
+          },
+          "time_from": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Optional inclusive lower bound in Unix seconds (number or numeric string) or timezone-aware ISO 8601 (Z or offset). Uses the message's own time when the host gave a trustworthy one (not before 2000 and not more than 5 minutes after LCM stored it), else its stored time. Matches summaries whose covered span reaches this bound."
+          },
+          "time_to": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Optional inclusive upper bound in Unix seconds (number or numeric string) or timezone-aware ISO 8601 (Z or offset). Uses the message's own time when the host gave a trustworthy one (not before 2000 and not more than 5 minutes after LCM stored it), else its stored time. Matches summaries whose covered span starts by this bound."
           }
         },
         "required": [
@@ -706,7 +728,7 @@
       }
     },
     {
-      "description": "Retrieve recent conversation summaries by a natural UTC time period. Ready temporal rollups are served when available; otherwise the tool transparently falls back to existing leaf summaries in the same window.",
+      "description": "Read recent conversation history composed by UTC day. Closed days may use ready rollups. The open day uses summaries and uncovered message handles. Newly composed sections name their input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. Coverage reports probe completeness, and ranges identify verified empty days or days without a coverage result.",
       "name": "lcm_recent",
       "parameters": {
         "properties": {
@@ -716,7 +738,7 @@
             "type": "integer"
           },
           "period": {
-            "description": "UTC period: today, yesterday, Nd (for example 7d), week, month, date:YYYY-MM-DD, or last Nh (for example last 6h).",
+            "description": "UTC period: today, yesterday, Nd (for example 7d), week, month, date:YYYY-MM-DD, month:YYYY-MM, week:YYYY-Www (ISO week), or last Nh (an exact rolling interval, for example last 6h).",
             "type": "string"
           },
           "scope": {
@@ -771,11 +793,11 @@
             "type": "string"
           },
           "time_from": {
-            "description": "Optional inclusive minimum message timestamp (Unix seconds).",
+            "description": "Optional inclusive minimum message time (Unix seconds). Uses the message's own time when the host gave a trustworthy one (not before 2000 and not more than 5 minutes after LCM stored it), else its stored time.",
             "type": "number"
           },
           "time_to": {
-            "description": "Optional inclusive maximum message timestamp (Unix seconds).",
+            "description": "Optional inclusive maximum message time (Unix seconds). Uses the message's own time when the host gave a trustworthy one (not before 2000 and not more than 5 minutes after LCM stored it), else its stored time.",
             "type": "number"
           }
         },

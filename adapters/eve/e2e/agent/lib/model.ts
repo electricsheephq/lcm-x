@@ -22,4 +22,3 @@ export const model = mockModel({
     return `Noted (${text.length} chars).`;
   },
 });
-

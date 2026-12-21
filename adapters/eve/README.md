@@ -1,8 +1,8 @@
 # LCM-X for Eve (`lcmx-eve`)
 
-LCM-X for Eve agents, 1:1 with LCM-X under Hermes where Eve allows it: the real LCM-X engine (upstream,
-unchanged, vendored at a pinned commit) runs beside each Eve agent and is driven the way the Hermes plugin
-drives it. Built for `eve@1.0.0-rc.6` exactly. Install: [INSTALL.md](INSTALL.md).
+The LCM-X v0.31.5 engine runs beside each Eve agent. The package vendors the core at a fixed commit.
+The adapter uses the engine in the same way as the Hermes plugin. It supports `eve@1.0.0-rc.6`.
+See [INSTALL.md](INSTALL.md).
 
 ## Parity with Hermes
 
@@ -11,7 +11,7 @@ drives it. Built for `eve@1.0.0-rc.6` exactly. Install: [INSTALL.md](INSTALL.md)
 | Lossless store of every message (exactly-once ingest) | Same engine ingest. Plus a raw ledger of every message Eve showed |
 | Summary DAG (leaf summaries, condensation, escalation) | Same, on the engine's own view of each session |
 | Auxiliary LLM for summaries and `expand_query` (`call_llm`, default: the agent's own model) | Same: `call_llm` goes over stdio to the Eve process and runs on the agent's model (`model`, or `summaryModel`). Separate background calls, never inside a turn |
-| Tools: 13 by default, 3 behind flags | Same 13 as `lcmx__<name>`; the flags work the same (`LCM_*` env) |
+| Tools: 13 by default, 3 behind flags | The 13 default tools are available as `lcmx__<name>`. The Eve tool list has no entries for the optional tools. |
 | Vector recall (FastEmbed local, or an API provider) | OpenAI embeddings by default (key for embeddings only), caught up between turns; FastEmbed optional |
 | LCM-X builds the model's context window (compaction, assembly) | **Not possible**: Eve rc.6 has no hook. Eve compacts its own window; LCM-X compacts its own view |
 | Proactive recall at `pre_llm_call` | `recall["turn.started"]`: Eve calls it before every turn (also scheduled runs). The best hits for the turn's user text (at most 5, 2 per session; also earlier, compacted parts of the current session; text the model still sees is left out, the same text only once), one message replaced each turn |
@@ -47,15 +47,19 @@ Eve agent process                              <root>/scopes/<scope id>/
 ## Develop
 
 ```bash
-cd adapters/eve && npm ci && node scripts/vendor-core.mjs
+git fetch https://github.com/electricsheephq/lcm-x.git refs/tags/v0.31.5
+cd adapters/eve
+npm ci
+npm run vendor
+uv python install 3.12.16
 LCMX_PYTHON=$(uv python find 3.12.16) npm test
-uv run --no-project --python 3.12.16 --with pytest==9.1.1 pytest -c adapters/eve/writer/pytest.ini adapters/eve/writer adapters/eve/host
+uv run --no-project --python 3.12.16 --with pytest==9.1.1 pytest -q -c writer/pytest.ini host writer
 npm pack            # prepack builds dist/ and vendors core/
 ```
 
 - `e2e/`: Eve rc.6 test agent with `mockModel` (compaction, tool call, recall through `lcmx__grep`).
 - `e2e-real/`: the same with a real OpenAI model (`OPENAI_API_KEY`), two sessions in two server processes.
-- After a rebase on upstream: `node scripts/vendor-core.mjs <commit>` and `python -I scripts/gen_engine_tools.py`.
+- To check a different core, run `node scripts/vendor-core.mjs <commit>` and `"$(uv python find 3.12.16)" -I scripts/gen_engine_tools.py`. Then run both suites above.
 
 ## Limits
 
