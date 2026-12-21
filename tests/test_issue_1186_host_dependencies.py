@@ -109,6 +109,24 @@ def test_allocated_measurement_counts_hardlinks_once(tmp_path):
     assert allocated_bytes(tmp_path) == first.stat().st_blocks * 512
 
 
+def test_allocated_measurement_ignores_disappearing_files(tmp_path, monkeypatch):
+    first = tmp_path / "one"
+    first.write_bytes(b"x" * 8192)
+    vanishing = tmp_path / "vanishing"
+    vanishing.write_bytes(b"x" * 4096)
+
+    original_walk = os.walk
+
+    def fake_walk(root, *args, **kwargs):
+        for directory, dirs, files in original_walk(root, *args, **kwargs):
+            if vanishing.exists():
+                vanishing.unlink()
+            yield directory, dirs, files
+
+    monkeypatch.setattr(os, "walk", fake_walk)
+    assert allocated_bytes(tmp_path) == first.stat().st_blocks * 512
+
+
 def test_approved_archive_digests_cover_exactly_the_pinned_hosts():
     import importlib.util
     spec = importlib.util.spec_from_file_location("dependency_probe", REPO / "bench/instruments/reliability/dependency_probe.py")
