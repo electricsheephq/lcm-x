@@ -2,7 +2,7 @@
 build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2).
 
     run.py survey --store STORE [--cases CASES]
-    run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
+    run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md [--carry-vectors]
     run.py verify --out OUT [--words WORDS]
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
@@ -27,7 +27,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
-from .asof import LEFT, REASONS, in_memory, sqlite_int, temp_in_memory
+from .asof import LEFT, REASONS, VECTOR_PARENTS, in_memory, sqlite_int, temp_in_memory
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
@@ -39,6 +39,7 @@ RECORD = {
     "cases_sha256": read.keyed_hash,  # binds the case file to the build; stage 2 refuses another
     "cases": [{"case": int, "turn": int, "moment?": int, "reason?": REASONS}],
     "moments": [{"moment": int, "cases": [int], "seconds": read.number, "left_out": LEFT_OUT, "sha256": SHA256,
+                 "vector_counts?": dict.fromkeys(VECTOR_PARENTS, int),
                  **dict.fromkeys(COUNTS, int)}],
 }
 RECORD_NAME = "record.json"
@@ -148,7 +149,7 @@ def answer(conn, case, turn, decided):
     return {}
 
 
-def asof(store, payloads, cases_path, out):
+def asof(store, payloads, cases_path, out, *, carry_vectors=False):
     from .asof import Index, LeftOut, build, new_output, prepare, refuse_output
     from .check import fingerprint
 
@@ -171,9 +172,12 @@ def asof(store, payloads, cases_path, out):
                 members = [i for i in members if "reason" not in entries[i]]
                 if not members:
                     continue
-                counts = build(store, payloads, turn, folder(out, turn), index=index, decided=decided)
+                counts = build(store, payloads, turn, folder(out, turn), index=index, decided=decided,
+                               carry_vectors=carry_vectors)
                 entry = {"moment": turn, "cases": members, "seconds": round(time.monotonic() - started, 3),
                          "left_out": counts["left_out"], **{key: counts[key] for key in COUNTS}}
+                if carry_vectors:
+                    entry["vector_counts"] = counts["vector_counts"]
                 moments.append({**entry, "sha256": {**fingerprint(folder(out, turn)), "record": entry_hash(entry)}})
                 for i in members:
                     entries[i]["moment"] = turn
@@ -257,9 +261,11 @@ def verify(out, words_path=None):
         if hashes.pop("record") != entry_hash(moment):
             problems = ["the record's counts do not match their hash"]
         else:
+            counts = {key: moment[key] for key in COUNTS if key != "summaries_moved"}
+            if "vector_counts" in moment:
+                counts["vector_counts"] = moment["vector_counts"]
             problems = check(folder(out, moment["moment"]), words, expected=hashes,
-                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"},
-                             turn=moment["moment"])
+                             counts=counts, turn=moment["moment"])
         failed |= bool(problems)
         lines.append(f"moment {moment['moment']}: " + ("; ".join(sorted(set(problems))) or "ok"))
     left = sum("reason" in entry for entry in record["cases"])
@@ -287,6 +293,7 @@ def _main(argv, command):
     build = commands.add_parser("asof")
     for name in ("store", "payloads", "cases", "out", "rule"):
         build.add_argument(f"--{name}", required=True, type=Path)
+    build.add_argument("--carry-vectors", action="store_true", help="copy stored vectors for the kept rows")
     count = commands.add_parser("survey")
     count.add_argument("--store", required=True, type=Path)
     count.add_argument("--cases", type=Path)
@@ -368,7 +375,7 @@ def _run(args):
                 report, failed = chain.reading(args.out, args.person), False
             elif args.command == "asof":
                 rule_hash(args.rule)
-                record = asof(args.store, args.payloads, args.cases, args.out)
+                record = asof(args.store, args.payloads, args.cases, args.out, carry_vectors=args.carry_vectors)
                 report, failed = f"{len(record['moments'])} moments built\n", False
             else:
                 report, failed = verify(args.out, args.words)

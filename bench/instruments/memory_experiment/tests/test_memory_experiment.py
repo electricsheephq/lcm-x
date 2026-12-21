@@ -1017,6 +1017,159 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
     assert call_all(built, tmp_path / "c" / asof.HOME, main.t_time, CALLS["handover"][:1])[0][1]["total_results"] > 0
 
 
+VECTOR_TABLES = ("lcm_embedding_profile", "lcm_embedding_meta", "lcm_embedding_vectors", "lcm_embedding_binary",
+                 "lcm_chunk_meta", "lcm_chunk_vectors", "lcm_chunk_binary")
+
+
+def test_carry_vectors_recall(tmp_path, monkeypatch):
+    """A query with no lexical match reaches both copied corpora through the product reader."""
+    from bench.instruments.exact_rerun_rehearsal.recall import Stub
+    from hermes_lcm import embedding_provider, tokens, tools
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.mcp_reader import StoreReader
+    from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
+
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+    home, db = tmp_path / "source-home", tmp_path / "source.sqlite3"
+    home.mkdir()
+    info = fixture.continued(db, home)
+    turn, node = info["turns"]["turn"], info["nodes"]["p0"]
+    late_node = rows(db, "SELECT max(node_id) FROM summary_nodes")[0][0]
+    message, late_message = 7, turn + 1
+    stub = Stub("mock", "mock-model", 2, (1.0, 0.0))
+    cfg = LCMConfig(database_path=str(db), embeddings_enabled=True, embeddings_enabled_explicit=True,
+                    embedding_provider=stub.provider_id, embedding_model=stub.model_id,
+                    embedding_storage_dtype="int8", embedding_privacy_enabled=False)
+    monkeypatch.setattr(embedding_provider, "resolve_provider", lambda _: stub)
+    monkeypatch.setattr(tools, "resolve_provider", lambda _: stub)
+    with fixture.Clock(info["times"]["turn"] + 100), closing(VectorStore(db, config=cfg)) as vectors:
+        # Also retain an inactive profile and its kept rows. Int8 writes both the vector and its sign bits.
+        vectors.register_profile("older-model", stub.provider_id, stub.dim)
+        older = vectors.capture_identity("older-model", provider=stub.provider_id)
+        for ident in (node, late_node):
+            vectors.record_embedding(str(ident), "summary", "older-model", stub.embed_query("summary"), identity=older)
+        for task in ("summary", "chunk"):
+            identity = EmbeddingIdentity.canonical(stub.provider_id, stub.model_id, "", stub.dim,
+                                                   "int8", "little", task)
+            vectors.register_profile(stub.model_id, stub.provider_id, stub.dim, dtype="int8", task=task)
+            if task == "summary":
+                for ident in (node, late_node):
+                    vectors.record_embedding(str(ident), task, stub.model_id, stub.embed_query("summary"),
+                                             identity=identity)
+            else:
+                for ident in (message, late_message):
+                    content = rows(db, "SELECT content FROM messages WHERE store_id = ?", (ident,))[0][0]
+                    vectors.record_chunk_embedding(f"{ident}:0", stub.model_id, stub.embed_query(content),
+                                                   store_id=ident, chunk_index=0, char_start=0, char_end=len(content),
+                                                   token_estimate=len(content.split()), identity=identity)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": turn}])
+    query = "xylophonically"
+    assert not rows(db, "SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?", (query,))
+    assert not rows(db, "SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?", (query,))
+
+    def recall(store, reader_home):
+        reader = StoreReader(store, reader_home, config=cfg, environ={})
+        reader._prewarm_provider()
+        try:
+            answer, error = reader.call("lcm_recall", {"query": query, "include": "all"})
+            assert not error, answer
+            return json.loads(answer)
+        finally:
+            reader._evict_pooled_vector_store()
+
+    def assert_hits(answer):
+        assert answer["reader"]["degraded"] == []
+        assert all(answer["provenance"]["coverage"][arm] in {"full", "full_approx"}
+                   for arm in ("summary", "chunk")), answer
+        assert any(hit["node_id"] == node for hit in answer["hits"] if "summary" in hit["arms"]), answer
+        assert any(hit["store_id"] == message for hit in answer["hits"] if "chunk" in hit["arms"]), answer
+        assert not any("fts" in hit["arms"] for hit in answer["hits"]), answer
+        assert "unavailable" not in answer.get("degraded_reason", ""), answer
+
+    assert_hits(recall(db, home))
+    before = db.read_bytes()
+    out = tmp_path / "out"
+    done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "asof",
+                           "--store", str(db), "--payloads", str(home / asof.PAYLOADS), "--cases", str(cases),
+                           "--out", str(out), "--rule", str(Path(run.__file__).with_name("RULE.md")),
+                           "--carry-vectors"], cwd=REPO, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    folder = run.folder(out, turn)
+    built = folder / asof.STORE
+    record = read.load_public(out / run.RECORD_NAME, run.RECORD)["moments"][0]
+    expected = dict.fromkeys(VECTOR_TABLES, 1)
+    expected["lcm_embedding_profile"] = 3
+    expected["lcm_embedding_meta"] = expected["lcm_embedding_vectors"] = 2
+    assert record["vector_counts"] == expected
+    assert json.loads((folder / asof.MOMENT).read_text())["vector_counts"] == expected
+    for table in VECTOR_TABLES:
+        kept = table_rows(db, table)
+        if table.startswith("lcm_chunk"):
+            kept = [row for row in kept if row[0] == f"{message}:0"]
+        elif table != "lcm_embedding_profile":
+            kept = [row for row in kept if row[0] == str(node)]
+        assert table_rows(built, table) == kept
+    assert run.verify(out)[1] is False and check.verify(folder) == []
+    assert_hits(recall(built, folder / asof.HOME))
+    assert run.verify(out)[1] is False  # the reader changes none of the fingerprinted bytes
+    off = tmp_path / "off"
+    entry = run.asof(db, home / asof.PAYLOADS, cases, off)["moments"][0]
+    assert "vector_counts" not in entry
+    off_folder = run.folder(off, turn)
+    assert all(not table_rows(off_folder / asof.STORE, table) for table in VECTOR_TABLES)
+    answer = recall(off_folder / asof.STORE, off_folder / asof.HOME)
+    assert not answer["hits"] and all(answer["provenance"]["coverage"][arm] in {"disabled", "none"}
+                                      for arm in ("summary", "chunk"))
+    assert run.verify(off)[1] is False and db.read_bytes() == before
+
+    record_path = out / run.RECORD_NAME
+    original = record_path.read_bytes()
+    edited = json.loads(original)
+    entry = edited["moments"][0]
+    entry["vector_counts"]["lcm_chunk_meta"] += 1
+    entry["sha256"]["record"] = run.entry_hash(entry)
+    record_path.write_text(json.dumps(edited))
+    report, failed = run.verify(out)
+    assert failed and "the record's vector counts do not match the store" in report
+    record_path.write_bytes(original)
+    with closing(sqlite3.connect(built)) as conn, conn:
+        conn.execute("UPDATE lcm_embedding_vectors SET vec = ?", (b"changed",))
+    report, failed = run.verify(out)
+    assert failed and "the artifact does not match its record" in report
+
+
+@pytest.mark.parametrize("table,columns,values,reason", [
+    ("lcm_embedding_meta", "embedded_id, embedded_kind, identity_hash", ("999999", "summary", "test"),
+     "a summary vector has no kept node"),
+    ("lcm_embedding_vectors", "embedded_id, identity_hash, vec", ("999999", "test", b"x"),
+     "a summary vector has no kept node"),
+    ("lcm_embedding_binary", "embedded_id, identity_hash, bits", ("999999", "test", b"x"),
+     "a summary vector has no kept node"),
+    ("lcm_chunk_meta", "chunk_id, identity_hash, store_id", ("999999:0", "test", 999999),
+     "a chunk vector has no kept message"),
+    ("lcm_chunk_vectors", "chunk_id, identity_hash, vec", ("999999:0", "test", b"x"),
+     "a chunk vector has no kept message"),
+    ("lcm_chunk_binary", "chunk_id, identity_hash, bits", ("999999:0", "test", b"x"),
+     "a chunk vector has no kept message"),
+])
+def test_verify_rejects_vectors_without_kept_rows(main, tmp_path, table, columns, values, reason):
+    from hermes_lcm.db_bootstrap import ensure_chunk_tables, ensure_embedding_tables
+
+    folder = tmp_path / "moment"
+    shutil.copytree(main.rebuilt, folder)
+    with closing(sqlite3.connect(folder / asof.STORE)) as conn, conn:
+        ensure_embedding_tables(conn)
+        ensure_chunk_tables(conn)
+        conn.execute(f"INSERT INTO {table} ({columns}) VALUES (?, ?, ?)", values)
+    assert reason in check.verify(folder)
+    with pytest.raises(asof.AsofError, match=reason):
+        asof.open_check(folder / asof.STORE, folder / asof.HOME)
+    with closing(sqlite3.connect(folder / asof.STORE)) as conn, pytest.raises(asof.AsofError, match=reason):
+        asof.check_indexes(conn)
+
+
 
 @pytest.mark.parametrize("witness", ["provenance", "import", "both"])
 @pytest.mark.parametrize("back", [True, False])

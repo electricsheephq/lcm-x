@@ -49,6 +49,21 @@ DROP = (
     "lcm_trajectory_embeddings", "lcm_trajectory_state_embedding_profiles", "lcm_trajectory_state_embeddings",
     "lcm_imported_messages", "lcm_imported_summaries",  # the import script's records; read for times, not copied
 )
+# Opt-in exceptions to DROP, in copy order. Each predicate refers to the rows already kept in the target.
+# Chunk values depend on their kept metadata, not on their embedding date or the spelling of the chunk id.
+SUMMARY_PARENT = "EXISTS (SELECT 1 FROM main.summary_nodes n WHERE n.node_id = s.embedded_id)"
+CHUNK_PARENT = "EXISTS (SELECT 1 FROM main.messages m WHERE m.store_id = s.store_id)"
+CHUNK_META = ("EXISTS (SELECT 1 FROM main.lcm_chunk_meta k JOIN main.messages m ON m.store_id = k.store_id "
+              "WHERE k.chunk_id = s.chunk_id)")
+VECTOR_PARENTS = {
+    "lcm_embedding_profile": None,
+    "lcm_embedding_meta": SUMMARY_PARENT,
+    "lcm_embedding_vectors": SUMMARY_PARENT,
+    "lcm_embedding_binary": SUMMARY_PARENT,
+    "lcm_chunk_meta": CHUNK_PARENT,
+    "lcm_chunk_vectors": CHUNK_META,
+    "lcm_chunk_binary": CHUNK_META,
+}
 KNOWN = {*CUT, *KEEP, *FTS, *DROP} | {f"{name}_{part}" for name in (*FTS, "lcm_trajectory_states_fts")
                                       for part in ("data", "idx", "docsize", "config", "content")}
 LAZY = ("summary_node_provenance", "message_relations", "session_lineage", "host_uid_bindings", "lcm_message_copy")
@@ -509,6 +524,40 @@ def create_empty(db, home):
         pass
 
 
+def create_vector_tables(conn):
+    from hermes_lcm.db_bootstrap import ensure_chunk_tables, ensure_embedding_tables
+
+    # These functions use executescript; call them before the copy transaction begins.
+    ensure_embedding_tables(conn)
+    ensure_chunk_tables(conn)
+
+
+def copy_vectors(conn, index):
+    """Keep the source's encoded vectors and profiles verbatim, restricted by the rebuilt rows' ids."""
+    return {table: copy_rows(conn, table, "WHERE " + parent if parent else "") if table in index.tables else 0
+            for table, parent in VECTOR_PARENTS.items()}
+
+
+def vector_counts(conn):
+    tables = {name for (name,) in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")}
+    return {table: conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0]
+            for table in VECTOR_PARENTS if table in tables}
+
+
+def check_vectors(conn):
+    from hermes_lcm.db_bootstrap import verify_chunk_schema, verify_embedding_schema
+
+    tables = {name for (name,) in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")}
+    if not tables.intersection(VECTOR_PARENTS):
+        return
+    if verify_embedding_schema(conn) or verify_chunk_schema(conn):
+        raise AsofError("the vector tables do not match the product's schema")
+    for table, parent in VECTOR_PARENTS.items():
+        if parent and conn.execute(f"SELECT 1 FROM main.{table} s WHERE NOT {parent} LIMIT 1").fetchone():
+            raise AsofError("a summary vector has no kept node" if parent == SUMMARY_PARENT
+                            else "a chunk vector has no kept message")
+
+
 def write(conn, index, plan_, turn):
     t_time, counts = plan_["t_time"], {}
     version = "SELECT CAST(value AS INTEGER) FROM {}.metadata WHERE key = 'schema_version'"
@@ -560,7 +609,7 @@ def write(conn, index, plan_, turn):
 
 
 def check_indexes(conn):
-    """Each full-text index answers for exactly its content rows (the external-content check, rank 1)."""
+    """Full-text indexes match their rows (rank 1); vector rows have kept parents."""
     for name, content in FTS.items():
         try:
             conn.execute(f"INSERT INTO {name}({name}, rank) VALUES ('integrity-check', 1)")
@@ -569,14 +618,16 @@ def check_indexes(conn):
         if conn.execute(f"SELECT count(*) FROM {name}_docsize").fetchone() != \
                 conn.execute(f"SELECT count(*) FROM {content}").fetchone():
             raise AsofError("a word index does not match its rows")
+    check_vectors(conn)
 
 
 def open_check(db, home):
-    """The product's read-only classes must open the store with all three word indexes usable."""
+    """The product's read-only classes must open the store with usable word indexes and any carried vectors."""
     from hermes_lcm.readonly_store import open_readonly_connection, probe_capabilities
 
     with closing(open_readonly_connection(db)) as conn:
         caps = probe_capabilities(conn, db)
+        check_vectors(conn)
     if not (caps.fts_messages and caps.fts_nodes and caps.stem):
         raise AsofError("the product's read-only classes refuse the word indexes")
     return caps
@@ -588,7 +639,7 @@ def prepare(index, turn):
     return {**plan(index, turn, session, conversation, turn_time(index, turn, written)), "session": session}
 
 
-def build(source, payloads, turn, out, *, index=None, decided=None):
+def build(source, payloads, turn, out, *, index=None, decided=None, carry_vectors=False):
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
@@ -608,9 +659,13 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         with closing(in_memory(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None))) as target:
             if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                 raise AsofError("the new store did not leave WAL mode")
+            if carry_vectors:
+                create_vector_tables(target)
             target.execute("ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro&immutable=1",))
             target.execute("BEGIN")
             counts = write(target, index, decided, turn)
+            if carry_vectors:
+                counts["vector_counts"] = copy_vectors(target, index)
             target.execute("COMMIT")
             target.execute("DETACH DATABASE src")
             check_indexes(target)
@@ -625,5 +680,5 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         open_check(db, out / HOME)
         with private_file(out / MOMENT) as stream:
             stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"],
-                                     **imported}))
+                                     **imported, **({"vector_counts": counts["vector_counts"]} if carry_vectors else {})}))
         return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}
