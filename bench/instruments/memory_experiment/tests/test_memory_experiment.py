@@ -646,6 +646,240 @@ def write_cases(path, cases):
     return path
 
 
+def test_each_moment_checks_and_removes_before_next(main, tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    turns = [main.info["turns"]["early"], 999999, main.turn]
+    seen, indexes, checked = [], [], []
+    index, verify = asof.Index, check.verify
+
+    def indexed(*args):
+        indexes.append(1)
+        return index(*args)
+
+    def verified(folder, *args, **kwargs):
+        checked.append(folder)
+        return verify(folder, *args, **kwargs)
+
+    def visit(folder, counts):
+        seen.append(counts["turn"])
+        if folder is None:
+            assert counts["reason"] == "turn not found" and not list(work.iterdir())
+        else:
+            assert list(work.iterdir()) == [folder] and checked[-1] == folder
+            assert counts["messages"] == counts["turn"] - 1
+
+    monkeypatch.setattr(asof, "Index", indexed)
+    monkeypatch.setattr(check, "verify", verified)
+    asof.each_moment(main.b, main.b_payloads, turns, work, visit)
+    assert seen == turns and indexes == [1] and len(checked) == 2
+    assert not list(work.iterdir())
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_each_moment_removes_on_caller_failure(main, tmp_path, error):
+    work = tmp_path / "work"
+
+    def visit(folder, counts):
+        assert folder.is_dir() and counts["turn"] == main.turn
+        raise error
+
+    with pytest.raises(error):
+        asof.each_moment(main.b, main.b_payloads, [main.turn], work, visit)
+    assert not (work / f"moment-{main.turn}").exists()
+
+
+@pytest.mark.parametrize("collision", ["dangling link", "directory", "file", "link"])
+def test_each_moment_refuses_a_preexisting_next_folder(main, tmp_path, monkeypatch, collision):
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("outside")
+    before = snapshot(outside)
+    target = outside / "missing" if collision == "dangling link" else outside
+    next_folder = work / f"moment-{main.turn}"
+    cleanup, intact = [], []
+    rmtree = shutil.rmtree
+
+    def remove(path, *args, **kwargs):
+        cleanup.append(Path(path))
+        if Path(path) == work:  # inspect the collision before whole-work failure cleanup
+            if collision in ("dangling link", "link"):
+                intact.append(next_folder.is_symlink() and next_folder.readlink() == target)
+            elif collision == "directory":
+                intact.append((next_folder / "keep").read_text() == "inside")
+            else:
+                intact.append(next_folder.read_text() == "inside")
+        return rmtree(path, *args, **kwargs)
+
+    def visit(folder, counts):
+        if counts["turn"] == main.info["turns"]["early"]:
+            if collision in ("dangling link", "link"):
+                next_folder.symlink_to(target, target_is_directory=True)
+            elif collision == "directory":
+                next_folder.mkdir()
+                (next_folder / "keep").write_text("inside")
+            else:
+                next_folder.write_text("inside")
+
+    monkeypatch.setattr(shutil, "rmtree", remove)
+    with pytest.raises(asof.AsofError, match="the moment path already exists"):
+        asof.each_moment(main.b, main.b_payloads, [main.info["turns"]["early"], main.turn], work, visit)
+    assert intact == [True] and next_folder not in cleanup
+    assert not work.exists() and snapshot(outside) == before
+
+
+def test_each_moment_refuses_a_link_planted_during_prepare(main, tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    folder = work / f"moment-{main.turn}"
+    target = tmp_path / "missing"
+    before = snapshot(tmp_path)
+    prepare = asof.prepare
+
+    def plant(index, turn):
+        assert not os.path.lexists(folder)
+        folder.symlink_to(target, target_is_directory=True)
+        return prepare(index, turn)
+
+    monkeypatch.setattr(asof, "prepare", plant)
+    with pytest.raises(asof.AsofError, match="^the moment path already exists$"):
+        asof.each_moment(main.b, main.b_payloads, [main.turn], work, lambda *_: None)
+    assert not work.exists() and not target.exists() and snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("dangling", [True, False])
+def test_build_refuses_a_link_at_the_output_path(main, tmp_path, dangling):
+    target = tmp_path / "target"
+    if not dangling:
+        target.mkdir()
+        (target / "keep").write_text("outside")
+    out = tmp_path / "out"
+    out.symlink_to(target, target_is_directory=True)
+    before = snapshot(tmp_path)
+
+    with pytest.raises(asof.AsofError, match="^the moment path already exists$"):
+        asof.build(main.b, main.b_payloads, main.turn, out)
+    assert out.is_symlink() and out.readlink() == target and snapshot(tmp_path) == before
+
+
+def test_each_moment_removes_previous_folder_during_run(main, tmp_path):
+    work = tmp_path / "work"
+    visited = []
+
+    def visit(folder, counts):
+        assert folder.is_dir()
+        assert all(not os.path.lexists(previous) for previous in visited)
+        visited.append(folder)
+
+    asof.each_moment(main.b, main.b_payloads, [main.info["turns"]["early"], main.turn], work, visit)
+    assert len(visited) == 2 and list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize("location", ["payloads", "store", "contains", "contains payloads", "alias", "case"])
+def test_each_moment_refuses_source_overlap(main, tmp_path, location):
+    source = tmp_path / "source"
+    source.mkdir()
+    store = source / main.b.name
+    shutil.copyfile(main.b, store)
+    payloads = tmp_path / "payload-parent" / "payloads"
+    shutil.copytree(main.b_payloads, payloads)
+    alias = tmp_path / "alias"
+    alias.symlink_to(payloads, target_is_directory=True)
+    upper = payloads.with_name("PAYLOADS")
+    if location == "case" and not upper.exists():
+        pytest.skip("case-sensitive filesystem")
+    work = {"payloads": payloads / "work", "store": source / "work", "contains": tmp_path,
+            "contains payloads": payloads.parent, "alias": alias / "work", "case": upper / "work"}[location]
+    before = snapshot(tmp_path)
+    with pytest.raises(asof.AsofError, match="the output folder overlaps the source copy"):
+        asof.each_moment(store, payloads, [main.turn], work,
+                         lambda *_: pytest.fail("visited an overlapping moment"))
+    assert snapshot(tmp_path) == before
+
+
+def test_measure_cli_refuses_output_inside_payloads(main, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    store = source / main.b.name
+    shutil.copyfile(main.b, store)
+    payloads = tmp_path / "payloads"
+    shutil.copytree(main.b_payloads, payloads)
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": main.turn}])
+    out = payloads / "measurement"
+    before = snapshot(payloads)
+    done = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", "measure",
+                           "--store", str(store), "--payloads", str(payloads), "--cases", str(cases),
+                           "--out", str(out), "--rule", str(Path(run.__file__).with_name("RULE.md"))],
+                          cwd=REPO, env=os.environ.copy(), capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout, done.stderr) == (
+        2, "", "memory experiment failed: the output folder overlaps the source copy\n")
+    assert not out.exists() and snapshot(payloads) == before
+
+
+def test_moment_payload_placement_and_fingerprint(main, tmp_path, monkeypatch):
+    original = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in main.b_payloads.iterdir()}
+    expected = check.fingerprint(main.rebuilt)
+    copied = tmp_path / "copied"
+    shutil.copytree(main.rebuilt, copied)
+    assert check.fingerprint(copied) == expected
+    for fallback in (False, True):
+        with monkeypatch.context() as patcher:
+            if fallback:
+                patcher.setattr(asof, "clone_file", lambda *_: False)
+            work = tmp_path / f"work-{fallback}"
+
+            def visit(folder, counts):
+                placement = counts["saved_results"]
+                files = list((folder / asof.HOME / asof.PAYLOADS).iterdir())
+                assert sum(row["files"] for row in placement.values()) == len(files) > 0
+                assert sum(row["bytes"] for row in placement.values()) == sum(p.stat().st_size for p in files)
+                if fallback:
+                    assert placement["cloned"] == {"files": 0, "bytes": 0}
+                for path in files:
+                    src = main.b_payloads / path.name
+                    assert not os.path.samestat(src.stat(), path.stat())
+                    # Keep the identical store/moment bytes while comparing the two payload placements.
+                    dest = copied / asof.HOME / asof.PAYLOADS / path.name
+                    os.replace(path, dest)
+                assert check.fingerprint(copied) == expected and check.verify(copied, expected=expected) == []
+                for path in files:
+                    dest = copied / asof.HOME / asof.PAYLOADS / path.name
+                    assert dest.read_bytes() == original[dest.name][0]
+                    os.replace(dest, path)
+                    path.write_bytes(b"caller changed its own file")
+
+            asof.each_moment(main.b, main.b_payloads, [main.turn], work, visit)
+            assert not list(work.iterdir())
+            assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in main.b_payloads.iterdir()} == original
+
+
+def test_measure_is_public_distinct_limited_and_reports_unknown_repairs(main, tmp_path):
+    turns = [main.info["turns"]["early"], 999999, main.turn]
+    cases = write_cases(tmp_path / "cases.jsonl", [{"turn": t, "question": "private word"}
+                                                  for t in [turns[0], turns[0], *turns[1:]]])
+    out = tmp_path / "out"
+    record = run.measure(main.b, main.b_payloads, cases, out, limit=2, carry_vectors=True)
+    assert list(out.iterdir()) == [out / "measure.json"]
+    assert json.loads((out / "measure.json").read_text()) == record
+    assert set(record) == {"moments", "totals", "peak_work_bytes", "index_seconds", "repaired_summaries"}
+    assert record["repaired_summaries"] == "unknown"
+    first, left = record["moments"]
+    assert [first["turn"], left["turn"]] == turns[:2]
+    assert set(first) == {"turn", "build_seconds", "verify_seconds", "store_bytes", "saved_results", "vector_counts"}
+    assert set(left) == {"turn", "build_seconds", "reason"} and left["reason"] == "turn not found"
+    assert set(first["saved_results"]) == {"cloned", "copied"}
+    assert all(set(row) == {"files", "bytes"} for row in first["saved_results"].values())
+    assert set(first["vector_counts"]) == set(asof.VECTOR_PARENTS)
+    assert set(record["totals"]) == {"built", "left_out", "build_seconds", "verify_seconds", "store_bytes",
+                                     "saved_results", "vector_counts"}
+    assert record["totals"]["built"] == record["totals"]["left_out"] == 1
+    assert record["totals"]["store_bytes"] == first["store_bytes"]
+    assert record["peak_work_bytes"] >= first["store_bytes"] + sum(v["bytes"] for v in first["saved_results"].values())
+    assert "private word" not in (out / "measure.json").read_text()
+    plain = run.measure(main.b, main.b_payloads, cases, tmp_path / "plain", limit=1)
+    assert set(plain["moments"][0]) == set(first) - {"vector_counts"}
+    assert set(plain["totals"]) == set(record["totals"]) - {"vector_counts"}
+
+
 def altered_copy(source, directory, sql, args=()):
     directory.mkdir(parents=True, exist_ok=True)
     db = directory / "copy.sqlite3"
@@ -1449,7 +1683,7 @@ def test_readme_commands_are_executable(main, tmp_path):
             done = subprocess.run(["/bin/bash", "-c", line], cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
             assert done.returncode == 0, done.stderr
             ran.append(line.split("-m bench.instruments.memory_experiment.run", 1)[1].split()[0])
-    assert sorted(ran) == ["asof", "survey", "verify"]  # each example ran once; a misspelled one is not skipped
+    assert sorted(ran) == ["asof", "measure", "survey", "verify"]  # each example ran once; a misspelled one is not skipped
 
 
 def test_repaired_publication_comparison_detects_change(main, monkeypatch):

@@ -3,6 +3,7 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
 
     run.py survey --store STORE [--cases CASES]
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md [--carry-vectors]
+    run.py measure --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md [--carry-vectors] [--limit N]
     run.py verify --out OUT [--words WORDS]
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
@@ -23,6 +24,7 @@ import time
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
+from threading import Event, Thread
 
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
@@ -43,6 +45,14 @@ RECORD = {
                  **dict.fromkeys(COUNTS, int)}],
 }
 RECORD_NAME = "record.json"
+PLACEMENT = {method: {"files": int, "bytes": int} for method in ("cloned", "copied")}
+MEASURE_FIELDS = {"build_seconds": read.number, "verify_seconds": read.number, "store_bytes": int,
+                  "saved_results": PLACEMENT, "vector_counts?": dict.fromkeys(VECTOR_PARENTS, int)}
+MEASURE = {"moments": [{"turn": int, "reason?": REASONS, "build_seconds": read.number,
+                        **{key.rstrip("?") + "?": value for key, value in MEASURE_FIELDS.items()
+                           if key != "build_seconds"}}],
+           "totals": {"built": int, "left_out": int, **MEASURE_FIELDS}, "index_seconds": read.number,
+           "peak_work_bytes": int, "repaired_summaries": ("unknown",)}
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
 RULE_HASH = "ea2d214610271089c9772b3702a49e0e114369a54193ba69d428b3f9852be61f"
@@ -191,6 +201,78 @@ def asof(store, payloads, cases_path, out, *, carry_vectors=False):
     return record
 
 
+def tree_bytes(folder):
+    """Logical file bytes, including any SQLite sidecars present at the sample."""
+    size = 0
+    for parent, _, names in os.walk(folder):
+        for name in names:
+            try:
+                size += (Path(parent) / name).stat().st_size
+            except FileNotFoundError:  # a journal or moment just disappeared
+                pass
+    return size
+
+
+def measure(store, payloads, cases_path, out, *, carry_vectors=False, limit=None):
+    from .asof import each_moment, new_output, placement_counts, refuse_output, refuse_source_output
+
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise RehearsalError("the moment limit must be a nonnegative integer")
+    turns = list(dict.fromkeys(case["turn"] for case in read_cases(cases_path)))[:limit]
+    out = Path(out).resolve()
+    refuse_output(out)
+    refuse_source_output(out, store, payloads)
+    work = out / "work"
+    moments, stopped, sampled_peak, completed_peak = [], Event(), 0, 0
+    totals = {"built": 0, "left_out": 0, "build_seconds": 0.0, "verify_seconds": 0.0,
+              "store_bytes": 0, "saved_results": placement_counts()}
+    if carry_vectors:
+        totals["vector_counts"] = dict.fromkeys(VECTOR_PARENTS, 0)
+
+    def sample():
+        nonlocal sampled_peak
+        while not stopped.wait(0.05):
+            sampled_peak = max(sampled_peak, tree_bytes(work))
+
+    def visit(folder, counts):
+        nonlocal completed_peak
+        entry = {key: counts[key] for key in ("turn", "build_seconds")}
+        totals["build_seconds"] += entry["build_seconds"]
+        if folder is None:
+            entry["reason"] = counts["reason"]
+            totals["left_out"] += 1
+        else:
+            completed_peak = max(completed_peak, tree_bytes(work))
+            entry.update(verify_seconds=counts["verify_seconds"], store_bytes=counts["bytes"],
+                         saved_results=counts["saved_results"])
+            totals["built"] += 1
+            for key in ("verify_seconds", "store_bytes"):
+                totals[key] += entry[key]
+            for method, row in entry["saved_results"].items():
+                for key, value in row.items():
+                    totals["saved_results"][method][key] += value
+            if carry_vectors:
+                entry["vector_counts"] = counts["vector_counts"]
+                for table, count in entry["vector_counts"].items():
+                    totals["vector_counts"][table] += count
+        moments.append(entry)
+
+    with new_output(out):
+        sampler = Thread(target=sample, daemon=True)
+        sampler.start()
+        try:
+            index_seconds = each_moment(store, payloads, turns, work, visit, carry_vectors=carry_vectors)
+        finally:
+            stopped.set()
+            sampler.join()
+        work.rmdir()
+        record = {"moments": moments, "totals": totals, "index_seconds": index_seconds,
+                  "peak_work_bytes": max(sampled_peak, completed_peak), "repaired_summaries": "unknown"}
+        read.validate(record, MEASURE, "measure.json")
+        (out / "measure.json").write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+    return record
+
+
 def survey(store, cases_path=None):
     """How many of the person's turns (or of the cases' turns) have a row placed after them, not imported, dated
     more than the step earlier: the moments this store would lose to the clock rule."""
@@ -294,6 +376,11 @@ def _main(argv, command):
     for name in ("store", "payloads", "cases", "out", "rule"):
         build.add_argument(f"--{name}", required=True, type=Path)
     build.add_argument("--carry-vectors", action="store_true", help="copy stored vectors for the kept rows")
+    timing = commands.add_parser("measure")
+    for name in ("store", "payloads", "cases", "out", "rule"):
+        timing.add_argument(f"--{name}", required=True, type=Path)
+    timing.add_argument("--carry-vectors", action="store_true", help="copy stored vectors for the kept rows")
+    timing.add_argument("--limit", type=int, help="measure the first N distinct turns")
     count = commands.add_parser("survey")
     count.add_argument("--store", required=True, type=Path)
     count.add_argument("--cases", type=Path)
@@ -377,6 +464,11 @@ def _run(args):
                 rule_hash(args.rule)
                 record = asof(args.store, args.payloads, args.cases, args.out, carry_vectors=args.carry_vectors)
                 report, failed = f"{len(record['moments'])} moments built\n", False
+            elif args.command == "measure":
+                rule_hash(args.rule)
+                record = measure(args.store, args.payloads, args.cases, args.out,
+                                 carry_vectors=args.carry_vectors, limit=args.limit)
+                report, failed = f"{record['totals']['built']} moments measured, {record['totals']['left_out']} left out\n", False
             else:
                 report, failed = verify(args.out, args.words)
             guard.check()

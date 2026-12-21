@@ -65,7 +65,8 @@ scratch folder lies under it): an existence test only, nothing is opened (`exact
 
 ## What a store cannot show (today's state, limited to what existed before T)
 
-- A summary repaired after T keeps today's wording, size and producer (`summary_node_provenance`).
+- A kept summary may carry wording written after T because a level-3 repair keeps its identity and dates, and
+  the stored data cannot show which summaries were repaired.
 - "Created before T" is read as "published before T where the store records it": a summary's time is the later
   of its creation and its provenance row's time. A summary prepared before T and published after it, with no
   provenance row (the product writes one only with an escalation level), keeps its creation time and is kept.
@@ -148,6 +149,9 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --rule bench/instruments/memory_experiment/RULE.md
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run verify \
   --out "$SCRATCH/out"
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run measure \
+  --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/measure" \
+  --rule bench/instruments/memory_experiment/RULE.md --limit 10
 ```
 
 Each moment's store is `out/moment-<turn>/store.sqlite3`; open it with `home` beside it as the Hermes home so the
@@ -160,6 +164,27 @@ many of the person's turns (or of the cases' turns) this store would lose to the
 
 The `--cases` option for `survey` is optional. To also scan for marker words, add `--words "$PRIVATE_WORDS_FILE"`
 to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
+
+For work that needs a moment only briefly, `asof.each_moment(store, payloads, turns, work, visit,
+carry_vectors=False)` builds from one shared source index in the given order, in a fresh work folder.
+It checks each moment and calls `visit(folder, counts)` with the private moment folder and public counts;
+for a left-out turn it calls `visit(None, counts)` with the fixed reason. The folder is removed after the
+callback returns or raises (including an interrupt), before the next build. Unexpected build or verification
+errors stop the run, as does a pre-existing path for the next moment (including a dangling link).
+The empty work folder remains on success. On failure the whole work folder created by this call is removed,
+so the caller must write nothing of value there. The saved results on this path use copy-on-write
+file clones on a supporting filesystem (such as APFS), falling back to ordinary copies, with the original file
+times and independent files in both cases.
+
+`measure` uses this interface over the case file's distinct turns in encounter order (`--limit` is optional),
+and `--carry-vectors` works as in `asof`. It leaves only `measure.json` in its fresh output folder, with public
+turns, reasons, build and verification seconds, database bytes, saved-result file counts and bytes by clone or
+copy, vector counts when requested, totals and shared index time. `peak_work_bytes` is the maximum logical file
+size of the working folder observed every 50 ms and at completed moments, including any sidecars seen at those
+samples. It is a sampled peak, not a physical allocation or a count of all transient writes.
+The record says `"repaired_summaries": "unknown"` for the whole run.
+Both `each_moment` and `measure` require their work or output folder to be separate from the source
+store's containing folder and the source payloads folder, including through symbolic links.
 
 The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
 error text (an error can name the path). It prints one of two lines: "integrity ok; schema version N", where N is
@@ -181,6 +206,11 @@ messages (103 MiB, 3,298 summaries, 100 saved results) with 20 evenly spread mom
 27 s in all (0.1 to 2.4 s a moment, 220 MiB memory; about 260 MiB since SQLite's temporary data stays in
 memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
 word took 13 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
+
+What a rebuild costs follows from what it copies: a moment holds the source's rows before its turn, so its
+database is about that share of the source's database, and build and verification time grow with it. A moment
+near the end of a store is close to a full copy; one at a time bounds the space in use, not the bytes written.
+Run `measure` on the store at hand for figures; this file cites none.
 
 ## A large store
 
