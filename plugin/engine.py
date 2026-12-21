@@ -238,7 +238,7 @@ from .store import MessageStore, _normalize_conversation_id_value, _normalize_ob
 from .store_owner import StoreGuard, StoreOwnerRefused, opener_profile
 from .summary_prefix import (
     _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, legacy_coverage_key, legacy_summary_digest,
-    read_legacy_coverage_entry, verify_summary_prefix,
+    is_cover_note, read_legacy_coverage_entry, verify_summary_prefix,
 )
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
@@ -1392,6 +1392,7 @@ class LCMEngine(
         self._foreground_estimates = ForegroundEstimates()
         self._foreground_budget: Optional[ForegroundBudget] = None
         self._last_overflow_recovery_failed = False
+        self._recovery_floor_shortfall = False
         self._last_condensation_suppressed_reason = ""
         self._last_threshold_full_sweep: dict[str, Any] = {
             "status": "never_run",
@@ -8252,7 +8253,9 @@ class LCMEngine(
         against its DAG node; None when the content does not start with one."""
         return self._verified_lcm_summary_prefix(content)[0]
 
-    def _verified_lcm_summary_prefix(self, content: str, trial_lines=None) -> tuple[Optional[int], list[int]]:
+    def _verified_lcm_summary_prefix(
+        self, content: str, trial_lines=None, *, loaded_nodes: dict | None = None,
+    ) -> tuple[Optional[int], list[int]]:
         """(end offset, node ids) of the verified leading LCM summary parts, else (None, [])."""
         if not content.startswith("[") or "[Expand for details:" not in content:
             return None, []
@@ -8260,8 +8263,15 @@ class LCMEngine(
         session_id = getattr(self, "_session_id", "")
         if dag is None or not session_id:
             return None, []
+        get_node = self._summary_prefix_getter(content, trial_lines)
+        lookup_node = get_node
+        if loaded_nodes is not None:
+            def lookup_node(node_id):
+                node = get_node(node_id)
+                loaded_nodes[node_id] = node
+                return node
         return self._verify_summary_prefix(
-            content, self._summary_prefix_getter(content, trial_lines), lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
+            content, lookup_node, lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
         )
 
     def _summary_prefix_getter(self, content, trial_lines=None):
@@ -12238,6 +12248,8 @@ class LCMEngine(
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
+            if any(is_cover_note(node.summary) for node in uncondensed):
+                uncondensed = self._dag.get_uncondensed_at_depth_without_cover_notes(self._session_id, depth)
             if len(uncondensed) < fanin:
                 continue
 
@@ -12472,6 +12484,8 @@ class LCMEngine(
         return _summary_part_text(node)
 
     def _legacy_summary_coverage(self, node, *, persist, trial_lines):
+        if is_cover_note(node.summary):
+            return None
         if (not node.source_ids or (node.summary.startswith("Covers: ")
                                    and strip_leading_coverage_lines(node.summary) != node.summary)):
             return None
@@ -12536,6 +12550,7 @@ class LCMEngine(
 
     def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
+        frontier = [node for node in frontier if not is_cover_note(node.summary)]
         by_depth: dict[int, list[SummaryNode]] = {}
         for node in frontier:
             by_depth.setdefault(node.depth, []).append(node)
@@ -12819,6 +12834,32 @@ class LCMEngine(
         candidates = self._latest_user_context_anchor_candidates(messages, selected_tail)
         return candidates[0] if candidates else None
 
+    def _split_preserved_objective_summary_suffix(
+        self, preserved_objective: str,
+    ) -> tuple[str, Optional[tuple[int, int]], Optional[int]]:
+        """Strip trailing verified summaries and locate runs for the anchor fallbacks."""
+        first_verified: Optional[tuple[int, int]] = None
+        last_verified_end: Optional[int] = None
+        verified_until = 0
+        for boundary in re.finditer("\n\n---\n\n", preserved_objective):
+            # Skip boundaries inside a verified run; a nested run straddling its end keeps
+            # the row whole (duplicate over loss).
+            if boundary.start() < verified_until or not self._LCM_SUMMARY_PART_HEADER_RE.match(
+                preserved_objective, boundary.end()
+            ):
+                continue
+            # Cut only at summary parts verified against this session's DAG; a quoted header is request text.
+            rest = preserved_objective[boundary.end():]
+            if (end := self._verified_lcm_summary_prefix_end(rest)) is not None:
+                verified_until = boundary.end() + end
+                if first_verified is None:
+                    first_verified = (boundary.start(), verified_until)
+                if not rest[end:].strip():
+                    preserved_objective = preserved_objective[:boundary.start()]
+                    break
+                last_verified_end = verified_until
+        return preserved_objective, first_verified, last_verified_end
+
     def _latest_user_context_anchor_candidates(
         self,
         messages: List[Dict[str, Any]],
@@ -12867,26 +12908,9 @@ class LCMEngine(
                     for selected in selected_tail_messages
                 ):
                     return []
-                first_verified: Optional[tuple[int, int]] = None
-                last_verified_end: Optional[int] = None
-                verified_until = 0
-                for boundary in re.finditer("\n\n---\n\n", preserved_objective):
-                    # Skip boundaries inside a verified run; a nested run straddling its end keeps
-                    # the row whole (duplicate over loss).
-                    if boundary.start() < verified_until or not self._LCM_SUMMARY_PART_HEADER_RE.match(
-                        preserved_objective, boundary.end()
-                    ):
-                        continue
-                    # Cut only at summary parts verified against this session's DAG; a quoted header is request text.
-                    rest = preserved_objective[boundary.end():]
-                    if (end := self._verified_lcm_summary_prefix_end(rest)) is not None:
-                        verified_until = boundary.end() + end
-                        if first_verified is None:
-                            first_verified = (boundary.start(), verified_until)
-                        if not rest[end:].strip():
-                            preserved_objective = preserved_objective[:boundary.start()]
-                            break
-                        last_verified_end = verified_until
+                preserved_objective, first_verified, last_verified_end = (
+                    self._split_preserved_objective_summary_suffix(preserved_objective)
+                )
                 # LCM's own parts end the scaffold. Text after the verified parts (a pasted summary, or a row the
                 # host merged onto the scaffold) keeps the whole row: a duplicate summary, never a lost request.
                 candidates = [preserved_objective]
@@ -14412,7 +14436,9 @@ class LCMEngine(
             self._last_overflow_recovery_failed = False
         else:
             self._last_overflow_recovery_failed = (
-                count_messages_tokens(compressed) > effective_cap + self._kept_reply_tokens(compressed))
+                getattr(self, "_recovery_floor_shortfall", False)
+                or count_messages_tokens(compressed) > effective_cap + self._kept_reply_tokens(compressed)
+            )
             if self._last_overflow_recovery_failed:
                 logger.warning(
                     "LCM overflow recovery could not get under cap=%d; returning best-effort context (%d tokens)",
@@ -14464,7 +14490,7 @@ class LCMEngine(
             return assembly_cap
 
         message_tokens = count_messages_tokens(messages)
-        overhead_tokens = max(0, observed_tokens - message_tokens)
+        overhead_tokens = min(max(0, observed_tokens - message_tokens), assembly_cap // 2)
         return max(1, assembly_cap - overhead_tokens)
 
     def _effective_assembly_token_cap(self) -> Optional[int]:
@@ -14493,8 +14519,92 @@ class LCMEngine(
         tail_messages: List[Dict[str, Any]],
         assembly_cap_override: Optional[int] = None,
         retained_user_message: Optional[Dict[str, Any]] = None,
+        *,
+        preserve_latest_user: bool = False,
     ) -> List[Dict[str, Any]]:
         tail_messages = self._without_known_head_copies(tail_messages, preserve_carriers=True)
+        candidate = self._assemble_overflow_recovery_candidate(
+            system_msg, tail_messages, assembly_cap_override, retained_user_message,
+        )
+        if not preserve_latest_user:
+            return candidate
+        cap = assembly_cap_override
+        newest_index = next((i for i in range(len(tail_messages) - 1, -1, -1)
+                             if tail_messages[i].get("role") == "user"), None)
+        if cap is None or newest_index is None:
+            return candidate
+        newest = tail_messages[newest_index]
+        source = ([retained_user_message] if retained_user_message is not None else []) + tail_messages
+        if self._assembled_keeps_newest_user(candidate, newest, source):
+            return candidate
+
+        # The note explains the missing turn, so it still reports a shortfall.
+        self._recovery_floor_shortfall = True
+        newest_tokens = count_message_tokens(newest)
+        note_text = _OVERFLOW_RECOVERY_OVERCAP_NOTE.format(tokens=newest_tokens, cap=cap)
+        if newest_tokens > cap and any(
+            entry["kind"] == "recovery" and entry["row"].get("content") == note_text
+            and any(row is entry["row"] for row in candidate)
+            for entry in getattr(self, "_pending_emission_candidates", ())
+        ):
+            return candidate
+
+        self._pending_emission_candidates = []
+        head = [system_msg] if system_msg is not None else []
+        anchor = retained_user_message
+        anchored_head = []
+        if anchor is not None and anchor is not newest and not any(
+            anchor.get(key) and anchor[key] == newest.get(key) for key in ("store_id", "message_uid")
+        ):
+            anchored_head = head + [anchor]
+        group = list(itertools.takewhile(
+            lambda row: row.get("role") == "tool" or row.get("tool_calls"),
+            tail_messages[newest_index + 1:],
+        ))
+        result = self._sanitize_active_context_messages([newest], preserve_head_carriers=True)
+        if anchored_head and count_messages_tokens(anchored_head) <= cap < count_messages_tokens(anchored_head + result):
+            # Generated summaries and notices can yield to the retained user turn.
+            content = newest.get("content")
+            note_pattern = (
+                re.escape(_OVERFLOW_RECOVERY_OVERCAP_NOTE)
+                .replace(r"\{tokens\}", r"\d+").replace(r"\{cap\}", r"\d+")
+            )
+            if (
+                (newest.get("display_metadata") or {}).get(_MODEL_ONLY_DISPLAY_METADATA_KEY)
+                # Byte-exact copies of pure summaries count as scaffold in ingest reconciliation (#486).
+                or (
+                    isinstance(content, str)
+                    and (end := self._verified_lcm_summary_prefix_end(content)) is not None
+                    and not content[end:].strip()
+                )
+                or content == _OVERFLOW_RECOVERY_PLACEHOLDER
+                or (isinstance(content, str) and re.fullmatch(note_pattern, content))
+            ):
+                self._remember_compacted_active_replay_snapshot(anchored_head)
+                return anchored_head
+        if count_messages_tokens(result) <= cap:
+            # Choose the head before budgeting the optional tool group.
+            if anchored_head and count_messages_tokens(anchored_head + result) <= cap:
+                head = anchored_head
+            elif count_messages_tokens(head + result) > cap:
+                head = []
+            paired = self._sanitize_active_context_messages(result + group, preserve_head_carriers=True)
+            if count_messages_tokens(head + paired) <= cap:
+                result = paired
+        else:
+            note = {"role": "user", "content": note_text}
+            if count_message_tokens(note) <= cap:
+                if anchored_head and count_messages_tokens(anchored_head + [note]) <= cap:
+                    head = anchored_head
+                result = [self._register_overflow_overcap_note(note, head)]
+        if count_messages_tokens(head + result) <= cap:
+            result = head + result
+        self._remember_compacted_active_replay_snapshot(result)
+        return result
+
+    def _assemble_overflow_recovery_candidate(
+        self, system_msg, tail_messages, assembly_cap_override, retained_user_message,
+    ):
         if tail_messages:
             first = tail_messages[0]
             content = first.get("content") or ""
@@ -14550,7 +14660,7 @@ class LCMEngine(
             # #91: never return an empty transcript. Priority: newest user (or
             # preserved-objective) row that fits the cap, then newest other
             # non-tool row that fits (a tool call keeps its real results when
-            # the pair fits), then the smallest over-cap user row, then the
+            # the pair fits), then the newest over-cap user row, then the
             # smallest over-cap other row.
             cap = (
                 assembly_cap_override
@@ -14588,12 +14698,7 @@ class LCMEngine(
                                     tokens=skipped_user_tokens, cap=cap
                                 ),
                             }
-                            self._mint_engine_uids([(note, "overflow_note", None, "overflow_note")],
-                                                   taken=(row.get("message_uid") for row in option + fallback[:-1]))
-                            self._pending_emission_candidates.append({
-                                "kind": "recovery", "span": note["content"],
-                                "full_identity": _emission_identity(note), "row": note,
-                            })
+                            self._register_overflow_overcap_note(note, option + fallback[:-1])
                             # Hermes restores the latest visible reply before the note; keep it
                             # here when it fits so the proof records the note's adopted position.
                             reply = next((m for m in reversed(tail_messages[idx + 1:])
@@ -14615,9 +14720,10 @@ class LCMEngine(
                         if want_user and msg.get("role") == "user" and skipped_user_tokens is None:
                             skipped_user_tokens = count_messages_tokens([msg])
                         over_cap[0 if want_user else 1].append(option)
-            for options in over_cap:
-                if options:
-                    return min(options, key=count_messages_tokens)
+            if over_cap[0]:
+                return over_cap[0][0]
+            if over_cap[1]:
+                return min(over_cap[1], key=count_messages_tokens)
             # Nothing non-tool survives: never hand the provider bare orphan
             # tool rows (invalid sequencing) and never return [] (#91). Emit
             # one bounded, non-tool recovery row after whatever prefix survives.
@@ -14640,6 +14746,15 @@ class LCMEngine(
             })
             return self._sanitize_active_context_messages(fallback[:-1]) + [placeholder]
         return candidate
+
+    def _register_overflow_overcap_note(self, note, other_rows):
+        self._mint_engine_uids([(note, "overflow_note", None, "overflow_note")],
+                               taken=(row.get("message_uid") for row in other_rows))
+        self._pending_emission_candidates.append({
+            "kind": "recovery", "span": note["content"],
+            "full_identity": _emission_identity(note), "row": note,
+        })
+        return note
 
     def _matches_overflow_summary_head(self, held, rendered):
         if held == rendered:
