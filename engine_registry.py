@@ -42,6 +42,7 @@ _MODULE_BY_HOME_SESSION_SENTINEL = _ACTIVE_ENGINES_BY_HOME_SESSION_ID
 _MODULE_BY_HOME_CONVERSATION_SENTINEL = _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID
 _LIVE_UNLOAD_GROUPS_LOCK = threading.Lock()
 _LIVE_UNLOAD_GROUPS: set["EngineUnloadGroup"] = set()
+_UNLOADED_ENGINES: "weakref.WeakSet[Any]" = weakref.WeakSet()
 _COMPLETED_UNLOAD_GROUPS = 0
 _CURRENT_UNLOAD_GROUP: ContextVar["EngineUnloadGroup | None"] = ContextVar(
     "lcm_current_unload_group", default=None,
@@ -97,8 +98,112 @@ def _engine_registry_state() -> types.ModuleType:
         state.lock = threading.RLock()
         state.by_manager = weakref.WeakKeyDictionary()
         state.all_registries = weakref.WeakSet()
+        state.live_groups = weakref.WeakSet()
+        state.module_drain_hooks = weakref.WeakSet()
         state = sys.modules.setdefault(_ENGINE_REGISTRY_STATE, state)
+    with state.lock:
+        if not hasattr(state, "live_groups"):
+            state.live_groups = weakref.WeakSet()
+        if not hasattr(state, "module_drain_hooks"):
+            state.module_drain_hooks = weakref.WeakSet()
     return state
+
+
+def has_live_plugin_registration(home_key: str = "") -> bool:
+    """True while any non-closing plugin registration in this process serves ``home_key``."""
+    norm_home = _normalize_home_path(home_key)
+    state = _engine_registry_state()
+    with state.lock:
+        for group in list(state.live_groups):
+            if group.closing.is_set():
+                continue
+            if not norm_home:
+                return True
+            group_homes = getattr(group, "_home_keys", ())
+            if not group_homes or norm_home in group_homes:
+                return True
+    return False
+
+
+def track_unloaded_engine(engine: Any) -> None:
+    """Track a surviving or drain-built engine so final profile unload retires its background work."""
+    try:
+        _UNLOADED_ENGINES.add(engine)
+    except TypeError:
+        pass
+
+
+class _ModuleDrainHook:
+    """Weakly-tracked per-module drain hook called when a profile's last live registration unloads."""
+
+    def __call__(
+        self,
+        deadline: float,
+        opened_paths: set[str],
+        *,
+        home_keys: set[str] | None = None,
+    ) -> None:
+        from . import db_bootstrap, leaf_prep, maintenance_scheduler
+
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        drain_paths = set(opened_paths)
+        for engine in list(_UNLOADED_ENGINES):
+            eng_home = _engine_home_key(engine)
+            if home_keys and eng_home and eng_home not in home_keys:
+                continue
+            store = engine.__dict__.get("_store")
+            db_path = getattr(store, "db_path", None) if store is not None else None
+            if db_path is not None and str(db_path) != ":memory:":
+                drain_paths.add(str(db_path))
+            emb_owner = getattr(engine, "_embedding_maintenance_owner", None)
+            if emb_owner is not None:
+                retired = maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
+                    emb_owner, timeout=remaining(),
+                )
+                emb_lock = getattr(engine, "_embedding_maintenance_lock", None)
+                if emb_lock is not None:
+                    with emb_lock:
+                        unloading = getattr(engine, "_unloading_embedding_owners", None)
+                        if retired and isinstance(unloading, list):
+                            unloading[:] = [o for o in unloading if o is not emb_owner]
+                        elif not retired:
+                            if unloading is None:
+                                unloading = []
+                                engine._unloading_embedding_owners = unloading
+                            if not any(o is emb_owner for o in unloading):
+                                unloading.append(emb_owner)
+                        if getattr(engine, "_embedding_maintenance_owner", None) is emb_owner:
+                            engine._embedding_maintenance_owner = object()
+            rollup_owner = getattr(engine, "_rollup_maintenance_owner", None)
+            if rollup_owner is not None:
+                maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.retire_owner(
+                    rollup_owner, timeout=remaining(),
+                )
+            assertion_idle = getattr(engine, "_assertion_extraction_idle", None)
+            if assertion_idle is not None and not assertion_idle.is_set():
+                assertion_idle.wait(remaining())
+
+        if drain_paths:
+            leaf_prep.wait_idle_for_paths(drain_paths, remaining())
+            db_bootstrap.join_background_db_workers_for_paths(drain_paths, remaining())
+
+        with _LIVE_UNLOAD_GROUPS_LOCK:
+            module_idle = not _LIVE_UNLOAD_GROUPS
+        if not module_idle:
+            return
+        for scheduler in (
+            maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER,
+            maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER,
+            maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER,
+        ):
+            scheduler.stop_if_idle(timeout=remaining())
+        leaf_prep.stop_if_idle(timeout=remaining())
+        maintenance_scheduler._unregister_exit_hooks_if_idle()
+
+
+_MODULE_DRAIN_HOOK = _ModuleDrainHook()
 
 
 def _all_manager_registries_store() -> tuple[threading.RLock, "weakref.WeakSet[_ManagerEngineRegistry]"]:
@@ -222,17 +327,25 @@ class EngineUnloadGroup:
 
     _is_lcm_unload_group = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, home_key: str = "") -> None:
         self._lock = threading.RLock()
         self.closing = threading.Event()
         self.unloaded = threading.Event()
         self._engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
         self._strong_engines: list[Any] = []
         self._opened_db_paths: set[str] = set()
+        self._home_keys: set[str] = set()
+        norm_home = _normalize_home_path(home_key)
+        if norm_home:
+            self._home_keys.add(norm_home)
         self._workers: dict[threading.Thread, Callable[[], None] | None] = {}
         self._unload_started = False
         with _LIVE_UNLOAD_GROUPS_LOCK:
             _LIVE_UNLOAD_GROUPS.add(self)
+        state = _engine_registry_state()
+        with state.lock:
+            state.live_groups.add(self)
+            state.module_drain_hooks.add(_MODULE_DRAIN_HOOK)
 
     def record_opened_db_path(self, db_path: str) -> None:
         """Keep opened database identities at registration scope even if a clone is collected."""
@@ -267,6 +380,9 @@ class EngineUnloadGroup:
             except TypeError:
                 if not any(existing is engine for existing in self._strong_engines):
                     self._strong_engines.append(engine)
+            eng_home = _engine_home_key(engine)
+            if eng_home:
+                self._home_keys.add(eng_home)
             engine._unload_group = self
             return True
 
@@ -331,6 +447,9 @@ class EngineUnloadGroup:
             self._strong_engines.clear()
         with _LIVE_UNLOAD_GROUPS_LOCK:
             _LIVE_UNLOAD_GROUPS.discard(self)
+        state = _engine_registry_state()
+        with state.lock:
+            state.live_groups.discard(self)
         for engine in engines:
             if getattr(engine, "_unload_group", None) is self:
                 engine._unload_group = None
@@ -359,6 +478,10 @@ class EngineUnloadGroup:
         with _LIVE_UNLOAD_GROUPS_LOCK:
             _LIVE_UNLOAD_GROUPS.discard(self)
             _COMPLETED_UNLOAD_GROUPS += 1
+        state = _engine_registry_state()
+        with state.lock:
+            state.live_groups.discard(self)
+            home_keys_snapshot = set(self._home_keys)
 
         deadline = time.monotonic() + _unload_deadline_seconds()
 
@@ -367,6 +490,10 @@ class EngineUnloadGroup:
 
         try:
             for engine in engines:
+                try:
+                    _UNLOADED_ENGINES.add(engine)
+                except TypeError:
+                    pass
                 begin = getattr(engine, "_begin_plugin_unload", None)
                 if callable(begin):
                     try:
@@ -430,12 +557,20 @@ class EngineUnloadGroup:
                     retired = maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.retire_owner(
                         emb_owner, timeout=remaining(),
                     )
-                    if retired:
-                        emb_lock = getattr(engine, "_embedding_maintenance_lock", None)
-                        unloading = getattr(engine, "_unloading_embedding_owners", None)
-                        if isinstance(unloading, list) and emb_lock is not None:
-                            with emb_lock:
+                    emb_lock = getattr(engine, "_embedding_maintenance_lock", None)
+                    if emb_lock is not None:
+                        with emb_lock:
+                            unloading = getattr(engine, "_unloading_embedding_owners", None)
+                            if retired and isinstance(unloading, list):
                                 unloading[:] = [o for o in unloading if o is not emb_owner]
+                            elif not retired:
+                                if unloading is None:
+                                    unloading = []
+                                    engine._unloading_embedding_owners = unloading
+                                if not any(o is emb_owner for o in unloading):
+                                    unloading.append(emb_owner)
+                            if getattr(engine, "_embedding_maintenance_owner", None) is emb_owner:
+                                engine._embedding_maintenance_owner = object()
                 rollup_owner = getattr(engine, "_rollup_maintenance_owner", None)
                 if rollup_owner is not None:
                     maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.retire_owner(
@@ -464,18 +599,43 @@ class EngineUnloadGroup:
             # Final drain for any host-row recovery / unended catch-up queued during the drain window.
             maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER.drain_owner(self, timeout=remaining())
 
-            # When no live registration remains in this module, request idle worker exit and drop atexit hooks.
-            with _LIVE_UNLOAD_GROUPS_LOCK:
-                module_idle = not _LIVE_UNLOAD_GROUPS
-            if module_idle:
-                for scheduler in (
-                    maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER,
-                    maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER,
-                    maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER,
-                ):
-                    scheduler.stop_if_idle(timeout=min(0.25, remaining()))
-                leaf_prep.stop_if_idle(timeout=min(0.25, remaining()))
-                maintenance_scheduler._unregister_exit_hooks_if_idle()
+            # If no live registration remains for this profile anywhere in the process
+            # (including earlier fresh-import module copies), retire post-reload background
+            # work scheduled by surviving/drain-built clones across every module generation.
+            with state.lock:
+                profile_idle = not any(
+                    not g.closing.is_set()
+                    and (
+                        not home_keys_snapshot
+                        or not getattr(g, "_home_keys", ())
+                        or bool(home_keys_snapshot & getattr(g, "_home_keys", set()))
+                    )
+                    for g in list(state.live_groups)
+                )
+                other_hooks = (
+                    [h for h in list(state.module_drain_hooks) if h is not _MODULE_DRAIN_HOOK]
+                    if profile_idle
+                    else []
+                )
+            if profile_idle:
+                _MODULE_DRAIN_HOOK(deadline, opened_paths, home_keys=home_keys_snapshot)
+                for hook in other_hooks:
+                    try:
+                        hook(deadline, opened_paths, home_keys=home_keys_snapshot)
+                    except Exception:
+                        logger.debug("LCM cross-generation unload drain failed", exc_info=True)
+            else:
+                with _LIVE_UNLOAD_GROUPS_LOCK:
+                    module_idle = not _LIVE_UNLOAD_GROUPS
+                if module_idle:
+                    for scheduler in (
+                        maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER,
+                        maintenance_scheduler._HOST_ROW_RECOVERY_SCHEDULER,
+                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER,
+                    ):
+                        scheduler.stop_if_idle(timeout=remaining())
+                    leaf_prep.stop_if_idle(timeout=remaining())
+                    maintenance_scheduler._unregister_exit_hooks_if_idle()
         finally:
             self.unloaded.set()
 
@@ -703,13 +863,24 @@ def _resolve_in_maps(
     by_home_session: "weakref.WeakValueDictionary",
     by_home_conversation: "weakref.WeakValueDictionary",
     unloaded_home_key: str = "",
+    unmanaged_only: bool = False,
 ) -> Any:
+    def _allowed(candidate: Any) -> bool:
+        return not (unmanaged_only and engine_manager_registry(candidate) is not None)
+
     if home_key:
         if session_id:
             engine = by_home_session.get((home_key, session_id))
-            if _engine_matches_session_binding(engine, session_id) and _engine_matches_home(engine, home_key):
+            if (
+                _engine_matches_session_binding(engine, session_id)
+                and _engine_matches_home(engine, home_key)
+                and _allowed(engine)
+            ):
                 return engine
-            if engine is not None:
+            if engine is not None and not (
+                _engine_matches_session_binding(engine, session_id)
+                and _engine_matches_home(engine, home_key)
+            ):
                 by_home_session.pop((home_key, session_id), None)
         if conversation_id:
             engine = by_home_conversation.get((home_key, conversation_id))
@@ -718,14 +889,14 @@ def _resolve_in_maps(
                 and _engine_matches_home(engine, home_key)
             )
             session_matches = not session_id or _engine_matches_session_binding(engine, session_id)
-            if conversation_matches and session_matches:
+            if conversation_matches and session_matches and _allowed(engine):
                 return engine
             if engine is not None and not conversation_matches:
                 by_home_conversation.pop((home_key, conversation_id), None)
     if session_id:
         engine = by_session.get(session_id)
         if _engine_matches_session_binding(engine, session_id):
-            if _engine_matches_home_scope(engine, home_key, unloaded_home_key):
+            if _engine_matches_home_scope(engine, home_key, unloaded_home_key) and _allowed(engine):
                 return engine
         elif engine is not None:
             by_session.pop(session_id, None)
@@ -734,7 +905,7 @@ def _resolve_in_maps(
         conversation_matches = _engine_matches_conversation_binding(engine, conversation_id)
         session_matches = not session_id or _engine_matches_session_binding(engine, session_id)
         if conversation_matches and session_matches:
-            if _engine_matches_home_scope(engine, home_key, unloaded_home_key):
+            if _engine_matches_home_scope(engine, home_key, unloaded_home_key) and _allowed(engine):
                 return engine
         elif engine is not None and not conversation_matches:
             by_conversation.pop(conversation_id, None)
@@ -744,6 +915,7 @@ def _resolve_in_maps(
             if (
                 _engine_matches_session_binding(engine, session_id)
                 and _engine_matches_home_scope(engine, home_key, unloaded_home_key)
+                and _allowed(engine)
             ):
                 return engine
         if conversation_id:
@@ -753,7 +925,7 @@ def _resolve_in_maps(
                 and _engine_matches_home_scope(engine, home_key, unloaded_home_key)
             )
             session_matches = not session_id or _engine_matches_session_binding(engine, session_id)
-            if conversation_matches and session_matches:
+            if conversation_matches and session_matches and _allowed(engine):
                 return engine
     seen: set[int] = set()
     candidates = (
@@ -767,7 +939,7 @@ def _resolve_in_maps(
         if engine_id in seen:
             continue
         seen.add(engine_id)
-        if not _engine_matches_home_scope(engine, home_key, unloaded_home_key):
+        if not _allowed(engine) or not _engine_matches_home_scope(engine, home_key, unloaded_home_key):
             continue
         if session_id and _engine_matches_session_binding(engine, session_id):
             return engine
@@ -841,9 +1013,9 @@ def resolve_active_lcm_engine(
             )
             if found is not None:
                 return found
-        # Check sibling manager registries (one lock at a time, filtered by home_key)
-        # so two managers serving the same profile and session share the bound engine
-        # instead of cold-binding a competing writer on the same lcm.db.
+        # Check sibling manager registries (one lock at a time) ONLY with an explicit
+        # non-empty profile home key so two managers on the same profile/session share
+        # the bound engine without ever crossing into another profile when home_path is unset.
         reg_lock, all_regs = _all_manager_registries_store()
         with reg_lock:
             other_regs = [reg for reg in all_regs if reg is not registry]
@@ -852,10 +1024,13 @@ def resolve_active_lcm_engine(
                 ok, home_key = _effective_home_key()
                 if not ok:
                     return None
+                sibling_home_key = home_key or unloaded_home_key
+                if not sibling_home_key:
+                    continue
                 found = _resolve_in_maps(
                     session_id,
                     conversation_id,
-                    home_key,
+                    sibling_home_key,
                     by_session=other_reg.by_session,
                     by_conversation=other_reg.by_conversation,
                     by_home_session=other_reg.by_home_session,
@@ -868,7 +1043,7 @@ def resolve_active_lcm_engine(
         ok, home_key = _effective_home_key()
         if not ok:
             return None
-        found = _resolve_in_maps(
+        return _resolve_in_maps(
             session_id,
             conversation_id,
             home_key,
@@ -877,12 +1052,8 @@ def resolve_active_lcm_engine(
             by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
             by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
             unloaded_home_key=unloaded_home_key,
+            unmanaged_only=registry is not None,
         )
-        if found is not None and registry is not None:
-            # Never resurrect a superseded engine belonging to this authoritative registry.
-            if engine_manager_registry(found) is registry:
-                return None
-        return found
 
 
 def _maps_have_resident(
@@ -894,10 +1065,17 @@ def _maps_have_resident(
     by_home_conversation: "weakref.WeakValueDictionary",
     registry: _ManagerEngineRegistry | None = None,
     unmanaged_only: bool = False,
+    same_module: str = "",
+    same_module_home: str = "",
 ) -> bool:
     def _is_active_resident(engine: Any) -> bool:
-        if engine is None or getattr(engine, "_unloaded_from_plugin", False):
+        if engine is None or getattr(engine, "_stable_use_closed", False):
             return False
+        if getattr(engine, "_unloaded_from_plugin", False):
+            if not (same_module and type(engine).__module__ == same_module):
+                return False
+            if same_module_home and not _engine_matches_home(engine, same_module_home):
+                return False
         if unmanaged_only:
             return engine_manager_registry(engine) is None
         return _engine_visible_to_registry(engine, registry)
@@ -920,14 +1098,19 @@ def has_resident_lcm_engine(
     *,
     registry: _ManagerEngineRegistry | None = None,
     hermes_home: str = "",
+    same_module: str = "",
+    same_module_home: str = "",
 ) -> bool:
     """Return whether any live LCM runtime is currently registered.
 
     When ``registry`` is omitted, checks process-wide across all manager
     registries and the module-local registry (preserving #852 refusal across
     sibling managers and profiles while excluding unloaded engines). When
-    ``registry`` is provided, checks all live residents in that manager
-    home-agnostically plus any matching unmanaged module-local engines.
+    ``registry`` is provided, checks residents in that manager home-agnostically
+    (including non-shut-down surviving engines from ``same_module`` to match
+    ``main`` during CLI ``/branch`` and unload gaps) plus any matching
+    unmanaged module-local engines, without letting another manager's unrelated
+    session block this manager's cold bind.
     """
     legacy_maps_patched = (
         _ACTIVE_ENGINES_BY_SESSION_ID is not _MODULE_BY_SESSION_SENTINEL
@@ -939,6 +1122,7 @@ def has_resident_lcm_engine(
     )
     legacy_only_patched = legacy_maps_patched and not home_maps_patched
     home_key = _normalize_home_path(hermes_home)
+    norm_same_home = _normalize_home_path(same_module_home)
     if registry is not None:
         with registry.lock:
             if _maps_have_resident(
@@ -947,22 +1131,10 @@ def has_resident_lcm_engine(
                 by_conversation=registry.by_conversation,
                 by_home_session=registry.by_home_session,
                 by_home_conversation=registry.by_home_conversation,
+                same_module=same_module,
+                same_module_home=norm_same_home,
             ):
                 return True
-        if not legacy_maps_patched and not home_maps_patched:
-            reg_lock, all_regs = _all_manager_registries_store()
-            with reg_lock:
-                other_regs = [reg for reg in all_regs if reg is not registry]
-            for reg in other_regs:
-                with reg.lock:
-                    if _maps_have_resident(
-                        home_key,
-                        by_session=reg.by_session,
-                        by_conversation=reg.by_conversation,
-                        by_home_session=reg.by_home_session,
-                        by_home_conversation=reg.by_home_conversation,
-                    ):
-                        return True
     elif not legacy_maps_patched and not home_maps_patched:
         reg_lock, all_regs = _all_manager_registries_store()
         with reg_lock:
@@ -975,6 +1147,8 @@ def has_resident_lcm_engine(
                     by_conversation=reg.by_conversation,
                     by_home_session=reg.by_home_session,
                     by_home_conversation=reg.by_home_conversation,
+                    same_module=same_module,
+                    same_module_home=norm_same_home,
                 ):
                     return True
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
@@ -986,6 +1160,8 @@ def has_resident_lcm_engine(
             by_home_conversation={} if legacy_only_patched else _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
             registry=registry,
             unmanaged_only=registry is not None,
+            same_module=same_module,
+            same_module_home=norm_same_home,
         )
 
 
@@ -1045,8 +1221,12 @@ def _binding_selects_in_maps(
     by_home_session: "weakref.WeakValueDictionary",
     by_home_conversation: "weakref.WeakValueDictionary",
     unloaded_home_key: str = "",
+    unmanaged_only: bool = False,
 ) -> bool:
-    if not _engine_matches_home_scope(engine, home_key, unloaded_home_key):
+    def _allowed(candidate: Any) -> bool:
+        return not (unmanaged_only and engine_manager_registry(candidate) is not None)
+
+    if not _allowed(engine) or not _engine_matches_home_scope(engine, home_key, unloaded_home_key):
         return False
     if home_key:
         if session_id:
@@ -1055,6 +1235,7 @@ def _binding_selects_in_maps(
                 return True
             if (
                 current_home is not None
+                and _allowed(current_home)
                 and _engine_matches_session_binding(current_home, session_id)
                 and _engine_matches_home(current_home, home_key)
             ):
@@ -1065,6 +1246,7 @@ def _binding_selects_in_maps(
                 return True
             if (
                 current_home is not None
+                and _allowed(current_home)
                 and _engine_matches_conversation_binding(current_home, conversation_id)
                 and _engine_matches_home(current_home, home_key)
             ):
@@ -1077,6 +1259,7 @@ def _binding_selects_in_maps(
         # supersedes any older home-scoped entry for the same session_id.
         if (
             current is not None
+            and _allowed(current)
             and _engine_matches_session_binding(current, session_id)
             and _engine_matches_home_scope(current, home_key, unloaded_home_key)
         ):
@@ -1100,6 +1283,7 @@ def _binding_selects_in_maps(
             return True
         if (
             current is not None
+            and _allowed(current)
             and _engine_matches_conversation_binding(current, conversation_id)
             and _engine_matches_home_scope(current, home_key, unloaded_home_key)
         ):
@@ -1188,11 +1372,14 @@ def _binding_still_selects(
                 ok, home_key = _effective_home_key()
                 if not ok:
                     return False
+                sibling_home_key = home_key or unloaded_home_key
+                if not sibling_home_key:
+                    return False
                 return _binding_selects_in_maps(
                     engine,
                     session_id=session_id,
                     conversation_id=conversation_id,
-                    home_key=home_key,
+                    home_key=sibling_home_key,
                     by_session=engine_reg.by_session,
                     by_conversation=engine_reg.by_conversation,
                     by_home_session=engine_reg.by_home_session,
@@ -1207,11 +1394,14 @@ def _binding_still_selects(
                 ok, home_key = _effective_home_key()
                 if not ok:
                     return False
+                sibling_home_key = home_key or unloaded_home_key
+                if not sibling_home_key:
+                    continue
                 if (
                     _resolve_in_maps(
                         session_id,
                         conversation_id,
-                        home_key,
+                        sibling_home_key,
                         by_session=other_reg.by_session,
                         by_conversation=other_reg.by_conversation,
                         by_home_session=other_reg.by_home_session,
@@ -1235,6 +1425,7 @@ def _binding_still_selects(
             by_home_session=_ACTIVE_ENGINES_BY_HOME_SESSION_ID,
             by_home_conversation=_ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
             unloaded_home_key=unloaded_home_key,
+            unmanaged_only=registry is not None,
         )
 
 
@@ -1326,7 +1517,14 @@ def use_cold_lcm_engine(
                     return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
                 if live_home:
                     effective_home = live_home
-            if has_resident_lcm_engine(registry=effective_registry, hermes_home=effective_home):
+            selected_module = type(selected).__module__
+            selected_home = effective_home or _engine_home_key(selected)
+            if has_resident_lcm_engine(
+                registry=effective_registry,
+                hermes_home=effective_home,
+                same_module=selected_module,
+                same_module_home=selected_home,
+            ):
                 return ActiveEngineUseResult(
                     ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
                 )
@@ -1338,7 +1536,13 @@ def use_cold_lcm_engine(
                     return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
                 if live_home and _normalize_home_path(live_home) != _normalize_home_path(effective_home):
                     effective_home = live_home
-                    if has_resident_lcm_engine(registry=effective_registry, hermes_home=effective_home):
+                    selected_home = effective_home or _engine_home_key(selected)
+                    if has_resident_lcm_engine(
+                        registry=effective_registry,
+                        hermes_home=effective_home,
+                        same_module=selected_module,
+                        same_module_home=selected_home,
+                    ):
                         return ActiveEngineUseResult(
                             ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT
                         )

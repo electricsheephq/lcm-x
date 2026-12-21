@@ -789,6 +789,15 @@ class _LeafPrep:
                     job.conversation_id,
                     exc_info=True,
                 )
+            finally:
+                if job.owner is None:
+                    try:
+                        from .engine_registry import has_completed_unload_and_no_live_groups
+                    except ImportError:
+                        pass
+                    else:
+                        if has_completed_unload_and_no_live_groups():
+                            self.stop_if_idle(timeout=0.0)
             _key = None
             job = None
 
@@ -885,6 +894,8 @@ class _LeafPrep:
         if (
             hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
         ):  # D-7: the host's single aux slot
+            return
+        if job.db_path != ":memory:" and not Path(job.db_path).is_file():
             return
         uri = Path(job.db_path).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
@@ -1549,10 +1560,18 @@ def enqueue_after_turn(engine, history) -> bool:
     ):
         return False
     db_path = str(engine._store.db_path)
+    if db_path != ":memory:" and not Path(db_path).is_file():
+        return False
     config = copy.copy(engine._config)
     recent = engine._redact_active_replay_messages(canonical_value(list(history or [])[-64:]))
     raw_owner = getattr(engine, "_unload_group", None)
     owner = raw_owner if getattr(raw_owner, "_is_lcm_unload_group", False) is True else None
+    if owner is not None and owner.closing.is_set():
+        from .engine_registry import has_live_plugin_registration
+        if (
+            getattr(engine, "_built_during_unload", False) or owner.unloaded.is_set()
+        ) and has_live_plugin_registration(str(engine._hermes_home or "")):
+            owner = None
     job = _Job(
         db_path=db_path,
         hermes_home=str(engine._hermes_home or ""),

@@ -55,9 +55,11 @@ from .engine_registry import (
     EngineUnloadGroup,
     bind_engine_manager_registry,
     has_completed_unload_and_no_live_groups,
+    has_live_plugin_registration,
     live_bound_session_ids,
     register_engine_binding,
     resolve_active_lcm_engine,  # noqa: F401  (re-exported: hosts import it from .engine)
+    track_unloaded_engine,
     track_pending_tail_engine,
     unregister_engine_binding,
     untrack_pending_tail_engine,
@@ -1652,6 +1654,8 @@ class LCMEngine(
         if closing_at_start or (group is not None and not group.register_engine(clone)):
             if group is not None:
                 clone._unload_group = group
+            clone._built_during_unload = True
+            track_unloaded_engine(clone)
             if self._db_seen_existing or self._storage_ready:
                 clone._db_seen_existing = True
             if self._db_existed_before_unload:
@@ -1753,6 +1757,21 @@ class LCMEngine(
             return True
         group = EngineUnloadGroup.for_engine(self)
         return group is not None and group.closing.is_set()
+
+    def _is_draining_unload(self) -> bool:
+        """True only while this engine's own registration is actively draining in unload()."""
+        if getattr(self, "_built_during_unload", False):
+            return False
+        group = EngineUnloadGroup.for_engine(self)
+        return group is not None and group.closing.is_set() and not group.unloaded.is_set()
+
+    def _can_schedule_background_work(self) -> bool:
+        """Allow background maintenance while live, or on surviving/drain-built clones while a registration is active."""
+        if self._stable_use_closed or self._is_draining_unload():
+            return False
+        if not self._is_unloaded_or_closing():
+            return True
+        return has_live_plugin_registration(getattr(self, "_hermes_home", "") or "")
 
     def _capture_pending_sender(self, payload: dict[str, Any]) -> None:
         sender_capture.create_pending(self, payload)
@@ -3674,7 +3693,10 @@ class LCMEngine(
         With merge planning enabled, read the frontier once per enqueue and select only
         when the frontier, cached leaves or sweep target changed.
         """
-        if self._is_unloaded_or_closing() or not getattr(self._config, "background_leaf_prep_enabled", False):
+        if (
+            not self._can_schedule_background_work()
+            or not getattr(self._config, "background_leaf_prep_enabled", False)
+        ):
             return
         try:
             leaf_prep.enqueue_after_turn(self, history)
@@ -4423,7 +4445,7 @@ class LCMEngine(
     ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
         if (
-            self._is_unloaded_or_closing()
+            not self._can_schedule_background_work()
             or not self._config.temporal_rollups_enabled
             or self._session_ignored
             or self._session_stateless
@@ -4434,12 +4456,15 @@ class LCMEngine(
             if raw_database_path == ":memory:":
                 return
             database_path = Path(raw_database_path).resolve()
+            if self._is_unloaded_or_closing() and not database_path.is_file():
+                return
             key = self._rollup_maintenance_key(scope)
             config = copy.deepcopy(self._config)
             circuit_breaker = self._summary_circuit_breaker
             spend_guard = self._rollup_spend_guard
             after_compaction |= getattr(self._rollup_compaction, "finishing", False)
             scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+            post_unload_schedule = bool(self._unloaded_from_plugin or getattr(self, "_built_during_unload", False))
 
             def request_catchup() -> None:
                 # Keep the binding stable across the identity check and enqueue.
@@ -4452,28 +4477,37 @@ class LCMEngine(
                         self._schedule_rollup_maintenance(scope, after_compaction=True, continuation=True)
 
             def maintain() -> None:
-                with scheduler._condition:
-                    seeds = tuple(pending.seeds)
-                    catchup = pending.after_compaction
-                    is_continuation = catchup and not pending.initial_catchup
-                    pending.seeds.clear()
-                    pending.after_compaction = False
-                    pending.initial_catchup = False
-                private_dag = SummaryDAG(database_path, event_time_dates=config.event_time_dates)
                 try:
-                    run_rollup_maintenance(
-                        private_dag,
-                        config,
-                        scope,
-                        seed=seeds,
-                        after_compaction=catchup,
-                        continuation=is_continuation,
-                        circuit_breaker=circuit_breaker,
-                        spend_guard=spend_guard,
-                        on_catchup_remaining=request_catchup,
-                    )
+                    with scheduler._condition:
+                        seeds = tuple(pending.seeds)
+                        catchup = pending.after_compaction
+                        is_continuation = catchup and not pending.initial_catchup
+                        pending.seeds.clear()
+                        pending.after_compaction = False
+                        pending.initial_catchup = False
+                    if not database_path.is_file():
+                        return
+                    with suppress_background_db_workers(
+                        lambda: not has_live_plugin_registration(getattr(self, "_hermes_home", "") or "")
+                    ):
+                        private_dag = SummaryDAG(database_path, event_time_dates=config.event_time_dates)
+                    try:
+                        run_rollup_maintenance(
+                            private_dag,
+                            config,
+                            scope,
+                            seed=seeds,
+                            after_compaction=catchup,
+                            continuation=is_continuation,
+                            circuit_breaker=circuit_breaker,
+                            spend_guard=spend_guard,
+                            on_catchup_remaining=request_catchup,
+                        )
+                    finally:
+                        private_dag.close()
                 finally:
-                    private_dag.close()
+                    if has_completed_unload_and_no_live_groups():
+                        scheduler.stop_if_idle(timeout=0.0)
 
             # Keep requests on the pending callback so retirement discards
             # them. Admission and the worker share this lock.
@@ -4490,7 +4524,7 @@ class LCMEngine(
                 job = profile_bound(maintain)
                 job.rollup_pending = pending
                 group = EngineUnloadGroup.for_engine(self)
-                unload_gate = group.closing if group is not None else None
+                unload_gate = None if post_unload_schedule else (group.closing if group is not None else None)
                 if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner, gate=unload_gate):
                     pending.after_compaction |= after_compaction
                     # A fresh compaction coalesced with a continuation still gets its initial retry.
@@ -4520,73 +4554,85 @@ class LCMEngine(
         its lease on a private connection.
         """
         if (
-            self._is_unloaded_or_closing()
+            not self._can_schedule_background_work()
             or self._embedding_maintenance_retired
             or not getattr(self._config, "embeddings_enabled", False)
         ):
             return
         try:
-            raw_database_path = str(self._dag.db_path)
-            if raw_database_path == ":memory:":
-                logger.info(
-                    "LCM skips incremental embedding for an isolated in-memory "
-                    "SQLite database"
-                )
-                return
-            database_path = Path(raw_database_path).resolve()
-            config = copy.deepcopy(self._config)
-            from . import command
-            from .embedding_maintenance import _cloud_embedding_catchup_active, start_local_model_prepare
-            from .embedding_provider import _automatic_chunks_allowed
-            from .vector_store import VectorStore
+            with self._storage_lease():
+                raw_database_path = str(self._dag.db_path)
+                if raw_database_path == ":memory:":
+                    logger.info(
+                        "LCM skips incremental embedding for an isolated in-memory "
+                        "SQLite database"
+                    )
+                    return
+                database_path = Path(raw_database_path).resolve()
+                if self._is_unloaded_or_closing() and not database_path.is_file():
+                    return
+                config = copy.deepcopy(self._config)
+                from . import command
+                from .embedding_maintenance import _cloud_embedding_catchup_active, start_local_model_prepare
+                from .embedding_provider import _automatic_chunks_allowed
+                from .vector_store import VectorStore
 
-            # A configured cloud install gets chunk schema and continuation
-            # state even before its first pair of profiles exists.
-            cloud_allowed = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
-            chunks_allowed = cloud_allowed or _automatic_chunks_allowed(config)
-            schema_key = (database_path, chunks_allowed)
-            with _EMBEDDING_SCHEMA_LOCK:
-                if schema_key not in _EMBEDDING_SCHEMA_READY:
-                    # First-use DDL (including inflight migration) must finish here:
-                    # changing the schema in the worker can break foreground FTS5 writes.
-                    store = VectorStore(database_path, config=config)
-                    try:
-                        if chunks_allowed:
-                            store.ensure_chunk_schema()
-                        command._ensure_inflight_table(store.connection)
-                    finally:
-                        store.close()
-                    _EMBEDDING_SCHEMA_READY.add(schema_key)
-            cached = getattr(self, "_lcm_embedding_provider_cache", None)
-            breaker = getattr(cached[1], "breaker", None) if cached else None
+                # A configured cloud install gets chunk schema and continuation
+                # state even before its first pair of profiles exists.
+                cloud_allowed = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
+                chunks_allowed = cloud_allowed or _automatic_chunks_allowed(config)
+                schema_key = (database_path, chunks_allowed)
+                with _EMBEDDING_SCHEMA_LOCK:
+                    if schema_key not in _EMBEDDING_SCHEMA_READY:
+                        # First-use DDL (including inflight migration) must finish here:
+                        # changing the schema in the worker can break foreground FTS5 writes.
+                        store = VectorStore(database_path, config=config)
+                        try:
+                            if chunks_allowed:
+                                store.ensure_chunk_schema()
+                            command._ensure_inflight_table(store.connection)
+                        finally:
+                            store.close()
+                        _EMBEDDING_SCHEMA_READY.add(schema_key)
+                cached = getattr(self, "_lcm_embedding_provider_cache", None)
+                breaker = getattr(cached[1], "breaker", None) if cached else None
+                maintenance_key = self._rollup_maintenance_key("embeddings")
+            post_unload_schedule = bool(self._unloaded_from_plugin or getattr(self, "_built_during_unload", False))
 
             def maintain() -> None:
-                if pass_state is not None:
-                    with self._embedding_maintenance_lock:
-                        live = (
-                            not self._embedding_maintenance_retired
-                            and owner is self._embedding_maintenance_owner
-                        )
-                    if not live:
-                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner)
+                try:
+                    if not database_path.is_file():
                         return
-                    if slice_state is not None:
-                        start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
+                    if pass_state is not None:
                         with self._embedding_maintenance_lock:
-                            still_live = (
+                            live = (
                                 not self._embedding_maintenance_retired
                                 and owner is self._embedding_maintenance_owner
                             )
-                        if not still_live:
-                            retire_local_model_prepare(owner)
+                        if not live:
                             maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner)
                             return
-                run_incremental_embedding_pass(database_path, config, breaker=breaker,
-                                               **pass_options)
-                if pass_state is not None and pass_state.get("continue"):
-                    enqueue(delay=max(1e-9, pass_state["delay"]))
+                        if slice_state is not None:
+                            start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
+                            with self._embedding_maintenance_lock:
+                                still_live = (
+                                    not self._embedding_maintenance_retired
+                                    and owner is self._embedding_maintenance_owner
+                                )
+                            if not still_live:
+                                retire_local_model_prepare(owner)
+                                maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner)
+                                return
+                    if not database_path.is_file():
+                        return
+                    run_incremental_embedding_pass(database_path, config, breaker=breaker,
+                                                   **pass_options)
+                    if pass_state is not None and pass_state.get("continue"):
+                        enqueue(delay=max(1e-9, pass_state["delay"]))
+                finally:
+                    if has_completed_unload_and_no_live_groups():
+                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.stop_if_idle(timeout=0.0)
 
-            maintenance_key = self._rollup_maintenance_key("embeddings")
             owner = self._embedding_maintenance_owner
             slice_state = {} if config.embedding_provider.strip().lower() in {"fastembed", "fast-embed"} else None
             cloud_state = {} if cloud_allowed else None
@@ -4596,10 +4642,14 @@ class LCMEngine(
             bound_maintain = profile_bound(maintain)
 
             def enqueue(delay=0.0) -> None:
+                if post_unload_schedule and not has_live_plugin_registration(
+                    getattr(self, "_hermes_home", "") or ""
+                ):
+                    return
                 with self._embedding_maintenance_lock:
                     if not self._embedding_maintenance_retired and owner is self._embedding_maintenance_owner:
                         group = EngineUnloadGroup.for_engine(self)
-                        unload_gate = group.closing if group is not None else None
+                        unload_gate = None if post_unload_schedule else (group.closing if group is not None else None)
                         maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule(
                             maintenance_key, bound_maintain, owner=owner, delay=delay,
                             handoff=pass_state is not None, gate=unload_gate,
@@ -4631,7 +4681,7 @@ class LCMEngine(
 
     def _rearm_embedding_maintenance(self) -> None:
         with self._embedding_maintenance_lock:
-            if self._is_unloaded_or_closing():
+            if not self._can_schedule_background_work():
                 return
             if self._embedding_maintenance_retired:
                 self._embedding_maintenance_owner = object()
@@ -12348,6 +12398,8 @@ class LCMEngine(
         extractor = None
         writer = None
         try:
+            if db_path != ":memory:" and not Path(db_path).is_file():
+                return
             writer = AssertionStore(db_path)
             extractor = ModelAssertionExtractor(
                 writer,
@@ -12408,7 +12460,7 @@ class LCMEngine(
     ) -> bool:
         """Queue exact persisted rows without blocking the compaction path."""
         if (
-            self._is_unloaded_or_closing()
+            not self._can_schedule_background_work()
             or not bool(getattr(self._config, "assertion_extraction_enabled", False))
             or self._assertions is None
             or not messages
@@ -12449,6 +12501,10 @@ class LCMEngine(
 
         from .retrieval_core import _store_resolved_db_path
 
+        db_path_str = str(_store_resolved_db_path(self._store))
+        if db_path_str != ":memory:" and not Path(db_path_str).is_file():
+            _ASSERTION_EXTRACTION_PROCESS_SLOT.release()
+            return False
         group = EngineUnloadGroup.for_engine(self)
         model = self._assertion_extraction_model()
         timeout_seconds = self._assertion_extraction_timeout()
@@ -12458,16 +12514,21 @@ class LCMEngine(
         self._assertion_extraction_idle.clear()
         worker = threading.Thread(
             target=profile_bound(self._run_assertion_extraction_batch),
-            args=(str(_store_resolved_db_path(self._store)), tuple(snapshots), model, timeout_seconds),
+            args=(db_path_str, tuple(snapshots), model, timeout_seconds),
             kwargs={"owner_group": group},
             name="lcm-assertion-extraction",
             daemon=True,
         )
         try:
-            if self._is_unloaded_or_closing():
+            if not self._can_schedule_background_work():
                 started = False
             elif group is not None:
-                started = group.start_worker(worker, allow_after_unload=False)
+                started = group.start_worker(
+                    worker,
+                    allow_after_unload=bool(
+                        getattr(self, "_built_during_unload", False) or group.unloaded.is_set()
+                    ),
+                )
             else:
                 worker.start()
                 started = True

@@ -797,7 +797,7 @@ def register(ctx):
     engine = LCMEngine(config=config, hermes_home=hermes_home)
     manager_registry = manager_engine_registry(ctx)
     bind_engine_manager_registry(engine, manager_registry)
-    unload_group = EngineUnloadGroup()
+    unload_group = EngineUnloadGroup(home_key=hermes_home)
     reg_state = {"published": False, "unload_registered": False}
     try:
         _finish_register_plugin(
