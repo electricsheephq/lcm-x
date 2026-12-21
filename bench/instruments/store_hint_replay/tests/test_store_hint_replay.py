@@ -5,7 +5,6 @@ import subprocess
 import sys
 from contextlib import closing
 from datetime import datetime
-from functools import partial
 from hashlib import sha256
 
 import pytest
@@ -683,9 +682,7 @@ def test_draw_counts_marked_successors_and_case_copies(tmp_path, store):
     assert {7, 22, 23, 26}.isdisjoint(item["turn"] for item in json.loads((out / "turns.json").read_text()))
 
 
-def test_unreachable_answers_leave_bar_one_but_young_answer_misses(tmp_path, store, monkeypatch):
-    from bench.instruments.store_hint_replay import hint
-
+def test_unreachable_answers_leave_bar_one_but_young_answer_misses(tmp_path, store):
     with sqlite3.connect(store) as conn:
         conn.execute("UPDATE messages SET role='tool',tool_name='lcm_grep' WHERE store_id=1")
         conn.execute("UPDATE messages SET session_id='lcm-sidecar:fixture' WHERE store_id=2")
@@ -701,15 +698,9 @@ def test_unreachable_answers_leave_bar_one_but_young_answer_misses(tmp_path, sto
     cases.write_text("6\t1\n7\t2\n8\t5\n9\t4\n")
     out = tmp_path / "out"
     run.draw(store, cases, out, SocketGuard())
-    monkeypatch.setattr(hint, "count_readings", partial(count_readings, time_limit=60))
     run.replay(store, out, SocketGuard())
     entries, data = read.public_rows(out)
     assert [item.get("case_exclusion") for item in entries[:4]] == ["LCM tool", "helper or side", "hidden copy", None]
-    # Score the completed lookups independently of runner speed.
-    for arms in data.values():
-        for reading in arms.values():
-            if reading["state"] != "unknown":
-                reading["ms"] = 0
     report = read.render(entries, data)
     assert "| 1 | 0/1 | NOT READABLE |" in report
     assert "| 4 | 204/204;" in report
