@@ -235,8 +235,10 @@ def test_plugin_unload_releases_owned_handles_and_preserves_other_registration(u
     assert other._store.connection.execute("SELECT 1").fetchone()[0] == 1
     assert pooled_conns[1].execute("SELECT 1").fetchone()[0] == 1
     assert other._store.get_session_messages("shared")[0]["content"] == "keep this message"
-    with pytest.raises(RuntimeError, match="unload"):
-        prototype.clone_for_agent()
+    late_clone = prototype.clone_for_agent()
+    assert late_clone._unloaded_from_plugin is True
+    assert late_clone._ephemeral_connections is True
+    assert not late_clone._has_open_physical_connections()
     with pytest.raises(RuntimeError, match="unload"):
         owned[1].on_session_start("late", hermes_home=str(unload_lab.home / "late"))
     assert not (unload_lab.home / "late" / "lcm.db").exists()
@@ -249,6 +251,7 @@ def test_plugin_unload_releases_owned_handles_and_preserves_other_registration(u
 
 
 def test_unload_refuses_clone_finishing_after_unload(unload_lab, monkeypatch):
+    """A clone finishing across unload succeeds in ephemeral unloaded mode with zero leaked handles."""
     prototype, ctx = unload_lab.register()
     constructing, release = threading.Event(), threading.Event()
     orig_create = prototype._clone_for_agent
@@ -267,24 +270,34 @@ def test_unload_refuses_clone_finishing_after_unload(unload_lab, monkeypatch):
             unload_fut.result(timeout=2)
         finally:
             release.set()
-        with pytest.raises(RuntimeError, match="unload"):
-            clone_fut.result(timeout=5)
+        clone = clone_fut.result(timeout=5)
+    assert clone._unloaded_from_plugin is True
+    assert clone._ephemeral_connections is True
     assert unload_lab.connects == []
+    clone.on_session_start("clone-after-unload", platform="cli")
+    clone.ingest([{"role": "user", "content": "SURVIVED_DRAIN"}])
+    assert not clone._has_open_physical_connections()
+    (unload_lab.home / "lcm.db").unlink()
+    clone.ingest([{"role": "user", "content": "NO_RECREATE"}])
+    assert not (unload_lab.home / "lcm.db").exists()
 
 
 @pytest.mark.parametrize("stage", ["resolve", "embed"])
 def test_semantic_provider_worker_refuses_to_start_during_unload(unload_lab, monkeypatch, stage):
-    engine, _ = unload_lab.register()
+    """Foreground semantic reads run cleanly during drain (while allow_after_unload=False bg workers refuse)."""
+    engine, ctx = unload_lab.register()
+    engine.on_session_start("sem-drain", platform="cli")
+    engine.ingest([{"role": "user", "content": "drain semantic needle"}])
     monkeypatch.setattr(engine._config, "embeddings_enabled", True)
     calls = []
 
     def embed(query):
         calls.append("embed")
-        return [1.0]
+        return [1.0, 0.0]
 
     def resolve(*args, **kwargs):
         calls.append("resolve")
-        return SimpleNamespace(provider_id="local", embed_query=embed)
+        return SimpleNamespace(provider_id="local", model_id="m", embed_query=embed)
 
     orig_start = EngineUnloadGroup.start_worker
 
@@ -300,9 +313,14 @@ def test_semantic_provider_worker_refuses_to_start_during_unload(unload_lab, mon
     response = tools._lcm_grep_semantic(
         {"query": "question"}, engine=engine, deadline=time.monotonic() + 5, allow_fallback=False,
     )
-    assert calls == ([] if stage == "resolve" else ["resolve"])
-    assert response["degraded_to_fts"]
-    assert "LCM is unloading" in response["degraded_reason"]
+    assert calls == ["resolve", "embed"]
+    assert "LCM is unloading" not in str(response.get("degraded_reason") or "")
+    # Background workers with allow_after_unload=False still refuse while closing.
+    bg_worker = threading.Thread(target=lambda: None, daemon=True)
+    assert engine._unload_group.start_worker(bg_worker, allow_after_unload=False) is False
+    ctx.unload_callbacks[0]()
+    assert not engine._has_open_physical_connections()
+    (unload_lab.home / "lcm.db").unlink()
 
 
 def test_unload_drains_timed_out_sqlite_worker(unload_lab):
@@ -1329,20 +1347,25 @@ def test_round3_retrieval_fixed_db_identity_across_chdir_and_manager_isolation(
     (d_a / "rel.db").unlink()
     (d_b / "rel.db").unlink()
 
-    # Manager-scoped registry isolation: Manager B must not fall through to Manager A's engine.
+    # Sibling manager registries stay isolated across DIFFERENT profiles while
+    # sharing live bindings on the SAME profile (preventing duplicate writes).
     reg_a = engine_registry._ManagerEngineRegistry()
     reg_b = engine_registry._ManagerEngineRegistry()
-    h_m = tmp_path / "mgr_iso"
+    h_m = tmp_path / "mgr_iso_a"
+    h_other = tmp_path / "mgr_iso_b"
     h_m.mkdir()
+    h_other.mkdir()
     g_m = EngineUnloadGroup()
     e_m = LCMEngine(config=LCMConfig(database_path=str(h_m / "a.db")), hermes_home=str(h_m))
     g_m.register_engine(e_m)
     engine_registry.bind_engine_manager_registry(e_m, reg_a)
     e_m.on_session_start("shared_sess", platform="cli")
-    assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_a) is e_m
-    assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_b) is None
-    assert engine_registry.has_resident_lcm_engine(registry=reg_a)
-    assert not engine_registry.has_resident_lcm_engine(registry=reg_b)
+    assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_a, hermes_home=str(h_m)) is e_m
+    assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_b, hermes_home=str(h_m)) is e_m
+    assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_b, hermes_home=str(h_other)) is None
+    assert engine_registry.has_resident_lcm_engine(registry=reg_a, hermes_home=str(h_m))
+    assert engine_registry.has_resident_lcm_engine(registry=reg_b, hermes_home=str(h_m))
+    assert not engine_registry.has_resident_lcm_engine(registry=reg_b, hermes_home=str(h_other))
     # #753 empty-lifecycle GC must protect live bound sessions across sibling managers sharing a DB.
     assert "shared_sess" in engine_registry.live_bound_session_ids(registry=reg_a)
     assert "shared_sess" in engine_registry.live_bound_session_ids(registry=reg_b)
@@ -2696,14 +2719,11 @@ def test_round9_shadowed_residency_inflight_cold_command_and_unmanaged_precedenc
         if p.exists():
             p.unlink()
 
-    # 2a. In-flight post_llm_call unload race must not cold-bind or create DB for unloaded prototype (Neon R9 #2).
+    # 2a. In-flight post_llm_call across unload persists rows ephemerally and leaves zero open handles.
     h_u1 = tmp_path / "r9_unload_race"
     h_u1.mkdir()
     monkeypatch.setattr(sys.modules["hermes_cli.config"], "get_hermes_home", lambda: h_u1)
     proto_u, ctx_u = unload_lab.register(profile_scoped=False)
-    child_calls: list = []
-    orig_store_child = proto_u._store_delegate_child_turn
-    monkeypatch.setattr(proto_u, "_store_delegate_child_turn", lambda *a, **k: (child_calls.append((a, k)), orig_store_child(*a, **k))[1])
     paused_u, resume_u = threading.Event(), threading.Event()
     orig_resolve = engine_registry.resolve_active_lcm_engine
 
@@ -2720,7 +2740,10 @@ def test_round9_shadowed_residency_inflight_cold_command_and_unmanaged_precedenc
                 session_id="r9-u-race",
                 conversation_id="r9-u-race",
                 platform="cli",
-                conversation_history=[{"role": "user", "content": "POST_UNLOAD_COLD_LEAK"}],
+                conversation_history=[
+                    {"role": "user", "content": "INFLIGHT_TURN_Q"},
+                    {"role": "assistant", "content": "INFLIGHT_TURN_A"},
+                ],
             ),
         )
         t_u.start()
@@ -2729,10 +2752,12 @@ def test_round9_shadowed_residency_inflight_cold_command_and_unmanaged_precedenc
         resume_u.set()
         t_u.join(5.0)
         assert not t_u.is_alive()
-    assert proto_u._session_id == ""
+    assert proto_u._session_id == "r9-u-race"
+    assert [r[3] for r in _read_rows(h_u1 / "lcm.db")] == ["INFLIGHT_TURN_Q", "INFLIGHT_TURN_A"]
+    assert not proto_u._has_open_physical_connections()
+    (h_u1 / "lcm.db").unlink()
+    proto_u.ingest([{"role": "user", "content": "AFTER_DELETE"}])
     assert not (h_u1 / "lcm.db").exists()
-    assert child_calls == []
-    assert use_cold_lcm_engine(proto_u, lambda _e: "ran").status is ActiveEngineUseStatus.CLOSED_ENGINE
 
     # 2b. In-flight post_llm_call profile-switch race must not cold-bind across profiles (Neon R9 #2).
     h_pa, h_pb = tmp_path / "r9_prof_a", tmp_path / "r9_prof_b"
@@ -3011,21 +3036,24 @@ def test_round10_profile_scoped_command_rebind_cold_race_delegate_child_and_fail
                 assert entered_res.wait(3.0)
                 if mode == "unload":
                     proto_c3._unload_group.closing.set()
-                    proto_c3._unloaded_from_plugin = True
+                    proto_c3._begin_plugin_unload()
                 else:
                     ctx_c3._manager.home_path = hc3_b
             t_c3.join(5.0)
             assert not t_c3.is_alive()
         assert len(cold_out) == 1
-        expected_status = (
-            ActiveEngineUseStatus.CLOSED_ENGINE
-            if mode == "unload"
-            else ActiveEngineUseStatus.BINDING_CHANGED
-        )
-        assert cold_out[0].status is expected_status
-        assert proto_c3._session_id == ""
-        assert not (hc3 / "lcm.db").exists()
-        ctx_c3.unload_callbacks[0]()
+        if mode == "unload":
+            assert cold_out[0].status is ActiveEngineUseStatus.USED
+            assert proto_c3._session_id == "r10-cold-unload"
+            assert [r[3] for r in _read_rows(hc3 / "lcm.db")] == ["OLD_HOOK_DATA"]
+            assert not proto_c3._has_open_physical_connections()
+            ctx_c3.unload_callbacks[0]()
+            (hc3 / "lcm.db").unlink()
+        else:
+            assert cold_out[0].status is ActiveEngineUseStatus.BINDING_CHANGED
+            assert proto_c3._session_id == ""
+            assert not (hc3 / "lcm.db").exists()
+            ctx_c3.unload_callbacks[0]()
 
     # 4. Bypassed #1931 delegated subagent child surviving plugin unload still stores child rows via _store_delegate_child (Neon R10 #2, Astra R10 #4).
     hd = tmp_path / "r10_delegate"
@@ -3797,10 +3825,12 @@ def test_round13_failed_register_slot_assigned_before_raise_unloads_engine(unloa
         hermes_lcm.register(bad_ctx)
     assert mgr._context_engine is not None
     assert mgr._context_engine._unloaded_from_plugin is True
-    with pytest.raises(RuntimeError, match="unloaded"):
-        mgr._context_engine.clone_for_agent()
-    mgr._context_engine.on_session_start("r13-slot-s", platform="cli")
-    mgr._context_engine.ingest([{"role": "user", "content": "EPHEMERAL_ROW"}])
+    clone = mgr._context_engine.clone_for_agent()
+    assert clone._unloaded_from_plugin is True
+    assert clone._ephemeral_connections is True
+    clone.on_session_start("r13-slot-s", platform="cli")
+    clone.ingest([{"role": "user", "content": "EPHEMERAL_ROW"}])
+    assert not clone._has_open_physical_connections()
     assert not mgr._context_engine._has_open_physical_connections()
     with engine_registry._LIVE_UNLOAD_GROUPS_LOCK:
         assert set(engine_registry._LIVE_UNLOAD_GROUPS) == before

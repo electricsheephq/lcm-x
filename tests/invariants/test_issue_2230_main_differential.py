@@ -1288,7 +1288,6 @@ def test_r10_item5_host_recovery_and_unended_catchup_guards_and_drain(diff_trees
                 try:
                     unloading = ex.submit(env.unload, ctx)
                     assert owner.closing.wait(5)
-                    assert not owner.schedule_host_recovery(scheduler, ("db", "late"), queued_job)
                 finally:
                     release.set()
                 unloading.result(timeout=5)
@@ -1485,7 +1484,6 @@ def test_r11_item2_queued_host_recovery_survives_unload_budget_timeout(diff_tree
                 # Unload runs out of its 0.05s budget while slow_active_job is still blocked.
                 env.unload(ctx)
                 assert owner.closing.is_set()
-                assert not owner.schedule_host_recovery(scheduler, ("db", "late"), queued_recovery_job)
             finally:
                 release.set()
         else:
@@ -1775,3 +1773,416 @@ def test_diff_council_cross_session_dispatch_race(diff_trees, monkeypatch):
         return {"rows": rows}
 
     _run_differential(diff_trees, monkeypatch, "council-cross-session-race", scenario, exact=True)
+
+
+# --- Round 12 blocking sequences from maintainer review ----------------------
+
+
+def test_r12_item1_inflight_compressorless_post_llm_call_across_unload(diff_trees, monkeypatch):
+    """In-flight post_llm_call on an unbound compressor-less session keeps its rows when unload begins."""
+    def scenario(env: _Env):
+        proto, ctx = env.register()
+        er = importlib.import_module(env.pkg.__name__ + ".engine_registry")
+        orig_resolve = er.resolve_active_lcm_engine
+        entered, release = threading.Event(), threading.Event()
+
+        def pausing_resolve(*args, **kwargs):
+            if kwargs.get("session_id") == "r12-cold" and not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return orig_resolve(*args, **kwargs)
+
+        turn1 = [_msg("user", "only q", 1.0), _msg("assistant", "only a", 2.0)]
+        er.resolve_active_lcm_engine = pausing_resolve
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(
+                    ctx.hooks["post_llm_call"],
+                    session_id="r12-cold",
+                    conversation_id="r12-cold",
+                    platform="cli",
+                    conversation_history=deepcopy(turn1),
+                )
+                assert entered.wait(5)
+                env.unload(ctx)
+                release.set()
+                fut.result(timeout=5)
+        finally:
+            er.resolve_active_lcm_engine = orig_resolve
+
+        after_turn1 = env.rows()
+        assert len(after_turn1) == 2
+        if env.is_branch:
+            assert _open_engine_connections(env) == []
+
+        # Second turn after reload on a fresh registration must not duplicate turn 1.
+        _, ctx2 = env.register(manager=ctx._manager)
+        turn2 = deepcopy(turn1) + [_msg("user", "next q", 3.0), _msg("assistant", "next a", 4.0)]
+        ctx2.hooks["post_llm_call"](
+            session_id="r12-cold",
+            conversation_id="r12-cold",
+            platform="cli",
+            conversation_history=deepcopy(turn2),
+        )
+        after_turn2 = env.rows()
+        assert len(after_turn2) == 4
+        env.unload(ctx2)
+        _assert_handles_closed_and_no_recreate(
+            env,
+            lambda: ctx.hooks["post_llm_call"](
+                session_id="r12-cold",
+                conversation_id="r12-cold",
+                platform="cli",
+                conversation_history=deepcopy(turn2) + [_msg("user", "late", 5.0)],
+            ),
+        )
+        return {"turn1": after_turn1, "turn2": after_turn2}
+
+    _run_differential(diff_trees, monkeypatch, "r12-item1-inflight-cold-hook", scenario, exact=True)
+
+
+def test_r12_item2_surviving_clone_queues_host_recovery_and_unended_catchup_after_reload(diff_trees, monkeypatch):
+    """After plugin reload, a surviving clone still enqueues both host-row recovery and unended catch-up."""
+    def scenario(env: _Env):
+        env.monkeypatch.setenv("LCM_HOST_ROW_RECOVERY_ENABLED", "1")
+        env.monkeypatch.setenv("LCM_FRESH_TAIL_COUNT", "2")
+        env.monkeypatch.setenv("LCM_LEAF_CHUNK_TOKENS", "16")
+        tokens_mod = importlib.import_module(env.pkg.__name__ + ".tokens")
+        esc_mod = importlib.import_module(env.pkg.__name__ + ".escalation")
+        hrr_mod = importlib.import_module(env.pkg.__name__ + ".host_row_recovery")
+        uc_mod = importlib.import_module(env.pkg.__name__ + ".unended_catchup")
+        sched_mod = importlib.import_module(env.pkg.__name__ + ".maintenance_scheduler")
+        env.monkeypatch.setattr(tokens_mod, "_get_encoder", lambda: None)
+        env.monkeypatch.setattr(esc_mod, "_call_llm_for_summary", lambda *a, **k: "Compressed summary.")
+        now = 1_900_000_000.0
+        env.monkeypatch.setattr(uc_mod, "_now", lambda: now + 3600.0)
+
+        proto, ctx = env.register()
+        # 1. Seed a compressed session with a strict commit proof so host-row recovery has a real candidate.
+        seeder = proto.clone_for_agent()
+        seeder.on_session_start("hrr-src", platform="cli", conversation_id="hrr-conv", context_length=200_000)
+        hist = [
+            _msg(role, f"proof {label} {word} " * 40, float(idx + 1))
+            for idx, (label, (role, word)) in enumerate(
+                (lbl, pair) for lbl in ("one", "two") for pair in (("user", "question"), ("assistant", "answer"))
+            )
+        ]
+        out_msgs = seeder.compress(deepcopy(hist), current_tokens=seeder.threshold_tokens + 1, force=True)
+        assert len(out_msgs) < len(hist)
+        seeder.shutdown()
+
+        # Build the cached agent's surviving clone before plugin reload.
+        survivor = proto.clone_for_agent()
+        survivor.on_session_start("surv-init", platform="cli", conversation_id="hrr-conv")
+        survivor.ingest([_msg("user", "init q", 10.0), _msg("assistant", "init a", 11.0)])
+        assert sched_mod._HOST_ROW_RECOVERY_SCHEDULER.drain(
+            set(sched_mod._HOST_ROW_RECOVERY_SCHEDULER._queued_keys)
+            | set(sched_mod._HOST_ROW_RECOVERY_SCHEDULER._active_keys),
+            timeout=5.0,
+        )
+
+        # Plugin reload while survivor stays cached.
+        env.unload(ctx)
+        _, ctx2 = env.register(manager=ctx._manager)
+
+        # Populate host state.db with BOTH a stranded host-row recovery suffix AND an unended failed turn.
+        env.home.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(env.state_db)) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, "
+                "parent_session_id TEXT, started_at REAL, ended_at REAL, end_reason TEXT, model_config TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "session_id TEXT, role TEXT, content TEXT, display_kind TEXT, active INTEGER DEFAULT 1, "
+                "timestamp REAL, message_uid TEXT, tool_call_id TEXT, tool_calls TEXT)"
+            )
+            db.executemany(
+                "INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("hrr-src", "cli", "surv-after", 1.0, None, None, "{}"),
+                    ("other-tip", "cli", "surv-after", now + 3501.0, None, None, "{}"),
+                    ("unended-src", "cli", None, now + 100.0, None, None, "{}"),
+                    ("surv-after", "cli", None, now + 3500.0, None, None, "{}"),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO messages (session_id, role, content, display_kind, active, timestamp) "
+                "VALUES (?, ?, ?, ?, 1, ?)",
+                [
+                    ("unended-src", "user", "failed turn q", "turn", now + 200.0),
+                    ("unended-src", "assistant", "failed turn a", "failed_turn", now + 201.0),
+                ],
+            )
+        # Seed unended_catchup marker earlier than now + 200 so unended-src qualifies immediately.
+        marker_home = str(env.home.resolve())
+        marker_key = "unended_catchup_since:" + importlib.import_module("hashlib").sha256(marker_home.encode()).hexdigest()[:16]
+        with closing(sqlite3.connect(env.lcm_db)) as db, db:
+            db.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", (marker_key, str(now)))
+        with uc_mod._LOCK:
+            uc_mod._SEEN.clear()
+            uc_mod._MARKERS.clear()
+        with hrr_mod._LOCK:
+            hrr_mod._SEEN.clear()
+
+        stranded_hrr = [_msg("user", "stranded hrr q", 50.0), _msg("assistant", "stranded hrr a", 51.0)]
+        unended_msgs = [
+            {"role": "user", "content": "failed turn q", "timestamp": now + 200.0, "display_kind": "turn"},
+            {"role": "assistant", "content": "failed turn a", "timestamp": now + 201.0, "display_kind": "failed_turn"},
+        ]
+
+        class _HostHandle:
+            db_path = env.state_db
+
+            def get_messages_as_conversation(self, session_id, *, include_ancestors=True, include_inactive=False,
+                                             repair_alternation=True, include_row_ids=False, include_compacted=False):
+                if session_id == "hrr-src":
+                    return deepcopy(out_msgs + stranded_hrr)
+                if session_id == "unended-src":
+                    return deepcopy(unended_msgs)
+                return []
+
+            def get_compression_tip(self, session_id):
+                return "other-tip"
+
+        survivor.bind_session_state(_HostHandle(), "surv-after")
+        survivor.on_session_start("surv-after", platform="cli", conversation_id="hrr-conv")
+
+        # Wait for the background recovery & unended-catchup jobs to finish.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            sched = sched_mod._HOST_ROW_RECOVERY_SCHEDULER
+            with sched._condition:
+                busy = bool(sched._jobs or sched._active_keys or sched._deferred_jobs)
+            if not busy and any(r[3] == "stranded hrr a" for r in env.rows()) and any(r[3] == "failed turn a" for r in env.rows()):
+                break
+            time.sleep(0.02)
+
+        rows = env.rows()
+        contents = [r[3] for r in rows]
+        assert "stranded hrr q" in contents and "stranded hrr a" in contents
+        assert "failed turn q" in contents and "failed turn a" in contents
+
+        env.unload(ctx2)
+        if env.is_branch:
+            sched_mod._HOST_ROW_RECOVERY_SCHEDULER.stop_if_idle(timeout=2.0)
+        _assert_handles_closed_and_no_recreate(env, lambda: survivor.on_session_end("surv-after", []))
+        return {"rows": rows}
+
+    _run_differential(diff_trees, monkeypatch, "r12-item2-surviving-recovery", scenario, exact=True)
+
+
+def test_r12_item3_reads_during_drain_return_full_results_and_release_vector_handles(diff_trees, monkeypatch):
+    """During unload drain, lcm_recall and semantic/hybrid/full_text lcm_grep match main and release vector handles."""
+    import json as _json
+
+    def scenario(env: _Env):
+        env.monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "1")
+        env.monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "ollama")
+        env.monkeypatch.setenv("LCM_EMBEDDING_MODEL", "stub-embed")
+        env.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "2.0")
+        tools_mod = importlib.import_module(env.pkg.__name__ + ".tools")
+        cmd_mod = importlib.import_module(env.pkg.__name__ + ".command")
+        vs_mod = importlib.import_module(env.pkg.__name__ + ".vector_store")
+
+        class _StubProvider:
+            provider_id = "ollama"
+            model_id = "stub-embed"
+            dim = 4
+
+            def embed_query(self, _text):
+                return [1.0, 0.0, 0.0, 0.0]
+
+            def embed_documents(self, texts):
+                return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        env.monkeypatch.setattr(cmd_mod, "resolve_provider", lambda _cfg: _StubProvider())
+        env.monkeypatch.setattr(tools_mod, "_lcm_grep_resolve_provider", lambda _cfg, **_k: _StubProvider())
+
+        proto, ctx = env.register()
+        holder = proto.clone_for_agent()
+        reader = proto.clone_for_agent()
+        holder.on_session_start("drain-read", platform="cli")
+        msgs = [
+            _msg("user", f"quartz lighthouse signal {i}", float(i + 1))
+            for i in range(6)
+        ]
+        holder.ingest(msgs)
+        # Index all 6 messages in VectorStore so semantic & hybrid searches return 6 real vector hits.
+        vs = vs_mod.VectorStore(env.lcm_db, config=holder._config)
+        try:
+            vs.ensure_chunk_schema()
+            vs.register_profile("stub-embed", "ollama", 4, task="chunk")
+            chunk_identity = vs._identity_from_profile(vs._current_chunk_profile())
+            for row_id in range(1, 7):
+                vs.record_chunk_embedding(
+                    f"{row_id}:0",
+                    "stub-embed",
+                    [1.0, 0.0, 0.0, 0.0],
+                    store_id=row_id,
+                    chunk_index=0,
+                    char_start=0,
+                    char_end=26,
+                    token_estimate=5,
+                    identity=chunk_identity,
+                )
+        finally:
+            vs.close()
+        reader.on_session_start("drain-read", platform="cli")
+
+        def run_reads():
+            recall_out = _json.loads(reader.handle_tool_call("lcm_recall", {"query": "quartz lighthouse", "limit": 10}))
+            sem_out = _json.loads(reader.handle_tool_call("lcm_grep", {"query": "quartz lighthouse", "mode": "semantic", "limit": 10}))
+            hyb_out = _json.loads(reader.handle_tool_call("lcm_grep", {"query": "quartz lighthouse", "mode": "hybrid", "limit": 10}))
+            fts_out = _json.loads(reader.handle_tool_call("lcm_grep", {"query": "quartz lighthouse", "mode": "full_text", "limit": 10}))
+            return {
+                "recall_hits": len(recall_out.get("results") or recall_out.get("hits") or []),
+                "sem_error": sem_out.get("error"),
+                "sem_hits": len(sem_out.get("results") or sem_out.get("matches") or []),
+                "hyb_error": hyb_out.get("error"),
+                "hyb_hits": len(hyb_out.get("results") or hyb_out.get("matches") or []),
+                "fts_hits": len(fts_out.get("results") or fts_out.get("matches") or []),
+            }
+
+        if env.is_branch:
+            lease_held, release_lease = threading.Event(), threading.Event()
+
+            def hold_lease():
+                with holder._storage_lease():
+                    lease_held.set()
+                    assert release_lease.wait(5)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                t_lease = pool.submit(hold_lease)
+                assert lease_held.wait(5)
+                t_unload = pool.submit(env.unload, ctx)
+                try:
+                    assert proto._unload_group.closing.wait(5)
+                    assert not proto._unload_group.unloaded.is_set()
+                    res = run_reads()
+                finally:
+                    release_lease.set()
+                t_lease.result(timeout=5)
+                t_unload.result(timeout=5)
+        else:
+            res = run_reads()
+
+        assert res["sem_error"] is None and res["hyb_error"] is None
+        assert res["recall_hits"] > 0 and res["sem_hits"] > 0 and res["hyb_hits"] > 0 and res["fts_hits"] > 0
+        if env.is_branch:
+            rc_mod = importlib.import_module(env.pkg.__name__ + ".retrieval_core")
+            with rc_mod._pool_lock:
+                assert not rc_mod._owned_vector_store_pool
+            assert _open_engine_connections(env) == []
+            _assert_handles_closed_and_no_recreate(env, lambda: reader.handle_tool_call("lcm_grep", {"query": "quartz", "mode": "full_text"}))
+        else:
+            rc_mod = importlib.import_module(env.pkg.__name__ + ".retrieval_core")
+            with rc_mod._pool_lock:
+                for entry in list(rc_mod._vector_store_pool.values()):
+                    entry["store"].close()
+                rc_mod._vector_store_pool.clear()
+        return res
+
+    _run_differential(diff_trees, monkeypatch, "r12-item3-reads-during-drain", scenario, exact=True)
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_r12_item4_two_managers_same_profile_and_session_store_unstamped_rows_once(diff_trees, monkeypatch, rebuilt):
+    """Two managers on the same profile and session share bindings and never duplicate unstamped rows."""
+    def scenario(env: _Env):
+        proto_a, ctx_a = env.register(profile_scoped=True)
+        proto_b, ctx_b = env.register(profile_scoped=True)
+        assert ctx_a._manager is not ctx_b._manager
+
+        e_a = proto_a.clone_for_agent()
+        e_a.on_session_start("shared-two-mgr", platform="cli", conversation_id="shared-two-mgr")
+        six = [
+            _msg("user" if i % 2 == 0 else "assistant", f"unstamped turn {i}", float(i + 1))
+            for i in range(6)
+        ]
+        e_a.ingest(deepcopy(six))
+        assert len(env.rows()) == 6
+
+        if rebuilt:
+            # Rebuilt 8-message history with fresh dicts (no message_uid stamps).
+            eight = [
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"unstamped turn {i}"}
+                for i in range(8)
+            ]
+        else:
+            eight = deepcopy(six) + [
+                _msg("user", "unstamped turn 6", 7.0),
+                _msg("assistant", "unstamped turn 7", 8.0),
+            ]
+
+        ctx_b.hooks["post_llm_call"](
+            session_id="shared-two-mgr",
+            conversation_id="shared-two-mgr",
+            platform="cli",
+            conversation_history=eight,
+        )
+        after_b = env.rows()
+        e_a.on_session_end("shared-two-mgr", deepcopy(eight))
+        after_end = env.rows()
+        assert len(after_end) == 8
+
+        env.unload(ctx_a)
+        env.unload(ctx_b)
+        if env.is_branch:
+            assert _open_engine_connections(env) == []
+            _assert_handles_closed_and_no_recreate(env, lambda: e_a.on_session_end("shared-two-mgr", []))
+        return {"after_b": after_b, "after_end": after_end}
+
+    _run_differential(diff_trees, monkeypatch, f"r12-item4-two-managers-rebuilt-{rebuilt}", scenario, exact=True)
+
+
+def test_r12_item5_new_agent_built_during_drain_keeps_lcm_engine(diff_trees, monkeypatch):
+    """Cloning from the prototype during unload drain succeeds (never drops LCM-X) and closes handles."""
+    def scenario(env: _Env):
+        env.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "2.0")
+        proto, ctx = env.register()
+        holder = proto.clone_for_agent()
+        holder.on_session_start("drain-holder", platform="cli")
+        holder.ingest([_msg("user", "holder q", 1.0), _msg("assistant", "holder a", 2.0)])
+
+        new_msgs = [_msg("user", "new agent q", 3.0), _msg("assistant", "new agent a", 4.0)]
+        if env.is_branch:
+            lease_held, release_lease = threading.Event(), threading.Event()
+
+            def hold_lease():
+                with holder._storage_lease():
+                    lease_held.set()
+                    assert release_lease.wait(5)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                t_lease = pool.submit(hold_lease)
+                assert lease_held.wait(5)
+                t_unload = pool.submit(env.unload, ctx)
+                try:
+                    assert proto._unload_group.closing.wait(5)
+                    assert not proto._unload_group.unloaded.is_set()
+                    # Hermes still holds proto in _context_engine during drain and builds a new agent.
+                    late_clone = proto.clone_for_agent()
+                    late_clone.on_session_start("drain-new-agent", platform="cli")
+                    late_clone.ingest(deepcopy(new_msgs))
+                finally:
+                    release_lease.set()
+                t_lease.result(timeout=5)
+                t_unload.result(timeout=5)
+        else:
+            late_clone = proto.clone_for_agent()
+            late_clone.on_session_start("drain-new-agent", platform="cli")
+            late_clone.ingest(deepcopy(new_msgs))
+
+        late_clone.on_session_end("drain-new-agent", deepcopy(new_msgs))
+        rows = env.rows()
+        assert len(rows) == 4
+        assert [r[3] for r in env.session_rows("drain-new-agent")] == ["new agent q", "new agent a"]
+        if env.is_branch:
+            assert late_clone._unloaded_from_plugin is True
+            assert late_clone._ephemeral_connections is True
+            assert _open_engine_connections(env) == []
+            _assert_handles_closed_and_no_recreate(env, lambda: late_clone.ingest(deepcopy(new_msgs)))
+        return {"rows": rows}
+
+    _run_differential(diff_trees, monkeypatch, "r12-item5-clone-during-drain", scenario, exact=True)
