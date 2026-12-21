@@ -36,16 +36,28 @@ The `claude-p` route sends the prompts and tool answers of a case to its provide
 - **Every row left out is counted:** `record.json` holds, per moment, `left_out` by kind (messages, summaries,
   links, relations, saved results) and fixed reason (`asof.LEFT`), with absent file references counted separately as `absent_references`, so that what is kept and what is left out add
   up to the source. A summary that falls because a source fell is counted under its source's reason.
-- **Left empty:** lifecycle state, ledgers, rollups, vectors, notes and assertions, query views, trajectories,
+- **Left empty:** lifecycle state, ledgers, rollups, vectors (unless requested below), notes and assertions, query views, trajectories,
   every other metadata key. A table the builder does not know that holds rows stops the run.
+- **Optional vectors:** add `--carry-vectors` to stage 1's `asof` command to copy all embedding profiles and the
+  summary embedding metadata, vector and binary rows for kept node ids. Chunk metadata is copied for kept
+  message store ids, and chunk vector and binary rows for chunk ids in that kept metadata. The product creates
+  the seven tables. Nothing is embedded anew. This is a counterfactual: every kept row has the vector it has
+  in the source store today, whatever the date of embedding. The source's `embedding_catchup:*` receipts are
+  copied verbatim; other embedding-related tables stay empty or absent. Build and verify refuse a moment when
+  the product's catch-up gate would disable recall for an active FastEmbed profile with kept corpus rows
+  (`carried vectors unavailable`). The reader needs a matching embedding profile and query provider.
 - **Indexes** are filled by the product's own triggers, checked with the full-text `integrity-check` (rank 1),
-  and the store is closed in rollback-journal mode and opened once with `probe_capabilities`.
+  and the store is closed in rollback-journal mode and opened once with `probe_capabilities`. Carried vectors
+  are checked against the kept node and message ids.
 
 Each case left out gets one fixed reason (`asof.REASONS`). `record.json` is public: ids, counts and reasons only,
 checked against an allowlist; it also holds the SHA-256 of the case file and, per moment, the SHA-256 of the store, of the moment file and of the
 folder of saved results (names, bytes, file times), and a hash of the moment's own counts. `verify` refuses a
 folder that does not match them, an entry whose counts do not match their hash, and counts that differ from what
-the rebuilt store shows by itself; a copy of the output must keep the file times.
+the rebuilt store shows by itself; a copy of the output must keep the file times. Both the moment file and the
+public record contain `vector_counts` (one count per table, including zero) when vectors were carried.
+The field is absent with the default-off setting. The existing store, moment and record hashes bind these rows
+and counts, and `verify` checks the counts and rejects vector rows whose node or message is absent.
 Everything else in the output folder is private (mode 600/700). The output folder may not lie inside a live
 profile or inside this repository. To tell, the commands test whether a file named `config.yaml` exists in each
 folder above the store's copy, the saved results and the output folder (the account's home among them when the
