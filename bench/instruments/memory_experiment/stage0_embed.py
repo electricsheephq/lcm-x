@@ -11,7 +11,6 @@ import struct
 import time
 from collections import defaultdict
 from contextlib import closing, contextmanager
-from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from random import Random
@@ -20,119 +19,18 @@ from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file, source_store
 
 from . import asof, stage0
+from .embed_selection import (
+    Aside, KINDS, collect_selection, tool_allowlist,
+    exclusion as exclusion, ordinary_calls as ordinary_calls, selection as selection, tool_call_text as tool_call_text,
+)
 
 KEY = "VOYAGE_API_KEY"
 PROBE = "A small yellow bird rests on a wooden fence."
-KINDS = ("case_query", "turn_message", "tool_call")
 # The product accepts arbitrary model strings. Restrict disclosure to its
 # enumerated Voyage models (command.py's Voyage pricing table).
 MODELS = ("voyage-4-large", "voyage-4", "voyage-4-lite", "voyage-context-4",
           "voyage-context-3", "voyage-3-lite", "voyage-3.5-lite", "voyage-3",
           "voyage-3.5", "voyage-3-large", "voyage-code-3")
-# A provider prefix starts a word and has a key's length behind it ("disk-space" is not a key). A secret's name may
-# be the end of a longer name (DB_PASSWORD, access_token), and its value may follow in words or in bold.
-KEY_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
-    r"(?<![a-z0-9])(?:sk-|pa-|gh[opusr]_|github_pat_|glpat-|xox[a-z]-|xapp-|hf_|npm_|AKIA|ASIA|AIza|eyJ)[a-z0-9_-]{12,}",
-    r"(?<!\d)\d{6,}:[a-z0-9_-]{30,}",
-    r"-----BEGIN [^-\r\n]+-----",
-    r"\b(?:Bearer|Basic)\s+[a-z0-9_+/=.-]{12,}",
-    r"://[^\s/:@]*:[^\s/@]+@",
-    r"""(?<![a-z])(?:password|passwd|passphrase|passcode|pwd|secret|token|(?:api|access|private|secret)[ _-]?key)"""
-    r"""["'`*]{0,3}\s*[:=]\s*\S""",
-    r"""(?<![a-z])(?:password|passwd|passphrase|passcode|pwd|token|(?:api|access|private|secret)[ _-]?key)"""
-    r"""["'`*]{0,3}\s+(?:is|was)\s+\S""",
-))
-LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{40,}|(?<![A-Za-z0-9])[0-9A-Fa-f]{32,}")
-
-
-class Aside(Enum):
-    KEPT_OUT = "kept_out"
-    KEY_SHAPED = "key_shaped"
-    LONG_RUN = "long_run"
-    EMPTY = "empty"
-    NOT_EMBEDDED = "not_embedded"
-    NOT_INCOMING = "not_incoming"
-
-
-def exclusion(text):
-    if any(pattern.search(text) for pattern in KEY_PATTERNS):
-        return Aside.KEY_SHAPED
-    if LONG_RUN.search(text):
-        return Aside.LONG_RUN
-    return None if text else Aside.EMPTY
-
-
-def selection(conn, cases, sample, keep_out, tool_args):
-    """Return (kind, public id, stripped text or Aside), with no outbound row text."""
-    tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    items = {}
-
-    def row(i):
-        if asof.sqlite_int(i):
-            return conn.execute("SELECT role, content, tool_calls FROM messages WHERE store_id=?", (i,)).fetchone()
-        return None
-
-    def kept(i):
-        return any(first <= i <= last for first, last in keep_out)
-
-    def add(kind, i, value):
-        if isinstance(value, str):
-            value = value.strip()
-            value = exclusion(value) or value
-        items[kind, str(i)] = value
-
-    def incoming(i, stored):
-        if kept(i):
-            return Aside.KEPT_OUT
-        if not stored or stored[0] != "user":
-            return Aside.NOT_INCOMING
-        if not stage0.embedded_row(conn, tables, i):
-            return Aside.NOT_EMBEDDED
-        return stored[1] or ""
-
-    for i, case in enumerate(cases):
-        turn = case["turn"]
-        stored = row(turn)
-        if case["cohort"] in ("fact", "superseded", "no_answer"):
-            query = Aside.KEPT_OUT if kept(turn) else case.get("question")
-            add("case_query", i, incoming(turn, stored) if query is None else query)
-            continue
-        add("turn_message", turn, incoming(turn, stored))
-        if case["trigger"] != "tool_call":
-            continue
-        act = case["act"]
-        called = row(act)
-        if not called or called[0] != "assistant":
-            continue
-        try:
-            calls = json.loads(called[2] or "[]", object_pairs_hook=stage0.unique)
-        except (ValueError, RecursionError):
-            continue
-        for j, call in enumerate(calls if isinstance(calls, list) else []):
-            function = call.get("function", call) if isinstance(call, dict) and call.get("type", "function") == "function" else None
-            name = function.get("name") if isinstance(function, dict) else None
-            if not isinstance(name, str) or not name.strip():
-                continue
-            try:
-                # Require a well-formed argument object; never use its raw string.
-                args = function.get("arguments")
-                if isinstance(args, str):
-                    args = json.loads(args, object_pairs_hook=stage0.unique)
-            except (TypeError, ValueError, RecursionError):
-                continue
-            if not isinstance(args, dict):
-                continue
-            values = [(key, args[key] if isinstance(args[key], str) else json.dumps(args[key], ensure_ascii=False))
-                      for key in tool_args.get(name, []) if key in args]
-            tests = [exclusion(value.strip()) for _, value in values]
-            tests.append(exclusion(" ".join([name, *(f"{key}={value}" for key, value in values)]).strip()))
-            text = " ".join([name, *(f"{key}={value[:200]}" for key, value in values)])[:800]
-            tests.append(exclusion(text.strip()))
-            reason = next((r for r in (Aside.KEY_SHAPED, Aside.LONG_RUN) if r in tests), None)
-            add("tool_call", f"{i}:{j}", Aside.KEPT_OUT if kept(turn) or kept(act) else reason or text)
-    for turn in sample:
-        add("turn_message", turn, incoming(turn, row(turn)))
-    return [(kind, i, value) for (kind, i), value in items.items()]
 
 
 def model_pair(conn, *, probe=False):
@@ -179,9 +77,24 @@ def digest(text):
 
 
 def vector_from(blob, dim):
-    if len(blob) != dim * 4:
+    if not isinstance(blob, bytes) or len(blob) != dim * 4:
         raise RehearsalError("vector dimension mismatch")
-    return list(struct.unpack(f"<{dim}f", blob))
+    vector = list(struct.unpack(f"<{dim}f", blob))
+    if not all(math.isfinite(v) for v in vector) or not any(vector):
+        raise RehearsalError("vector value invalid")
+    return vector
+
+
+def vector_bytes(vector, minimum, expected):
+    size = len(vector)
+    if size < minimum or (expected and size != expected):
+        raise RehearsalError("vector dimension mismatch")
+    try:
+        blob = struct.pack(f"<{size}f", *vector)
+    except (OverflowError, TypeError, struct.error):
+        raise RehearsalError("vector value invalid") from None
+    vector_from(blob, size)
+    return blob
 
 
 def folder(path):
@@ -217,9 +130,11 @@ def cache_file(path, provider, dimensions):
         path.mkdir(mode=0o700)
         with private_file(file):
             pass
+    journal = path / "queries.sqlite3-journal"
     if (path.is_symlink() or not path.is_dir() or stat.S_IMODE(path.stat().st_mode) != 0o700
-            or set(path.iterdir()) != {file} or file.is_symlink() or not file.is_file()
-            or stat.S_IMODE(file.stat().st_mode) != 0o600 or file.stat().st_nlink != 1):
+            or not {file} <= set(path.iterdir()) <= {file, journal}
+            or any(entry.is_symlink() or not entry.is_file() or entry.stat().st_nlink != 1
+                   or stat.S_IMODE(entry.stat().st_mode) != 0o600 for entry in path.iterdir())):
         raise RehearsalError("cache is not a private query cache")
     with locked_cache(path), closing(sqlite3.connect(file)) as conn:
         config = json.dumps([provider, dimensions], sort_keys=True)
@@ -234,7 +149,24 @@ def cache_file(path, provider, dimensions):
         else:
             if conn.execute("SELECT config FROM metadata WHERE id=1").fetchone() != (config,):
                 raise RehearsalError("cache configuration mismatch")
+        with conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS response_dimensions (model TEXT PRIMARY KEY, dimension INTEGER NOT NULL)")
+            # Caches written before reduced dimensions were supported contain profile-sized vectors.
+            for model, dim in dimensions.items():
+                if conn.execute("SELECT 1 FROM vectors WHERE model=? LIMIT 1", (model,)).fetchone():
+                    conn.execute("INSERT OR IGNORE INTO response_dimensions VALUES (?, ?)", (model, dim))
         yield conn
+
+
+def response_dimension(conn, model, minimum):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='response_dimensions'").fetchone():
+        return minimum
+    row = conn.execute("SELECT dimension FROM response_dimensions WHERE model=?", (model,)).fetchone()
+    if row is None:
+        return 0
+    if type(row[0]) is not int or row[0] < minimum:
+        raise RehearsalError("cache response dimension invalid")
+    return row[0]
 
 
 class CachedQueries:
@@ -244,40 +176,72 @@ class CachedQueries:
     identity_revision_suffix = ""
     last_usage_tokens = 0
 
-    def __init__(self, path, model, dim):
+    def __init__(self, path, model, dim, provider):
         self.path, self.model_id, self.dim = Path(path), model, dim
-        self.misses = 0
+        try:
+            with closing(self.connect()) as conn:
+                row = conn.execute("SELECT config FROM metadata WHERE id=1").fetchone()
+                saved_provider, dimensions = json.loads(row[0])
+                if provider not in ("voyage", "stub") or provider != saved_provider or dimensions[model] != dim:
+                    raise ValueError("configuration mismatch")
+                self.response_dim = response_dimension(conn, model, dim)
+        except (sqlite3.Error, ValueError, TypeError, KeyError, RehearsalError):
+            raise RehearsalError("cache configuration mismatch") from None
+        self.hits = self.misses = 0
+
+    def connect(self):
+        return sqlite3.connect((self.path / "queries.sqlite3").absolute().as_uri() + "?mode=ro", uri=True)
 
     def embed_query_interactive(self, text, *, timeout):
         try:
-            with closing(sqlite3.connect((self.path / "queries.sqlite3").absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+            with closing(self.connect()) as conn:
                 row = conn.execute("SELECT vector FROM vectors WHERE model=? AND hash=?",
                                    (self.model_id, digest(text))).fetchone()
-            if row is not None:
-                return vector_from(row[0], self.dim)
+            if row is not None and self.response_dim:
+                vector = vector_from(row[0], self.response_dim)
+                self.hits += 1
+                return vector
         except (sqlite3.Error, RehearsalError):
             pass
         self.misses += 1
         raise RehearsalError("query not in the cache") from None
 
     def check(self):
-        if self.misses:
+        hits, misses = self.hits, self.misses
+        self.hits = self.misses = 0
+        if misses:
             raise RehearsalError("query not in the cache")
+        if not hits:
+            raise RehearsalError("query cache was not used")
 
 
-FAILURES = ("auth", "rate_limit", "bad_request", "server_error", "network", "timeout", "provider_error")
+FAILURES = ("auth", "rate_limit", "bad_request", "server_error", "network", "timeout", "provider_error", "invalid_vector")
+
+
 def STATUS(value):
     return type(value) is int and (value == 0 or 100 <= value <= 599)
 
 
-MODEL_STATS = {"name": MODELS, "dimension": int, "requests_sent": int, "tokens": int,
+MODEL_STATS = {"name": MODELS, "dimension": int, "response_dimension": int, "requests_sent": int, "tokens": int,
                "seconds": dict.fromkeys(("p50", "p95", "max"), read.number)}
 FAILURE = {"status": STATUS, "reason": FAILURES, "count": int}
+DECISIONS = ("send", *(reason.value for reason in Aside))
+CALL_STATS = {"tool_call": dict.fromkeys(("calls_seen", "calls_malformed"), int),
+              "ordinary_tool_call": dict.fromkeys(("calls_seen", "calls_malformed", "turns_without_calls"), int)}
 PUBLIC = {"provider": ("voyage", "stub"), "summary_profile": bool, "models": [MODEL_STATS],
+          "selection_sha256": read.keyed_hash,
           "kinds": {kind: {"found": int, "sent": int, "cached_already": int,
-                          "set_aside": {reason.value: int for reason in Aside}, "failed": [FAILURE]} for kind in KINDS}}
+                          "set_aside": {reason.value: int for reason in Aside}, "failed": [FAILURE],
+                          **CALL_STATS.get(kind, {})} for kind in KINDS}}
+LIST_PUBLIC = {"selection_sha256": read.keyed_hash, "scored_cases": int,
+               "cases_without_query": [int], "cases_without_query_count": int,
+               "items": [{"kind": KINDS, "public_id": lambda v: isinstance(v, str) and
+                          re.fullmatch(r"-?[0-9]+(?::[0-9]+(?:\.[0-9]+)?)?", v) is not None,
+                          "row_id": lambda v: v is None or type(v) is int, "decision": DECISIONS}],
+               "kinds": {kind: {**dict.fromkeys(DECISIONS, int), **CALL_STATS.get(kind, {})} for kind in KINDS}}
 PROBE_PUBLIC = {"models": [{"name": MODELS, "status": STATUS, "length": int, "seconds": read.number,
-                            "privacy": ("match", "mismatch"), "reason?": FAILURES}]}
+                            "requests_sent": int, "dimension": int, "privacy": ("match", "mismatch"),
+                            "reason?": FAILURES}]}
 
 
 def request(model, dim, text, provider, stats, guard, *, retries=3):
@@ -315,12 +279,10 @@ def request(model, dim, text, provider, stats, guard, *, retries=3):
             guard.check()
             stats["times"].append(seconds)
             stats["tokens"] += max(0, client.last_usage_tokens)
-            if len(vector) != dim or not all(math.isfinite(v) for v in vector):
-                raise RehearsalError("vector dimension or value mismatch")
             return vector, status, None, seconds
         guard.check()
         seconds = time.monotonic() - started
-        if attempt == retries or not (status == 429 or 500 <= status <= 599):
+        if reason == "auth" or attempt == retries or not (status == 429 or 500 <= status <= 599):
             return None, status, reason, seconds
         time.sleep(2 ** attempt)
 
@@ -329,35 +291,64 @@ def arguments(commands):
     parser = commands.add_parser("stage0-embed")
     for name in ("store", "out", "cases", "sample", "cache", "tool-args", "keep-out"):
         parser.add_argument(f"--{name}", type=Path, required=name in ("store", "out"))
-    parser.add_argument("--provider", choices=("voyage", "stub"), required=True)
-    parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--provider", choices=("voyage", "stub"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--probe", action="store_true")
+    mode.add_argument("--list", action="store_true")
+    parser.add_argument("--calls-per-turn", type=int, default=3)
+    parser.add_argument("--expect-selection")
 
 
 def inputs(conn, args):
     cases = stage0.cases_from(args.cases)
     keep_out = stage0.ranges(args.keep_out)
-    sample = []
+    sample, seed = [], 0
     if args.sample:
         record = read.load_public(args.sample, stage0.SAMPLE)
         sample = record["turns"]
         if sample != [turn for group in record["groups"] for turn in group] or record["sha256"] != stage0.digest_ids(record["groups"]):
             raise RehearsalError("ordinary sample mismatch")
         keep_out += record["options"]["keep_out"]
+        seed = record["options"]["seed"]
     tool_args = {}
     if args.tool_args:
         tool_args = json.loads(args.tool_args.read_bytes(), object_pairs_hook=stage0.unique)
-        if not isinstance(tool_args, dict) or any(not isinstance(names, list) or not all(type(n) is str for n in names)
-                                                  for names in tool_args.values()):
-            raise RehearsalError("tool arguments allowlist invalid")
-    return selection(conn, cases, sample, keep_out, tool_args)
+        tool_allowlist(tool_args)
+    items, call_stats = collect_selection(conn, cases, sample, keep_out, tool_args,
+                                          seed=seed, calls_per_turn=args.calls_per_turn)
+    return cases, items, call_stats
 
 
-def measure(conn, items, dimensions, provider, stats, guard):
-    counts = {kind: dict(found=0, sent=0, cached_already=0, set_aside={r.value: 0 for r in Aside}, failed=[])
-              for kind in KINDS}
+def selection_record(cases, items, call_stats):
+    decisions = {(kind, public_id): value.value if isinstance(value, Aside) else "send"
+                 for kind, public_id, _, value in items}
+    rows = [(kind, public_id, row_id, decisions[kind, public_id]) for kind, public_id, row_id, _ in items]
+    kinds = {kind: {**dict.fromkeys(DECISIONS, 0), **call_stats.get(kind, {})} for kind in KINDS}
+    for kind, _, _, decision in rows:
+        kinds[kind][decision] += 1
+    lost = []
+    for i, case in enumerate(cases):
+        if case["cohort"] in ("fact", "superseded", "no_answer"):
+            missing = decisions["case_query", str(i)] != "send"
+        else:
+            missing = decisions["turn_message", str(case["turn"])] != "send"
+            if case["trigger"] == "tool_call":
+                calls = [d for (kind, public_id), d in decisions.items()
+                         if kind == "tool_call" and public_id.startswith(f"{i}:")]
+                missing |= not calls or any(d != "send" for d in calls)
+        if missing:
+            lost.append(i)
+    return dict(selection_sha256=sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest(),
+                items=[dict(kind=k, public_id=i, row_id=r, decision=d) for k, i, r, d in rows], kinds=kinds,
+                scored_cases=len(cases), cases_without_query=lost, cases_without_query_count=len(lost))
+
+
+def measure(conn, items, call_stats, dimensions, provider, stats, guard):
+    counts = {kind: dict(found=0, sent=0, cached_already=0, set_aside={r.value: 0 for r in Aside}, failed=[],
+                         **call_stats.get(kind, {})) for kind in KINDS}
     queries = defaultdict(list)
     with conn:
-        for kind, public_id, value in items:
+        for kind, public_id, _, value in items:
             count = counts[kind]
             count["found"] += 1
             if isinstance(value, Aside):
@@ -368,18 +359,32 @@ def measure(conn, items, dimensions, provider, stats, guard):
                 entry = (digest(value), None)
             conn.execute("INSERT OR REPLACE INTO queries VALUES (?, ?, ?, ?)", (kind, public_id, *entry))
     for model, dim in dimensions.items():
+        stats[model]["response_dimension"] = response_dimension(conn, model, dim)
+    for model, dim in dimensions.items():
         for text, kinds in queries.items():
             hashed = digest(text)
             row = conn.execute("SELECT vector FROM vectors WHERE model=? AND hash=?", (model, hashed)).fetchone()
-            if row is not None:
-                vector_from(row[0], dim)
-                for kind in kinds:
-                    counts[kind]["cached_already"] += 1
-                continue
+            expected = stats[model]["response_dimension"]
+            if row is not None and expected:
+                try:
+                    vector_from(row[0], expected)
+                except RehearsalError:
+                    pass
+                else:
+                    for kind in kinds:
+                        counts[kind]["cached_already"] += 1
+                    continue
             vector, status, reason, _ = request(model, dim, text, provider, stats[model], guard)
             if vector is not None:
-                with conn:
-                    conn.execute("INSERT INTO vectors VALUES (?, ?, ?)", (model, hashed, struct.pack(f"<{dim}f", *vector)))
+                try:
+                    blob = vector_bytes(vector, dim, expected)
+                except RehearsalError:
+                    reason = "invalid_vector"
+                else:
+                    with conn:
+                        conn.execute("INSERT OR IGNORE INTO response_dimensions VALUES (?, ?)", (model, len(vector)))
+                        conn.execute("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?)", (model, hashed, blob))
+                    stats[model]["response_dimension"] = len(vector)
             for kind in kinds:
                 if reason is None:
                     counts[kind]["sent"] += 1
@@ -390,6 +395,8 @@ def measure(conn, items, dimensions, provider, stats, guard):
                         failures.append(dict(status=status, reason=reason, count=1))
                     else:
                         entry["count"] += 1
+            if reason in ("auth", "invalid_vector"):
+                return counts
     return counts
 
 
@@ -397,45 +404,79 @@ def model_stats(model, dim, stats):
     times = sorted(stats["times"])
     def percentile(p):
         return times[max(0, math.ceil(len(times) * p) - 1)] if times else 0.0
-    return dict(name=model, dimension=dim, requests_sent=stats["requests_sent"], tokens=stats["tokens"],
+    return dict(name=model, dimension=dim, response_dimension=stats["response_dimension"],
+                requests_sent=stats["requests_sent"], tokens=stats["tokens"],
                 seconds=dict(p50=percentile(.5), p95=percentile(.95), max=percentile(1)))
+
+
+def totals(record):
+    if "items" in record:
+        return 0, sum(item["decision"] != "send" for item in record["items"]), 0
+    if "kinds" not in record:
+        return sum("reason" not in model for model in record["models"]), 0, sum("reason" in model for model in record["models"])
+    kinds = record["kinds"].values()
+    return (sum(k["sent"] for k in kinds), sum(sum(k["set_aside"].values()) for k in kinds),
+            sum(f["count"] for k in kinds for f in k["failed"]))
 
 
 def run(args, guard):
     from hermes_lcm.config import lcm_env
 
     try:
-        if args.provider == "voyage" and lcm_env() is not os.environ:
+        if args.provider == "voyage" and not args.list and lcm_env() is not os.environ:
             raise RehearsalError("routed profile environment refused")
-        if args.provider == "stub":
+        if args.provider != "voyage":
             os.environ.pop(KEY, None)
-        if not args.probe and (args.cases is None or args.cache is None):
-            raise RehearsalError("cases and cache required")
+        if args.calls_per_turn < 0:
+            raise RehearsalError("calls per turn must be nonnegative")
+        if args.list:
+            if args.provider is not None or args.cache is not None or args.cases is None or args.expect_selection is not None:
+                raise RehearsalError("selection list requires cases and no provider or cache")
+        elif args.provider is None or (not args.probe and (args.cases is None or args.cache is None)):
+            raise RehearsalError("provider, cases and cache required")
+        elif args.provider == "voyage" and not args.probe and not read.keyed_hash(args.expect_selection):
+            raise RehearsalError("approved selection hash required")
         out = folder(args.out)
         separate(out, args.store.resolve().parent)
         if out.exists():
             raise RehearsalError("output folder already exists")
         with source_store(args.store) as (conn, _):
-            _, _, summary, dimensions, privacy = model_pair(conn, probe=args.probe)
-            stats = {model: dict(requests_sent=0, tokens=0, times=[]) for model in dimensions}
-            if args.probe:
-                models = []
-                for model, dim in dimensions.items():
-                    vector, status, reason, seconds = request(model, dim, PROBE, args.provider, stats[model], guard,
-                                                              retries=0)
-                    models.append(dict(name=model, status=status, length=len(vector or []), seconds=seconds,
-                                       privacy=privacy[model], **({"reason": reason} if reason else {})))
-                record, schema = {"models": models}, PROBE_PUBLIC
+            if args.list:
+                cases, items, call_stats = inputs(conn, args)
+                record, schema = selection_record(cases, items, call_stats), LIST_PUBLIC
             else:
-                cache = folder(args.cache)
-                separate(cache, args.store.resolve().parent)
-                separate(cache, out)
-                items = inputs(conn, args)
-                with cache_file(cache, args.provider, dimensions) as saved:
-                    counts = measure(saved, items, dimensions, args.provider, stats, guard)
-                record = dict(provider=args.provider, summary_profile=summary, kinds=counts,
-                              models=[model_stats(m, d, stats[m]) for m, d in dimensions.items()])
-                schema = PUBLIC
+                _, _, summary, dimensions, privacy = model_pair(conn, probe=args.probe)
+                stats = {model: dict(requests_sent=0, tokens=0, times=[]) for model in dimensions}
+                if args.probe:
+                    models = []
+                    for model, dim in dimensions.items():
+                        vector, status, reason, seconds = request(model, dim, PROBE, args.provider, stats[model], guard, retries=0)
+                        if vector is not None:
+                            try:
+                                vector_bytes(vector, dim, 0)
+                            except RehearsalError:
+                                reason = "invalid_vector"
+                        models.append(dict(name=model, status=status, length=len(vector or []), dimension=dim, seconds=seconds,
+                                           requests_sent=stats[model]["requests_sent"],
+                                           privacy=privacy[model], **({"reason": reason} if reason else {})))
+                        if reason in ("auth", "invalid_vector"):
+                            break
+                    record, schema = {"models": models}, PROBE_PUBLIC
+                else:
+                    cache = folder(args.cache)
+                    separate(cache, args.store.resolve().parent)
+                    separate(cache, out)
+                    cases, items, call_stats = inputs(conn, args)
+                    selected = selection_record(cases, items, call_stats)
+                    selection_sha = selected["selection_sha256"]
+                    if args.expect_selection is not None and args.expect_selection != selection_sha:
+                        raise RehearsalError("selection hash mismatch")
+                    with cache_file(cache, args.provider, dimensions) as saved:
+                        counts = measure(saved, items, call_stats, dimensions, args.provider, stats, guard)
+                    record = dict(provider=args.provider, summary_profile=summary, kinds=counts,
+                                  selection_sha256=selection_sha,
+                                  models=[model_stats(m, d, stats[m]) for m, d in dimensions.items()])
+                    schema = PUBLIC
         guard.check()
     finally:
         os.environ.pop(KEY, None)

@@ -756,24 +756,44 @@ The key is removed before the record is written and on exit. Routed profile envi
 
 The approved inputs are scored case questions, otherwise their already-embedded incoming message,
 already-embedded sampled and action-turn incoming messages, and tool names with capped argument summaries.
+For each ordinary turn, the sample seed and turn's store id select up to `--calls-per-turn` (default 3)
+well-formed calls before the next user row in the same session, in store order. Set the cap to 0 to omit them.
 `--tool-args` is a private JSON object from tool name to allowed argument names. Without an entry the
-tool name alone is used. Values are capped at 200 characters and each summary at 800. Outgoing message
-text, tool results, raw argument strings and unlisted arguments are excluded. `--keep-out` takes the
-same inclusive row ranges as stage 0; sample keep-out ranges also apply. Empty, unembedded, key-shaped
-and long uninterrupted base64/base64url/hex-like texts are separately counted. The patterns are a filter and
-no proof: they know common key prefixes, named assignments, credentials in a link and long runs. A bare short
-password in a sentence that does not name it passes. Run `--provider stub` first and read the counts. Query whitespace is stripped.
+tool name alone is used. Values must be strings, numbers, booleans or lists of those, capped at 200
+characters and each summary at 800. The optional reserved `"$wrappers"` object maps wrapper tool names
+to objects with `list_key`, `name_key`, and `arguments_key`. One level of inner calls replaces the
+wrapper itself. Outgoing message text, tool results, typed JSON user rows, raw argument strings and
+unlisted arguments are excluded. Keep-out ranges cover every row of a scored case and both the turn and
+assistant row of an ordinary call. Sample keep-out ranges also apply.
+
+The filter skips the whole text if it contains a credential-related word (even inside a longer name), a
+link with user information, a query or a fragment, signs of shell or code, or a long mixed or uniform
+character run. Plain paths, dates, times and clean URLs are allowed, with their path segments checked
+for long runs. It checks each allowed argument name and full value before cutting the summary, and
+strips query whitespace. It skips ordinary phrases such as "how many tokens" on purpose. A short
+password written with no label around it can still pass, which is why the owner reads the list first.
+
+Run with `--list --store S --cases C --out O` plus the same optional sample, keep-out, tool-args and
+calls-per-turn settings as the embedding run. Omit provider and cache. The blocking guard applies.
+The list's `stage0-embed.json` contains only kind, public id, source row id (null for written questions),
+send or set-aside decisions, counts, scored case numbers losing one or more queries, and the selection
+hash. Review the referenced rows and written questions privately. For Voyage, pass the reviewed
+`selection_sha256` as `--expect-selection SHA`; a mismatch refuses the run before any request.
 
 The configured summary and chunk models must agree with the store's active Voyage profiles and their
 privacy revisions must match recall's default. The private cache folder (0700) contains
 `queries.sqlite3` (0600), with model names, query hashes, float32 vectors and public-id mappings.
-It contains no query text. Keep it with the copied store. Reuse it with a fresh `--out` to skip pairs
-already cached. The public `stage0-embed.json` contains counts only apart from model names and fixed
-status/reason words. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
+It contains no query text. Keep it with the copied store. Reuse it with a fresh `--out` to skip valid
+pairs already cached. Returned vectors may be larger than profile dimensions: the cache retains the
+returned length and recall cuts it. The public `stage0-embed.json` contains counts, model names, fixed
+status/reason words and the selection hash. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
 outcomes, while per-model requests count actual transport attempts, including retries. The stub uses
 deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix.
 
 To check a wrapped key, use `stage0-embed --store S --out O --provider voyage --probe` with a fresh
 output folder. The probe embeds one fixed fictional sentence per distinct model and writes only the
-model, HTTP status, returned length, duration and privacy match status. It needs no cases or cache.
-For replay, use one `CachedQueries` per model and call `check()` after each product recall.
+model, HTTP status, profile dimension, returned length, transport attempts, duration and privacy match
+status. It needs no cases or cache. Failed requests produce a nonzero exit and a record; authentication
+failure stops the run immediately. Rerun with a fresh output folder to resume missing pairs.
+For replay, use one `CachedQueries(path, model, dim, provider)` per model and call `check()` after each
+product recall. The check requires a cache hit and no misses since its preceding call.

@@ -455,13 +455,13 @@ def _run(args):
     guard, undo = None, None
     try:
         isolated_home()
-        if args.command == "stage0-embed" and args.provider == "voyage":
+        if args.command == "stage0-embed" and args.provider == "voyage" and not args.list:
             from .embed_guard import VoyageGuard
 
             guard = VoyageGuard().install()
         else:
             guard = SocketGuard().install()
-        if args.command == "stage0-embed" and args.provider == "stub":
+        if args.command == "stage0-embed" and (args.provider != "voyage" or args.list):
             os.environ.pop("VOYAGE_API_KEY", None)
         os.umask(0o077)
         undo = temp_in_memory()  # before the product is loaded and before any store is opened
@@ -501,8 +501,9 @@ def _run(args):
             elif args.command == "stage0-embed":
                 from . import stage0_embed
 
-                stage0_embed.run(args, guard)
-                report, failed = "query embedding record written\n", False
+                record = stage0_embed.run(args, guard)
+                sent, aside, failures = stage0_embed.totals(record)
+                report, failed = f"{sent} sent, {aside} set aside, {failures} failed\n", failures > 0
             elif args.command in ("stage0", "stage0-sample"):
                 from . import stage0
 
