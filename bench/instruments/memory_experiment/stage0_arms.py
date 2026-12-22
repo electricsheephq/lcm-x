@@ -42,7 +42,7 @@ CANDIDATE = {"row": int, "rank": int, "copies?": int, "role": ("user", "assistan
              "tokens": int, "text_arm?": bool, "rule_like?": bool}
 # The product returns its nearest chunks up to a limit; rows still in the prompt take places among them.
 POOL = {**dict.fromkeys(("limit", "chunks", "rows", "eligible_rows", "copies_in_prompt"), int), "lowest?": read.number}
-CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "pool?": POOL, "eligible_with_vector": int,
+CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "in_prompt?": [TARGETS], "pool?": POOL, "eligible_with_vector": int,
            "eligible_without_vector": int}
 CALLS = {"calls_seen": int, "calls_malformed": int, "calls_nested": int, "turns_without_calls": int,
          "structured_arguments": int}
@@ -471,7 +471,7 @@ class Arms:
                               copies_in_prompt=0)
         if chunks:  # a full pool says nothing about rows below this
             result["pool"]["lowest"] = round(min(similarity for _, similarity in chunks), 4)
-        candidates, seen, texts, ranked, rules = [], set(), {}, [], 0
+        candidates, seen, texts, ranked, rules, still = [], set(), {}, [], 0, set()
         for hit, similarity in sorted(chunks, key=lambda pair: -pair[1]):
             row = hit["store_id"]
             if row not in eligible or row in seen:
@@ -481,6 +481,7 @@ class Arms:
             text = stored["role"], stored["content"] or ""
             if text in shown:  # the same words are still in the prompt
                 result["pool"]["copies_in_prompt"] += 1
+                still.update(key for key, ids in targets.items() if row in ids)
                 continue
             if text in texts:  # one message stored again is one item
                 texts[text]["duplicate_store_ids"].append(row)
@@ -511,6 +512,8 @@ class Arms:
             if copies := ranked[candidate["rank"] - 1]["duplicate_store_ids"]:
                 candidate["copies"] = len(copies)
         result.update(candidates=candidates, ranks=ranks(moment, ranked, targets))
+        if still:  # such a target is not missed: the prompt holds its words
+            result["in_prompt"] = sorted(still)
         return result
 
     def reminders(self, moment, turn, case, eligible, covered, targets, shown):

@@ -287,7 +287,8 @@ a missing rank there is not a miss.
 - **`block`**: the block that the product builds today, as delivered: injected or why not, items, tokens, target ranks.
   The product leaves out hits from the current conversation. A `reason` beside it says that its vectors were incomplete.
 - **`changed`**: a proposed block. Raw message rows only, each once, ordered by the cosine of the row's best chunk; the
-  first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`).
+  first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`;
+  `in_prompt` names the targets left out this way: they are not missed).
   A message stored more than once is one item (`copies`). `ranks` covers the whole pool. `text_arm` says whether the text
   search returned the row too, and is absent when that search did not run. No floor and no cap is applied here.
 - **`pool`**: how many chunks the product returned, of how many at most, how many of their rows are eligible, and the

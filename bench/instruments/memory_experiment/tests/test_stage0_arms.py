@@ -253,9 +253,14 @@ def test_copies_and_a_rule_far_down_the_list(story, fake, monkeypatch, tmp_path)
     plain, reminder = action["changed"], action["reminders"][0]["result"]
     assert [c["rank"] for c in plain["candidates"]] == list(range(1, 11))
     assert plain["candidates"][0]["copies"] == 1 and all("copies" not in c for c in plain["candidates"][1:])
-    assert plain["ranks"] == {"rule": 14} == reminder["ranks"]
+    assert plain["ranks"] == {"rule": 14} == reminder["ranks"] and "in_prompt" not in plain
     assert plain["pool"]["copies_in_prompt"] == 1 and plain["pool"]["chunks"] == 3  # as found, before the product drops any
     assert [(c["rank"], c["rule_like"]) for c in reminder["candidates"]] == [(n, False) for n in range(1, 11)] + [(14, True)]
+    texts[story.old] = words[story.tail]  # now the rule's own words are still in the prompt
+    other = tmp_path / "shown"
+    other.mkdir()
+    plain = measure(story, other)["arms"]["rows"][3]["changed"]
+    assert plain["ranks"] == {"rule": None} and plain["in_prompt"] == ["rule"] and plain["pool"]["copies_in_prompt"] == 2
 
 
 def test_a_copy_counts_as_its_row():
