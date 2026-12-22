@@ -5291,7 +5291,10 @@ class CompactionMixin:
         """What the leaf consumes, and whether its rows were taken from the match of the whole list instead."""
         arguments = (leaf.selected_raw_chunk, compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims, dependents)
         consumption = self._leaf_consumption(*arguments)
+        placed, consumed = self._compress_run.store_ids_by_message_id or {}, set(consumption[4])
+        # Unplaced (None), or placed on another row than the chunk alone found; otherwise there is nothing to take over.
         rematched = (leaf.prepared is None and bool(leaf.summary_input_chunk)
+                     and any(placed.get(id(message)) not in consumed for message in consumption[2])
                      and self._leaf_leaves_a_gap(leaf, consumption[4]))
         if rematched:
             # #1555: the chunk alone is matched a second time, and a copy that a summary already covers can take the row of
