@@ -760,6 +760,55 @@ folders, verify that its process groups have stopped (see the section above).
 5. **The copies and private inputs:** the store's copy `$STORE` (with any `-wal`, `-shm` or `-journal` beside it),
    the copied saved results `$PAYLOADS`, the case file `$CASES`, the scripted reader's rules `$RULES`, a file of
    marker words, and the person's filled sheet wherever it was filled in or copied.
+6. **The query cache** of `stage0-embed`, the whole folder (vectors made from the written questions, and any
+   `-journal` beside them), once no replay or retry needs it.
 
 What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
 `record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
+
+## Stage 0 query vectors
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-embed \
+  --store "$STORE" --cases "$CASES" \
+  --cache "$SCRATCH/query-cache" --out "$SCRATCH/embed-record" --provider stub
+```
+
+For Voyage, supply `VOYAGE_API_KEY` in the process environment through the operator's secret wrapper and
+select `--provider voyage`. This is the only stage-0 command that can send anything off-machine. Its socket audit
+guard allows DNS resolution for `api.voyageai.com:443` and TCP connections to addresses returned by that
+resolution on port 443. The product builds the HTTPS request with its usual certificate verification.
+The key is removed before the record is written and on exit. Routed profile environments are refused.
+
+The only selected queries are the owner's written questions for fact, superseded and no-answer cases,
+with surrounding whitespace stripped. No text of the store is sent. A missing question, an empty
+question, or any row of the case in a `--keep-out` range sets the case aside. As a guard against
+accidental pastes, a credential-related word or an unbroken run of at least 24 characters also sets it aside.
+Action cases are ignored.
+
+Run with `--list --store S --cases C --out O` and the same optional `--keep-out` as the embedding run.
+Omit provider and cache. The blocking guard applies. The list records case numbers, send or set-aside
+decisions, counts and a selection hash. Review the written questions privately. For Voyage, pass the
+reviewed `selection_sha256` as `--expect-selection SHA`; a mismatch refuses the run before any request.
+The hash binds each case number, decision and text to be sent.
+
+The configured summary and chunk models must agree with the store's active Voyage profiles and their
+privacy revisions must match recall's default. The private cache folder (0700) contains
+`queries.sqlite3` (0600), with model names, query hashes, float32 vectors and public-id mappings.
+It contains no query text. Keep it with the copied store. Reuse it with a fresh `--out` to skip valid
+pairs already cached. Returned vectors may be larger than profile dimensions: the cache retains the
+returned length and recall cuts it. The retained prefix must contain a nonzero value.
+The public `stage0-embed.json` contains counts, model names, fixed
+status/reason words and the selection hash. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
+outcomes, while per-model requests and seconds cover every transport attempt, failed ones and retries too.
+Only a 429 is retried: after a 5xx the provider may already have done, and billed, the work. The stub uses
+deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix, and a
+response that names another model than the one asked for stops the run.
+
+To check a wrapped key, use `stage0-embed --store S --out O --provider voyage --probe` with a fresh
+output folder. The probe embeds one fixed fictional sentence per distinct model and writes only the
+model, HTTP status, profile dimension, returned length, transport attempts, duration and privacy match
+status. It needs no cases or cache. Failed requests produce a nonzero exit and a record; authentication
+failure stops the run immediately. Rerun with a fresh output folder to resume missing pairs.
+For replay, use one `CachedQueries(path, model, dim, provider)` per model and call `check()` after each
+product recall. The check requires a cache hit and no misses since its preceding call.

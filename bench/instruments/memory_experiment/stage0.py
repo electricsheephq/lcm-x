@@ -67,7 +67,7 @@ def form(value, schema, line):
         raise RehearsalError(f"cases line {line} keys unexpected")
 
 
-def cases_from(path):
+def cases_from(path, *, optional_questions=False):
     common = {"id": str, "cohort": COHORTS, "turn": int, "opening": ("person", "automated"), "derived?": DERIVED}
     cases = []
     with path.open("rb") as stream:
@@ -78,6 +78,8 @@ def cases_from(path):
                 raise RehearsalError(f"cases line {line} JSON invalid") from None
             cohort = case.get("cohort") if isinstance(case, dict) else None
             schema = {**common, **(FORMS[cohort] if isinstance(cohort, str) and cohort in FORMS else {})}
+            if optional_questions and cohort == "no_answer":
+                schema["question?"] = schema.pop("question")
             form(case, schema, line)
             for key in ("answer", "stale_answer", "answer_alt"):
                 if key in case and any(not a.strip() for a in (case[key] if key == "answer_alt" else [case[key]])):
@@ -261,6 +263,7 @@ def source_turn(index, turn):
     count = sum(end is None or index.time(store_id, at) <= end for store_id, at in conn.execute(
         f"SELECT store_id, ingested_at FROM messages WHERE session_id IN ({','.join('?' * len(chain))}) "
         "AND role = 'user' AND store_id > ?", (*chain, turn)))
+    # Does the row have a usable vector under the active chunk profile?
     embedded = {"lcm_embedding_profile", "lcm_chunk_meta", "lcm_chunk_vectors"} <= index.tables and conn.execute(
         "WITH profile AS (SELECT identity_hash, dim, dtype FROM lcm_embedding_profile "
         "WHERE active = 1 AND archived_at IS NULL AND task IN ('chunk', 'chunk+prefix') "
