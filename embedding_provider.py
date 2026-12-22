@@ -43,18 +43,19 @@ def _ort_reports_allowed() -> bool:
     return os.environ.get(_ORT_SWITCH, "").strip().lower() in {"0", "false", "no", "off", "n"}
 
 
-def _switch_off_ort_reports() -> None:
+def _switch_off_ort_reports(*, warn: bool = False) -> None:
     if _ort_reports_allowed():
         return
     was_off = os.environ.get(_ORT_SWITCH, "").strip().lower() in {"1", "true", "yes", "on", "y"}
     os.environ[_ORT_SWITCH] = "1"
-    if "onnxruntime" in sys.modules and not was_off:
+    if warn and "onnxruntime" in sys.modules and not was_off:
         logger.warning(
             "ONNX Runtime was loaded before LCM-X. Version 1.29.0 and newer may already have sent a usage "
-            "report to Microsoft. Set %s=1 in the environment that starts Hermes to prevent it.", _ORT_SWITCH)
+            "report to Microsoft. On macOS and Linux, set %s=1 in the environment that starts Hermes to prevent it.",
+            _ORT_SWITCH)
 
 
-_switch_off_ort_reports()
+_switch_off_ort_reports(warn=True)
 
 _VOYAGE_URL = "https://api.voyageai.com/v1/embeddings"
 # Contextualized-chunk models (voyage-context-*) live ONLY on this endpoint;
@@ -1715,6 +1716,8 @@ class OllamaProvider(_ResilientProvider):
 
 def _load_fastembed():
     """Import the optional dependency in one patchable location."""
+    # Again: Hermes reloads its .env while running, and a blank line there undoes the value set at import.
+    _switch_off_ort_reports()
     from fastembed import TextEmbedding
 
     if not _ort_reports_allowed():

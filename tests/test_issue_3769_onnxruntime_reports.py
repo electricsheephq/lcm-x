@@ -30,7 +30,8 @@ def runtime(monkeypatch):
 @pytest.mark.parametrize("before, loaded, value, warned", [
     (None, False, "1", False), (None, True, "1", True),
     ("", False, "1", False), ("disabled", False, "1", False), ("", True, "1", True),
-    ("1", True, "1", False), ("Yes", True, "1", False),
+    ("1", True, "1", False), (" Yes ", True, "1", False), ("true", True, "1", False), ("on", True, "1", False),
+    ("y", True, "1", False), ("false", False, "false", False), ("no", False, "no", False), ("n", False, "n", False),
     ("0", False, "0", False), ("0", True, "0", False), (" Off ", True, " Off ", False),
 ])
 def test_switch_at_import(before, loaded, value, warned):
@@ -45,9 +46,19 @@ def test_switch_at_import(before, loaded, value, warned):
     assert ("loaded before LCM-X" in done.stderr) is warned
 
 
-def test_the_switch_runs_before_anything_else_in_the_module():
-    assert SOURCE.count("\n_switch_off_ort_reports()\n") == 1
-    assert os.environ.get(SWITCH)
+@pytest.mark.parametrize("value, seen", [("", "1"), ("disabled", "1"), ("0", "0")])
+def test_a_value_reloaded_after_import_is_corrected_before_the_library_loads(monkeypatch, runtime, value, seen):
+    observed = []
+
+    class FastEmbed(ModuleType):
+        def __getattr__(self, name):
+            observed.append(os.environ[SWITCH])
+            return object
+
+    monkeypatch.setitem(sys.modules, "fastembed", FastEmbed("fastembed"))
+    monkeypatch.setenv(SWITCH, value)
+    providers._load_fastembed()
+    assert set(observed) == {seen}
 
 
 @pytest.mark.parametrize("value, expected", [("1", ["off"]), ("", ["off"]), ("0", []), ("FALSE", [])])
