@@ -1282,20 +1282,21 @@ class CutReplies:
         self.routes: set[str] = set()
         self.larger_limit = 0  # level 1's limit, at most what the caller can use; set when level 2 starts
 
-    def level_2_limit(self, route_key: str, usual: int, left: float, later: list[str],
-                      budget: "ForegroundBudget | None", one_clock: bool) -> int:
-        """For a cut route: the larger limit or ``usual``. ``left``: seconds until the call must have ended.
-        ``one_clock``: the later routes and level 3 share that time (a budget or a deadline)."""
+    def level_2_limit(self, route_key: str, usual: int, own: float, shared: float | None, later: list[str],
+                      budget: "ForegroundBudget | None") -> int:
+        """For a cut route: the larger limit or ``usual``. ``own``: the seconds this call may take. ``shared``: those
+        left for it, the later routes and level 3 together (a budget or a deadline; None: each call has its own)."""
         wall = self.walls[route_key]
-        if one_clock:
-            left -= _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS  # level 3 needs as much (#666)
+        if shared is not None:
+            shared -= _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS  # level 3 needs as much (#666)
             for key in later:
                 expected = self.walls.get(key, 0.0)  # whole, also for a cut route: its start does not get shorter
                 if key not in self.routes:
                     expected = max(expected, wall, self.UNKNOWN_SECONDS)
-                left -= max(expected / self.MARGIN, _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
-                            budget.estimate(key) if budget is not None else 0.0)
-        return max(usual, self.larger_limit) if left * self.MARGIN >= wall else usual
+                shared -= max(expected / self.MARGIN, _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
+                              budget.estimate(key) if budget is not None else 0.0)
+            own = min(own, shared)
+        return max(usual, self.larger_limit) if own * self.MARGIN >= wall else usual
 
 
 def _invoke_summary_llm_chain(
@@ -1429,17 +1430,17 @@ def _invoke_summary_llm_routes(
         if (cut_replies is not None and cut_replies.larger_limit and route_key in cut_replies.routes
                 and not catchup_refusal):
             level_2_limits = (max_tokens, max(max_tokens, cut_replies.larger_limit))
-            left = float("inf") if call_timeout is None else call_timeout
+            shared = None
             if budget is not None:
-                left = min(left, budget.time_left())
+                shared = budget.time_left()
             elif deadline is not None:
-                left = min(left, deadline - time.monotonic())
+                shared = deadline - time.monotonic()
             # A route whose circuit stays open for all that time takes none of it.
             later = [key for key in (route_key_prefix + model for model in chain[position + 1:])
                      if circuit_breaker is None
-                     or circuit_breaker.allows(key, now=time.monotonic() + left, prune=False)]
+                     or circuit_breaker.allows(key, now=time.monotonic() + (shared or 0.0), prune=False)]
             output_limit = cut_replies.level_2_limit(
-                route_key, max_tokens, left, later, budget, budget is not None or deadline is not None)
+                route_key, max_tokens, float("inf") if call_timeout is None else call_timeout, shared, later, budget)
             if output_limit > max_tokens:
                 logger.info("LCM summary output limit raised after a cut reply (model=%s, limit=%d, usual=%d)",
                             candidate_model or _DEFAULT_ROUTE_KEY, output_limit, max_tokens)

@@ -293,6 +293,16 @@ def test_the_call_timeout_counts_too(provider, clock, speed, limit):
     assert _limits(calls) == [("", 4000), ("", limit)]
 
 
+@pytest.mark.parametrize("speed, limit", [(90, 2000), (110, 4000)])
+@pytest.mark.parametrize("kind", ["budget", "deadline"])
+def test_level_3_waits_on_the_shared_time_not_on_the_call_timeout(provider, clock, kind, speed, limit):
+    """60 s for one call and 115 s for all: level 3 takes its 15 s from the 115, not from the 60."""
+    calls = _timed(provider, clock, [CUT, CUT], {"": speed})
+    time = {"budget": _budget(configured_timeout=60)} if kind == "budget" else {"deadline": clock.now + 115}
+    assert _summarize(LONG, token_budget=2000, timeout=60, **time)[1] == 3
+    assert _limits(calls) == [("", 4000), ("", limit)]
+
+
 @pytest.mark.parametrize("speed, limit", [(200, 2000), (400, 4000)])
 def test_the_soft_target_counts_once_something_is_stored(provider, clock, speed, limit):
     budget = _budget(soft=60)
