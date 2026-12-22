@@ -178,7 +178,7 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7
+The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8
 and the pinned upstream main. All have the shared plugin manager, so the
 questions and the printed command above apply to each. An older Hermes with
 the legacy dependency installer (for LCM-X v0.32.x, the last release line that

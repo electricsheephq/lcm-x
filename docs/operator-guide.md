@@ -388,11 +388,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-For v0.34.0, output with all three opt-in flags enabled is:
+For v0.34.1, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.34.0 (16 tools)
+  ✓ hermes-lcm-x v0.34.1 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -400,26 +400,26 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. v0.34.0 is a minor release cut from `main` at `52a6d9ea`
-on `release/v0.34.0`. The `v0.34.0-rc1` tag carries it first. It requires Hermes
-1.0.3 or newer, as v0.33.2 does. Real-host CI also checks Hermes 1.0.7 (#3716).
+and tag. v0.34.1 is a patch release on v0.34.0, cut from
+`release/v0.34.0`. The `v0.34.1-rc1` tag carries it first. It requires Hermes
+1.0.3 or newer, as v0.34.0 does. Real-host CI also checks Hermes 1.0.8 (#3775).
 The gauntlet runs at the last rc tag. The GA tree must be that rc tree plus the
 GA release-notes file.
 
 ### Going back to an earlier release
 
-At the v0.34.0 cut, the latest stable release was v0.33.2, tagged at
-`b431b8db99a90be0eba150bbd99b41e4d1b83bbf`. v0.34.0 changes no tables or columns.
+At the v0.34.1 cut, the latest stable release was v0.34.0, tagged at
+`eb5b96f4c33f203fd2e2663add8f706bfe5985fa`. v0.34.1 changes no tables or columns.
 
 Take a SQLite-safe backup first, and keep the current database: restoring the
 backup instead drops the rows stored since. Stop every Hermes process, then
-reinstall v0.33.2 with
-`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf`
+reinstall v0.34.0 with
+`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref eb5b96f4c33f203fd2e2663add8f706bfe5985fa`
 and keep the database. If `scripts/install.sh` linked the plugin to a checkout,
-run `git checkout v0.33.2` in that checkout in place of reinstalling. Then start
+run `git checkout v0.34.0` in that checkout in place of reinstalling. Then start
 the processes again.
 
-With cover notes enabled, an older version reads a cover note as an ordinary
+With cover notes enabled, a version older than v0.34.0 reads a cover note as an ordinary
 summary and folds it in at its next merge without storing anything twice
 (#3717 tested v0.31.5 and v0.33.1-rc1). On SQLite builds limited to 999
 variables, v0.33.2's `lcm_expand` fails for a cover note with more sources than
