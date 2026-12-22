@@ -1,6 +1,5 @@
 """LCM-X switches off ONNX Runtime's usage reports before the library can load (#3769)."""
 
-import logging
 import os
 import subprocess
 import sys
@@ -13,7 +12,8 @@ from hermes_lcm import embedding_provider as providers
 
 SWITCH = "ORT_DISABLE_TELEMETRY"
 # The module's own lines, run in a fresh process: the runtime reads the switch once, at its first load.
-PROLOGUE = Path(providers.__file__).read_text(encoding="utf-8").split("_VOYAGE_URL =")[0].split("# ONNX Runtime (>=")[1]
+SOURCE = Path(providers.__file__).read_text(encoding="utf-8")
+PROLOGUE = SOURCE[SOURCE.index("_ORT_SWITCH = "):SOURCE.index("_VOYAGE_URL = ")]
 
 
 @pytest.fixture
@@ -27,20 +27,30 @@ def runtime(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("before, loaded, expected", [
-    (None, False, "1 False"), (None, True, "1 True"), ("0", False, "0 False"), ("0", True, "0 False"),
+@pytest.mark.parametrize("before, loaded, value, warned", [
+    (None, False, "1", False), (None, True, "1", True),
+    ("", False, "1", False), ("disabled", False, "1", False), ("", True, "1", True),
+    ("1", True, "1", False), ("Yes", True, "1", False),
+    ("0", False, "0", False), ("0", True, "0", False), (" Off ", True, " Off ", False),
 ])
-def test_switch_is_set_at_import_and_a_user_value_is_kept(before, loaded, expected):
+def test_switch_at_import(before, loaded, value, warned):
     env = {k: v for k, v in os.environ.items() if k != SWITCH}
     if before is not None:
         env[SWITCH] = before
-    code = "import os, sys\n" + ("sys.modules['onnxruntime'] = sys\n" if loaded else "") + "#" + PROLOGUE
-    code += "\nprint(os.environ['ORT_DISABLE_TELEMETRY'], _ORT_LOADED_FIRST)"
+    code = "import logging, os, sys\nlogger = logging.getLogger('t')\n"
+    code += "sys.modules['onnxruntime'] = sys\n" if loaded else ""
+    code += PROLOGUE + "\nprint(repr(os.environ['ORT_DISABLE_TELEMETRY']))"
     done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
-    assert done.stdout.strip() == expected, done.stderr
+    assert done.stdout.strip() == repr(value), done.stderr
+    assert ("loaded before LCM-X" in done.stderr) is warned
 
 
-@pytest.mark.parametrize("value, expected", [("1", ["off"]), ("0", []), ("false", [])])
+def test_the_switch_runs_before_anything_else_in_the_module():
+    assert SOURCE.count("\n_switch_off_ort_reports()\n") == 1
+    assert os.environ.get(SWITCH)
+
+
+@pytest.mark.parametrize("value, expected", [("1", ["off"]), ("", ["off"]), ("0", []), ("FALSE", [])])
 def test_the_library_call_follows_the_switch(monkeypatch, runtime, value, expected):
     monkeypatch.setenv(SWITCH, value)
     assert providers._load_fastembed() is object
@@ -51,12 +61,3 @@ def test_a_runtime_without_the_call_still_loads(monkeypatch, runtime):
     monkeypatch.setenv(SWITCH, "1")
     monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace())
     assert providers._load_fastembed() is object
-
-
-@pytest.mark.parametrize("first", [True, False])
-def test_a_runtime_loaded_before_lcm_is_reported(monkeypatch, runtime, caplog, first):
-    monkeypatch.setenv(SWITCH, "1")
-    monkeypatch.setattr(providers, "_ORT_LOADED_FIRST", first)
-    with caplog.at_level(logging.WARNING, logger=providers.logger.name):
-        providers._load_fastembed()
-    assert ("loaded before LCM-X" in caplog.text) is first
