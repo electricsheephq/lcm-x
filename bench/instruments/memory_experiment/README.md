@@ -744,7 +744,7 @@ What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, cou
 
 ```bash
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-embed \
-  --store "$STORE" --cases "$CASES" --sample "$SCRATCH/sample.json" \
+  --store "$STORE" --cases "$CASES" \
   --cache "$SCRATCH/query-cache" --out "$SCRATCH/embed-record" --provider stub
 ```
 
@@ -754,39 +754,25 @@ guard allows DNS resolution for `api.voyageai.com:443` and TCP connections to ad
 resolution on port 443. The product builds the HTTPS request with its usual certificate verification.
 The key is removed before the record is written and on exit. Routed profile environments are refused.
 
-The approved inputs are scored case questions, otherwise their already-embedded incoming message,
-already-embedded sampled and action-turn incoming messages, and tool names with capped argument summaries.
-For each ordinary turn, the sample seed and turn's store id select up to `--calls-per-turn` (default 3)
-well-formed calls before the next user row in the same session, in store order. Set the cap to 0 to omit them.
-`--tool-args` is a private JSON object from tool name to allowed argument names. Without an entry the
-tool name alone is used. Values must be strings, numbers, booleans or lists of those, capped at 200
-characters and each summary at 800. The optional reserved `"$wrappers"` object maps wrapper tool names
-to objects with `list_key`, `name_key`, and `arguments_key`. One level of inner calls replaces the
-wrapper itself. Outgoing message text, tool results, typed JSON user rows, raw argument strings and
-unlisted arguments are excluded. Keep-out ranges cover every row of a scored case and both the turn and
-assistant row of an ordinary call. Sample keep-out ranges also apply.
+The only selected queries are the owner's written questions for fact, superseded and no-answer cases,
+with surrounding whitespace stripped. No text of the store is sent. A missing question, an empty
+question, or any row of the case in a `--keep-out` range sets the case aside. As a guard against
+accidental pastes, a credential-related word or an unbroken run of at least 24 characters also sets it aside.
+Action cases are ignored.
 
-The filter skips the whole text if it contains a credential-related word (even inside a longer name), a
-link with user information, a query or a fragment, signs of shell or code, or a long mixed or uniform
-character run. Plain paths, dates, times and clean URLs are allowed, with their path segments checked
-for long runs. It checks each allowed argument name and full value before cutting the summary, and
-strips query whitespace. It skips ordinary phrases such as "how many tokens" on purpose. A short
-password written with no label around it can still pass, which is why the owner reads the list first.
-
-Run with `--list --store S --cases C --out O` plus the same optional sample, keep-out, tool-args and
-calls-per-turn settings as the embedding run. Omit provider and cache. The blocking guard applies.
-The list's `stage0-embed.json` contains only kind, public id, source row id (null for written questions),
-send or set-aside decisions, counts, scored case numbers losing one or more queries, and the selection
-hash. Review the referenced rows and written questions privately. For Voyage, pass the reviewed
-`selection_sha256` as `--expect-selection SHA`; a mismatch refuses the run before any request.
-The hash also covers each text to be sent, so a changed question or argument allowlist needs a new list.
+Run with `--list --store S --cases C --out O` and the same optional `--keep-out` as the embedding run.
+Omit provider and cache. The blocking guard applies. The list records case numbers, send or set-aside
+decisions, counts and a selection hash. Review the written questions privately. For Voyage, pass the
+reviewed `selection_sha256` as `--expect-selection SHA`; a mismatch refuses the run before any request.
+The hash binds each case number, decision and text to be sent.
 
 The configured summary and chunk models must agree with the store's active Voyage profiles and their
 privacy revisions must match recall's default. The private cache folder (0700) contains
 `queries.sqlite3` (0600), with model names, query hashes, float32 vectors and public-id mappings.
 It contains no query text. Keep it with the copied store. Reuse it with a fresh `--out` to skip valid
 pairs already cached. Returned vectors may be larger than profile dimensions: the cache retains the
-returned length and recall cuts it. The public `stage0-embed.json` contains counts, model names, fixed
+returned length and recall cuts it. The retained prefix must contain a nonzero value.
+The public `stage0-embed.json` contains counts, model names, fixed
 status/reason words and the selection hash. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
 outcomes, while per-model requests count actual transport attempts, including retries. The stub uses
 deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix.

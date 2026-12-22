@@ -10,6 +10,7 @@ import sys
 import urllib.request
 from contextlib import ExitStack, closing
 from hashlib import sha256
+from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,7 @@ from bench.instruments.memory_experiment.embed_guard import VoyageGuard
 OUTGOING = "outgoing-marker"
 RAW = "raw-argument-marker"
 PRIVATE = "private-marker"
+STORED = "Ferry café history"
 KEY = "sk-emb-test-fake-key"
 ERROR = "provider-message-marker"
 QUERY = "  café ferry?  "
@@ -48,83 +50,43 @@ def fill_vectors(w, summary, chunk, rows, node, revision="privacy:off"):
                                                char_start=0, char_end=len(text), token_estimate=3, identity=identity)
 
 
-def make_story(tmp_path, summary="voyage-4-lite", chunk="voyage-context-4", revision="privacy:off", extra_texts=(), interleave=False):
+def make_story(tmp_path, summary="voyage-4-lite", chunk="voyage-context-4", revision="privacy:off"):
     db = tmp_path / "source" / "store.sqlite3"
     home = db.parent / "home"
     home.mkdir(parents=True)
     with fixture.Clock() as clock, ExitStack() as stack:
         w = fixture.Writer(db, home, clock, stack)
-        rows = []
-
-        def user(text, embedded=True):
-            i = w.say("s", "c", "user", text)
-            if embedded:
-                rows.append((i, text))
-            return i
-
-        opening = user(QUERY)
+        opening = w.say("s", "c", "user", STORED)
         node = w.summarize("s", [opening], "Ferry café information")
-        unembedded = user("no vector", False)
-        action = user("Look up the ferry")
-        calls = [
-            {"name": "lookup", "arguments": json.dumps({"place": "harbour", "raw": RAW})},
-            {"name": "bare", "arguments": json.dumps({"private": RAW})},
-            {"name": "lookup", "arguments": json.dumps({"place": "a " * 98 + "sk-" + "aB3x" * 6})},
-            {"name": "lookup", "arguments": json.dumps({"place": "z " * 120})},
-            {"name": "broken", "arguments": "not json"},
-            {"name": "lookup", "arguments": json.dumps({"place": "/path/" + "a" * 50})},
-            {"name": "lookup", "arguments": json.dumps(dict.fromkeys("abcde", "x " * 100))},
-        ]
+        unembedded = w.say("s", "c", "user", "no vector")
+        action = w.say("s", "c", "user", "Look up the ferry")
         act = w.say("s", "c", "assistant", OUTGOING, tool_calls=[
-            {"type": "function", "id": str(i), "function": f} for i, f in enumerate(calls)])
+            {"type": "function", "id": "0", "function": {"name": "lookup", "arguments": json.dumps({"place": RAW})}}])
         result = w.say("s", "c", "tool", OUTGOING, tool_call_id="0", tool_name="lookup")
-        control = user("Prepare the boat")
-        ordinary = [user("Ordinary café"), user("   "), user("password: fake"),
-                    user("/folder/" + "z" * 45), user("Keep this out"), user("uncovered", False)]
-        extra_rows, earlier = [], None
-        for text in extra_texts:
-            turn = user(text)
-            if interleave and not extra_rows:
-                w.say("other", "other", "user", "Other session")
-                w.say("other", "other", "assistant", OUTGOING, tool_calls=[{"name": "foreign", "arguments": {}}])
-                earlier = w.say("s", "c", "assistant", OUTGOING, tool_calls=[
-                    {"name": "lookup", "arguments": {"place": "dock"}}])
-            called = w.say("s", "c", "assistant", OUTGOING, tool_calls=[
-                {"name": "lookup", "arguments": {"place": text, "raw": RAW}}])
-            extra_rows.append((turn, called))
-            ordinary.append(turn)
-        fill_vectors(w, summary, chunk, rows, node, revision)
+        control = w.say("s", "c", "user", "Prepare the boat")
+        kept = w.say("s", "c", "user", "Keep this out")
+        fill_vectors(w, summary, chunk, [(opening, STORED)], node, revision)
     action_fields = dict(act=act, trigger="tool_call", rule=[opening], rule_in_prompt=False,
                          expected=PRIVATE, pair=PRIVATE)
     cases = [
-        case("fact", opening, sources=[opening], answer=PRIVATE, answer_alt=[]),
+        case("fact", opening, sources=[opening], answer=PRIVATE, answer_alt=[], question=QUERY),
         case("superseded", opening, old=[opening], new=[result], answer=PRIVATE, stale_answer=PRIVATE, question="  changed? "),
         case("no_answer", opening, question="unknown?"),
         case("fact", unembedded, sources=[opening], answer=PRIVATE, answer_alt=[]),
         case("action", action, **action_fields),
         case("correct_action", control, **{**action_fields, "trigger": "outgoing_form"}, cued=True),
-        case("fact", act, sources=[opening], answer=PRIVATE, answer_alt=[]),
-        case("fact", result, sources=[opening], answer=PRIVATE, answer_alt=[]),
-        case("no_answer", ordinary[4], question="also kept out"),
+        case("no_answer", opening),
+        case("no_answer", opening, question="  \t "),
+        case("no_answer", kept, question="also kept out"),
         case("no_answer", opening, question=QUERY),  # same text, same cached vector
+        case("superseded", opening, old=[opening], new=[result], answer=PRIVATE, stale_answer=PRIVATE),
     ]
     path = tmp_path / "cases.jsonl"
     path.write_text("".join(json.dumps(c) + "\n" for c in cases))
-    sample = tmp_path / "sample.json"
-    options = dict(row=opening, first=1, seed=3, count=len(ordinary), keep_out=[],
-                   excluded_count=0, excluded_sha256=stage0.digest_ids([]))
-    groups = [[i] for i in ordinary]
-    sample.write_text(json.dumps(dict(mode="independent", options=options, population=len(ordinary),
-                                      set_aside=dict.fromkeys(stage0.SET_ASIDE, 0), turns=ordinary,
-                                      groups=groups, sha256=stage0.digest_ids(groups))))
     keep_out = tmp_path / "keep.jsonl"
-    keep_out.write_text(json.dumps([ordinary[4], ordinary[4]]) + "\n")
-    tool_args = tmp_path / "tool-args.json"
-    allow = {"lookup": ["place", *"abcde"]}
-    tool_args.write_text(json.dumps(allow))
-    return SimpleNamespace(db=db, home=home, cases=cases, path=path, ordinary=ordinary, sample=sample, keep=keep_out,
-                           allow=allow, tool_args=tool_args, opening=opening, act=act, action=action, control=control,
-                           extra_rows=extra_rows, earlier=earlier)
+    keep_out.write_text(json.dumps([kept, kept]) + "\n")
+    return SimpleNamespace(db=db, home=home, cases=cases, path=path, keep=keep_out,
+                           opening=opening, action=action)
 
 
 @pytest.fixture
@@ -135,13 +97,10 @@ def story(tmp_path):
 def argv(story, tmp_path, *extra, provider="voyage", out="out", cache="cache", approved=True):
     approval = []
     if provider == "voyage" and approved:
-        with closing(sqlite3.connect(story.db)) as conn:
-            args = SimpleNamespace(cases=story.path, sample=story.sample, keep_out=story.keep,
-                                   tool_args=story.tool_args, calls_per_turn=3)
-            cases, items, counts = emb.inputs(conn, args)
-        approval = ["--expect-selection", emb.selection_record(cases, items, counts)["selection_sha256"]]
-    return ["stage0-embed", "--store", str(story.db), "--cases", str(story.path), "--sample", str(story.sample),
-            "--keep-out", str(story.keep), "--tool-args", str(story.tool_args), "--cache", str(tmp_path / cache),
+        items = emb.inputs(SimpleNamespace(cases=story.path, keep_out=story.keep))
+        approval = ["--expect-selection", emb.selection_record(items)["selection_sha256"]]
+    return ["stage0-embed", "--store", str(story.db), "--cases", str(story.path),
+            "--keep-out", str(story.keep), "--cache", str(tmp_path / cache),
             "--out", str(tmp_path / out), "--provider", provider, *approval, *extra]
 
 
@@ -186,113 +145,68 @@ def assert_private(tmp_path, capsys, caplog, out="out", cache="cache"):
     text = "".join(capsys.readouterr()) + caplog.text
     if (tmp_path / out).exists():
         text += json.dumps(public(tmp_path, out))
-    for marker in (KEY, PRIVATE, OUTGOING, RAW, ERROR, QUERY.strip(), "harbour"):
+    for marker in (KEY, PRIVATE, OUTGOING, RAW, ERROR, QUERY.strip(), STORED):
         assert marker not in text
     if (tmp_path / cache / "queries.sqlite3").exists():
         raw = (tmp_path / cache / "queries.sqlite3").read_bytes()
-        for marker in (KEY, PRIVATE, OUTGOING, RAW, ERROR, QUERY.strip(), "harbour"):
+        for marker in (KEY, PRIVATE, OUTGOING, RAW, ERROR, QUERY.strip(), STORED):
             assert marker.encode() not in raw
     assert emb.KEY not in os.environ
 
 
 def test_selection(story):
-    with closing(sqlite3.connect(story.db)) as conn:
-        items = emb.selection(conn, stage0.cases_from(story.path), story.ordinary, stage0.ranges(story.keep), story.allow)
-    selected = {(kind, i): text for kind, i, text in items}
-    assert selected["case_query", "0"] == QUERY.strip()
-    assert selected["case_query", "1"] == "changed?"
-    assert selected["case_query", "2"] == "unknown?"
-    assert selected["case_query", "3"] == emb.Aside.NOT_EMBEDDED
-    assert selected["case_query", "6"] == selected["case_query", "7"] == emb.Aside.NOT_INCOMING
-    assert selected["case_query", "8"] == emb.Aside.KEPT_OUT
-    assert selected["turn_message", str(story.action)] == "Look up the ferry"
-    assert selected["turn_message", str(story.control)] == "Prepare the boat"
-    ordinary = [selected["turn_message", str(i)] for i in story.ordinary]
-    assert ordinary == ["Ordinary café", emb.Aside.EMPTY, emb.Aside.CREDENTIAL_WORD,
-                        emb.Aside.MIXED_RUN, emb.Aside.KEPT_OUT, emb.Aside.NOT_EMBEDDED]
-    assert selected["tool_call", "4:0"] == "lookup place=harbour"
-    assert selected["tool_call", "4:1"] == "bare"
-    assert selected["tool_call", "4:2"] == emb.Aside.MIXED_RUN
-    assert selected["tool_call", "4:3"] == ("lookup place=" + "z " * 100).strip()
-    assert ("tool_call", "4:4") not in selected
-    assert selected["tool_call", "4:5"] == emb.Aside.MIXED_RUN
-    assert 799 <= len(selected["tool_call", "4:6"]) <= 800
-    assert all(OUTGOING not in t and RAW not in t for t in selected.values() if isinstance(t, str))
-    with closing(sqlite3.connect(story.db)) as conn:
-        withheld = emb.selection(conn, story.cases, [], [(story.act, story.act)], {})
-    assert all(value == emb.Aside.KEPT_OUT for kind, _, value in withheld if kind == "tool_call")
+    selected = dict(emb.inputs(SimpleNamespace(cases=story.path, keep_out=story.keep)))
+    assert selected == {
+        "0": QUERY.strip(), "1": "changed?", "2": "unknown?", "3": emb.Aside.NO_QUESTION,
+        "6": emb.Aside.NO_QUESTION, "7": emb.Aside.EMPTY, "8": emb.Aside.KEPT_OUT,
+        "9": QUERY.strip(), "10": emb.Aside.NO_QUESTION,
+    }
 
 
-MADE_UP = "aB3x" * 9
-SKIPPED = [
-    *(prefix + MADE_UP[:n] for prefix, n in (("sk-", 24), ("sk-ant-", 24), ("pa-", 32), ("ghp_", 34), ("github_pat_", 24),
-                                             ("glpat-", 20), ("xoxb-", 24), ("xapp-", 24), ("hf_", 34), ("npm_", 34),
-                                             ("AKIA", 16), ("AIza", 35), ("eyJ", 33), ("123456789:", 35))),
-    "-----BEGIN PRIVATE KEY-----", "Bearer abcdefghijklmnop", "Authorization: Basic abcdefghijklmnop",
-    "https://bob:hunter2@example.test/x", "postgres://:hunter2@example.test/x",
-    "password: abc", "passwd=abc", "secret : abc", "token=abc", '"api_key": "abc"', "DB_PASSWORD=hunter2",
-    "set MY_API_KEY=abc please", "access_token: abc", "**Password**: hunter2", "`password` = hunter2", "pwd: hunter2",
-    "API key: abc", "the password is hunter2", "the access key was abc", "sk-" + "x" * 80,
-    "PGPASSWORD=madeup7 psql", '{"accessToken":"madeup7"}', "curl --password madeup7", "the secret is madeup7",
-    "Authorization: Basic dTpw", "mysql -pmadeup7",
-    "https://hooks.example.test/services/T0AB1CD2E/B0AB1CD2E/aB3xaB3xaB3xaB3xaB3x",
-    "https://example.test/x?sig=1", 'clientSecret: "GOCSPX-abc"', "dbPassword: hunter2",
-    'curl -d "{\"password\":\"hunter2\"}"', "the password is: hunter2", "--token abc", "DB_PASS=hunter2",
-    "sk_live_" + "aB3x" * 6, "my login is bob / Hunter2Hunter2Hunter2", "0123456789abcdef" * 2,
-    "how many tokens did it use", "it is no secret that it works", "https://example.test/x#abc",
-    "a line && another", "x | y", "run $(something)", "here is code:\n    do something",
-    "```\ncode\n```", "ssh host", "$ echo hello", "% echo hello", "sudo do something",
-    "A" * 24, "1" * 24, "/path/aB3x" + "aB3x" * 4,
-]
+@pytest.mark.parametrize("text,reason", [
+    ("  ", emb.Aside.EMPTY),
+    ("Password: madeup", emb.Aside.CREDENTIAL_WORD),
+    ("accessToken", emb.Aside.CREDENTIAL_WORD),
+    ("api_key", emb.Aside.CREDENTIAL_WORD),
+    ("-----BEGIN PRIVATE KEY-----", emb.Aside.CREDENTIAL_WORD),
+    ("a" * 24, emb.Aside.LONG_RUN),
+    ("1" * 24, emb.Aside.LONG_RUN),
+    ("aB-3" * 6, emb.Aside.LONG_RUN),
+    ("a" * 23, None),
+    ("https://example.test/x", None),
+    ("curl -v example.test", None),
+    ("x | y", None),
+    ("Où est le café?", None),
+])
+def test_question_guard(text, reason):
+    assert emb.exclusion(text.strip()) == reason
 
 
-@pytest.mark.parametrize("text", SKIPPED)
-def test_key_patterns(text):
-    assert emb.exclusion(text) in (emb.Aside.CREDENTIAL_WORD, emb.Aside.LINK, emb.Aside.SHELL, emb.Aside.MIXED_RUN)
+@pytest.mark.parametrize("text", ["api" + "_" * 200_000, "-----BEGIN " + "x" * 200_000,
+                                  "api " * 50_000])
+def test_question_guard_linear(text):
+    started = perf_counter()
+    emb.exclusion(text)
+    assert perf_counter() - started < 2
 
 
-def test_the_approved_hash_binds_the_text():
-    case = dict(cohort="action", trigger="outgoing_form", turn=1)
-    one, two = ([("turn_message", "1", 1, text)] for text in ("hello", "goodbye"))
-    records = [emb.selection_record([case], items, {}) for items in (one, two)]
-    assert records[0]["items"] == records[1]["items"]
-    assert records[0]["selection_sha256"] != records[1]["selection_sha256"]
-
-
-@pytest.mark.parametrize("text", ["Cookie: a", "set-cookie please", "4111 1111 1111 1111", "4111-1111-1111-1111",
-                                  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "a/relative/path/of/files"])
-def test_more_signs(text):
-    assert emb.exclusion(text) in (emb.Aside.CREDENTIAL_WORD, emb.Aside.MIXED_RUN)
-
-
-SENT = [
-    "check the disk-space report", "update the task-list", "is it risk-free?", "book a spa-day", "a desk-lamp",
-    "did the test pass? is it ok", "at 10:30 and 12:45", "the disk-space report",
-    "where is the ferry on 2026-12-22 at 10:30?", "read /docs/plans/ferry.md", "see https://example.test/docs/ferry",
-    "see https://example.test/a:b", "/a/long-folder-name/with_many/parts-in-it/and/more",
-    "Où est le café près de la gare?", "¿Dónde está el ferry?", "2026-12-22T10:30:45Z",
-]
-
-
-@pytest.mark.parametrize("text", SENT)
-def test_ordinary_words_are_not_keys(text):
-    assert emb.exclusion(text) is None
-
-
-def test_precedence():
-    assert emb.exclusion("password https://example.test/?x=1") == emb.Aside.CREDENTIAL_WORD
-    assert emb.exclusion("curl https://example.test/?x=1") == emb.Aside.LINK
-    assert emb.exclusion("curl " + MADE_UP) == emb.Aside.SHELL
-    assert emb.exclusion(MADE_UP) == emb.Aside.MIXED_RUN
+def test_the_approved_hash_binds_case_decision_and_text():
+    one = emb.selection_record([("1", "hello")])
+    two = emb.selection_record([("1", "goodbye")])
+    other_case = emb.selection_record([("2", "hello")])
+    aside = emb.selection_record([("1", emb.Aside.EMPTY)])
+    assert one["items"] == two["items"]
+    assert len({r["selection_sha256"] for r in (one, two, other_case, aside)}) == 4
 
 
 @pytest.mark.parametrize("same", [False, True])
 def test_wire_cache_and_record(tmp_path, wire, capsys, caplog, same):
-    story = make_story(tmp_path, summary="voyage-context-4" if same else "voyage-4-lite",
-                       extra_texts=["Ordinary tool request"])
-    with closing(sqlite3.connect(story.db)) as conn:
-        texts = {value for _, _, value in emb.selection(conn, story.cases, story.ordinary,
-                  stage0.ranges(story.keep), story.allow) if isinstance(value, str)}
+    story = make_story(tmp_path, summary="voyage-context-4" if same else "voyage-4-lite")
+    # Include two owner-written questions that the small paste guard excludes.
+    with story.path.open("a") as stream:
+        for question in ("password: madeup", "a" * 24):
+            stream.write(json.dumps(case("no_answer", story.opening, question=question)) + "\n")
+    texts = {QUERY.strip(), "changed?", "unknown?"}
     assert run.main(argv(story, tmp_path)) == 0
     record = public(tmp_path)
     read.validate(record, emb.PUBLIC, "stage0-embed.json")
@@ -312,7 +226,7 @@ def test_wire_cache_and_record(tmp_path, wire, capsys, caplog, same):
             assert url == "https://api.voyageai.com/v1/embeddings"
             assert set(body) == {"model", "input_type", "input", "truncation"}
             [text] = body["input"]
-        assert all(m not in json.dumps(body) for m in (PRIVATE, RAW, OUTGOING, KEY))
+        assert all(m not in json.dumps(body, ensure_ascii=False) for m in (PRIVATE, RAW, OUTGOING, KEY, STORED))
         pairs.append((body["model"], text))
     assert len(pairs) == len(set(pairs))
     assert set(pairs) == {(m, t) for m in models for t in texts}
@@ -324,7 +238,10 @@ def test_wire_cache_and_record(tmp_path, wire, capsys, caplog, same):
     with closing(sqlite3.connect(file)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM vectors").fetchone()[0] == len(pairs)
         assert conn.execute("SELECT hash FROM queries WHERE kind='case_query' AND public_id='0'").fetchone() == (emb.digest(QUERY),)
-        assert conn.execute("SELECT reason FROM queries WHERE kind='case_query' AND public_id='3'").fetchone() == ("not_embedded",)
+        assert conn.execute("SELECT reason FROM queries WHERE kind='case_query' AND public_id='3'").fetchone() == ("no_question",)
+    assert record["kinds"]["case_query"]["set_aside"] == {
+        "no_question": 3, "empty": 1, "kept_out": 1, "credential_word": 1, "long_run": 1,
+    }
     assert_private(tmp_path, capsys, caplog)
     wire.requests.clear()
     assert run.main(argv(story, tmp_path, out="again")) == 0
@@ -490,6 +407,20 @@ def test_product_recall(tmp_path, same, reduced, monkeypatch, capsys, caplog):
         assert result["provenance"]["coverage"]["summary"] == result["provenance"]["coverage"]["chunk"] == "full"
         for provider in providers.values():
             provider.check()
+        if reduced:
+            # Recall only resolves the chunk provider after summary embedding succeeds.
+            for model, arm in ((chunk, "chunk"), (summary, "summary")):
+                with closing(sqlite3.connect(tmp_path / "cache" / "queries.sqlite3")) as conn, conn:
+                    conn.execute("UPDATE vectors SET vector=? WHERE model=? AND hash=?",
+                                 (struct.pack("<3f", 0, 0, 1), model, emb.digest(QUERY)))
+                invalid = json.loads(tools.lcm_recall({"query": QUERY, "include": "all"}, engine=engine))
+                assert "fts" in invalid["provenance"]["arms_run"] and arm not in invalid["provenance"]["arms_run"]
+                provider = providers[model]
+                assert provider.hits == 0 and provider.misses > 0
+                with pytest.raises(RehearsalError, match="query not in the cache"):
+                    provider.check()
+                if model == chunk:
+                    providers[summary].check()
         missing = json.loads(tools.lcm_recall({"query": "ferry", "include": "all"}, engine=engine))
         assert missing["hits"] and "fts" in missing["provenance"]["arms_run"]
         with pytest.raises(RehearsalError, match="query not in the cache"):
@@ -566,108 +497,6 @@ def request_text(body):
     return (body.get("input") or body["inputs"][0])[0]
 
 
-def test_wrapped_and_ordinary_calls(tmp_path, wire):
-    story = make_story(tmp_path, extra_texts=["First ordinary", "Second ordinary"], interleave=True)
-    turn, row = story.extra_rows[0]
-    next_turn, next_row = story.extra_rows[1]
-    wrappers = {"batch": {"list_key": "calls", "name_key": "tool", "arguments_key": "args"}}
-    allow = {**story.allow, "$wrappers": wrappers}
-    calls = [
-        {"name": "lookup", "arguments": {"place": "pier"}},
-        {"name": "batch", "arguments": {"calls": [
-            {"tool": "lookup", "args": {"place": "boat", "raw": RAW}},
-            {"tool": "bare", "args": {}},
-            {"tool": "lookup", "args": {"place": {"unlisted": RAW}}},
-            {"tool": "lookup", "args": {"place": ["north", "south"]}},
-            {"tool": "lookup", "args": "invalid"},
-        ]}},
-        {"name": "batch", "arguments": {"calls": "invalid"}},
-        {"name": "lookup", "arguments": {"place": "lighthouse"}},
-        {"name": "bad", "arguments": "invalid"},
-    ]
-    with closing(sqlite3.connect(story.db)) as conn, conn:
-        for i in (story.act, row):
-            conn.execute("UPDATE messages SET tool_calls=? WHERE store_id=?", (json.dumps(calls), i))
-        conn.execute("UPDATE messages SET session_id='other' WHERE store_id=?", (next_row,))
-        # The next same-session user still ends the first turn.
-        chosen, counts = emb.ordinary_calls(conn, turn, allow, [], seed=3, calls_per_turn=3)
-        assert chosen == emb.ordinary_calls(conn, turn, allow, [], seed=3, calls_per_turn=3)[0]
-        all_calls, full_counts = emb.ordinary_calls(conn, turn, allow, [], seed=3, calls_per_turn=99)
-        assert counts == full_counts == dict(calls_seen=7, calls_malformed=3, turns_without_calls=0)
-        assert [i for i, _, _ in all_calls] == [f"{story.earlier}:0", *[f"{row}:{p}" for p in
-                                                               ("0", "1.0", "1.1", "1.2", "1.3", "3")]]
-        assert len(chosen) == 3 and chosen == [c for c in all_calls if c in chosen]
-        assert len({tuple(c[0] for c in emb.ordinary_calls(conn, turn, allow, [], seed=i, calls_per_turn=3)[0])
-                    for i in range(10)}) > 1
-        assert emb.ordinary_calls(conn, turn, allow, [], seed=3, calls_per_turn=0) == ([], counts)
-        assert emb.ordinary_calls(conn, next_turn, allow, [], seed=3, calls_per_turn=3)[1]["turns_without_calls"] == 1
-        for kept_id in (turn, row):
-            kept, _ = emb.ordinary_calls(conn, turn, allow, [(kept_id, kept_id)], seed=3, calls_per_turn=99)
-            assert all((value == emb.Aside.KEPT_OUT) == (kept_id == turn or kept_id == source_row)
-                       for _, source_row, value in kept)
-        items = emb.selection(conn, story.cases, [turn, next_turn], [], allow, seed=3, calls_per_turn=99)
-    by_id = {(k, i): v for k, i, v in items}
-    for pos in ("0", "1.0", "1.1", "1.2", "1.3", "3"):
-        assert by_id["tool_call", f"4:{pos}"] == by_id["ordinary_tool_call", f"{row}:{pos}"]
-    assert by_id["tool_call", "4:1.0"] == "lookup place=boat"
-    assert by_id["tool_call", "4:1.1"] == "bare"
-    assert by_id["tool_call", "4:1.2"] == emb.Aside.STRUCTURED
-    assert by_id["tool_call", "4:1.3"] == emb.tool_call_text("lookup", {"place": ["north", "south"]}, allow)
-    assert isinstance(by_id["tool_call", "4:1.3"], str)
-    story.tool_args.write_text(json.dumps(allow))
-    assert run.main(argv(story, tmp_path)) == 0
-    record = public(tmp_path)["kinds"]
-    assert record["tool_call"]["calls_seen"] == 6 and record["tool_call"]["calls_malformed"] == 3
-    assert record["ordinary_tool_call"]["calls_seen"] == 7 and record["ordinary_tool_call"]["calls_malformed"] == 3
-    assert record["ordinary_tool_call"]["turns_without_calls"] == len(story.ordinary) - 1
-    assert all(not any(marker in request_text(b) for marker in ("batch", RAW, "foreign")) for _, b, _ in wire.requests)
-    assert run.main(argv(story, tmp_path, "--calls-per-turn", "0", provider="stub", out="none", cache="stub-cache")) == 0
-    none = public(tmp_path, "none")["kinds"]["ordinary_tool_call"]
-    assert none["found"] == 0 and none["calls_seen"] == 7
-
-
-def test_structured_and_wire_filter(tmp_path, wire):
-    typed = ['{"type":"tool_result","content":"result"}', '[{"type":"text","text":"result"}]']
-    safe_json = '{"note":"hi"}'
-    story = make_story(tmp_path, extra_texts=[*SKIPPED, *typed, *SENT, safe_json])
-    with story.path.open("a") as stream:
-        for text in SKIPPED:
-            stream.write(json.dumps(case("no_answer", story.opening, question=text)) + "\n")
-    with closing(sqlite3.connect(story.db)) as conn:
-        args = SimpleNamespace(cases=story.path, sample=story.sample, keep_out=story.keep,
-                               tool_args=story.tool_args, calls_per_turn=3)
-        cases, items, counts = emb.inputs(conn, args)
-    selected = {(k, i): v for k, i, _, v in items}
-    for text, (turn, row) in zip(SKIPPED, story.extra_rows):
-        assert selected["turn_message", str(turn)] == emb.exclusion(text)
-        assert selected["ordinary_tool_call", f"{row}:0"] == emb.exclusion(text)
-    for turn, _ in story.extra_rows[len(SKIPPED):len(SKIPPED) + len(typed)]:
-        assert selected["turn_message", str(turn)] == emb.Aside.STRUCTURED
-    assert selected["turn_message", str(story.extra_rows[-1][0])] == safe_json
-    assert all(selected["case_query", str(i)] == emb.exclusion(text) for i, text in
-               enumerate(SKIPPED, start=len(story.cases)))
-    assert run.main(argv(story, tmp_path)) == 0
-    sent = {request_text(body) for _, body, _ in wire.requests}
-    assert sent == {v for v in selected.values() if isinstance(v, str)}
-    assert {safe_json, *SENT} <= sent
-    assert all(text not in query for text in SKIPPED for query in sent)
-    assert all(text not in sent for text in typed)
-    assert public(tmp_path)["kinds"]["turn_message"]["set_aside"]["structured"] == 2
-
-
-@pytest.mark.parametrize("value", [{"nested": "hi"}, [["hi"]], ["hi", {"x": "hi"}], None])
-def test_nested_arguments(value):
-    assert emb.tool_call_text("lookup", {"place": value}, {"lookup": ["place"]}) == emb.Aside.STRUCTURED
-
-
-def test_argument_names_and_values():
-    assert emb.tool_call_text("accessToken", {}, {}) == emb.Aside.CREDENTIAL_WORD
-    assert emb.tool_call_text("lookup", {"dbPassword": "hi"}, {"lookup": ["dbPassword"]}) == emb.Aside.CREDENTIAL_WORD
-    assert emb.tool_call_text("lookup", {"ok": "hi " * 120 + "curl --password hi"}, {"lookup": ["ok"]}) == emb.Aside.CREDENTIAL_WORD
-    assert emb.tool_call_text("lookup", {"ok": "hi"}, {"lookup": ["ok"]}) == "lookup ok=hi"
-    assert emb.tool_call_text("lookup", {"x": "hi |", "y": "bye"}, {"lookup": ["x", "y"]}) == emb.Aside.SHELL
-
-
 def test_whole_case_keep_out(story):
     kept = story.opening
     turn = story.action
@@ -676,13 +505,32 @@ def test_whole_case_keep_out(story):
         case("superseded", turn, old=[kept], new=[turn], answer=PRIVATE, stale_answer=PRIVATE, question="safe"),
         case("superseded", turn, old=[turn], new=[kept], answer=PRIVATE, stale_answer=PRIVATE, question="safe"),
         case("no_answer", kept, question="safe"),
-        case("action", turn, act=story.act, trigger="tool_call", rule=[kept]),
-        case("action", story.control, act=kept, trigger="outgoing_form", rule=[turn]),
+        case("fact", kept, sources=[turn], answer=PRIVATE, answer_alt=[]),
+        case("action", turn),
+        case("correct_action", turn),
     ]
-    with closing(sqlite3.connect(story.db)) as conn:
-        items = emb.selection(conn, cases, [turn, story.control], [(kept, kept)], story.allow)
-    assert len(items) > len(cases)
-    assert all(value == emb.Aside.KEPT_OUT for kind, _, value in items if kind != "ordinary_tool_call")
+    items = emb.selection(cases, [(kept, kept)])
+    assert items == [(str(i), emb.Aside.KEPT_OUT) for i in range(5)]
+
+
+def test_messages_are_never_read(story, tmp_path, wire, monkeypatch):
+    # A store with intact profiles but an unreadable messages relation.
+    # Every attempted SELECT from messages fails, even SELECT COUNT(*).
+    blocked = story.db.parent / "unreadable.sqlite3"
+    with closing(sqlite3.connect(blocked)) as conn, conn:
+        conn.execute("ATTACH DATABASE ? AS fixture", (str(story.db),))
+        conn.execute("CREATE TABLE lcm_embedding_profile AS SELECT * FROM fixture.lcm_embedding_profile")
+        conn.execute("CREATE VIEW messages AS SELECT * FROM unavailable_messages")
+        with pytest.raises(sqlite3.DatabaseError, match="unavailable_messages"):
+            conn.execute("SELECT COUNT(*) FROM messages").fetchone()
+    story.db = blocked
+    command = ["stage0-embed", "--store", str(story.db), "--cases", str(story.path),
+               "--keep-out", str(story.keep), "--out", str(tmp_path / "list"), "--list"]
+    assert run.main(command) == 0
+    monkeypatch.setenv(emb.KEY, KEY)
+    assert run.main(argv(story, tmp_path, "--expect-selection",
+                         public(tmp_path, "list")["selection_sha256"], approved=False)) == 0
+    assert {request_text(body) for _, body, _ in wire.requests} == {QUERY.strip(), "changed?", "unknown?"}
 
 
 def test_selection_list(story, tmp_path, wire, monkeypatch, capsys):
@@ -692,23 +540,19 @@ def test_selection_list(story, tmp_path, wire, monkeypatch, capsys):
     blocking_guards = []
     monkeypatch.setattr(SocketGuard, "install", lambda self: blocking_guards.append(self) or self)
     command = ["stage0-embed", "--store", str(story.db), "--cases", str(story.path),
-               "--sample", str(story.sample), "--keep-out", str(story.keep),
-               "--tool-args", str(story.tool_args), "--out", str(tmp_path / "list"), "--list"]
+               "--keep-out", str(story.keep), "--out", str(tmp_path / "list"), "--list"]
     assert run.main(command) == 0
     assert len(blocking_guards) == 1
     record = public(tmp_path, "list")
     read.validate(record, emb.LIST_PUBLIC, "stage0-embed.json")
     rows = [(i["kind"], i["public_id"], i["row_id"], i["decision"]) for i in record["items"]]
-    with closing(sqlite3.connect(story.db)) as conn:
-        texts = {(k, i): t for k, i, t in emb.selection(conn, story.cases, story.ordinary, stage0.ranges(story.keep),
-                                                        story.allow, seed=3)}
-    bound = [(*r, emb.digest(texts[r[0], r[1]]) if r[3] == "send" else None) for r in rows]
+    texts = dict(emb.selection(story.cases, stage0.ranges(story.keep)))
+    bound = [(*r, emb.digest(texts[r[1]]) if r[3] == "send" else None) for r in rows]
     assert record["selection_sha256"] == sha256(json.dumps(bound, separators=(",", ":")).encode()).hexdigest()
-    assert ("case_query", "0", story.opening, "send") in rows
+    assert ("case_query", "0", None, "send") in rows
     assert ("case_query", "1", None, "send") in rows
-    assert ("tool_call", "4:0", story.act, "send") in rows
-    assert record["scored_cases"] == len(story.cases)
-    assert set(record["cases_without_query"]) == {3, 4, 6, 7, 8}
+    assert record["scored_cases"] == 9
+    assert set(record["cases_without_query"]) == {3, 6, 7, 8, 10}
     assert record["cases_without_query_count"] == 5
     assert not wire.requests and not (tmp_path / "cache").exists() and emb.KEY not in os.environ
     assert QUERY.strip() not in json.dumps(record) and PRIVATE not in json.dumps(record)
@@ -750,8 +594,11 @@ def test_cached_queries_metadata_and_checks(story, tmp_path):
     reader.check()
 
 
-@pytest.mark.parametrize("bad", [struct.pack("<2f", float("nan"), 1), struct.pack("<2f", 0, 0), b"bad", "not a blob"])
-def test_corrupt_cached_vector(story, tmp_path, wire, monkeypatch, bad):
+@pytest.mark.parametrize("bad,dimension", [(struct.pack("<2f", float("nan"), 1), 2),
+                                           (struct.pack("<2f", 0, 0), 2), (b"bad", 2),
+                                           ("not a blob", 2), (struct.pack("<3f", 0, 0, 1), 3)])
+def test_corrupt_cached_vector(story, tmp_path, wire, monkeypatch, bad, dimension):
+    wire.dimension = dimension
     assert run.main(argv(story, tmp_path)) == 0
     cache = tmp_path / "cache"
     with closing(sqlite3.connect(cache / "queries.sqlite3")) as conn, conn:
@@ -765,11 +612,11 @@ def test_corrupt_cached_vector(story, tmp_path, wire, monkeypatch, bad):
     monkeypatch.setenv(emb.KEY, KEY)
     assert run.main(argv(story, tmp_path, out="again")) == 0
     assert [(b["model"], request_text(b)) for _, b, _ in wire.requests] == [("voyage-4-lite", QUERY.strip())]
-    assert reader.embed_query_interactive(QUERY, timeout=1) == [1, 1]
+    assert reader.embed_query_interactive(QUERY, timeout=1) == [1] * dimension
     reader.check()
 
 
-@pytest.mark.parametrize("bad", [[0, 0], [float("nan"), 1], [float("inf"), 1], [1e100, 1], [1]])
+@pytest.mark.parametrize("bad", [[0, 0], [0, 0, 1], [float("nan"), 1], [float("inf"), 1], [1e100, 1], [1]])
 def test_writer_refuses_invalid_vectors(story, tmp_path, wire, bad):
     wire.vector = lambda _: bad
     assert run.main(argv(story, tmp_path)) != 0
