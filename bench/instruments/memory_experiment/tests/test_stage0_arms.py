@@ -343,7 +343,8 @@ def test_real_guard_in_child(story, tmp_path):
                              capture_output=True, text=True, timeout=90)
     assert process.returncode == 0, process.stderr
     assert MARKER not in process.stdout + process.stderr
-    assert (tmp_path / "out" / "stage0.json").exists()
+    record = json.loads((tmp_path / "out" / "stage0.json").read_text())
+    assert record["arms"]["system_denies_network"] is (sys.platform == "darwin")  # the stand-in refuses to load without it, too
     with (story.model.parent / "modules" / "fastembed.py").open("a") as stream:
         stream.write("\noriginal_query = TextEmbedding.query_embed\n"
                      "def socket_query(self, texts):\n"

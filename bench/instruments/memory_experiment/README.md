@@ -274,6 +274,7 @@ no possible query hit. Label numbers from this copy `default install, local mode
 ## Stage 0: count-only recall arms
 
 Add `--arms --carry-vectors --vectors local --model-cache C --local-record R` to `stage0` on the local copy.
+On macOS it then runs behind the same network block as `stage0-local`; `system_denies_network` stands in its record too.
 `R` is the `stage0-local.json` file. The active model/profile, dimension, model and tokenizer file hashes and
 the pinned token counter must agree. The model loads once, offline, before recall. `--recall-timeout S` overrides
 the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:

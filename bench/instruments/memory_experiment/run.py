@@ -459,7 +459,8 @@ def _run(args):
 
     guard, undo = None, None
     try:
-        if args.command == "stage0-local" and args.sandbox:
+        local = args.command == "stage0-local" or args.command == "stage0" and args.arms and args.vectors == "local"
+        if local and args.sandbox:  # these load the local model
             from . import os_network
 
             os_network.enter()  # does not return where it starts the command again
