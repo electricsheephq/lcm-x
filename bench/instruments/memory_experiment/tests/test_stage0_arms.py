@@ -455,6 +455,7 @@ def test_voyage_cache_only_and_miss(tmp_path, monkeypatch):
     assert miss["reactive"]["vector"]["reason"] == "cache_miss" and "hits" not in miss["reactive"]["vector"]
     assert "hits" in miss["reactive"]["text"] and no_question["reason"] == "no_question"
     assert seen == ["ferry history?", "ferry history?", "unknown?", "unknown?"]
+    assert record["arms"]["query_cache"] == "stub"  # a reader of the record alone can tell
     assert all("block" not in row and "changed" not in row for row in (first, miss, no_question))
     bad = tmp_path / "bad"
     bad.mkdir()
@@ -507,7 +508,26 @@ def test_cut_and_equal_reported_scores(story, fake, tmp_path, monkeypatch):
     assert absent["reactive"]["text"]["queries_cut"] == 0
 
 
+def test_a_long_written_question_takes_no_room_from_what_is_pushed(story, fake, tmp_path):
+    # What is pushed comes with the turn, so its prompt holds the turn's own text; the question is for the asked recall.
+    short = measure(story, tmp_path)["arms"]["rows"][2]
+    story.cases[2]["question"] = "unit " * stage0.prompt.WINDOW
+    write_cases(story.path, story.cases)
+    (tmp_path / "again").mkdir()
+    record = measure(story, tmp_path / "again")
+    assert record["cases"][2]["reason"] == stage0.prompt.NO_ROOM  # the first part's prompt does hold the question
+    long = record["arms"]["rows"][2]
+    assert "reason" not in long
+    for form in ("block", "changed"):
+        assert {**long[form], "seconds": 0} == {**short[form], "seconds": 0}
+
+
 def test_off_record_bytes(story, tmp_path, monkeypatch):
+    from hermes_lcm import tokens
+
+    monkeypatch.setattr(tokens, "_encoder", None)
+    monkeypatch.setattr(tokens, "_encoder_ready", False)
+    monkeypatch.setattr(tokens, "_load_encoder", lambda: None)
     # Fixed clocks and an absent turn make the legacy bytes entirely deterministic.
     write_cases(story.path, [case("no_answer", 99999, question=MARKER)])
     monkeypatch.setattr(asof.time, "monotonic", lambda: 1.0)
