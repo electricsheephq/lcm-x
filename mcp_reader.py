@@ -607,7 +607,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--store", required=True, help="path to the profile's lcm.db")
     parser.add_argument("--hermes-home", required=True, help="the profile's HERMES_HOME")
-    parser.add_argument("--days-from", help="use this profile's local-day search settings")
     parser.add_argument("--log-dir", default="", help="directory for the server log (default: $TMPDIR)")
     options = parser.parse_args(argv)
     log_dir = Path(options.log_dir).expanduser() if options.log_dir else Path(tempfile.gettempdir())
@@ -621,7 +620,8 @@ def main(argv: list[str] | None = None) -> int:
     stdin = open(sys.stdin.fileno(), "r", encoding="utf-8", errors="replace", closefd=False)
     try:
         hermes_home = str(Path(options.hermes_home).expanduser().resolve())
-        profile_keys = apply_profile_environment(hermes_home, days_from=options.days_from)
+        days_from = os.environ.pop("LCMX_DAYS_FROM", None) or None
+        profile_keys = apply_profile_environment(hermes_home, days_from=days_from)
         config = LCMConfig.from_env()
         reader = StoreReader(options.store, hermes_home, config=config)
         start_warmup(reader)

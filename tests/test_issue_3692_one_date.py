@@ -124,34 +124,81 @@ def test_caller_off(tmp_path, clients, tool):
 
 def test_only_day_settings_and_local_argv(tmp_path, clients, monkeypatch):
     # Observe the actual child launch argv and the config/environment it serves.
+    local = corpus(tmp_path, START, END, BANGKOK)
+    inherited = tmp_path / 'inherited-calendar'
+    monkeypatch.setenv('LCMX_DAYS_FROM', str(inherited))
     wrapper = cloud.WRAPPER.replace(
+        "pid = os.getpid()",
+        f"""pid = os.getpid()
+expected = {str(local)!r} if home.name.startswith('view-') else None
+received_calendar = os.environ.get('LCMX_DAYS_FROM') == expected""",
+    ).replace(
         "def traced(reader, request): record(request); return handle(reader, request)",
         """def traced(reader, request):
         state = {'argv': sys.argv[1:], 'enabled': reader.config.local_days,
                  'zone': reader.config.summary_time_zone, 'floor': reader.config.recall_min_sessions,
                  'other_env': os.environ.get('LCM_RECALL_MIN_SESSIONS'),
-                 'provider_present': 'FAKE_PROVIDER_KEY' in os.environ}
+                 'provider_present': 'FAKE_PROVIDER_KEY' in os.environ,
+                 'received_calendar': received_calendar, 'calendar_present': 'LCMX_DAYS_FROM' in os.environ}
         (log / (str(pid) + '.state')).write_text(json.dumps(state))
         record(request)
         return handle(reader, request)""",
     )
     monkeypatch.setattr(cloud, 'WRAPPER', wrapper)
-    local = corpus(tmp_path, START, END, BANGKOK)
     profile(local, True, BANGKOK, 'LCM_RECALL_MIN_SESSIONS=7\nFAKE_PROVIDER_KEY=planted-fake-provider\n')
     client = clients(tmp_path, local)
-    cloud.ready(client, 2)
+    merged = json.dumps(cloud.ready(client, 2))
+    assert str(inherited) not in merged and str(local) not in merged
     local_argv = ['--store', str(local / 'lcm.db'), '--hermes-home', str(local), '--log-dir', str(client.log)]
     state = json.loads((client.log / f'{client.pids(False)[0]}.state').read_text())
     assert state['argv'] == local_argv
     assert state['floor'] == 7 and state['other_env'] == '7' and not state['provider_present']
+    assert state['enabled'] is True and state['zone'] == BANGKOK
+    assert state['received_calendar'] and not state['calendar_present']
     for pid in client.pids(True):
         state = json.loads((client.log / f'{pid}.state').read_text())
         assert state['enabled'] is True and state['zone'] == BANGKOK
         assert state['floor'] == LCMConfig().recall_min_sessions
         assert state['other_env'] is None and not state['provider_present']
-        assert state['argv'][-2:] == ['--days-from', str(local)]
+        assert state['received_calendar'] and not state['calendar_present']
+        assert len(state['argv']) == len(local_argv)
         log_text = (client.log / f'lcm-x-mcp-{pid}.log').read_text()
         assert 'planted-fake-provider' not in log_text and 'LCM_RECALL_MIN_SESSIONS' not in log_text
+    for pid in client.pids():
+        for path in (client.log / f'lcm-x-mcp-{pid}.log', client.log / f'{pid}.replies'):
+            output = path.read_text()
+            assert str(inherited) not in output and str(local) not in output
+    assert not (client.log / 'connections').exists()
+
+
+def test_released_reader_argv(tmp_path, clients, monkeypatch):
+    # A released replica reader accepts only these flags and ignores the new environment variable.
+    wrapper = cloud.WRAPPER.replace(
+        "log = pathlib.Path(sys.argv[sys.argv.index('--log-dir') + 1])",
+        """if pathlib.Path(sys.argv[sys.argv.index('--hermes-home') + 1]).name.startswith('view-'):
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--store', required=True)
+    parser.add_argument('--hermes-home', required=True)
+    parser.add_argument('--log-dir', default='')
+    parser.parse_args()
+    os.environ.pop('LCMX_DAYS_FROM', None)
+log = pathlib.Path(sys.argv[sys.argv.index('--log-dir') + 1])""",
+    )
+    monkeypatch.setattr(cloud, 'WRAPPER', wrapper)
+    local = corpus(tmp_path, START, END, BANGKOK)
+    client = clients(tmp_path, local)
+    cloud.ready(client, 2)
+    for tool in TOOLS:
+        body = client.body(tool, query='marker', limit=10)
+        assert hit_ids(body, tool) == {1, 2, 3, 4}
+        assert len(body['other_stores']) == 2
+        for entry, prefix in zip(body['other_stores'], PREFIXES):
+            assert entry['copy_id'] == prefix and entry['status'] == 'ok', entry
+            assert {hit['store_id'] for hit in entry['hits']} == {f'{prefix}:{i}' for i in range(1, 5)}
+        assert_search(client, tool, {'time_from': START, 'time_to':
+                      (datetime.fromisoformat(END) - timedelta(seconds=1)).isoformat()},
+                      datetime.fromisoformat(START).timestamp(), datetime.fromisoformat(END).timestamp() - 1)
     assert not (client.log / 'connections').exists()
 
 
@@ -163,19 +210,27 @@ def test_missing_home_and_repeated_reader_args(tmp_path, clients, monkeypatch):
     once = cr.reader_args(argv, remote)
     twice = cr.reader_args(once, tmp_path / 'next')
     assert argv == ['reader', '--store', str(local / 'lcm.db'), '--hermes-home', str(local)]
-    assert twice.count('--days-from') == 1 and twice[twice.index('--days-from') + 1] == str(local)
-    equals = argv + [f'--days-from={local}']
-    assert cr.reader_args(equals, remote)[-1] == f'--days-from={local}'
-    assert '--days-from' not in cr.reader_args(equals, remote)
+    assert once == ['reader', '--store', str(remote / 'lcm.db'), '--hermes-home', str(remote)]
+    assert twice == ['reader', '--store', str(tmp_path / 'next' / 'lcm.db'), '--hermes-home', str(tmp_path / 'next')]
     env = {}
     mcp_reader.apply_profile_environment(remote, env, days_from=local)
     assert 'LCM_LOCAL_DAYS' not in env and 'LCM_SUMMARY_TIME_ZONE' not in env
     assert env['LCM_RECALL_MIN_SESSIONS'] == '3' and env['HERMES_HOME'] == str(remote)
-    wrapper = cloud.WRAPPER.replace('    raise SystemExit(mcp_reader.main(sys.argv[1:]))',
-                                    f'    raise SystemExit(mcp_reader.main(sys.argv[1:] + ["--days-from", {str(local)!r}]))')
-    monkeypatch.setattr(cloud, 'WRAPPER', wrapper)
+    monkeypatch.setenv('LCMX_DAYS_FROM', str(local))
     client = clients(tmp_path, remote, stock=True)
     for tool in TOOLS:
         assert client.body(tool, query='marker', time_from=DAY)['error'] == REFUSAL
         assert hit_ids(client.body(tool, query='marker'), tool) == {1, 2, 3, 4}
+    assert not (client.log / 'connections').exists()
+
+
+def test_empty_days_from(tmp_path, clients, monkeypatch):
+    local = store(tmp_path, 'local', START, END)
+    profile(local, True, BANGKOK)
+    monkeypatch.setenv('LCMX_DAYS_FROM', '')
+    client = clients(tmp_path, local, stock=True)
+    for tool in TOOLS:
+        body = client.body(tool, query='marker', time_from=DAY, time_to=DAY)
+        assert hit_ids(body, tool) == {2, 3}
+        assert body['time_zone'] == BANGKOK
     assert not (client.log / 'connections').exists()

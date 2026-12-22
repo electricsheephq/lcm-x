@@ -379,6 +379,11 @@ def test_environment_read_inventory():
         ("cloud_reader.py", "main"):
             "cloud recall merger process: LCMX_LOCAL_READER_CMD, the stock reader's argv handed over by the "
             "Claude Code launcher through reader-override.json, never profile configuration",
+        ("cloud_reader.py", "__init__"):
+            "cloud recall merger process: a reader process gets the merger's environment, plus LCMX_DAYS_FROM (the "
+            "caller's home) for another store; never read as profile configuration (#3692)",
+        ("mcp_reader.py", "main"):
+            "lcm-x mcp reader process: LCMX_DAYS_FROM, the home whose day settings the merger asks for (#3692)",
         ("docs/process/evidence/1880-persisted-hold/compat_probe.py", "main"):
             "synthetic compatibility proof tool: isolated home and lazy-install controls only",
         ("docs/process/evidence/1880-persisted-hold/cost/cost_probe.py", "main"):
