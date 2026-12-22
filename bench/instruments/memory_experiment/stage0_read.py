@@ -21,8 +21,9 @@ LOCAL = "Default install, local model. A strong result supports going on. A weak
 SAME = "same question, two models; a list, not a ranking"
 BUILT = "The product leaves out everything from the current conversation, so it can only show other conversations."
 REMINDER = "plumbing only; it shows that a rule could be cited, not that the citing changes what the agent does."
+COPIES = "A find by a stored copy of the wanted row counts as found here; the block as built would miss it."
 GROUPS = "too narrow: turns of one group are alike"
-UNGROUPED = "Turns of one group share one store, cut before the first of them. What was stored in between is hidden, so grouping leans toward silence; the counts say how much."
+UNGROUPED = "Turns of one group share one store, cut before the first of them. What was stored in between is hidden, so a grouped turn usually finds less and is silent more often. The counts say what happened here."
 RULES = ("Choose the smallest floor 0.00 to 1.00 by 0.01 with 95% silent on HALF A; undecided counts as speaking.",
          "HALF B silence bars: 90% of turns or calls. Recall bars: 25 and 80 of 100 cases, rounded up.",
          "No-answer silence bar: 80 of 100 cases, rounded up. Vector recall p95 at most 2.0 seconds on this machine, searches cut by the time limit included; excludes hosted network time.",
@@ -56,7 +57,7 @@ REPLAY = {**FLOOR, "silence?": COUNT, "bar?": BAR, "groups?": [GROUP], "group in
 PUBLIC = {"source": ("local", "voyage"), "meaning?": (LOCAL,), "rules": [RULES], "split": {"seed": int, "A": [int], "B": [int]},
           "reactive": {**{arm: {kind: [PAIR] for kind in ("message", "summary", "either")} for arm in ("text", "vector")},
                        "cutoffs": [int], "paired": [{key: PAIR for key in ("both", "text only", "vector only", "neither")}],
-                       "facts": [REACTIVE_CASE], "superseded": [REACTIVE_CASE], "seconds": STATS, "timeouts": int, "time bar": ("reached", "not reached", UNKNOWN), "recall bars": [BAR]},
+                       "facts": [REACTIVE_CASE], "superseded": [REACTIVE_CASE], "seconds": STATS, "timeouts": int, "not timed": int, "time bar": ("reached", "not reached", UNKNOWN), "recall bars": [BAR]},
           "changed": REPLAY, "built": {"note": (BUILT,), "injected": COUNT, "tokens": STATS, "reasons": {key + "?": int for key in stage0_arms.BLOCK["why"]},
                                       "case reasons": {key + "?": int for key in stage0_arms.BLOCK["why"]}, "case table": CASE_TABLE},
           "reminder": {**REPLAY, "note": (REMINDER,), "patterns?": stage0_arms.PUBLIC["rule_patterns?"],
@@ -128,7 +129,7 @@ def reason(*parts):
 
 def timed(part):
     """Did this search run to its end or to its time limit? A cut search is not measured, but it was slow."""
-    return bool(part) and (part.get("reason") in (None, "scan_cut") or part["timeout"])
+    return bool(part) and ("timeout" in part and (part.get("reason") in (None, "scan_cut") or part["timeout"]))
 
 
 def state(frame, row, measurement, target=None):
@@ -137,7 +138,7 @@ def state(frame, row, measurement, target=None):
         return refusal
     if row.get("absent", {}).get(target, 0):
         return "absent"
-    if target and (frame.get("out_of_prompt") is False or frame.get(target + "_in_tail", 0)
+    if target and (target == "sources" and frame.get("out_of_prompt") is False or frame.get(target + "_in_tail", 0)
                    or target in measurement.get("in_prompt", []) or target in row.get("changed", {}).get("in_prompt", [])):
         return PROMPT
     return None
@@ -189,9 +190,10 @@ def reactive(cases):
                 b, s = rank(f, r, arm, target, "summary")
                 entry[arm][target] = dict(result(a if not measured(a) else b if not measured(b) else FOUND if m or s else MISS), message=m, summary=s)
         table["facts" if f["cohort"] == "fact" else "superseded"].append(entry)
-    ran = [part for f, r in cases if not reason(f, r, {}) and timed(part := r.get("reactive", {}).get("vector"))]
+    asked = [r.get("reactive", {}).get("vector") for f, r in cases if f["cohort"] in ("fact", "superseded", "no_answer")]
+    ran = [part for part in asked if timed(part)]  # also where the prompt was refused afterwards
     times = [part["seconds"] for part in ran]
-    table["timeouts"] = sum(part["timeout"] for part in ran)
+    table["timeouts"], table["not timed"] = sum(part["timeout"] for part in ran), len(asked) - len(ran)
     table["seconds"] = stats(times)
     table["time bar"] = UNKNOWN if len(times) < 5 else "reached" if table["seconds"]["p95"] <= 2 else "not reached"
     table["recall bars"] = [bar(table["vector"]["either"][2]["all"], k, 100) for k in (25, 80)]
@@ -201,7 +203,8 @@ def reactive(cases):
 def eligible_items(part, floor, reminder):
     eligible = [c for c in part["candidates"] if c["similarity"] >= floor and (not reminder or c.get("rule_like"))]
     pool = part["pool"]
-    unsure = len(eligible) < 3 and pool["chunks"] == pool["limit"] and pool.get("lowest", floor) >= floor
+    capped = sum(c["tokens"] for c in eligible[:3]) > 500  # the list ends at a known item: nothing beyond the pool gets in
+    unsure = len(eligible) < 3 and not capped and pool["chunks"] == pool["limit"] and pool.get("lowest", floor) >= floor
     return eligible, unsure
 
 
@@ -378,7 +381,7 @@ def reading(record, seed, hosted=None):
             if r.get("ungrouped") and r["turn"] in by_turn:
                 f, old = by_turn[r["turn"]]
                 paired.append((replay(f, old, old.get("changed"), floor)[0], replay({}, r, r.get("changed"), floor)[0]))
-    out["ungrouped"] = {"note": UNGROUPED, **{key: count(next((s for s in (a, b) if s != FOUND and s != MISS), None)
+    out["ungrouped"] = {"note": UNGROUPED, **{key: count(next((s for s in sorted((a, b), key=measured) if s != FOUND and s != MISS), None)
                                                        or (FOUND if (a, b) == shape else MISS) for a, b in paired)
                                              for key, shape in zip(("both", "grouped only", "alone only", "neither"),
                                                                    ((FOUND, FOUND), (FOUND, MISS), (MISS, FOUND), (MISS, MISS)))}}
@@ -388,7 +391,7 @@ def reading(record, seed, hosted=None):
         questions = []
         for f, r in cases:
             h, hf = other.get(f["case"], {}), frames.get(f["case"], {})
-            if any(row.get("reactive", {}).get("query") != "question" for row in (r, h)):
+            if f["turn"] != hf.get("turn") or any(row.get("reactive", {}).get("query") != "question" for row in (r, h)):
                 continue
             for target in {"fact": ("sources",), "superseded": ("old", "new")}.get(f["cohort"], ()):
                 ranks = [[rank(base, row, "vector", target, kind) for kind in ("message", "summary")] for base, row in ((f, r), (hf, h))]
@@ -414,8 +417,8 @@ def both(pair):
     return shown(pair["all"]) + ("" if pair["all"] == pair["unflagged"] else f' | without flagged cases: {shown(pair["unflagged"])}')
 
 
-def barred(value):
-    return f'at least {value["k"]} of {value["n"]}: {value["verdict"]}'
+def barred(value, tally):
+    return f'at least {value["k"]} of {value["n"]}: {value["verdict"]}. Read: {shown(tally)}'
 
 
 def spread(value, digits=0):
@@ -438,14 +441,17 @@ def replay_lines(table):
     if table["floor"] is None:
         return [f'No floor from 0.00 to 1.00 is silent on 95% of HALF A: {shown(table["choice"])}. Nothing is read.']
     rows = [f'Floor {table["floor"]:.2f}, chosen on HALF A: silent {shown(table["choice"])}',
-            f'HALF B silent: {barred(table["bar"])}. {shown(table["silence"])}, {GROUPS}',
+            f'Bar, HALF B silent: {barred(table["bar"], table["silence"])}, {GROUPS}',
             f'HALF B groups that are silent on at least 90%: {shown(table["group interval"])}',
             "HALF B by group (silent/measured): " + ", ".join(f'{g["group"]}: {g["silence"]["found"]}/{g["silence"]["measured"]}' for g in table["groups"]),
             f'Lowest, middle, highest group: {table["lowest middle highest"]}',
             f'Tokens when it speaks: {spread(table["speaking tokens"])}; over all: {spread(table["all tokens"])}; seconds: {spread(table["seconds"], 2)}',
             "Tokens times turns until compacted: {}; turns still open, a lower bound: {}".format(*table["replayed tokens"].values())]
     if "recall bars" in table:
-        rows += [f'Bar, fact cases: {barred(b)}' for b in table["recall bars"]] + [f'Bar, silent on no_answer cases: {barred(table["no answer bar"])}']
+        cases, none = table["case table"]["counts"], count([])
+        fact, silent = (cases.get(cohort, {}).get(key, {}).get("all", none) for cohort, key in (("fact", "sources"), ("no_answer", "silent")))
+        rows += [f'Bar, fact cases: {barred(b, fact)}' for b in table["recall bars"]] + [f'Bar, silent on no_answer cases: {barred(table["no answer bar"], silent)}']
+        rows.append(COPIES)
         rows += [f'If the floor were {s["floor"]:.2f}: HALF B silent {shown(s["silence"])}; fact {shown(s["fact"]["all"])}' for s in table["sensitivity"]]
     return rows + case_lines(table["case table"], table["case table"]["cases"])
 
@@ -459,8 +465,8 @@ def text(data):
         rows += [f"{name}, {kind}: " + " | ".join(f'{p["all"]["found"]} of {p["all"]["measured"]}' for p in part[arm][kind]) for kind in ("message", "summary", "either")]
         rows.append(f'{name}, either, first 8: {both(part[arm]["either"][2])}')
     rows += [f"Within {cut}: " + ", ".join(f'{key} {p["all"]["found"]}' for key, p in pairs.items()) for cut, pairs in zip(CUTS, part["paired"])]
-    rows += [f"Bar, with vectors, first 8: {barred(b)}" for b in part["recall bars"]]
-    rows.append(f'Bar, seconds at most 2.0 at p95: {part["time bar"]}. {spread(part["seconds"], 2)}; {part["timeouts"]} timed out')
+    rows += [f'Bar, with vectors, first 8: {barred(b, part["vector"]["either"][2]["all"])}' for b in part["recall bars"]]
+    rows.append(f'Bar, seconds at most 2.0 at p95: {part["time bar"]}. {spread(part["seconds"], 3)}; {part["timeouts"]} timed out; {part["not timed"]} not timed')
     for case in part["facts"] + part["superseded"]:
         rows.append(f'  case {case["case"]}{" [flagged]" if case["flagged"] else ""}: ' + "; ".join(
             f'{arm} {target} ' + (f'message {v["message"]}, summary {v["summary"]}' if measured(v["state"]) else v.get("reason", v["state"]))

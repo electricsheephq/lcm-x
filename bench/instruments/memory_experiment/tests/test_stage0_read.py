@@ -247,9 +247,62 @@ def test_a_search_cut_by_time_is_slow_not_absent():
     cases = [(f := case(i), case_arm(f, recall(1), part)) for i, part in enumerate(parts)]
     cases[0][1]["absent"] = {"sources": 1}  # nothing to find, but the time counts
     part = reading.reading(record(cases=cases), 0)["reactive"]
-    assert part["seconds"] == {"n": 5, "p50": 0.1, "p95": 8.0} and part["timeouts"] == 1
+    assert part["seconds"] == {"n": 5, "p50": 0.1, "p95": 8.0} and (part["timeouts"], part["not timed"]) == (1, 1)
     assert part["time bar"] == "not reached"
     counts(part["vector"]["either"][2]["all"], 3, 3, 3)
+
+
+def test_a_search_before_a_refused_prompt_took_its_time():
+    cases = [(f := case(i), case_arm(f, recall(1), {**recall(1), "seconds": .2})) for i in range(6)]
+    cases[5][1].update(reason="the prompt could not be built")
+    cases[5][1]["reactive"]["vector"]["seconds"] = 2.004
+    data = record(cases=cases)
+    output = reading.reading(data, 0)
+    counts(output["reactive"]["vector"]["either"][2]["all"], 5, 5, 1)
+    assert output["reactive"]["time bar"] == "not reached"
+    assert "Bar, seconds at most 2.0 at p95: not reached. p50 0.200, p95 2.004 (n 6); 0 timed out; 0 not timed" in reading.text(output)
+
+
+@pytest.mark.parametrize("why", ["structured_argument", "kept_out", "empty_query"])
+def test_a_refused_call_is_not_measured(why):
+    pairs = [ordinary(i, i, changed(), changed()) for i in range(10)]
+    for _, row in pairs:
+        row["reminders"].append(dict(row=1, position=[1], reason=why))
+    table = reading.reading(record(pairs), 0)["reminder"]
+    counts(table["silence"], 5, 5, 5)
+    assert table["silence"]["reasons"] == {why: 5} and table["seconds"]["n"] == 5
+
+
+def test_old_and_new_are_in_the_prompt_apart():
+    f = case(0, "superseded", out_of_prompt=False, old_in_tail=1, new_in_tail=0)
+    ranked = {**recall(), "message_ranks": {"old": None, "new": 1}, "summary_ranks": {"old": None, "new": None}}
+    row = case_arm(f, ranked, ranked, changed=changed(candidate(1, .9, targets=["new"])))
+    data = record([ordinary(i, i, changed(), changed()) for i in range(4)], [(f, row)])
+    output = reading.reading(data, 0)
+    seen = output["reactive"]["superseded"][0]["vector"]
+    assert seen["old"]["state"] == P and seen["new"] == {"state": F, "message": 1, "summary": None}
+    assert [output["changed"]["case table"]["cases"][0][k]["state"] for k in ("old", "new")] == [P, F]
+
+
+def test_the_token_cap_decides_what_the_pool_cannot():
+    part = changed(candidate(1, .9, 260), candidate(2, .8, 250, ["sources"]), full=True, lowest=.7)
+    silence, items, _ = reading.replay({}, {}, part, .5)
+    assert silence == N and reading.target_state({}, {}, part, items, .5, "sources") == N
+    assert reading.replay({}, {}, changed(candidate(1, .9, 501), full=True, lowest=.7), .5)[0] == F
+    assert reading.replay({}, {}, changed(full=True, lowest=.7), .5)[0] == U
+
+
+def test_a_turn_is_a_pair_only_when_measured_both_ways():
+    pairs = [ordinary(i, i, changed()) for i in range(10)]
+    data = record(pairs)
+    for i, (_, row) in enumerate(pairs):
+        data["arms"]["rows"].append({**copy.deepcopy(row), "ungrouped": True})
+        if i == 9:
+            row["changed"] = changed(full=True, lowest=1)  # not decided, whatever the floor
+            data["arms"]["rows"][-1]["changed"] = {**changed(), "reason": "scan_cut"}
+    paired = reading.reading(data, 1)["ungrouped"]
+    for key in ("both", "grouped only", "alone only", "neither"):
+        counts(paired[key], 9 * (key == "both"), 9, 1)
 
 
 def test_no_state_leaves_the_counts():
@@ -266,7 +319,7 @@ def test_the_report_is_short_and_plain():
     report = reading.text(reading.reading(data, 0))
     lines = report.splitlines()
     assert len(lines) <= 150 and max(map(len, lines)) <= 420
-    assert "Bar, fact cases: at least 3 of 12: reached" in lines
+    assert "Bar, fact cases: at least 3 of 12: reached. Read: 12 of 12 (95% interval 0.74 to 1.00)" in lines
     assert "  fact, sources: 12 of 12 (95% interval 0.74 to 1.00) | without flagged cases: 11 of 11 (95% interval 0.72 to 1.00)" in lines
     assert "  case 1 fact [flagged]: silent no, sources found, 50 tokens" in lines
     assert "  case 0 fact: injected yes, sources found, 40 tokens" in lines
@@ -322,6 +375,11 @@ def test_voyage_same_questions_only():
     hosted["arms"]["vectors"] = "voyage"
     hosted["arms"]["rows"][0]["reactive"]["vector"] = recall(4)
     hosted["arms"]["rows"][1]["reactive"]["vector"]["reason"] = "cache_miss"
+    cases.append((f := case(4), case_arm(f, recall(3), recall(2, 1))))
+    for data, turn in ((local, 1004), (hosted, 2004)):  # the same number, another turn
+        data["cases"].append({**f, "turn": turn})
+        data["moments"].append(dict(turn=f["moment"], build_seconds=.1))
+        data["arms"]["rows"].append(copy.deepcopy(cases[-1][1]))
     local["arms"]["rows"][2]["reactive"]["query"] = "turn_message"
     local["arms"]["rows"][3]["reactive"]["vector"]["reason"] = "no_vectors"
     assert reading.reading(local, 0, hosted)["voyage"]["questions"] == [
