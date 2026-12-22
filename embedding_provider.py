@@ -1507,6 +1507,11 @@ class VoyageProvider(_ResilientProvider):
         )
 
 
+# The statuses an OpenAI-compatible or Ollama endpoint gives an input over the model's
+# limit; docs/embeddings-setup.md records Ollama answering 413 (#3751).
+_SPLIT_REJECTION_STATUSES = (400, 413)
+
+
 def _embed_splitting_rejected_requests(
     provider: Any,
     texts: tuple[str, ...],
@@ -1517,12 +1522,14 @@ def _embed_splitting_rejected_requests(
     """Send ``texts`` in one request and retry a rejected request in halves (#3751).
 
     The OpenAI-compatible and Ollama endpoints reject a whole request with HTTP 400
-    when one input is over the model's input limit. As the Voyage chunk path does
-    (#3235), a rejected request is split in two and each half sent on its own, so
-    only the input the provider rejects stays without a vector. Each request gets
-    its own dispatch hook call, and every rejection is settled through
-    ``callbacks.after_rejection``: ``will_retry`` is true when its pieces are sent
-    again, false for a lone rejected input. Nothing is truncated to fit.
+    (Ollama can answer 413) when one input is over the model's input limit. As the
+    Voyage chunk path does (#3235), a rejected request is split in two and each half
+    sent on its own, so only the input the provider rejects stays without a vector.
+    Each request gets its own dispatch hook call, and every rejection, a lone input
+    in the first request included, is settled through ``callbacks.after_rejection``:
+    ``will_retry`` is true when its pieces are sent again, false for a lone rejected
+    input. Nothing is truncated to fit. A tree with no accepted request records one
+    breaker failure.
 
     The tree has at most one leaf per input. ``4 * (ceil(log2(n)) + 1)`` rejections
     bound the requests one batch can cost; past that the last rejection is raised as
@@ -1534,13 +1541,13 @@ def _embed_splitting_rejected_requests(
     deadline = time.monotonic() + max(0.0, float(provider.timeout))
     rejections_left = 4 * ((len(texts) - 1).bit_length() + 1)
     pending: list[tuple[int, ...]] = [tuple(range(len(texts)))]
-    split_request = False
+    rejected_piece = False
     accepted_piece = False
     while pending:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise EmbeddingProviderError(f"{provider_name} operation deadline exceeded")
-        if split_request and callbacks.stop_requested is not None and callbacks.stop_requested():
+        if rejected_piece and callbacks.stop_requested is not None and callbacks.stop_requested():
             # A rejection was settled and its pieces were never dispatched;
             # the caller releases them. Accepted pieces were already yielded.
             return
@@ -1550,7 +1557,6 @@ def _embed_splitting_rejected_requests(
         def send(
             piece: tuple[int, ...] = piece,
             remaining: float = remaining,
-            can_split: bool = can_split,
         ) -> list[list[float]] | EmbeddingProviderError:
             nonlocal rejections_left
             try:
@@ -1561,7 +1567,7 @@ def _embed_splitting_rejected_requests(
                     before_transport=partial(callbacks, piece),
                 )
             except EmbeddingProviderError as exc:
-                if getattr(exc, "status_code", None) != 400:
+                if getattr(exc, "status_code", None) not in _SPLIT_REJECTION_STATUSES:
                     raise
                 rejections_left -= 1
                 if rejections_left == 0:
@@ -1574,8 +1580,6 @@ def _embed_splitting_rejected_requests(
                         exhausted.__cause__ = exc
                         return exhausted
                     raise exhausted from exc
-                if not (can_split or split_request):
-                    raise
                 # The endpoint rejected this piece definitively. Let the
                 # siblings run without changing the breaker count.
                 return exc
@@ -1584,9 +1588,9 @@ def _embed_splitting_rejected_requests(
         if isinstance(outcome, ChunkRejectionBudgetExhausted):
             raise outcome
         if isinstance(outcome, EmbeddingProviderError):
+            rejected_piece = True
             callbacks.after_rejection(outcome, can_split)
             if can_split:
-                split_request = True
                 midpoint = len(piece) // 2
                 pending.extend((piece[midpoint:], piece[:midpoint]))
             continue
@@ -1600,9 +1604,9 @@ def _embed_splitting_rejected_requests(
             provider._dim = len(vector)
         accepted_piece = True
         yield EmbeddedDocumentBatch(piece, tuple(tuple(vector) for vector in outcome))
-    # A lone rejection or budget exhaustion raises before this point.
-    # Only a completed split tree can reach here without an acceptance.
-    if split_request and not accepted_piece:
+    # Budget exhaustion raises before this point. A completed tree, a lone
+    # rejected input included, counts one breaker failure without an acceptance.
+    if rejected_piece and not accepted_piece:
         provider.breaker.record_failure()
 
 

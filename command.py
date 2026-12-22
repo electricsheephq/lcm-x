@@ -5858,6 +5858,10 @@ def _chunk_backfill_run(
     error: str | None = None
     stop_reason: str | None = None
     retry_after_s, request_by_index = None, {}
+    dispatched_any = False
+    # Automatic passes hold a rejected chunk for the hour, so it is neither resent nor
+    # picked first again on every pass (#3751).
+    hold_rejections = cloud_catchup or incremental
     backoff_lines: list[str] = []
     fallback_failures: dict[str, str] = {}
     built_batches = 0
@@ -5913,7 +5917,7 @@ def _chunk_backfill_run(
             raise ValueError(
                 "active chunk embedding identity changed before backfill dispatch"
             )
-        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
+        deferred = cloud_bad_requests(db_path, identity) if hold_rejections else frozenset()
         if retry_uncertain:
             cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
@@ -5938,7 +5942,8 @@ def _chunk_backfill_run(
                 whole_messages=request_fill > 0,
                 record_progress=incremental, chunk_cache=chunk_cache,
                 partial_window=partial_window, partial_turn=partial_turn,
-                gap_scan_state=gap_scan_state, **({"deferred": deferred} if cloud_catchup else {}),
+                # Base-install passes keep the base call shape while nothing is held.
+                gap_scan_state=gap_scan_state, **({"deferred": deferred} if cloud_catchup or deferred else {}),
             )
             if incremental:
                 _record_chunk_gapfill_walk(conn, identity, gap_scan_state)
@@ -6052,9 +6057,10 @@ def _chunk_backfill_run(
                 transitioned_requests: set[str] = set()
                 latest_request_id: str | None = None
                 published_ids: set[str] = set()
+                split_retry = False
 
                 def before_dispatch(indexes: tuple[int, ...]) -> None:
-                    nonlocal latest_request_id
+                    nonlocal latest_request_id, dispatched_any, identity_superseded, stop_reason
                     normalized = tuple(int(index) for index in indexes)
                     if (
                         not normalized
@@ -6074,6 +6080,16 @@ def _chunk_backfill_run(
                             )
                         except EmbeddingPrivacyPolicyError as exc:
                             raise ProviderPreDispatchError(str(exc)) from exc
+                    if split_retry:
+                        # A split retry sends more text after the batch's first
+                        # request: only while this chunk profile is still active.
+                        current = _chunk_current_profile(conn)
+                        if current is None or current["identity_hash"] != identity:
+                            identity_superseded = True
+                            stop_reason = "identity_superseded"
+                            raise ProviderPreDispatchError(
+                                "active chunk embedding identity changed before a split retry"
+                            )
                     request_id = uuid.uuid4().hex
                     ids = [batch[index][0] for index in normalized]
                     if _mark_dispatched(
@@ -6083,6 +6099,7 @@ def _chunk_backfill_run(
                         raise EmbeddingProviderError(
                             "embedding lease lost before provider dispatch"
                         )
+                    dispatched_any = True
                     indexes_by_request[request_id] = set(normalized)
                     request_by_index.update(
                         (index, request_id) for index in normalized
@@ -6090,7 +6107,7 @@ def _chunk_backfill_run(
                     latest_request_id = request_id
 
                 def after_rejection(exc: EmbeddingProviderError, will_retry: bool) -> None:
-                    nonlocal latest_request_id
+                    nonlocal latest_request_id, split_retry
                     request_id = latest_request_id
                     if request_id is None:
                         raise EmbeddingProviderError("provider rejected a request before dispatch")
@@ -6112,12 +6129,13 @@ def _chunk_backfill_run(
                     for index in indexes:
                         del request_by_index[index]
                     if will_retry:
+                        split_retry = True
                         _mark_inflight(
                             conn, identity, lease, ids,
                             authorized_uncertain_ids=batch_authorized_ids,
                         )
                     else:
-                        if cloud_catchup:
+                        if hold_rejections:
                             cloud_bad_requests(db_path, identity, ids)
                         rejected_indexes.update(indexes)
                         failed.extend((embedded_id, reason) for embedded_id in ids)
@@ -6289,17 +6307,31 @@ def _chunk_backfill_run(
                     rejections_spent = isinstance(
                         exc, (VoyageChunkRejectionBudgetExhausted, ChunkRejectionBudgetExhausted)
                     )
-                    # A splitting provider raises a 400 only for a lone chunk it
-                    # rejected outright: settle it as a rejection, not as an
-                    # unknown outcome, so a later ordinary run retries it (#3751).
-                    lone_rejection = status_code == 400 and getattr(
-                        provider, "splits_rejected_requests", False
+                    # OpenAI-compatible or Ollama split tree out of rejections (#3751):
+                    # an automatic pass holds every unresolved chunk of the batch for
+                    # the hour; a manual run leaves them uncertain, as one rejected
+                    # request does without the split, so later runs move past them.
+                    spent_split = isinstance(exc, ChunkRejectionBudgetExhausted)
+                    unsent_uncertain = (
+                        spent_split and not hold_rejections and not lease_lost
+                        and latest_request_id is not None
                     )
+                    if unsent_uncertain:
+                        unsent_ids = [batch[index][0] for index in exc.pending_indexes]
+                        if _mark_dispatched(
+                            conn, identity, lease, unsent_ids, latest_request_id,
+                            authorized_uncertain_ids=batch_authorized_ids,
+                        ) != len(unsent_ids):
+                            lease_lost = True
+                            stop_reason = "lease_lost"
+                        indexes_by_request[latest_request_id].update(exc.pending_indexes)
+                        request_by_index.update(
+                            (index, latest_request_id) for index in exc.pending_indexes
+                        )
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
-                        or rejections_spent
-                        or lone_rejection
+                        or (rejections_spent and not unsent_uncertain)
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -6308,7 +6340,7 @@ def _chunk_backfill_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
-                        if cloud_rejection and status_code == 400:
+                        if (cloud_rejection and status_code == 400) or (spent_split and hold_rejections):
                             cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
@@ -6322,8 +6354,12 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                     if not lease_lost:
-                        if rejections_spent:
+                        if rejections_spent and not unsent_uncertain:
                             failed.extend((batch[index][0], reason) for index in exc.pending_indexes)
+                            if spent_split and hold_rejections:
+                                cloud_bad_requests(
+                                    db_path, identity, (batch[index][0] for index in exc.pending_indexes)
+                                )
                         for index, item in enumerate(batch):
                             if index in request_by_index:
                                 continue
@@ -6347,6 +6383,8 @@ def _chunk_backfill_run(
                     ):
                         error = str(exc)
                         stop_reason = "privacy_refused"
+                        break
+                    if identity_superseded:
                         break
                     if (
                         request_fill > 0 and not backoff_lines
@@ -6486,7 +6524,9 @@ def _chunk_backfill_run(
     if request_fill > 0:
         report["outer_batches"] = built_batches
     if cloud_catchup:
-        report.update(retry_after_s=retry_after_s, dispatched=bool(request_by_index or failed))
+        # A split retry can end before its first smaller request; the rejected
+        # request still counts as dispatched (#3751).
+        report.update(retry_after_s=retry_after_s, dispatched=bool(dispatched_any or request_by_index or failed))
         report["held_only"] = bool(not retry_uncertain and pending and not documents and not privacy_withheld)
     if backoff_lines:
         return "\n".join([_chunk_backfill_report(**report), *backoff_lines])
