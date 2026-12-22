@@ -82,7 +82,7 @@ def store(tmp_path, n=70, summaries=True, hosted=True):
 def call(tmp_path, db, model, name, *extra, processes=2, asynchronous=False):
     work, out = tmp_path / (MARKER + "work" + name), tmp_path / (MARKER + "out" + name)
     args = [sys.executable, "-B", str(model.parent / "modules" / "fastembed.py"), "stage0-local", "--store", str(db), "--work", str(work),
-            "--out", str(out), "--model-cache", str(model), "--processes", str(processes), *map(str, extra)]
+            "--out", str(out), "--model-cache", str(model), "--processes", str(processes), "--allow-estimate", *map(str, extra)]
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if asynchronous:
         return p, work, out
@@ -105,6 +105,10 @@ def vectors(db):
 
 def test_copy_parallel_moment_and_operator_config(tmp_path, model, monkeypatch):
     db, payloads, ids = store(tmp_path)
+    with closing(sqlite3.connect(db)) as conn, conn:  # a snapshot from before the stem index, during a live backfill
+        conn.execute("DROP TABLE messages_fts_stem")
+        conn.execute("INSERT INTO metadata(key, value) VALUES ('lcm_embedding_backfill_claim', ?)",
+                     (json.dumps({"lease_id": "other", "claimed_at": time.time(), "expires_at": time.time() + 600}),))
     before = db.read_bytes(), db.stat().st_mtime_ns
     home = Path(os.environ["HOME"])
     (home / "config.yaml").write_text("lcm:\n  embedding_provider: voyage\n  embedding_storage_dtype: int8\n")
@@ -116,6 +120,7 @@ def test_copy_parallel_moment_and_operator_config(tmp_path, model, monkeypatch):
     assert code == 0, err
     r = record(out)
     assert r["model"] == "BAAI/bge-small-en-v1.5" and r["batch_size"] == 32
+    assert r["counter"] == "estimate" and r["over_limit"] is False
     assert r["chunks"]["cut"] == 1 and r["summaries"]["embedded"] == 1
     assert r["messages"] == {"local": len(ids), "source": 1, "both": 1, "local_only": len(ids) - 1, "source_only": 0}
     assert r["query_hit"] and all(t["equal"] for t in r["tables"].values())
@@ -196,6 +201,31 @@ def test_worker_failure_and_sigterm(tmp_path, model, mode):
         assert not (out / "stage0-local.json").exists()
 
 
+def test_the_exact_counter_is_required_before_any_work(tmp_path, model):
+    from bench.instruments.exact_rerun_rehearsal.safety import SocketGuard
+    from bench.instruments.memory_experiment import chain
+    from types import SimpleNamespace
+
+    db, _, _ = store(tmp_path)
+    args = SimpleNamespace(store=db, work=tmp_path / "w", out=tmp_path / "o", model_cache=model, processes=1,
+                           time_limit_hours=1, first=5, allow_estimate=False)
+    with chain.fixed_counter(None, offline=True) as kind:
+        pass
+    if kind == "exact":
+        pytest.skip("this environment has the exact counter")
+    with pytest.raises(Exception, match="exact token counter is not available"):
+        local.run(args, SocketGuard())
+    assert not args.work.exists() and not args.out.exists()
+
+
+def test_checks_past_the_limit_are_recorded(tmp_path, model):
+    db, _, _ = store(tmp_path)
+    (model / "mutate").write_text("late")
+    code, _, out, err = call(tmp_path, db, model, "late", "--time-limit-hours", 0.003)
+    assert code == 0, err
+    assert record(out)["over_limit"] is True and record(out)["stopped"] is None
+
+
 def test_missing_model(tmp_path, model):
     db, _, _ = store(tmp_path, hosted=False)
     (model / "weights.onnx").rename(model / "missing")
@@ -259,5 +289,8 @@ def test_slices_keep_the_order_of_the_texts():
     assert all(len(part) <= local.SLICE for part in seen)
     # Each slice holds neighbours in length, so that a short text is not padded to a long one.
     assert all(max(map(len, part)) - min(map(len, part)) <= 25 for part in seen)
-    for send, _ in pipes:
-        send.close()
+    assert len(pipes) == 3
+    with pytest.raises(Exception, match="timed out"):
+        local.encode_parallel(children, pipes, texts, 0)
+    with pytest.raises(Exception, match="earlier batch is unfinished"):
+        local.encode_parallel(children, pipes, texts, time.monotonic() + 20)

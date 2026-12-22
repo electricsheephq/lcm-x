@@ -246,11 +246,17 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --model-cache "$MODEL_CACHE" --processes 6 --time-limit-hours 2 --first 5000
 ```
 
+The product's token counter decides where a long message is split. The exact one must be available offline;
+`--allow-estimate` permits the product's own estimate instead, and the record says which was used.
+
 Use a closed source snapshot and a pre-warmed FastEmbed cache. The new private copy contains the product's
 conversational chunk and summary vectors for its default local model. Use its `lcm.db` with `stage0 --carry-vectors`
 and the original snapshot's payload folder. `stage0-local.json` records counts, model identity, checksums and timing.
 One process gives the product's own vectors exactly. With several, texts of similar length are encoded
 together, which changes a value by less than 0.001 (cosine above 0.999999 on 4,578 generated texts).
+The time limit ends the embedding, between batches; the checks of a finished copy may run past it, and the
+record then says `over_limit`. The projection is characters a second in the first part, so a small `--first`
+(start-up counts) makes it too long, and a huge unbroken text (cut by the model) too short.
 Projection or time-limit stops return nonzero and leave the private working copy for inspection;
 a failed run leaves it too, and its operator removes it. Empty corpora have
 no possible query hit. Label numbers from this copy `default install, local model`.

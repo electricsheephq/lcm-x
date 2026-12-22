@@ -76,6 +76,9 @@ if __name__ == "__main__":
 
         def changed(db, *args):
             provider = embed(db, *args)
+            if (cache / "mutate").read_text() == "late":
+                time.sleep(11)
+                return provider
             with closing(sqlite3.connect(db)) as conn:
                 sql = ("UPDATE messages SET content='changed' WHERE store_id=1" if (cache / "mutate").read_text() == "message"
                        else "UPDATE lcm_chunk_vectors SET vec=zeroblob(length(vec))")

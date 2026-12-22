@@ -23,6 +23,7 @@ from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, private_file, source_store
 
 from . import asof
+from .chain import fixed_counter
 
 LABEL = "default install, local model"
 POLICY = "conversational"
@@ -33,7 +34,7 @@ FAILURES = ("worker", "invalid_vector", "backfill")
 COUNTS = {"found": int, "embedded": int, "failed": dict.fromkeys(FAILURES, int), "characters": int}
 TIMING = {"seconds": read.number, "characters": int}
 PUBLIC = {"label": (LABEL,), "model": ("BAAI/bge-small-en-v1.5",), "dimension": int,
-          "provider": ("fastembed",), "content_policy": (POLICY,), "dtype": ("float32",),
+          "provider": ("fastembed",), "content_policy": (POLICY,), "counter": ("exact", "estimate"), "dtype": ("float32",),
           "versions": dict.fromkeys(("fastembed", "onnxruntime"), lambda v: isinstance(v, str) and
                                     re.fullmatch(r"[0-9][0-9a-zA-Z.+-]{0,40}", v) is not None),
           "model_sha256": read.keyed_hash, "tokenizer_sha256": read.keyed_hash,
@@ -43,7 +44,7 @@ PUBLIC = {"label": (LABEL,), "model": ("BAAI/bge-small-en-v1.5",), "dimension": 
           "processes": int, "batch_size": int, "time_limit_hours": read.number,
           "tables": {t: {"source": {"count": int, "sha256": read.keyed_hash},
                          "copy": {"count": int, "sha256": read.keyed_hash}, "equal": bool} for t in TABLES},
-          "bytes": int, "query_hit": bool, "stopped": lambda v: v in (None, "projection", "time_limit", "backfill")}
+          "bytes": int, "query_hit": bool, "over_limit": bool, "stopped": lambda v: v in (None, "projection", "time_limit", "backfill")}
 
 
 def batch_size(processes):
@@ -57,6 +58,7 @@ def arguments(commands):
     parser.add_argument("--processes", type=int, default=6)
     parser.add_argument("--time-limit-hours", type=float, default=2)
     parser.add_argument("--first", type=int, default=5000)
+    parser.add_argument("--allow-estimate", action="store_true")
 
 
 def tables(conn):
@@ -70,7 +72,9 @@ def copy_store(source, db):
         for table in (*reversed(asof.VECTOR_PARENTS), "lcm_embedding_backfill_inflight"):
             if table in present:
                 conn.execute(f"DELETE FROM {table}")
-        conn.execute("DELETE FROM metadata WHERE substr(key, 1, ?) = ?", (len(asof.CATCHUP), asof.CATCHUP))
+        # The claim: a snapshot taken during a live backfill still holds that worker's lease.
+        conn.execute("DELETE FROM metadata WHERE substr(key, 1, ?) = ? OR key = 'lcm_embedding_backfill_claim'",
+                     (len(asof.CATCHUP), asof.CATCHUP))
         conn.commit()
 
 
@@ -169,7 +173,7 @@ def pool(processes, model, cache):
                     child.start()
                     children.append(child)
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-        yield children, pipes
+        yield children, list(pipes)
     finally:
         signal.pthread_sigmask(signal.SIG_BLOCK, signals)
         try:
@@ -191,7 +195,11 @@ def encode_parallel(children, pipes, texts, deadline):
     # and give a worker its next slice when it returns one.
     order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
     slices = [order[i:i + SLICE] for i in range(0, len(order), SLICE)]
-    vectors, busy, idle = [None] * len(texts), {}, list(pipes)
+    # A batch that did not finish keeps the pipes: they may still hold its replies, which a later batch must not read.
+    vectors, busy, idle = [None] * len(texts), {}, pipes[:]
+    pipes.clear()
+    if not idle:
+        raise RehearsalError("an earlier batch is unfinished")
     while slices or busy:
         while slices and idle:
             send, receive = idle.pop()
@@ -206,6 +214,7 @@ def encode_parallel(children, pipes, texts, deadline):
             for i, vector in zip(part, receive.recv(), strict=True):
                 vectors[i] = vector
             idle.append((send, receive))
+    pipes.extend(idle)
     return vectors
 
 
@@ -369,7 +378,7 @@ def verify_copy(db, config, provider, record, source_checksums, source_covered):
                     raise RehearsalError("stored local vector invalid")
         caps = probe_capabilities(conn, db)
         asof.check_vectors(conn)
-        if not (caps.fts_messages and caps.fts_nodes and caps.stem and caps.embeddings and caps.chunks):
+        if not (caps.embeddings and caps.chunks):  # each rebuilt moment makes its own word indexes
             raise RehearsalError("local copy read-only capabilities missing")
     with closing(open_readonly_connection(db)) as conn:
         with closing(ReadOnlyMessageStore(db, conn, config=config, hermes_home=os.environ["HERMES_HOME"],
@@ -408,7 +417,8 @@ def run(args, guard):
     record = dict(label=LABEL, model=config.embedding_model, content_policy=POLICY, provider="fastembed", dtype="float32",
                   processes=args.processes, batch_size=batch_size(args.processes), time_limit_hours=args.time_limit_hours, stopped=None)
     # FastEmbed imports urllib3, which opens a socket at import only to look for IPv6; the guard counts any socket.
-    with quiet_fds(), patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), patch.object(socket, "has_ipv6", False), asof.new_output(out), source_store(args.store) as (source, _):
+    with quiet_fds(), patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), patch.object(socket, "has_ipv6", False), \
+            fixed_counter(None if args.allow_estimate else "exact", offline=True) as record["counter"], asof.new_output(out), source_store(args.store) as (source, _):
         work.mkdir(mode=0o700)
         copy_store(source, db)
         source_checksums, source_covered = checksums(source), covered(source)
@@ -419,6 +429,8 @@ def run(args, guard):
         verify_copy(db, config, provider, record, source_checksums, source_covered)
         record["total"] = dict(seconds=time.monotonic() - started,
                                characters=sum(record[k]["characters"] for k in ("chunks", "summaries")))
+        # The limit is there to end a long embedding. A finished copy is not thrown away for its last checks.
+        record["over_limit"] = record["total"]["seconds"] > args.time_limit_hours * 3600
         record["bytes"] = db.stat().st_size
         guard.check()
         read.validate(record, PUBLIC, "stage0-local.json")
