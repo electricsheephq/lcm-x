@@ -57,7 +57,7 @@ MODEL_ID = re.compile(r"(?:(?:anthropic|openai|openai-codex|google|openrouter)/)
                       r"gpt-[0-9](?:[.][0-9])?(?:-(?:sol|astra|terra|luna|mini|nano|codex))?|"
                       r"gemini-[0-9](?:[.][0-9])?(?:-(?:pro|flash|carbon|neon))?)"
                       r"(?:-20[0-9]{6})?(?:\[1m\])?")
-PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,), "system_denies_network?": bool,
+PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,), "system_denies_network?": bool, "query_cache?": ("voyage", "stub"),
           "model_sha256?": read.keyed_hash, "tokenizer_sha256?": read.keyed_hash, "dimension?": int,
           "model": (*stage0_embed.MODELS, "BAAI/bge-small-en-v1.5"), "counter": ("exact", "estimate"),
           "calls_per_turn": int, "ungrouped": int, "seed": int, "rows": [ROW],
@@ -324,6 +324,7 @@ class Arms:
             with closing(sqlite3.connect((args.cache / "queries.sqlite3").absolute().as_uri() + "?mode=ro", uri=True)) as cache:
                 provider, _ = decoded(cache.execute("SELECT config FROM metadata WHERE id=1").fetchone()[0])
             self.cache_info = provider, dimensions
+            self.record["query_cache"] = provider  # "stub": made-up query vectors, whose ranks mean nothing
             provider_name = "voyage"
         self.record["model"] = model
         self.settings = dict(embeddings_enabled=True, embedding_provider=provider_name, embedding_model=model,
@@ -603,8 +604,8 @@ class Arms:
                     continue
                 case = case or {}
                 targets = member_targets(case)
-                try:
-                    found = prompt.evidence(base, {**case, "question": case.get("question", query)}, tools)
+                try:  # what is pushed comes with the turn, so its own text takes the room, not a written question
+                    found = prompt.evidence(base, {**case, "question": query}, tools)
                     prompt.render(base, found, "A", case, tools["A"])
                 except prompt.Refused as exc:
                     entry["reason"] = exc.reason

@@ -454,6 +454,7 @@ def test_voyage_cache_only_and_miss(tmp_path, monkeypatch):
     assert miss["reactive"]["vector"]["reason"] == "cache_miss" and "hits" not in miss["reactive"]["vector"]
     assert "hits" in miss["reactive"]["text"] and no_question["reason"] == "no_question"
     assert seen == ["ferry history?", "ferry history?", "unknown?", "unknown?"]
+    assert record["arms"]["query_cache"] == "stub"  # a reader of the record alone can tell
     assert all("block" not in row and "changed" not in row for row in (first, miss, no_question))
     bad = tmp_path / "bad"
     bad.mkdir()
@@ -506,7 +507,23 @@ def test_cut_and_equal_reported_scores(story, fake, tmp_path, monkeypatch):
     assert absent["reactive"]["text"]["queries_cut"] == 0
 
 
+def test_the_prompt_of_the_pushed_forms_holds_the_turn_not_the_question(story, fake, tmp_path, monkeypatch):
+    asked, original = [], arms.prompt.evidence
+    monkeypatch.setattr(arms.prompt, "evidence", lambda base, case, tools: asked.append(case["question"]) or original(base, case, tools))
+    written = next(c for c in story.cases if c["cohort"] == "no_answer")
+    with closing(sqlite3.connect(story.db)) as conn:
+        turn, = conn.execute("SELECT content FROM messages WHERE store_id=?", (written["turn"],)).fetchone()
+    assert turn != written["question"]
+    measure(story, tmp_path)
+    assert turn in asked
+
+
 def test_off_record_bytes(story, tmp_path, monkeypatch):
+    from hermes_lcm import tokens
+
+    monkeypatch.setattr(tokens, "_encoder", None)
+    monkeypatch.setattr(tokens, "_encoder_ready", False)
+    monkeypatch.setattr(tokens, "_load_encoder", lambda: None)
     # Fixed clocks and an absent turn make the legacy bytes entirely deterministic.
     write_cases(story.path, [case("no_answer", 99999, question=MARKER)])
     monkeypatch.setattr(asof.time, "monotonic", lambda: 1.0)
