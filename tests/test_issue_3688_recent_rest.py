@@ -291,3 +291,109 @@ def test_known_head_copy_original_is_reachable(reader):
     block = section(result)["uncovered"]
     assert block["count"] == 5
     assert follow(engine, block)[0] == others | {original}
+
+
+def _populate_window(engine, days, summary):
+    for offset in range(days):
+        day = DAY - timedelta(days=offset)
+        leaf(engine, day, summary)
+        for i in range(5):
+            append(engine, day + timedelta(seconds=i + 1))
+
+
+def _without_hints(engine, period, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(recent, "_recent_load_rest", lambda *a: None)
+        return read(engine, period, limit=200)
+
+
+def _text_chars(result):
+    return sum(len(s["content"]) for s in result["sections"])
+
+
+def _full_hints(result):
+    return sum("load_rest" in s.get("uncovered", {}) for s in result["sections"])
+
+
+@pytest.mark.parametrize("days", [30, 45])
+def test_wide_window_preserves_summary_share(reader, monkeypatch, days):
+    engine, _ = reader
+    _populate_window(engine, days, "long summary " * 1800)
+    period = f"{days + 1}d"
+    _, result = read(engine, period, limit=200)
+    _, base = _without_hints(engine, period, monkeypatch)
+    assert result["returned_sections"] == base["returned_sections"] == days
+    assert [s["period"] for s in result["sections"]] == [s["period"] for s in base["sections"]]
+    assert _full_hints(result) > 0
+    assert _text_chars(result) >= 0.7 * _text_chars(base)
+
+
+def test_little_text_keeps_every_hint(reader, monkeypatch):
+    engine, _ = reader
+    _populate_window(engine, 40, "short summary")
+    _, result = read(engine, "41d", limit=200)
+    _, base = _without_hints(engine, "41d", monkeypatch)
+    assert result["returned_sections"] == base["returned_sections"] == 40
+    assert _text_chars(result) == _text_chars(base)
+    assert _full_hints(result) == 40
+
+
+@pytest.mark.parametrize("size", [7000, 9000])
+def test_carried_month_rollup_keeps_newest_hint(reader, monkeypatch, size):
+    engine, rollups = reader
+    first = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    nodes = []
+    for offset in range(28):
+        day = first + timedelta(days=offset)
+        nodes.append(leaf(engine, day, "short summary " * 5)[1])
+        for i in range(5):
+            append(engine, day + timedelta(seconds=i + 1))
+    rollups.drain_invalidations()
+    token = rollups.upsert_building("month", str(first.date()), CURRENT)
+    assert rollups.mark_ready(token, "m" * size, 4, nodes, "fingerprint")
+    period = "month:2026-02"
+    _, base = _without_hints(engine, period, monkeypatch)
+    payload, result = read(engine, period, limit=200)
+    assert "coverage" in base and "coverage" in result
+    assert result["returned_sections"] == base["returned_sections"] == 29
+    carried = next(s for s in base["sections"] if s.get("period_kind") == "month")
+    assert carried in result["sections"]
+    assert [s.get("period") for s in result["sections"]] == [s.get("period") for s in base["sections"]]
+    assert result["sections"][0]["uncovered"]["load_rest"]
+    assert len(payload) <= result["char_limit"]
+
+
+def test_uncertain_day_hint_is_partial_and_can_shrink(reader, monkeypatch):
+    engine, _ = reader
+    _, node = leaf(engine, DAY, "long summary " * 1800)
+    with engine._dag.connection:
+        engine._dag.connection.execute("UPDATE summary_nodes SET source_ids = 'malformed' WHERE node_id = ?", (node,))
+    for i in range(5):
+        append(engine, DAY + timedelta(seconds=i + 1))
+    _, result = read(engine)
+    day = section(result)
+    assert day["coverage_proof"] == "uncertain"
+    entry, = day["uncovered"]["load_rest"]
+    assert entry["partial"] is True
+    assert (entry["time_from"], entry["time_to"]) == (DAY.timestamp(), (DAY + timedelta(days=1)).timestamp())
+    monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", 1000)
+    _, result = read(engine)
+    block = section(result)["uncovered"]
+    assert block["reason"] == "more_messages"
+    assert "load_rest" not in block
+
+
+def test_full_hint_precedes_extra_node_ids(reader, monkeypatch):
+    engine, _ = reader
+    for i in range(160):
+        leaf(engine, DAY + timedelta(seconds=i), "long summary " * 100)
+    for i in range(5):
+        append(engine, DAY + timedelta(hours=1, seconds=i))
+    monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", 1500)
+    with monkeypatch.context() as m:
+        m.setattr(recent, "_recent_load_rest", lambda *a: None)
+        _, base = read(engine, limit=1)
+    _, result = read(engine, limit=1)
+    assert section(base)["more_node_ids"]
+    assert section(result)["uncovered"]["load_rest"]
+    assert "more_node_ids" not in section(result)

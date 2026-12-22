@@ -1058,11 +1058,13 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 result["fallback_reason"] = "time_zone"
             if sections is None:
                 sections = _compose_sections(days, window, scope)
-            payload = _fit_recent(result.copy(), sections, now, limit, legacy_sections, scope, legacy_bytes, calendar)
-            if payload == legacy_bytes and any(section.load_rest for section in sections):
-                # Optional handles must never force a return to the legacy mapping.
-                sections = [replace(section, load_rest=None) for section in sections]
-                payload = _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar)
+            # Carried rollups may leave less room than the daily labels suggest.
+            # Try smaller hint shares before falling back to the fit without hints.
+            for hint_divisor in (1, 4, 16, 0):
+                payload = _fit_recent(result.copy(), sections, now, limit, legacy_sections, scope,
+                                      legacy_bytes, calendar, hint_divisor=hint_divisor)
+                if payload != legacy_bytes or not any(section.load_rest for section in sections):
+                    break
     except Exception as exc:
         logger.debug("LCM recent snapshot or composition failed", exc_info=True)
         if legacy_bytes is not None:
@@ -1475,7 +1477,8 @@ def _fit_content(fields, parts, budget):
     fields["content_truncated"] |= len(shown) < len(parts)
 
 
-def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar=UTC_CALENDAR):
+def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar=UTC_CALENDAR,
+                *, hint_divisor=1):
     cap = result["char_limit"]
     labels = [section.fields["period"] for section in sections]
     sections = sections[:limit]
@@ -1507,13 +1510,36 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     if budget < 0:
         return legacy_bytes
 
-    # Reserve continuation hints only after the existing section labels fit.
+    needs = []
+    for section in sections:
+        need = 0
+        for index, part in enumerate(section.parts):
+            need += _json_text_cost(part[:cap]) + (4 if index else 0)
+            if need >= cap:
+                break
+        needs.append(need)
+
+    # Reserve legacy rollups that have no matching daily section before sharing space.
+    if hint_divisor and any(section.load_rest for section in sections):
+        matched = {_rollup_identity(field) for field, _ in candidates if field.get("kind") == "rollup"}
+        carried = [legacy for legacy in legacy_sections
+                   if legacy["kind"] == "rollup" and _rollup_identity(legacy) not in matched]
+        if carried:
+            reserved = result.copy()
+            _section_metadata(reserved, result["sections"] + carried, len(labels) + len(carried), False)
+            budget = cap - len(_encode_recent(reserved))
+            if budget < 0:
+                return legacy_bytes
+
+    # Give hints a quarter of the free space, or the space left by all requested text.
+    hint_budget = max(budget // 4, budget - sum(needs)) // hint_divisor if hint_divisor else 0
     for (field, _), section in zip(candidates, sections):
         if section.load_rest:
             for hints in (section.load_rest, {"reason": "more_messages"}):
                 size = len(_encode_recent(hints))
-                if size <= budget:
+                if size <= hint_budget:
                     field["uncovered"] = dict(field["uncovered"], **hints)
+                    hint_budget -= size
                     budget -= size
                     break
 
@@ -1527,14 +1553,6 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
                 budget -= size
             else:
                 omitted_handles = True
-    needs = []
-    for section in sections:
-        need = 0
-        for index, part in enumerate(section.parts):
-            need += _json_text_cost(part[:cap]) + (4 if index else 0)
-            if need >= cap:
-                break
-        needs.append(need)
     today = next((i for i, sec in enumerate(sections)
                   if calendar.day(sec.start) == calendar.day(sec.end) == calendar.day(now)), None)
     fields = [fields for fields, _ in candidates]

@@ -685,10 +685,13 @@ IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_i
 or an uncovered message with `lcm_expand(store_id=...)`. When `uncovered.load_rest`
 is present, call the named `lcm_load_session` with the supplied `session_id`,
 `time_from` and `time_to`, following `next_cursor` with `after_store_id` until done.
-Recent handles use stored write time; these bounds use the same trusted host time
-or stored-time fallback as `lcm_load_session`. Proven head copies may be omitted
-by `lcm_load_session`. A `partial` entry covers a sampled or uncertain section,
-and `load_rest_more_sessions` counts additional sessions without a named call.
+If `uncovered.reason` appears without `load_rest`, there was no room for the call,
+so ask `lcm_recent` for that single day.
+Replayed rows are listed on the day of their trusted host time. These bounds
+use the same trusted host time or stored-time fallback as `lcm_load_session`.
+Proven head copies may be omitted by `lcm_load_session`. A `partial` entry covers
+a sampled or uncertain section, and `load_rest_more_sessions` counts additional
+sessions without a named call.
 Complete legacy answers
 keep their original bytes. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
