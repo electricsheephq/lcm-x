@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import struct
 import time
+import uuid
 from collections import Counter
 from contextlib import closing, contextmanager
 from enum import Enum
@@ -181,13 +182,13 @@ def cache_file(path, provider, dimensions):
         config = json.dumps([provider, dimensions], sort_keys=True)
         if new:
             conn.executescript("""
-                CREATE TABLE metadata (id INTEGER PRIMARY KEY, config TEXT NOT NULL);
+                CREATE TABLE metadata (id INTEGER PRIMARY KEY, config TEXT NOT NULL, cache TEXT NOT NULL);
                 CREATE TABLE vectors (model TEXT, hash TEXT, vector BLOB NOT NULL, PRIMARY KEY(model, hash));
                 CREATE TABLE response_dimensions (model TEXT PRIMARY KEY, dimension INTEGER NOT NULL);
                 CREATE TABLE queries (kind TEXT, public_id TEXT, hash TEXT, reason TEXT, PRIMARY KEY(kind, public_id));
             """)
             with conn:
-                conn.execute("INSERT INTO metadata VALUES (1, ?)", (config,))
+                conn.execute("INSERT INTO metadata VALUES (1, ?, ?)", (config, uuid.uuid4().hex))
         else:
             if conn.execute("SELECT config FROM metadata WHERE id=1").fetchone() != (config,):
                 raise RehearsalError("cache configuration mismatch")
@@ -214,7 +215,7 @@ class CachedQueries:
         self.path, self.model_id, self.dim = Path(path), model, dim
         try:
             with closing(self.connect()) as conn:
-                self.config, = conn.execute("SELECT config FROM metadata WHERE id=1").fetchone()
+                self.config, self.cache = conn.execute("SELECT config, cache FROM metadata WHERE id=1").fetchone()
                 saved_provider, dimensions = json.loads(self.config)
                 if provider not in ("voyage", "stub") or provider != saved_provider or dimensions[model] != dim:
                     raise ValueError("configuration mismatch")
@@ -230,8 +231,8 @@ class CachedQueries:
         try:
             with closing(self.connect()) as conn:
                 # The cache is opened anew for each query: it must still be the one checked at the start.
-                row = conn.execute("SELECT vector FROM vectors, metadata WHERE id=1 AND config=? AND model=? AND hash=?",
-                                   (self.config, self.model_id, digest(text))).fetchone()
+                row = conn.execute("SELECT vector FROM vectors, metadata WHERE id=1 AND config=? AND cache=? AND model=? "
+                                   "AND hash=?", (self.config, self.cache, self.model_id, digest(text))).fetchone()
             if row is not None and self.response_dim:
                 vector = vector_from(row[0], self.response_dim, self.dim)
                 self.hits += 1
@@ -321,7 +322,11 @@ def request(model, dim, text, provider, stats, guard, *, retries=3):
             return vector, status, None, seconds
         guard.check()
         seconds = time.monotonic() - started
-        if reason == "auth" or attempt == retries or not (status == 429 or 500 <= status <= 599):
+        stats["times"].append(seconds)
+        if served not in (None, model):
+            reason = "wrong_model"
+        # As the product: only a 429 is a sure refusal. After a 5xx the provider may have done, and billed, the work.
+        if status != 429 or attempt == retries:
             return None, status, reason, seconds
         time.sleep(2 ** attempt)
 

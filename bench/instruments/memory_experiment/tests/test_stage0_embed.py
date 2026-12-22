@@ -129,7 +129,7 @@ def wire(monkeypatch):
         vector = dict(index=0, embedding=values)
         if "inputs" in body:
             vector = dict(index=0, data=[vector])
-        response = io.BytesIO(json.dumps(dict(data=[vector], usage=dict(total_tokens=5), **settings.extra(body))).encode())
+        response = io.BytesIO(json.dumps({"data": [vector], "usage": dict(total_tokens=5), **settings.extra(body)}).encode())
         response.status, response.headers = 200, {}
         return response
 
@@ -262,7 +262,7 @@ def test_failures_and_retries(story, tmp_path, wire, capsys, caplog, status):
     record = public(tmp_path)
     statuses = {f["status"] for kind in record["kinds"].values() for f in kind["failed"]}
     assert statuses == {status if isinstance(status, int) else 0}
-    expected = 4 if isinstance(status, int) and (status == 429 or status >= 500) else 1
+    expected = 4 if status == 429 else 1  # as the product: a 5xx may follow an accepted, billed request
     counts = [m["requests_sent"] for m in record["models"]]
     if status in (401, 403):
         assert len(wire.requests) == 1 and sum(counts) == 1
@@ -273,6 +273,14 @@ def test_failures_and_retries(story, tmp_path, wire, capsys, caplog, status):
     else:
         assert not pauses
     assert_private(tmp_path, capsys, caplog)
+
+
+def test_failed_requests_are_timed(story, tmp_path, wire, monkeypatch):
+    now = iter(range(0, 10_000, 3))
+    monkeypatch.setattr(emb.time, "monotonic", lambda: float(next(now)))
+    wire.status = 400
+    assert run.main(argv(story, tmp_path)) == 1
+    assert all(m["requests_sent"] and m["seconds"]["p50"] >= 3 for m in public(tmp_path)["models"])
 
 
 def test_after_two_failed_texts(story, tmp_path, wire):
@@ -595,9 +603,11 @@ def test_cached_queries_metadata_and_checks(story, tmp_path):
     reader.check()
 
 
-def test_a_replaced_cache_is_a_miss(story, tmp_path, wire):
+@pytest.mark.parametrize("provider", ["stub", "voyage"])
+def test_a_replaced_cache_is_a_miss(story, tmp_path, wire, monkeypatch, provider):
     assert run.main(argv(story, tmp_path)) == 0
-    assert run.main(argv(story, tmp_path, provider="stub", out="other", cache="stub")) == 0
+    monkeypatch.setenv(emb.KEY, KEY)
+    assert run.main(argv(story, tmp_path, provider=provider, out="other", cache="stub")) == 0
     reader = emb.CachedQueries(tmp_path / "cache", "voyage-4-lite", 2, "voyage")
     reader.embed_query_interactive(QUERY, timeout=1)
     reader.check()
@@ -610,8 +620,9 @@ def test_a_replaced_cache_is_a_miss(story, tmp_path, wire):
 
 
 @pytest.mark.parametrize("probe", [False, True])
-def test_another_model_in_the_response(story, tmp_path, wire, monkeypatch, capsys, probe):
-    wire.extra = lambda body: {"model": "voyage-3-lite"}
+@pytest.mark.parametrize("extra", [{}, {"data": []}])  # also when the product cannot read the vector
+def test_another_model_in_the_response(story, tmp_path, wire, monkeypatch, capsys, probe, extra):
+    wire.extra = lambda body: {"model": "voyage-3-lite", **extra}
     assert run.main(argv(story, tmp_path, *(["--probe"] if probe else []))) == 1
     assert len(wire.requests) == 1
     if probe:

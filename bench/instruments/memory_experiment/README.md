@@ -736,6 +736,8 @@ folders, verify that its process groups have stopped (see the section above).
 5. **The copies and private inputs:** the store's copy `$STORE` (with any `-wal`, `-shm` or `-journal` beside it),
    the copied saved results `$PAYLOADS`, the case file `$CASES`, the scripted reader's rules `$RULES`, a file of
    marker words, and the person's filled sheet wherever it was filled in or copied.
+6. **The query cache** of `stage0-embed`, the whole folder (vectors made from the written questions, and any
+   `-journal` beside them), once no replay or retry needs it.
 
 What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
 `record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
@@ -774,7 +776,8 @@ pairs already cached. Returned vectors may be larger than profile dimensions: th
 returned length and recall cuts it. The retained prefix must contain a nonzero value.
 The public `stage0-embed.json` contains counts, model names, fixed
 status/reason words and the selection hash. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
-outcomes, while per-model requests count actual transport attempts, including retries. The stub uses
+outcomes, while per-model requests and seconds cover every transport attempt, failed ones and retries too.
+Only a 429 is retried: after a 5xx the provider may already have done, and billed, the work. The stub uses
 deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix, and a
 response that names another model than the one asked for stops the run.
 
