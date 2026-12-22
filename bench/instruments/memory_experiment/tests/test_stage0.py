@@ -4,7 +4,9 @@ import json
 import os
 import signal
 import sqlite3
+import sys
 from contextlib import ExitStack, closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,6 +51,7 @@ def story(tmp_path):
             return w.say("s", "c", "user", text)
         first = user(private("hidden"))
         gap = user(private("tail") + " BLUE   Kettle")
+        gap2 = user(private("second-gap"))
         result = w.tool("s", "c", "private-call", private("result"))
         call = result - 1
         w.summarize("s", [first, call], "A short summary.")
@@ -63,22 +66,23 @@ def story(tmp_path):
                "act_tool_names": [private("toolname")], "act_in_turn": True,
                "rule_roles": [private("rulerole")], "same_session": True,
                "embedded": {"turn": True, "sources": [False], "rule": []}}
-    cases = [case("fact", turn, sources=[gap], answer=private("absent"), answer_alt=["blue kettle"], derived=derived),
+    cases = [case("fact", turn, sources=[gap], answer=private("absent"), answer_alt=[" BLUE\n KETTLE "], derived=derived),
              case("superseded", turn, old=[first], new=[result], answer=private("new"), stale_answer=private("stale")),
              case("no_answer", turn, question=private("question")), action("action", turn, gap),
              {**action("correct_action", turn, result, cued=True), "rule_in_prompt": True},
-             case("fact", turn, sources=[first], answer=private("never"), answer_alt=[private("alt")]),
+             case("fact", turn, sources=[first], answer=private("query"), answer_alt=[private("alt")]),
              case("no_answer", last, question=private("last")),
              case("no_answer", 99999, question=private("badturn"))]
     path = write_cases(tmp_path / "cases.jsonl", cases)
     assert stage0.cases_from(path) == cases
-    return SimpleNamespace(db=db, payloads=payloads, path=path, cases=cases, first=first, gap=gap, result=result,
+    return SimpleNamespace(db=db, payloads=payloads, path=path, cases=cases, first=first, gap=gap, gap2=gap2, result=result,
                            turn=turn, between=between, later=later, last=last)
 
 
 def args_for(story, tmp_path, *extra):
     return ["stage0", "--store", str(story.db), "--payloads", str(story.payloads), "--cases", str(story.path),
-            "--work", str(tmp_path / "work"), "--out", str(tmp_path / "out"), "--rule", str(RULE), *map(str, extra)]
+            "--work", str(tmp_path / "work"), "--out", str(tmp_path / "out"), "--rule", str(RULE),
+            "--allow-estimate", *map(str, extra)]
 
 
 def record_at(tmp_path):
@@ -94,14 +98,16 @@ def test_cohorts_and_markers(story, tmp_path, capsys):
     assert MARKER not in json.dumps(record) + "".join(capsys.readouterr())
     fact, changed, no_answer, act, control, covered, last, refused = record["cases"]
     assert (fact["sources_in_tail"], fact["answer_in_prompt"], fact["out_of_prompt"]) == (1, True, False)
-    assert (fact["eligible_but_in_prompt"], fact["out_but_not_eligible"], fact["touches_case"]) == (1, 1, True)
+    assert (fact["eligible_but_in_prompt"], fact["out_but_not_eligible"], fact["touches_case"]) == (2, 1, True)
+    assert not fact["answer_in_query"]
     assert (changed["old_in_tail"], changed["new_in_tail"], changed["answer_in_prompt"], changed["out_of_prompt"]) == (0, 0, False, True)
     assert changed["touches_case"] and not no_answer["touches_case"]
     assert not set(stage0.SCORING) & no_answer.keys()
     assert (act["rule_in_tail"], act["rule_in_prompt"], act["touches_case"]) == (1, False, True)
     assert (control["rule_in_tail"], control["rule_in_prompt"], control["touches_case"]) == (0, True, True)
-    assert covered["out_of_prompt"] and not covered["touches_case"]
-    assert (fact["tail_fitted"], fact["tail_left"], fact["summaries_placed"], fact["summaries_left"]) == (1, 1, 1, 0)
+    assert covered["out_of_prompt"] and covered["answer_in_query"] and not covered["answer_in_prompt"]
+    assert not covered["touches_case"]
+    assert (fact["tail_fitted"], fact["tail_left"], fact["summaries_placed"], fact["summaries_left"]) == (2, 1, 1, 0)
     assert fact["tokens"] > 0 and fact["turns_to_next_compaction"] == 1 and not fact["open"]
     assert last["turns_to_next_compaction"] == 0 and last["open"] and not fact["embedded"]
     assert refused["reason"] == "turn not found"
@@ -165,12 +171,149 @@ def test_limit_and_vectors(story, tmp_path):
     assert all(row["embedded"] for row in record["cases"])
 
 
+def test_query_only_answer(story, tmp_path):
+    write_cases(story.path, [case("fact", story.turn, sources=[story.first], answer="other answer",
+                                  answer_alt=[" SECRET\n ANSWER "], question="Is it secret answer?")])
+    assert run.main(args_for(story, tmp_path)) == 0
+    fact, = record_at(tmp_path)["cases"]
+    assert (fact["answer_in_prompt"], fact["answer_in_query"], fact["out_of_prompt"]) == (False, True, True)
+
+
+@pytest.mark.parametrize("field,value", [("answer", ""), ("answer", " \t"), ("stale_answer", ""),
+                                         ("stale_answer", "\n"), ("answer_alt", [""]), ("answer_alt", [" \t"])])
+def test_empty_answers(story, field, value):
+    original = story.cases[1 if field == "stale_answer" else 0]
+    write_cases(story.path, [story.cases[2], {**original, field: value}])
+    with pytest.raises(RehearsalError, match=f"cases line 2 {field} empty"):
+        stage0.cases_from(story.path)
+
+
+def test_compaction_after_rotation(tmp_path):
+    db, home = tmp_path / "rotation.sqlite3", tmp_path / "home"
+    home.mkdir()
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        turn = w.say("old", "c", "user", "turn")
+        w.summarize("old", [turn], "same time", created_at=clock.now)
+        other = w.say("other", "other", "user", "unrelated")
+        w.summarize("other", [other], "unrelated summary")
+        w.say("old", "c", "user", "before compaction")
+        w.summarize("old", [turn], "later summary")
+        w.say("old", "c", "user", "after compaction")
+        w.rotate("old", "successor")
+        w.say("successor", "c", "user", "new session")
+    with closing(sqlite3.connect(db)) as conn:
+        assert stage0.source_turn(conn, turn) == dict(turns_to_next_compaction=1, open=False, embedded=False)
+
+
+def test_embedding_presence(story):
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        asof.create_vector_tables(conn)
+        def chunk(turn, identity, archived=0, vector=True):
+            key = (f"{turn}:0", identity)
+            conn.execute("INSERT INTO lcm_chunk_meta (chunk_id, identity_hash, store_id, archived) VALUES (?, ?, ?, ?)",
+                         (*key, turn, archived))
+            if vector:
+                conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (*key, b"a"))
+        def profile(identity, task, stamp, active=1, archived_at=None):
+            conn.execute("INSERT INTO lcm_embedding_profile (identity_hash, provider, model_name, task, registered_at, "
+                         "active, archived_at) VALUES (?, 'test', 'test', ?, ?, ?, ?)",
+                         (identity, task, stamp, active, archived_at))
+        chunk(story.turn, "retired")
+        chunk(story.gap, "current", archived=1)
+        chunk(story.gap2, "current")
+        chunk(story.first, "current", vector=False)
+        conn.execute("INSERT INTO lcm_chunk_binary VALUES (?, ?, ?)", (f"{story.first}:0", "current", b"a"))
+        assert stage0.source_turn(conn, story.turn)["embedded"]  # no profile metadata
+        profile("retired", "chunk", "5", active=0)
+        profile("current", "chunk+prefix", "2")
+        profile("summary", "summary", "3")
+        profile("older", "chunk", "1")
+        profile("archived", "chunk", "4", archived_at="5")
+        chunk(story.between, "summary")
+        chunk(story.later[0], "older")
+        chunk(story.later[1], "archived")
+        assert [stage0.source_turn(conn, i)["embedded"] for i in
+                (story.turn, story.gap, story.gap2, story.first, story.between, *story.later[:2])] == [
+                    False, False, True, False, False, False, False]
+
+
+def sample_args(story, out, *extra):
+    return ["stage0-sample", "--store", str(story.db), "--cases", str(story.path), "--out", str(out),
+            "--ordinary-row", str(story.turn), "--ordinary-first", str(story.gap), "--ordinary-seed", "12",
+            *map(str, extra)]
+
+
+def test_sample_source_overlap(story, tmp_path, capsys):
+    out = story.db.parent / "sample.json"
+    assert run.main(sample_args(story, out, "--ordinary-count", 1)) == 2
+    assert "overlaps the source copy" in capsys.readouterr().err and not out.exists()
+    payloads = tmp_path / "other-payloads"
+    payloads.mkdir()
+    out = payloads / "sample.json"
+    assert run.main(sample_args(story, out, "--ordinary-count", 1, "--payloads", payloads)) == 2
+    assert "overlaps the source copy" in capsys.readouterr().err and not out.exists()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_sample_leaf_link(story, tmp_path, live):
+    target, out = tmp_path / "target", tmp_path / "sample"
+    if live:
+        target.write_text("preserve")
+    out.symlink_to(target)
+    assert run.main(sample_args(story, out, "--ordinary-count", 1)) == 2
+    assert out.is_symlink() and target.exists() == live
+    if live:
+        assert target.read_text() == "preserve"
+
+
+def test_group_capacity(story, tmp_path, capsys):
+    keep, exclude = tmp_path / "keep", tmp_path / "exclude"
+    keep.write_text(json.dumps([story.later[2], story.later[2]]) + "\n")
+    exclude.write_text(private("5") + "$\n")
+    out = tmp_path / "sample.json"
+    spec = sample_args(story, out, "--keep-out", keep, "--ordinary-exclude", exclude, "--ordinary-group-size", 2)
+    # Runs before/after each interruption: [gap,gap2], [between,later0,later1],
+    # [later3,later4], [later6,...,later10]. Only five disjoint pairs fit.
+    assert run.main([*spec, "--ordinary-groups", "6"]) == 2
+    assert "ordinary group capacity too small: 5" in capsys.readouterr().err and not out.exists()
+    assert run.main([*spec, "--ordinary-groups", "5"]) == 0
+    groups = json.loads(out.read_text())["groups"]
+    allowed = [[story.gap, story.gap2], [story.between, story.later[0]], story.later[:2],
+               story.later[3:5], *[story.later[i:i+2] for i in range(6, 10)]]
+    assert len({i for group in groups for i in group}) == 10
+    assert all(group in allowed for group in groups)
+
+
+@pytest.mark.parametrize("exact,allow", [(False, False), (False, True), (True, False)])
+def test_counter_gate(story, tmp_path, capsys, monkeypatch, exact, allow):
+    from hermes_lcm import tokens
+
+    # This isolated venv has no tiktoken. Exercise the offline loader decision with a stand-in encoder.
+    monkeypatch.setitem(sys.modules, "tiktoken", SimpleNamespace(load=SimpleNamespace(read_file=lambda *_: None)))
+    monkeypatch.setattr(tokens, "_encoder", None)
+    monkeypatch.setattr(tokens, "_encoder_ready", False)
+    encoder = SimpleNamespace(encode=lambda text, **_: text.split()) if exact else None
+    monkeypatch.setattr(tokens, "_load_encoder", lambda: encoder)
+    args = args_for(story, tmp_path, "--limit", 1)
+    if not allow:
+        args.remove("--allow-estimate")
+    if not exact and not allow:
+        monkeypatch.setattr(asof, "each_moment", lambda *_a, **_kw: pytest.fail("built a moment without exact counter"))
+        assert run.main(args) == 2
+        assert "exact token counter" in capsys.readouterr().err
+        assert not (tmp_path / "out").exists() and not (tmp_path / "work").exists()
+    else:
+        assert run.main(args) == 0
+        assert record_at(tmp_path)["counter"] == ("exact" if exact else "estimate")
+
+
 @pytest.mark.parametrize("mode", ["independent", "groups"])
 def test_sample(story, tmp_path, capsys, mode):
     plan, second = tmp_path / "sample.json", tmp_path / "second.json"
     keep, exclude = tmp_path / "keep", tmp_path / "exclude"
     keep.write_text(json.dumps([story.later[0], story.later[0]]) + "\n")
-    exclude.write_text(private("1") + "$\n")
+    exclude.write_text("\n" + private("1") + "$\n\n")
     spec = ["stage0-sample", "--store", str(story.db), "--cases", str(story.path), "--keep-out", str(keep),
             "--ordinary-row", str(story.turn), "--ordinary-first", str(story.gap), "--ordinary-seed", "12",
             "--ordinary-exclude", str(exclude)]
@@ -181,12 +324,16 @@ def test_sample(story, tmp_path, capsys, mode):
     sample = json.loads(plan.read_text())
     assert sample["mode"] == mode and len(set(sample["turns"])) == 4
     assert sample["set_aside"] == dict(first=1, keep_out=1, cases=2, exclude=1)
-    eligible = [story.gap, story.between, *story.later[2:-1]]
+    assert "excluded" not in sample["options"]
+    assert sample["options"]["excluded_count"] == 1
+    assert sample["options"]["excluded_sha256"] == sha256(f"[{story.later[1]}]".encode()).hexdigest()
+    eligible = [story.gap, story.gap2, story.between, *story.later[2:-1]]
     assert sample["population"] == len(eligible)
+    original = [story.first, story.gap, story.gap2, story.turn, story.between, *story.later]
     for group in sample["groups"]:
-        assert group == eligible[eligible.index(group[0]):eligible.index(group[0]) + len(group)]
+        assert group == original[original.index(group[0]):original.index(group[0]) + len(group)]
     assert not set(sample["turns"]) & {story.first, story.turn, story.last, *story.later[:2]}
-    assert run.main(args_for(story, tmp_path, "--sample", plan)) == 0
+    assert run.main(args_for(story, tmp_path, "--sample", plan, "--ordinary-exclude", exclude)) == 0
     record = record_at(tmp_path)
     assert record["sample_sha256"] == sample["sha256"] and record["sample"] == sample
     assert [(row["turn"], row["moment"]) for row in record["ordinary"]] == [(i, g[0]) for g in sample["groups"] for i in g]
@@ -195,7 +342,9 @@ def test_sample(story, tmp_path, capsys, mode):
     second.write_text(json.dumps(sample))
     other = tmp_path / "other"
     other.mkdir()
-    assert run.main(args_for(story, other, "--sample", second)) == 2
+    assert run.main(args_for(story, other, "--sample", plan)) == 2  # cannot replay private matches without their file
+    assert "ordinary sample mismatch" in capsys.readouterr().err
+    assert run.main(args_for(story, other, "--sample", second, "--ordinary-exclude", exclude)) == 2
     assert "ordinary sample mismatch" in capsys.readouterr().err
     assert not (other / "out").exists() and not (other / "work").exists()
     assert run.main([*spec, "--ordinary-count", "100", "--out", str(tmp_path / "too-many")]) == 2

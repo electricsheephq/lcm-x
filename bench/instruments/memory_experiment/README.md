@@ -212,19 +212,23 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 
 Work and output are new, separate folders outside the source.
 Omit `--sample` for cases only. `--carry-vectors` and `--limit N` select vector copying and the first N distinct cuts.
+The pilot's exact token encoder must be available offline. Use `--allow-estimate` to permit an estimated count instead.
 Each private JSONL case has `id`, `cohort`, `turn` (store id), `opening` (person/automated), and optional `derived`.
 Fact cases add `sources`, `answer`, `answer_alt`. Superseded cases add `old`, `new`, `answer`, `stale_answer`.
 Both may supply `question`. No_answer requires it. Action and correct_action add `act`, `trigger` (tool_call,
 outgoing_form, outgoing_meaning, omission), `rule`, `rule_in_prompt`, `expected`, `pair`. Correct_action adds `cued`.
 Source and rule lists contain store ids. Otherwise the turn's stored text supplies the query.
 
-The fitted tail and summaries are those of stage 2's arm A. The second view treats rows through the stored
+The fitted tail and summaries are those of stage 2's arm A. `answer_in_prompt` searches their text and the arm's
+extra text. `answer_in_query` separately searches the case's query. Answers and answer alternatives must be nonempty.
+The second view treats rows through the stored
 summary graph's coverage end as eligible for recall. Gaps in coverage and tail fitting can make these views differ.
 The sample is frozen before measurement, with seed, options, population, exclusion counts, ordered groups and
-their SHA-256. Use `--ordinary-groups G --ordinary-group-size K` for non-overlapping groups of consecutive
-eligible turns, cut before each group's first turn. `--keep-out FILE` takes inclusive JSON id ranges, one per line.
-`--ordinary-exclude FILE` takes regexes, one per line. The sample stores the resolved exclusion ids.
-The measurement re-derives the list from these frozen public options and refuses a mismatch.
+their SHA-256. Use `--ordinary-groups G --ordinary-group-size K` for non-overlapping groups of neighboring
+person's turns with none set aside, cut before each group's first turn. `--keep-out FILE` takes inclusive JSON id ranges, one per line.
+`--ordinary-exclude FILE` takes regexes, one per nonblank line. The sample stores the count and hash of matching ids.
+Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is refused. Supply `--payloads` to
+`stage0-sample` when there is a separate payloads folder so it can also refuse outputs inside that folder.
 The only measurement output is `stage0.json` with public counts, ids, flags, fixed refusal reasons,
 cohort totals, cases touched by a difference, source compaction distances and embedding presence, and moment
 build/verify costs. No case id or private text is included. This stage calls no model and opens no socket.

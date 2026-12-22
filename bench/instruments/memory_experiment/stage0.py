@@ -5,6 +5,7 @@ import random
 import re
 from contextlib import ExitStack
 from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
 
 from bench.instruments.exact_rerun_rehearsal import read
@@ -26,9 +27,9 @@ SIZES = dict.fromkeys(("tokens", "tail_fitted", "tail_left", "summaries_placed",
 DIFFERENCES = {"eligible_but_in_prompt": int, "out_but_not_eligible": int, "touches_case": bool}
 TIME = {"turns_to_next_compaction": int, "open": bool, "embedded": bool}
 SCORING = {"sources_in_tail": int, "old_in_tail": int, "new_in_tail": int, "answer_in_prompt": bool,
-           "out_of_prompt": bool, "rule_in_tail": int, "rule_in_prompt": bool}
+           "answer_in_query": bool, "out_of_prompt": bool, "rule_in_tail": int, "rule_in_prompt": bool}
 OPTIONS = {"row": int, "first": int, "seed": int, "count?": int, "groups?": int, "group_size?": int,
-           "keep_out": [[int]], "excluded": [int]}
+           "keep_out": [[int]], "excluded_count": int, "excluded_sha256": read.keyed_hash}
 SET_ASIDE = dict.fromkeys(("first", "keep_out", "cases", "exclude"), int)
 SAMPLE = {"mode": ("independent", "groups"), "options": OPTIONS, "population": int, "set_aside": SET_ASIDE,
           "turns": [int], "groups": [[int]], "sha256": read.keyed_hash}
@@ -78,6 +79,9 @@ def cases_from(path):
             cohort = case.get("cohort") if isinstance(case, dict) else None
             schema = {**common, **(FORMS[cohort] if isinstance(cohort, str) and cohort in FORMS else {})}
             form(case, schema, line)
+            for key in ("answer", "stale_answer", "answer_alt"):
+                if key in case and any(not a.strip() for a in (case[key] if key == "answer_alt" else [case[key]])):
+                    raise RehearsalError(f"cases line {line} {key} empty")
             cases.append(case)
     if not cases:
         raise RehearsalError("cases line 1 row missing")
@@ -91,14 +95,16 @@ def arguments(commands):
         for name in ("store", "cases", "out"):
             parser.add_argument(f"--{name}", required=True, type=Path)
         parser.add_argument("--keep-out", type=Path)
+        parser.add_argument("--ordinary-exclude", type=Path)
     for name in ("row", "first", "seed", "count", "groups", "group-size"):
         sample.add_argument(f"--ordinary-{name}", type=int, required=name in ("row", "first", "seed"))
-    sample.add_argument("--ordinary-exclude", type=Path)
+    sample.add_argument("--payloads", type=Path)
     for name in ("payloads", "work", "rule"):
         measure.add_argument(f"--{name}", type=Path, required=True)
     measure.add_argument("--sample", type=Path)
     measure.add_argument("--carry-vectors", action="store_true")
     measure.add_argument("--limit", type=int)
+    measure.add_argument("--allow-estimate", action="store_true")
 
 
 def ranges(path):
@@ -123,23 +129,51 @@ def session(conn, row):
     return found[0]
 
 
-def sample_options(conn, args):
+def sample_options(args):
     options = {name: getattr(args, "ordinary_" + name) for name in ("row", "first", "seed", "count", "groups", "group_size")}
     options = {name: value for name, value in options.items() if value is not None}
-    options.update(keep_out=ranges(args.keep_out), excluded=[])
-    if args.ordinary_exclude:
-        try:
-            with args.ordinary_exclude.open(encoding="utf-8", newline=None) as stream:
-                patterns = [re.compile(line.removesuffix("\n")) for line in stream]
-        except (ValueError, re.error, OverflowError):
-            raise RehearsalError("ordinary exclude invalid") from None
-        options["excluded"] = [i for i, text in conn.execute(
-            "SELECT store_id, content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY store_id",
-            (session(conn, options["row"]),)) if any(p.search(text or "") for p in patterns)]
+    options.update(keep_out=ranges(args.keep_out))
     return options
 
 
-def draw(conn, cases, options):
+def excluded_rows(conn, options, path):
+    if path is None:
+        return []
+    try:
+        with path.open(encoding="utf-8", newline=None) as stream:
+            patterns = [re.compile(line.removesuffix("\n")) for line in stream if line.strip()]
+    except (ValueError, re.error, OverflowError):
+        raise RehearsalError("ordinary exclude invalid") from None
+    return [i for i, text in conn.execute(
+        "SELECT store_id, content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY store_id",
+        (session(conn, options["row"]),)) if any(p.search(text or "") for p in patterns)]
+
+
+def digest_ids(ids):
+    return sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+
+
+def draw_groups(runs, g, k, rng):
+    capacity = sum(len(run) // k for run in runs)
+    if capacity < g:
+        raise RehearsalError(f"ordinary group capacity too small: {capacity}")
+    groups = []
+    for remaining in range(g - 1, -1, -1):
+        # Draw from windows that leave room for every remaining group.
+        candidates = [(i, start) for i, run in enumerate(runs) for start in range(len(run) - k + 1)
+                      if capacity - len(run) // k + start // k + (len(run) - start - k) // k >= remaining]
+        i, start = rng.choice(candidates)
+        run = runs.pop(i)
+        groups.append(run[start:start + k])
+        left, right = run[:start], run[start + k:]
+        capacity += len(left) // k + len(right) // k - len(run) // k
+        runs.extend((left, right))
+    return sorted(groups)
+
+
+def draw(conn, cases, options, exclude_path=None):
+    excluded = excluded_rows(conn, options, exclude_path)
+    options = {**options, "excluded_count": len(excluded), "excluded_sha256": digest_ids(excluded)}
     read.validate(options, OPTIONS, "sample")
     independent = "count" in options
     group_keys = {"groups", "group_size"} & options.keys()
@@ -150,10 +184,11 @@ def draw(conn, cases, options):
         raise RehearsalError("ordinary sample size invalid")
     if any(len(r) != 2 or r[0] > r[1] for r in options["keep_out"]):
         raise RehearsalError("keep-out ranges invalid")
-    case_turns, excluded = {case["turn"] for case in cases}, set(options["excluded"])
-    population, aside = [], dict.fromkeys(SET_ASIDE, 0)
+    case_turns, excluded = {case["turn"] for case in cases}, set(excluded)
+    population, rows, aside = [], [], dict.fromkeys(SET_ASIDE, 0)
     for (i,) in conn.execute("SELECT store_id FROM messages WHERE session_id = ? AND role = 'user' ORDER BY store_id",
                              (session(conn, options["row"]),)):
+        rows.append(i)
         if i < options["first"]:
             aside["first"] += 1
         elif any(a <= i <= b for a, b in options["keep_out"]):
@@ -164,22 +199,28 @@ def draw(conn, cases, options):
             aside["exclude"] += 1
         else:
             population.append(i)
-    if len(population) < g * k:
+    if independent and len(population) < g:
         raise RehearsalError(f"ordinary population too small: {len(population)}")
-    starts = sorted(random.Random(options["seed"]).sample(range(len(population) - g * (k - 1)), g))
-    groups = [population[start + j * (k - 1):start + j * (k - 1) + k] for j, start in enumerate(starts)]
+    rng = random.Random(options["seed"])
+    if independent:
+        groups = [[i] for i in sorted(rng.sample(population, g))]
+    else:
+        eligible = set(population)
+        runs = [list(run) for keep, run in groupby(rows, key=eligible.__contains__) if keep]
+        groups = draw_groups(runs, g, k, rng)
     turns = [i for group in groups for i in group]
     return {"mode": "independent" if independent else "groups", "options": options, "population": len(population),
             "set_aside": aside, "turns": turns, "groups": groups,
-            "sha256": sha256(json.dumps(groups, separators=(",", ":")).encode()).hexdigest()}
+            "sha256": digest_ids(groups)}
 
 
 def sample_command(args):
     cases = cases_from(args.cases)
     out = args.out.parent.resolve() / args.out.name
     asof.refuse_output(out, resolve_leaf=False)
+    asof.refuse_source_output(out, args.store, args.payloads or args.store.resolve().parent)
     with source_store(args.store) as (conn, _):
-        sample = draw(conn, cases, sample_options(conn, args))
+        sample = draw(conn, cases, sample_options(args), args.ordinary_exclude)
     read.validate(sample, SAMPLE, "sample")
     with private_file(out) as stream:
         json.dump(sample, stream, indent=1, sort_keys=True)
@@ -191,7 +232,7 @@ def checked_sample(conn, cases, args):
         read.validate(sample, SAMPLE, "sample")
         if args.keep_out and ranges(args.keep_out) != sample["options"]["keep_out"]:
             raise ValueError
-        if draw(conn, cases, sample["options"]) != sample:
+        if draw(conn, cases, sample["options"], args.ordinary_exclude) != sample:
             raise ValueError
     except (ValueError, RehearsalError, RecursionError):
         raise RehearsalError("ordinary sample mismatch") from None
@@ -204,14 +245,20 @@ def source_turn(conn, turn):
     if row is None:
         return {}
     session_id, written = row
-    end, = conn.execute("SELECT min(created_at) FROM summary_nodes WHERE session_id = ? AND source_type = 'messages' "
-                        "AND created_at > ?", (session_id, written)).fetchone()
+    end, = conn.execute("SELECT min(n.created_at) FROM summary_nodes n WHERE n.source_type = 'messages' "
+                        "AND n.created_at > ? AND EXISTS (SELECT 1 FROM json_each(n.source_ids) s "
+                        "JOIN messages m ON m.store_id = s.value WHERE m.session_id = ?)", (written, session_id)).fetchone()
     count, = conn.execute("SELECT count(*) FROM messages WHERE session_id = ? AND role = 'user' AND store_id > ? "
                           "AND (? IS NULL OR ingested_at < ?)", (session_id, turn, end, end)).fetchone()
     tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    embedded = "lcm_chunk_meta" in tables and any(conn.execute(
-        f"SELECT 1 FROM lcm_chunk_meta m JOIN {table} v USING (chunk_id, identity_hash) WHERE m.store_id = ? LIMIT 1",
-        (turn,)).fetchone() is not None for table in ("lcm_chunk_vectors", "lcm_chunk_binary") if table in tables)
+    profile_filter = ""
+    if "lcm_embedding_profile" in tables and conn.execute("SELECT 1 FROM lcm_embedding_profile LIMIT 1").fetchone():
+        profile_filter = ("AND m.identity_hash = (SELECT identity_hash FROM lcm_embedding_profile "
+                          "WHERE active = 1 AND archived_at IS NULL AND task IN ('chunk', 'chunk+prefix') "
+                          "ORDER BY registered_at DESC, identity_hash DESC LIMIT 1)")
+    embedded = {"lcm_chunk_meta", "lcm_chunk_vectors"} <= tables and conn.execute(
+        "SELECT 1 FROM lcm_chunk_meta m JOIN lcm_chunk_vectors v USING (chunk_id, identity_hash) "
+        f"WHERE m.store_id = ? AND m.archived = 0 {profile_filter} LIMIT 1", (turn,)).fetchone() is not None
     return dict(turns_to_next_compaction=count, open=end is None, embedded=embedded)
 
 
@@ -245,9 +292,10 @@ def visit_case(moment, tools, case, query):
         def normalize(text):
             return " ".join(text.casefold().split())
 
-        rendered = normalize(shown.user)
-        result["answer_in_prompt"] = any(normalize(a) in rendered
-                                         for a in [case["answer"], *case.get("answer_alt", [])])
+        rendered = normalize("\n\n".join(shown.sections[k] for k in ("summaries", "extra", "tail") if shown.sections[k]))
+        answers = [normalize(a) for a in [case["answer"], *case.get("answer_alt", [])]]
+        result["answer_in_prompt"] = any(a in rendered for a in answers)
+        result["answer_in_query"] = any(a in normalize(case["question"]) for a in answers)
         result["out_of_prompt"] = not (named & tail or result["answer_in_prompt"])
     if "rule" in case:
         result["rule_in_prompt"] = case["rule_in_prompt"]
@@ -288,7 +336,8 @@ def run(args):
               "moments": [], "cases": [], "ordinary": []}
     if args.limit is not None:
         record["options"]["limit"] = args.limit
-    with asof.new_output(out), fixed_counter(offline=True) as counter, source_store(args.store) as (conn, _):
+    with fixed_counter(None if args.allow_estimate else "exact", offline=True) as counter, \
+            asof.new_output(out), source_store(args.store) as (conn, _):
         record["counter"] = counter
         members, ordinary = {}, {}
         for i, case in enumerate(cases):
