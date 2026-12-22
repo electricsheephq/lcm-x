@@ -429,6 +429,7 @@ def _main(argv, command):
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
+    args.sandbox = command  # a caller in the same process keeps its process
     if args.command != "chain":
         if args.command in ("stage0", "stage0-embed", "stage0-local"):
             # Both as KeyboardInterrupt: a finished record must be recognised, whichever signal comes.
@@ -458,6 +459,10 @@ def _run(args):
 
     guard, undo = None, None
     try:
+        if args.command == "stage0-local" and args.sandbox:
+            from . import os_network
+
+            os_network.enter()  # does not return where it starts the command again
         isolated_home()
         if args.command == "stage0-embed" and args.provider == "voyage" and not args.list:
             from .embed_guard import VoyageGuard

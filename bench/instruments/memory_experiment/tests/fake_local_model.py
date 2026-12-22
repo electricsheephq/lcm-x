@@ -3,13 +3,19 @@
 import hashlib
 import os
 import socket
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from bench.instruments.memory_experiment import os_network
+
 # The real library loads ONNX Runtime at import, which reads its telemetry switch then and never again.
 if __name__ == "fastembed":  # not where this file starts the command
-    assert os.environ["ORT_DISABLE_TELEMETRY"] == "1"
+    if os.environ.get("ORT_DISABLE_TELEMETRY") != "1":
+        raise RuntimeError("the runtime's reports are on")
+    if sys.platform == "darwin" and not os_network.denied():
+        raise RuntimeError("the system allows the network")
 # The real library imports urllib3, which opens and binds a socket at import to look for IPv6.
 if socket.has_ipv6:
     socket.socket(socket.AF_INET6)
@@ -70,7 +76,6 @@ if __name__ == "__main__":
     from bench.instruments.memory_experiment.run import main
     from bench.instruments.memory_experiment import stage0_local
     import sqlite3
-    import sys
     from contextlib import closing
 
     cache = Path(sys.argv[sys.argv.index("--model-cache") + 1])
