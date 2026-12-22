@@ -21,15 +21,19 @@ MONTH = "(?:" + "|".join(name + (r"\.?" if len(name) <= 4 and name not in ("may"
                          for name in sorted(MONTHS, key=len, reverse=True)) + ")"
 DAY = r"\d{1,2}(?:st|nd|rd|th)?"
 YEAR = r"(?:,?\s+\d{4})?"
-ISO = r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-](?:\d{2}:\d{2}|\d{4}(?!-\d{2}-\d{2})))?)?"
+ISO = r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|\s+(?:UTC|GMT)|[+-](?:\d{2}:\d{2}|\d{4}(?!-\d{2}-\d{2})))?)?"
 DATE = rf"(?:{ISO}|{DAY}\s+{MONTH}{YEAR}|{MONTH}\s+{DAY}{YEAR})"
-SEP = r"\s*(?:to\b|[-–—])\s*"
-DATES = re.compile(rf"(?<!\w)(?:(?P<early>{DAY}){SEP}(?P<day_month>{DAY}\s+{MONTH}{YEAR})|"
-                   rf"(?P<month_day>{MONTH}\s+{DAY}){SEP}(?P<late>{DAY}{YEAR})|"
-                   rf"(?P<first>{DATE})(?:{SEP}(?P<last>{DATE}))?)(?!\w)", re.I)
+SEP = r"\s*(?:to\b|through\b|[-–—])\s*"
+DATES = re.compile(rf"(?<!\w)(?:(?P<early>{DAY})(?:{SEP}|\s+and\s+)(?P<day_month>{DAY}\s+{MONTH}{YEAR})|"
+                   rf"(?P<month_day>{MONTH}\s+{DAY}){SEP}(?P<late>{DAY}{YEAR})(?!\s+[A-Za-z])|"
+                   rf"(?P<first>{DATE})(?:{SEP}(?P<last>{DATE})|/(?P<slash>\d{{1,2}}))?)(?!\w)", re.I)
 RELATIVE = re.compile(r"\b(yesterday|today|tomorrow)\b", re.I)
 WEEKDAY = re.compile(r"\b(" + "|".join(calendar.day_name) + r")\b", re.I)
 WEEKDAYS = {name.lower(): i for i, name in enumerate(calendar.day_name)}
+MARKDOWN = re.compile(r"^\s*(#{1,6})\s+")
+PERIOD_TITLE = re.compile(r"\b(?:week|month)\s+(?:of|starting|beginning|ending|commencing)\b", re.I)
+# The ruling on the two additional value-retention gates is pending.
+VALUE_GATES = True
 LIST = re.compile(r"^(\s*)(?:[-*•]|\d+[.)])\s+")
 
 
@@ -41,7 +45,7 @@ def parse_date(text, anchor):
     return date(int(pieces[2]) if len(pieces) > 2 else anchor.year, MONTHS[month], int(day))
 
 
-def explicit(text, anchor):
+def explicit(text, anchor, *, preserve_backward=False):
     for match in DATES.finditer(text):
         try:
             if match["early"]:
@@ -54,12 +58,21 @@ def explicit(text, anchor):
                 first = first.replace(year=last.year)
             else:
                 first = parse_date(match["first"], anchor)
-                last = parse_date(match["last"], first) if match["last"] else first
+                last = (parse_date(match["last"], first) if match["last"] else
+                        first.replace(day=int(match["slash"])) if match["slash"] else first)
                 if match["last"] and last < first and last.month < first.month and not re.search(r"\d{4}", match["last"]):
                     last = last.replace(year=last.year + 1)
-            yield match, (first, last)
+            yield match, (first, last if preserve_backward else max(first, last))
         except ValueError:
             continue
+
+
+def outside_dates(text, start):
+    first, last = date(2026, 11, 15), date(2026, 12, 7)
+    for match, given in explicit(normalize(text), date.fromisoformat(start), preserve_backward=True):
+        for day in sorted(set(given)):
+            if day < first or day > last:
+                yield dict(date=[day.isoformat(), day.isoformat()], text=match[0], outside=True)
 
 
 def nearest(matches, hit):
@@ -77,39 +90,68 @@ def value_matcher(values):
     return pattern, canonical
 
 
-def heading_date(line, anchor, kind, value_pattern):
+def heading_info(line, anchor, kind, value_pattern):
+    """Recognize headings and coverage labels, including ones that reset a date."""
+    markdown = MARKDOWN.match(line)
+    item = LIST.match(line)
+    if item and line.rstrip().endswith((".", "!", "?")):
+        return None
     clean = LIST.sub("", normalize(line)).strip().strip("#*[]() :.,!?")
     if value_pattern.search(clean):
-        return None
+        return (len(markdown[1]), None) if markdown else None
     dates = list(explicit(clean, anchor))
-    if len(dates) == 1:
+    if dates:
         match, given = dates[0]
         label = WEEKDAY.sub("", clean[:match.start()] + clean[match.end():])
-        if len(re.findall(r"\w+", label)) <= 4:
-            return given
+        short_label = len(re.findall(r"\w+", label)) <= 4
+        # A labeled range describes coverage, not the date of its contents.
+        is_range = given[0] != given[1] or time_range(match)
+        if item and is_range:
+            return None
+        if markdown or (len(dates) == 1 and (short_label or PERIOD_TITLE.search(clean))):
+            inherited = given if len(dates) == 1 and not is_range and not PERIOD_TITLE.search(clean) else None
+            return (len(markdown[1]) if markdown else 0, inherited)
     if kind != "month" and WEEKDAY.fullmatch(clean):
         day = anchor + timedelta(days=WEEKDAYS[clean.lower()] - anchor.weekday())
-        return day, day
-    return None
+        return (len(markdown[1]) if markdown else 0, (day, day))
+    return (len(markdown[1]), None) if markdown else None
 
 
 def dating_units(text, anchor, kind, value_pattern):
-    """Keep continued list items and wrapped prose together, with their indentation."""
+    """Split rows and dated lines; keep wrapped prose and list items together."""
     lines, indent = [], None
     for line in text.splitlines():
-        heading = heading_date(line, anchor, kind, value_pattern)
+        info = heading_info(line, anchor, kind, value_pattern)
         item = LIST.match(normalize(line))
-        if lines and (heading or item or not line.strip() or (indent is not None and not line.startswith((" ", "\t")))):
+        clean = normalize(line).lstrip().lstrip("*")
+        starts_date = DATES.match(clean) is not None
+        table = "|" in clean
+        isolated = (starts_date or table) and not item
+        if lines and (info is not None or item or isolated or not line.strip() or
+                      (indent is not None and not line.startswith((" ", "\t")))):
             yield "\n".join(lines), indent, None
             lines, indent = [], None
-        if heading:
-            yield line, len(item[1].expandtabs()) if item else None, heading
+        if info is not None:
+            yield line, len(item[1].expandtabs()) if item else None, info
+        elif isolated:
+            yield line, None, None
         elif line.strip():
             if item:
                 indent = len(item[1].expandtabs())
             lines.append(line)
     if lines:
         yield "\n".join(lines), indent, None
+
+
+def time_range(match):
+    return bool(match["first"] and match["last"] and all(re.search(r"\d{2}:\d{2}", match[key]) for key in ("first", "last")))
+
+
+def covers_period(given, anchor, kind):
+    if kind == "day":
+        return False
+    last = anchor + timedelta(days=6) if kind == "week" else anchor.replace(day=calendar.monthrange(anchor.year, anchor.month)[1])
+    return given[0] <= anchor and given[1] >= last
 
 
 def sentences(unit, anchor):
@@ -129,29 +171,42 @@ def dated_hits(text, values, kind, start):
         return
     anchor = date.fromisoformat(start)
     pattern, canonical = value_matcher(values)
-    heading, heading_text, parents = None, None, []
-    for unit, indent, dated_heading in dating_units(text, anchor, kind, pattern):
+    headings, parents = [], []
+    for unit, indent, info in dating_units(text, anchor, kind, pattern):
         if indent is None:
             parents.clear()
         else:
             while parents and parents[-1][0] >= indent:
                 parents.pop()
-        if dated_heading:
-            heading, heading_text = dated_heading, unit
+        if info is not None:
+            level, given = info
             if indent is not None:
-                parents.append((indent, heading, unit))
-            continue
-        inherited, context = (parents[-1][1:] if parents else (heading, heading_text))
+                if given:
+                    parents.append((indent, given, unit))
+                continue
+            while headings and (level == 0 or headings[-1][0] >= level):
+                headings.pop()
+            if given:
+                headings.append((level, given, unit))
+            # A heading containing a value is a content unit as well as a reset.
+            if not pattern.search(normalize(unit)):
+                continue
+        inherited, context = (parents[-1][1:] if parents else headings[-1][1:] if headings else (None, None))
         for item in [unit] if indent is not None else sentences(unit, anchor):
             matching = normalize(item)
-            dates = list(explicit(matching, anchor))
+            period_title = PERIOD_TITLE.match(normalize(unit).lstrip("#* ")) is not None
+            dates = [(m, None if period_title or covers_period(d, anchor, kind) or (kind == "day" and time_range(m)) or
+                      (MARKDOWN.match(unit) and (d[0] != d[1] or time_range(m))) else d)
+                     for m, d in explicit(matching, anchor)]
             relative = [(m, anchor + timedelta(days={"yesterday": -1, "today": 0, "tomorrow": 1}[m[0].lower()]))
                         for m in RELATIVE.finditer(matching)]
             weekdays = [(m, anchor + timedelta(days=WEEKDAYS[m[0].lower()] - anchor.weekday()))
                         for m in WEEKDAY.finditer(matching)]
             for hit in pattern.finditer(matching):
                 given, rule = nearest(dates, hit), 1
-                if given is None and relative:
+                if dates and given is None:
+                    rule = "undated"
+                elif given is None and relative:
                     day = nearest(relative, hit) if kind == "day" else None
                     given, rule = ((day, day), 2) if day else (None, "undated")
                 elif given is None and weekdays:
@@ -165,7 +220,7 @@ def dated_hits(text, values, kind, start):
                 if not dates:
                     days = relative if relative and kind == "day" else weekdays if not relative and kind != "month" else []
                     parent_dates = {(d, d) for _, d in days}
-                if len(parent_dates) == 1:
+                if len(parent_dates) == 1 and None not in parent_dates:
                     parents.append((indent, parent_dates.pop(), unit))
 
 
@@ -207,7 +262,7 @@ def measure(manifest, arm, *, audit=None):
         for start in starts:
             wanted = {v for v, f in facts.items() if periods(date.fromisoformat(f["said"]))[i] == start}
             eligible[kind] += len(wanted)
-            row = rows[kind, start]
+            row = rows.get((kind, start), dict(kind=kind, start=start, ready=False, reason="absent"))
             if not row["ready"]:
                 missing.append(row)
                 continue
@@ -256,6 +311,8 @@ def bars(pairs):
     retention_deltas = {kind: [Fraction((b["kept"].get(kind, 0) - a["kept"].get(kind, 0)) * 100, a["eligible"][kind])
                                for a, b in pairs] for kind in ("day", "week", "month")}
     kept = {kind: mean(deltas) for kind, deltas in retention_deltas.items()}
+    present = {kind: mean(Fraction((b["present"].get(kind, 0) - a["present"].get(kind, 0)) * 100, a["eligible"][kind])
+                          for a, b in pairs) for kind in ("week", "month")}
     missing = [row for b in on for row in b["missing"]]
     expected = sum(b["expected"] for b in on)
     blocked = [r for r in missing if any(word in r["reason"].lower() for word in
@@ -265,13 +322,15 @@ def bars(pairs):
     gates = {"B1": 2 * false_on <= false_off and improved >= 8, "B2 answer": interval(answer)[0] > -5,
              "B2 none": mean(none) >= -5, "B3 week": kept["week"] >= -5, "B3 month": kept["month"] >= -5,
              "B4": 50 * len(missing) <= expected and not blocked, "B5": 2 * attempts_on <= 3 * attempts_off}
+    if VALUE_GATES:
+        gates.update({"B3 week values": present["week"] >= -5, "B3 month values": present["month"] >= -5})
     misses = [key for key, passed in gates.items() if not passed]
     verdict = "INCONCLUSIVE" if false_off < 20 else "MISS" if misses else "PASS"
     return dict(verdict=verdict, missed=misses if verdict == "MISS" else [], gates=gates,
                 false_off=false_off, false_on=false_on, improved=improved, answer_mean=mean(answer),
                 answer_interval=interval(answer), none_mean=mean(none), none_interval=interval(none), kept={k: float(v) for k, v in kept.items()},
                 deltas=dict(answer=answer, none=none, **{k: list(map(float, v)) for k, v in retention_deltas.items()}),
-                missing=len(missing), expected=expected, blocked=blocked, attempts_off=attempts_off, attempts_on=attempts_on)
+                present={k: float(v) for k, v in present.items()}, missing=len(missing), expected=expected, blocked=blocked, attempts_off=attempts_off, attempts_on=attempts_on)
 
 
 def pilot(check, off, on, readings):

@@ -285,7 +285,7 @@ class FixedReader:
 
 def test_bounds():
     arm = dict(false=4, answers=dict(answer_right=40, none_right=20), kept=dict(day=100, week=100, month=100),
-               eligible=dict(day=100, week=100, month=100), expected=50, missing=[], attempts=10)
+               eligible=dict(day=100, week=100, month=100), present=dict(day=100, week=100, month=100), expected=50, missing=[], attempts=10)
     off, on = deepcopy(arm), deepcopy(arm)
     on.update(false=2, attempts=15, missing=[dict(reason="other")], kept=dict(day=95, week=95, month=95),
               answers=dict(answer_right=38, none_right=19))
@@ -293,6 +293,18 @@ def test_bounds():
     assert result["missed"] == ["B2 answer"]  # exactly -5 is not above -5
     on["answers"]["answer_right"] = 39
     assert score.bars([(off, on)] * 10)["verdict"] == "PASS"
+    # A total above half fails even when every history improves.
+    assert score.bars([(off, dict(on, false=3))] * 10)["missed"] == ["B1"]
+    good = dict(on, answers=dict(answer_right=40, none_right=20))
+    bad = dict(on, answers=dict(answer_right=36, none_right=20))
+    result = score.bars([(off, bad)] * 4 + [(off, good)] * 6)
+    assert result["answer_mean"] > -5 and result["answer_interval"][0] < -5 < result["answer_interval"][1]
+    assert result["missed"] == ["B2 answer"]
+    assert score.bars([(off, dict(good, missing=[dict(reason="other")] * 2))] * 10)["missed"] == ["B4"]
+    assert score.bars([(off, dict(good, missing=[dict(reason="copied rollup input")]))] * 10)["missed"] == ["B4"]
+    for kind in ("week", "month"):
+        present = dict(good["present"], **{kind: 94})
+        assert score.bars([(off, dict(good, present=present))] * 10)["missed"] == [f"B3 {kind} values"]
     equal = [(off, on)] * 7 + [(off, off)] * 3
     assert score.bars(equal)["missed"] == ["B1"]
 
@@ -307,7 +319,7 @@ def test_stage_restart_and_clock(product, tmp_path, monkeypatch):
     with pytest.raises(run.StageStop, match="lane fault"):
         run.stage_run(folder, "summarise", sha, 0, ledger, prepared=Prepared(manifest, fault=True))
     failed = run.load(folder / "summarise.json")
-    assert failed["status"] == "unfinished" and ledger.total() == 1
+    assert failed["status"] == "unfinished" and ledger.total() == 3
     ledger = run.Ledger(ledger.path)
     run.stage_run(folder, "summarise", sha, 0, ledger, prepared=Prepared(manifest))
     completed = run.load(folder / "summarise.json")
@@ -377,9 +389,16 @@ def test_generated_pilot(product, tmp_path):
     folder = tmp_path / "0"
     ledger = run.Ledger(tmp_path / "attempts.json")
     run.stage_run(folder, "generate", sha, 0, ledger)
-    run.stage_run(folder, "summarise", sha, 0, ledger, prepared=Prepared(manifest))
+    class OutsidePrepared(Prepared):
+        def call(self, *args):
+            reply = super().call(*args)
+            if self.calls == 1:
+                reply.text = reply.text.replace("Expand for details", "Reviewed on 2026-10-15.\nExpand for details")
+            return reply
+
+    run.stage_run(folder, "summarise", sha, 0, ledger, prepared=OutsidePrepared(manifest))
     run.stage_run(folder, "check", sha, 0, ledger)
-    run.stage_run(folder, "build", sha, 0, ledger, prepared=lambda arm: Prepared(manifest, arm))
+    run.stage_run(folder, "build", sha, 0, ledger, prepared=lambda arm: OutsidePrepared(manifest, arm))
     run.stage_run(folder, "read", sha, 0, ledger, prepared=lambda arm: FixedReader(manifest))
     result = run.score_run(tmp_path, sha, True, ledger)
     assert result["verdict"] == "PASS", result
@@ -390,6 +409,14 @@ def test_generated_pilot(product, tmp_path):
         assert stats["source_tokens"] > stats["summary_tokens"] > 0
     assert result["check"]["first_level"]["copies"] == 0
     audit = [json.loads(line) for line in (tmp_path / "pilot-dating.jsonl").read_text().splitlines()]
+    assert result["outside_dates"]["first_level"] > 0
+    assert result["outside_dates"]["off"] > 0 and result["outside_dates"]["on"] > 0
+    assert any(row.get("outside") and row["kind"] == "first_level" for row in audit)
+    public = run.pilot_output(result)
+    assert set(public["arms"]) == set(public["reader"]) == {"off"}
+    assert set(public["outside_dates"]) == {"off", "first_level"}
+    assert set(public["call_times_s"]) == set(run.LIVE_STAGES)
+    audit = [row for row in audit if not row.get("outside")]
     assert {row["arm"] for row in audit} == set(run.ARMS)
     assert {row["kind"] for row in audit} == {"day", "week", "month"}
     assert all({"period", "value", "date", "rule", "accepted", "item", "heading"} <= row.keys() for row in audit)

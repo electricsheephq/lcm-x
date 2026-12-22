@@ -14,8 +14,15 @@ or normal compaction scheduling.
 Use Python 3.11 or newer. Run from the root of a single committed checkout. Use a fresh output directory
 outside that checkout. Keep it for the pilot and all ten measured histories.
 The model stages use Track S's Codex Sol low lane and reader. They spend model
-calls. The existing Codex login stays in `HOME`; each stage gets a fresh
-`HERMES_HOME`. Configuration uses product defaults with embeddings disabled.
+calls. Set `CODEX_HOME` to an existing dedicated, signed-in Codex home. Each stage
+gets a fresh `HERMES_HOME`. The card leaves sign-in material alone. The summary
+and reader commands ignore user configuration and disable environment context,
+permissions instructions, apps instructions and skill instructions. Before each
+live stage an offline `codex debug prompt-input` probe checks for leaked dates,
+time zone and global instructions and pins the length and SHA-256 of the
+model-visible input (transport IDs and creation timestamps excluded).
+Configuration uses product defaults with embeddings disabled and sets
+`summary_timeout_ms` to 600,000 in both arms, allowing for CLI startup time.
 The fixed groups do not replay compaction scheduling or its time budgets.
 
 ```sh
@@ -43,22 +50,33 @@ python -m "$CARD" read --out "$OUT"
 python -m "$CARD" score --out "$OUT"
 ```
 
-The first receipt pins the commit. Each seed has a receipt for each stage.
+The first receipt pins the commit, card file hash, Python version and active
+token counter. The ten require a passing pilot at that same identity. Each seed
+has a receipt for each stage.
 Stages print progress counts. Keep intermediate arm outcomes sealed until all
 ten histories finish. The final score contains individual scores, paired
-intervals, missing periods and the verdict. The pilot has its own gate receipt.
+intervals, missing periods and the verdict. The pilot has its own gate receipt with both arms. Terminal pilot output shows
+the gate, the off arm and common diagnostics, including nearest-rank p95 and
+maximum call time by live stage.
 The pilot reports escalation levels, exact source copies and token counts for
 first-level and merged summaries, and fails if more than a tenth of the first-level
 summaries are source copies. Its `pilot-dating.jsonl` lists each value occurrence,
-assigned date or range, dating rule, acceptance and surrounding text. Scores
+assigned date or range, dating rule, acceptance and surrounding text. It also
+lists explicit dates outside November 15–December 7, 2026 in first-level
+summaries and rollups, with separate counts in the pilot receipt. The week and
+month value-retention bars (pending ruling) each compare the mean difference
+in presence of planted values against −5 percentage points, alongside the
+separate dated-retention bars. Scores
 include a diagnostic count for questions whose fact was said outside the window.
 The attempt journal includes tokens reported by the lanes and failed attempts.
 
 Stop with Ctrl-C. Repeat the same stage and output directory to resume.
 Finished seeds are reused. An interrupted or faulty stage starts in a new
 attempt directory from its completed predecessor's store. Its spent call slots
-stay in the common journal and count toward the cap. The cost bar uses only the
-finished build attempt for each history; abandoned attempts are reported separately.
+stay in the common journal and count toward the cap. A timeout or nonzero CLI exit retries the same prompt up to twice. Every try
+counts toward the cap. A pin mismatch, usage limit or sign-in error stops
+immediately. The cost bar uses successful calls from the finished build stage
+for each history, with failed tries and abandoned stage attempts reported separately.
 At 2,000 attempts the runner refuses further model work. No repeat after the
 measured comparison. Before comparison, an instrument correction needs a new
 run of all ten histories at the corrected commit.

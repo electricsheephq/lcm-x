@@ -1,4 +1,4 @@
-"""All nine prepared sets use product summary and rollup builders and the reader path."""
+"""All eleven prepared sets use product summary and rollup builders and the reader path."""
 import json
 from types import SimpleNamespace
 
@@ -8,7 +8,7 @@ from bench.instruments.history_card.rollup_card import run, score
 from bench.instruments.history_card.rollup_card.tests.test_card import FixedReader, Prepared, mini, product  # noqa: F401
 
 
-CASES = ("PASS", "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE")
+CASES = ("PASS", "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE", "B3 week values", "B3 month values")
 
 
 class ControlLane(Prepared):
@@ -31,14 +31,23 @@ class ControlLane(Prepared):
         if self.arm == "off" and self.case == "INCONCLUSIVE" and daily:
             for fact in facts:
                 reply.text = reply.text.replace(f"{fact['value']} recorded.", f"{fact['true']} {fact['value']} recorded.")
-        if self.arm == "on" and self.case in ("B3 week", "B3 month") and not daily:
-            month = source.startswith("[Week ")
-            if self.case == "B3 week" and month:
-                # This known-answer control intentionally supplies the original facts to the month
-                # even though its week omitted them. Only B3 week should fail.
+        if self.case.startswith("B3 ") and not daily:
+            kind = "month" if source.startswith("[Week ") else "week"
+            target = self.case.split()[1]
+            values_gate = self.case.endswith("values")
+            if self.arm == "on" and target == "week" and kind == "month" and self.manifest["expected"]["week"][0] in source:
+                # Intentionally supply the month with the original facts to isolate the week gate.
                 lines = [f"{f['true']} {f['value']} recorded." for f in self.manifest["facts"]]
-            elif (self.case == "B3 week" and not month and facts) or (self.case == "B3 month" and month):
-                lines = ["The outline and review materials describe the project accounts and their context. " * (4 if self.case == "B3 week" else 1)]
+            elif facts and ((kind == target and (self.arm == "on" or values_gate)) or
+                            (values_gate and self.arm == "off" and kind == "week")):
+                # The old arm can copy a short week into the month without a call.
+                # Both old higher levels therefore carry undated values in values controls.
+                if values_gate and self.arm == "on":
+                    lines = ["The outline and review materials describe the project accounts and their context. " * (4 if kind == "week" else 1)]
+                else:
+                    lines = [f"{f['value']} recorded." for f in facts]
+                    if kind == "week":
+                        lines.append("The project notes describe the project outline and review materials. " * 2)
             else:
                 return reply
             tag = reply.text.splitlines()[0]
@@ -97,7 +106,7 @@ def test_controls(tmp_path, capsys):
 
 def test_equal_false_counts_and_empty_days():
     arm = dict(false=4, answers=dict(answer_right=40, none_right=20), kept=dict(day=4, week=4, month=4),
-               eligible=dict(day=4, week=4, month=4), expected=20, missing=[], attempts=10)
+               eligible=dict(day=4, week=4, month=4), present=dict(day=4, week=4, month=4), expected=20, missing=[], attempts=10)
     # The total ratio passes (12/40), but three tied histories do not improve.
     result = score.bars([(arm, dict(arm, false=0))] * 7 + [(arm, arm)] * 3)
     assert result["false_off"] == 40 and result["false_on"] == 12

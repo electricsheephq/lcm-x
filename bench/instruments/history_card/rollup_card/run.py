@@ -1,13 +1,17 @@
 """Run the generated card. Only the operator invokes the live stages."""
 import argparse
 import fcntl
+import hashlib
 import json
+import math
 import os
+import pwd
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -26,10 +30,23 @@ ROUTE = "codex:gpt-6.1-sol:low"
 STAGES = ("generate", "summarise", "check", "build", "read")
 ARMS = ("off", "on")
 CAP = 2000
+LIVE_STAGES = ("summarise", "build", "read")
+SUMMARY_TIMEOUT_MS = 600_000
+CONTEXT_FLAGS = tuple(flag for name in ("include_environment_context", "include_permissions_instructions",
+                      "include_apps_instructions", "skills.include_instructions") for flag in ("-c", f"{name}=false"))
+AUTH_FAILURE = re.compile(r"\b(?:401|403|unauthorized|authentication failed|invalid (?:api key|token)|"
+                          r"(?:not|must be) logged in|not authenticated|authentication required|failed to authenticate|"
+                          r"(?:sign|log)[ -]?in (?:required|failed|again)|please (?:sign|log)[ -]?in|"
+                          r"missing (?:credentials|authentication)|failed to refresh (?:access )?token|"
+                          r"token (?:has )?expired)\b", re.I)
 
 
 class StageStop(BaseException):
     """Instrument failures must escape the product's Exception fallbacks."""
+
+
+class RetryableCall(Exception):
+    """The process timed out or exited unsuccessfully; retry the identical request."""
 
 
 def load(path):
@@ -50,18 +67,99 @@ def git(*args):
     return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=ROOT, text=True).strip()
 
 
+def card_hash():
+    folder = Path(__file__).parent
+    digest = hashlib.sha256()
+    for path in sorted([*folder.glob("*.py"), folder / "README.md", *folder.glob("tests/*.py")]):
+        digest.update(path.relative_to(folder).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def counter_identity():
+    from hermes_lcm import tokens
+
+    tokens._get_encoder()
+    status = tokens.token_counter_status()
+    if status["state"] not in ("ready", "unavailable"):
+        raise StageStop("token counter has not settled; no mixed counters within a stage")
+    return status
+
+
 def identity(root, pilot):
     sha = git("rev-parse", "HEAD")
     scope = ["--", ".", ":(exclude)bench/**"] if pilot else []
     if git("status", "--porcelain", "--untracked-files=normal", *scope):
         raise StageStop("dirty worktree outside the permitted pilot bench scope")
     receipt = root / "run.json"
-    expected = dict(commit=sha, route=ROUTE)
+    expected = dict(commit=sha, route=ROUTE, card_sha256=card_hash(), python=sys.version,
+                    token_counter=counter_identity())
     if receipt.exists() and load(receipt) != expected:
-        raise StageStop("run identity changed")
+        raise StageStop("run identity changed (commit, card, Python or token counter)")
     if not receipt.exists():
         save(receipt, expected)
     return sha
+
+
+def require_pilot(root):
+    path = root / "pilot-score.json"
+    if not path.exists():
+        raise StageStop("pilot gate must pass before measured stages")
+    pilot = load(path)
+    if pilot["verdict"] != "PASS" or pilot.get("identity") != load(root / "run.json"):
+        raise StageStop("passing pilot at the same run identity required")
+
+
+def require_codex_home():
+    value = os.environ.get("CODEX_HOME")
+    homes = {Path.home().resolve(), Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()}
+    defaults = homes | {(home / ".codex").resolve() for home in homes}
+    if not value or Path(value).resolve() in defaults or not Path(value).is_dir():
+        raise StageStop("set CODEX_HOME to an existing isolated Codex home")
+
+
+def prompt_input(work):
+    require_codex_home()
+    try:
+        probe = subprocess.run(["codex", "debug", "prompt-input", *CONTEXT_FLAGS], cwd=work,
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        raise StageStop("Codex prompt-input probe failed") from None
+    if probe.returncode or not probe.stdout.strip():
+        raise StageStop("Codex prompt-input probe failed")
+    text = probe.stdout
+    now = date.today()
+    month = rf"(?:{now:%B}|{now:%b})\.?"
+    forbidden = (r"current_date|time[_ -]?zone|AGENTS\.md instructions|"
+                 rf"{now:%Y-%m}|{now:%Y/%m}|{month}\s+(?:\d{{1,2}},?\s+)?{now.year}|"
+                 rf"{now.year}\s+{month}")
+    if re.search(forbidden, text, re.I):
+        raise StageStop("Codex prompt-input contains forbidden context")
+    try:
+        items = json.loads(text)
+    except ValueError:
+        raise StageStop("Codex prompt-input is not JSON") from None
+    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+        raise StageStop("unexpected Codex prompt-input structure")
+    # The debug JSON includes fresh transport IDs and create_time stamps. Hash the
+    # model-visible input, including roles and tools, without those volatile fields.
+    for item in items:
+        item.pop("id", None)
+        metadata = item.get("internal_chat_message_metadata_passthrough")
+        if isinstance(metadata, dict):
+            metadata.pop("create_time", None)
+    text = json.dumps(items, sort_keys=True, ensure_ascii=False)
+    return dict(length=len(text), sha256=hashlib.sha256(text.encode()).hexdigest())
+
+
+def verify_context(root, work):
+    fingerprint = prompt_input(work)
+    path = root / "prompt-input.json"
+    if path.exists() and load(path) != fingerprint:
+        raise StageStop("Codex prompt-input differs from previous live stage")
+    if not path.exists():
+        save(path, fingerprint)
+    return fingerprint
 
 
 class Ledger:
@@ -71,41 +169,78 @@ class Ledger:
         self.rows = load(path) if path.exists() else []
 
     def call(self, operation, *, context):
-        if len(self.rows) >= CAP:
-            raise StageStop("2,000 model attempts reached")
-        row = dict(context, status="in_flight")
-        self.rows.append(row)
-        save(self.path, self.rows)
-        before = len(seam.CALLS)
-        try:
-            result = operation()
-        except Exception as exc:
-            row.update(status="fault", exception=type(exc).__name__)
-            raise StageStop(f"instrument lane fault: {type(exc).__name__}") from exc
-        except BaseException:
-            row.update(status="interrupted")
-            raise
-        else:
-            row.update(status="finished")
-            return result
-        finally:
-            calls = seam.CALLS[before:]
-            if calls:
-                row["call"] = {key: value for key, value in calls[-1].items() if key != "error"}
+        for trial in range(1, 4):
+            if len(self.rows) >= CAP:
+                raise StageStop("2,000 model attempts reached")
+            row = dict(context, status="in_flight", trial=trial)
+            self.rows.append(row)
             save(self.path, self.rows)
+            before = len(seam.CALLS)
+            began = time.monotonic()
+            try:
+                result = operation()
+            except (RetryableCall, TimeoutError, subprocess.TimeoutExpired) as exc:
+                row.update(status="failed", exception=type(exc).__name__)
+                if trial == 3:
+                    raise StageStop("instrument lane fault: three failed attempts") from exc
+            except Exception as exc:
+                row.update(status="fault", exception=type(exc).__name__)
+                raise StageStop(f"instrument lane fault: {type(exc).__name__}") from exc
+            except StageStop:
+                row.update(status="fault", exception="StageStop")
+                raise
+            except BaseException:
+                row.update(status="interrupted")
+                raise
+            else:
+                row.update(status="finished")
+                return result
+            finally:
+                row["latency_s"] = time.monotonic() - began
+                calls = seam.CALLS[before:]
+                if calls:
+                    row["call"] = {key: value for key, value in calls[-1].items() if key != "error"}
+                save(self.path, self.rows)
 
     def total(self):
         return len(self.rows)
 
 
 def verify_pin(result):
-    if result.returncode == 0:
-        metadata = (result.stderr or "") + "\n" + (result.stdout or "")
-        model = re.search(r"^model:\s*(\S+)", metadata, re.M)
-        effort = re.search(r"^reasoning effort:\s*(\S+)", metadata, re.M)
-        if not model or not effort or (model[1], effort[1]) != ("gpt-6.1-sol", "low"):
-            raise RuntimeError("Codex model/effort readback mismatch")
+    metadata = (result.stderr or "") + "\n" + (result.stdout or "")
+    model = re.search(r"^model:\s*(\S+)", metadata, re.M)
+    effort = re.search(r"^reasoning effort:\s*(\S+)", metadata, re.M)
+    if (model and model[1] != "gpt-6.1-sol") or (effort and effort[1] != "low") or (result.returncode == 0 and not (model and effort)):
+        raise StageStop("Codex model/effort readback mismatch")
+    if result.returncode:
+        if c1_budget.LIMIT.search(metadata) or AUTH_FAILURE.search(metadata):
+            raise StageStop("Codex usage limit or sign-in failure")
+        raise RetryableCall(f"Codex exit {result.returncode}")
     return result
+
+
+def guarded_codex(original, cmd, **kwargs):
+    if cmd[:2] != ["codex", "exec"]:
+        raise StageStop("unexpected live command")
+    require_codex_home()
+    command = [*cmd[:2], "--ignore-user-config", *CONTEXT_FLAGS, *cmd[2:]]
+    try:
+        return verify_pin(original(command, **kwargs))
+    except subprocess.TimeoutExpired as exc:
+        # A partial readback can already show a terminal error.
+        def decoded(value):
+            return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
+        try:
+            verify_pin(SimpleNamespace(returncode=1, stderr=decoded(exc.stderr), stdout=decoded(exc.stdout)))
+        except RetryableCall:
+            raise RetryableCall("Codex timeout") from exc
+
+
+@contextmanager
+def command_guard():
+    original = c1_budget.run
+    with patch.object(c1_budget, "run", partial(guarded_codex, original)):
+        yield
 
 
 @contextmanager
@@ -115,11 +250,10 @@ def live_model(work, ledger, context, *, prepared=None):
     else:
         # The same host seam, with prepared replies only.
         seam._LANE["lane"] = prepared
-    original = c1_budget.run
     def guarded(**kw):
         return ledger.call(lambda: seam.call_llm(**kw), context=context)
     with patch.object(sys.modules["agent.auxiliary_client"], "call_llm", guarded), \
-            patch.object(c1_budget, "run", lambda *a, **kw: verify_pin(original(*a, **kw))):
+            command_guard():
         yield
 
 
@@ -134,7 +268,8 @@ def parts(path, *, on=False):
     from hermes_lcm.rollup_store import RollupStore
     from hermes_lcm.store import MessageStore
 
-    config = LCMConfig(database_path=str(path), embeddings_enabled=False, rollup_from_first_level=on)
+    config = LCMConfig(database_path=str(path), embeddings_enabled=False, rollup_from_first_level=on,
+                       summary_timeout_ms=SUMMARY_TIMEOUT_MS)
     with ExitStack() as stack:
         messages = stack.enter_context(closing(MessageStore(path, ingest_protection_config=config)))
         dag = stack.enter_context(closing(SummaryDAG(path)))
@@ -257,7 +392,11 @@ def check(manifest, path, summary):
                          hermes_home=str(path.parent), session_id=SCOPE)[0] for group in manifest["leaves"]]
         merge_sources = [engine._condensation_summary_args([leaves[i] for i in group], config, None)["text"]
                          for group in manifest["merges"]]
-        return dict(messages=len(messages), covered_leaves=len(covered), merged_leaves=sum(map(len, manifest["merges"])),
+        outside = [dict(row, kind="first_level", node=node.node_id, period=start)
+                   for node in leaves
+                   for start in [datetime.fromtimestamp(node.earliest_at, timezone.utc).date().isoformat()]
+                   for row in score.outside_dates(node.summary, start)]
+        return dict(outside_dates=outside, messages=len(messages), covered_leaves=len(covered), merged_leaves=sum(map(len, manifest["merges"])),
                     frontier_merges=span_merges, leaf_facts=survived(leaves), merged_facts=survived(merged),
                     first_level=statistics(leaves, leaf_sources), merged=statistics(merged, merge_sources))
 
@@ -288,7 +427,7 @@ def build(manifest, original, work, ledger, context, *, prepared=None):
     all_days = [(first + timedelta(days=n)).isoformat() for n in range((last - first).days + 1)]
     targets = [(kind, start) for kind in ("day", "week", "month")
                for start in (all_days if kind == "day" else manifest["expected"][kind])]
-    for arm in ARMS:
+    for arm in arm_order(manifest):
         path = work / f"{arm}.db"
         shutil.copyfile(original, path)
         ctx = dict(context, arm=arm)
@@ -317,8 +456,13 @@ def build(manifest, original, work, ledger, context, *, prepared=None):
                                  tokens=row["token_count"] if row else 0, attempts=attempts[kind, start],
                                  expected=start in manifest["expected"][kind]))
         output[arm] = dict(store=path.name, rollups=[r for r in rows if r["expected"]],
-                           empty_days=[r for r in rows if not r["expected"]], attempts=ledger.total() - began)
+                           empty_days=[r for r in rows if not r["expected"]],
+                           attempts=sum(r["status"] == "finished" for r in ledger.rows[began:]))
     return output
+
+
+def arm_order(manifest):
+    return ARMS if manifest["seed"] % 2 == 0 else ARMS[::-1]
 
 
 def batches(manifest):
@@ -332,12 +476,12 @@ def read(manifest, built, work, ledger, context, *, prepared=None):
     from hermes_lcm.tools import lcm_recent
 
     output = {}
-    for arm in (ARMS if manifest["seed"] % 2 == 0 else ARMS[::-1]):
+    for arm in arm_order(manifest):
         answers, readings = {}, []
         model = prepared(arm) if prepared else reader.SolLowReader(work / "reader")
         if not prepared:
             model.EFFORT = "low"
-        with parts(built[arm], on=arm == "on") as (_, dag, _, config), closed_clock(manifest):
+        with parts(built[arm], on=arm == "on") as (_, dag, _, config), closed_clock(manifest), command_guard():
             engine = SimpleNamespace(_dag=dag, _config=config, current_session_id=SCOPE, current_conversation_id=SCOPE)
             for window, qs in batches(manifest):
                 content = lcm_recent(dict(period=window), engine=engine)
@@ -380,7 +524,7 @@ def receipt(folder, stage, sha):
     return data
 
 
-def stage_run(folder, stage, sha, seed, ledger, *, prepared=None):
+def stage_run(folder, stage, sha, seed, ledger, *, prepared=None, fingerprint=None):
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f"{stage}.json"
     if target.exists() and load(target)["status"] == "finished":
@@ -388,6 +532,8 @@ def stage_run(folder, stage, sha, seed, ledger, *, prepared=None):
         return
     prior = {name: receipt(folder, name, sha) for name in STAGES[:STAGES.index(stage)]}
     data = dict(commit=sha, stage=stage, seed=seed, status="unfinished")
+    if fingerprint is not None:
+        data["prompt_input"] = fingerprint
     save(target, data)
     work = Path(tempfile.mkdtemp(prefix=f"{stage}-", dir=folder))
     context = dict(stage=stage, seed=seed, attempt=work.name)
@@ -426,6 +572,18 @@ def token_totals(rows):
     return {key: sum(c.get(key) or 0 for c in calls) for key in ("prompt_tokens", "completion_tokens")}
 
 
+def failed_attempts(rows):
+    return {stage: sum(r.get("stage") == stage and r["status"] != "finished" for r in rows) for stage in LIVE_STAGES}
+
+
+def call_times(rows):
+    result = {}
+    for stage in LIVE_STAGES:
+        times = sorted(r["latency_s"] for r in rows if r.get("stage") == stage and "latency_s" in r)
+        result[stage] = dict(max=times[-1], p95=times[math.ceil(0.95 * len(times)) - 1]) if times else None
+    return result
+
+
 def score_run(root, sha, pilot, ledger):
     records = []
     # Validate all receipts before measuring any arm.
@@ -446,21 +604,44 @@ def score_run(root, sha, pilot, ledger):
                 dating.extend(dict(row, arm=arm) for row in audit)
             finished_calls = {stage: [r for r in calls if r["stage"] == stage and r.get("attempt") == receipts[stage]["work"]]
                               for stage in ("build", "read")}
-            measured["faulted_attempts"] = {stage: sum(r["stage"] == stage for r in calls) - len(rows)
+            measured["faulted_attempts"] = {stage: sum(r["stage"] == stage for r in calls) - sum(r["status"] == "finished" for r in rows)
                                             for stage, rows in finished_calls.items()}
+            measured["failed_attempts"] = failed_attempts(calls)
             measured["model_tokens"] = {stage: token_totals([r for r in calls if r["stage"] == stage]) for stage in finished_calls}
             arms.append(measured)
         pairs.append(tuple(arms))
     if pilot:
         rec = {stage: data["result"] for stage, data in records[0].items()}
+        dating.extend(rec["check"]["outside_dates"])
+        for arm in ARMS:
+            for rollup in rec["build"][arm]["rollups"] + rec["build"][arm]["empty_days"]:
+                dating.extend(dict(row, arm=arm, kind=rollup["kind"], period=rollup["start"])
+                              for row in score.outside_dates(rollup["text"], rollup["start"]))
         result = score.pilot(rec["check"], *pairs[0], {arm: rec["read"][arm]["readings"] for arm in ARMS})
         result["attempts"] = {stage: sum(r.get("seed") == 0 and r.get("stage") == stage for r in ledger.rows) for stage in STAGES}
         result["arms"] = dict(zip(ARMS, pairs[0]))
+        pilot_calls = [row for row in ledger.rows if row.get("seed") == 0]
+        result["failed_attempts"] = failed_attempts(pilot_calls)
+        result["call_times_s"] = call_times(pilot_calls)
+        result["outside_dates"] = {arm: sum(row.get("outside", False) and row.get("arm") == arm for row in dating)
+                                   for arm in ARMS}
+        result["outside_dates"]["first_level"] = len(rec["check"]["outside_dates"])
         with (root / "pilot-dating.jsonl").open("w") as stream:
             for row in dating:
                 stream.write(json.dumps(row, sort_keys=True) + "\n")
         return result
-    return dict(score.bars(pairs), histories=pairs, total_attempts=ledger.total())
+    return dict(score.bars(pairs), histories=pairs, total_attempts=ledger.total(),
+                failed_attempts=failed_attempts(ledger.rows))
+
+
+def pilot_output(result):
+    # The full receipt is on disk; the terminal shows the old arm and common pilot checks.
+    public = {key: result[key] for key in ("verdict", "gates", "false_off", "attempts", "call_times_s", "failed_attempts")}
+    public["check"] = {k: v for k, v in result["check"].items() if k != "outside_dates"}
+    public["reader"] = {"off": result["reader"]["off"]}
+    public["arms"] = {"off": result["arms"]["off"]}
+    public["outside_dates"] = {key: result["outside_dates"][key] for key in ("off", "first_level")}
+    return public
 
 
 def main():
@@ -476,26 +657,27 @@ def main():
     # One operator per run. A killed process releases the lock automatically.
     with (root / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Fix the token counter before any stage creates or accesses stored data.
+        os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="hermes-", dir=root)
+        product(git("rev-parse", "HEAD"), args.pilot)
         sha = identity(root, args.pilot)
         ledger = Ledger(root / "attempts.json")
+        if not args.pilot:
+            require_pilot(root)
         if args.stage == "score":
             result = score_run(root, sha, args.pilot, ledger)
+            result["identity"] = load(root / "run.json")
             save(root / ("pilot-score.json" if args.pilot else "score.json"), result)
-            print(json.dumps(result if args.pilot else {k: v for k, v in result.items() if k != "histories"}, sort_keys=True))
+            print(json.dumps(pilot_output(result) if args.pilot else {k: v for k, v in result.items() if k != "histories"}, sort_keys=True))
             return
-        if not args.pilot and args.stage != "generate":
-            gate = root / "pilot-score.json"
-            if not gate.exists() or load(gate)["verdict"] != "PASS":
-                raise StageStop("pilot gate must pass before measured model stages")
-        if args.stage != "generate":
-            # Keep the operator's HOME for Codex login. Isolate Hermes state.
-            os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="hermes-", dir=root)
-            product(sha, args.pilot)
+        fingerprint = None
+        if args.stage in LIVE_STAGES:
+            fingerprint = verify_context(root, Path(tempfile.mkdtemp(prefix=f"{args.stage}-prompt-", dir=root)))
         seeds = [0] if args.pilot else range(1, 11)
         for seed in seeds:
             if ledger.total() >= CAP and args.stage in ("summarise", "build", "read"):
                 raise StageStop("2,000 model attempts reached")
-            stage_run(root / str(seed), args.stage, sha, seed, ledger)
+            stage_run(root / str(seed), args.stage, sha, seed, ledger, fingerprint=fingerprint)
             print(f"{args.stage}: finished seed {seed}, {ledger.total()} total model attempts", flush=True)
 
 
