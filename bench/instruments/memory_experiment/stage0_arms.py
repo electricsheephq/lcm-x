@@ -613,7 +613,7 @@ class Arms:
                     entry["reason"] = "empty_query"
                     continue
                 if "question" in case:  # `cases` describes the prompt with the question; what is pushed is read against this one
-                    entry["prompt"] = stage0.visit_case(base, tools, {**case, "question": query}, query)
+                    entry["prompt"] = stage0.visit_case(base, tools, {**case, "question": query}, query, said=True)
                 try:  # what is pushed comes with the turn, so its own text takes the room, not a written question
                     found = prompt.evidence(base, {**case, "question": query}, tools)
                     prompt.render(base, found, "A", case, tools["A"])

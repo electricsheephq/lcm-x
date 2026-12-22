@@ -283,7 +283,7 @@ def source_turn(index, turn):
     return dict(turns_until_compacted=count, open=end is None, embedded=embedded)
 
 
-def visit_case(moment, tools, case, query):
+def visit_case(moment, tools, case, query, *, said=False):
     """The extension point for recall and vectors, using stage 2's unchanged A prompt."""
     case = {**case, "question": case.get("question", query)}
     try:
@@ -310,12 +310,14 @@ def visit_case(moment, tools, case, query):
         if key in case:
             result[key + "_in_tail"] = len(set(case[key]) & tail)
 
-    def words(ids):
-        return {(row["role"], row["content"] or "") for i in ids if asof.sqlite_int(i) and (row := moment.engine._store.get(i))}
+    def words(ids):  # a row without text (only a tool call, say) has none to compare
+        return {(row["role"], row["content"]) for i in ids if asof.sqlite_int(i) and (row := moment.engine._store.get(i))
+                and (row["content"] or "").strip()}
 
-    held = words(tail) | {("user", case["question"])}
-    if said := [key for key in WANTED if key in case and words(case[key]) & held]:
-        result["said_in_prompt"] = said  # the row itself or another one with the same words
+    if said:
+        held = words(tail) | {("user", case["question"])}
+        if kinds := [key for key in WANTED if key in case and words(case[key]) & held]:
+            result["said_in_prompt"] = kinds  # the row itself or another one with the same words
     if "answer" in case:
         def normalize(text):
             return " ".join(text.casefold().split())
@@ -431,7 +433,7 @@ def run(args, guard=None):
                         query = case.get("question")
                         if query is None:
                             query, = conn.execute("SELECT content FROM messages WHERE store_id = ?", (turn,)).fetchone()
-                        values.update(visit_case(moment, tools, case, query or ""))
+                        values.update(visit_case(moment, tools, case, query or "", said=args.arms))
                     record["cases"].append(dict(case=i, cohort=case["cohort"], turn=turn, moment=turn, **values))
             if arms:
                 entries = [(dict(case=i, turn=turn, moment=turn), cases[i]) for i in members.get(turn, [])]

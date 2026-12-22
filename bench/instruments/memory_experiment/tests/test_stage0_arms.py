@@ -592,6 +592,17 @@ def test_the_same_words_in_a_prompt_are_named_for_that_prompt(story, fake, tmp_p
     record = measure(story, tmp_path / "copy")  # now another row with these words is in the tail
     assert record["arms"]["rows"][0]["prompt"]["said_in_prompt"] == ["sources"]
     assert record["cases"][1]["said_in_prompt"] == ["old"] and record["cases"][3]["said_in_prompt"] == ["rule"]
+    (tmp_path / "plain").mkdir()
+    plain = stage0.run(parse(args_for(story, tmp_path / "plain")))  # without --arms the record keeps its form
+    assert not any("said_in_prompt" in c for c in plain["cases"])
+
+
+@pytest.mark.parametrize("text", [None, "", " "])
+def test_rows_without_text_are_not_the_same_words(story, fake, tmp_path, text):
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE messages SET content=? WHERE store_id IN (?, ?)", (text, story.old, story.tail))
+    record = measure(story, tmp_path)
+    assert all("said_in_prompt" not in part for part in [*record["cases"], record["arms"]["rows"][0]["prompt"]])
 
 
 def test_off_record_bytes(story, tmp_path, monkeypatch):
