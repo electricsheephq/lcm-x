@@ -51,7 +51,7 @@ class TextEmbedding:
 
     @staticmethod
     def vector(text):
-        return [1.0 + b for b in hashlib.sha256(text.encode()).digest()[:3]]
+        return [1.0 + b for b in hashlib.sha256(text.strip().encode()).digest()[:3]]
 
 
 # The workspace sandbox denies nice(2); exercise the call in the spawned

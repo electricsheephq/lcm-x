@@ -277,7 +277,7 @@ regex per nonblank line). The ordinary tool calls are sampled by the sample seed
 Arguments are limited to scalars or scalar lists, 200 characters each and 800 characters for the query. Wrapper
 positions, malformed entries, nested wrappers and turns without calls are counted. The queries remain in memory.
 
-The `arms` record has one row per case and per ordinary turn. A measurement that carries a `reason` was not made:
+The `arms` record has one row per case (an action case with its `trigger`) and per ordinary turn. A measurement that carries a `reason` was not made:
 a missing rank there is not a miss.
 
 - **Reactive recall** (`fact`, `superseded`, `no_answer`): the product's recall, text only and with vectors. The rank of
@@ -288,10 +288,12 @@ a missing rank there is not a miss.
   The product leaves out hits from the current conversation. A `reason` beside it says that its vectors were incomplete.
 - **`changed`**: a proposed block. Raw message rows only, each once, ordered by the cosine of the row's best chunk; the
   first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`;
-  `in_prompt` names the targets left out this way: they are not missed).
-  A message stored more than once is one item (`copies`). `ranks` covers the whole pool. `text_arm` says whether the text
+  `in_prompt` names the kinds of target of which at least one row's words are there). The turn's own message is part
+  of the prompt.
+  A message stored more than once is one item (`copies`: its other rows; the rest
+  describes the listed row). `targets` names the kinds of target that the item holds. `ranks` covers the whole pool. `text_arm` says whether the text
   search returned the row too, and is absent when that search did not run. No floor and no cap is applied here.
-- **`pool`**: how many chunks the product returned, of how many at most, how many of their rows are eligible, and the
+- **`pool`**: how many chunks the search found, of how many at most, how many of their rows are eligible, and the
   lowest similarity. Rows still in the prompt take places too, so a full pool says nothing about rows below `lowest`.
   A vector scan that the time limit cut short is `scan_cut`.
 - **`reminders`**: the same list for the query of an action (a tool call, an outgoing message, the turn's message for an

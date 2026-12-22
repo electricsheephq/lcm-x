@@ -53,7 +53,7 @@ def story(tmp_path, model):  # noqa: F811 - pytest injects the imported cache fi
         other = w.say("other", "other", "assistant", MARKER + " unrelated topic")
         w.summarize("s", [old], MARKER + " summary", level=1)
         tail = w.say("s", "c", "user", question + " tail")
-        turn = w.say("s", "c", "user", question)
+        turn = w.say("s", "c", "user", question + " ")  # the same vector as the old row, not the same words
         act = w.say("s", "c", "assistant", MARKER + " outgoing", tool_calls=[{
             "type": "function", "id": "1", "function": {"name": "wrapper", "arguments": json.dumps({"calls": [
                 {"tool": "lookup", "args": {"target": MARKER}}, {"tool": "wrapper", "args": {}}, {}]})}}])
@@ -121,6 +121,8 @@ def test_local_recall_blocks_and_reminders(story, fake, tmp_path, capsys, monkey
     pool = dict(fact["changed"]["pool"])
     assert 0 < pool.pop("lowest") <= candidates[1]["similarity"]
     assert pool == dict(limit=80, chunks=3, rows=3, eligible_rows=2, copies_in_prompt=0)  # the tail's row takes a place
+    assert candidates[0]["targets"] == ["sources"] and "targets" not in candidates[1]
+    assert (action["trigger"], correct["trigger"]) == ("tool_call", "outgoing_form") and "trigger" not in fact
     assert fact["neither"] == 0 and "absent" not in fact and change["absent"] == {"new": 1}
     assert action["calls"]["calls_nested"] == action["calls"]["calls_malformed"] == 1
     [reminder] = action["reminders"]
@@ -261,6 +263,40 @@ def test_copies_and_a_rule_far_down_the_list(story, fake, monkeypatch, tmp_path)
     other.mkdir()
     plain = measure(story, other)["arms"]["rows"][3]["changed"]
     assert plain["ranks"] == {"rule": None} and plain["in_prompt"] == ["rule"] and plain["pool"]["copies_in_prompt"] == 2
+
+
+def test_words_of_the_turn_itself_and_targets_outside_the_pool(story, fake, monkeypatch, tmp_path):
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE messages SET content=? WHERE store_id=?", (story.question, story.turn))
+    monkeypatch.setattr(asof, "check_vector_catchup", lambda *_: None)
+    rows = measure(story, tmp_path)["arms"]["rows"]
+    assert all(c["row"] != story.old for r in rows for c in r["changed"]["candidates"])  # said again: already in the prompt
+    assert rows[0]["changed"]["in_prompt"] == ["sources"] and rows[0]["changed"]["ranks"] == {"sources": None}
+
+
+def test_a_pool_of_dropped_copies_is_still_a_pool(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm import tools
+
+    monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *_a, **_kw: [])  # the product dropped every chunk it found
+    pool = measure(story, tmp_path)["arms"]["rows"][0]["changed"]["pool"]
+    assert (pool["limit"], pool["chunks"], pool["rows"]) == (80, 3, 0) and "lowest" not in pool
+
+
+def test_a_target_outside_the_pool_is_found_by_its_copy(story, fake, monkeypatch, tmp_path):
+    whole = arms.ArmMoment.__enter__
+
+    def entered(moment):
+        result = whole(moment)
+        get = moment.engine._store.get
+        monkeypatch.setattr(moment.engine._store, "get", lambda i: get(story.other) if i == story.old else get(i))
+        return result
+
+    monkeypatch.setattr(arms.ArmMoment, "__enter__", entered)
+    monkeypatch.setattr(arms.Arms, "eligible", lambda *_: ({story.other}, 1))
+    fact = measure(story, tmp_path)["arms"]["rows"][0]["changed"]
+    assert [c["row"] for c in fact["candidates"]] == [story.other] and "copies" not in fact["candidates"][0]
+    assert fact["candidates"][0]["targets"] == ["sources"]
+    assert fact["ranks"] == {"sources": 1}
 
 
 def test_a_copy_counts_as_its_row():

@@ -38,7 +38,7 @@ DIAGNOSTICS = {"seconds": read.number, "timeout": bool, "arms_run": [("fts", "su
 RECALL = {**DIAGNOSTICS, "hits?": int, "message_ranks?": RANKS, "summary_ranks?": RANKS}
 BLOCK = {**DIAGNOSTICS, "injected": bool, "why": ("injected", "skipped", "timeout", "privacy", "ineligible", "vector_failed"),
          "items": int, "tokens": int, "hit_ranks": RANKS}
-CANDIDATE = {"row": int, "rank": int, "copies?": int, "role": ("user", "assistant", "tool", "system", "other"), "similarity": read.number,
+CANDIDATE = {"row": int, "rank": int, "copies?": int, "targets?": [TARGETS], "role": ("user", "assistant", "tool", "system", "other"), "similarity": read.number,
              "tokens": int, "text_arm?": bool, "rule_like?": bool}
 # The product returns its nearest chunks up to a limit; rows still in the prompt take places among them.
 POOL = {**dict.fromkeys(("limit", "chunks", "rows", "eligible_rows", "copies_in_prompt"), int), "lowest?": read.number}
@@ -47,7 +47,7 @@ CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "in_promp
 CALLS = {"calls_seen": int, "calls_malformed": int, "calls_nested": int, "turns_without_calls": int,
          "structured_arguments": int}
 ROW = {"turn": int, "moment": int, "reason?": REASONS, "case?": int, "group?": int, "ungrouped?": bool,
-       "absent?": {key + "?": int for key in TARGETS}, "neither?": int,
+       "trigger?": stage0.ACTION["trigger"], "absent?": {key + "?": int for key in TARGETS}, "neither?": int,
        "reactive?": {"query": ("question", "turn_message"), "text": RECALL, "vector": RECALL},
        "block?": BLOCK, "changed?": CHANGED, "reminders?": [{"row": int, "position": [int], "reason?": REASONS,
                                                             "result?": CHANGED}], "calls?": CALLS}
@@ -360,6 +360,7 @@ class Arms:
             fts.extend(result[0])
             return result
 
+        self.pool = 0, 0
         started = time.monotonic()
         with ExitStack() as stack:
             stack.enter_context(patch.object(moment.engine._config, "embeddings_enabled", vectors))
@@ -466,7 +467,7 @@ class Arms:
             return result
         text_rows = {hit["store_id"] for hit in fts}
         pool = {hit["store_id"] for hit, _ in chunks}
-        limit, found = self.pool if chunks else (0, 0)
+        limit, found = self.pool
         result["pool"] = dict(limit=limit, chunks=found, rows=len(pool), eligible_rows=len(pool & eligible),
                               copies_in_prompt=0)
         if chunks:  # a full pool says nothing about rows below this
@@ -481,7 +482,6 @@ class Arms:
             text = stored["role"], stored["content"] or ""
             if text in shown:  # the same words are still in the prompt
                 result["pool"]["copies_in_prompt"] += 1
-                still.update(key for key, ids in targets.items() if row in ids)
                 continue
             if text in texts:  # one message stored again is one item
                 texts[text]["duplicate_store_ids"].append(row)
@@ -511,8 +511,20 @@ class Arms:
         for candidate in candidates:
             if copies := ranked[candidate["rank"] - 1]["duplicate_store_ids"]:
                 candidate["copies"] = len(copies)
+        for key, ids in targets.items():  # a target's words count wherever a copy of them stands
+            for i in ids:
+                stored = moment.engine._store.get(i) if asof.sqlite_int(i) else None
+                text = (stored["role"], stored["content"]) if stored else (None, None)
+                if text[1] and text in shown:
+                    still.add(key)
+                elif text[1] and text in texts:
+                    texts[text]["duplicate_store_ids"].append(i)
+        for candidate in candidates:
+            item = ranked[candidate["rank"] - 1]
+            if named := [key for key, ids in targets.items() if ids & {item["row"], *item["duplicate_store_ids"]}]:
+                candidate["targets"] = named
         result.update(candidates=candidates, ranks=ranks(moment, ranked, targets))
-        if still:  # such a target is not missed: the prompt holds its words
+        if still:  # not missed: the prompt holds the words of such a row
             result["in_prompt"] = sorted(still)
         return result
 
@@ -580,6 +592,8 @@ class Arms:
                           for key, ids in member_targets(case or {}).items()}
                 if any(absent.values()):  # not in this moment's store: no arm can find it, and a missing rank is no miss
                     entry["absent"] = {key: n for key, n in absent.items() if n}
+                if case and "trigger" in case:
+                    entry["trigger"] = case["trigger"]
                 query = (source_row(self.conn, entry["turn"])[0] or "") if self.local else ""
                 if case and case["cohort"] in ("fact", "superseded", "no_answer"):
                     question = case.get("question", query)
@@ -600,6 +614,7 @@ class Arms:
                     continue
                 eligible, entry["neither"] = self.eligible(moment, found)
                 shown = {(row["role"], row["content"] or "") for i in found.tail if (row := moment.engine._store.get(i))}
+                shown.add(("user", query))  # the turn itself is in the prompt too
                 entry["block"] = self.block(moment, query, found, targets)
                 entry["changed"] = self.changed(moment, query, eligible, covered, targets, shown)
                 if not case or case.get("trigger"):
