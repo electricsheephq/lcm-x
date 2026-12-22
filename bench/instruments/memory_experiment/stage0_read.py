@@ -21,7 +21,7 @@ LOCAL = "Default install, local model. A strong result supports going on. A weak
 SAME = "same question, two models; a list, not a ranking"
 BUILT = "The product leaves out everything from the current conversation, so it can only show other conversations."
 REMINDER = "plumbing only; it shows that a rule could be cited, not that the citing changes what the agent does."
-COPIES = "A find by a stored copy of the wanted row counts as found here; the block as built would miss it."
+COPIES = "A find by a stored copy of the wanted row counts as found here; the block as built may miss it."
 GROUPS = "too narrow: turns of one group are alike"
 UNGROUPED = "Turns of one group share one store, cut before the first of them. What was stored in between is hidden, so a grouped turn usually finds less and is silent more often. The counts say what happened here."
 RULES = ("Choose the smallest floor 0.00 to 1.00 by 0.01 with 95% silent on HALF A; undecided counts as speaking.",
@@ -45,7 +45,7 @@ CASE = {"case": int, "cohort": stage0.COHORTS, "flagged": bool, "trigger?": TRIG
 CASE_COUNTS = {cohort + "?": {key + "?": PAIR for key in ("silent", "speaks", "injected", *TARGETS)} for cohort in stage0.COHORTS}
 RANK = {"state": (*STATES, "not measured"), "reason?": REASONS,
         "message?": null_number, "summary?": null_number}
-REACTIVE_CASE = {"case": int, "flagged": bool, **{arm: {key + "?": RANK for key in TARGETS} for arm in ("text", "vector")}}
+REACTIVE_CASE = {"case": int, "flagged": bool, "answer in prompt?": bool, **{arm: {key + "?": RANK for key in TARGETS} for arm in ("text", "vector")}}
 CASE_TABLE = {"cases": [CASE], "counts": CASE_COUNTS}
 GROUP = {"group": int, "silence": COUNT}
 SENSITIVITY = {"floor": read.number, "silence": COUNT, "fact": PAIR}
@@ -183,6 +183,8 @@ def reactive(cases):
         if f["cohort"] not in ("fact", "superseded"):
             continue
         entry = {"case": f["case"], "flagged": f.get("touches_case", False)}
+        if f["cohort"] == "superseded" and "answer_in_prompt" in f:  # its words can stand in a summary, without the row
+            entry["answer in prompt"] = f["answer_in_prompt"]
         for arm in ("text", "vector"):
             entry[arm] = {}
             for target in (("sources",) if f["cohort"] == "fact" else ("old", "new")):
@@ -203,7 +205,7 @@ def reactive(cases):
 def eligible_items(part, floor, reminder):
     eligible = [c for c in part["candidates"] if c["similarity"] >= floor and (not reminder or c.get("rule_like"))]
     pool = part["pool"]
-    capped = sum(c["tokens"] for c in eligible[:3]) > 500  # the list ends at a known item: nothing beyond the pool gets in
+    capped = sum(c["tokens"] for c in eligible[:3]) >= 500  # the list is full or ends at a known item: nothing beyond the pool gets in
     unsure = len(eligible) < 3 and not capped and pool["chunks"] == pool["limit"] and pool.get("lowest", floor) >= floor
     return eligible, unsure
 
@@ -365,7 +367,7 @@ def reading(record, seed, hosted=None):
             table["no answer bar"] = bar(counts.get("no_answer", {}).get("silent", pair([]))["all"], 80, 100)
             table["sensitivity"] = [dict(floor=g, silence=count(replay(f, r, p, g)[0] for f, r, p in tests),
                                          fact=case_table(cases, arm, g)["counts"].get("fact", {}).get("sources", pair([])))
-                                    for g in (round(floor + d, 2) for d in (-.05, -.02, .02, .05))]
+                                    for g in (round(floor + d, 2) for d in (-.05, -.02, .02, .05)) if 0 <= g <= 1]
     def silence_reasons(entries):
         return dict(Counter(p["why"] for f, r in entries if not reason(f, r, p := r.get("block")) and not p["injected"]))
     built = [(f, r, r.get("block")) for f, r in ordinary]
@@ -470,7 +472,8 @@ def text(data):
     for case in part["facts"] + part["superseded"]:
         rows.append(f'  case {case["case"]}{" [flagged]" if case["flagged"] else ""}: ' + "; ".join(
             f'{arm} {target} ' + (f'message {v["message"]}, summary {v["summary"]}' if measured(v["state"]) else v.get("reason", v["state"]))
-            for arm in ("text", "vector") for target, v in case[arm].items()))
+            for arm in ("text", "vector") for target, v in case[arm].items())
+            + ("; the prompt already held the new value's words" if case.get("answer in prompt") else ""))
     rows += ["", "THE PROPOSED BLOCK", *replay_lines(data["changed"])]
     part = data["built"]
     table = part["case table"]

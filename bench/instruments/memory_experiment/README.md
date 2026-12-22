@@ -333,7 +333,7 @@ below were written before any data was read, and are printed with every result.
 - **Intervals** are exact (Clopper-Pearson, 95%). Turns of one group are alike, so for ordinary turns the unit is the group.
 - A weak result of the local model says nothing certain about the hosted one. The two are never compared, except for
   written questions that both measured, as a list.
-- A find by a copy of the wanted row counts as found in the proposed block, also where the product's block would miss it.
+- A find by a copy of the wanted row counts as found in the proposed block, also where the product's block may miss it.
 
 ## Disk and time
 

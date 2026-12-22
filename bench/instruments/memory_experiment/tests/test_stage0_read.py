@@ -274,7 +274,7 @@ def test_a_refused_call_is_not_measured(why):
 
 
 def test_old_and_new_are_in_the_prompt_apart():
-    f = case(0, "superseded", out_of_prompt=False, old_in_tail=1, new_in_tail=0)
+    f = case(0, "superseded", out_of_prompt=False, old_in_tail=1, new_in_tail=0, answer_in_prompt=True)
     ranked = {**recall(), "message_ranks": {"old": None, "new": 1}, "summary_ranks": {"old": None, "new": None}}
     row = case_arm(f, ranked, ranked, changed=changed(candidate(1, .9, targets=["new"])))
     data = record([ordinary(i, i, changed(), changed()) for i in range(4)], [(f, row)])
@@ -282,12 +282,17 @@ def test_old_and_new_are_in_the_prompt_apart():
     seen = output["reactive"]["superseded"][0]["vector"]
     assert seen["old"]["state"] == P and seen["new"] == {"state": F, "message": 1, "summary": None}
     assert [output["changed"]["case table"]["cases"][0][k]["state"] for k in ("old", "new")] == [P, F]
+    assert "summary None; the prompt already held the new value's words" in reading.text(output)
 
 
 def test_the_token_cap_decides_what_the_pool_cannot():
     part = changed(candidate(1, .9, 260), candidate(2, .8, 250, ["sources"]), full=True, lowest=.7)
     silence, items, _ = reading.replay({}, {}, part, .5)
     assert silence == N and reading.target_state({}, {}, part, items, .5, "sources") == N
+    part["candidates"][0]["tokens"] = 250  # exactly full: not one token fits any more
+    assert reading.target_state({}, {}, part, part["candidates"], .5, "old") == N
+    part["candidates"][0]["tokens"] = 249
+    assert reading.target_state({}, {}, part, part["candidates"], .5, "old") == U
     assert reading.replay({}, {}, changed(candidate(1, .9, 501), full=True, lowest=.7), .5)[0] == F
     assert reading.replay({}, {}, changed(full=True, lowest=.7), .5)[0] == U
 
