@@ -113,7 +113,7 @@ def wire(monkeypatch):
     monkeypatch.setattr(emb.time, "sleep", lambda _: None)
     requests = []
     settings = SimpleNamespace(status=200, dimension=2, choose=None, vector=None, requests=requests,
-                               extra=lambda body: {"model": body["model"]})
+                               extra=lambda body: {"model": body["model"]}, retry_after="1", error=ERROR + KEY)
 
     def open_request(request, *, timeout):
         body = json.loads(request.data)
@@ -123,8 +123,8 @@ def wire(monkeypatch):
         if isinstance(outcome, BaseException):
             raise outcome
         if outcome != 200:
-            headers = {"Retry-After": "1"} if outcome == 429 else {}
-            raise urllib.error.HTTPError(request.full_url, outcome, ERROR + KEY, headers, io.BytesIO((ERROR + KEY).encode()))
+            headers = {"Retry-After": settings.retry_after} if outcome == 429 and settings.retry_after else {}
+            raise urllib.error.HTTPError(request.full_url, outcome, ERROR + KEY, headers, io.BytesIO(settings.error.encode()))
         values = settings.vector(body) if settings.vector else [1.0] * settings.dimension
         vector = dict(index=0, embedding=values)
         if "inputs" in body:
@@ -267,7 +267,7 @@ def test_failures_and_retries(story, tmp_path, wire, capsys, caplog, status):
     if status in (401, 403):
         assert len(wire.requests) == 1 and sum(counts) == 1
     else:
-        assert counts[0] == counts[1] and counts[0] > 2
+        assert counts == [3 * expected] * 2  # three different texts, each sent this often
     if expected == 4:
         assert pauses == [1, 2, 4] * (len(wire.requests) // 4)
     else:
@@ -281,6 +281,41 @@ def test_failed_requests_are_timed(story, tmp_path, wire, monkeypatch):
     wire.status = 400
     assert run.main(argv(story, tmp_path)) == 1
     assert all(m["requests_sent"] and m["seconds"]["p50"] >= 3 for m in public(tmp_path)["models"])
+
+
+@pytest.mark.parametrize("retry_after", ["1", None])  # None: the product retries inside its own call
+def test_every_request_is_timed(story, tmp_path, wire, monkeypatch, retry_after):
+    seen, summarize = [], emb.model_stats
+    monkeypatch.setattr(emb, "model_stats", lambda *args: seen.append(args[2]) or summarize(*args))
+    wire.status, wire.retry_after = 429, retry_after
+    assert run.main(argv(story, tmp_path)) == 1
+    assert len(seen) == 2 and all(s["requests_sent"] == len(s["times"]) > 3 for s in seen)
+
+
+@pytest.mark.parametrize("retry_after", ["1", None])
+def test_another_model_in_a_refusal_is_not_hidden_by_a_later_answer(story, tmp_path, wire, retry_after):
+    wire.retry_after, wire.error = retry_after, json.dumps({"model": "voyage-3-lite"})
+    wire.choose = lambda body: 429 if len(wire.requests) == 1 else 200
+    assert run.main(argv(story, tmp_path)) == 1
+    assert len(wire.requests) == 1
+    assert public(tmp_path)["kinds"]["case_query"]["failed"][0]["reason"] == "wrong_model"
+
+
+@pytest.mark.parametrize("stop", ["folder", "file", "tables"])
+def test_a_cache_begun_but_not_finished_starts_again(story, tmp_path, wire, monkeypatch, stop):
+    cache = tmp_path / "cache"
+    if stop == "tables":
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(emb.uuid, "uuid4", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+            assert run.main(argv(story, tmp_path, out="stopped")) == 130
+        monkeypatch.setenv(emb.KEY, KEY)
+    else:
+        cache.mkdir(mode=0o700)
+        if stop == "file":
+            (cache / "queries.sqlite3").touch(mode=0o600)
+    assert not wire.requests
+    assert run.main(argv(story, tmp_path)) == 0
+    assert len(wire.requests) > 4
 
 
 def test_after_two_failed_texts(story, tmp_path, wire):

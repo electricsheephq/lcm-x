@@ -393,10 +393,11 @@ def _main(argv, command):
         timing.add_argument(f"--{name}", required=True, type=Path)
     timing.add_argument("--carry-vectors", action="store_true", help="copy stored vectors for the kept rows")
     timing.add_argument("--limit", type=int, help="measure the first N distinct turns")
-    from . import stage0, stage0_embed
+    from . import stage0, stage0_embed, stage0_local
 
     stage0.arguments(commands)
     stage0_embed.arguments(commands)
+    stage0_local.arguments(commands)
     count = commands.add_parser("survey")
     count.add_argument("--store", required=True, type=Path)
     count.add_argument("--cases", type=Path)
@@ -428,8 +429,9 @@ def _main(argv, command):
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
+    args.sandbox = command  # a caller in the same process keeps its process
     if args.command != "chain":
-        if args.command in ("stage0", "stage0-embed"):
+        if args.command in ("stage0", "stage0-embed", "stage0-local"):
             previous = signal.signal(signal.SIGTERM, stage0.interrupt)
             try:
                 return _run(args)
@@ -454,6 +456,10 @@ def _run(args):
 
     guard, undo = None, None
     try:
+        if args.command == "stage0-local" and args.sandbox:
+            from . import os_network
+
+            os_network.enter()  # does not return where it starts the command again
         isolated_home()
         if args.command == "stage0-embed" and args.provider == "voyage" and not args.list:
             from .embed_guard import VoyageGuard
@@ -498,6 +504,11 @@ def _run(args):
                 record = measure(args.store, args.payloads, args.cases, args.out,
                                  carry_vectors=args.carry_vectors, limit=args.limit)
                 report, failed = f"{record['totals']['built']} moments measured, {record['totals']['left_out']} left out\n", False
+            elif args.command == "stage0-local":
+                from . import stage0_local
+
+                failed = stage0_local.run(args, guard)
+                report = "local vector record written\n"
             elif args.command == "stage0-embed":
                 from . import stage0_embed
 

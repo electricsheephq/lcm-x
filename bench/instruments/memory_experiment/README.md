@@ -238,6 +238,39 @@ build/verify costs. No case id or private text is included. This stage calls no 
 publication of a message summary covering that turn's own row (inclusive of the publication time), or to the
 chain's end with `open: true`. `embedded` requires a vector with the resolved active chunk profile's byte layout.
 
+## Stage 0: default install, local model
+
+```sh
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-local \
+  --store "$SOURCE/lcm.db" --work "$SCRATCH/local-store" --out "$SCRATCH/local-record" \
+  --model-cache "$MODEL_CACHE" --processes 6 --time-limit-hours 2 --first 5000
+```
+
+On macOS the operating system denies this command and its workers every network connection: the command starts itself
+again under `sandbox-exec` with `(deny network*)`, tries one native connection, and stops unless that is refused.
+`system_denies_network` in the record says so. macOS does not allow this inside another sandbox; there the command stops.
+On other systems there is no such block and the record says `false`: do not use private text there.
+
+Three things come on top. The model comes from the cache. A guard fails the run on any socket that Python opens; it cannot
+see what a native library opens. ONNX Runtime (seen with 1.29.0 on macOS) reports its own use to its maker that way, so the
+command switches those reports off before the library loads, in every process.
+
+The product's token counter decides where a long message is split. The exact one must be available offline;
+`--allow-estimate` permits the product's own estimate instead, and the record says which was used.
+
+Use a closed source snapshot and a pre-warmed FastEmbed cache. The new private copy contains the product's
+conversational chunk and summary vectors for its default local model. Use its `lcm.db` with `stage0 --carry-vectors`
+and the original snapshot's payload folder. `stage0-local.json` records counts, model identity, checksums and timing.
+One process gives the product's own vectors (with the exact counter, a long message that contains special-token
+text such as `<|endoftext|>` may be split at another point; it is still covered whole). With several, texts of similar length are encoded
+together, which changes a value by less than 0.001 (cosine above 0.999999 on 4,578 generated texts).
+The time limit ends the embedding, between batches; the checks of a finished copy may run past it, and the
+record then says `over_limit`. The projection is characters a second in the first part, so a small `--first`
+(start-up counts) makes it too long, and a huge unbroken text (cut by the model) too short.
+Projection or time-limit stops return nonzero and leave the private working copy for inspection;
+a failed run leaves it too, and its operator removes it. Empty corpora have
+no possible query hit. Label numbers from this copy `default install, local model`.
+
 ## Disk and time
 
 Each moment costs about one copy of the store up to T, word indexes included. A generated store of 300,000
@@ -785,6 +818,6 @@ To check a wrapped key, use `stage0-embed --store S --out O --provider voyage --
 output folder. The probe embeds one fixed fictional sentence per distinct model and writes only the
 model, HTTP status, profile dimension, returned length, transport attempts, duration and privacy match
 status. It needs no cases or cache. Failed requests produce a nonzero exit and a record; authentication
-failure stops the run immediately. Rerun with a fresh output folder to resume missing pairs.
+failure stops the run immediately. A probe keeps nothing: a rerun, with a fresh output folder, asks every model again.
 For replay, use one `CachedQueries(path, model, dim, provider)` per model and call `check()` after each
 product recall. The check requires a cache hit and no misses since its preceding call.
