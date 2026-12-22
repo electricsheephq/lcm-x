@@ -385,6 +385,9 @@ def _main(argv, command):
     from . import stage0
 
     stage0.arguments(commands)
+    from . import stage0_local
+
+    stage0_local.arguments(commands)
     count = commands.add_parser("survey")
     count.add_argument("--store", required=True, type=Path)
     count.add_argument("--cases", type=Path)
@@ -417,7 +420,7 @@ def _main(argv, command):
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
     if args.command != "chain":
-        if args.command == "stage0":
+        if args.command in ("stage0", "stage0-local"):
             previous = signal.signal(signal.SIGTERM, stage0.interrupt)
             try:
                 return _run(args)
@@ -479,6 +482,11 @@ def _run(args):
                 record = measure(args.store, args.payloads, args.cases, args.out,
                                  carry_vectors=args.carry_vectors, limit=args.limit)
                 report, failed = f"{record['totals']['built']} moments measured, {record['totals']['left_out']} left out\n", False
+            elif args.command == "stage0-local":
+                from . import stage0_local
+
+                failed = stage0_local.run(args, guard)
+                report = "local vector record written\n"
             elif args.command in ("stage0", "stage0-sample"):
                 from . import stage0
 

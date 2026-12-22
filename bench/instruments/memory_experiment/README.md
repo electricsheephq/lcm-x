@@ -238,6 +238,20 @@ build/verify costs. No case id or private text is included. This stage calls no 
 publication of a message summary covering that turn's own row (inclusive of the publication time), or to the
 chain's end with `open: true`. `embedded` requires a vector with the resolved active chunk profile's byte layout.
 
+## Stage 0: default install, local model
+
+```sh
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-local \
+  --store "$SOURCE/lcm.db" --work "$SCRATCH/local-store" --out "$SCRATCH/local-record" \
+  --model-cache "$MODEL_CACHE" --processes 6 --time-limit-hours 2 --first 5000
+```
+
+Use a closed source snapshot and a pre-warmed FastEmbed cache. The new private copy contains the product's
+conversational chunk and summary vectors for its default local model. Use its `lcm.db` with `stage0 --carry-vectors`
+and the original snapshot's payload folder. `stage0-local.json` records counts, model identity, checksums and timing.
+Projection or time-limit stops return nonzero and leave the private working copy for inspection. Empty corpora have
+no possible query hit. Label numbers from this copy `default install, local model`.
+
 ## Disk and time
 
 Each moment costs about one copy of the store up to T, word indexes included. A generated store of 300,000

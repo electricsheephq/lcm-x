@@ -1,0 +1,229 @@
+"""Generated-store tests of the offline command and its spawned product provider."""
+
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, closing
+from pathlib import Path
+
+import pytest
+
+from bench.instruments.memory_experiment import asof, fixture, stage0_local as local
+from bench.instruments.exact_rerun_rehearsal import read
+from bench.instruments.exact_rerun_rehearsal.safety import source_store
+
+MARKER = "zqprivatelocalvector"
+MODULE = "bench.instruments.memory_experiment.run"
+
+
+def rows(db, sql):
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute(sql).fetchall()
+
+
+@pytest.fixture
+def model(tmp_path, monkeypatch):
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    shutil.copyfile(Path(__file__).with_name("fake_local_model.py"), modules / "fastembed.py")
+    for name in ("fastembed", "onnxruntime"):
+        info = modules / f"{name}-1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(modules), str(asof.REPO))))
+    monkeypatch.syspath_prepend(str(modules))
+    cache = tmp_path / (MARKER + "cache")
+    cache.mkdir()
+    (cache / "weights.onnx").write_bytes(b"fake weights")
+    (cache / "tokenizer.json").write_text("{}")
+    return cache
+
+
+def store(tmp_path, n=70, summaries=True, hosted=True):
+    from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
+    from hermes_lcm.command import _record_embedding_catchup
+
+    src = tmp_path / (MARKER + "source")
+    src.mkdir()
+    home = src / "payload-home"
+    home.mkdir()
+    (home / asof.PAYLOADS).mkdir()
+    db = src / "lcm.db"
+    with fixture.Clock() as clock, ExitStack() as stack:
+        writer = fixture.Writer(db, home, clock, stack)
+        ids = [writer.say("s", "c", "user", f"{MARKER} {i} " + "ordinary " * (530 if i == 0 else 4)) for i in range(n)]
+        node = writer.summarize("s", [ids[0]], MARKER + " summary") if n and summaries else None
+    if hosted and ids:
+        with closing(VectorStore(db)) as vectors:
+            identity = vectors.register_profile("hosted", "voyage", 2, task="chunk")
+            vectors.record_chunk_embedding("hosted", "hosted", [1.0, 0.0], store_id=ids[0], chunk_index=0,
+                                           char_start=0, char_end=1, token_estimate=1,
+                                           identity=EmbeddingIdentity.canonical("voyage", "hosted", "", 2,
+                                                                                "float32", "little", "chunk"))
+            vectors.record_chunk_embedding("orphan", "hosted", [1.0, 0.0], store_id=999999, chunk_index=0,
+                                           char_start=0, char_end=1, token_estimate=1,
+                                           identity=EmbeddingIdentity.canonical("voyage", "hosted", "", 2,
+                                                                                "float32", "little", "chunk"))
+            if node:
+                vectors.register_profile("hosted", "voyage", 2)
+                vectors.record_embedding(str(node), "summary", "hosted", [1.0, 0.0],
+                                         identity=vectors.capture_identity("hosted", provider="voyage"))
+        _record_embedding_catchup(db, "chunk", identity, 0)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+    return db, home / asof.PAYLOADS, ids
+
+
+def call(tmp_path, db, model, name, *extra, processes=2, asynchronous=False):
+    work, out = tmp_path / (MARKER + "work" + name), tmp_path / (MARKER + "out" + name)
+    args = [sys.executable, "-B", str(model.parent / "modules" / "fastembed.py"), "stage0-local", "--store", str(db), "--work", str(work),
+            "--out", str(out), "--model-cache", str(model), "--processes", str(processes), *map(str, extra)]
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if asynchronous:
+        return p, work, out
+    stdout, stderr = p.communicate(timeout=90)
+    assert MARKER not in stdout + stderr
+    return p.returncode, work, out, stderr
+
+
+def record(out):
+    result = (out / "stage0-local.json").read_text()
+    assert MARKER not in result
+    value = json.loads(result)
+    read.validate(value, local.PUBLIC, "stage0-local.json")
+    return value
+
+
+def vectors(db):
+    return [rows(db, f"SELECT * FROM {table} ORDER BY 1,2") for table in ("lcm_chunk_vectors", "lcm_embedding_vectors")]
+
+
+def test_copy_parallel_moment_and_operator_config(tmp_path, model, monkeypatch):
+    db, payloads, ids = store(tmp_path)
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    home = Path(os.environ["HOME"])
+    (home / "config.yaml").write_text("lcm:\n  embedding_provider: voyage\n  embedding_storage_dtype: int8\n")
+    monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "voyage")
+    monkeypatch.setenv("LCM_EMBEDDING_MODEL", MARKER)
+    monkeypatch.setenv("LCM_EMBEDDING_BACKFILL_BATCH_SIZE", "1")
+    monkeypatch.setenv("LCM_EMBEDDING_BACKFILL_BUDGET_S", "0.00001")
+    code, one, out, err = call(tmp_path, db, model, "one", "--first", 5, processes=1)
+    assert code == 0, err
+    r = record(out)
+    assert r["model"] == "BAAI/bge-small-en-v1.5" and r["batch_size"] == 32
+    assert r["chunks"]["cut"] == 1 and r["summaries"]["embedded"] == 1
+    assert r["messages"] == {"local": len(ids), "source": 1, "both": 1, "local_only": len(ids) - 1, "source_only": 0}
+    assert r["query_hit"] and all(t["equal"] for t in r["tables"].values())
+    code, many, out, err = call(tmp_path, db, model, "many", "--first", 5)
+    assert code == 0, err
+    assert vectors(one / "lcm.db") == vectors(many / "lcm.db")
+    # Compare the single-process seam with unmodified product backfill, too.
+    from hermes_lcm import command, embedding_provider
+    from hermes_lcm.config import LCMConfig, effective_embedding_model
+
+    expected = tmp_path / "reference.db"
+    with source_store(db) as (conn, _):
+        local.copy_store(conn, expected)
+    with monkeypatch.context() as patch:
+        from bench.instruments.memory_experiment.tests.fake_local_model import TextEmbedding
+
+        patch.setattr(embedding_provider, "_load_fastembed", lambda: TextEmbedding)
+        patch.setattr(command, "lcm_env_get", lambda key, default=None: default)
+        patch.setenv("FASTEMBED_CACHE_PATH", str(model))
+        patch.setenv("HF_HUB_OFFLINE", "1")
+        cfg = LCMConfig(database_path=str(expected), embeddings_enabled=True, embedding_provider="fastembed",
+                        embedding_model=effective_embedding_model("fastembed", ""))
+        assert isinstance(command._embedding_register_profiles(cfg, expected, allow_download=False), dict)
+        for fn, extra in ((command._chunk_backfill_run, {"policy": "conversational"}),
+                          (command._embedding_backfill_summary_run, {})):
+            result = fn(cfg, expected, apply=True, limit=1000, retry_uncertain=False, **extra)
+            assert result["status"] == "complete"
+    assert vectors(one / "lcm.db") == vectors(expected)
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+    assert rows(db, "SELECT DISTINCT provider FROM lcm_embedding_profile") == [("voyage",)]
+    assert rows(many / "lcm.db", "SELECT DISTINCT provider FROM lcm_embedding_profile") == [("fastembed",)]
+    assert many.stat().st_mode & 0o777 == 0o700 and (many / "lcm.db").stat().st_mode & 0o777 == 0o600
+    cases = tmp_path / "cases.jsonl"
+    cases.write_text(json.dumps(dict(id=MARKER, cohort="no_answer", turn=ids[10], opening="person", question=MARKER)) + "\n")
+    stage0_out = tmp_path / "stage0"
+    p = subprocess.run([sys.executable, "-B", "-m", MODULE, "stage0", "--store", str(many / "lcm.db"),
+                        "--payloads", str(payloads), "--cases", str(cases), "--work", str(tmp_path / "moments"),
+                        "--out", str(stage0_out), "--rule", str(Path(local.__file__).with_name("RULE.md")),
+                        "--carry-vectors", "--allow-estimate"], capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    result = json.loads((stage0_out / "stage0.json").read_text())
+    assert "reason" not in result["moments"][0]
+    moment = tmp_path / "moment"
+    asof.build(many / "lcm.db", payloads, ids[10], moment, carry_vectors=True)
+    assert rows(moment / asof.STORE, "SELECT DISTINCT provider FROM lcm_embedding_profile") == [("fastembed",)]
+    assert rows(moment / asof.STORE, "SELECT DISTINCT store_id FROM lcm_chunk_meta "
+                "JOIN lcm_chunk_vectors USING(chunk_id, identity_hash) ORDER BY store_id") == [(i,) for i in ids[:10]]
+    assert not rows(moment / asof.STORE, "SELECT vec FROM lcm_embedding_vectors")
+
+
+@pytest.mark.parametrize("n,summaries", [(0, False), (8, False), (8, True)])
+def test_small_and_empty(tmp_path, model, n, summaries):
+    db, _, _ = store(tmp_path, n, summaries, False)
+    code, work, out, err = call(tmp_path, db, model, "small", "--first", 5000, processes=1)
+    assert code == 0, err
+    r = record(out)
+    assert r["chunks"]["found"] == r["chunks"]["embedded"] and r["summaries"]["embedded"] == int(summaries)
+    assert r["query_hit"] == bool(n)
+
+
+@pytest.mark.parametrize("mode", ["crash", "socket", "nan", "zero", "slow"])
+def test_worker_failure_and_sigterm(tmp_path, model, mode):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "mode").write_text(mode)
+    p, work, out = call(tmp_path, db, model, mode, asynchronous=True)
+    deadline = time.monotonic() + 30
+    while not list(model.glob("pid-*")) and p.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert list(model.glob("pid-*"))
+    if mode == "slow":
+        p.send_signal(signal.SIGTERM)
+    stdout, stderr = p.communicate(timeout=60)
+    assert p.returncode != 0 and MARKER not in stdout + stderr
+    for path in model.glob("pid-*"):
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(path.name.split("-")[1]), 0)
+    if mode == "slow":
+        assert not (out / "stage0-local.json").exists()
+
+
+def test_missing_model(tmp_path, model):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "weights.onnx").rename(model / "missing")
+    code, work, out, err = call(tmp_path, db, model, "missing")
+    assert code != 0 and "warm it up" in err
+
+
+@pytest.mark.parametrize("hours,first,reason", [(0.0015, 1, "projection"), (0.000001, 50, "time_limit")])
+def test_limits(tmp_path, model, hours, first, reason):
+    db, _, _ = store(tmp_path, 2 if reason == "projection" else 200, hosted=False)
+    (model / "mode").write_text("delay")
+    code, work, out, err = call(tmp_path, db, model, reason, "--first", first, "--time-limit-hours", hours, processes=1)
+    assert code != 0, err
+    assert record(out)["stopped"] == reason and (work / "lcm.db").exists()
+
+
+@pytest.mark.parametrize("kind,reason", [("message", "checksum changed"), ("vector", "stored local vector invalid")])
+def test_changed_copy_refused(tmp_path, model, kind, reason):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "mutate").write_text(kind)
+    code, work, out, err = call(tmp_path, db, model, kind, processes=1)
+    assert code != 0 and reason in err and not (out / "stage0-local.json").exists()
+
+
+def test_wall_limit_between_batches(tmp_path, model):
+    db, _, _ = store(tmp_path, 1000, hosted=False)
+    (model / "mode").write_text("delay")
+    code, work, out, err = call(tmp_path, db, model, "between", "--time-limit-hours", 0.0008, processes=1)
+    assert code != 0, err
+    r = record(out)
+    assert r["stopped"] == "time_limit" and 0 < r["chunks"]["embedded"] < r["chunks"]["found"]
