@@ -249,7 +249,10 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 Use a closed source snapshot and a pre-warmed FastEmbed cache. The new private copy contains the product's
 conversational chunk and summary vectors for its default local model. Use its `lcm.db` with `stage0 --carry-vectors`
 and the original snapshot's payload folder. `stage0-local.json` records counts, model identity, checksums and timing.
-Projection or time-limit stops return nonzero and leave the private working copy for inspection. Empty corpora have
+One process gives the product's own vectors exactly. With several, texts of similar length are encoded
+together, which changes a value by less than 0.001 (cosine above 0.999999 on 4,578 generated texts).
+Projection or time-limit stops return nonzero and leave the private working copy for inspection;
+a failed run leaves it too, and its operator removes it. Empty corpora have
 no possible query hit. Label numbers from this copy `default install, local model`.
 
 ## Disk and time

@@ -227,3 +227,37 @@ def test_wall_limit_between_batches(tmp_path, model):
     assert code != 0, err
     r = record(out)
     assert r["stopped"] == "time_limit" and 0 < r["chunks"]["embedded"] < r["chunks"]["found"]
+
+
+def test_slices_keep_the_order_of_the_texts():
+    from multiprocessing import Pipe
+    from threading import Thread
+    from types import SimpleNamespace
+
+    pipes, seen = [], []
+    never = [Pipe(duplex=False) for _ in range(3)]
+
+    def work(incoming, outgoing):
+        try:
+            while True:
+                texts = incoming.recv()
+                seen.append(texts)
+                outgoing.send([[float(len(t)), float(t.split()[0])] for t in texts])
+        except EOFError:
+            pass
+
+    for _ in range(3):
+        incoming, send = Pipe(duplex=False)
+        receive, outgoing = Pipe(duplex=False)
+        pipes.append((send, receive))
+        Thread(target=work, args=(incoming, outgoing), daemon=True).start()
+    texts = [f"{i} " + "x" * (i * 37 % 101) for i in range(100)]
+    children = [SimpleNamespace(sentinel=receive) for receive, _ in never]
+    assert local.encode_parallel(children, pipes, texts, time.monotonic() + 20) == [
+        [float(len(t)), float(i)] for i, t in enumerate(texts)]
+    assert sorted(t for part in seen for t in part) == sorted(texts)
+    assert all(len(part) <= local.SLICE for part in seen)
+    # Each slice holds neighbours in length, so that a short text is not padded to a long one.
+    assert all(max(map(len, part)) - min(map(len, part)) <= 25 for part in seen)
+    for send, _ in pipes:
+        send.close()

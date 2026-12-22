@@ -26,6 +26,7 @@ from . import asof
 
 LABEL = "default install, local model"
 POLICY = "conversational"
+SLICE = 16  # texts a worker encodes at once
 TABLES = ("messages", "summary_nodes", "summary_node_provenance", "session_lineage", "message_relations",
           "host_uid_bindings", "lcm_message_copy")
 FAILURES = ("worker", "invalid_vector", "backfill")
@@ -43,6 +44,10 @@ PUBLIC = {"label": (LABEL,), "model": ("BAAI/bge-small-en-v1.5",), "dimension": 
           "tables": {t: {"source": {"count": int, "sha256": read.keyed_hash},
                          "copy": {"count": int, "sha256": read.keyed_hash}, "equal": bool} for t in TABLES},
           "bytes": int, "query_hit": bool, "stopped": lambda v: v in (None, "projection", "time_limit", "backfill")}
+
+
+def batch_size(processes):
+    return 8 * SLICE * processes if processes > 1 else 32  # 32: the product's own size
 
 
 def arguments(commands):
@@ -182,20 +187,26 @@ def pool(processes, model, cache):
 
 
 def encode_parallel(children, pipes, texts, deadline):
-    # Give contiguous, balanced slices to at most one worker per 32 texts (except a short final batch).
-    count = min(len(children), max(1, len(texts) // 32))
-    active = pipes[:count]
-    for i, (send, receive) in enumerate(active):
-        send.send(texts[i * len(texts) // count:(i + 1) * len(texts) // count])
-    pending, results = {receive for _, receive in active}, {}
-    while pending:
-        ready = wait([*pending, *(child.sentinel for child in children)], max(0, deadline - time.monotonic()))
+    # The model pads a slice to its longest text: hand out slices of similar length, the longest first,
+    # and give a worker its next slice when it returns one.
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    slices = [order[i:i + SLICE] for i in range(0, len(order), SLICE)]
+    vectors, busy, idle = [None] * len(texts), {}, list(pipes)
+    while slices or busy:
+        while slices and idle:
+            send, receive = idle.pop()
+            part = slices.pop()
+            send.send([texts[i] for i in part])
+            busy[receive] = send, part
+        ready = wait([*busy, *(child.sentinel for child in children)], max(0, deadline - time.monotonic()))
         if not ready or any(child.sentinel in ready for child in children):
             raise RehearsalError("local worker failed or timed out")
-        for pipe in pending.intersection(ready):
-            results[pipe] = pipe.recv()
-            pending.remove(pipe)
-    return [vector for _, receive in active for vector in results[receive]]
+        for receive in busy.keys() & set(ready):
+            send, part = busy.pop(receive)
+            for i, vector in zip(part, receive.recv(), strict=True):
+                vectors[i] = vector
+            idle.append((send, receive))
+    return vectors
 
 
 def valid(vector, dimension):
@@ -268,7 +279,7 @@ def embed(db, config, args, started, record):
         record.update(artifact_record(model), versions={name: version(name) for name in ("fastembed", "onnxruntime")})
         # The command reads these settings directly, even with an explicit config.
         with patch.object(ep, "FastembedProvider", Local), patch.object(command, "lcm_env_get",
-                lambda key, default=None: str(32 * args.processes) if key == "LCM_EMBEDDING_BACKFILL_BATCH_SIZE" else default):
+                lambda key, default=None: str(batch_size(args.processes)) if key == "LCM_EMBEDDING_BACKFILL_BATCH_SIZE" else default):
             registered = command._embedding_register_profiles(config, db, allow_download=False)
             if not isinstance(registered, dict):
                 raise RehearsalError("local profile registration failed")
@@ -395,7 +406,7 @@ def run(args, guard):
     config = LCMConfig(database_path=str(db), embeddings_enabled=True, embedding_provider="fastembed",
                        embedding_model=effective_embedding_model("fastembed", ""), embedding_content_policy=POLICY)
     record = dict(label=LABEL, model=config.embedding_model, content_policy=POLICY, provider="fastembed", dtype="float32",
-                  processes=args.processes, batch_size=32 * args.processes, time_limit_hours=args.time_limit_hours, stopped=None)
+                  processes=args.processes, batch_size=batch_size(args.processes), time_limit_hours=args.time_limit_hours, stopped=None)
     # FastEmbed imports urllib3, which opens a socket at import only to look for IPv6; the guard counts any socket.
     with quiet_fds(), patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), patch.object(socket, "has_ipv6", False), asof.new_output(out), source_store(args.store) as (source, _):
         work.mkdir(mode=0o700)
