@@ -248,8 +248,8 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 
 On macOS the operating system denies this command and its workers every network connection: the command starts itself
 again under `sandbox-exec` with `(deny network*)`, tries one native connection, and stops unless that is refused.
-`system_denies_network` in the record says so. Elsewhere there is no such block and the record says `false`; for private
-text, run the command where the system denies the network.
+`system_denies_network` in the record says so. macOS does not allow this inside another sandbox; there the command stops.
+On other systems there is no such block and the record says `false`: do not use private text there.
 
 Three things come on top. The model comes from the cache. A guard fails the run on any socket that Python opens; it cannot
 see what a native library opens. ONNX Runtime (seen with 1.29.0 on macOS) reports its own use to its maker that way, so the

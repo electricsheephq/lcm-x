@@ -12,7 +12,7 @@ import sys
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 SANDBOX = ("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)")
-ENTERED = "LCM_BENCH_NETWORK_DENIED"
+ENTERED = "STAGE0_NETWORK_DENIED"  # set with SANDBOX only, here or by a caller that starts the command under it
 
 
 def connect(port=9):
@@ -30,14 +30,15 @@ def connect(port=9):
 
 
 def denied():
-    return connect() == errno.EPERM
+    """The whole profile above is in force. A refused port alone could be some other, narrower rule."""
+    return sys.platform == "darwin" and os.environ.get(ENTERED) == "1" and connect() == errno.EPERM
 
 
 def enter():
     """On macOS, start this command again where the system denies every connection. Workers inherit that."""
     if sys.platform != "darwin" or denied():
         return
-    if os.environ.get(ENTERED):
+    if ENTERED in os.environ:
         raise RehearsalError("the system did not deny the network")
     sys.stdout.flush()
     sys.stderr.flush()
