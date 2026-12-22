@@ -288,7 +288,7 @@ class Arms:
             if not all((args.model_cache, args.local_record, args.tool_args, args.rule_patterns)) or args.cache:
                 raise RehearsalError("local arms require model cache, local record, tool arguments and rule patterns")
             stack.enter_context(stage0_local.quiet_fds())
-            stack.enter_context(patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}))
+            stack.enter_context(patch.dict(os.environ, stage0_local.OFFLINE))
             stack.enter_context(patch.object(socket, "has_ipv6", False))
             model = effective_embedding_model("fastembed", "")
             saved = decoded(args.local_record.read_text())
