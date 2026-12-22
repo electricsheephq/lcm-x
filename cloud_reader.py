@@ -183,6 +183,8 @@ def replace_token(text, old, new):
 
 def reader_args(argv, folder):
     argv = list(argv)
+    if not any(arg == '--days-from' or arg.startswith('--days-from=') for arg in argv):
+        argv.extend(('--days-from', argv[argv.index('--hermes-home') + 1]))
     for flag, value in (('--store', folder / 'lcm.db'), ('--hermes-home', folder)):
         argv[argv.index(flag) + 1] = str(value)
     return argv

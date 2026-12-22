@@ -1,0 +1,1 @@
+- Fix: Searches across stores now use your local-day setting and time zone for plain dates in every store.
