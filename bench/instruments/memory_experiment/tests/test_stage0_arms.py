@@ -153,6 +153,7 @@ def test_group_boundary_and_no_calls(story, fake, tmp_path):
     second.mkdir()
     after = measure(story, second, "--boundary", "2000-01-01T00:00:00Z")
     assert all(r["reason"] == "after_boundary" for r in after["cases"] + after["arms"]["rows"])
+    assert [r.get("trigger") for r in after["arms"]["rows"]] == [None, None, None, "tool_call", "outgoing_form"]
     assert after["arms"]["moments"][0]["boundary"] == "after"
     equal = tmp_path / "equal"
     equal.mkdir()

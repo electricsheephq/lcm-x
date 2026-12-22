@@ -558,6 +558,9 @@ class Arms:
         return dict(entry, result=self.changed(moment, query, eligible, covered, targets, shown, reminder=True))
 
     def visit(self, folder, turn, entries, reason=None):
+        for entry, case in entries:  # before any refusal: refused cases are counted by trigger too
+            if case and "trigger" in case:
+                entry["trigger"] = case["trigger"]
         if not self.local:
             entries = [(entry, case) for entry, case in entries if case and case["cohort"] in ("fact", "superseded", "no_answer")]
         if folder is None:
@@ -592,8 +595,6 @@ class Arms:
                           for key, ids in member_targets(case or {}).items()}
                 if any(absent.values()):  # not in this moment's store: no arm can find it, and a missing rank is no miss
                     entry["absent"] = {key: n for key, n in absent.items() if n}
-                if case and "trigger" in case:
-                    entry["trigger"] = case["trigger"]
                 query = (source_row(self.conn, entry["turn"])[0] or "") if self.local else ""
                 if case and case["cohort"] in ("fact", "superseded", "no_answer"):
                     question = case.get("question", query)
