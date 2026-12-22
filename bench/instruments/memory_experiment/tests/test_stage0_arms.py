@@ -582,6 +582,18 @@ def test_the_turn_decides_the_room_and_a_turn_without_text_says_so(story, fake, 
     assert row["reactive"]["query"] == "question" and "hits" in row["reactive"]["text"]  # what was asked stands
 
 
+def test_the_same_words_in_a_prompt_are_named_for_that_prompt(story, fake, tmp_path):
+    record = measure(story, tmp_path)  # the written question repeats the old row word for word, the turn does not
+    assert record["cases"][0]["said_in_prompt"] == ["sources"] and record["cases"][0]["sources_in_tail"] == 0
+    assert "said_in_prompt" not in record["arms"]["rows"][0]["prompt"]
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE messages SET content=(SELECT content FROM messages WHERE store_id=?) WHERE store_id=?", (story.old, story.tail))
+    (tmp_path / "copy").mkdir()
+    record = measure(story, tmp_path / "copy")  # now another row with these words is in the tail
+    assert record["arms"]["rows"][0]["prompt"]["said_in_prompt"] == ["sources"]
+    assert record["cases"][1]["said_in_prompt"] == ["old"] and record["cases"][3]["said_in_prompt"] == ["rule"]
+
+
 def test_off_record_bytes(story, tmp_path, monkeypatch):
     from hermes_lcm import tokens
 

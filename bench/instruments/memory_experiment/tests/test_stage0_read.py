@@ -3,6 +3,7 @@
 import copy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -389,6 +390,7 @@ def test_voyage_same_questions_only():
         data["arms"]["rows"].append(copy.deepcopy(cases[-1][1]))
     local["arms"]["rows"][2]["reactive"]["query"] = "turn_message"
     local["arms"]["rows"][3]["reactive"]["vector"]["reason"] = "no_vectors"
+    local["arms"]["rows"][0]["reason"] = stage0.prompt.NO_ROOM  # the turn's prompt; the question was asked all the same
     assert reading.reading(local, 0, hosted)["voyage"]["questions"] == [
         {"case": 0, "target": "sources", "local": 1, "hosted": 4}]
     for other in ("b" * 64, None):  # a case number alone names no question
@@ -410,7 +412,11 @@ def test_each_measurement_is_read_against_its_own_prompt():
         (plain, plain, changed(in_prompt=["sources"]), {}),
         ({"reason": stage0.prompt.NO_ROOM}, {**plain, "touches_case": True}, wanted, {}),
         (plain, {"reason": stage0.prompt.NO_ROOM}, None, {"reason": stage0.prompt.NO_ROOM}),
-        (plain, None, None, {"reason": "empty_query"})]
+        (plain, None, None, {"reason": "empty_query"}),
+        ({"reason": stage0.prompt.NO_ROOM}, None, None, {"reason": "empty_query"}),
+        ({**plain, "touches_case": True}, None, wanted, {}),  # a record from before `prompt`
+        ({**plain, "said_in_prompt": ["sources"]}, plain, wanted, {}),
+        (plain, {**plain, "said_in_prompt": ["sources"]}, wanted, {})]
     cases = []
     for i, (asked, turn, part, extra) in enumerate(shapes):
         f = case(i, **asked)
@@ -418,23 +424,25 @@ def test_each_measurement_is_read_against_its_own_prompt():
                                   **({"prompt": turn} if turn else {}), **extra)))
     pairs = [ordinary(n, n % 2, changed(), changed()) for n in range(4)]
     data = reading.reading(record(pairs, cases), 0)
-    assert [c["vector"]["sources"]["state"] for c in data["reactive"]["facts"]] == [P, F, F, "not measured", F, F]
+    assert [c["vector"]["sources"]["state"] for c in data["reactive"]["facts"]] == [
+        P, F, F, "not measured", F, F, "not measured", F, P, F]
     table = data["changed"]["case table"]["cases"]
-    assert [c["sources"]["state"] for c in table] == [F, P, P, F, "not measured", "not measured"]
-    assert [c["sources"].get("reason") for c in table[4:]] == [stage0.prompt.NO_ROOM, "empty_query"]
-    assert [c["flagged"] for c in table] == [False] * 3 + [True] + [False] * 2
+    assert [c["sources"]["state"] for c in table] == [F, P, P, F, *["not measured"] * 4, F, P]
+    assert [c["sources"].get("reason") for c in table[4:8]] == [stage0.prompt.NO_ROOM, "empty_query", "empty_query", "missing"]
+    assert [c["flagged"] for c in table] == [False] * 3 + [True] + [False] * 6
 
 
 def test_stub_vectors_are_no_measurement(tmp_path):
     data = record([ordinary(1, 0, changed(), changed()), ordinary(2, 1, changed(), changed())])
     good, stub, out = tmp_path / "good.json", tmp_path / "stub.json", tmp_path / "out"
+    data["arms"]["cases_sha256"] = "a" * 64
     good.write_text(json.dumps(data))
     data["arms"].update(vectors="voyage", query_cache="stub")
     stub.write_text(json.dumps(data))
-    for args in (["--record", stub], ["--record", good, "--voyage-record", stub]):
-        with pytest.raises(SystemExit) as exc:
-            run.main(["stage0-read", *map(str, args), "--split-seed", "0", "--out", str(out)])
-        assert exc.value.code == 2 and not out.exists()
+    for first, second in ((stub, None), (good, stub)):
+        with pytest.raises(RehearsalError, match="stub query vectors"):
+            reading.run(SimpleNamespace(record=first, voyage_record=second, split_seed=0, out=out))
+        assert not out.exists()
 
 
 def test_command_closed_schema(tmp_path):

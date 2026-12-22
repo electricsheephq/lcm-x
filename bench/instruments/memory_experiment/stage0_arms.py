@@ -1,6 +1,5 @@
 """Count-only recall and reminder measurements on the rebuilt moments."""
 
-import hashlib
 import json
 import math
 import os
@@ -284,8 +283,7 @@ class Arms:
         self.seed = sample["options"]["seed"] if sample else 0
         self.keep_out = sample["options"]["keep_out"] if sample else []
         self.record = dict(vectors=args.vectors, recall_timeout=timeout, counter=counter, rows=[], moments=[],
-                           calls_per_turn=args.calls_per_turn, ungrouped=args.ungrouped, seed=self.seed,
-                           cases_sha256=hashlib.sha256(args.cases.read_bytes()).hexdigest())
+                           calls_per_turn=args.calls_per_turn, ungrouped=args.ungrouped, seed=self.seed)
         if self.local:
             if not all((args.model_cache, args.local_record, args.tool_args, args.rule_patterns)) or args.cache:
                 raise RehearsalError("local arms require model cache, local record, tool arguments and rule patterns")

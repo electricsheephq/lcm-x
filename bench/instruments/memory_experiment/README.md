@@ -329,7 +329,8 @@ Without `--arms`, the count-only record keeps its existing format.
 into tables: `stage0-reading.json` (closed schema) and `stage0-reading.txt`. It opens no store and no model. The rules
 below were written before any data was read, and are printed with every result.
 
-- **A case is** found, not found, in prompt (the prompt still held it), not decided, or not measured. Only found, not
+- **A case is** found, not found, in prompt (the prompt still held the row, or its exact words:
+  `said_in_prompt`), not decided, or not measured. Only found, not
   found and not decided are in a denominator; the others stand beside it with their reasons.
 - **Not decided**: fewer than three items reach the floor, the pool was full, and its lowest similarity reaches the
   floor too. A row above the floor may then lie outside the pool.

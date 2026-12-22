@@ -139,6 +139,7 @@ def state(frame, row, measurement, target=None):
     if row.get("absent", {}).get(target, 0):
         return "absent"
     if target and (target == "sources" and frame.get("out_of_prompt") is False or frame.get(target + "_in_tail", 0)
+                   or target in frame.get("said_in_prompt", [])
                    or target in measurement.get("in_prompt", []) or target in row.get("changed", {}).get("in_prompt", [])):
         return PROMPT
     return None
@@ -173,8 +174,8 @@ def by_prompt(f, r):
     if r.get("reactive", {}).get("query") != "question":
         return (f, r), (f, r)
     asked = {k: v for k, v in r.items() if k not in ("reason", "changed")}  # both are about the turn's prompt
-    pushed = {**{k: v for k, v in f.items() if k + "?" not in stage0.FITTED}, **r["prompt"]} if "prompt" in r else f
-    return (f, asked), (pushed, r)
+    turn = r.get("prompt") or {"reason": r.get("reason", "missing")}  # never the question's prompt in its place
+    return (f, asked), ({**{k: v for k, v in f.items() if k + "?" not in stage0.FITTED}, **turn}, r)
 
 
 def reactive(cases):
