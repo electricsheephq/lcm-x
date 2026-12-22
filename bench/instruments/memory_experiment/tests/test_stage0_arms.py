@@ -1,6 +1,7 @@
 """Generated-store proof of the count-only retrieval arms."""
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -153,6 +154,7 @@ def test_group_boundary_and_no_calls(story, fake, tmp_path):
     second.mkdir()
     after = measure(story, second, "--boundary", "2000-01-01T00:00:00Z")
     assert all(r["reason"] == "after_boundary" for r in after["cases"] + after["arms"]["rows"])
+    assert [r.get("trigger") for r in after["arms"]["rows"]] == [None, None, None, "tool_call", "outgoing_form"]
     assert after["arms"]["moments"][0]["boundary"] == "after"
     equal = tmp_path / "equal"
     equal.mkdir()
@@ -279,7 +281,55 @@ def test_a_pool_of_dropped_copies_is_still_a_pool(story, fake, monkeypatch, tmp_
 
     monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *_a, **_kw: [])  # the product dropped every chunk it found
     pool = measure(story, tmp_path)["arms"]["rows"][0]["changed"]["pool"]
-    assert (pool["limit"], pool["chunks"], pool["rows"]) == (80, 3, 0) and "lowest" not in pool
+    assert (pool["limit"], pool["chunks"], pool["rows"]) == (80, 3, 0) and 0 < pool["lowest"] < 1  # as the search found them
+
+
+def test_the_lowest_similarity_is_the_searchs_own(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm import tools
+
+    whole = measure(story, tmp_path)["arms"]["rows"][0]["changed"]["pool"]
+    original, search = tools.hydrate_chunk_hits, tools.run_chunk_knn
+    monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *a, **kw: original(*a, **kw)[:1])  # the weaker ones are dropped
+    (tmp_path / "cut").mkdir()
+    cut = measure(story, tmp_path / "cut")["arms"]["rows"][0]["changed"]["pool"]
+    assert cut["rows"] == 1 and cut["lowest"] == whole["lowest"] < 1
+
+    def nothing(*args, **kwargs):
+        result = search(*args, **kwargs)
+        result.clear()
+        return result
+
+    monkeypatch.setattr(tools, "run_chunk_knn", nothing)
+    (tmp_path / "none").mkdir()
+    part = measure(story, tmp_path / "none")["arms"]["rows"][0]["changed"]
+    assert part["reason"] == "no_vectors" and "pool" not in part and "candidates" not in part
+
+
+def test_a_search_that_ends_late_changes_no_later_recall(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm import tools
+
+    whole = [r["changed"]["pool"] for r in measure(story, tmp_path)["arms"]["rows"]]
+    search, hydrate, first = tools.run_chunk_knn, tools.hydrate_chunk_hits, []
+
+    def searching(*args, **kwargs):
+        result = search(*args, **kwargs)
+        if not first:
+            first.append((tools.run_chunk_knn, args, kwargs))  # the first recall's own wrapper
+        elif first[0] is None:
+            result.clear()
+        return result
+
+    def hydrating(*args, **kwargs):  # the abandoned search of the first recall ends only now, after this recall's own
+        (late, late_args, late_kwargs), first[0] = first[0], None
+        late(*late_args, **{**late_kwargs, "deadline": kwargs["deadline"]})  # not the first recall's, long past under load
+        first[0] = late, late_args, late_kwargs
+        return hydrate(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "run_chunk_knn", searching)
+    monkeypatch.setattr(tools, "hydrate_chunk_hits", hydrating)
+    (tmp_path / "late").mkdir()
+    rows = measure(story, tmp_path / "late")["arms"]["rows"]
+    assert [r["changed"]["pool"] for r in rows][1:] == whole[1:]
 
 
 def test_a_target_outside_the_pool_is_found_by_its_copy(story, fake, monkeypatch, tmp_path):
@@ -516,9 +566,46 @@ def test_a_long_written_question_takes_no_room_from_what_is_pushed(story, fake, 
     record = measure(story, tmp_path / "again")
     assert record["cases"][2]["reason"] == stage0.prompt.NO_ROOM  # the first part's prompt does hold the question
     long = record["arms"]["rows"][2]
-    assert "reason" not in long
+    assert "reason" not in long and "reason" not in long["prompt"] and long["prompt"]["tail_fitted"] > 0
+    assert ["prompt" in row for row in record["arms"]["rows"][:5]] == ["question" in c for c in story.cases]
+    assert record["arms"]["cases_sha256"] == hashlib.sha256(story.path.read_bytes()).hexdigest()
     for form in ("block", "changed"):
         assert {**long[form], "seconds": 0} == {**short[form], "seconds": 0}
+
+
+@pytest.mark.parametrize("text,times,reason", [("", 1, "empty_query"), (None, 1, "empty_query"), (" \n", 1, "empty_query"),
+                                               ("unit ", 200_000, stage0.prompt.NO_ROOM)])
+def test_the_turn_decides_the_room_and_a_turn_without_text_says_so(story, fake, tmp_path, text, times, reason):
+    text = text and text * times  # not in the test's name: Linux allows no such long environment entry
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE messages SET content=? WHERE store_id=?", (text, story.turn))
+    row = measure(story, tmp_path)["arms"]["rows"][2]
+    assert row["reason"] == reason and not {"block", "changed", "neither"} & set(row)
+    assert row["reactive"]["query"] == "question" and "hits" in row["reactive"]["text"]  # what was asked stands
+
+
+def test_the_same_words_in_a_prompt_are_named_for_that_prompt(story, fake, tmp_path):
+    record = measure(story, tmp_path)  # the written question repeats the old row word for word, the turn does not
+    assert record["cases"][0]["said_in_prompt"] == ["sources"] and record["cases"][0]["sources_in_tail"] == 0
+    assert "said_in_prompt" not in record["arms"]["rows"][0]["prompt"]
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE messages SET content=(SELECT content FROM messages WHERE store_id=?) WHERE store_id=?", (story.old, story.tail))
+    (tmp_path / "copy").mkdir()
+    record = measure(story, tmp_path / "copy")  # now another row with these words is in the tail
+    assert record["arms"]["rows"][0]["prompt"]["said_in_prompt"] == ["sources"]
+    assert record["cases"][1]["said_in_prompt"] == ["old"] and record["cases"][3]["said_in_prompt"] == ["rule"]
+    (tmp_path / "plain").mkdir()
+    plain = stage0.run(parse(args_for(story, tmp_path / "plain")))  # without --arms the record keeps its form
+    assert not any("said_in_prompt" in c for c in plain["cases"])
+
+
+@pytest.mark.parametrize("text", [None, "", " "])
+def test_rows_without_text_are_not_the_same_words(story, fake, tmp_path, text):
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE messages SET content=? WHERE store_id IN (?, ?)", (text, story.old, story.tail))
+    record = measure(story, tmp_path)
+    assert all("said_in_prompt" not in part for part in [*record["cases"], record["arms"]["rows"][0]["prompt"]])
+    assert not any("in_prompt" in row.get("changed", {}) for row in record["arms"]["rows"])
 
 
 def test_off_record_bytes(story, tmp_path, monkeypatch):

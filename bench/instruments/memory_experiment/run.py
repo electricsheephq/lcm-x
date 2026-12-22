@@ -398,6 +398,11 @@ def _main(argv, command):
     stage0.arguments(commands)
     stage0_embed.arguments(commands)
     stage0_local.arguments(commands)
+    stage0_reading = commands.add_parser("stage0-read")
+    stage0_reading.add_argument("--record", required=True, type=Path)
+    stage0_reading.add_argument("--voyage-record", type=Path)
+    stage0_reading.add_argument("--split-seed", required=True, type=int)
+    stage0_reading.add_argument("--out", required=True, type=Path)
     count = commands.add_parser("survey")
     count.add_argument("--store", required=True, type=Path)
     count.add_argument("--cases", type=Path)
@@ -429,6 +434,14 @@ def _main(argv, command):
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
+    if args.command == "stage0-read":
+        from . import stage0_read
+
+        try:
+            stage0_read.run(args)
+        except (RehearsalError, OSError, ValueError):
+            parser.exit(2, "memory experiment: stage0-read refused record or output\n")
+        return 0
     args.sandbox = command  # a caller in the same process keeps its process
     if args.command != "chain":
         if args.command in ("stage0", "stage0-embed", "stage0-local"):

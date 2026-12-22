@@ -279,7 +279,9 @@ On macOS it then runs behind the same network block as `stage0-local`; `system_d
 the pinned token counter must agree. The model loads once, offline, before recall. `--recall-timeout S` overrides
 the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:
 only written case questions run the two reactive recalls, and a cache miss or unavailable vector arm is a refusal.
-No other query is sent to the cache. `query_cache` in the record says `voyage` or `stub`; ranks from stub vectors mean nothing. Neither source can open a socket.
+No other query is sent to the cache. `query_cache` in the record says `voyage` or `stub`; ranks from stub vectors mean nothing.
+Let `stage0-embed` finish first: a cache that grows during the run turns later misses into ranks. In either form Python's
+socket module can open no socket. The local model is native code: only the block on macOS holds it, so use no private text elsewhere.
 
 Local runs also require `--tool-args A` (JSON mapping tool names to lists of allowed argument names, optionally
 `$wrappers` mapping a wrapper name to `list_key`, `name_key`, `arguments_key`) and `--rule-patterns F` (one private
@@ -300,15 +302,18 @@ a missing rank there is not a miss.
   first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`;
   `in_prompt` names the kinds of target of which at least one row's words are there). The turn's own message is part
   of the prompt.
-  A message stored more than once is one item (`copies`: its other rows; the rest
-  describes the listed row). `targets` names the kinds of target that the item holds. `ranks` covers the whole pool. `text_arm` says whether the text
-  search returned the row too, and is absent when that search did not run. No floor and no cap is applied here.
+  A message stored more than once is one item (`copies`: its other rows; the rest describes the listed row). `targets`
+  names the kinds of target that the item holds. `ranks` covers the whole pool. `text_arm` says whether the text search
+  returned the row too, and is absent when that search did not run. No floor and no cap is applied here.
 - **`pool`**: how many chunks the search found, of how many at most, how many of their rows are eligible, and the
   lowest similarity. Rows still in the prompt take places too, so a full pool says nothing about rows below `lowest`.
   A vector scan that the time limit cut short is `scan_cut`.
 - **`reminders`**: the same list for the query of an action (a tool call, an outgoing message, the turn's message for an
   omission), with `rule_like` for rows that match a pattern. The first ten rows are listed, and also the first ten that
   match, wherever they stand.
+- In a local run, a case with a written question is fitted with that question under `cases` and with the turn's own text
+  under `arms`. The two prompts can hold different rows, so the second one is described too, under `prompt`. The reading
+  takes the first for the asked recall and the second for what is pushed.
 - **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
   nor eligible. Eligible rows are counted with and without a usable vector.
 
@@ -317,6 +322,29 @@ moments. `--boundary UTC` labels each moment before or after (equal is after) an
 Summaries are counted by the model that wrote them: a released model's name (a fixed list of words and version numbers), `unrecorded`, or `other`. The record holds
 no query, argument, pattern, snippet or path.
 Without `--arms`, the count-only record keeps its existing format.
+
+## Stage 0: the reading
+
+`stage0-read --record S/stage0.json --split-seed N --out O` (optional `--voyage-record V/stage0.json`) turns the record
+into tables: `stage0-reading.json` (closed schema) and `stage0-reading.txt`. It opens no store and no model. The rules
+below were written before any data was read, and are printed with every result.
+
+- **A case is** found, not found, in prompt (the prompt still held the row, or its exact words:
+  `said_in_prompt`), not decided, or not measured. Only found, not
+  found and not decided are in a denominator; the others stand beside it with their reasons.
+- **Not decided**: fewer than three items reach the floor, the pool was full, and its lowest similarity reaches the
+  floor too. A row above the floor may then lie outside the pool.
+- **The floor** of the proposed block, and apart from it that of the reminder: the smallest of 0.00, 0.01 ... 1.00 that
+  is silent on 95% of HALF A (turns, or tool calls). `--split-seed` splits the sample's groups in two halves. The
+  result is read on HALF B only. At the floor a block holds its first three items, at most 500 tokens.
+- **Bars**: silent on 90% of HALF B; 25% and 80% of the fact cases found; silent on 80% of the no_answer cases; one
+  recall with vectors within 2.0 s at p95, searches cut by the time limit included. A bar with fewer than five measured
+  cases or groups, or whose undecided cases could change it, is `not decided`.
+- **Intervals** are exact (Clopper-Pearson, 95%). Turns of one group are alike, so for ordinary turns the unit is the group.
+- A weak result of the local model says nothing certain about the hosted one. The two are never compared, except for
+  written questions that both measured, as a list. Both records must come from the same case file (`cases_sha256`).
+- A record with stub query vectors is refused.
+- A find by a copy of the wanted row counts as found in the proposed block, also where the product's block may miss it.
 
 ## Disk and time
 

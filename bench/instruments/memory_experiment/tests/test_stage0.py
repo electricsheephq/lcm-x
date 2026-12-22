@@ -508,7 +508,7 @@ def test_folder_overlap(story, tmp_path, location):
 
 def test_sigterm_cleanup(story, tmp_path, monkeypatch, capsys):
     previous = signal.getsignal(signal.SIGTERM)
-    def interrupted(*_):
+    def interrupted(*_args, **_kwargs):
         assert len(list((tmp_path / "work").iterdir())) == 1
         os.kill(os.getpid(), signal.SIGTERM)
         pytest.fail("visit survived SIGTERM")

@@ -47,7 +47,7 @@ CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "in_promp
 CALLS = {"calls_seen": int, "calls_malformed": int, "calls_nested": int, "turns_without_calls": int,
          "structured_arguments": int}
 ROW = {"turn": int, "moment": int, "reason?": REASONS, "case?": int, "group?": int, "ungrouped?": bool,
-       "trigger?": stage0.ACTION["trigger"], "absent?": {key + "?": int for key in TARGETS}, "neither?": int,
+       "trigger?": stage0.ACTION["trigger"], "absent?": {key + "?": int for key in TARGETS}, "neither?": int, "prompt?": stage0.FITTED,
        "reactive?": {"query": ("question", "turn_message"), "text": RECALL, "vector": RECALL},
        "block?": BLOCK, "changed?": CHANGED, "reminders?": [{"row": int, "position": [int], "reason?": REASONS,
                                                             "result?": CHANGED}], "calls?": CALLS}
@@ -57,7 +57,7 @@ MODEL_ID = re.compile(r"(?:(?:anthropic|openai|openai-codex|google|openrouter)/)
                       r"gpt-[0-9](?:[.][0-9])?(?:-(?:sol|astra|terra|luna|mini|nano|codex))?|"
                       r"gemini-[0-9](?:[.][0-9])?(?:-(?:pro|flash|carbon|neon))?)"
                       r"(?:-20[0-9]{6})?(?:\[1m\])?")
-PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,), "system_denies_network?": bool, "query_cache?": ("voyage", "stub"),
+PUBLIC = {"vectors": ("local", "voyage"), "cases_sha256?": read.keyed_hash, "recall_timeout": read.number, "label?": (stage0_local.LABEL,), "system_denies_network?": bool, "query_cache?": ("voyage", "stub"),
           "model_sha256?": read.keyed_hash, "tokenizer_sha256?": read.keyed_hash, "dimension?": int,
           "model": (*stage0_embed.MODELS, "BAAI/bge-small-en-v1.5"), "counter": ("exact", "estimate"),
           "calls_per_turn": int, "ungrouped": int, "seed": int, "rows": [ROW],
@@ -342,16 +342,20 @@ class Arms:
         from hermes_lcm import tools
 
         providers = self.providers() if vectors else {}
-        timings, chunks, fts, payloads = [], [], [], []
-        recall, hydrate, text_arm = tools.lcm_recall, tools.hydrate_chunk_hits, tools._lcm_recall_fts_arm
+        timings, chunks, fts, payloads, pools = [], [], [], [], []  # this recall's own: a timed-out search may still write
+        recall, hydrate, text_arm, search = tools.lcm_recall, tools.hydrate_chunk_hits, tools._lcm_recall_fts_arm, tools.run_chunk_knn
 
         def capture(*args, **kwargs):
             result = recall(*args, **kwargs)
             payloads.append(json.loads(result))
             return result
 
+        def chunk_search(*args, **kwargs):
+            result = search(*args, **kwargs)  # as found: the product then drops marked copies
+            pools.append((kwargs["knn_limit"], [float(score) for _, score, _ in result]))
+            return result
+
         def chunk_hits(*args, **kwargs):
-            self.pool = kwargs["knn_limit"], len(kwargs["ranked_rows"])  # the product then drops marked copies
             result = hydrate(*args, **kwargs)
             chunks.extend(result)
             return result
@@ -361,18 +365,18 @@ class Arms:
             fts.extend(result[0])
             return result
 
-        self.pool = 0, 0
         started = time.monotonic()
         with ExitStack() as stack:
             stack.enter_context(patch.object(moment.engine._config, "embeddings_enabled", vectors))
             stack.enter_context(patch.object(tools, "lcm_recall", capture))
+            stack.enter_context(patch.object(tools, "run_chunk_knn", chunk_search))
             stack.enter_context(patch.object(tools, "hydrate_chunk_hits", chunk_hits))
             stack.enter_context(patch.object(tools, "_lcm_recall_fts_arm", text_hits))
             stack.enter_context(patch.object(tools, "_resolve_recall_provider", lambda *_a, **_kw: providers[self.record["model"]]))
             stack.enter_context(patch.object(tools, "_resolve_recall_chunk_provider", lambda *_a, **_kw: providers[self.chunk_model]))
             token = tools._recall_dispatch_timing.set(timings)
             try:
-                yield payloads, chunks, fts
+                yield payloads, chunks, fts, pools
             finally:
                 tools._recall_dispatch_timing.reset(token)
         payload = payloads[0] if payloads else {}
@@ -403,7 +407,7 @@ class Arms:
         from hermes_lcm import tools
 
         self.include = "all"
-        with self.observe(moment, vectors=vectors) as (payloads, _, _):
+        with self.observe(moment, vectors=vectors) as (payloads, *_):
             try:
                 tools.lcm_recall({"query": query, "include": "all", "limit": 20}, engine=moment.engine)
             except Exception:
@@ -430,7 +434,7 @@ class Arms:
             return wrap(header, items)
 
         self.include = "all"
-        with self.observe(moment, vectors=True) as (payloads, _, _), patch.object(engine, "_wrap_relevant_memories", capture):
+        with self.observe(moment, vectors=True) as (payloads, *_), patch.object(engine, "_wrap_relevant_memories", capture):
             message = engine._build_proactive_recall_message([{"role": "user", "content": query}], "system", set(found.nodes))
         why = next((name for name, before in counters.items() if getattr(engine, f"_proactive_recall_{name}_count") > before), "ineligible")
         why = "privacy" if why == "privacy_error" else why
@@ -458,7 +462,7 @@ class Arms:
         from hermes_lcm.retrieval_core import _lcm_recall_excerpt_expand_hint
 
         self.include = "verbatim"
-        with self.observe(moment, vectors=True) as (payloads, chunks, fts):
+        with self.observe(moment, vectors=True) as (payloads, chunks, fts, pools):
             try:
                 tools.lcm_recall({"query": query, "include": "verbatim", "limit": 20}, engine=moment.engine)
             except Exception:
@@ -466,13 +470,13 @@ class Arms:
         result = dict(self.diag, eligible_with_vector=len(eligible & covered), eligible_without_vector=len(eligible - covered))
         if "reason" in result:
             return result
+        limit, found = pools[-1] if pools else (0, [])
+        if not found:  # nothing was compared, so there is nothing to be silent about
+            return dict(result, reason="no_vectors")
         text_rows = {hit["store_id"] for hit in fts}
         pool = {hit["store_id"] for hit, _ in chunks}
-        limit, found = self.pool
-        result["pool"] = dict(limit=limit, chunks=found, rows=len(pool), eligible_rows=len(pool & eligible),
-                              copies_in_prompt=0)
-        if chunks:  # a full pool says nothing about rows below this
-            result["pool"]["lowest"] = round(min(similarity for _, similarity in chunks), 4)
+        result["pool"] = dict(limit=limit, chunks=len(found), rows=len(pool), eligible_rows=len(pool & eligible),
+                              copies_in_prompt=0, lowest=round(min(found), 4))  # a full pool says nothing about rows below
         candidates, seen, texts, ranked, rules, still = [], set(), {}, [], 0, set()
         for hit, similarity in sorted(chunks, key=lambda pair: -pair[1]):
             row = hit["store_id"]
@@ -516,9 +520,11 @@ class Arms:
             for i in ids:
                 stored = moment.engine._store.get(i) if asof.sqlite_int(i) else None
                 text = (stored["role"], stored["content"]) if stored else (None, None)
-                if text[1] and text in shown:
+                if not (text[1] or "").strip():
+                    continue
+                if text in shown:
                     still.add(key)
-                elif text[1] and text in texts:
+                elif text in texts:
                     texts[text]["duplicate_store_ids"].append(i)
         for candidate in candidates:
             item = ranked[candidate["rank"] - 1]
@@ -554,11 +560,14 @@ class Arms:
 
     def reminder(self, moment, row, position, query, eligible, covered, targets, shown):
         entry = dict(row=row, position=position)
-        if not query:
+        if not (query or "").strip():
             return dict(entry, reason="structured_argument" if query is None else "empty_query")
         return dict(entry, result=self.changed(moment, query, eligible, covered, targets, shown, reminder=True))
 
     def visit(self, folder, turn, entries, reason=None):
+        for entry, case in entries:  # before any refusal: refused cases are counted by trigger too
+            if case and "trigger" in case:
+                entry["trigger"] = case["trigger"]
         if not self.local:
             entries = [(entry, case) for entry, case in entries if case and case["cohort"] in ("fact", "superseded", "no_answer")]
         if folder is None:
@@ -593,8 +602,6 @@ class Arms:
                           for key, ids in member_targets(case or {}).items()}
                 if any(absent.values()):  # not in this moment's store: no arm can find it, and a missing rank is no miss
                     entry["absent"] = {key: n for key, n in absent.items() if n}
-                if case and "trigger" in case:
-                    entry["trigger"] = case["trigger"]
                 query = (source_row(self.conn, entry["turn"])[0] or "") if self.local else ""
                 if case and case["cohort"] in ("fact", "superseded", "no_answer"):
                     question = case.get("question", query)
@@ -604,6 +611,11 @@ class Arms:
                     continue
                 case = case or {}
                 targets = member_targets(case)
+                if not query.strip():  # a turn stored without text; what was asked above stands
+                    entry["reason"] = "empty_query"
+                    continue
+                if "question" in case:  # `cases` describes the prompt with the question; what is pushed is read against this one
+                    entry["prompt"] = stage0.visit_case(base, tools, {**case, "question": query}, query, said=True)
                 try:  # what is pushed comes with the turn, so its own text takes the room, not a written question
                     found = prompt.evidence(base, {**case, "question": query}, tools)
                     prompt.render(base, found, "A", case, tools["A"])
