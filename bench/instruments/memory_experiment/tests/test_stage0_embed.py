@@ -603,6 +603,18 @@ def test_cached_queries_metadata_and_checks(story, tmp_path):
     reader.check()
 
 
+@pytest.mark.parametrize("change", ["ALTER TABLE metadata DROP COLUMN cache", "UPDATE metadata SET cache=''",
+                                    "DELETE FROM metadata", "DROP TABLE metadata"])
+def test_the_writer_refuses_what_a_reader_would(story, tmp_path, wire, monkeypatch, change):
+    assert run.main(argv(story, tmp_path)) == 0
+    with closing(sqlite3.connect(tmp_path / "cache" / "queries.sqlite3")) as conn, conn:
+        conn.execute(change)
+    wire.requests.clear()
+    monkeypatch.setenv(emb.KEY, KEY)
+    assert run.main(argv(story, tmp_path, out="again")) == 2
+    assert not wire.requests and not (tmp_path / "again").exists()
+
+
 @pytest.mark.parametrize("provider", ["stub", "voyage"])
 def test_a_replaced_cache_is_a_miss(story, tmp_path, wire, monkeypatch, provider):
     assert run.main(argv(story, tmp_path)) == 0

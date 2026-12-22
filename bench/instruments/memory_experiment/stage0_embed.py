@@ -190,7 +190,11 @@ def cache_file(path, provider, dimensions):
             with conn:
                 conn.execute("INSERT INTO metadata VALUES (1, ?, ?)", (config, uuid.uuid4().hex))
         else:
-            if conn.execute("SELECT config FROM metadata WHERE id=1").fetchone() != (config,):
+            try:  # what a reader will ask for: never report a cache complete that it would refuse
+                saved = conn.execute("SELECT config FROM metadata WHERE id=1 AND cache != ''").fetchone()
+            except sqlite3.OperationalError:
+                saved = None
+            if saved != (config,):
                 raise RehearsalError("cache configuration mismatch")
         yield conn
 
