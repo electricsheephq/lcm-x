@@ -300,8 +300,35 @@ def test_the_lowest_similarity_is_the_searchs_own(story, fake, monkeypatch, tmp_
 
     monkeypatch.setattr(tools, "run_chunk_knn", nothing)
     (tmp_path / "none").mkdir()
-    pool = measure(story, tmp_path / "none")["arms"]["rows"][0]["changed"]["pool"]
-    assert (pool["limit"], pool["chunks"]) == (80, 0) and "lowest" not in pool
+    part = measure(story, tmp_path / "none")["arms"]["rows"][0]["changed"]
+    assert part["reason"] == "no_vectors" and "pool" not in part and "candidates" not in part
+
+
+def test_a_search_that_ends_late_changes_no_later_recall(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm import tools
+
+    whole = [r["changed"]["pool"] for r in measure(story, tmp_path)["arms"]["rows"]]
+    search, hydrate, first = tools.run_chunk_knn, tools.hydrate_chunk_hits, []
+
+    def searching(*args, **kwargs):
+        result = search(*args, **kwargs)
+        if not first:
+            first.append((tools.run_chunk_knn, args, kwargs))  # the first recall's own wrapper
+        elif first[0] is None:
+            result.clear()
+        return result
+
+    def hydrating(*args, **kwargs):  # the abandoned search of the first recall ends only now, after this recall's own
+        (late, late_args, late_kwargs), first[0] = first[0], None
+        late(*late_args, **late_kwargs)
+        first[0] = late, late_args, late_kwargs
+        return hydrate(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "run_chunk_knn", searching)
+    monkeypatch.setattr(tools, "hydrate_chunk_hits", hydrating)
+    (tmp_path / "late").mkdir()
+    rows = measure(story, tmp_path / "late")["arms"]["rows"]
+    assert [r["changed"]["pool"] for r in rows][1:] == whole[1:]
 
 
 def test_a_target_outside_the_pool_is_found_by_its_copy(story, fake, monkeypatch, tmp_path):

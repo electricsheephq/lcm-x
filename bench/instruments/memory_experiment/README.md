@@ -280,8 +280,8 @@ the pinned token counter must agree. The model loads once, offline, before recal
 the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:
 only written case questions run the two reactive recalls, and a cache miss or unavailable vector arm is a refusal.
 No other query is sent to the cache. `query_cache` in the record says `voyage` or `stub`; ranks from stub vectors mean nothing.
-Let `stage0-embed` finish first: a cache that grows during the run turns later misses into ranks. No Python code can open a
-socket in either form. The local model is native code: only the block on macOS holds it, so use no private text elsewhere.
+Let `stage0-embed` finish first: a cache that grows during the run turns later misses into ranks. In either form Python's
+socket module can open no socket. The local model is native code: only the block on macOS holds it, so use no private text elsewhere.
 
 Local runs also require `--tool-args A` (JSON mapping tool names to lists of allowed argument names, optionally
 `$wrappers` mapping a wrapper name to `list_key`, `name_key`, `arguments_key`) and `--rule-patterns F` (one private
@@ -311,8 +311,10 @@ a missing rank there is not a miss.
 - **`reminders`**: the same list for the query of an action (a tool call, an outgoing message, the turn's message for an
   omission), with `rule_like` for rows that match a pattern. The first ten rows are listed, and also the first ten that
   match, wherever they stand.
-- A case's row under `cases` is fitted with its written question, its row under `arms` with the turn's own text. Close
-  to the room limit the two can disagree about what was still in the prompt; each is right for its own prompt.
+- In a local run, a case with a written question is fitted with that question under `cases` and with the turn's own text
+  under `arms`. Close to the room limit the two can disagree about what was still in the prompt; each is right for its
+  own prompt. A row whose turn cannot be fitted (`empty_query`, or too long) still holds its asked recall; the reading
+  counts the whole row as not measured.
 - **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
   nor eligible. Eligible rows are counted with and without a usable vector.
 

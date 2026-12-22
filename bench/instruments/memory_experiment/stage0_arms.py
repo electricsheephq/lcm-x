@@ -342,7 +342,7 @@ class Arms:
         from hermes_lcm import tools
 
         providers = self.providers() if vectors else {}
-        timings, chunks, fts, payloads = [], [], [], []
+        timings, chunks, fts, payloads, pools = [], [], [], [], []  # this recall's own: a timed-out search may still write
         recall, hydrate, text_arm, search = tools.lcm_recall, tools.hydrate_chunk_hits, tools._lcm_recall_fts_arm, tools.run_chunk_knn
 
         def capture(*args, **kwargs):
@@ -352,7 +352,7 @@ class Arms:
 
         def chunk_search(*args, **kwargs):
             result = search(*args, **kwargs)  # as found: the product then drops marked copies
-            self.pool = kwargs["knn_limit"], [float(score) for _, score, _ in result]
+            pools.append((kwargs["knn_limit"], [float(score) for _, score, _ in result]))
             return result
 
         def chunk_hits(*args, **kwargs):
@@ -365,7 +365,6 @@ class Arms:
             fts.extend(result[0])
             return result
 
-        self.pool = 0, []
         started = time.monotonic()
         with ExitStack() as stack:
             stack.enter_context(patch.object(moment.engine._config, "embeddings_enabled", vectors))
@@ -377,7 +376,7 @@ class Arms:
             stack.enter_context(patch.object(tools, "_resolve_recall_chunk_provider", lambda *_a, **_kw: providers[self.chunk_model]))
             token = tools._recall_dispatch_timing.set(timings)
             try:
-                yield payloads, chunks, fts
+                yield payloads, chunks, fts, pools
             finally:
                 tools._recall_dispatch_timing.reset(token)
         payload = payloads[0] if payloads else {}
@@ -408,7 +407,7 @@ class Arms:
         from hermes_lcm import tools
 
         self.include = "all"
-        with self.observe(moment, vectors=vectors) as (payloads, _, _):
+        with self.observe(moment, vectors=vectors) as (payloads, *_):
             try:
                 tools.lcm_recall({"query": query, "include": "all", "limit": 20}, engine=moment.engine)
             except Exception:
@@ -435,7 +434,7 @@ class Arms:
             return wrap(header, items)
 
         self.include = "all"
-        with self.observe(moment, vectors=True) as (payloads, _, _), patch.object(engine, "_wrap_relevant_memories", capture):
+        with self.observe(moment, vectors=True) as (payloads, *_), patch.object(engine, "_wrap_relevant_memories", capture):
             message = engine._build_proactive_recall_message([{"role": "user", "content": query}], "system", set(found.nodes))
         why = next((name for name, before in counters.items() if getattr(engine, f"_proactive_recall_{name}_count") > before), "ineligible")
         why = "privacy" if why == "privacy_error" else why
@@ -463,7 +462,7 @@ class Arms:
         from hermes_lcm.retrieval_core import _lcm_recall_excerpt_expand_hint
 
         self.include = "verbatim"
-        with self.observe(moment, vectors=True) as (payloads, chunks, fts):
+        with self.observe(moment, vectors=True) as (payloads, chunks, fts, pools):
             try:
                 tools.lcm_recall({"query": query, "include": "verbatim", "limit": 20}, engine=moment.engine)
             except Exception:
@@ -471,13 +470,13 @@ class Arms:
         result = dict(self.diag, eligible_with_vector=len(eligible & covered), eligible_without_vector=len(eligible - covered))
         if "reason" in result:
             return result
+        limit, found = pools[-1] if pools else (0, [])
+        if not found:  # nothing was compared, so there is nothing to be silent about
+            return dict(result, reason="no_vectors")
         text_rows = {hit["store_id"] for hit in fts}
         pool = {hit["store_id"] for hit, _ in chunks}
-        limit, found = self.pool
         result["pool"] = dict(limit=limit, chunks=len(found), rows=len(pool), eligible_rows=len(pool & eligible),
-                              copies_in_prompt=0)
-        if found:  # a full pool says nothing about rows below this
-            result["pool"]["lowest"] = round(min(found), 4)
+                              copies_in_prompt=0, lowest=round(min(found), 4))  # a full pool says nothing about rows below
         candidates, seen, texts, ranked, rules, still = [], set(), {}, [], 0, set()
         for hit, similarity in sorted(chunks, key=lambda pair: -pair[1]):
             row = hit["store_id"]
