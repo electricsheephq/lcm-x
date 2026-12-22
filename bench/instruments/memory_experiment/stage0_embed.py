@@ -29,13 +29,20 @@ KINDS = ("case_query", "turn_message", "tool_call")
 MODELS = ("voyage-4-large", "voyage-4", "voyage-4-lite", "voyage-context-4",
           "voyage-context-3", "voyage-3-lite", "voyage-3.5-lite", "voyage-3",
           "voyage-3.5", "voyage-3-large", "voyage-code-3")
+# A provider prefix starts a word and has a key's length behind it ("disk-space" is not a key). A secret's name may
+# be the end of a longer name (DB_PASSWORD, access_token), and its value may follow in words or in bold.
 KEY_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
-    r"(?:sk-|pa-|gh[opusr]_|github_pat_|xox|AKIA|ASIA)[a-z0-9_+/-]+",
+    r"(?<![a-z0-9])(?:sk-|pa-|gh[opusr]_|github_pat_|glpat-|xox[a-z]-|xapp-|hf_|npm_|AKIA|ASIA|AIza|eyJ)[a-z0-9_-]{12,}",
+    r"(?<!\d)\d{6,}:[a-z0-9_-]{30,}",
     r"-----BEGIN [^-\r\n]+-----",
-    r"\bBearer\s+[a-z0-9_+/=.-]{12,}",
-    r"""\b(?:password|passwd|secret|token|api[_-]?key)["']?\s*[:=]\s*\S""",
+    r"\b(?:Bearer|Basic)\s+[a-z0-9_+/=.-]{12,}",
+    r"://[^\s/:@]*:[^\s/@]+@",
+    r"""(?<![a-z])(?:password|passwd|passphrase|passcode|pwd|secret|token|(?:api|access|private|secret)[ _-]?key)"""
+    r"""["'`*]{0,3}\s*[:=]\s*\S""",
+    r"""(?<![a-z])(?:password|passwd|passphrase|passcode|pwd|token|(?:api|access|private|secret)[ _-]?key)"""
+    r"""["'`*]{0,3}\s+(?:is|was)\s+\S""",
 ))
-LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{40,}")
+LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{40,}|(?<![A-Za-z0-9])[0-9A-Fa-f]{32,}")
 
 
 class Aside(Enum):

@@ -67,7 +67,7 @@ def make_story(tmp_path, summary="voyage-4-lite", chunk="voyage-context-4", revi
         calls = [
             {"name": "lookup", "arguments": json.dumps({"place": "harbour", "raw": RAW})},
             {"name": "bare", "arguments": json.dumps({"private": RAW})},
-            {"name": "lookup", "arguments": json.dumps({"place": "a " * 120 + "sk-very-secret"})},
+            {"name": "lookup", "arguments": json.dumps({"place": "a " * 98 + "sk-" + "aB3x" * 6})},
             {"name": "lookup", "arguments": json.dumps({"place": "z " * 120})},
             {"name": "broken", "arguments": "not json"},
             {"name": "lookup", "arguments": json.dumps({"place": "/path/" + "a" * 50})},
@@ -200,12 +200,34 @@ def test_selection(story):
     assert all(value == emb.Aside.KEPT_OUT for kind, _, value in withheld if kind == "tool_call")
 
 
-@pytest.mark.parametrize("text", ["sk-abc", "pa-abc", "ghp_abc", "xoxb-abc", "AKIAabc",
-                                  "-----BEGIN PRIVATE KEY-----", "Bearer abcdefghijklmnop",
-                                  "password: abc", "passwd=abc", "secret : abc", "token=abc",
-                                  '"api_key": "abc"', "sk-" + "x" * 80])
+MADE_UP = "aB3x" * 9  # 36 characters: below the long-run rule, so each prefix has to be recognised by itself
+
+
+@pytest.mark.parametrize("text", [
+    *(prefix + MADE_UP[:n] for prefix, n in (("sk-", 24), ("sk-ant-", 24), ("pa-", 32), ("ghp_", 34), ("github_pat_", 24),
+                                             ("glpat-", 20), ("xoxb-", 24), ("xapp-", 24), ("hf_", 34), ("npm_", 34),
+                                             ("AKIA", 16), ("AIza", 35), ("eyJ", 33), ("123456789:", 35))),
+    "-----BEGIN PRIVATE KEY-----", "Bearer abcdefghijklmnop", "Authorization: Basic abcdefghijklmnop",
+    "https://bob:hunter2@example.test/x", "postgres://:hunter2@example.test/x",
+    "password: abc", "passwd=abc", "secret : abc", "token=abc", '"api_key": "abc"', "DB_PASSWORD=hunter2",
+    "set MY_API_KEY=abc please", "access_token: abc", "**Password**: hunter2", "`password` = hunter2", "pwd: hunter2",
+    "API key: abc", "the password is hunter2", "the access key was abc", "sk-" + "x" * 80])
 def test_key_patterns(text):
     assert emb.exclusion(text) == emb.Aside.KEY_SHAPED
+    assert emb.exclusion(f"(note) {text}, thanks") == emb.Aside.KEY_SHAPED
+
+
+@pytest.mark.parametrize("text", [
+    "check the disk-space report", "update the task-list", "is it risk-free?", "book a spa-day", "a desk-lamp",
+    "how many tokens did it use", "it is no secret that it works", "did the test pass? is it ok", "at 10:30 and 12:45",
+    "see https://example.test/a:b", "write to bob@example.test"])
+def test_ordinary_words_are_not_keys(text):
+    assert emb.exclusion(text) is None
+
+
+@pytest.mark.parametrize("text", ["0123456789abcdef" * 2, "/a/long-folder-name/with_many/parts-in-it/and/more", "A" * 40])
+def test_long_runs(text):
+    assert emb.exclusion(text) == emb.Aside.LONG_RUN
 
 
 @pytest.mark.parametrize("same", [False, True])

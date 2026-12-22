@@ -739,6 +739,7 @@ folders, verify that its process groups have stopped (see the section above).
 
 What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
 `record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
+
 ## Stage 0 query vectors
 
 ```bash
@@ -759,7 +760,9 @@ already-embedded sampled and action-turn incoming messages, and tool names with 
 tool name alone is used. Values are capped at 200 characters and each summary at 800. Outgoing message
 text, tool results, raw argument strings and unlisted arguments are excluded. `--keep-out` takes the
 same inclusive row ranges as stage 0; sample keep-out ranges also apply. Empty, unembedded, key-shaped
-and long uninterrupted base64/base64url/hex-like texts are separately counted. Query whitespace is stripped.
+and long uninterrupted base64/base64url/hex-like texts are separately counted. The patterns are a filter and
+no proof: they know common key prefixes, named assignments, credentials in a link and long runs. A bare short
+password in a sentence that does not name it passes. Run `--provider stub` first and read the counts. Query whitespace is stripped.
 
 The configured summary and chunk models must agree with the store's active Voyage profiles and their
 privacy revisions must match recall's default. The private cache folder (0700) contains
