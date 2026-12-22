@@ -63,11 +63,16 @@ first-level and merged summaries, and fails if more than a tenth of the first-le
 summaries are source copies. Its `pilot-dating.jsonl` lists each value occurrence,
 assigned date or range, dating rule, acceptance and surrounding text. It also
 lists explicit dates outside November 15–December 7, 2026 in first-level
-summaries and rollups, with separate counts in the pilot receipt. The week and
-month value-retention bars (pending ruling) each compare the mean difference
-in presence of planted values against −5 percentage points, alongside the
-separate dated-retention bars. Scores
-include a diagnostic count for questions whose fact was said outside the window.
+summaries and rollups, with separate counts in the pilot receipt.
+Week and month value retention each require mean on-minus-off presence of planted
+values ≥ −5 percentage points, alongside the dated-retention bars. B2 uses mute
+if off gets fewer than 20 of 400 answerable questions right. On then needs ≥ 80
+right and ≤ 20 of 200 none questions wrong, counting invalid replies as wrong.
+Otherwise the 90% on-minus-off answer interval's lower end must exceed −5 points
+and mean on-minus-off none accuracy must be ≥ −5 points. The score names the form,
+reports answerable right and none wrong for both arms, and both intervals.
+Fewer than 20 off-arm false dates takes precedence and yields INCONCLUSIVE.
+Scores include a diagnostic count for questions whose fact was said outside the window.
 The attempt journal includes tokens reported by the lanes and failed attempts.
 
 Stop with Ctrl-C. Repeat the same stage and output directory to resume.

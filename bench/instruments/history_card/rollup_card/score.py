@@ -32,8 +32,6 @@ WEEKDAY = re.compile(r"\b(" + "|".join(calendar.day_name) + r")\b", re.I)
 WEEKDAYS = {name.lower(): i for i, name in enumerate(calendar.day_name)}
 MARKDOWN = re.compile(r"^\s*(#{1,6})\s+")
 PERIOD_TITLE = re.compile(r"\b(?:week|month)\s+(?:of|starting|beginning|ending|commencing)\b", re.I)
-# The ruling on the two additional value-retention gates is pending.
-VALUE_GATES = True
 LIST = re.compile(r"^(\s*)(?:[-*•]|\d+[.)])\s+")
 
 
@@ -308,6 +306,16 @@ def bars(pairs):
     improved = sum(a["false"] > b["false"] for a, b in pairs)
     answer = [(b["answers"].get("answer_right", 0) - a["answers"].get("answer_right", 0)) * 100 / 40 for a, b in pairs]
     none = [(b["answers"].get("none_right", 0) - a["answers"].get("none_right", 0)) * 100 / 20 for a, b in pairs]
+    answer_right_off, answer_right_on = (sum(x["answers"].get("answer_right", 0) for x in arm) for arm in (off, on))
+    # There are exactly 20 none questions per history. Every reply that is not right is wrong.
+    none_wrong_off, none_wrong_on = (200 - sum(x["answers"].get("none_right", 0) for x in arm) for arm in (off, on))
+    answer_interval, none_interval = interval(answer), interval(none)
+    if answer_right_off < 20:
+        b2_form = "mute"
+        b2 = {"B2 answer (mute)": answer_right_on >= 80, "B2 none (mute)": none_wrong_on <= 20}
+    else:
+        b2_form = "relative"
+        b2 = {"B2 answer": answer_interval[0] > -5, "B2 none": mean(none) >= -5}
     retention_deltas = {kind: [Fraction((b["kept"].get(kind, 0) - a["kept"].get(kind, 0)) * 100, a["eligible"][kind])
                                for a, b in pairs] for kind in ("day", "week", "month")}
     kept = {kind: mean(deltas) for kind, deltas in retention_deltas.items()}
@@ -319,16 +327,17 @@ def bars(pairs):
                ("waiting", "unresolved day", "copied", "not ready", "rollup-wait")) or
                re.search(r"incomplete: (?:old-form )?(?:day|week) ", r["reason"], re.I)]
     attempts_off, attempts_on = sum(a["attempts"] for a in off), sum(b["attempts"] for b in on)
-    gates = {"B1": 2 * false_on <= false_off and improved >= 8, "B2 answer": interval(answer)[0] > -5,
-             "B2 none": mean(none) >= -5, "B3 week": kept["week"] >= -5, "B3 month": kept["month"] >= -5,
-             "B4": 50 * len(missing) <= expected and not blocked, "B5": 2 * attempts_on <= 3 * attempts_off}
-    if VALUE_GATES:
-        gates.update({"B3 week values": present["week"] >= -5, "B3 month values": present["month"] >= -5})
+    gates = {"B1": 2 * false_on <= false_off and improved >= 8, **b2,
+             "B3 week": kept["week"] >= -5, "B3 month": kept["month"] >= -5,
+             "B4": 50 * len(missing) <= expected and not blocked, "B5": 2 * attempts_on <= 3 * attempts_off,
+             "B3 week values": present["week"] >= -5, "B3 month values": present["month"] >= -5}
     misses = [key for key, passed in gates.items() if not passed]
     verdict = "INCONCLUSIVE" if false_off < 20 else "MISS" if misses else "PASS"
     return dict(verdict=verdict, missed=misses if verdict == "MISS" else [], gates=gates,
                 false_off=false_off, false_on=false_on, improved=improved, answer_mean=mean(answer),
-                answer_interval=interval(answer), none_mean=mean(none), none_interval=interval(none), kept={k: float(v) for k, v in kept.items()},
+                b2_form=b2_form, answer_right_off=answer_right_off, answer_right_on=answer_right_on,
+                none_wrong_off=none_wrong_off, none_wrong_on=none_wrong_on,
+                answer_interval=answer_interval, none_mean=mean(none), none_interval=none_interval, kept={k: float(v) for k, v in kept.items()},
                 deltas=dict(answer=answer, none=none, **{k: list(map(float, v)) for k, v in retention_deltas.items()}),
                 present={k: float(v) for k, v in present.items()}, missing=len(missing), expected=expected, blocked=blocked, attempts_off=attempts_off, attempts_on=attempts_on)
 

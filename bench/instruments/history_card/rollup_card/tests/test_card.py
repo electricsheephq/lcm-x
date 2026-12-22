@@ -309,6 +309,36 @@ def test_bounds():
     assert score.bars(equal)["missed"] == ["B1"]
 
 
+@pytest.mark.parametrize("right_off,right_on,wrong_on,form,missed", [
+    (19, 79, 20, "mute", ["B2 answer (mute)"]),
+    (19, 80, 20, "mute", []),
+    (19, 80, 21, "mute", ["B2 none (mute)"]),
+    (20, 79, 21, "relative", []),
+])
+def test_b2_mute_bounds(right_off, right_on, wrong_on, form, missed):
+    arm = dict(kept=dict(day=4, week=4, month=4), eligible=dict(day=4, week=4, month=4),
+               present=dict(day=4, week=4, month=4), expected=20, missing=[], attempts=10)
+    pairs = []
+    for i in range(10):
+        off_right = right_off // 10 + (i < right_off % 10)
+        on_right = right_on // 10 + (i < right_on % 10)
+        on_wrong = wrong_on // 10 + (i < wrong_on % 10)
+        off = dict(arm, false=4, answers=dict(answer_right=off_right, none_right=18, none_wrong=2))
+        on = dict(arm, false=0, answers=dict(answer_right=on_right, none_right=20 - on_wrong,
+                                            none_wrong=1, none_invalid=on_wrong - 1))
+        pairs.append((off, on))
+    result = score.bars(pairs)
+    assert result["verdict"] == ("MISS" if missed else "PASS") and result["missed"] == missed
+    assert result["b2_form"] == form
+    assert (result["answer_right_off"], result["answer_right_on"], result["none_wrong_off"], result["none_wrong_on"]) == (right_off, right_on, 20, wrong_on)
+    assert result["answer_interval"] == score.interval(result["deltas"]["answer"])
+    assert result["none_interval"] == score.interval(result["deltas"]["none"])
+    # Too few false dates takes precedence over any B2 failure.
+    inconclusive = score.bars([(dict(off, false=1), on) for off, on in pairs])
+    assert inconclusive["verdict"] == "INCONCLUSIVE" and not inconclusive["missed"]
+    assert inconclusive["gates"] == result["gates"]
+
+
 def test_stage_restart_and_clock(product, tmp_path, monkeypatch):
     manifest = mini(0)
     monkeypatch.setattr(history, "generate", lambda seed: manifest)

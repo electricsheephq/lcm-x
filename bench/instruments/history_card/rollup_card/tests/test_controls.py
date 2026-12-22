@@ -1,4 +1,4 @@
-"""All eleven prepared sets use product summary and rollup builders and the reader path."""
+"""All prepared sets use product summary and rollup builders and the reader path."""
 import json
 from types import SimpleNamespace
 
@@ -8,7 +8,15 @@ from bench.instruments.history_card.rollup_card import run, score
 from bench.instruments.history_card.rollup_card.tests.test_card import FixedReader, Prepared, mini, product  # noqa: F401
 
 
-CASES = ("PASS", "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE", "B3 week values", "B3 month values")
+# Totals over ten histories: answer right off/on, none wrong off/on.
+B2_COUNTS = {
+    "B2 answer (mute)": (19, 79, 0, 20),
+    "B2 none (mute)": (19, 80, 0, 21),
+    "mute line 19": (19, 80, 0, 20),
+    "relative line 20": (20, 79, 20, 21),
+}
+CASES = ("PASS", "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE",
+         "B3 week values", "B3 month values", *B2_COUNTS)
 
 
 class ControlLane(Prepared):
@@ -63,6 +71,18 @@ class ControlReader(FixedReader):
             for q in manifest["questions"]:
                 if (q["answer"] == "none") == (case == "B2 none"):
                     self.answers[q["id"]] = "invalid"
+        if case in B2_COUNTS:
+            right_off, right_on, wrong_off, wrong_on = B2_COUNTS[case]
+            right, wrong = (right_off, wrong_off) if arm == "off" else (right_on, wrong_on)
+            # Spread each total across the ten seeds to exercise the paired interval too.
+            right = right // 10 + (manifest["seed"] <= right % 10)
+            wrong = wrong // 10 + (manifest["seed"] <= wrong % 10)
+            answerable = [q for q in manifest["questions"] if q["answer"] != "none"]
+            none = [q for q in manifest["questions"] if q["answer"] == "none"]
+            for q in answerable[right:]:
+                self.answers[q["id"]] = "none"
+            for i, q in enumerate(none[:wrong]):
+                self.answers[q["id"]] = manifest["facts"][0]["value"] if i == 0 else "invalid"
 
     def ask(self, system, view, turns, replies):
         # Exercise the JSON reader adapter and the actual tool response for every set.
@@ -98,9 +118,16 @@ def test_controls(tmp_path, capsys):
     for case, pairs in results.items():
         result = score.bars(pairs)
         expected = case if case in ("PASS", "INCONCLUSIVE") else "MISS"
+        if case in ("mute line 19", "relative line 20"):
+            expected = "PASS"
         missed = [case] if expected == "MISS" else []
+        counts = tuple(result[key] for key in ("answer_right_off", "answer_right_on", "none_wrong_off", "none_wrong_on"))
+        form = "mute" if case in B2_COUNTS and B2_COUNTS[case][0] < 20 else "relative"
+        assert result["b2_form"] == form
+        if case in B2_COUNTS:
+            assert counts == B2_COUNTS[case]
         with capsys.disabled():
-            print(result["verdict"], result["missed"], result["false_off"], result["false_on"])
+            print(case, result["verdict"], result["missed"], result["false_off"], result["false_on"], form, counts)
         assert (result["verdict"], result["missed"]) == (expected, missed), result
 
 
