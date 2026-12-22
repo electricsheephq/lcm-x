@@ -304,6 +304,7 @@ class Replayer:
         self.compared = 0
         self.pool = defaultdict(deque)
         self.root_attempts = deque()
+        self.cut_models = set()  # #3752: their last reply was cut at the length limit; the next call is level 2
         self.inputs = deque()
         for event in recording["events"]:
             if event.get("kind") == "summary":
@@ -317,8 +318,11 @@ class Replayer:
         attempt_module = importlib.import_module(self.module.__name__ + ".summary_attempt")
         key = (hashlib.sha256(str(prompt).encode()).hexdigest(), model, max_tokens)
         event = self.pool[key].popleft() if self.pool[key] else None
-        if event is None and self.root_attempts and self._key(self.root_attempts[0]["args"])[:2] == key[:2]:
-            # #3752: after a cut reply the limit follows the time left, which a replay does not repeat.
+        after_cut = model in self.cut_models
+        self.cut_models.discard(model)
+        if (event is None and after_cut and self.root_attempts
+                and self._key(self.root_attempts[0]["args"])[:2] == key[:2]):
+            # The limit after a cut reply follows the time left, which a replay does not repeat.
             event = self.root_attempts[0]
             self.pool[self._key(event["args"])].remove(event)
         if event is not None and event in self.root_attempts:
@@ -336,6 +340,10 @@ class Replayer:
                                                  timing=attempt_module.SummaryTiming(started, started, False))
         self.served += 1
         result = event["result"]
+        if result.get("fault") == "cut_at_limit" and not after_cut:
+            self.cut_models.add(model)
+        elif result["text"] and not result["error"]:
+            self.cut_models.clear()  # this summary is done
         _start, end, installed = result["timing"]
         ended = None if end is None else started + end - (_start or 0)
         return attempt_module.SummaryAttempt(

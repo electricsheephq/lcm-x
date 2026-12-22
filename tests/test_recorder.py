@@ -2566,13 +2566,25 @@ def test_2263_09_summary_key_miss_is_difference(recorded, lab):
 
 
 @needs312
-def test_3752_replay_takes_a_reply_with_another_output_limit(recorded, lab):
+@pytest.mark.parametrize("cut", [True, False], ids=["after-a-cut-reply", "ordinary"])
+def test_3752_only_the_call_after_a_cut_reply_may_have_another_limit(recorded, lab, cut):
     """After a cut reply the limit of level 2 follows the time left, which a replay does not repeat."""
-    def mutate(recording, reader):
-        next(e for e in recording["events"] if e["kind"] == "summary")["args"]["max_tokens"] += 1
-    rep = replay(recorded["proc"], plugin_root=REPO, workdir=lab.tmp / "limit", prepare=prepare, mutate=mutate)
-    assert rep.key_misses == 0 and rep.misses == 0 and rep.served > 0
-    assert not any(d[0] == "summary_key_miss" for d in rep.diffs)
+    replayer = Replayer({"events": []}, recorded["module"], recorded["ctx"], recorded["reader"], None)
+
+    def event(prompt, limit, text, fault):
+        args = {"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "model": "m", "max_tokens": limit}
+        return {"kind": "summary", "args": args, "result": {
+            "text": text, "fault": fault, "contract": "", "route": {}, "error": None, "timing": [0.0, 1.0, False]}}
+    events = [event("one", 100, None, "cut_at_limit" if cut else "no_hint"), event("two", 80, "done", ""),
+              event("three", 100, "next", "")]
+    for each in events:
+        replayer.pool[replayer._key(each["args"])].append(each)
+        replayer.root_attempts.append(each)
+    assert replayer.summary("one", 100, model="m").text is None
+    assert replayer.summary("two", 95, model="m").text == "done"
+    assert replayer.key_misses == (0 if cut else 1)
+    replayer.summary("three", 60, model="m")  # the next summary starts with an ordinary call again
+    assert replayer.key_misses == (1 if cut else 2)
 
 
 @needs312
