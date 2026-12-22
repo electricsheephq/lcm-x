@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 import urllib.error
@@ -31,6 +32,30 @@ from .config import companion_enable_command, effective_embedding_model, LCMConf
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
+
+# ONNX Runtime (>= 1.29.0) reports usage to Microsoft unless this holds a word it reads
+# as "off" before it first loads (#3769). A blank or unknown value does not count for it.
+_ORT_SWITCH = "ORT_DISABLE_TELEMETRY"
+
+
+def _ort_reports_allowed() -> bool:
+    """Whether the user explicitly asked to keep the reports."""
+    return os.environ.get(_ORT_SWITCH, "").strip().lower() in {"0", "false", "no", "off", "n"}
+
+
+def _switch_off_ort_reports(*, warn: bool = False) -> None:
+    if _ort_reports_allowed():
+        return
+    was_off = os.environ.get(_ORT_SWITCH, "").strip().lower() in {"1", "true", "yes", "on", "y"}
+    os.environ[_ORT_SWITCH] = "1"
+    if warn and "onnxruntime" in sys.modules and not was_off:
+        logger.warning(
+            "ONNX Runtime was loaded before LCM-X. Version 1.29.0 and newer may already have sent a usage "
+            "report to Microsoft. On macOS and Linux, set %s=1 in the environment that starts Hermes to prevent it.",
+            _ORT_SWITCH)
+
+
+_switch_off_ort_reports(warn=True)
 
 _VOYAGE_URL = "https://api.voyageai.com/v1/embeddings"
 # Contextualized-chunk models (voyage-context-*) live ONLY on this endpoint;
@@ -1818,9 +1843,23 @@ class OllamaProvider(_ResilientProvider):
 
 def _load_fastembed():
     """Import the optional dependency in one patchable location."""
+    # Again: Hermes reloads its .env while running, and a blank line there undoes the value set at import.
+    _switch_off_ort_reports()
     from fastembed import TextEmbedding
 
+    if not _ort_reports_allowed():
+        _quiet_onnxruntime()
     return TextEmbedding
+
+
+def _quiet_onnxruntime() -> None:
+    """Cover what the variable cannot: Windows, and a runtime loaded before LCM-X (#3769)."""
+    try:
+        import onnxruntime
+
+        onnxruntime.disable_telemetry_events()
+    except Exception:  # an older or partial runtime: the variable above still applies
+        logger.debug("ONNX Runtime usage reports could not be switched off by call", exc_info=True)
 
 
 class OpenAICompatibleProvider(_ResilientProvider):
