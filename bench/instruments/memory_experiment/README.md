@@ -314,7 +314,7 @@ a missing rank there is not a miss.
 - In a local run, a case with a written question is fitted with that question under `cases` and with the turn's own text
   under `arms`. Close to the room limit the two can disagree about what was still in the prompt; each is right for its
   own prompt. A row whose turn cannot be fitted (`empty_query`, or too long) still holds its asked recall; the reading
-  counts the whole row as not measured.
+  counts its ranks as not measured and keeps its search time.
 - **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
   nor eligible. Eligible rows are counted with and without a usable vector.
 
