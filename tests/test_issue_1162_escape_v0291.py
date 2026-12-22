@@ -814,8 +814,8 @@ def _leaf_calls(monkeypatch, engine, fail_first: bool):
 
     original = engine._leaf_consumption
 
-    def consumption(*args, **kwargs):
-        result = original(*args, **kwargs)
+    def consumption(*args):
+        result = original(*args)
         consumed.append(result[4])
         return result
 

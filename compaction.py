@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from .config import uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
+from .db_bootstrap import conversation_owns_stored_id
 from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
@@ -5300,8 +5301,20 @@ class CompactionMixin:
             # #1555: the chunk alone is matched a second time, and a copy that a summary already covers can take the row of
             # a later message with the same text. #3761: so can a large tool result that is stored twice, because alone it
             # prefers its latest copy. The rows between are then skipped, and the publication refuses the leaf.
-            consumption = self._leaf_consumption(*arguments, placed_only=True)
+            again = self._leaf_consumption(*arguments, placed_only=True)
+            if self._rows_of_another_conversation(sorted({*again[4]} - consumed)):
+                return consumption, False  # the publication would refuse those rows too, after a paid call
+            consumption = again
         return consumption, rematched
+
+    def _rows_of_another_conversation(self, store_ids: List[int]) -> bool:
+        """The match of the whole list reads a session's rows whatever their conversation; a leaf may not cover them."""
+        rows = [row for row in self._store.get_batch(store_ids).values()
+                if not conversation_owns_stored_id(str(self._conversation_id or ""), row.get("conversation_id"))]
+        if not rows:
+            return False
+        owners = provisional_publication_owners(self._store.connection, self._conversation_id, self._session_id)
+        return any(row.get("conversation_id") not in owners.get(row["session_id"], ()) for row in rows)
 
     def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
         """Ask before a call what the publication asks after it."""
