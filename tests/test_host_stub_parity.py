@@ -6,7 +6,7 @@ shapes are bound to the plugin's overrides (including mixin implementations).
 """
 
 import ast
-import importlib.util
+import importlib
 import inspect
 from itertools import product
 import os
@@ -37,8 +37,9 @@ def _stub_engine():
 
 def _real_engine(monkeypatch):
     src = Path(os.environ["LCM_REAL_HERMES_SRC"]).resolve()
-    path = src / "agent/context_engine.py"
-    assert path.is_file(), "LCM_REAL_HERMES_SRC must contain agent/context_engine.py"
+    # One module up to Hermes 1.0.7, a package from 1.0.8.
+    layouts = [src / "agent/context_engine.py", src / "agent/context_engine/__init__.py"]
+    assert any(path.is_file() for path in layouts), "LCM_REAL_HERMES_SRC must contain agent.context_engine"
     # Collection may already have imported agent from the unit-test stub. Load
     # this host's dependencies too, and restore that namespace after inspection.
     saved = {name: mod for name, mod in sys.modules.items()
@@ -48,9 +49,8 @@ def _real_engine(monkeypatch):
         for name in saved:
             patch.delitem(sys.modules, name)
         try:
-            spec = importlib.util.spec_from_file_location("_lcm_real_context_engine", path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            module = importlib.import_module("agent.context_engine")
+            assert Path(module.__file__).resolve() in layouts, f"read another agent.context_engine: {module.__file__}"
             return module.ContextEngine
         finally:
             for name in list(sys.modules):

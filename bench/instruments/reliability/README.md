@@ -390,7 +390,7 @@ remain opt-in; these in-process controls do not establish release readiness.
 PC-1 --out <dir>` runs it and writes CONTROL.json (HOLDS or the mismatches). PC-1 is a differential: lcm-x `47bd28e7` (before #498, the #494 fix) vs `ae1fb16d`: `baseline/in-place/acp` PASSes
 at both, `acp-trailing/in-place` FAILs only at `47bd28e7` (the host's post-commit-proof persist strip). It held on
 ref-0.21.5, rs34-0.21.5 and the September upstream-main; customer-0.21.2 passes both refs (no such strip). Since the
-Hermes 1.0.3 floor (#3586) it requires upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, rs34-0.21.5 and
+Hermes 1.0.3 floor (#3586) it requires upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, rs34-0.21.5 and
 upstream-main, and it has not run on the pinned hosts yet.
 
 ## Limits
@@ -454,9 +454,9 @@ names its hosts in its own matrix (adding a `hosts.ci.json` entry alone adds no 
 | upstream-v1.0.3, upstream-main | 3.14 |
 
 The release manager updates the pins in `hosts.ci.json` with every minor release and at least monthly.
-On Hermes v0.23.6, v1.0.2, v1.0.3, v1.0.5 and v1.0.7, `hermes-acp` is only a viewer: the agent and the plugin run in
+On Hermes v0.23.6, v1.0.2, v1.0.3, v1.0.5, v1.0.7 and v1.0.8, `hermes-acp` is only a viewer: the agent and the plugin run in
 a gateway daemon. Every pinned host is viewer-only (`return GatewayACPAgent()` in `acp_adapter/server.py` of
-0d114645, e84079c3, 364f6582 and 1eb1c8f2, which `process_cell.viewer_only` detects). The `acp-process` cells neither
+0d114645, e84079c3, 364f6582, a6a70598 and 1eb1c8f2, which `process_cell.viewer_only` detects). The `acp-process` cells neither
 kill that daemon at a crash nor end it after a cell, so on every pinned host every `acp-process` cell is UNSUPPORTED
 with that reason. Until the R2 lane drives the
 gateway daemon, R2 gates nothing on the pinned hosts: the B9 rule of the acp-process exact cells, the retirement of
@@ -465,10 +465,10 @@ but not a crash between the reply and its storage (the `reply-held-crash/*` cell
 P8 audit's resolvers in its store package (`persistence/sqlite/conversation/_store/transcript_repair.py`), where the
 audit now looks for them (#3586). The audit observes the host's flushes there: in #3597's own run on upstream-v1.0.3
 and upstream-main (60f02fd5), `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and
-`p8-control/none` PASS; upstream-v1.0.5, upstream-v1.0.7 and the 1eb1c8f2 main pin have not run them yet.
+`p8-control/none` PASS; upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin have not run them yet.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
-stay on LCM-X v0.32.x. upstream-v1.0.7 is the newest Hermes release (364f6582, pinned 2026-12-19), following the 2026-12-16 pin
-of upstream-v1.0.5 (e84079c3). The v1.0.5 and v1.0.7 pins run in real-host.yml and host-suite.yml. The nightly
+stay on LCM-X v0.32.x. upstream-v1.0.8 is the newest Hermes release (a6a70598, pinned 2026-12-22), following
+upstream-v1.0.7 (364f6582, pinned 2026-12-19) and upstream-v1.0.5 (e84079c3, pinned 2026-12-16). These three pins run in real-host.yml and host-suite.yml. The nightly
 uses the matrix above. upstream-main is a recent upstream main commit (1eb1c8f2 since 2026-12-16; the floor
 re-pinned it to 60f02fd5); the September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated
 upstream head and the 0.21.x hosts (the 0.21.3 floor and the 0.21.5 and r34 hosts) were retired then, and no
@@ -545,7 +545,7 @@ The nightly gate checks this pattern per host and transport, with B9 required in
 `controls.py` records the measured must-support pairs, where missing or UNSUPPORTED controls gate; other pairs
 may be UNSUPPORTED, but any PASS/FAIL must match. Since #3586 the pinned hosts are required in-process; the pattern
 was measured on upstream-v1.0.3 and the 60f02fd5 main pin. The controls have yet to run on upstream-v1.0.5,
-upstream-v1.0.7 and the 1eb1c8f2 main pin.
+upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin.
 acp-process requires no host, because every pin is viewer-only there.
 Disable wraps with `LCM_RELIABILITY_P8=off` or `--lcm-env LCM_RELIABILITY_P8=off`; faults stay.
 

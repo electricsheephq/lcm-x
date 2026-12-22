@@ -1030,10 +1030,10 @@ def test_ci_gate_held_composite_issue_declares_nothing_on_the_pinned_hosts():
 def test_p8_controls_must_be_scorable_in_process_on_the_pinned_hosts():
     """#866, #3586: a missing or UNSUPPORTED P8 control row on a pinned host gates in-process; on acp-process every
     pinned host is viewer-only and the controls may report UNSUPPORTED."""
-    assert controls.P8_MUST_SUPPORT == {None: ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-main"),
+    assert controls.P8_MUST_SUPPORT == {None: ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "upstream-main"),
                                         "acp-process": ()}
     assert set(controls.P8_MUST_SUPPORT[None]) == set(json.loads(ci.CI_HOSTS.read_text())["hosts"])
-    for host, gates in (("upstream-v1.0.3", True), ("upstream-v1.0.5", True), ("upstream-v1.0.7", True),
+    for host, gates in (("upstream-v1.0.3", True), ("upstream-v1.0.5", True), ("upstream-v1.0.7", True), ("upstream-v1.0.8", True),
                         ("upstream-main", True), ("another-host", False)):
         for transport in (None, "acp-process"):
             unsupported = {cell: {"verdict": "UNSUPPORTED", "failed_bars": {}} for cell in controls.P8_CONTROLS}
