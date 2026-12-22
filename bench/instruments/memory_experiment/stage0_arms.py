@@ -343,15 +343,19 @@ class Arms:
 
         providers = self.providers() if vectors else {}
         timings, chunks, fts, payloads = [], [], [], []
-        recall, hydrate, text_arm = tools.lcm_recall, tools.hydrate_chunk_hits, tools._lcm_recall_fts_arm
+        recall, hydrate, text_arm, search = tools.lcm_recall, tools.hydrate_chunk_hits, tools._lcm_recall_fts_arm, tools.run_chunk_knn
 
         def capture(*args, **kwargs):
             result = recall(*args, **kwargs)
             payloads.append(json.loads(result))
             return result
 
+        def chunk_search(*args, **kwargs):
+            result = search(*args, **kwargs)  # as found: the product then drops marked copies
+            self.pool = kwargs["knn_limit"], [float(score) for _, score, _ in result]
+            return result
+
         def chunk_hits(*args, **kwargs):
-            self.pool = kwargs["knn_limit"], len(kwargs["ranked_rows"])  # the product then drops marked copies
             result = hydrate(*args, **kwargs)
             chunks.extend(result)
             return result
@@ -361,11 +365,12 @@ class Arms:
             fts.extend(result[0])
             return result
 
-        self.pool = 0, 0
+        self.pool = 0, []
         started = time.monotonic()
         with ExitStack() as stack:
             stack.enter_context(patch.object(moment.engine._config, "embeddings_enabled", vectors))
             stack.enter_context(patch.object(tools, "lcm_recall", capture))
+            stack.enter_context(patch.object(tools, "run_chunk_knn", chunk_search))
             stack.enter_context(patch.object(tools, "hydrate_chunk_hits", chunk_hits))
             stack.enter_context(patch.object(tools, "_lcm_recall_fts_arm", text_hits))
             stack.enter_context(patch.object(tools, "_resolve_recall_provider", lambda *_a, **_kw: providers[self.record["model"]]))
@@ -469,10 +474,10 @@ class Arms:
         text_rows = {hit["store_id"] for hit in fts}
         pool = {hit["store_id"] for hit, _ in chunks}
         limit, found = self.pool
-        result["pool"] = dict(limit=limit, chunks=found, rows=len(pool), eligible_rows=len(pool & eligible),
+        result["pool"] = dict(limit=limit, chunks=len(found), rows=len(pool), eligible_rows=len(pool & eligible),
                               copies_in_prompt=0)
-        if chunks:  # a full pool says nothing about rows below this
-            result["pool"]["lowest"] = round(min(similarity for _, similarity in chunks), 4)
+        if found:  # a full pool says nothing about rows below this
+            result["pool"]["lowest"] = round(min(found), 4)
         candidates, seen, texts, ranked, rules, still = [], set(), {}, [], 0, set()
         for hit, similarity in sorted(chunks, key=lambda pair: -pair[1]):
             row = hit["store_id"]

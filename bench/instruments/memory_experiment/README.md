@@ -279,7 +279,9 @@ On macOS it then runs behind the same network block as `stage0-local`; `system_d
 the pinned token counter must agree. The model loads once, offline, before recall. `--recall-timeout S` overrides
 the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:
 only written case questions run the two reactive recalls, and a cache miss or unavailable vector arm is a refusal.
-No other query is sent to the cache. `query_cache` in the record says `voyage` or `stub`; ranks from stub vectors mean nothing. Neither source can open a socket.
+No other query is sent to the cache. `query_cache` in the record says `voyage` or `stub`; ranks from stub vectors mean nothing.
+Let `stage0-embed` finish first: a cache that grows during the run turns later misses into ranks. No Python code can open a
+socket in either form. The local model is native code: only the block on macOS holds it, so use no private text elsewhere.
 
 Local runs also require `--tool-args A` (JSON mapping tool names to lists of allowed argument names, optionally
 `$wrappers` mapping a wrapper name to `list_key`, `name_key`, `arguments_key`) and `--rule-patterns F` (one private

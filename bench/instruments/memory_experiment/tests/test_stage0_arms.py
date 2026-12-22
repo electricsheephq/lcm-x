@@ -280,7 +280,28 @@ def test_a_pool_of_dropped_copies_is_still_a_pool(story, fake, monkeypatch, tmp_
 
     monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *_a, **_kw: [])  # the product dropped every chunk it found
     pool = measure(story, tmp_path)["arms"]["rows"][0]["changed"]["pool"]
-    assert (pool["limit"], pool["chunks"], pool["rows"]) == (80, 3, 0) and "lowest" not in pool
+    assert (pool["limit"], pool["chunks"], pool["rows"]) == (80, 3, 0) and 0 < pool["lowest"] < 1  # as the search found them
+
+
+def test_the_lowest_similarity_is_the_searchs_own(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm import tools
+
+    whole = measure(story, tmp_path)["arms"]["rows"][0]["changed"]["pool"]
+    original, search = tools.hydrate_chunk_hits, tools.run_chunk_knn
+    monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *a, **kw: original(*a, **kw)[:1])  # the weaker ones are dropped
+    (tmp_path / "cut").mkdir()
+    cut = measure(story, tmp_path / "cut")["arms"]["rows"][0]["changed"]["pool"]
+    assert cut["rows"] == 1 and cut["lowest"] == whole["lowest"] < 1
+
+    def nothing(*args, **kwargs):
+        result = search(*args, **kwargs)
+        result.clear()
+        return result
+
+    monkeypatch.setattr(tools, "run_chunk_knn", nothing)
+    (tmp_path / "none").mkdir()
+    pool = measure(story, tmp_path / "none")["arms"]["rows"][0]["changed"]["pool"]
+    assert (pool["limit"], pool["chunks"]) == (80, 0) and "lowest" not in pool
 
 
 def test_a_target_outside_the_pool_is_found_by_its_copy(story, fake, monkeypatch, tmp_path):
