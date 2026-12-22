@@ -6,6 +6,15 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.34.1 (ONNX Runtime's usage reports are switched off)
+
+A patch release on `release/v0.34.0`. One change for users; no setting, default, table or column changes otherwise. It needs Hermes 1.0.3 or newer, as v0.34.0 does; the rollback target is v0.34.0.
+
+- Privacy: LCM-X switches off the usage reports that ONNX Runtime 1.29.0 and newer, the library behind the default local
+  embeddings, sends to Microsoft. They hold computer details and an install id; we found no message text in the ones we
+  read. If another plugin loads that library first, the log says so. `ORT_DISABLE_TELEMETRY=0` keeps the reports (#3769).
+- Changed: the real-host CI checks now also run on Hermes 1.0.8. Hermes 1.0.3 stays the oldest supported Hermes.
+
 ## v0.34.0 (a capped forced recovery no longer returns an empty list; cover notes and a retention preview, opt-in or read-only)
 
 A minor release, cut from main on `release/v0.34.0`. No existing setting's default changed: cover notes are off by default and the retention preview is read-only. It needs Hermes 1.0.3 or newer, as v0.33.2 does; the rollback target is v0.33.2.

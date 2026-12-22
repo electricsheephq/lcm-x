@@ -20,6 +20,7 @@ This version was written on 19 December 2026, and every "Today" below is the sta
 | **v0.33.1** | Three features that you can turn on: days in your own time zone, a dated line on older summaries, and day rollups written from that day's own summaries. Cloud restore finds the Hermes home the way Hermes does. | shipped 19 December |
 | **Fix releases** | Fixes for long chats, one at a time, each as soon as it passes its tests. The order is under "What does not wait for it" below. | no dates |
 | **v0.34.0** | A forced recovery with an assembly cap set no longer sends the model an empty prompt. Two additions: cover notes for a very large hidden backlog (off by default) and a read-only retention preview. | shipped 22 December |
+| **v0.34.1** | The library behind the default local embeddings no longer sends usage reports to Microsoft. | shipped 22 December |
 | **v0.35.0** | Time features, ready to be on for everyone. A day in your own time zone, dates on summaries, and a day's rollup written from that day are settings today. v0.35.0 closes their known gaps. Each becomes the default only when its own test passes. | no date yet; we name its date here by 2027-01-08 |
 | **After v0.35.0** | The list further down: rollups finished, recall that brings the evidence, less waiting, and more. | no dates |
 
