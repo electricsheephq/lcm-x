@@ -109,10 +109,12 @@ from .embedding_maintenance import incremental_embedding_state as incremental_em
 from .engine_registry import live_bound_session_ids
 from .retention import MAX_PREVIEW_CANDIDATES, scan_archive_candidates, scan_db_footprint
 from .embedding_provider import (
+    ChunkRejectionBudgetExhausted,
     EmbeddedDocumentBatch,
     EmbeddingProviderError,
     FastembedProvider,
     ProviderPreDispatchError,
+    VoyageChunkRejectionBudgetExhausted,
     VoyageError,
     _VOYAGE_BATCH_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
@@ -6087,14 +6089,18 @@ def _chunk_backfill_run(
                     )
                     latest_request_id = request_id
 
-                def after_rejection(exc: VoyageError, will_retry: bool) -> None:
+                def after_rejection(exc: EmbeddingProviderError, will_retry: bool) -> None:
                     nonlocal latest_request_id
                     request_id = latest_request_id
                     if request_id is None:
                         raise EmbeddingProviderError("provider rejected a request before dispatch")
                     indexes = sorted(indexes_by_request[request_id])
                     ids = [batch[index][0] for index in indexes]
-                    reason = f"provider_{exc.kind}:{exc}"
+                    reason = (
+                        f"provider_{exc.kind}:{exc}"
+                        if isinstance(exc, VoyageError)
+                        else f"provider_error:{exc}"
+                    )
                     if not _owned_inflight_transition(
                         conn, identity, lease, request_id,
                         error=reason, retryable=True,
@@ -6117,16 +6123,16 @@ def _chunk_backfill_run(
                         failed.extend((embedded_id, reason) for embedded_id in ids)
 
                 try:
-                    from .embedding_provider import (
-                        ChunkDispatchCallbacks,
-                        VoyageChunkRejectionBudgetExhausted,
-                    )
+                    from .embedding_provider import ChunkDispatchCallbacks
 
                     accepted_indexes: set[int] = set()
                     rejected_indexes: set[int] = set()
+                    # Providers that retry a rejected request in smaller pieces settle
+                    # each rejection here, so one bad chunk fails alone (#3235, #3751).
                     dispatch_hook = (
                         ChunkDispatchCallbacks(before_dispatch, after_rejection)
                         if getattr(provider, "supports_contextualized_grouping", False)
+                        or getattr(provider, "splits_rejected_requests", False)
                         else before_dispatch
                     )
                     for accepted_batch in _provider_chunk_document_batches(
@@ -6277,9 +6283,13 @@ def _chunk_backfill_run(
                         reason = f"provider_error:{exc}"
                     status_code = getattr(exc, "status_code", None)
                     cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
+                    rejections_spent = isinstance(
+                        exc, (VoyageChunkRejectionBudgetExhausted, ChunkRejectionBudgetExhausted)
+                    )
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
+                        or rejections_spent
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -6302,7 +6312,7 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                     if not lease_lost:
-                        if isinstance(exc, VoyageChunkRejectionBudgetExhausted):
+                        if rejections_spent:
                             failed.extend((batch[index][0], reason) for index in exc.pending_indexes)
                         for index, item in enumerate(batch):
                             if index in request_by_index:
