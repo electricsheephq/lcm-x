@@ -129,6 +129,18 @@ To load it from another cache, for example one shared, read-only
 cache for several profiles, set fastembed's own `FASTEMBED_CACHE_PATH` (default: the user cache directory).
 Pre-seed a read-only cache: `warmup` cannot download into it.
 
+### ONNX Runtime usage reports
+
+FastEmbed runs on Microsoft's ONNX Runtime. From version 1.29.0 that library sends usage reports to
+Microsoft by default: details of the computer, an install id, the model's file name, and speed and error
+figures. They hold no message text (#3769). LCM-X sets `ORT_DISABLE_TELEMETRY=1` when it loads, which stops
+them on macOS and Linux, and calls the library's own off switch, which Windows needs. To allow the reports,
+set `ORT_DISABLE_TELEMETRY=0` yourself.
+
+If another plugin loads ONNX Runtime before LCM-X, that comes too late, and the log says so. Set
+`ORT_DISABLE_TELEMETRY=1` in the environment that starts Hermes instead. FastEmbed 0.10.0 and newer also
+switch the reports off.
+
 ### Install consent, updates and recovery
 
 `scripts/install.sh` links LCM-X core and its skill as before, enables the core
