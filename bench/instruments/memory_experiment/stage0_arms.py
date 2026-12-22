@@ -51,8 +51,12 @@ ROW = {"turn": int, "moment": int, "reason?": REASONS, "case?": int, "group?": i
        "reactive?": {"query": ("question", "turn_message"), "text": RECALL, "vector": RECALL},
        "block?": BLOCK, "changed?": CHANGED, "reminders?": [{"row": int, "position": [int], "reason?": REASONS,
                                                             "result?": CHANGED}], "calls?": CALLS}
-# Known makers' model names only: a local model's name can be a path.
-MODEL_ID = re.compile(r"(?:(?:anthropic|openai|openai-codex|google|openrouter)/){0,2}(?:claude|gpt|gemini)-[A-Za-z0-9-]{1,60}(?:\.[0-9][A-Za-z0-9-]{0,20})?(?:\[1m\])?")
+# A name can be private (a path, a project, a tuned model). Public are only these words and version numbers; the rest is "other".
+MODEL_ID = re.compile(r"(?:(?:anthropic|openai|openai-codex|google|openrouter)/){0,2}(?:"
+                      r"claude-(?:fable|opus|sonnet|haiku)-[0-9]{1,2}(?:[.-][0-9]{1,2})?|"
+                      r"gpt-[0-9](?:[.][0-9])?(?:-(?:sol|astra|terra|luna|mini|nano|codex))?|"
+                      r"gemini-[0-9](?:[.][0-9])?(?:-(?:pro|flash|carbon|neon))?)"
+                      r"(?:-20[0-9]{6})?(?:\[1m\])?")
 PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,),
           "model_sha256?": read.keyed_hash, "tokenizer_sha256?": read.keyed_hash, "dimension?": int,
           "model": (*stage0_embed.MODELS, "BAAI/bge-small-en-v1.5"), "counter": ("exact", "estimate"),

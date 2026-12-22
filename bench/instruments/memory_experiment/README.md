@@ -301,7 +301,7 @@ a missing rank there is not a miss.
 
 Groups keep their zero-based numbers. `--ungrouped N` builds the first N groups' turns again, each alone, and marks those
 moments. `--boundary UTC` labels each moment before or after (equal is after) and refuses scored cases at or after it.
-Summaries are counted by the model that wrote them: a known maker's model id, `unrecorded`, or `other`. The record holds
+Summaries are counted by the model that wrote them: a released model's name (a fixed list of words and version numbers), `unrecorded`, or `other`. The record holds
 no query, argument, pattern, snippet or path.
 Without `--arms`, the count-only record keeps its existing format.
 

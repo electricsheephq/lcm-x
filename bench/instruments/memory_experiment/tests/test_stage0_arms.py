@@ -273,8 +273,10 @@ def test_rows_neither_in_the_prompt_nor_eligible_are_counted():
 
 
 def test_only_known_model_names_are_public():
-    known = ["claude-opus-5-5", "claude-opus-5-6[1m]", "anthropic/claude-opus-5-5", "gpt-6.2-sol", "openrouter/google/gemini-4-carbon"]
-    private = ["C:/private.gguf", "models/private.gguf", "gpt-private.gguf", "claude-x/private", "private", "/claude-opus-5-5"]
+    known = ["claude-opus-5-5", "claude-opus-5-6[1m]", "anthropic/claude-opus-5-5", "gpt-6.2-sol", "openrouter/google/gemini-4-carbon",
+             "claude-haiku-5-5-20261001"]
+    private = ["C:/private.gguf", "models/private.gguf", "gpt-private.gguf", "claude-x/private", "private", "/claude-opus-5-5",
+               "openai/gpt-private-project", "claude-opus-5-5-project", "gpt-6-private", "claude-opus-5-5-12345678"]
     assert all(arms.MODEL_ID.fullmatch(name) for name in known) and not any(arms.MODEL_ID.fullmatch(name) for name in private)
 
 
