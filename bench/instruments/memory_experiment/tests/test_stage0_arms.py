@@ -507,15 +507,18 @@ def test_cut_and_equal_reported_scores(story, fake, tmp_path, monkeypatch):
     assert absent["reactive"]["text"]["queries_cut"] == 0
 
 
-def test_the_prompt_of_the_pushed_forms_holds_the_turn_not_the_question(story, fake, tmp_path, monkeypatch):
-    asked, original = [], arms.prompt.evidence
-    monkeypatch.setattr(arms.prompt, "evidence", lambda base, case, tools: asked.append(case["question"]) or original(base, case, tools))
-    written = next(c for c in story.cases if c["cohort"] == "no_answer")
-    with closing(sqlite3.connect(story.db)) as conn:
-        turn, = conn.execute("SELECT content FROM messages WHERE store_id=?", (written["turn"],)).fetchone()
-    assert turn != written["question"]
-    measure(story, tmp_path)
-    assert turn in asked
+def test_a_long_written_question_takes_no_room_from_what_is_pushed(story, fake, tmp_path):
+    # What is pushed comes with the turn, so its prompt holds the turn's own text; the question is for the asked recall.
+    short = measure(story, tmp_path)["arms"]["rows"][2]
+    story.cases[2]["question"] = "unit " * stage0.prompt.WINDOW
+    write_cases(story.path, story.cases)
+    (tmp_path / "again").mkdir()
+    record = measure(story, tmp_path / "again")
+    assert record["cases"][2]["reason"] == stage0.prompt.NO_ROOM  # the first part's prompt does hold the question
+    long = record["arms"]["rows"][2]
+    assert "reason" not in long
+    for form in ("block", "changed"):
+        assert {**long[form], "seconds": 0} == {**short[form], "seconds": 0}
 
 
 def test_off_record_bytes(story, tmp_path, monkeypatch):
