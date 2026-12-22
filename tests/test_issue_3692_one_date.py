@@ -2,9 +2,13 @@
 
 import json
 import math
+import sys
 from datetime import datetime, timedelta
 
 import pytest
+
+if sys.platform == "win32":  # The cloud reader is POSIX-only (#3178); a stand-in fcntl can hide that here.
+    pytest.skip("the cloud reader needs POSIX", allow_module_level=True)
 
 from hermes_lcm import cloud_reader as cr
 from hermes_lcm import mcp_reader
