@@ -573,8 +573,10 @@ def test_a_long_written_question_takes_no_room_from_what_is_pushed(story, fake, 
         assert {**long[form], "seconds": 0} == {**short[form], "seconds": 0}
 
 
-@pytest.mark.parametrize("text,reason", [("", "empty_query"), (None, "empty_query"), ("unit " * 200_000, stage0.prompt.NO_ROOM)])
-def test_the_turn_decides_the_room_and_a_turn_without_text_says_so(story, fake, tmp_path, text, reason):
+@pytest.mark.parametrize("text,times,reason", [("", 1, "empty_query"), (None, 1, "empty_query"), (" \n", 1, "empty_query"),
+                                               ("unit ", 200_000, stage0.prompt.NO_ROOM)])
+def test_the_turn_decides_the_room_and_a_turn_without_text_says_so(story, fake, tmp_path, text, times, reason):
+    text = text and text * times  # not in the test's name: Linux allows no such long environment entry
     with closing(sqlite3.connect(story.db)) as conn, conn:
         conn.execute("UPDATE messages SET content=? WHERE store_id=?", (text, story.turn))
     row = measure(story, tmp_path)["arms"]["rows"][2]
@@ -603,6 +605,7 @@ def test_rows_without_text_are_not_the_same_words(story, fake, tmp_path, text):
         conn.execute("UPDATE messages SET content=? WHERE store_id IN (?, ?)", (text, story.old, story.tail))
     record = measure(story, tmp_path)
     assert all("said_in_prompt" not in part for part in [*record["cases"], record["arms"]["rows"][0]["prompt"]])
+    assert not any("in_prompt" in row.get("changed", {}) for row in record["arms"]["rows"])
 
 
 def test_off_record_bytes(story, tmp_path, monkeypatch):

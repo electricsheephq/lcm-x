@@ -520,9 +520,11 @@ class Arms:
             for i in ids:
                 stored = moment.engine._store.get(i) if asof.sqlite_int(i) else None
                 text = (stored["role"], stored["content"]) if stored else (None, None)
-                if text[1] and text in shown:
+                if not (text[1] or "").strip():
+                    continue
+                if text in shown:
                     still.add(key)
-                elif text[1] and text in texts:
+                elif text in texts:
                     texts[text]["duplicate_store_ids"].append(i)
         for candidate in candidates:
             item = ranked[candidate["rank"] - 1]
@@ -558,7 +560,7 @@ class Arms:
 
     def reminder(self, moment, row, position, query, eligible, covered, targets, shown):
         entry = dict(row=row, position=position)
-        if not query:
+        if not (query or "").strip():
             return dict(entry, reason="structured_argument" if query is None else "empty_query")
         return dict(entry, result=self.changed(moment, query, eligible, covered, targets, shown, reminder=True))
 
@@ -609,7 +611,7 @@ class Arms:
                     continue
                 case = case or {}
                 targets = member_targets(case)
-                if not query:  # a turn stored without text; what was asked above stands
+                if not query.strip():  # a turn stored without text; what was asked above stands
                     entry["reason"] = "empty_query"
                     continue
                 if "question" in case:  # `cases` describes the prompt with the question; what is pushed is read against this one
