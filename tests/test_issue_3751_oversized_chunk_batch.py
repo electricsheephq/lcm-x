@@ -14,6 +14,7 @@ import json
 import math
 import sqlite3
 import struct
+import threading
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -42,7 +43,9 @@ _OVERSIZED = "x" * 40_000
 
 
 def _over_limit(texts):
-    return any(count_tokens(text) > _MODEL_INPUT_LIMIT for text in texts)
+    # _OVERSIZED is rejected by name: its token count depends on whether the
+    # optional tokenizer is installed.
+    return any(text == _OVERSIZED or count_tokens(text) > _MODEL_INPUT_LIMIT for text in texts)
 
 
 class _Transport:
@@ -263,6 +266,16 @@ def test_backfill_embeds_the_neighbours_of_an_oversized_chunk(tmp_path, monkeypa
     # The oversized chunk was never truncated to fit.
     assert all(_OVERSIZED in call for call in transport.calls if any(t.startswith("x") for t in call))
 
+    # An ordinary rerun sends the oversized chunk alone. The endpoint still rejects it:
+    # that is a rejection, not an unknown outcome, so it stays eligible for later runs.
+    calls_before = len(transport.calls)
+    report, fields = _run_backfill(engine)
+    assert transport.calls[calls_before:] == [[_OVERSIZED]]
+    assert fields["embedded"] == "0", report
+    assert fields["failed"] == fields["remaining"] == "1", report
+    assert fields["in_flight"] == fields["uncertain_remote_acceptance"] == "0", report
+    assert _inflight(engine) == 0
+
     # Once the provider accepts it (a larger model, say), the next run embeds only it.
     transport.reject = lambda _inputs: False
     calls_before = len(transport.calls)
@@ -300,3 +313,61 @@ def test_backfill_releases_unsent_chunks_when_the_rejection_budget_is_spent(
     assert fields["status"] == "complete", report
     assert fields["remaining"] == "0", report
     assert _stored_ids(engine) == set(chunks)
+
+
+@_PROVIDERS
+def test_a_stop_request_is_honoured_before_a_retry_piece_is_sent(provider_name, monkeypatch):
+    transport = _Transport(provider_name)
+    provider = _provider(provider_name, transport, monkeypatch)
+    dispatches = []
+    stopped = []
+    callbacks = ChunkDispatchCallbacks(
+        lambda indexes: dispatches.append(tuple(indexes)),
+        lambda exc, will_retry: stopped.append(will_retry),
+        lambda: bool(stopped),
+    )
+
+    batches = list(provider.embed_document_batches(
+        ["alpha", _OVERSIZED, "charlie"], before_dispatch=callbacks,
+    ))
+
+    # The rejected request was settled, and neither half was sent after the stop.
+    assert batches == []
+    assert stopped == [True]
+    assert dispatches == [(0, 1, 2)]
+    assert len(transport.calls) == 1
+    assert provider.breaker._failures == 0
+
+
+@_PROVIDERS
+def test_backfill_sends_no_retry_piece_after_stop(tmp_path, monkeypatch, provider_name):
+    messages = ["alpha message.", _OVERSIZED, "charlie message."]
+    engine, chunks, transport = _runner(tmp_path, monkeypatch, provider_name, messages)
+    stop_event = threading.Event()
+    reject = transport.reject
+
+    def reject_then_stop(inputs):
+        rejected = reject(inputs)
+        if rejected:
+            stop_event.set()
+        return rejected
+
+    transport.reject = reject_then_stop
+
+    result = command._chunk_backfill_run(
+        engine._config, engine._store.db_path, apply=True, limit=2000,
+        retry_uncertain=False, policy="conversational", confirm_raw_text=True,
+        stop_event=stop_event,
+    )
+
+    assert len(transport.calls) == 1, result
+    assert _stored_ids(engine) == set()
+    # Every claim of the batch was released, none left in flight or uncertain.
+    assert _inflight(engine) == 0
+
+    transport.reject = reject
+    report, fields = _run_backfill(engine)
+    oversized = {chunk_id for chunk_id, text in chunks.items() if text == _OVERSIZED}
+    assert fields["embedded"] == str(len(chunks) - 1), report
+    assert fields["in_flight"] == fields["uncertain_remote_acceptance"] == "0", report
+    assert _stored_ids(engine) == set(chunks) - oversized

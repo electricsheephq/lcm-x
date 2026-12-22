@@ -288,9 +288,13 @@ class ChunkDispatchCallbacks:
         self,
         before_dispatch: BeforeDispatch,
         after_rejection: Callable[[EmbeddingProviderError, bool], None],
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         self.before_dispatch = before_dispatch
         self.after_rejection = after_rejection
+        # Checked before a retry piece is sent, where no accepted batch is
+        # yielded and the caller has no other chance to stop (#3751).
+        self.stop_requested = stop_requested
 
     def __call__(self, indexes: tuple[int, ...]) -> None:
         self.before_dispatch(indexes)
@@ -1523,6 +1527,9 @@ def _embed_splitting_rejected_requests(
     The tree has at most one leaf per input. ``4 * (ceil(log2(n)) + 1)`` rejections
     bound the requests one batch can cost; past that the last rejection is raised as
     :class:`ChunkRejectionBudgetExhausted` with the indexes never sent.
+
+    When ``callbacks.stop_requested`` reports a stop before a retry piece is sent,
+    the generator returns with the remaining pieces unsent and undispatched.
     """
     deadline = time.monotonic() + max(0.0, float(provider.timeout))
     rejections_left = 4 * ((len(texts) - 1).bit_length() + 1)
@@ -1533,6 +1540,10 @@ def _embed_splitting_rejected_requests(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise EmbeddingProviderError(f"{provider_name} operation deadline exceeded")
+        if split_request and callbacks.stop_requested is not None and callbacks.stop_requested():
+            # A rejection was settled and its pieces were never dispatched;
+            # the caller releases them. Accepted pieces were already yielded.
+            return
         piece = pending.pop()
         can_split = len(piece) > 1
 

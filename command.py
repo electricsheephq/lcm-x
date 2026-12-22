@@ -6130,7 +6130,10 @@ def _chunk_backfill_run(
                     # Providers that retry a rejected request in smaller pieces settle
                     # each rejection here, so one bad chunk fails alone (#3235, #3751).
                     dispatch_hook = (
-                        ChunkDispatchCallbacks(before_dispatch, after_rejection)
+                        ChunkDispatchCallbacks(
+                            before_dispatch, after_rejection,
+                            stop_event.is_set if stop_event is not None else None,
+                        )
                         if getattr(provider, "supports_contextualized_grouping", False)
                         or getattr(provider, "splits_rejected_requests", False)
                         else before_dispatch
@@ -6286,10 +6289,17 @@ def _chunk_backfill_run(
                     rejections_spent = isinstance(
                         exc, (VoyageChunkRejectionBudgetExhausted, ChunkRejectionBudgetExhausted)
                     )
+                    # A splitting provider raises a 400 only for a lone chunk it
+                    # rejected outright: settle it as a rejection, not as an
+                    # unknown outcome, so a later ordinary run retries it (#3751).
+                    lone_rejection = status_code == 400 and getattr(
+                        provider, "splits_rejected_requests", False
+                    )
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
                         or rejections_spent
+                        or lone_rejection
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}

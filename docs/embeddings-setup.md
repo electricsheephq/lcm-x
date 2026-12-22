@@ -481,9 +481,9 @@ For Voyage contextualized chunk embeddings, each document (one list of chunks) h
 of 32,000 tokens. A long message is sent as several documents in chunk order. Each request
 can contain up to 1,000 documents, 120,000 total tokens, and 16,000 total chunks.
 
-When a Voyage, OpenAI-compatible or Ollama endpoint rejects a chunk request with HTTP 400 (for
-example, one chunk is over the model's input limit), the chunk backfill sends the request again
-in halves. Only the chunks the endpoint rejects stay without a vector: they count as `failed`,
+When a Voyage contextualized, OpenAI-compatible or Ollama endpoint rejects a chunk request with
+HTTP 400 (for example, one chunk is over the model's input limit), the chunk backfill sends the
+request again in halves. Only the chunks the endpoint rejects stay without a vector: they count as `failed`,
 are never truncated or marked embedded, and are tried again on a later run.
 
 The distinction matters for privacy. The summary corpus starts from model-generated summaries; the
