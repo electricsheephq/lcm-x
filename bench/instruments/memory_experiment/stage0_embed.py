@@ -323,6 +323,8 @@ def selection_record(cases, items, call_stats):
     decisions = {(kind, public_id): value.value if isinstance(value, Aside) else "send"
                  for kind, public_id, _, value in items}
     rows = [(kind, public_id, row_id, decisions[kind, public_id]) for kind, public_id, row_id, _ in items]
+    # The hash also binds each text: a changed question or argument allowlist needs a new approval.
+    bound = [(*row, digest(item[3]) if row[3] == "send" else None) for row, item in zip(rows, items, strict=True)]
     kinds = {kind: {**dict.fromkeys(DECISIONS, 0), **call_stats.get(kind, {})} for kind in KINDS}
     for kind, _, _, decision in rows:
         kinds[kind][decision] += 1
@@ -338,7 +340,7 @@ def selection_record(cases, items, call_stats):
                 missing |= not calls or any(d != "send" for d in calls)
         if missing:
             lost.append(i)
-    return dict(selection_sha256=sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest(),
+    return dict(selection_sha256=sha256(json.dumps(bound, separators=(",", ":")).encode()).hexdigest(),
                 items=[dict(kind=k, public_id=i, row_id=r, decision=d) for k, i, r, d in rows], kinds=kinds,
                 scored_cases=len(cases), cases_without_query=lost, cases_without_query_count=len(lost))
 

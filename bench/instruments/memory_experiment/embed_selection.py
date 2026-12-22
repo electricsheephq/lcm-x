@@ -26,7 +26,7 @@ class Aside(Enum):
 
 
 CREDENTIAL = re.compile(
-    r"password|passwd|passphrase|passcode|pwd|secret|token|credential|bearer|auth(?:orization|(?=[\W_]|$))"
+    r"password|passwd|passphrase|passcode|pwd|secret|token|credential|bearer|cookie|auth(?:orization|(?=[\W_]|$))"
     r"|(?:api|access|private|secret|signing|ssh|encryption)[\W_]*key|-----BEGIN [^-\r\n]+-----",
     re.IGNORECASE,
 )
@@ -40,12 +40,16 @@ SHELL = re.compile(
 )
 DATE_TIME = re.compile(r"(?:\d{4}-\d{2}-\d{2}(?:[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
                        r"|\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)")
-PATH = re.compile(r"(?:[A-Za-z]:)?(?:[\w.~-]+)?(?:[/\\][\w.~-]+)+[/\\]?")
+# Only a rooted path is a plain path: an unlabelled cloud secret may hold slashes too.
+PATH = re.compile(r"(?:[A-Za-z]:|~|\.{1,2})?(?:[/\\][\w.~-]+)+[/\\]?")
+NUMBER = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,}")  # a card or account number, grouped or not
 MONO_RUN = re.compile(r"[^\W\d_]{24,}|\d{24,}")
 PUNCTUATION = ".,;:!?\"'\x60()[]{}<>*"
 
 
 def mixed_run(text):
+    if NUMBER.search(text):
+        return True
     for raw in text.split():
         run = raw.strip(PUNCTUATION)
         if not run:

@@ -779,6 +779,7 @@ The list's `stage0-embed.json` contains only kind, public id, source row id (nul
 send or set-aside decisions, counts, scored case numbers losing one or more queries, and the selection
 hash. Review the referenced rows and written questions privately. For Voyage, pass the reviewed
 `selection_sha256` as `--expect-selection SHA`; a mismatch refuses the run before any request.
+The hash also covers each text to be sent, so a changed question or argument allowlist needs a new list.
 
 The configured summary and chunk models must agree with the store's active Voyage profiles and their
 privacy revisions must match recall's default. The private cache folder (0700) contains

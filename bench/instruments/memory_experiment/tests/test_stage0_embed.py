@@ -251,6 +251,20 @@ def test_key_patterns(text):
     assert emb.exclusion(text) in (emb.Aside.CREDENTIAL_WORD, emb.Aside.LINK, emb.Aside.SHELL, emb.Aside.MIXED_RUN)
 
 
+def test_the_approved_hash_binds_the_text():
+    case = dict(cohort="action", trigger="outgoing_form", turn=1)
+    one, two = ([("turn_message", "1", 1, text)] for text in ("hello", "goodbye"))
+    records = [emb.selection_record([case], items, {}) for items in (one, two)]
+    assert records[0]["items"] == records[1]["items"]
+    assert records[0]["selection_sha256"] != records[1]["selection_sha256"]
+
+
+@pytest.mark.parametrize("text", ["Cookie: a", "set-cookie please", "4111 1111 1111 1111", "4111-1111-1111-1111",
+                                  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "a/relative/path/of/files"])
+def test_more_signs(text):
+    assert emb.exclusion(text) in (emb.Aside.CREDENTIAL_WORD, emb.Aside.MIXED_RUN)
+
+
 SENT = [
     "check the disk-space report", "update the task-list", "is it risk-free?", "book a spa-day", "a desk-lamp",
     "did the test pass? is it ok", "at 10:30 and 12:45", "the disk-space report",
@@ -685,7 +699,11 @@ def test_selection_list(story, tmp_path, wire, monkeypatch, capsys):
     record = public(tmp_path, "list")
     read.validate(record, emb.LIST_PUBLIC, "stage0-embed.json")
     rows = [(i["kind"], i["public_id"], i["row_id"], i["decision"]) for i in record["items"]]
-    assert record["selection_sha256"] == sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+    with closing(sqlite3.connect(story.db)) as conn:
+        texts = {(k, i): t for k, i, t in emb.selection(conn, story.cases, story.ordinary, stage0.ranges(story.keep),
+                                                        story.allow, seed=3)}
+    bound = [(*r, emb.digest(texts[r[0], r[1]]) if r[3] == "send" else None) for r in rows]
+    assert record["selection_sha256"] == sha256(json.dumps(bound, separators=(",", ":")).encode()).hexdigest()
     assert ("case_query", "0", story.opening, "send") in rows
     assert ("case_query", "1", None, "send") in rows
     assert ("tool_call", "4:0", story.act, "send") in rows
