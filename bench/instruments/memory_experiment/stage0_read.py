@@ -22,28 +22,33 @@ SAME = "same question, two models; a list, not a ranking"
 BUILT = "The product leaves out everything from the current conversation, so it can only show other conversations."
 REMINDER = "plumbing only; it shows that a rule could be cited, not that the citing changes what the agent does."
 GROUPS = "too narrow: turns of one group are alike"
-UNGROUPED = "Grouping can only make a block look more silent or less so by what the shared cutoff hides."
+UNGROUPED = "Turns of one group share one store, cut before the first of them. What was stored in between is hidden, so grouping leans toward silence; the counts say how much."
 RULES = ("Choose the smallest floor 0.00 to 1.00 by 0.01 with 95% silent on HALF A; undecided counts as speaking.",
          "HALF B silence bars: 90% of turns or calls. Recall bars: 25 and 80 of 100 cases, rounded up.",
-         "No-answer silence bar: 80 of 100 cases, rounded up. Vector recall p95 at most 2.0 seconds on this machine; excludes hosted network time.",
+         "No-answer silence bar: 80 of 100 cases, rounded up. Vector recall p95 at most 2.0 seconds on this machine, searches cut by the time limit included; excludes hosted network time.",
          "Superseded is descriptive. Bars require five measured cases or five groups. Intervals use known found counts of measured, including undecided. Percentiles use nearest rank.")
-NULL_NUMBER = lambda v: v is None or read.number(v)
+
+
+def null_number(v):
+    return v is None or read.number(v)
+
+
 COUNT = {"found": int, "measured": int, "not measured": int, "in prompt": int, "not decided": int,
-         "reasons": {reason + "?": int for reason in REASONS}, "interval": [NULL_NUMBER]}
+         "reasons": {reason + "?": int for reason in REASONS}, "interval": [null_number]}
 PAIR = {"all": COUNT, "unflagged": COUNT}
 BAR = {"k": int, "n": int, "verdict": ("reached", "not reached", UNKNOWN)}
-STATS = {"n": int, "p50": NULL_NUMBER, "p95": NULL_NUMBER}
+STATS = {"n": int, "p50": null_number, "p95": null_number}
 STATE = {"state": (*STATES, "not measured"), "reason?": REASONS}
 CASE = {"case": int, "cohort": stage0.COHORTS, "flagged": bool, "trigger?": TRIGGERS,
         **{key + "?": STATE for key in ("silent", "speaks", "injected", *TARGETS)}, "tokens?": int}
 CASE_COUNTS = {cohort + "?": {key + "?": PAIR for key in ("silent", "speaks", "injected", *TARGETS)} for cohort in stage0.COHORTS}
 RANK = {"state": (*STATES, "not measured"), "reason?": REASONS,
-        "message?": NULL_NUMBER, "summary?": NULL_NUMBER}
+        "message?": null_number, "summary?": null_number}
 REACTIVE_CASE = {"case": int, "flagged": bool, **{arm: {key + "?": RANK for key in TARGETS} for arm in ("text", "vector")}}
 CASE_TABLE = {"cases": [CASE], "counts": CASE_COUNTS}
 GROUP = {"group": int, "silence": COUNT}
 SENSITIVITY = {"floor": read.number, "silence": COUNT, "fact": PAIR}
-FLOOR = {"floor": NULL_NUMBER, "choice?": COUNT}
+FLOOR = {"floor": null_number, "choice?": COUNT}
 REPLAY = {**FLOOR, "silence?": COUNT, "bar?": BAR, "groups?": [GROUP], "group interval?": COUNT,
           "lowest middle highest?": [int], "interval note?": (GROUPS,), "speaking tokens?": STATS,
           "all tokens?": STATS, "seconds?": STATS, "replayed tokens?": {"closed": int, "open lower bound": int},
@@ -51,13 +56,13 @@ REPLAY = {**FLOOR, "silence?": COUNT, "bar?": BAR, "groups?": [GROUP], "group in
 PUBLIC = {"source": ("local", "voyage"), "meaning?": (LOCAL,), "rules": [RULES], "split": {"seed": int, "A": [int], "B": [int]},
           "reactive": {**{arm: {kind: [PAIR] for kind in ("message", "summary", "either")} for arm in ("text", "vector")},
                        "cutoffs": [int], "paired": [{key: PAIR for key in ("both", "text only", "vector only", "neither")}],
-                       "facts": [REACTIVE_CASE], "superseded": [REACTIVE_CASE], "seconds": STATS, "time bar": ("reached", "not reached", UNKNOWN), "recall bars": [BAR]},
+                       "facts": [REACTIVE_CASE], "superseded": [REACTIVE_CASE], "seconds": STATS, "timeouts": int, "time bar": ("reached", "not reached", UNKNOWN), "recall bars": [BAR]},
           "changed": REPLAY, "built": {"note": (BUILT,), "injected": COUNT, "tokens": STATS, "reasons": {key + "?": int for key in stage0_arms.BLOCK["why"]},
                                       "case reasons": {key + "?": int for key in stage0_arms.BLOCK["why"]}, "case table": CASE_TABLE},
           "reminder": {**REPLAY, "note": (REMINDER,), "patterns?": stage0_arms.PUBLIC["rule_patterns?"],
                        "unavailable call lists": COUNT, "triggers?": {trigger + "?": CASE_COUNTS for trigger in TRIGGERS}},
           "ungrouped": {"note": (UNGROUPED,), **{key: COUNT for key in ("both", "grouped only", "alone only", "neither")}},
-          "voyage?": {"note": (SAME,), "questions": [{"case": int, "target": TARGETS, "local": NULL_NUMBER, "hosted": NULL_NUMBER}]}}
+          "voyage?": {"note": (SAME,), "questions": [{"case": int, "target": TARGETS, "local": null_number, "hosted": null_number}]}}
 
 
 @lru_cache(maxsize=2048)
@@ -82,6 +87,8 @@ def interval(k, n):
 
 def count(states):
     values = Counter(states)
+    if values.keys() - {*STATES, *REASONS}:
+        raise RehearsalError("state unknown")  # it would be in no count
     reasons = {key: values[key] for key in REASONS if values[key]}
     k = values[FOUND]
     n = k + values[MISS] + values[UNKNOWN]
@@ -117,6 +124,11 @@ def reason(*parts):
         if "bounded" in part.get("coverage", {}).values():
             return "bounded"
     return None
+
+
+def timed(part):
+    """Did this search run to its end or to its time limit? A cut search is not measured, but it was slow."""
+    return bool(part) and (part.get("reason") in (None, "scan_cut") or part["timeout"])
 
 
 def state(frame, row, measurement, target=None):
@@ -177,8 +189,9 @@ def reactive(cases):
                 b, s = rank(f, r, arm, target, "summary")
                 entry[arm][target] = dict(result(a if not measured(a) else b if not measured(b) else FOUND if m or s else MISS), message=m, summary=s)
         table["facts" if f["cohort"] == "fact" else "superseded"].append(entry)
-    times = [r["reactive"]["vector"]["seconds"] for f, r in cases
-             if not reason(f, r, r.get("reactive", {}).get("vector")) and not any(r.get("absent", {}).values())]
+    ran = [part for f, r in cases if not reason(f, r, {}) and timed(part := r.get("reactive", {}).get("vector"))]
+    times = [part["seconds"] for part in ran]
+    table["timeouts"] = sum(part["timeout"] for part in ran)
     table["seconds"] = stats(times)
     table["time bar"] = UNKNOWN if len(times) < 5 else "reached" if table["seconds"]["p95"] <= 2 else "not reached"
     table["recall bars"] = [bar(table["vector"]["either"][2]["all"], k, 100) for k in (25, 80)]
@@ -336,7 +349,7 @@ def reading(record, seed, hosted=None):
         table["bar"] = bar(table["silence"], 90, 100, groups=len(ratios))
         table["speaking tokens"] = stats([t for _, _, _, s, _, t in outcomes if s == MISS])
         table["all tokens"] = stats([t for _, _, _, s, _, t in outcomes if measured(s)])
-        table["seconds"] = stats([p["seconds"] for _, _, p, s, _, _ in outcomes if measured(s)])
+        table["seconds"] = stats([p["seconds"] for f, r, p, *_ in outcomes if not reason(f, r, {}) and timed(p)])
         table["replayed tokens"] = {name: sum(t * f["turns_until_compacted"] for f, _, _, s, _, t in outcomes if measured(s) and f["open"] == opened)
                                     for name, opened in (("closed", False), ("open lower bound", True))}
         table["case table"] = case_table(cases, arm, floor)
@@ -386,29 +399,88 @@ def reading(record, seed, hosted=None):
     return out
 
 
-def render(value):
-    if isinstance(value, dict):
-        if "verdict" in value:
-            return f'at least {value["k"]} of {value["n"]}: {value["verdict"]}'
-        if "found" in value and "measured" in value:
-            return f'{value["found"]} of {value["measured"]} ' + render({k: v for k, v in value.items() if k not in ("found", "measured")})
-        return " | ".join(f"{key}: {render(v)}" for key, v in value.items())
-    if isinstance(value, list):
-        return "[" + "; ".join(map(render, value)) + "]"
-    return str(value)
+def shown(tally):
+    """One count as people read it; an interval only where something was measured."""
+    text = f'{tally["found"]} of {tally["measured"]}'
+    if tally["measured"]:
+        text += " (95% interval {:.2f} to {:.2f})".format(*tally["interval"])
+    for key in ("not decided", "in prompt", "not measured"):
+        if tally[key]:
+            text += f"; {key} {tally[key]}"
+    return text + (" (" + ", ".join(f"{k} {n}" for k, n in tally["reasons"].items()) + ")" if tally["reasons"] else "")
 
 
-def lines(section, body):
-    if not isinstance(body, dict):
-        return [f"{section}: {render(body)}"]
-    rows = [section]
-    for key, value in body.items():
-        if section == "reactive" and key in ("text", "vector"):
-            rows.extend(f"{key} {kind} {cutoff}: {render(tally)}" for kind, tallies in value.items()
-                        for cutoff, tally in zip(CUTS, tallies))
-        else:
-            rows.append(f"{key}: {render(value)}")
+def both(pair):
+    return shown(pair["all"]) + ("" if pair["all"] == pair["unflagged"] else f' | without flagged cases: {shown(pair["unflagged"])}')
+
+
+def barred(value):
+    return f'at least {value["k"]} of {value["n"]}: {value["verdict"]}'
+
+
+def spread(value, digits=0):
+    if not value["n"]:
+        return "none measured"
+    return "p50 {:.{d}f}, p95 {:.{d}f} (n {})".format(value["p50"], value["p95"], value["n"], d=digits)
+
+
+def case_lines(table, cases):
+    rows = [f"  {cohort}, {key}: {both(value)}" for cohort, metrics in table["counts"].items() for key, value in metrics.items()]
+    for case in cases:
+        states = [f'{key} {({FOUND: "yes", MISS: "no"} if key in ("silent", "speaks", "injected") else {}).get(v["state"], v["state"])}'
+                  + (f' ({v["reason"]})' if "reason" in v else "") for key, v in case.items() if isinstance(v, dict)]
+        rows.append(f'  case {case["case"]} {case["cohort"]}{" " + case["trigger"] if "trigger" in case else ""}'
+                    f'{" [flagged]" if case["flagged"] else ""}: {", ".join(states)}' + (f', {case["tokens"]} tokens' if case.get("tokens") else ""))
     return rows
+
+
+def replay_lines(table):
+    if table["floor"] is None:
+        return [f'No floor from 0.00 to 1.00 is silent on 95% of HALF A: {shown(table["choice"])}. Nothing is read.']
+    rows = [f'Floor {table["floor"]:.2f}, chosen on HALF A: silent {shown(table["choice"])}',
+            f'HALF B silent: {barred(table["bar"])}. {shown(table["silence"])}, {GROUPS}',
+            f'HALF B groups that are silent on at least 90%: {shown(table["group interval"])}',
+            "HALF B by group (silent/measured): " + ", ".join(f'{g["group"]}: {g["silence"]["found"]}/{g["silence"]["measured"]}' for g in table["groups"]),
+            f'Lowest, middle, highest group: {table["lowest middle highest"]}',
+            f'Tokens when it speaks: {spread(table["speaking tokens"])}; over all: {spread(table["all tokens"])}; seconds: {spread(table["seconds"], 2)}',
+            "Tokens times turns until compacted: {}; turns still open, a lower bound: {}".format(*table["replayed tokens"].values())]
+    if "recall bars" in table:
+        rows += [f'Bar, fact cases: {barred(b)}' for b in table["recall bars"]] + [f'Bar, silent on no_answer cases: {barred(table["no answer bar"])}']
+        rows += [f'If the floor were {s["floor"]:.2f}: HALF B silent {shown(s["silence"])}; fact {shown(s["fact"]["all"])}' for s in table["sensitivity"]]
+    return rows + case_lines(table["case table"], table["case table"]["cases"])
+
+
+def text(data):
+    rows = [f'Vectors: {data["source"]}', *([data["meaning"]] if "meaning" in data else []), "", "RULES, FIXED BEFORE ANY DATA", *data["rules"],
+            f'Split seed {data["split"]["seed"]}. HALF A groups {data["split"]["A"]}. HALF B groups {data["split"]["B"]}']
+    part = data["reactive"]
+    rows += ["", "THE PRODUCT'S RECALL, fact cases, found within the first 1 | 3 | 8 | 20 hits"]
+    for arm, name in (("text", "text only"), ("vector", "with vectors")):
+        rows += [f"{name}, {kind}: " + " | ".join(f'{p["all"]["found"]} of {p["all"]["measured"]}' for p in part[arm][kind]) for kind in ("message", "summary", "either")]
+        rows.append(f'{name}, either, first 8: {both(part[arm]["either"][2])}')
+    rows += [f"Within {cut}: " + ", ".join(f'{key} {p["all"]["found"]}' for key, p in pairs.items()) for cut, pairs in zip(CUTS, part["paired"])]
+    rows += [f"Bar, with vectors, first 8: {barred(b)}" for b in part["recall bars"]]
+    rows.append(f'Bar, seconds at most 2.0 at p95: {part["time bar"]}. {spread(part["seconds"], 2)}; {part["timeouts"]} timed out')
+    for case in part["facts"] + part["superseded"]:
+        rows.append(f'  case {case["case"]}{" [flagged]" if case["flagged"] else ""}: ' + "; ".join(
+            f'{arm} {target} ' + (f'message {v["message"]}, summary {v["summary"]}' if measured(v["state"]) else v.get("reason", v["state"]))
+            for arm in ("text", "vector") for target, v in case[arm].items()))
+    rows += ["", "THE PROPOSED BLOCK", *replay_lines(data["changed"])]
+    part = data["built"]
+    table = part["case table"]
+    rows += ["", "THE BLOCK AS BUILT", part["note"], f'Ordinary turns, injected: {shown(part["injected"])}; tokens: {spread(part["tokens"])}',
+             f'Why silent, ordinary turns: {part["reasons"]}; cases: {part["case reasons"]}. Below, only cases where it spoke.',
+             *case_lines(table, [c for c in table["cases"] if c["injected"]["state"] == FOUND])]
+    part = data["reminder"]
+    rows += ["", "THE REMINDER AT AN ACTION", part["note"], f'Ordinary turns whose calls could not be listed: {shown(part["unavailable call lists"])}',
+             *([f'Rows that match a rule pattern: {part["patterns"]}'] if "patterns" in part else []), *replay_lines(part)]
+    rows += [f"  {trigger}, {cohort}, {key}: {both(value)}" for trigger, cohorts in part.get("triggers", {}).items()
+             for cohort, metrics in cohorts.items() for key, value in metrics.items()]
+    rows += ["", "THE SAME TURNS, GROUPED AND ALONE: is the proposed block silent?", UNGROUPED,
+             *(f"{key}: {shown(value)}" for key, value in data["ungrouped"].items() if key != "note")]
+    if "voyage" in data:
+        rows += ["", SAME, *(f'  case {q["case"]} {q["target"]}: local {q["local"]}, hosted {q["hosted"]}' for q in data["voyage"]["questions"])]
+    return "\n".join(rows) + "\n"
 
 
 def run(args):
@@ -418,7 +490,7 @@ def run(args):
         raise RehearsalError("expected local and voyage records")
     data = reading(record, args.split_seed, hosted)
     read.validate(data, PUBLIC, "stage0-reading.json")
-    report = "\n".join(line for section, body in data.items() for line in lines(section, body)) + "\n"
+    report = text(data)
     args.out.mkdir(mode=0o700)
     (args.out / "stage0-reading.json").write_text(json.dumps(data, indent=1) + "\n")
     (args.out / "stage0-reading.txt").write_text(report)

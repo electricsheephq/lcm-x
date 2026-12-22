@@ -240,6 +240,39 @@ def test_refusals_superseded_no_answer_and_time():
     assert built["tokens"]["n"] == 4
 
 
+def test_a_search_cut_by_time_is_slow_not_absent():
+    parts = [recall(1) for _ in range(6)]
+    parts[4].update(seconds=8.0, timeout=True)
+    parts[5].update(seconds=7.0, reason="cache_miss")  # no search ran
+    cases = [(f := case(i), case_arm(f, recall(1), part)) for i, part in enumerate(parts)]
+    cases[0][1]["absent"] = {"sources": 1}  # nothing to find, but the time counts
+    part = reading.reading(record(cases=cases), 0)["reactive"]
+    assert part["seconds"] == {"n": 5, "p50": 0.1, "p95": 8.0} and part["timeouts"] == 1
+    assert part["time bar"] == "not reached"
+    counts(part["vector"]["either"][2]["all"], 3, 3, 3)
+
+
+def test_no_state_leaves_the_counts():
+    with pytest.raises(reading.RehearsalError):
+        reading.count([F, "a new reason"])
+
+
+def test_the_report_is_short_and_plain():
+    cases = [(f := case(i, touches_case=i == 1), case_arm(f, recall(), recall(2), changed=changed(candidate(1, .9, targets=["sources"])),
+                                                       block=builtin(i == 0, 1 if i == 0 else None))) for i in range(12)]
+    cases += [(f := case(i, "action"), case_arm(f, trigger="tool_call", block=builtin(), reminders=[dict(row=1, position=[0], result=changed(
+        candidate(1, .9, targets=["rule"], rule_like=True)))])) for i in range(12, 35)]
+    data = record([ordinary(i, i, changed(), changed()) for i in range(54)], cases)
+    report = reading.text(reading.reading(data, 0))
+    lines = report.splitlines()
+    assert len(lines) <= 150 and max(map(len, lines)) <= 420
+    assert "Bar, fact cases: at least 3 of 12: reached" in lines
+    assert "  fact, sources: 12 of 12 (95% interval 0.74 to 1.00) | without flagged cases: 11 of 11 (95% interval 0.72 to 1.00)" in lines
+    assert "  case 1 fact [flagged]: silent no, sources found, 50 tokens" in lines
+    assert "  case 0 fact: injected yes, sources found, 40 tokens" in lines
+    assert "None" not in report.replace("summary None", "").replace("message None", "")
+
+
 def test_reminder_own_floor_rules_and_triggers():
     pairs = [ordinary(i, i, changed(), changed(candidate(1, .99), candidate(11, .6, rule_like=True)))
              for i in range(10)]
