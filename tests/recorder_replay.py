@@ -317,6 +317,10 @@ class Replayer:
         attempt_module = importlib.import_module(self.module.__name__ + ".summary_attempt")
         key = (hashlib.sha256(str(prompt).encode()).hexdigest(), model, max_tokens)
         event = self.pool[key].popleft() if self.pool[key] else None
+        if event is None and self.root_attempts and self._key(self.root_attempts[0]["args"])[:2] == key[:2]:
+            # #3752: after a cut reply the limit follows the time left, which a replay does not repeat.
+            event = self.root_attempts[0]
+            self.pool[self._key(event["args"])].remove(event)
         if event is not None and event in self.root_attempts:
             self.root_attempts.remove(event)
         elif event is None and self.root_attempts:
@@ -336,7 +340,8 @@ class Replayer:
         ended = None if end is None else started + end - (_start or 0)
         return attempt_module.SummaryAttempt(
             text=result["text"], error=stand_in_error(result["error"]), route=dict(result["route"] or {}),
-            contract=result["contract"] or "", timing=attempt_module.SummaryTiming(started, ended, installed))
+            contract=result["contract"] or "", fault=result.get("fault") or "",
+            timing=attempt_module.SummaryTiming(started, ended, installed))
 
     def persisted_output(self, text, *, hermes_home=None):
         persisted = importlib.import_module(self.module.__name__ + ".ingest_persisted")

@@ -800,9 +800,9 @@ untrusted topical data into the trusted policy (only the topic label stays in th
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
 host forwards `max_tokens`.
 
-If a level 1 reply is cut off at the length limit and no route gives a usable summary, LCM-X asks the first route that was
-cut once more, for half the target with the same output ceiling, before it moves to level 2. The log then shows
-`fault=cut_at_limit`.
+If a level 1 reply is cut off at the length limit and rejected (`fault=cut_at_limit` in the log, with the parser's own reason
+as `parser=<code>`), the same model may write more than usual at level 2: up to level 1's ceiling, as far as the time left
+allows. The target stays half of level 1's. The log then shows `output limit raised after a cut reply`.
 
 Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a
 condensed node (depth 1 and deeper), and on the tighter retry of such a merge, it adds three rules: keep each name
@@ -932,6 +932,7 @@ The hint becomes the last line of the summary body. If the body already ends wit
 
 | Fault | Meaning |
 |---|---|
+| `cut_at_limit` | The reply was cut off at the length limit and rejected. `parser=<code>` beside it gives the fault from this table that the cut text showed. |
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
 | `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |

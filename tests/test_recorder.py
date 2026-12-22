@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from tests import recorder_replay as replay_module
-from tests.recorder_replay import FakeCtx, HostModules, compare_stores, load_plugin, replay, scrub, store_rows, \
+from tests.recorder_replay import FakeCtx, HostModules, Replayer, compare_stores, load_plugin, replay, scrub, store_rows, \
     stand_in_error, unload_plugin, write_state_db
 from tests.timing_helpers import earlier_heap_frozen
 
@@ -2563,6 +2563,32 @@ def test_2263_09_summary_key_miss_is_difference(recorded, lab):
     rep = replay(recorded["proc"], plugin_root=REPO, workdir=lab.tmp / "key-miss", prepare=prepare, mutate=mutate)
     assert rep.key_misses == 1
     assert any(d[0] == "summary_key_miss" for d in rep.diffs)
+
+
+@needs312
+def test_3752_replay_takes_a_reply_with_another_output_limit(recorded, lab):
+    """After a cut reply the limit of level 2 follows the time left, which a replay does not repeat."""
+    def mutate(recording, reader):
+        next(e for e in recording["events"] if e["kind"] == "summary")["args"]["max_tokens"] += 1
+    rep = replay(recorded["proc"], plugin_root=REPO, workdir=lab.tmp / "limit", prepare=prepare, mutate=mutate)
+    assert rep.key_misses == 0 and rep.misses == 0 and rep.served > 0
+    assert not any(d[0] == "summary_key_miss" for d in rep.diffs)
+
+
+@needs312
+def test_3752_the_fault_of_a_cut_reply_is_recorded_and_replayed(lab):
+    def summary(prompt, max_tokens, **kw):
+        escalation._summary_call.contract, escalation._summary_call.fault = "envelope", "cut_at_limit"
+    module, ctx = lab.load(lab.home(), summary=summary)
+    escalation = importlib.import_module(module.__name__ + ".escalation")
+    assert escalation._invoke_summary_attempt("prompt text", 77, model="m").fault == "cut_at_limit"
+    rec = _recorder()
+    rec.writer.drain(5)
+    reader = importlib.import_module(module.__name__ + ".recorder_read")
+    event = next(e for e in reader.read(rec.proc)["roots"] if e["kind"] == "bg")
+    assert event["result"]["fault"] == "cut_at_limit"
+    replayer = Replayer({"events": [dict(event, kind="summary")]}, module, ctx, reader, None)
+    assert replayer.summary("prompt text", 77, model="m").fault == "cut_at_limit"
 
 
 @needs312

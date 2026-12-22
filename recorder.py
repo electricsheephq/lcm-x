@@ -1424,7 +1424,8 @@ class Recorder:
         ended = getattr(timing, "ended", None)
         text = getattr(attempt, "text", None)
         return {"text": Blob(text) if text is not None else None, "route": self._copy(getattr(attempt, "route", {}), []),
-                "contract": getattr(attempt, "contract", ""), "error": _stand_in(getattr(attempt, "error", None)),
+                "contract": getattr(attempt, "contract", ""), "fault": getattr(attempt, "fault", ""),
+                "error": _stand_in(getattr(attempt, "error", None)),
                 "timing": [None if started is None else started - t0, None if ended is None else ended - t0,
                            bool(getattr(timing, "deadline_installed", False))]}
 
