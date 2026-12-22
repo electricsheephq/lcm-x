@@ -112,7 +112,8 @@ def wire(monkeypatch):
     monkeypatch.setattr(SocketGuard, "install", lambda self: self)
     monkeypatch.setattr(emb.time, "sleep", lambda _: None)
     requests = []
-    settings = SimpleNamespace(status=200, dimension=2, choose=None, vector=None, requests=requests)
+    settings = SimpleNamespace(status=200, dimension=2, choose=None, vector=None, requests=requests,
+                               extra=lambda body: {"model": body["model"]})
 
     def open_request(request, *, timeout):
         body = json.loads(request.data)
@@ -128,7 +129,7 @@ def wire(monkeypatch):
         vector = dict(index=0, embedding=values)
         if "inputs" in body:
             vector = dict(index=0, data=[vector])
-        response = io.BytesIO(json.dumps(dict(data=[vector], usage=dict(total_tokens=5))).encode())
+        response = io.BytesIO(json.dumps(dict(data=[vector], usage=dict(total_tokens=5), **settings.extra(body))).encode())
         response.status, response.headers = 200, {}
         return response
 
@@ -545,12 +546,12 @@ def test_selection_list(story, tmp_path, wire, monkeypatch, capsys):
     assert len(blocking_guards) == 1
     record = public(tmp_path, "list")
     read.validate(record, emb.LIST_PUBLIC, "stage0-embed.json")
-    rows = [(i["kind"], i["public_id"], i["row_id"], i["decision"]) for i in record["items"]]
+    rows = [(i["kind"], i["public_id"], i["decision"]) for i in record["items"]]
     texts = dict(emb.selection(story.cases, stage0.ranges(story.keep)))
-    bound = [(*r, emb.digest(texts[r[1]]) if r[3] == "send" else None) for r in rows]
+    bound = [(*r, emb.digest(texts[r[1]]) if r[2] == "send" else None) for r in rows]
     assert record["selection_sha256"] == sha256(json.dumps(bound, separators=(",", ":")).encode()).hexdigest()
-    assert ("case_query", "0", None, "send") in rows
-    assert ("case_query", "1", None, "send") in rows
+    assert ("case_query", "0", "send") in rows
+    assert ("case_query", "1", "send") in rows
     assert record["scored_cases"] == 9
     assert set(record["cases_without_query"]) == {3, 6, 7, 8, 10}
     assert record["cases_without_query_count"] == 5
@@ -592,6 +593,39 @@ def test_cached_queries_metadata_and_checks(story, tmp_path):
         reader.check()
     reader.embed_query_interactive(QUERY, timeout=1)
     reader.check()
+
+
+def test_a_replaced_cache_is_a_miss(story, tmp_path, wire):
+    assert run.main(argv(story, tmp_path)) == 0
+    assert run.main(argv(story, tmp_path, provider="stub", out="other", cache="stub")) == 0
+    reader = emb.CachedQueries(tmp_path / "cache", "voyage-4-lite", 2, "voyage")
+    reader.embed_query_interactive(QUERY, timeout=1)
+    reader.check()
+    (tmp_path / "cache").rename(tmp_path / "first")
+    (tmp_path / "stub").rename(tmp_path / "cache")
+    with pytest.raises(RehearsalError, match="query not in the cache"):
+        reader.embed_query_interactive(QUERY, timeout=1)
+    with pytest.raises(RehearsalError, match="query not in the cache"):
+        reader.check()
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_another_model_in_the_response(story, tmp_path, wire, monkeypatch, capsys, probe):
+    wire.extra = lambda body: {"model": "voyage-3-lite"}
+    assert run.main(argv(story, tmp_path, *(["--probe"] if probe else []))) == 1
+    assert len(wire.requests) == 1
+    if probe:
+        assert public(tmp_path)["models"][0]["reason"] == "wrong_model"
+        return
+    assert public(tmp_path)["kinds"]["case_query"]["failed"] == [dict(status=200, reason="wrong_model", count=2)]  # one text, two cases
+    with closing(sqlite3.connect(tmp_path / "cache" / "queries.sqlite3")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM vectors").fetchone() == (0,)
+    # A response that names no model is accepted, as the product accepts it; a full rerun says what it did.
+    wire.extra = lambda body: {}
+    for out in ("second", "third"):
+        monkeypatch.setenv(emb.KEY, KEY)
+        assert run.main(argv(story, tmp_path, out=out)) == 0
+    assert "0 sent, 8 already cached, " in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("bad,dimension", [(struct.pack("<2f", float("nan"), 1), 2),

@@ -502,8 +502,8 @@ def _run(args):
                 from . import stage0_embed
 
                 record = stage0_embed.run(args, guard)
-                sent, aside, failures = stage0_embed.totals(record)
-                report, failed = f"{sent} sent, {aside} set aside, {failures} failed\n", failures > 0
+                sent, cached, aside, failures = stage0_embed.totals(record)
+                report, failed = f"{sent} sent, {cached} already cached, {aside} set aside, {failures} failed\n", failures > 0
             elif args.command in ("stage0", "stage0-sample"):
                 from . import stage0
 

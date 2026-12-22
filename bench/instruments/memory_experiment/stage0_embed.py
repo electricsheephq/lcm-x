@@ -183,6 +183,7 @@ def cache_file(path, provider, dimensions):
             conn.executescript("""
                 CREATE TABLE metadata (id INTEGER PRIMARY KEY, config TEXT NOT NULL);
                 CREATE TABLE vectors (model TEXT, hash TEXT, vector BLOB NOT NULL, PRIMARY KEY(model, hash));
+                CREATE TABLE response_dimensions (model TEXT PRIMARY KEY, dimension INTEGER NOT NULL);
                 CREATE TABLE queries (kind TEXT, public_id TEXT, hash TEXT, reason TEXT, PRIMARY KEY(kind, public_id));
             """)
             with conn:
@@ -190,18 +191,10 @@ def cache_file(path, provider, dimensions):
         else:
             if conn.execute("SELECT config FROM metadata WHERE id=1").fetchone() != (config,):
                 raise RehearsalError("cache configuration mismatch")
-        with conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS response_dimensions (model TEXT PRIMARY KEY, dimension INTEGER NOT NULL)")
-            # Caches written before reduced dimensions were supported contain profile-sized vectors.
-            for model, dim in dimensions.items():
-                if conn.execute("SELECT 1 FROM vectors WHERE model=? LIMIT 1", (model,)).fetchone():
-                    conn.execute("INSERT OR IGNORE INTO response_dimensions VALUES (?, ?)", (model, dim))
         yield conn
 
 
 def response_dimension(conn, model, minimum):
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='response_dimensions'").fetchone():
-        return minimum
     row = conn.execute("SELECT dimension FROM response_dimensions WHERE model=?", (model,)).fetchone()
     if row is None:
         return 0
@@ -221,8 +214,8 @@ class CachedQueries:
         self.path, self.model_id, self.dim = Path(path), model, dim
         try:
             with closing(self.connect()) as conn:
-                row = conn.execute("SELECT config FROM metadata WHERE id=1").fetchone()
-                saved_provider, dimensions = json.loads(row[0])
+                self.config, = conn.execute("SELECT config FROM metadata WHERE id=1").fetchone()
+                saved_provider, dimensions = json.loads(self.config)
                 if provider not in ("voyage", "stub") or provider != saved_provider or dimensions[model] != dim:
                     raise ValueError("configuration mismatch")
                 self.response_dim = response_dimension(conn, model, dim)
@@ -236,8 +229,9 @@ class CachedQueries:
     def embed_query_interactive(self, text, *, timeout):
         try:
             with closing(self.connect()) as conn:
-                row = conn.execute("SELECT vector FROM vectors WHERE model=? AND hash=?",
-                                   (self.model_id, digest(text))).fetchone()
+                # The cache is opened anew for each query: it must still be the one checked at the start.
+                row = conn.execute("SELECT vector FROM vectors, metadata WHERE id=1 AND config=? AND model=? AND hash=?",
+                                   (self.config, self.model_id, digest(text))).fetchone()
             if row is not None and self.response_dim:
                 vector = vector_from(row[0], self.response_dim, self.dim)
                 self.hits += 1
@@ -256,7 +250,9 @@ class CachedQueries:
             raise RehearsalError("query cache was not used")
 
 
-FAILURES = ("auth", "rate_limit", "bad_request", "server_error", "network", "timeout", "provider_error", "invalid_vector")
+FAILURES = ("auth", "rate_limit", "bad_request", "server_error", "network", "timeout", "provider_error", "invalid_vector",
+            "wrong_model")
+STOP = ("auth", "invalid_vector", "wrong_model")  # the next request would fail the same way
 
 
 def STATUS(value):
@@ -274,8 +270,7 @@ PUBLIC = {"provider": ("voyage", "stub"), "summary_profile": bool, "models": [MO
 LIST_PUBLIC = {"selection_sha256": read.keyed_hash, "scored_cases": int,
                "cases_without_query": [int], "cases_without_query_count": int,
                "items": [{"kind": (KIND,), "public_id": lambda v: isinstance(v, str) and
-                          re.fullmatch(r"[0-9]+", v) is not None,
-                          "row_id": lambda v: v is None, "decision": DECISIONS}],
+                          re.fullmatch(r"[0-9]+", v) is not None, "decision": DECISIONS}],
                "kinds": {KIND: dict.fromkeys(DECISIONS, int)}}
 PROBE_PUBLIC = {"models": [{"name": MODELS, "status": STATUS, "length": int, "seconds": read.number,
                             "requests_sent": int, "dimension": int, "privacy": ("match", "mismatch"),
@@ -291,14 +286,18 @@ def request(model, dim, text, provider, stats, guard, *, retries=3):
         stats["requests_sent"] += 1
         stats["times"].append(0.0)
         return [rng.uniform(-1, 1) for _ in range(dim)], 200, None, 0.0
-    status = 0
+    status, served = 0, None
 
     def transport(**kwargs):
-        nonlocal status
-        status = 0
+        nonlocal status, served
+        status, served = 0, None
         stats["requests_sent"] += 1
         response = ep._default_http_transport(**kwargs)
         status = response.status if STATUS(response.status) else 0
+        try:
+            served = json.loads(response.body).get("model")
+        except (ValueError, AttributeError):
+            pass  # the product judges the body itself
         return response
 
     for attempt in range(retries + 1):
@@ -317,6 +316,8 @@ def request(model, dim, text, provider, stats, guard, *, retries=3):
             guard.check()
             stats["times"].append(seconds)
             stats["tokens"] += max(0, client.last_usage_tokens)
+            if served not in (None, model):
+                return None, status, "wrong_model", seconds
             return vector, status, None, seconds
         guard.check()
         seconds = time.monotonic() - started
@@ -341,15 +342,15 @@ def inputs(args):
 
 
 def selection_record(items):
-    rows = [(KIND, i, None, v.value if isinstance(v, Aside) else "send") for i, v in items]
-    bound = [(*row, digest(value) if row[3] == "send" else None)
+    rows = [(KIND, i, v.value if isinstance(v, Aside) else "send") for i, v in items]
+    bound = [(*row, digest(value) if row[2] == "send" else None)
              for row, (_, value) in zip(rows, items, strict=True)]
     counts = dict.fromkeys(DECISIONS, 0)
-    for _, _, _, decision in rows:
+    for _, _, decision in rows:
         counts[decision] += 1
-    lost = [int(i) for _, i, _, decision in rows if decision != "send"]
+    lost = [int(i) for _, i, decision in rows if decision != "send"]
     return dict(selection_sha256=sha256(json.dumps(bound, separators=(",", ":")).encode()).hexdigest(),
-                items=[dict(kind=k, public_id=i, row_id=r, decision=d) for k, i, r, d in rows],
+                items=[dict(kind=k, public_id=i, decision=d) for k, i, d in rows],
                 kinds={KIND: counts}, scored_cases=len(items), cases_without_query=lost, cases_without_query_count=len(lost))
 
 
@@ -400,7 +401,7 @@ def measure(conn, items, dimensions, provider, stats, guard):
                     failures.append(dict(status=status, reason=reason, count=occurrences))
                 else:
                     entry["count"] += occurrences
-            if reason in ("auth", "invalid_vector"):
+            if reason in STOP:
                 return {KIND: count}
     return {KIND: count}
 
@@ -416,11 +417,11 @@ def model_stats(model, dim, stats):
 
 def totals(record):
     if "items" in record:
-        return 0, sum(item["decision"] != "send" for item in record["items"]), 0
+        return 0, 0, sum(item["decision"] != "send" for item in record["items"]), 0
     if "kinds" not in record:
-        return sum("reason" not in model for model in record["models"]), 0, sum("reason" in model for model in record["models"])
+        return sum("reason" not in model for model in record["models"]), 0, 0, sum("reason" in model for model in record["models"])
     kinds = record["kinds"].values()
-    return (sum(k["sent"] for k in kinds), sum(sum(k["set_aside"].values()) for k in kinds),
+    return (sum(k["sent"] for k in kinds), sum(k["cached_already"] for k in kinds), sum(sum(k["set_aside"].values()) for k in kinds),
             sum(f["count"] for k in kinds for f in k["failed"]))
 
 
@@ -461,7 +462,7 @@ def run(args, guard):
                         models.append(dict(name=model, status=status, length=len(vector or []), dimension=dim, seconds=seconds,
                                            requests_sent=stats[model]["requests_sent"],
                                            privacy=privacy[model], **({"reason": reason} if reason else {})))
-                        if reason in ("auth", "invalid_vector"):
+                        if reason in STOP:
                             break
                     record, schema = {"models": models}, PROBE_PUBLIC
                 else:

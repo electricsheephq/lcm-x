@@ -749,7 +749,7 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 ```
 
 For Voyage, supply `VOYAGE_API_KEY` in the process environment through the operator's secret wrapper and
-select `--provider voyage`. This is the only stage that can send a query off-machine. Its socket audit
+select `--provider voyage`. This is the only stage-0 command that can send anything off-machine. Its socket audit
 guard allows DNS resolution for `api.voyageai.com:443` and TCP connections to addresses returned by that
 resolution on port 443. The product builds the HTTPS request with its usual certificate verification.
 The key is removed before the record is written and on exit. Routed profile environments are refused.
@@ -775,7 +775,8 @@ returned length and recall cuts it. The retained prefix must contain a nonzero v
 The public `stage0-embed.json` contains counts, model names, fixed
 status/reason words and the selection hash. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
 outcomes, while per-model requests count actual transport attempts, including retries. The stub uses
-deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix.
+deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix, and a
+response that names another model than the one asked for stops the run.
 
 To check a wrapped key, use `stage0-embed --store S --out O --provider voyage --probe` with a fresh
 output folder. The probe embeds one fixed fictional sentence per distinct model and writes only the
