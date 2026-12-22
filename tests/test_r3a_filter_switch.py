@@ -232,7 +232,7 @@ def test_summary_publication_keeps_event_span_with_date_switch_off(tmp_path, mon
 
 def test_filter_helper_calls_are_explicit():
     expected = {
-        "dag.py": 3, "recall_session.py": 1, "retrieval_core.py": 1,
+        "dag.py": 3, "recall_session.py": 1, "recent.py": 1, "retrieval_core.py": 1,
         "store.py": 6, "tools.py": 2, "vector_store.py": 2,
     }
     calls = {}
