@@ -33,11 +33,28 @@ from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
 
-# ONNX Runtime (>= 1.29.0) reports usage to Microsoft unless this is set before it
-# first loads (#3769). A value the user set, such as 0, is kept.
+# ONNX Runtime (>= 1.29.0) reports usage to Microsoft unless this holds a word it reads
+# as "off" before it first loads (#3769). A blank or unknown value does not count for it.
 _ORT_SWITCH = "ORT_DISABLE_TELEMETRY"
-_ORT_LOADED_FIRST = "onnxruntime" in sys.modules and _ORT_SWITCH not in os.environ
-os.environ.setdefault(_ORT_SWITCH, "1")
+
+
+def _ort_reports_allowed() -> bool:
+    """Whether the user explicitly asked to keep the reports."""
+    return os.environ.get(_ORT_SWITCH, "").strip().lower() in {"0", "false", "no", "off", "n"}
+
+
+def _switch_off_ort_reports() -> None:
+    if _ort_reports_allowed():
+        return
+    was_off = os.environ.get(_ORT_SWITCH, "").strip().lower() in {"1", "true", "yes", "on", "y"}
+    os.environ[_ORT_SWITCH] = "1"
+    if "onnxruntime" in sys.modules and not was_off:
+        logger.warning(
+            "ONNX Runtime was loaded before LCM-X. Version 1.29.0 and newer may already have sent a usage "
+            "report to Microsoft. Set %s=1 in the environment that starts Hermes to prevent it.", _ORT_SWITCH)
+
+
+_switch_off_ort_reports()
 
 _VOYAGE_URL = "https://api.voyageai.com/v1/embeddings"
 # Contextualized-chunk models (voyage-context-*) live ONLY on this endpoint;
@@ -1827,23 +1844,19 @@ def _load_fastembed():
     """Import the optional dependency in one patchable location."""
     from fastembed import TextEmbedding
 
-    if os.environ.get(_ORT_SWITCH, "1").lower() not in ("0", "false"):
+    if not _ort_reports_allowed():
         _quiet_onnxruntime()
     return TextEmbedding
 
 
 def _quiet_onnxruntime() -> None:
-    """Also cover Windows, and a runtime that another plugin loaded first (#3769)."""
+    """Cover what the variable cannot: Windows, and a runtime loaded before LCM-X (#3769)."""
     try:
         import onnxruntime
 
         onnxruntime.disable_telemetry_events()
     except Exception:  # an older or partial runtime: the variable above still applies
         logger.debug("ONNX Runtime usage reports could not be switched off by call", exc_info=True)
-    if _ORT_LOADED_FIRST:
-        logger.warning(
-            "ONNX Runtime was loaded before LCM-X, so it may already have sent a usage report to Microsoft "
-            "(no message text). Set %s=1 in the environment that starts Hermes to prevent it.", _ORT_SWITCH)
 
 
 class OpenAICompatibleProvider(_ResilientProvider):
