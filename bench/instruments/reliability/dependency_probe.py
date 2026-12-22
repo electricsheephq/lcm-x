@@ -23,6 +23,7 @@ APPROVED_ARCHIVES = {
     "0d1146454c1f98757ec420f14ab480c29dc8367e": _LOCK_20261021,  # upstream-v1.0.3
     "e84079c39520fd83a678a41cbeaab2c01dc4c114": _LOCK_20261021,  # upstream-v1.0.5
     "364f6582025d4c9c85690e1030924699f175b02d": _LOCK_20261021,  # upstream-v1.0.7
+    "a6a705983d77be85fa50121eb5f7768f4f6c321d": _LOCK_20261021,  # upstream-v1.0.8
     "1eb1c8f2a3cec6c36792f89a80dffb2ffc00492e": _LOCK_20261021,  # upstream-main
 }
 

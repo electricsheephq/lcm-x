@@ -29,7 +29,7 @@ COMPANION = "hermes-lcm-x-local-embeddings"
 SOURCE = "electricsheephq/lcm-x/companions/" + COMPANION
 GIB = 1024**3
 # The pinned CI hosts (hosts.ci.json). All install plugin dependencies through the package manager (PM).
-HOSTS = ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-main")
+HOSTS = ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "upstream-main")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
