@@ -277,21 +277,32 @@ regex per nonblank line). The ordinary tool calls are sampled by the sample seed
 Arguments are limited to scalars or scalar lists, 200 characters each and 800 characters for the query. Wrapper
 positions, malformed entries, nested wrappers and turns without calls are counted. The queries remain in memory.
 
-The `arms` record has one row per case or ordinary turn. Reactive recall records separate message and covering
-summary ranks, text and vector coverage, arms run, timeouts, seconds and truncated query counts. The actual proactive
-block uses the product's builder, wrapping its recall and render calls to retain only the delivered hit counts and
-target ranks. The proposed block and action reminder use raw chunk hydration (before RRF) and the raw FTS arm;
-the list is up to ten distinct eligible raw rows from the product's recall candidate pool, ordered by best returned
-chunk cosine, with FTS membership, rendered-item token counts and rule matches for reminders. Rows still in the
-fitted tail are excluded. FTS-only rows without a returned cosine do not enter the similarity-ranked list.
-`pool` says how many chunks the
-product returned, of how many it would return at most, and how many of their rows are eligible: rows still in the
-prompt take places too. A scan that the time limit cut short is `scan_cut`, never a list.
-Eligible rows with and without a usable vector are counted separately. No floor or token/item cap is applied to
-these lists. Groups retain their zero-based group numbers; `--ungrouped N` adds separate moments for the first N
-selected groups. `--boundary UTC` labels each built moment before/after (equality is after) and refuses scored cases
-at or after that time. The kept summary provenance models are counted, using `unrecorded` for absent model names
-and `other` for non-model-id strings. The closed record contains no queries, arguments, patterns, snippets or paths.
+The `arms` record has one row per case and per ordinary turn. A measurement that carries a `reason` was not made:
+a missing rank there is not a miss.
+
+- **Reactive recall** (`fact`, `superseded`, `no_answer`): the product's recall, text only and with vectors. The rank of
+  the first message hit that is a target row, or a stored copy of one, and apart from it the rank of the first summary
+  that covers one; the arms that ran, coverage, timeouts, seconds, queries the model cut. A text search that did not
+  run is `text_not_run`.
+- **`block`**: the block that the product builds today, as delivered: injected or why not, items, tokens, target ranks.
+  The product leaves out hits from the current conversation. A `reason` beside it says that its vectors were incomplete.
+- **`changed`**: a proposed block. Raw message rows only, each once, ordered by the cosine of the row's best chunk; the
+  first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`).
+  A message stored more than once is one item (`copies`). `ranks` covers the whole pool. `text_arm` says whether the text
+  search returned the row too, and is absent when that search did not run. No floor and no cap is applied here.
+- **`pool`**: how many chunks the product returned, of how many at most, how many of their rows are eligible, and the
+  lowest similarity. Rows still in the prompt take places too, so a full pool says nothing about rows below `lowest`.
+  A vector scan that the time limit cut short is `scan_cut`.
+- **`reminders`**: the same list for the query of an action (a tool call, an outgoing message, the turn's message for an
+  omission), with `rule_like` for rows that match a pattern. The first ten rows are listed, and also the first ten that
+  match, wherever they stand.
+- **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
+  nor eligible. Eligible rows are counted with and without a usable vector.
+
+Groups keep their zero-based numbers. `--ungrouped N` builds the first N groups' turns again, each alone, and marks those
+moments. `--boundary UTC` labels each moment before or after (equal is after) and refuses scored cases at or after it.
+Summaries are counted by the model that wrote them: a known maker's model id, `unrecorded`, or `other`. The record holds
+no query, argument, pattern, snippet or path.
 Without `--arms`, the count-only record keeps its existing format.
 
 ## Disk and time

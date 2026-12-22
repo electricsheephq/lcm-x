@@ -38,10 +38,10 @@ DIAGNOSTICS = {"seconds": read.number, "timeout": bool, "arms_run": [("fts", "su
 RECALL = {**DIAGNOSTICS, "hits?": int, "message_ranks?": RANKS, "summary_ranks?": RANKS}
 BLOCK = {**DIAGNOSTICS, "injected": bool, "why": ("injected", "skipped", "timeout", "privacy", "ineligible", "vector_failed"),
          "items": int, "tokens": int, "hit_ranks": RANKS}
-CANDIDATE = {"row": int, "role": ("user", "assistant", "tool", "system", "other"), "similarity": read.number,
+CANDIDATE = {"row": int, "rank": int, "copies?": int, "role": ("user", "assistant", "tool", "system", "other"), "similarity": read.number,
              "tokens": int, "text_arm?": bool, "rule_like?": bool}
 # The product returns its nearest chunks up to a limit; rows still in the prompt take places among them.
-POOL = {**dict.fromkeys(("limit", "chunks", "rows", "eligible_rows"), int), "lowest?": read.number}
+POOL = {**dict.fromkeys(("limit", "chunks", "rows", "eligible_rows", "copies_in_prompt"), int), "lowest?": read.number}
 CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "pool?": POOL, "eligible_with_vector": int,
            "eligible_without_vector": int}
 CALLS = {"calls_seen": int, "calls_malformed": int, "calls_nested": int, "turns_without_calls": int,
@@ -447,7 +447,7 @@ class Arms:
         eligible = {row for row, session in away.items() if session not in chain or (end is not None and row <= end)}
         return eligible, len(away) - len(eligible)
 
-    def changed(self, moment, query, eligible, covered, targets, *, reminder=False):
+    def changed(self, moment, query, eligible, covered, targets, shown, *, reminder=False):
         from hermes_lcm import tools
         from hermes_lcm.retrieval_core import _lcm_recall_excerpt_expand_hint
 
@@ -462,16 +462,30 @@ class Arms:
             return result
         text_rows = {hit["store_id"] for hit in fts}
         pool = {hit["store_id"] for hit, _ in chunks}
-        result["pool"] = dict(limit=self.pool_limit if chunks else 0, chunks=len(chunks), rows=len(pool), eligible_rows=len(pool & eligible))
+        result["pool"] = dict(limit=self.pool_limit if chunks else 0, chunks=len(chunks), rows=len(pool), eligible_rows=len(pool & eligible),
+                              copies_in_prompt=0)
         if chunks:  # a full pool says nothing about rows below this
             result["pool"]["lowest"] = round(min(similarity for _, similarity in chunks), 4)
-        candidates, seen = [], set()
+        candidates, seen, texts, ranked, rules = [], set(), {}, [], 0
         for hit, similarity in sorted(chunks, key=lambda pair: -pair[1]):
             row = hit["store_id"]
             if row not in eligible or row in seen:
                 continue
             seen.add(row)
             stored = moment.engine._store.get(row)
+            text = stored["role"], stored["content"] or ""
+            if text in shown:  # the same words are still in the prompt
+                result["pool"]["copies_in_prompt"] += 1
+                continue
+            if text in texts:  # one message stored again is one item
+                texts[text]["duplicate_store_ids"].append(row)
+                continue
+            texts[text] = dict(row=row, duplicate_store_ids=[])
+            ranked.append(texts[text])
+            rule_like = reminder and any(p.search(text[1]) for p in self.patterns)
+            # The first ten; for a reminder also the first ten that state a rule, wherever they stand.
+            if len(ranked) > 10 and not (rule_like and rules < 10):
+                continue
             when = tools._lcm_recall_event_time(stored).get("event_time")
             try:
                 when = (datetime.strptime(when, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%d %H:%M UTC") if when else
@@ -481,18 +495,20 @@ class Arms:
             snippet = hit["snippet"].strip().replace("\n", " ")
             tokens = prompt.count(f"- [{when}] {snippet} (expand: {_lcm_recall_excerpt_expand_hint(hit)})")
             role = hit["role"] if hit["role"] in ("user", "assistant", "tool", "system") else "other"
-            candidate = dict(row=row, role=role, similarity=round(similarity, 4), tokens=tokens)
+            candidate = dict(row=row, rank=len(ranked), role=role, similarity=round(similarity, 4), tokens=tokens)
             if result["coverage"].get("fts") == "ok":
                 candidate["text_arm"] = row in text_rows
             if reminder:
-                candidate["rule_like"] = any(p.search(stored["content"] or "") for p in self.patterns)
+                candidate["rule_like"] = rule_like
+                rules += rule_like
             candidates.append(candidate)
-            if len(candidates) == 10:
-                break
-        result.update(candidates=candidates, ranks=ranks(moment, candidates, targets))
+        for candidate in candidates:
+            if copies := ranked[candidate["rank"] - 1]["duplicate_store_ids"]:
+                candidate["copies"] = len(copies)
+        result.update(candidates=candidates, ranks=ranks(moment, ranked, targets))
         return result
 
-    def reminders(self, moment, turn, case, eligible, covered, targets):
+    def reminders(self, moment, turn, case, eligible, covered, targets, shown):
         counts = dict.fromkeys(CALLS, 0)
         if not case:
             calls = ordinary_calls(self.conn, turn, self.tool_args, counts, seed=self.seed, calls_per_turn=self.args.calls_per_turn)
@@ -502,7 +518,7 @@ class Arms:
             if not row:
                 return [{"row": act, "position": [], "reason": "missing_action"}], counts
             if case["trigger"] != "tool_call":
-                return [self.reminder(moment, turn if case["trigger"] == "omission" else act, [], row[0] or "", eligible, covered, targets)], counts
+                return [self.reminder(moment, turn if case["trigger"] == "omission" else act, [], row[0] or "", eligible, covered, targets, shown)], counts
             calls = [(act, pos, name, args) for pos, name, args in row_calls(row[1], self.tool_args.get("$wrappers", {}), counts)]
             if not calls:
                 return [{"row": act, "position": [], "reason": "no_calls"}], counts
@@ -512,14 +528,14 @@ class Arms:
                 results.append(dict(row=row, position=pos, reason="kept_out"))
                 continue
             query = tool_call_text(name, args, self.tool_args, counts)
-            results.append(self.reminder(moment, row, pos, query, eligible, covered, targets))
+            results.append(self.reminder(moment, row, pos, query, eligible, covered, targets, shown))
         return results, counts
 
-    def reminder(self, moment, row, position, query, eligible, covered, targets):
+    def reminder(self, moment, row, position, query, eligible, covered, targets, shown):
         entry = dict(row=row, position=position)
         if not query:
             return dict(entry, reason="structured_argument" if query is None else "empty_query")
-        return dict(entry, result=self.changed(moment, query, eligible, covered, targets, reminder=True))
+        return dict(entry, result=self.changed(moment, query, eligible, covered, targets, shown, reminder=True))
 
     def visit(self, folder, turn, entries, reason=None):
         if not self.local:
@@ -575,7 +591,8 @@ class Arms:
                     entry["reason"] = prompt.BROKEN
                     continue
                 eligible, entry["neither"] = self.eligible(moment, found)
+                shown = {(row["role"], row["content"] or "") for i in found.tail if (row := moment.engine._store.get(i))}
                 entry["block"] = self.block(moment, query, found, targets)
-                entry["changed"] = self.changed(moment, query, eligible, covered, targets)
+                entry["changed"] = self.changed(moment, query, eligible, covered, targets, shown)
                 if not case or case.get("trigger"):
-                    entry["reminders"], entry["calls"] = self.reminders(moment, entry["turn"], case, eligible, covered, targets)
+                    entry["reminders"], entry["calls"] = self.reminders(moment, entry["turn"], case, eligible, covered, targets, shown)

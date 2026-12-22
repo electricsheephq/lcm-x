@@ -120,7 +120,7 @@ def test_local_recall_blocks_and_reminders(story, fake, tmp_path, capsys, monkey
     assert fact["changed"]["eligible_with_vector"] == 2 and fact["changed"]["eligible_without_vector"] == 0
     pool = dict(fact["changed"]["pool"])
     assert 0 < pool.pop("lowest") <= candidates[1]["similarity"]
-    assert pool == dict(limit=80, chunks=3, rows=3, eligible_rows=2)  # the tail's row takes a place
+    assert pool == dict(limit=80, chunks=3, rows=3, eligible_rows=2, copies_in_prompt=0)  # the tail's row takes a place
     assert fact["neither"] == 0 and "absent" not in fact and change["absent"] == {"new": 1}
     assert action["calls"]["calls_nested"] == action["calls"]["calls_malformed"] == 1
     [reminder] = action["reminders"]
@@ -225,6 +225,37 @@ def test_absent_targets_and_a_broken_prompt(story, fake, monkeypatch, tmp_path):
     other = tmp_path / "broken"
     other.mkdir()
     assert all(r["reason"] == arms.prompt.BROKEN for r in measure(story, other)["arms"]["rows"])
+
+
+def test_copies_and_a_rule_far_down_the_list(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm import tools
+
+    with closing(sqlite3.connect(story.db)) as conn:
+        words = {row: conn.execute("SELECT role, content FROM messages WHERE store_id=?", (row,)).fetchone()
+                 for row in (story.old, story.other, story.tail)}
+    ids = [story.other, *range(1001, 1013), 1100, story.old, 1200]  # thirteen distinct texts before the rule's row
+    texts = {**{i: ("user", f"filler {i}") for i in range(1001, 1013)}, 1100: words[story.other], 1200: words[story.tail], **words}
+    hits = [(dict(store_id=i, role="user", timestamp=1, snippet="x"), 0.9 - n / 100) for n, i in enumerate(ids)]
+    whole = tools.hydrate_chunk_hits
+    monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *a, **kw: whole(*a, **kw) and hits)
+    enter = arms.ArmMoment.__enter__
+
+    def entered(moment):
+        result = enter(moment)
+        get = moment.engine._store.get
+        monkeypatch.setattr(moment.engine._store, "get", lambda i: {"role": texts[i][0], "content": texts[i][1]} if i in texts else get(i))
+        return result
+
+    monkeypatch.setattr(arms.ArmMoment, "__enter__", entered)
+    monkeypatch.setattr(arms.Arms, "eligible", lambda *_: (set(ids), 0))
+    monkeypatch.setattr(tools, "_lcm_recall_event_time", lambda _: {})
+    action = measure(story, tmp_path)["arms"]["rows"][3]
+    plain, reminder = action["changed"], action["reminders"][0]["result"]
+    assert [c["rank"] for c in plain["candidates"]] == list(range(1, 11))
+    assert plain["candidates"][0]["copies"] == 1 and all("copies" not in c for c in plain["candidates"][1:])
+    assert plain["ranks"] == {"rule": 14} == reminder["ranks"]
+    assert plain["pool"]["copies_in_prompt"] == 1
+    assert [(c["rank"], c["rule_like"]) for c in reminder["candidates"]] == [(n, False) for n in range(1, 11)] + [(14, True)]
 
 
 def test_a_copy_counts_as_its_row():
