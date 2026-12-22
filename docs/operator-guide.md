@@ -848,7 +848,9 @@ Use the same date for `time_from` and `time_to` to search the whole local day. T
 the zone in `time_zone`. Search rejects dates the zone skipped and compact date strings such as
 `20261125`. Unix seconds and timestamps with an offset or `Z` keep their meaning.
 When a search goes across stores, every reader resolves plain dates using the caller's local-days
-setting and time zone. If the caller has local days off, all stores refuse plain dates.
+setting and time zone. If the caller has local days off, all stores refuse plain dates. The readers
+read both settings when they start: after a change, restart the session, or the stores can search
+different hours.
 
 The store notes the zone its rollups were built for. When the zone or the setting changes, the next
 maintenance pass marks every rollup stale, adds the days, weeks and months the content now falls in,
