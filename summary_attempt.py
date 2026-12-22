@@ -32,6 +32,7 @@ class SummaryAttempt:
     timing: SummaryTiming
     fault: str = ""
     error_log_text: str | None = None
+    parser_fault: str = ""
 
 
 # #682: a summary route that cannot serve its model is host/profile config, not a transient failure.

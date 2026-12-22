@@ -800,6 +800,10 @@ untrusted topical data into the trusted policy (only the topic label stays in th
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
 host forwards `max_tokens`.
 
+If a level 1 reply is cut off at the length limit and no route gives a usable summary, LCM-X asks the first route that was
+cut once more, for half the target with the same output ceiling, before it moves to level 2. The log then shows
+`fault=cut_at_limit`.
+
 Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a
 condensed node (depth 1 and deeper), and on the tighter retry of such a merge, it adds three rules: keep each name
 with its value, keep differently named items separate and use the newer value for the same name, and omit only whole
