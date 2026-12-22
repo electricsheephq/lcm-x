@@ -320,7 +320,7 @@ def test_a_search_that_ends_late_changes_no_later_recall(story, fake, monkeypatc
 
     def hydrating(*args, **kwargs):  # the abandoned search of the first recall ends only now, after this recall's own
         (late, late_args, late_kwargs), first[0] = first[0], None
-        late(*late_args, **late_kwargs)
+        late(*late_args, **{**late_kwargs, "deadline": kwargs["deadline"]})  # not the first recall's, long past under load
         first[0] = late, late_args, late_kwargs
         return hydrate(*args, **kwargs)
 
