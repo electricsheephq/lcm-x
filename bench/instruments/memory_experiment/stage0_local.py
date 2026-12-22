@@ -7,6 +7,7 @@ import multiprocessing as mp
 import os
 import re
 import signal
+import socket
 import sqlite3
 import struct
 import time
@@ -121,6 +122,7 @@ def worker(incoming, outgoing, model, cache, parent):
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
             guard = SocketGuard().install()
+            socket.has_ipv6 = False  # see run()
             logging.disable(logging.CRITICAL)
 
             def watch():
@@ -394,7 +396,8 @@ def run(args, guard):
                        embedding_model=effective_embedding_model("fastembed", ""), embedding_content_policy=POLICY)
     record = dict(label=LABEL, model=config.embedding_model, content_policy=POLICY, provider="fastembed", dtype="float32",
                   processes=args.processes, batch_size=32 * args.processes, time_limit_hours=args.time_limit_hours, stopped=None)
-    with quiet_fds(), patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), asof.new_output(out), source_store(args.store) as (source, _):
+    # FastEmbed imports urllib3, which opens a socket at import only to look for IPv6; the guard counts any socket.
+    with quiet_fds(), patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), patch.object(socket, "has_ipv6", False), asof.new_output(out), source_store(args.store) as (source, _):
         work.mkdir(mode=0o700)
         copy_store(source, db)
         source_checksums, source_covered = checksums(source), covered(source)

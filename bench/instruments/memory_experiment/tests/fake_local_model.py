@@ -7,6 +7,10 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+# The real library imports urllib3, which opens and binds a socket at import to look for IPv6.
+if socket.has_ipv6:
+    socket.socket(socket.AF_INET6)
+
 
 class TextEmbedding:
     def __init__(self, *, model_name, cache_dir, threads, local_files_only):
