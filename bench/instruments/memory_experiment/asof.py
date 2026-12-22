@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 import time
 from bisect import bisect_left, bisect_right
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
+from threading import current_thread, main_thread
 from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file, refuse_live, source_store
@@ -128,16 +130,33 @@ def refuse_source_output(out, source, payloads):
 
 
 @contextmanager
-def new_output(out):
+def new_output(out, *, completed=None):
     """Remove only the folder this attempt created if the build fails."""
-    out.mkdir(mode=0o700)
+    owned = False
+    handlers, pending = {}, []
     try:
-        yield
-    except BaseException:
         try:
-            shutil.rmtree(out)
-        except FileNotFoundError:  # an interruption just after removing an empty work folder
-            pass
+            if current_thread() is main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    handler = signal.getsignal(sig)
+                    if callable(handler):
+                        handlers[sig] = handler
+                        signal.signal(sig, lambda signum, frame: pending.append((signum, frame)))
+            out.mkdir(mode=0o700)
+            owned = True
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        for sig, frame in pending:
+            handlers[sig](sig, frame)
+        yield
+    except BaseException as error:
+        finished = isinstance(error, KeyboardInterrupt) and completed is not None and completed.is_file()
+        if owned and not finished:
+            try:
+                shutil.rmtree(out)
+            except FileNotFoundError:  # an interruption just after removing an empty work folder
+                pass
         raise
 
 

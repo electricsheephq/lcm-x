@@ -30,7 +30,10 @@ def connect(port=9):
 
 
 def denied():
-    """The whole profile above is in force. A refused port alone could be some other, narrower rule."""
+    """The whole profile above is in force: a connection is refused, and the marker says which profile refuses it.
+
+    The marker is its setter's word. A refused port alone could be some other, narrower rule.
+    """
     return sys.platform == "darwin" and os.environ.get(ENTERED) == "1" and connect() == errno.EPERM
 
 

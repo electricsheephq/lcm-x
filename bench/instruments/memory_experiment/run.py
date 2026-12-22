@@ -432,11 +432,13 @@ def _main(argv, command):
     args.sandbox = command  # a caller in the same process keeps its process
     if args.command != "chain":
         if args.command in ("stage0", "stage0-embed", "stage0-local"):
-            previous = signal.signal(signal.SIGTERM, stage0.interrupt)
+            # Both as KeyboardInterrupt: a finished record must be recognised, whichever signal comes.
+            previous = {sig: signal.signal(sig, stage0.interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
             try:
                 return _run(args)
             finally:
-                signal.signal(signal.SIGTERM, previous)
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
         return _run(args)
     from .reader import INTERRUPTS
 
@@ -444,8 +446,9 @@ def _main(argv, command):
         return _run(args)
 
 
-def _interrupted():
-    print("memory experiment interrupted; run the same command to continue the run", file=sys.stderr)
+def _interrupted(command=None):
+    print("memory experiment interrupted; " + ("remove its private working copy, or name new folders, before running it again"
+          if command == "stage0-local" else "run the same command to continue the run"), file=sys.stderr)
     return 130
 
 
@@ -456,7 +459,8 @@ def _run(args):
 
     guard, undo = None, None
     try:
-        if args.command == "stage0-local" and args.sandbox:
+        local = args.command == "stage0-local" or args.command == "stage0" and args.arms and args.vectors == "local"
+        if local and args.sandbox:  # these load the local model
             from . import os_network
 
             os_network.enter()  # does not return where it starts the command again
@@ -520,7 +524,7 @@ def _run(args):
 
                 if args.command == "stage0":
                     rule_hash(args.rule)
-                    stage0.run(args)
+                    stage0.run(args, guard)
                 else:
                     stage0.sample_command(args)
                 report, failed = "count-only record written\n", False
@@ -541,7 +545,11 @@ def _run(args):
         print(line, file=sys.stderr)
         return 75
     except KeyboardInterrupt:  # after the child's group was proven gone
-        return _interrupted()
+        published = getattr(args, "_stage0_publishing", None)
+        if published is not None and published.is_file() and not guard.attempted.is_set():
+            print("count-only record written")
+            return 0
+        return _interrupted(args.command)
     except Stuck:
         print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
               "then run the same command to continue the run", file=sys.stderr)

@@ -430,6 +430,9 @@ def run(args, guard):
             if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                 raise RehearsalError("local copy could not be closed for stage0")
         verify_copy(db, config, provider, record, source_checksums, source_covered)
+        if record["stopped"] is None:
+            with closing(sqlite3.connect(db)) as conn:
+                asof.check_vector_catchup(conn, db)  # what stage0 --carry-vectors will ask of this copy
         record["total"] = dict(seconds=time.monotonic() - started,
                                characters=sum(record[k]["characters"] for k in ("chunks", "summaries")))
         # The limit is there to end a long embedding. A finished copy is not thrown away for its last checks.

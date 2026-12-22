@@ -233,7 +233,7 @@ Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is 
 `--payloads` so it can refuse outputs inside that folder as well as the store's folder.
 The only measurement output is `stage0.json` with public counts, ids, flags, fixed refusal reasons,
 cohort totals, cases touched by a difference, source compaction distances and embedding presence, and moment
-build/verify costs. No case id or private text is included. This stage calls no model and opens no socket.
+build/verify costs. No case id or private text is included. Without `--arms`, this stage calls no model and opens no socket.
 `turns_until_compacted` counts later person's rows along the forward rotation chain up to the first later
 publication of a message summary covering that turn's own row (inclusive of the publication time), or to the
 chain's end with `open: true`. `embedded` requires a vector with the resolved active chunk profile's byte layout.
@@ -248,7 +248,7 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 
 On macOS the operating system denies this command and its workers every network connection: the command starts itself
 again under `sandbox-exec` with `(deny network*)`, tries one native connection, and stops unless that is refused.
-`system_denies_network` in the record says so. macOS does not allow this inside another sandbox; there the command stops.
+`system_denies_network` in the record says so. macOS does not allow this inside a different sandbox; there the command stops.
 On other systems there is no such block and the record says `false`: do not use private text there.
 
 Three things come on top. The model comes from the cache. A guard fails the run on any socket that Python opens; it cannot
@@ -270,6 +270,53 @@ record then says `over_limit`. The projection is characters a second in the firs
 Projection or time-limit stops return nonzero and leave the private working copy for inspection;
 a failed run leaves it too, and its operator removes it. Empty corpora have
 no possible query hit. Label numbers from this copy `default install, local model`.
+
+## Stage 0: count-only recall arms
+
+Add `--arms --carry-vectors --vectors local --model-cache C --local-record R` to `stage0` on the local copy.
+On macOS it then runs behind the same network block as `stage0-local`; `system_denies_network` stands in its record too.
+`R` is the `stage0-local.json` file. The active model/profile, dimension, model and tokenizer file hashes and
+the pinned token counter must agree. The model loads once, offline, before recall. `--recall-timeout S` overrides
+the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:
+only written case questions run the two reactive recalls, and a cache miss or unavailable vector arm is a refusal.
+No other query is sent to the cache. `query_cache` in the record says `voyage` or `stub`; ranks from stub vectors mean nothing. Neither source can open a socket.
+
+Local runs also require `--tool-args A` (JSON mapping tool names to lists of allowed argument names, optionally
+`$wrappers` mapping a wrapper name to `list_key`, `name_key`, `arguments_key`) and `--rule-patterns F` (one private
+regex per nonblank line). The ordinary tool calls are sampled by the sample seed, at most `--calls-per-turn N` (3).
+Arguments are limited to scalars or scalar lists, 200 characters each and 800 characters for the query. Wrapper
+positions, malformed entries, nested wrappers and turns without calls are counted. The queries remain in memory.
+
+The `arms` record has one row per case (an action case with its `trigger`) and per ordinary turn. A measurement that carries a `reason` was not made:
+a missing rank there is not a miss.
+
+- **Reactive recall** (`fact`, `superseded`, `no_answer`): the product's recall, text only and with vectors. The rank of
+  the first message hit that is a target row, or a stored copy of one, and apart from it the rank of the first summary
+  that covers one; the arms that ran, coverage, timeouts, seconds, queries the model cut. A text search that did not
+  run is `text_not_run`.
+- **`block`**: the block that the product builds today, as delivered: injected or why not, items, tokens, target ranks.
+  The product leaves out hits from the current conversation. A `reason` beside it says that its vectors were incomplete.
+- **`changed`**: a proposed block. Raw message rows only, each once, ordered by the cosine of the row's best chunk; the
+  first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`;
+  `in_prompt` names the kinds of target of which at least one row's words are there). The turn's own message is part
+  of the prompt.
+  A message stored more than once is one item (`copies`: its other rows; the rest
+  describes the listed row). `targets` names the kinds of target that the item holds. `ranks` covers the whole pool. `text_arm` says whether the text
+  search returned the row too, and is absent when that search did not run. No floor and no cap is applied here.
+- **`pool`**: how many chunks the search found, of how many at most, how many of their rows are eligible, and the
+  lowest similarity. Rows still in the prompt take places too, so a full pool says nothing about rows below `lowest`.
+  A vector scan that the time limit cut short is `scan_cut`.
+- **`reminders`**: the same list for the query of an action (a tool call, an outgoing message, the turn's message for an
+  omission), with `rule_like` for rows that match a pattern. The first ten rows are listed, and also the first ten that
+  match, wherever they stand.
+- **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
+  nor eligible. Eligible rows are counted with and without a usable vector.
+
+Groups keep their zero-based numbers. `--ungrouped N` builds the first N groups' turns again, each alone, and marks those
+moments. `--boundary UTC` labels each moment before or after (equal is after) and refuses scored cases at or after it.
+Summaries are counted by the model that wrote them: a released model's name (a fixed list of words and version numbers), `unrecorded`, or `other`. The record holds
+no query, argument, pattern, snippet or path.
+Without `--arms`, the count-only record keeps its existing format.
 
 ## Disk and time
 
