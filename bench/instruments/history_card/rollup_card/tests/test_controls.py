@@ -1,0 +1,113 @@
+"""All nine prepared sets use product summary and rollup builders and the reader path."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from bench.instruments.history_card.rollup_card import run, score
+from bench.instruments.history_card.rollup_card.tests.test_card import FixedReader, Prepared, mini, product  # noqa: F401
+
+
+CASES = ("PASS", "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE")
+
+
+class ControlLane(Prepared):
+    def __init__(self, manifest, arm, case):
+        super().__init__(manifest, arm, copied=case == "B4")
+        self.case = case
+
+    def call(self, system, user, max_tokens):
+        reply = super().call(system, user, max_tokens)
+        source = "\n".join(user[0].splitlines()[1:-1])
+        daily = any(label in system for label in ("Target ~5000 tokens.", "Maximum 2500 tokens."))
+        facts = [fact for fact in self.manifest["facts"] if fact["value"] in source]
+        if self.arm == "on" and self.case == "B5" and system.startswith("Summarize this conversation segment"):
+            return SimpleNamespace(text="", meta=dict(prompt_tokens=len(source) // 4, completion_tokens=0))
+        if self.arm == "on" and self.case == "B1" and daily:
+            for fact in facts:
+                value = fact["value"]
+                reply.text = reply.text.replace(f"{fact['true']} {value} recorded.",
+                                                f"2026-11-28 {value} recorded.\n2026-11-29 {value} recorded.")
+        if self.arm == "off" and self.case == "INCONCLUSIVE" and daily:
+            for fact in facts:
+                reply.text = reply.text.replace(f"{fact['value']} recorded.", f"{fact['true']} {fact['value']} recorded.")
+        if self.arm == "on" and self.case in ("B3 week", "B3 month") and not daily:
+            month = source.startswith("[Week ")
+            if self.case == "B3 week" and month:
+                # This known-answer control intentionally supplies the original facts to the month
+                # even though its week omitted them. Only B3 week should fail.
+                lines = [f"{f['true']} {f['value']} recorded." for f in self.manifest["facts"]]
+            elif (self.case == "B3 week" and not month and facts) or (self.case == "B3 month" and month):
+                lines = ["The outline and review materials describe the project accounts and their context. " * (4 if self.case == "B3 week" else 1)]
+            else:
+                return reply
+            tag = reply.text.splitlines()[0]
+            reply.text = "\n".join([tag, *lines, "Expand for details about: project notes and review history.", "</lcm-summary>"])
+        reply.meta["completion_tokens"] = len(reply.text) // 4
+        return reply
+
+
+class ControlReader(FixedReader):
+    def __init__(self, manifest, arm, case):
+        super().__init__(manifest)
+        if arm == "on" and case in ("B2 answer", "B2 none"):
+            for q in manifest["questions"]:
+                if (q["answer"] == "none") == (case == "B2 none"):
+                    self.answers[q["id"]] = "invalid"
+
+    def ask(self, system, view, turns, replies):
+        # Exercise the JSON reader adapter and the actual tool response for every set.
+        assert "sections" in json.loads(view[0]["content"])
+        return super().ask(system, view, turns, replies)
+
+
+@pytest.mark.usefixtures("product")
+def test_controls(tmp_path, capsys):
+    results = {case: [] for case in CASES}
+    for seed in range(1, 11):
+        manifest = mini(seed)
+        work = tmp_path / str(seed)
+        work.mkdir()
+        ledger = run.Ledger(work / "attempts.json")
+        summary = run.summarise(manifest, work, ledger, dict(stage="summarise", seed=seed), prepared=Prepared(manifest))
+        original = work / summary["store"]
+        run.check(manifest, original, summary)
+        for case in CASES:
+            target = work / case
+            target.mkdir()
+            built = run.build(manifest, original, target, ledger, dict(stage="build", seed=seed),
+                              prepared=lambda arm: ControlLane(manifest, arm, case))
+            reads = run.read(manifest, {arm: target / built[arm]["store"] for arm in run.ARMS}, target,
+                             ledger, dict(stage="read", seed=seed), prepared=lambda arm: ControlReader(manifest, arm, case))
+            if case == "B4":
+                assert any("copied rollup input" in row["reason"] for row in built["on"]["rollups"])
+            if case == "PASS":
+                assert all(row["ready"] for arm in run.ARMS for row in built[arm]["rollups"])
+                assert all(any(s["period_kind"] == "week" for s in r["sections"] if s["kind"] == "rollup")
+                           for arm in run.ARMS for r in reads[arm]["readings"])
+            results[case].append(tuple(score.measure(manifest, dict(built[arm], answers=reads[arm]["answers"])) for arm in run.ARMS))
+    for case, pairs in results.items():
+        result = score.bars(pairs)
+        expected = case if case in ("PASS", "INCONCLUSIVE") else "MISS"
+        missed = [case] if expected == "MISS" else []
+        with capsys.disabled():
+            print(result["verdict"], result["missed"], result["false_off"], result["false_on"])
+        assert (result["verdict"], result["missed"]) == (expected, missed), result
+
+
+def test_equal_false_counts_and_empty_days():
+    arm = dict(false=4, answers=dict(answer_right=40, none_right=20), kept=dict(day=4, week=4, month=4),
+               eligible=dict(day=4, week=4, month=4), expected=20, missing=[], attempts=10)
+    # The total ratio passes (12/40), but three tied histories do not improve.
+    result = score.bars([(arm, dict(arm, false=0))] * 7 + [(arm, arm)] * 3)
+    assert result["false_off"] == 40 and result["false_on"] == 12
+    assert result["improved"] == 7 and result["missed"] == ["B1"]
+
+    manifest = mini(1)
+    value = manifest["facts"][0]["value"]
+    rows = [dict(kind=kind, start=start, ready=True, reason="", text="")
+            for kind, starts in manifest["expected"].items() for start in starts]
+    rows[0]["text"] = f"{value} on 2026-11-28. {value} on 2026-11-28."
+    empty = dict(kind="day", start="2026-11-26", ready=True, reason="", text=f"{value} on 2026-11-29.")
+    measured = score.measure(manifest, dict(rollups=rows, empty_days=[empty], answers={}, attempts=0))
+    assert (measured["false"], measured["empty_false"], measured["empty_ready"]) == (1, 1, 1)

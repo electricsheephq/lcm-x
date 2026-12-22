@@ -1,0 +1,71 @@
+# Day-rollup card
+
+This card tests whether the first-level rollup input setting earns a proposal
+for the default on new stores. It implements the fixed proof-10 bars. It uses
+constructed UTC project conversations, paired stores and the real rollup
+builders. Messages contain relative time words or no time words; their stored
+timestamps carry the dates. The first-level sources target 2,500–6,000 tokens.
+A pass does not close the old-store rebuild gate. It says nothing
+about real chats, local days, dated lines, the reference agent's summary model
+or normal compaction scheduling.
+
+## Run
+
+Use Python 3.11 or newer. Run from the root of a single committed checkout. Use a fresh output directory
+outside that checkout. Keep it for the pilot and all ten measured histories.
+The model stages use Track S's Codex Sol low lane and reader. They spend model
+calls. The existing Codex login stays in `HOME`; each stage gets a fresh
+`HERMES_HOME`. Configuration uses product defaults with embeddings disabled.
+The fixed groups do not replay compaction scheduling or its time budgets.
+
+```sh
+CARD=bench.instruments.history_card.rollup_card.run
+OUT=/path/to/new/card-output
+python -m "$CARD" generate --out "$OUT" --pilot
+python -m "$CARD" summarise --out "$OUT" --pilot
+python -m "$CARD" check --out "$OUT" --pilot
+python -m "$CARD" build --out "$OUT" --pilot
+python -m "$CARD" read --out "$OUT" --pilot
+python -m "$CARD" score --out "$OUT" --pilot
+```
+
+Only proceed after the pilot gate passes. If it misses, revise the constructed
+history before the ten and use a fresh output directory. Keep the final design's bars fixed. A pilot may use
+bench-only local edits. Measured stages require a clean checkout. If the commit
+changes, use a fresh run and pilot at that commit.
+
+```sh
+python -m "$CARD" generate --out "$OUT"
+python -m "$CARD" summarise --out "$OUT"
+python -m "$CARD" check --out "$OUT"
+python -m "$CARD" build --out "$OUT"
+python -m "$CARD" read --out "$OUT"
+python -m "$CARD" score --out "$OUT"
+```
+
+The first receipt pins the commit. Each seed has a receipt for each stage.
+Stages print progress counts. Keep intermediate arm outcomes sealed until all
+ten histories finish. The final score contains individual scores, paired
+intervals, missing periods and the verdict. The pilot has its own gate receipt.
+The pilot reports escalation levels, exact source copies and token counts for
+first-level and merged summaries, and fails if more than a tenth of the first-level
+summaries are source copies. Its `pilot-dating.jsonl` lists each value occurrence,
+assigned date or range, dating rule, acceptance and surrounding text. Scores
+include a diagnostic count for questions whose fact was said outside the window.
+The attempt journal includes tokens reported by the lanes and failed attempts.
+
+Stop with Ctrl-C. Repeat the same stage and output directory to resume.
+Finished seeds are reused. An interrupted or faulty stage starts in a new
+attempt directory from its completed predecessor's store. Its spent call slots
+stay in the common journal and count toward the cap. The cost bar uses only the
+finished build attempt for each history; abandoned attempts are reported separately.
+At 2,000 attempts the runner refuses further model work. No repeat after the
+measured comparison. Before comparison, an instrument correction needs a new
+run of all ten histories at the corrected commit.
+
+## Prepared controls
+
+The tests use generated stores, product prompts and prepared replies. They
+exercise the real builders, the real recent reader input and scoring. The
+fixed reader returns prepared answers. The test controls do not establish
+actual model quality or a default-setting decision.
