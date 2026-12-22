@@ -177,8 +177,11 @@ def test_summary_progress_while_chunk_requests_fail(cloud_store, monkeypatch, re
         summary_vectors = conn.execute("SELECT COUNT(*) FROM lcm_embedding_vectors").fetchone()[0]
     uncertain = sum(state == "uncertain" for state in _chunk_inflight(engine).values())
     record_property("mixed_outcome", {"requests_by_pass": requests, "uncertain": uncertain})
-    assert all(corpora.count("chunk") <= 1 for corpora in requests)
-    assert requests == [["summary", "chunk"], ["summary"], ["summary"], ["summary"]]
+    # A definitive 400 is retried in halves, so only a rejected chunk fails (#3751);
+    # the two-chunk request costs three requests. Other failures are never resent.
+    chunk_requests = ["chunk"] * (3 if failure == 400 else 1)
+    assert all(corpora.count("chunk") <= len(chunk_requests) for corpora in requests)
+    assert requests == [["summary", *chunk_requests], ["summary"], ["summary"], ["summary"]]
     assert (summary_vectors, uncertain) == (8, 0 if failure == 400 else 2)
     assert outcomes[-1] == "summaries=complete:2 chunks=cloud_no_progress_cooldown"
     assert not _chunk_ids(engine)
@@ -193,8 +196,8 @@ def test_summary_progress_while_chunk_requests_fail(cloud_store, monkeypatch, re
     clock.advance(1)
     engine._schedule_embedding_maintenance()
     assert engine.drain_embedding_maintenance(10)
-    assert requests[-1] == ["chunk"]
-    assert sum(corpora.count("chunk") for corpora in requests) == 2
+    assert requests[-1] == chunk_requests
+    assert sum(corpora.count("chunk") for corpora in requests) == 2 * len(chunk_requests)
 
     if failure == 500:
         assert [count for _, count in states] == [1, 2, 3, 4, 5, 6]
