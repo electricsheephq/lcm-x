@@ -938,7 +938,8 @@ LCM_RECENT = {
         "The open day uses summaries and uncovered message handles. Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
         "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
-        "coverage result."
+        "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
+        "and follow next_cursor, to read the rest."
     ),
     "parameters": {
         "type": "object",
