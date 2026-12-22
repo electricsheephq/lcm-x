@@ -1233,8 +1233,8 @@ def test_r7_reaped_replica_is_unavailable(corpus, direct_mergers, monkeypatch):
 def test_r7_reaped_warming_probe_completes(tmp_path, monkeypatch):
     original = cr.Child
     children = []
-    def exited_child(argv, budget, folder):
-        child = original(['/usr/bin/true'], None, folder)
+    def exited_child(argv, budget, folder, **kwargs):
+        child = original(['/usr/bin/true'], None, folder, **kwargs)
         child.process.wait(timeout=5)
         children.append(child)
         return child
