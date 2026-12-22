@@ -1430,12 +1430,14 @@ def _invoke_summary_llm_routes(
                 and not catchup_refusal):
             level_2_limits = (max_tokens, max(max_tokens, cut_replies.larger_limit))
             left = float("inf") if call_timeout is None else call_timeout
-            later = [key for key in (route_key_prefix + model for model in chain[position + 1:])
-                     if circuit_breaker is None or circuit_breaker.allows(key, prune=False)]
             if budget is not None:
                 left = min(left, budget.time_left())
             elif deadline is not None:
                 left = min(left, deadline - time.monotonic())
+            # A route whose circuit stays open for all that time takes none of it.
+            later = [key for key in (route_key_prefix + model for model in chain[position + 1:])
+                     if circuit_breaker is None
+                     or circuit_breaker.allows(key, now=time.monotonic() + left, prune=False)]
             output_limit = cut_replies.level_2_limit(
                 route_key, max_tokens, left, later, budget, budget is not None or deadline is not None)
             if output_limit > max_tokens:

@@ -268,14 +268,15 @@ def test_calls_with_their_own_time_reserve_nothing(provider, clock, error):
     assert _limits(calls)[2:] == [("primary", 8000)]
 
 
-def test_a_closed_fallback_reserves_nothing(provider, clock):
-    breaker = escalation.SummaryCircuitBreaker(failure_threshold=1)
+@pytest.mark.parametrize("pause, limit", [(300, 4000), (60, 2000)], ids=["stays-paused", "back-during-the-call"])
+def test_a_paused_fallback_reserves_nothing(provider, clock, pause, limit):
+    """Unless its pause ends before the time does: then it can still be asked."""
+    breaker = escalation.SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=pause)
     breaker.record_failure("fallback")
-    assert not breaker.allows("fallback")
     calls = _timed(provider, clock, [CUT, COMPLETE], {"primary": 110})
     assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=_budget(),
                       circuit_breaker=breaker)[1] == 2
-    assert _limits(calls) == [("primary", 4000), ("primary", 4000)]
+    assert _limits(calls) == [("primary", 4000), ("primary", limit)]
 
 
 @pytest.mark.parametrize("speed, limit", [(100, 2000), (150, 4000)])
