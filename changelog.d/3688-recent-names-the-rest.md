@@ -1,0 +1,1 @@
+- Fix: when `lcm_recent` leaves out messages of a day that has no summary yet, its answer now names the `lcm_load_session` call, with session and times filled in, that returns the rest. Before, only the three newest could be opened from the answer (#3688).

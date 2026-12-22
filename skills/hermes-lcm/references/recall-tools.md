@@ -205,7 +205,10 @@ with content, and `total_sections` includes them.
 Open summary leads with `lcm_expand(node_id=..., session_id=...)`, using the
 lead's session when present. Leads may also appear in the top-level `leads` list.
 `more_node_ids` groups additional handles by
-session. Open uncovered messages with `lcm_expand(store_id=...)`. A sampled
+session. Open uncovered messages with `lcm_expand(store_id=...)`. When
+`uncovered.load_rest` is present, follow its named `lcm_load_session` calls with
+the supplied session and time bounds, paging with `next_cursor` as needed.
+Entries marked `partial` cover a sampled or uncertain section. A sampled
 count is a lower bound. For exact raw-message windows, use `lcm_grep` with
 explicit `time_from` and `time_to`. With local days enabled, pass the same
 plain date for both bounds to search the whole day.

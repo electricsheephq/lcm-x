@@ -268,6 +268,12 @@ def test_m8_busy_nonreplay_response_bytes(reader):
     payload = _payload(engine, MONTH)
     engine._config.event_time_dates = False
     assert payload == _payload(engine, MONTH)
+    # Without the two fields of #3688 the answer keeps its earlier bytes.
+    answer = json.loads(payload)
+    for section in answer["sections"]:
+        assert section["uncovered"].pop("reason") == "more_messages"
+        assert len(section["uncovered"].pop("load_rest")) == 1
+    payload = json.dumps(answer, ensure_ascii=False)
     assert hashlib.sha256(payload.encode()).hexdigest() == "85e4e818ed35bf60b93a981c45d1876205da11f92f7092aed9218ac49daf4862"
 
 
