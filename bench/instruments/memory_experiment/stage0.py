@@ -261,7 +261,12 @@ def source_turn(index, turn):
     count = sum(end is None or index.time(store_id, at) <= end for store_id, at in conn.execute(
         f"SELECT store_id, ingested_at FROM messages WHERE session_id IN ({','.join('?' * len(chain))}) "
         "AND role = 'user' AND store_id > ?", (*chain, turn)))
-    embedded = {"lcm_embedding_profile", "lcm_chunk_meta", "lcm_chunk_vectors"} <= index.tables and conn.execute(
+    return dict(turns_until_compacted=count, open=end is None, embedded=embedded_row(conn, index.tables, turn))
+
+
+def embedded_row(conn, tables, turn):
+    """Does the row have a usable vector under the active chunk profile?"""
+    return {"lcm_embedding_profile", "lcm_chunk_meta", "lcm_chunk_vectors"} <= tables and conn.execute(
         "WITH profile AS (SELECT identity_hash, dim, dtype FROM lcm_embedding_profile "
         "WHERE active = 1 AND archived_at IS NULL AND task IN ('chunk', 'chunk+prefix') "
         "ORDER BY registered_at DESC, identity_hash DESC LIMIT 1) "
@@ -269,7 +274,6 @@ def source_turn(index, turn):
         "JOIN profile p ON p.identity_hash = m.identity_hash WHERE m.store_id = ? AND m.archived = 0 "
         "AND typeof(v.vec) = 'blob' AND length(v.vec) = CASE WHEN p.dtype = 'int8' THEN p.dim + 4 ELSE p.dim * 4 END "
         "LIMIT 1", (turn,)).fetchone() is not None
-    return dict(turns_until_compacted=count, open=end is None, embedded=embedded)
 
 
 def visit_case(moment, tools, case, query):

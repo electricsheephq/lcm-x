@@ -739,3 +739,38 @@ folders, verify that its process groups have stopped (see the section above).
 
 What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
 `record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
+## Stage 0 query vectors
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-embed \
+  --store "$STORE" --cases "$CASES" --sample "$SCRATCH/sample.json" \
+  --cache "$SCRATCH/query-cache" --out "$SCRATCH/embed-record" --provider stub
+```
+
+For Voyage, supply `VOYAGE_API_KEY` in the process environment through the operator's secret wrapper and
+select `--provider voyage`. This is the only stage that can send a query off-machine. Its socket audit
+guard allows DNS resolution for `api.voyageai.com:443` and TCP connections to addresses returned by that
+resolution on port 443. The product builds the HTTPS request with its usual certificate verification.
+The key is removed before the record is written and on exit. Routed profile environments are refused.
+
+The approved inputs are scored case questions, otherwise their already-embedded incoming message,
+already-embedded sampled and action-turn incoming messages, and tool names with capped argument summaries.
+`--tool-args` is a private JSON object from tool name to allowed argument names. Without an entry the
+tool name alone is used. Values are capped at 200 characters and each summary at 800. Outgoing message
+text, tool results, raw argument strings and unlisted arguments are excluded. `--keep-out` takes the
+same inclusive row ranges as stage 0; sample keep-out ranges also apply. Empty, unembedded, key-shaped
+and long uninterrupted base64/base64url/hex-like texts are separately counted. Query whitespace is stripped.
+
+The configured summary and chunk models must agree with the store's active Voyage profiles and their
+privacy revisions must match recall's default. The private cache folder (0700) contains
+`queries.sqlite3` (0600), with model names, query hashes, float32 vectors and public-id mappings.
+It contains no query text. Keep it with the copied store. Reuse it with a fresh `--out` to skip pairs
+already cached. The public `stage0-embed.json` contains counts only apart from model names and fixed
+status/reason words. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
+outcomes, while per-model requests count actual transport attempts, including retries. The stub uses
+deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix.
+
+To check a wrapped key, use `stage0-embed --store S --out O --provider voyage --probe` with a fresh
+output folder. The probe embeds one fixed fictional sentence per distinct model and writes only the
+model, HTTP status, returned length, duration and privacy match status. It needs no cases or cache.
+For replay, use one `CachedQueries` per model and call `check()` after each product recall.
