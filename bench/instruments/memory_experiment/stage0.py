@@ -25,9 +25,9 @@ DERIVED = {"turn_role": str, "act_role": lambda v: v is None or type(v) is str, 
 REASONS = (*asof.REASONS, *prompt.CASE_REASONS, *prompt.ARM_REASONS)
 SIZES = dict.fromkeys(("tokens", "tail_fitted", "tail_left", "summaries_placed", "summaries_left"), int)
 DIFFERENCES = {"eligible_but_in_prompt": int, "out_but_not_eligible": int, "touches_case": bool}
-TIME = {"turns_to_next_compaction": int, "open": bool, "embedded": bool}
+TIME = {"turns_until_compacted": int, "open": bool, "embedded": bool}
 SCORING = {"sources_in_tail": int, "old_in_tail": int, "new_in_tail": int, "answer_in_prompt": bool,
-           "answer_in_query": bool, "out_of_prompt": bool, "rule_in_tail": int, "rule_in_prompt": bool}
+           "answer_in_query": bool, "out_of_prompt": bool, "rule_in_tail": int, "rule_in_prompt_declared": bool}
 OPTIONS = {"row": int, "first": int, "seed": int, "count?": int, "groups?": int, "group_size?": int,
            "keep_out": [[int]], "excluded_count": int, "excluded_sha256": read.keyed_hash}
 SET_ASIDE = dict.fromkeys(("first", "keep_out", "cases", "exclude"), int)
@@ -239,28 +239,37 @@ def checked_sample(conn, cases, args):
     return sample
 
 
-def source_turn(conn, turn):
+def source_turn(index, turn):
+    conn = index.conn
     row = conn.execute("SELECT session_id, ingested_at FROM messages WHERE store_id = ?", (turn,)).fetchone() \
         if asof.sqlite_int(turn) else None
     if row is None:
         return {}
     session_id, written = row
-    end, = conn.execute("SELECT min(n.created_at) FROM summary_nodes n WHERE n.source_type = 'messages' "
-                        "AND n.created_at > ? AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(n.source_ids) "
-                        "THEN n.source_ids ELSE '[]' END) s "
-                        "JOIN messages m ON m.store_id = s.value WHERE m.session_id = ?)", (written, session_id)).fetchone()
-    count, = conn.execute("SELECT count(*) FROM messages WHERE session_id = ? AND role = 'user' AND store_id > ? "
-                          "AND (? IS NULL OR ingested_at < ?)", (session_id, turn, end, end)).fetchone()
-    tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    profile_filter = ""
-    if "lcm_embedding_profile" in tables and conn.execute("SELECT 1 FROM lcm_embedding_profile LIMIT 1").fetchone():
-        profile_filter = ("AND m.identity_hash = (SELECT identity_hash FROM lcm_embedding_profile "
-                          "WHERE active = 1 AND archived_at IS NULL AND task IN ('chunk', 'chunk+prefix') "
-                          "ORDER BY registered_at DESC, identity_hash DESC LIMIT 1)")
-    embedded = {"lcm_chunk_meta", "lcm_chunk_vectors"} <= tables and conn.execute(
+    written = index.time(turn, written)
+    end = min((published for _, kind, published, leaves, _ in index.nodes.values()
+               if kind == "messages" and written < published < asof.LATE
+               and any(store_id == turn for store_id, *_ in leaves)), default=None)
+    # Moment.chain walks predecessor links backward; here follow every successor, once.
+    chain, pending = {session_id}, [session_id]
+    while pending:
+        parent = pending.pop()
+        for child, predecessor in index.links.items():
+            if predecessor == parent and child not in chain:
+                chain.add(child)
+                pending.append(child)
+    count = sum(end is None or index.time(store_id, at) <= end for store_id, at in conn.execute(
+        f"SELECT store_id, ingested_at FROM messages WHERE session_id IN ({','.join('?' * len(chain))}) "
+        "AND role = 'user' AND store_id > ?", (*chain, turn)))
+    embedded = {"lcm_embedding_profile", "lcm_chunk_meta", "lcm_chunk_vectors"} <= index.tables and conn.execute(
+        "WITH profile AS (SELECT identity_hash, dim, dtype FROM lcm_embedding_profile "
+        "WHERE active = 1 AND archived_at IS NULL AND task IN ('chunk', 'chunk+prefix') "
+        "ORDER BY registered_at DESC, identity_hash DESC LIMIT 1) "
         "SELECT 1 FROM lcm_chunk_meta m JOIN lcm_chunk_vectors v USING (chunk_id, identity_hash) "
-        f"WHERE m.store_id = ? AND m.archived = 0 {profile_filter} LIMIT 1", (turn,)).fetchone() is not None
-    return dict(turns_to_next_compaction=count, open=end is None, embedded=embedded)
+        "JOIN profile p ON p.identity_hash = m.identity_hash WHERE m.store_id = ? AND m.archived = 0 "
+        "AND typeof(v.vec) = 'blob' AND length(v.vec) = CASE WHEN p.dtype = 'int8' THEN p.dim + 4 ELSE p.dim * 4 END "
+        "LIMIT 1", (turn,)).fetchone() is not None
+    return dict(turns_until_compacted=count, open=end is None, embedded=embedded)
 
 
 def visit_case(moment, tools, case, query):
@@ -299,7 +308,7 @@ def visit_case(moment, tools, case, query):
         result["answer_in_query"] = any(a in normalize(case["question"]) for a in answers)
         result["out_of_prompt"] = not (named & tail or result["answer_in_prompt"])
     if "rule" in case:
-        result["rule_in_prompt"] = case["rule_in_prompt"]
+        result["rule_in_prompt_declared"] = case["rule_in_prompt"]
     return result
 
 
@@ -348,6 +357,13 @@ def run(args):
             record.update(sample=sample, sample_sha256=sample["sha256"])
             ordinary = {group[0]: group for group in sample["groups"]}
 
+        index = None
+
+        def make_index(conn, payloads):
+            nonlocal index
+            index = asof.Index(conn, payloads, guard_sources=True)
+            return index
+
         def visit(folder, counts):
             turn = counts["turn"]
             entry = {k: counts[k] for k in ("turn", "build_seconds")}
@@ -357,7 +373,7 @@ def run(args):
                 entry.update(verify_seconds=counts["verify_seconds"], store_bytes=counts["bytes"])
             record["moments"].append(entry)
             for i in ordinary.get(turn, []):
-                values = source_turn(conn, i)
+                values = source_turn(index, i)
                 record["ordinary"].append(dict(turn=i, moment=turn, **values,
                                                **({"reason": entry["reason"]} if folder is None else {})))
             with ExitStack() as stack:
@@ -368,7 +384,7 @@ def run(args):
                     tools = tool_lists(moment)
                 for i in members.get(turn, []):
                     case = cases[i]
-                    values = source_turn(conn, turn)
+                    values = source_turn(index, turn)
                     if folder is None:
                         values["reason"] = entry["reason"]
                     else:
@@ -380,7 +396,8 @@ def run(args):
 
         turns = list(dict.fromkeys([*members, *ordinary]))[:args.limit]
         record["index_seconds"] = asof.each_moment(args.store, args.payloads, turns, work, visit,
-                                                   carry_vectors=args.carry_vectors, source_conn=conn, remove_work=True)
+                                                   carry_vectors=args.carry_vectors, source_conn=conn, remove_work=True,
+                                                   index_factory=make_index)
         record["totals"] = totals(record["cases"])
         read.validate(record, PUBLIC, "stage0.json")
         (out / "stage0.json").write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")

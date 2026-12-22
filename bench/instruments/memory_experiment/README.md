@@ -218,6 +218,8 @@ Fact cases add `sources`, `answer`, `answer_alt`. Superseded cases add `old`, `n
 Both may supply `question`. No_answer requires it. Action and correct_action add `act`, `trigger` (tool_call,
 outgoing_form, outgoing_meaning, omission), `rule`, `rule_in_prompt`, `expected`, `pair`. Correct_action adds `cued`.
 Source and rule lists contain store ids. Otherwise the turn's stored text supplies the query.
+`rule_in_prompt_declared` in the record and totals comes from the case's `rule_in_prompt` declaration.
+The harness has no historical system text, so it does not measure this flag.
 
 The fitted tail and summaries are those of stage 2's arm A. `answer_in_prompt` searches their text and the arm's
 extra text. `answer_in_query` separately searches the case's query. Answers and answer alternatives must be nonempty.
@@ -232,6 +234,9 @@ Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is 
 The only measurement output is `stage0.json` with public counts, ids, flags, fixed refusal reasons,
 cohort totals, cases touched by a difference, source compaction distances and embedding presence, and moment
 build/verify costs. No case id or private text is included. This stage calls no model and opens no socket.
+`turns_until_compacted` counts later person's rows along the forward rotation chain up to the first later
+publication of a message summary covering that turn's own row (inclusive of the publication time), or to the
+chain's end with `open: true`. `embedded` requires a vector with the resolved active chunk profile's byte layout.
 
 ## Disk and time
 

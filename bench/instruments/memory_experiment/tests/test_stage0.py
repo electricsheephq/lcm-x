@@ -103,19 +103,27 @@ def test_cohorts_and_markers(story, tmp_path, capsys):
     assert (changed["old_in_tail"], changed["new_in_tail"], changed["answer_in_prompt"], changed["out_of_prompt"]) == (0, 0, False, True)
     assert changed["touches_case"] and not no_answer["touches_case"]
     assert not set(stage0.SCORING) & no_answer.keys()
-    assert (act["rule_in_tail"], act["rule_in_prompt"], act["touches_case"]) == (1, False, True)
-    assert (control["rule_in_tail"], control["rule_in_prompt"], control["touches_case"]) == (0, True, True)
+    assert (act["rule_in_tail"], act["rule_in_prompt_declared"], act["touches_case"]) == (1, False, True)
+    assert (control["rule_in_tail"], control["rule_in_prompt_declared"], control["touches_case"]) == (0, True, True)
+    cohorts = record["totals"]["cohorts"]
+    assert cohorts["action"]["rule_in_prompt_declared"] == 0
+    assert cohorts["correct_action"]["rule_in_prompt_declared"] == 1
     assert covered["out_of_prompt"] and covered["answer_in_query"] and not covered["answer_in_prompt"]
     assert not covered["touches_case"]
     assert (fact["tail_fitted"], fact["tail_left"], fact["summaries_placed"], fact["summaries_left"]) == (2, 1, 1, 0)
-    assert fact["tokens"] > 0 and fact["turns_to_next_compaction"] == 1 and not fact["open"]
-    assert last["turns_to_next_compaction"] == 0 and last["open"] and not fact["embedded"]
+    assert fact["tokens"] > 0 and fact["turns_until_compacted"] == 1 and not fact["open"]
+    assert last["turns_until_compacted"] == 0 and last["open"] and not fact["embedded"]
     assert refused["reason"] == "turn not found"
     assert record["totals"]["flagged_cases"] == [0, 1, 3, 4]
     assert len(record["moments"]) == 3
     read.validate(record, stage0.PUBLIC, "stage0.json")
     with pytest.raises(RehearsalError):
         read.validate({**record, "private": private("leak")}, stage0.PUBLIC, "stage0.json")
+    for row in (control, cohorts["correct_action"]):
+        row["rule_in_prompt"] = row.pop("rule_in_prompt_declared")
+        with pytest.raises(RehearsalError):
+            read.validate(record, stage0.PUBLIC, "stage0.json")
+        row["rule_in_prompt_declared"] = row.pop("rule_in_prompt")
 
 
 @pytest.mark.parametrize("cohort", stage0.COHORTS)
@@ -164,7 +172,9 @@ def test_limit_and_vectors(story, tmp_path):
         asof.create_vector_tables(conn)
         conn.execute("INSERT INTO lcm_chunk_meta (chunk_id, identity_hash, store_id) VALUES (?, ?, ?)",
                      (f"{story.turn}:0", "a", story.turn))
-        conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (f"{story.turn}:0", "a", b"a"))
+        conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (f"{story.turn}:0", "a", bytes(8)))
+        conn.execute("INSERT INTO lcm_embedding_profile (identity_hash, provider, model_name, task, dim) "
+                     "VALUES ('a', 'test', 'test', 'chunk', 2)")
     assert run.main(args_for(story, tmp_path, "--limit", 1, "--carry-vectors")) == 0
     record = record_at(tmp_path)
     assert len(record["moments"]) == 1 and len(record["cases"]) == 6
@@ -188,46 +198,99 @@ def test_empty_answers(story, field, value):
         stage0.cases_from(story.path)
 
 
-@pytest.mark.parametrize("malformed", [False, True])
-def test_compaction_after_rotation(tmp_path, malformed):
+@pytest.mark.parametrize("covering_session", ["successor", "other", None])
+@pytest.mark.parametrize("malformed", [None, "not-json", "object", "scalar"])
+def test_compaction_after_rotation(tmp_path, covering_session, malformed):
     db, home = tmp_path / "rotation.sqlite3", tmp_path / "home"
     home.mkdir()
     with fixture.Clock() as clock, ExitStack() as stack:
         w = fixture.Writer(db, home, clock, stack)
+        older = w.say("old", "c", "user", "older")
         turn = w.say("old", "c", "user", "turn")
         w.summarize("old", [turn], "same time", created_at=clock.now)
-        other = w.say("other", "other", "user", "unrelated")
-        w.summarize("other", [other], "unrelated summary")
-        w.say("old", "c", "user", "before compaction")
-        w.summarize("old", [turn], "later summary")
-        w.say("old", "c", "user", "after compaction")
         w.rotate("old", "successor")
-        w.say("successor", "c", "user", "new session")
+        w.say("successor", "c", "user", "first successor turn")
+        w.summarize("successor", [older], "older rows only")
+        other = w.say("other", "other", "user", "unrelated")
+        unrelated = w.summarize("other", [other], "unrelated summary")
+        w.say("successor", "c", "user", "second successor turn")
+        if covering_session is not None:
+            w.summarize(covering_session, [turn], "covering summary", created_at=clock.now)
+        w.rotate("successor", "next")
+        w.say("next", "c", "user", "after compaction")
     with closing(sqlite3.connect(db)) as conn:
-        if malformed:
-            conn.execute("UPDATE summary_nodes SET source_ids = 'not-json' WHERE summary = 'unrelated summary'")
-        assert stage0.source_turn(conn, turn) == dict(turns_to_next_compaction=1, open=False, embedded=False)
+        if malformed is not None:
+            bad = {"not-json": "not-json", "object": json.dumps({"source": turn}), "scalar": json.dumps(turn)}
+            conn.execute("UPDATE summary_nodes SET source_ids = ? WHERE node_id = ?", (bad[malformed], unrelated))
+        index = asof.Index(conn, home / asof.PAYLOADS, guard_sources=True)
+        assert stage0.source_turn(index, turn) == dict(turns_until_compacted=2 if covering_session else 3,
+                                                      open=covering_session is None, embedded=False)
 
 
-def test_embedding_presence(story):
+def test_compaction_of_older_rows_does_not_close_turn(tmp_path):
+    db, home = tmp_path / "older.sqlite3", tmp_path / "home"
+    home.mkdir()
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        older = w.say("s", "c", "user", "older")
+        turn = w.say("s", "c", "user", "turn")
+        w.summarize("s", [turn], "same instant", created_at=clock.now)
+        w.say("s", "c", "user", "next")
+        w.summarize("s", [older], "older only")
+        w.say("s", "c", "user", "last")
+    with closing(sqlite3.connect(db)) as conn:
+        index = asof.Index(conn, home / asof.PAYLOADS, guard_sources=True)
+        assert stage0.source_turn(index, turn) == dict(turns_until_compacted=2, open=True, embedded=False)
+
+
+def test_compaction_publication_time(tmp_path):
+    db, home = tmp_path / "publication.sqlite3", tmp_path / "home"
+    home.mkdir()
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        created = clock.now
+        turn = w.say("s", "c", "user", "turn")
+        w.say("s", "c", "user", "before publication")
+        w.summarize("s", [turn], "published later", created_at=created, level=1)
+        w.say("s", "c", "user", "after publication")
+    with closing(sqlite3.connect(db)) as conn:
+        index = asof.Index(conn, home / asof.PAYLOADS, guard_sources=True)
+        assert stage0.source_turn(index, turn) == dict(turns_until_compacted=1, open=False, embedded=False)
+
+
+@pytest.mark.parametrize("imported_turn", [False, True])
+def test_compaction_import_clock(story, imported_turn):
+    with closing(sqlite3.connect(story.db)) as conn:
+        conn.execute("CREATE TABLE lcm_imported_messages (target_store_id INTEGER, imported_at REAL)")
+        after, = conn.execute("SELECT max(ingested_at) FROM messages").fetchone()
+        conn.execute("INSERT INTO lcm_imported_messages VALUES (?, ?)",
+                     (story.turn if imported_turn else story.between, after + 1))
+        index = asof.Index(conn, story.payloads, guard_sources=True)
+        assert stage0.source_turn(index, story.turn) == dict(turns_until_compacted=13 if imported_turn else 0,
+                                                            open=imported_turn, embedded=False)
+
+
+@pytest.mark.parametrize("dtype, size", [("float32", 8), ("int8", 6)])
+def test_embedding_presence(story, dtype, size):
     with closing(sqlite3.connect(story.db)) as conn, conn:
         asof.create_vector_tables(conn)
-        def chunk(turn, identity, archived=0, vector=True):
+        def chunk(turn, identity, archived=0, vector=True, length=size):
             key = (f"{turn}:0", identity)
             conn.execute("INSERT INTO lcm_chunk_meta (chunk_id, identity_hash, store_id, archived) VALUES (?, ?, ?, ?)",
                          (*key, turn, archived))
             if vector:
-                conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (*key, b"a"))
+                conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, ?, ?)", (*key, bytes(length)))
         def profile(identity, task, stamp, active=1, archived_at=None):
             conn.execute("INSERT INTO lcm_embedding_profile (identity_hash, provider, model_name, task, registered_at, "
-                         "active, archived_at) VALUES (?, 'test', 'test', ?, ?, ?, ?)",
-                         (identity, task, stamp, active, archived_at))
+                         "active, archived_at, dim, dtype) VALUES (?, 'test', 'test', ?, ?, ?, ?, 2, ?)",
+                         (identity, task, stamp, active, archived_at, dtype))
         chunk(story.turn, "retired")
         chunk(story.gap, "current", archived=1)
         chunk(story.gap2, "current")
         chunk(story.first, "current", vector=False)
         conn.execute("INSERT INTO lcm_chunk_binary VALUES (?, ?, ?)", (f"{story.first}:0", "current", b"a"))
-        assert stage0.source_turn(conn, story.turn)["embedded"]  # no profile metadata
+        index = asof.Index(conn, story.payloads, guard_sources=True)
+        assert not stage0.source_turn(index, story.turn)["embedded"]  # no profile metadata
         profile("retired", "chunk", "5", active=0)
         profile("current", "chunk+prefix", "2")
         profile("summary", "summary", "3")
@@ -236,9 +299,27 @@ def test_embedding_presence(story):
         chunk(story.between, "summary")
         chunk(story.later[0], "older")
         chunk(story.later[1], "archived")
-        assert [stage0.source_turn(conn, i)["embedded"] for i in
-                (story.turn, story.gap, story.gap2, story.first, story.between, *story.later[:2])] == [
-                    False, False, True, False, False, False, False]
+        chunk(story.later[2], "current", length=1)
+        assert [stage0.source_turn(index, i)["embedded"] for i in
+                (story.turn, story.gap, story.gap2, story.first, story.between, *story.later[:3])] == [
+                    False, False, True, False, False, False, False, False]
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "inactive", "summary"])
+def test_embedding_requires_chunk_profile(story, state):
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        asof.create_vector_tables(conn)
+        conn.execute("INSERT INTO lcm_chunk_meta (chunk_id, identity_hash, store_id) VALUES (?, 'a', ?)",
+                     (f"{story.turn}:0", story.turn))
+        conn.execute("INSERT INTO lcm_chunk_vectors VALUES (?, 'a', ?)", (f"{story.turn}:0", bytes(8)))
+        if state == "missing":
+            conn.execute("DROP TABLE lcm_embedding_profile")
+        elif state in ("inactive", "summary"):
+            conn.execute("INSERT INTO lcm_embedding_profile (identity_hash, provider, model_name, task, dim, active) "
+                         "VALUES ('a', 'test', 'test', ?, 2, ?)",
+                         ("summary" if state == "summary" else "chunk", int(state == "summary")))
+        index = asof.Index(conn, story.payloads, guard_sources=True)
+        assert not stage0.source_turn(index, story.turn)["embedded"]
 
 
 def sample_args(story, out, *extra):
