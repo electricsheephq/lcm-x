@@ -284,6 +284,9 @@ target ranks. The proposed block and action reminder use raw chunk hydration (be
 the list is up to ten distinct eligible raw rows from the product's recall candidate pool, ordered by best returned
 chunk cosine, with FTS membership, rendered-item token counts and rule matches for reminders. Rows still in the
 fitted tail are excluded. FTS-only rows without a returned cosine do not enter the similarity-ranked list.
+`pool` says how many chunks the
+product returned, of how many it would return at most, and how many of their rows are eligible: rows still in the
+prompt take places too. A scan that the time limit cut short is `scan_cut`, never a list.
 Eligible rows with and without a usable vector are counted separately. No floor or token/item cap is applied to
 these lists. Groups retain their zero-based group numbers; `--ungrouped N` adds separate moments for the first N
 selected groups. `--boundary UTC` labels each built moment before/after (equality is after) and refuses scored cases

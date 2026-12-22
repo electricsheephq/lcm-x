@@ -118,6 +118,7 @@ def test_local_recall_blocks_and_reminders(story, fake, tmp_path, capsys, monkey
     assert candidates[0]["similarity"] == 1.0 > candidates[1]["similarity"]
     assert all(c["row"] != story.tail for c in candidates)
     assert fact["changed"]["eligible_with_vector"] == 2 and fact["changed"]["eligible_without_vector"] == 0
+    assert fact["changed"]["pool"] == dict(limit=80, chunks=3, rows=3, eligible_rows=2)  # the tail's row takes a place
     assert action["calls"]["calls_nested"] == action["calls"]["calls_malformed"] == 1
     [reminder] = action["reminders"]
     assert reminder["position"] == [0, 0] and reminder["row"] == story.act
@@ -171,6 +172,22 @@ def test_vector_failure_keeps_text(story, fake, monkeypatch, tmp_path, mode):
     fact = measure(story, tmp_path)["arms"]["rows"][0]["reactive"]
     assert fact["text"]["hits"] > 0 and "hits" not in fact["vector"]
     assert fact["vector"]["reason"] == ("provider_error" if mode == "error" else "no_vectors")
+
+
+def test_a_scan_cut_short_is_no_measurement(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm.readonly_store import ReadOnlyVectorStore
+
+    whole = ReadOnlyVectorStore.knn_chunks
+
+    def cut(*args, **kwargs):
+        result = whole(*args, **kwargs)
+        result.coverage = "bounded"
+        return result
+
+    monkeypatch.setattr(ReadOnlyVectorStore, "knn_chunks", cut)
+    row = measure(story, tmp_path)["arms"]["rows"][0]
+    assert row["changed"]["reason"] == "scan_cut" and "candidates" not in row["changed"]
+    assert row["reactive"]["vector"]["coverage"]["chunk"] == "bounded" and row["reactive"]["vector"]["hits"]  # as the agent gets it
 
 
 def test_real_guard_in_child(story, tmp_path):

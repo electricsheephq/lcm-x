@@ -21,7 +21,8 @@ from . import asof, clock, prompt, stage0, stage0_embed, stage0_local
 
 TARGETS = ("sources", "old", "new", "rule")
 REASONS = (*stage0.REASONS, "after_boundary", "no_question", "no_vectors", "vector_not_run", "provider_error",
-           "cache_miss", "recall_error", "no_calls", "empty_query", "missing_action", "structured_argument", "kept_out")
+           "cache_miss", "recall_error", "no_calls", "empty_query", "missing_action", "structured_argument", "kept_out",
+           "scan_cut")
 COVERAGE = ("ok", "full", "bounded", "full_approx", "none", "disabled")
 
 
@@ -39,7 +40,9 @@ BLOCK = {**DIAGNOSTICS, "injected": bool, "why": ("injected", "skipped", "timeou
          "items": int, "tokens": int, "hit_ranks": RANKS}
 CANDIDATE = {"row": int, "role": ("user", "assistant", "tool", "system", "other"), "similarity": read.number,
              "tokens": int, "text_arm": bool, "rule_like?": bool}
-CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "eligible_with_vector": int,
+# The product returns its nearest chunks up to a limit; rows still in the prompt take places among them.
+POOL = dict.fromkeys(("limit", "chunks", "rows", "eligible_rows"), int)
+CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "pool?": POOL, "eligible_with_vector": int,
            "eligible_without_vector": int}
 CALLS = {"calls_seen": int, "calls_malformed": int, "calls_nested": int, "turns_without_calls": int,
          "structured_arguments": int}
@@ -338,6 +341,7 @@ class Arms:
             return result
 
         def chunk_hits(*args, **kwargs):
+            self.pool_limit = kwargs["knn_limit"]
             result = hydrate(*args, **kwargs)
             chunks.extend(result)
             return result
@@ -375,6 +379,8 @@ class Arms:
             vector_arms = {"summary", "chunk"} if self.include == "all" else {"chunk"}
             if any(self.diag["coverage"].get(arm) not in ("full", "bounded", "full_approx") for arm in vector_arms):
                 self.diag.setdefault("reason", "no_vectors")
+            elif self.include == "verbatim" and self.diag["coverage"]["chunk"] == "bounded":
+                self.diag.setdefault("reason", "scan_cut")  # part of the store was not looked at: no measurement
             if re.search(r"readonly|read-only", payload.get("degraded_reason", ""), re.I):
                 raise RehearsalError("read-only store refused vector recall")
         if payload.get("error"):
@@ -447,6 +453,8 @@ class Arms:
         if "reason" in result:
             return result
         text_rows = {hit["store_id"] for hit in fts}
+        pool = {hit["store_id"] for hit, _ in chunks}
+        result["pool"] = dict(limit=self.pool_limit if chunks else 0, chunks=len(chunks), rows=len(pool), eligible_rows=len(pool & eligible))
         candidates, seen = [], set()
         for hit, similarity in sorted(chunks, key=lambda pair: -pair[1]):
             row = hit["store_id"]
