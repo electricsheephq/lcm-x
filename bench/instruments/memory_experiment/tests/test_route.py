@@ -235,7 +235,8 @@ def test_the_server_answers_every_call_as_the_gate_in_this_process(built, tmp_pa
     assert got[20:] == [(reader.NO_CALL, False)] * 3  # past the limit the case ends
     assert any(refused for _, refused in got[:5])  # a tool the arm does not have is refused at the call
     entries = [json.loads(line) for line in log.read_text().splitlines()]
-    assert set(entries[0]["environment"]) <= {"PATH", "HOME", "HERMES_HOME", "LANG", "LC_ALL", "TMPDIR"}  # R9.4
+    assert set(entries[0]["environment"]) <= {"PATH", "HOME", "HERMES_HOME", "LANG", "LC_ALL", "TMPDIR",
+                                              "ORT_DISABLE_TELEMETRY"}  # R9.4; the last is set by LCM-X itself (#3769)
     assert entries[-1]["stop"] == "call limit" and [e for e in entries if "tool" in e][-1]["tool_calls"] == reader.LIMIT
     assert "beans" not in log.read_text()  # the log holds sizes, flags and hashes, no argument and no answer
     assert stat.S_IMODE(log.stat().st_mode) == 0o600

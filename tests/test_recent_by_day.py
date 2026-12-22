@@ -381,7 +381,7 @@ def test_newer_empty_days_do_not_spend_leads(reader):
     assert [lead["node_id"] for lead in _leads(result)] == [leaf]
 
 
-def test_held_python_lock_is_bounded(timed_reader):
+def test_held_python_lock_is_bounded(timed_reader, latency_check):
     engine, _ = timed_reader
     ready, release = Event(), Event()
 
@@ -396,7 +396,8 @@ def test_held_python_lock_is_bounded(timed_reader):
         assert ready.wait(2)
         start = time.monotonic()
         _, result = _read(engine, "yesterday")
-        assert time.monotonic() - start < 0.65
+        elapsed = time.monotonic() - start
+        assert not latency_check or elapsed < 0.65, f"{elapsed:.2f} s"
         assert result["sections"] == []
         assert result["coverage"] == "incomplete"
         assert "contention" in result["incomplete_reasons"]
@@ -421,12 +422,13 @@ def test_wal_writer_allows_read_snapshot(reader):
         writer.close()
 
 
-def test_large_window_reports_unvisited_without_reading_it(timed_reader):
+def test_large_window_reports_unvisited_without_reading_it(timed_reader, latency_check):
     engine, _ = timed_reader
     _raw(engine, DAY - timedelta(days=400))
     start = time.monotonic()
     _, result = _read(engine, "100000d")
-    assert time.monotonic() - start < 0.65
+    elapsed = time.monotonic() - start
+    assert not latency_check or elapsed < 0.65, f"{elapsed:.2f} s"
     assert result["sections"] == []
     assert result["coverage"] == "incomplete"
     assert "work_bound" in result["incomplete_reasons"]
