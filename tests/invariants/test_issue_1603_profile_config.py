@@ -357,6 +357,10 @@ def test_environment_read_inventory():
             "identity check to distinguish routed snapshot from process mapping",
         ("config.py", "containment_base_dir"): "LCM_HERMES_BASE_DIR: operator containment root stays process-wide",
         ("embedding_provider.py", "__init__"): "FASTEMBED_CACHE_PATH: process-wide model download cache",
+        ("embedding_provider.py", "_ort_reports_allowed"):
+            "ORT_DISABLE_TELEMETRY: ONNX Runtime's own process-wide switch, not profile configuration (#3769)",
+        ("embedding_provider.py", "_switch_off_ort_reports"):
+            "ORT_DISABLE_TELEMETRY: ONNX Runtime's own process-wide switch, not profile configuration (#3769)",
         ("inactive_record.py", "_process_start"): "LC_ALL=C subprocess for ps process identity, not profile configuration",
         ("runtime_identity.py", "_git"):
             "GIT_OPTIONAL_LOCKS=0 subprocess for the git status probe: the process environment is passed through "

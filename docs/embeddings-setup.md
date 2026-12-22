@@ -129,6 +129,22 @@ To load it from another cache, for example one shared, read-only
 cache for several profiles, set fastembed's own `FASTEMBED_CACHE_PATH` (default: the user cache directory).
 Pre-seed a read-only cache: `warmup` cannot download into it.
 
+### ONNX Runtime usage reports
+
+FastEmbed runs on Microsoft's ONNX Runtime. On macOS and Linux that library sends usage reports to Microsoft
+by default from version 1.29.0: details of the computer, an install id, facts about the model, speed, and error
+messages of the library. We found no message text in the reports we read (#3769). LCM-X sets
+`ORT_DISABLE_TELEMETRY=1` when it loads, which stops them. To allow the reports, set `ORT_DISABLE_TELEMETRY=0`
+yourself.
+
+If another plugin loads ONNX Runtime before LCM-X, that comes too late, and the log says so. Set
+`ORT_DISABLE_TELEMETRY=1` in the environment that starts Hermes instead.
+
+On Windows the library can use the reporting built into Windows, which the variable does not control. There
+LCM-X calls the library's own off switch right after loading it, so a first start-up event can still be recorded.
+
+FastEmbed 0.10.0 and newer also switch the reports off.
+
 ### Install consent, updates and recovery
 
 `scripts/install.sh` links LCM-X core and its skill as before, enables the core
@@ -162,7 +178,7 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7
+The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8
 and the pinned upstream main. All have the shared plugin manager, so the
 questions and the printed command above apply to each. An older Hermes with
 the legacy dependency installer (for LCM-X v0.32.x, the last release line that

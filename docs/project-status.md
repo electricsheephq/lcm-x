@@ -12,7 +12,7 @@ The project is **LCM-X — Lossless Context Memory eXtension**. From v0.24.0 (#4
 | Plugin manifest and install directory | `hermes-lcm-x` (legacy, v0.23.x and earlier: `hermes-lcm`) |
 | Runtime context engine | `lcm-x` (legacy alias `lcm` accepted with a deprecation warning) |
 | Bundled skill | `hermes-lcm` (unchanged) |
-| Latest stable at the v0.34.0 cut | `v0.33.2@b431b8db99a90be0eba150bbd99b41e4d1b83bbf` (ships `hermes-lcm-x` / `lcm-x`) |
+| Latest stable at the v0.34.1 cut | `v0.34.0@eb5b96f4c33f203fd2e2663add8f706bfe5985fa` (ships `hermes-lcm-x` / `lcm-x`) |
 
 The rename is a breaking change with a documented migration path; see the operator guide's migration section. Historical notes and upstream evidence retain the names and identities used when they were created.
 
@@ -20,7 +20,17 @@ The rename is a breaking change with a documented migration path; see the operat
 
 Each release since v0.27.0 has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) goes back to v0.16.
 
-v0.34.0 is a minor release cut from main. It requires Hermes 1.0.3 or newer,
+v0.34.1 is a patch release on v0.34.0. It requires Hermes 1.0.3 or newer, as v0.34.0 does.
+When LCM-X loads, it sets `ORT_DISABLE_TELEMETRY=1`, so that ONNX Runtime, the library behind
+the default local embeddings, sends no usage reports (#3770, for #3769). Set it to `0` yourself to
+keep them. No other setting, default, table or column changes. Real-host CI also checks Hermes 1.0.8 (#3775).
+
+To go back, stop every Hermes process, reinstall v0.34.0 with
+`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref eb5b96f4c33f203fd2e2663add8f706bfe5985fa`
+and keep the database. If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.34.0`
+in that checkout in place of reinstalling. Then start the processes again.
+
+v0.34.0, published on 22 December 2026, is a minor release cut from main. It requires Hermes 1.0.3 or newer,
 as v0.33.2 does. Real-host CI also checks Hermes 1.0.7 (#3716).
 
 - With a positive `LCM_MAX_ASSEMBLY_TOKENS` or `LCM_RESERVE_TOKENS_FLOOR`,
@@ -38,7 +48,7 @@ as v0.33.2 does. Real-host CI also checks Hermes 1.0.7 (#3716).
 Existing defaults stay the same. `LCM_COVER_NOTES_ENABLED` defaults to off
 and `LCM_RETENTION_ARCHIVE_DAYS` defaults to 30. There are no table or column changes.
 
-Stop every Hermes process, then reinstall v0.33.2 with
+To go back from v0.34.0, stop every Hermes process, then reinstall v0.33.2 with
 `hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref b431b8db99a90be0eba150bbd99b41e4d1b83bbf`
 and keep the database.
 If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.33.2`

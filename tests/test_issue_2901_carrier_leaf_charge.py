@@ -68,10 +68,11 @@ def walks(tmp_path_factory):
     grid.PATCHES.setdefault("old_charge_2901", OLD_CHARGE)
     extra = grid._extra_paths()
     with pytest.MonkeyPatch.context() as patch:
-        if not any((Path(entry) / "agent" / "context_engine.py").is_file() for entry in extra):
+        if not any((Path(entry) / "agent" / name).is_file() for entry in extra for name in grid.HOST_LAYOUTS):
             # CI writes the host stub at the repo root, inside the tree the runner may not import from: hand it a copy.
             import agent.context_engine as host
-            shutil.copytree(Path(host.__file__).parent, out / "host" / "agent")
+            package = next(path for path in Path(host.__file__).parents if path.name == "agent")
+            shutil.copytree(package, out / "host" / "agent")
             patch.setattr(grid, "_extra_paths", lambda: [*extra, str(out / "host")])
         return {"new": grid._run(grid.CAND_TREE, cells, out, "new")["by_cell"],
                 "old": grid._run(grid.CAND_TREE, cells, out, "old", patch="old_charge_2901")["by_cell"]}
