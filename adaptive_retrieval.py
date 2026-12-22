@@ -592,6 +592,14 @@ def _extract_search_leads(
                     bounded = bounded_value(value[key])
                     if bounded not in (None, ""):
                         lead[key] = bounded
+            if value.get("tool") == "lcm_load_session" and "session_id" in lead:
+                lead["tool"] = "lcm_load_session"
+                for key in ("time_from", "time_to"):
+                    bound = value.get(key)
+                    if type(bound) in (int, float) and bounded_value(bound) is not None:
+                        lead[key] = bound
+                if isinstance(value.get("partial"), bool):
+                    lead["partial"] = value["partial"]
             expand_args = value.get("expand_args")
             if isinstance(expand_args, Mapping):
                 bounded_args = {

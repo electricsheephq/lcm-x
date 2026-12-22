@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 
 import pytest
@@ -14,6 +15,7 @@ from hermes_lcm.adaptive_retrieval import (
     MAX_REQUIREMENTS,
     MAX_RETRIEVAL_ROUNDS,
     EvidenceRequirement,
+    _extract_search_leads,
     requirements_digest,
 )
 from hermes_lcm.config import LCMConfig
@@ -513,6 +515,31 @@ def test_invalid_computation_returns_evidence_only_fallback(tmp_path):
         assert result["evidence"][0]["citation"] == citation
     finally:
         engine.shutdown()
+
+
+def test_load_rest_search_leads_keep_distinct_time_bounds():
+    first = {"tool": "lcm_load_session", "session_id": "session-a",
+             "time_from": 100, "time_to": 200.5, "partial": True}
+    second = {"tool": "lcm_load_session", "session_id": "session-a",
+              "time_from": 86400, "time_to": 86500, "partial": False}
+    grep = {"tool": "lcm_grep", "session_id": "session-grep", "store_id": 3,
+            "snippet": "match", "time_from": 100, "time_to": 200, "partial": True}
+    leads = _extract_search_leads({"sections": [
+        {"uncovered": {"load_rest": [first]}},
+        {"uncovered": {"load_rest": [second]}},
+    ], "hits": [grep]}, exact_store_ids=set())
+    assert [lead.payload for lead in leads] == [first, second, {
+        "session_id": "session-grep", "store_id": 3, "snippet": "match",
+    }]
+    assert leads[0].lead_id != leads[1].lead_id
+    assert leads[2].lead_id == hashlib.sha256(
+        b'{"session_id":"session-grep","snippet":"match","store_id":3}'
+    ).hexdigest()
+
+    for bad_from, bad_to, bad_partial in [(True, "200", 1), (float("nan"), float("inf"), "true")]:
+        malformed = dict(first, time_from=bad_from, time_to=bad_to, partial=bad_partial)
+        lead, = _extract_search_leads(malformed, exact_store_ids=set())
+        assert lead.payload == {"session_id": "session-a", "tool": "lcm_load_session"}
 
 
 def test_summary_handle_is_bounded_lead_progress_not_evidence(

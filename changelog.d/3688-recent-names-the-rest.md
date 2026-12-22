@@ -1,1 +1,1 @@
-- Fix: when `lcm_recent` leaves out messages of a day that has no summary yet, its answer now names the `lcm_load_session` call, with session and times filled in, that returns the rest. Before, only the three newest could be opened from the answer (#3688).
+- Fix: when `lcm_recent` leaves out uncovered messages of a day, its answer now names `lcm_load_session` calls with session and times filled in for up to four sessions, when there is room. Before, only the three newest could be opened from the answer (#3688).
