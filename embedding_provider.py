@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 import urllib.error
@@ -31,6 +32,12 @@ from .config import companion_enable_command, effective_embedding_model, LCMConf
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
+
+# ONNX Runtime (>= 1.29.0) reports usage to Microsoft unless this is set before it
+# first loads (#3769). A value the user set, such as 0, is kept.
+_ORT_SWITCH = "ORT_DISABLE_TELEMETRY"
+_ORT_LOADED_FIRST = "onnxruntime" in sys.modules and _ORT_SWITCH not in os.environ
+os.environ.setdefault(_ORT_SWITCH, "1")
 
 _VOYAGE_URL = "https://api.voyageai.com/v1/embeddings"
 # Contextualized-chunk models (voyage-context-*) live ONLY on this endpoint;
@@ -1820,7 +1827,23 @@ def _load_fastembed():
     """Import the optional dependency in one patchable location."""
     from fastembed import TextEmbedding
 
+    if os.environ.get(_ORT_SWITCH, "1").lower() not in ("0", "false"):
+        _quiet_onnxruntime()
     return TextEmbedding
+
+
+def _quiet_onnxruntime() -> None:
+    """Also cover Windows, and a runtime that another plugin loaded first (#3769)."""
+    try:
+        import onnxruntime
+
+        onnxruntime.disable_telemetry_events()
+    except Exception:  # an older or partial runtime: the variable above still applies
+        logger.debug("ONNX Runtime usage reports could not be switched off by call", exc_info=True)
+    if _ORT_LOADED_FIRST:
+        logger.warning(
+            "ONNX Runtime was loaded before LCM-X, so it may already have sent a usage report to Microsoft "
+            "(no message text). Set %s=1 in the environment that starts Hermes to prevent it.", _ORT_SWITCH)
 
 
 class OpenAICompatibleProvider(_ResilientProvider):

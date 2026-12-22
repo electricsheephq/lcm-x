@@ -141,8 +141,10 @@ byte-compatible default — semantic is per-call opt-in.
 
 ## Profile: fully local / air-gapped
 
-No bytes leave the machine. Pair with a local Hermes auxiliary model so
-summarization is local too.
+No message text leaves the machine. Pair with a local Hermes auxiliary model so
+summarization is local too. LCM-X also switches off the usage reports of ONNX Runtime,
+the library behind FastEmbed (see [Embeddings setup](embeddings-setup.md#onnx-runtime-usage-reports)).
+The model itself is downloaded once.
 
 ```bash
 # Default true; kept explicit for older versions.
