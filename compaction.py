@@ -2349,8 +2349,8 @@ class CompactionMixin:
                           dependent_reply_message_ids, *, placed_only: bool = False):
         """What a leaf summarised from ``compacted_chunk`` consumes (the leaf loop's derivation; #787 promotion
         matches a prepared leaf with it): the compacted rows as host rows, their positions in the selected chunk,
-        the consumed host prefix, the summary lineage ids and the consumed store ids. ``placed_only`` matches
-        without the messages that the whole list leaves unplaced (#1555)."""
+        the consumed host prefix, the summary lineage ids and the consumed store ids. ``placed_only`` takes
+        each message's row from the match of the whole list and leaves out the unplaced ones (#1555, #3761)."""
         anchor_claimed_ids = sorted({  # #436 R4: only claims whose text the summarizer actually read
             store_id for message in compacted_chunk for store_id in anchor_claims.get(id(message), ())
         })
@@ -2381,9 +2381,9 @@ class CompactionMixin:
         if placed_only:
             source_lineage_chunk, consumed_chunk = (
                 [message for message in rows if id(message) in full_map] for rows in (source_lineage_chunk, consumed_chunk))
-        source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk, full_map)
+        source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk, full_map, placed_only=placed_only)
         source_store_ids = sorted(dict.fromkeys(source_store_ids + anchor_claimed_ids))
-        consumed_store_ids = self._get_store_ids_for_messages(consumed_chunk, full_map)
+        consumed_store_ids = self._get_store_ids_for_messages(consumed_chunk, full_map, placed_only=placed_only)
         consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids + anchor_claimed_ids))
         return compacted_chunk, compacted_positions, source_lookup_chunk, source_store_ids, consumed_store_ids
 
@@ -5288,16 +5288,15 @@ class CompactionMixin:
         return "next", None
 
     def _matched_leaf_consumption(self, leaf: _LeafState, compacted_chunk, dependents: set[int]):
-        """What the leaf consumes, and whether it was matched a second time without the unplaced messages."""
+        """What the leaf consumes, and whether its rows were taken from the match of the whole list instead."""
         arguments = (leaf.selected_raw_chunk, compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims, dependents)
         consumption = self._leaf_consumption(*arguments)
-        placed = self._compress_run.store_ids_by_message_id or {}
         rematched = (leaf.prepared is None and bool(leaf.summary_input_chunk)
-                     and any(id(message) not in placed for message in consumption[2])
                      and self._leaf_leaves_a_gap(leaf, consumption[4]))
         if rematched:
             # #1555: the chunk alone is matched a second time, and a copy that a summary already covers can take the row of
-            # a later message with the same text. The rows behind it are then skipped, and the publication refuses the leaf.
+            # a later message with the same text. #3761: so can a large tool result that is stored twice, because alone it
+            # prefers its latest copy. The rows between are then skipped, and the publication refuses the leaf.
             consumption = self._leaf_consumption(*arguments, placed_only=True)
         return consumption, rematched
 

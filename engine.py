@@ -11587,11 +11587,14 @@ class LCMEngine(
             "[Externalized payload: kind=raw_payload;"
         )
 
-    def _get_store_ids_for_messages(self, messages: List[Dict[str, Any]], full_map=None) -> List[int]:
+    def _get_store_ids_for_messages(
+        self, messages: List[Dict[str, Any]], full_map=None, *, placed_only: bool = False,
+    ) -> List[int]:
+        """The stored rows of ``messages``, matched on their own, or with ``placed_only`` as ``full_map`` placed them (#3761)."""
         if _strict_reset_attribution.get() is self:
             direct = full_map if full_map is not None else self._compress_run.store_ids_by_message_id or {}
             return [direct[id(message)] for message in messages if id(message) in direct]
-        ids_by_message_id = self._get_store_id_map_for_messages(messages)
+        ids_by_message_id = full_map if placed_only else self._get_store_id_map_for_messages(messages)
         ids = [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
         return ids if full_map is None else self._with_merge_append_bases(ids, set(full_map.values()))
 
