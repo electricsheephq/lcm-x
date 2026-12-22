@@ -954,7 +954,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             sanitized, removed_codes = _remove_stamp_codes(sanitized, stamp_code)
         faults: list[str] = []
         source = prompt.partition(_SUMMARY_CONTENT_SEPARATOR)[2] if contract_nonce else ""
-        validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens, source, faults)
+        usual_limit = getattr(_summary_call, "usual_limit", None) or max_tokens  # the shortest accepted body follows it
+        validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, usual_limit, source, faults)
         if sanitized and contract_nonce and not validated:
             _summary_call.contract = failed_check
             _summary_call.fault = faults[0]
@@ -1281,8 +1282,8 @@ class CutReplies:
 
     def level_2_limit(self, route_key: str, usual: int, left: float, later: list[str],
                       budget: "ForegroundBudget | None") -> int:
-        """``usual``, or more for a cut route. ``left``: seconds until the call must have ended."""
-        if route_key not in self.routes or self.level_1_limit <= usual:
+        """For a cut route: ``usual`` or more. ``left``: seconds until the call must have ended."""
+        if self.level_1_limit <= usual:
             return usual
         wall = self.walls[route_key]
         free = left - _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS  # level 3 needs as much (#666)
@@ -1425,8 +1426,10 @@ def _invoke_summary_llm_routes(
         if catchup_refusal:
             catchup_deadline = min(budget.step_deadline - budget.leaf_reserve, time.monotonic() + call_timeout)
             budget.catchup_call_deadline = catchup_deadline
-        output_limit = max_tokens
-        if cut_replies is not None and cut_replies.level_1_limit and not catchup_refusal:
+        output_limit, usual_limit = max_tokens, None
+        if (cut_replies is not None and cut_replies.level_1_limit and route_key in cut_replies.routes
+                and not catchup_refusal):
+            usual_limit = max_tokens
             left = float("inf") if call_timeout is None else call_timeout
             later = [route_key_prefix + model for model in chain[position + 1:]]
             if budget is not None:
@@ -1439,6 +1442,7 @@ def _invoke_summary_llm_routes(
                             candidate_model or _DEFAULT_ROUTE_KEY, output_limit, max_tokens)
         previous_prep = getattr(_summary_call, "prep", False)
         _summary_call.prep = wrap is not None
+        _summary_call.usual_limit = usual_limit  # #3752: set only for a call whose limit ``cut_replies`` chose
         try:
             attempt = invoke(
                 prompt, output_limit, model=candidate_model, timeout=call_timeout,
@@ -1446,6 +1450,7 @@ def _invoke_summary_llm_routes(
             )
         finally:
             _summary_call.prep = previous_prep
+            _summary_call.usual_limit = None
             if catchup_refusal:
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error

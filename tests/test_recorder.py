@@ -21,6 +21,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -2565,26 +2566,76 @@ def test_2263_09_summary_key_miss_is_difference(recorded, lab):
     assert any(d[0] == "summary_key_miss" for d in rep.diffs)
 
 
-@needs312
-@pytest.mark.parametrize("cut", [True, False], ids=["after-a-cut-reply", "ordinary"])
-def test_3752_only_the_call_after_a_cut_reply_may_have_another_limit(recorded, lab, cut):
-    """After a cut reply the limit of level 2 follows the time left, which a replay does not repeat."""
-    replayer = Replayer({"events": []}, recorded["module"], recorded["ctx"], recorded["reader"], None)
+def _record_and_replay_3752(recorded, scripts, *, change=None):
+    """Summarize a text once per script (the same text, or one each with ``change``), then again from the recorded replies. A reply is ``(text, fault,
+    seconds)``. The seconds are recorded as unknown, as without a budget, so level 2's limit differs in the replay."""
+    module = recorded["module"]
+    escalation = importlib.import_module(module.__name__ + ".escalation")
+    attempt = importlib.import_module(module.__name__ + ".summary_attempt")
+    replayer, live = Replayer({"events": []}, module, recorded["ctx"], recorded["reader"], None), escalation._invoke_summary_attempt
+    replies = iter([reply for script in scripts for reply in script])
 
-    def event(prompt, limit, text, fault):
-        args = {"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "model": "m", "max_tokens": limit}
-        return {"kind": "summary", "args": args, "result": {
-            "text": text, "fault": fault, "contract": "", "route": {}, "error": None, "timing": [0.0, 1.0, False]}}
-    events = [event("one", 100, None, "cut_at_limit" if cut else "no_hint"), event("two", 80, "done", ""),
-              event("three", 100, "next", "")]
-    for each in events:
-        replayer.pool[replayer._key(each["args"])].append(each)
-        replayer.root_attempts.append(each)
-    assert replayer.summary("one", 100, model="m").text is None
-    assert replayer.summary("two", 95, model="m").text == "done"
-    assert replayer.key_misses == (0 if cut else 1)
-    replayer.summary("three", 60, model="m")  # the next summary starts with an ordinary call again
-    assert replayer.key_misses == (1 if cut else 2)
+    def invoke(prompt, max_tokens, model="", timeout=None, reasoning_effort="", *, budget=None):
+        reply, fault, seconds = next(replies)
+        args = {"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "model": model, "max_tokens": max_tokens}
+        event = {"kind": "summary", "args": args, "result": {"text": reply, "fault": fault, "contract": "", "route": {},
+                                                             "error": None, "timing": [0.0, None, False]}}
+        replayer.pool[replayer._key(args)].append(event)
+        roots[-1].append(event)
+        return attempt.SummaryAttempt(text=reply, error=None, route={}, contract="", fault=fault,
+                                      timing=attempt.SummaryTiming(0.0, seconds, False))
+
+    def summarize(n):
+        text = "Decisions and their details. " * 60 + ("" if change is None else f"Part {n}.")
+        return escalation.summarize_with_escalation(text, escalation.count_tokens(text), 80, model="a",
+                                                    fallback_models=["b"], timeout=60)[0]
+    roots, got = [], []
+    try:
+        escalation._invoke_summary_attempt = invoke
+        for n in range(len(scripts)):
+            roots.append([])
+            got.append(summarize(n))
+        if change is not None:
+            change(replayer, roots)
+        escalation._invoke_summary_attempt = replayer.summary
+        for n, root in enumerate(roots):
+            replayer.root_attempts = deque(root)
+            assert summarize(n) == got[n]
+            assert not replayer.root_attempts
+    finally:
+        escalation._invoke_summary_attempt = live
+    return replayer.key_misses, [[event["args"]["max_tokens"] for event in root] for root in roots]
+
+
+LONG_3752 = ("Decisions and their details. " * 70, "", 1.0)  # not shorter than the source: not accepted
+
+
+@needs312
+@pytest.mark.parametrize("scripts,limits", [
+    # two summaries of the same text: the second one's limit is the one that the first asks for in the replay
+    ([[(None, "cut_at_limit", 59.0), (None, "no_hint", 1.0), ("first", "", 1.0)],
+      [(None, "cut_at_limit", 1.0), (None, "no_hint", 1.0), ("second", "", 1.0)]], [[160, 160, 80], [160, 160, 160]]),
+    # another model's text is not accepted: level 2 still follows
+    ([[(None, "cut_at_limit", 59.0), LONG_3752, ("done", "", 1.0)]], [[160, 160, 80]]),
+    ([[(None, "no_hint", 1.0), (None, "cut_at_limit", 40.0), LONG_3752, ("done", "", 1.0)]], [[160, 160, 80, 135]]),
+], ids=["same-text-twice", "level-1-not-shorter", "level-2-not-shorter"])
+def test_3752_a_replay_accepts_another_limit_after_a_cut_reply(recorded, lab, scripts, limits):
+    assert _record_and_replay_3752(recorded, scripts) == (0, limits)
+
+
+@needs312
+@pytest.mark.parametrize("root,call", [(0, 0), (0, 1), (1, 0), (1, 2)],
+                         ids=["level-1", "other-model", "next-summary", "level-2-not-cut"])
+def test_3752_a_replay_reports_every_other_limit(recorded, lab, root, call):
+    """Only level 2 of the model that was cut may differ."""
+    def change(replayer, roots):
+        event = roots[root][call]
+        replayer.pool[replayer._key(event["args"])].remove(event)
+        event["args"]["max_tokens"] += 7
+        replayer.pool[replayer._key(event["args"])].append(event)
+    scripts = [[(None, "cut_at_limit", 1.0), (None, "no_hint", 1.0), ("first", "", 1.0)],
+               [(None, "no_hint", 1.0), (None, "no_hint", 1.0), ("second", "", 1.0)]]
+    assert _record_and_replay_3752(recorded, scripts, change=change)[0] == 1
 
 
 @needs312

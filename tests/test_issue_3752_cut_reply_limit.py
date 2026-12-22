@@ -131,6 +131,22 @@ def test_without_a_cut_reply_nothing_changes(provider, reply):
     assert _limits(calls) == [("", 160), ("", 80)]
 
 
+@pytest.mark.parametrize("first", [CUT, ("stop", CUT[1])], ids=["larger-limit", "usual-limit"])
+def test_the_larger_limit_does_not_raise_the_shortest_accepted_summary(provider, first):
+    """The shortest accepted summary follows the usual limit of level 2: 5 tokens at 80, not 10 at 160."""
+    short = "Kept.\nExpand for details about: it"
+    assert 80 // 16 <= escalation.count_tokens(short) < 160 // 16
+    calls = provider(first, ("stop", "{opener}\n" + short + "\n</lcm-summary>"))
+    assert _summarize() == (short, 2)
+    assert len(calls) == 2
+
+
+def test_the_usual_limit_does_not_outlive_its_call(provider):
+    provider(CUT, COMPLETE)
+    assert _summarize()[1] == 2
+    assert escalation._summary_call.usual_limit is None
+
+
 def test_a_complete_reply_at_the_limit_is_accepted(provider):
     calls = provider(("length", COMPLETE[1]))
     assert _summarize() == (SUMMARY, 1) and len(calls) == 1
