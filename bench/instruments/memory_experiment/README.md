@@ -233,7 +233,7 @@ Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is 
 `--payloads` so it can refuse outputs inside that folder as well as the store's folder.
 The only measurement output is `stage0.json` with public counts, ids, flags, fixed refusal reasons,
 cohort totals, cases touched by a difference, source compaction distances and embedding presence, and moment
-build/verify costs. No case id or private text is included. This stage calls no model and opens no socket.
+build/verify costs. No case id or private text is included. Without `--arms`, this stage calls no model and opens no socket.
 `turns_until_compacted` counts later person's rows along the forward rotation chain up to the first later
 publication of a message summary covering that turn's own row (inclusive of the publication time), or to the
 chain's end with `open: true`. `embedded` requires a vector with the resolved active chunk profile's byte layout.
@@ -261,6 +261,35 @@ record then says `over_limit`. The projection is characters a second in the firs
 Projection or time-limit stops return nonzero and leave the private working copy for inspection;
 a failed run leaves it too, and its operator removes it. Empty corpora have
 no possible query hit. Label numbers from this copy `default install, local model`.
+
+## Stage 0: count-only recall arms
+
+Add `--arms --carry-vectors --vectors local --model-cache C --local-record R` to `stage0` on the local copy.
+`R` is the `stage0-local.json` file. The active model/profile, dimension, model and tokenizer file hashes and
+the pinned token counter must agree. The model loads once, offline, before recall. `--recall-timeout S` overrides
+the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:
+only written case questions run the two reactive recalls, and a cache miss or unavailable vector arm is a refusal.
+No other query is sent to the cache. Neither source can open a socket.
+
+Local runs also require `--tool-args A` (JSON mapping tool names to lists of allowed argument names, optionally
+`$wrappers` mapping a wrapper name to `list_key`, `name_key`, `arguments_key`) and `--rule-patterns F` (one private
+regex per nonblank line). The ordinary tool calls are sampled by the sample seed, at most `--calls-per-turn N` (3).
+Arguments are limited to scalars or scalar lists, 200 characters each and 800 characters for the query. Wrapper
+positions, malformed entries, nested wrappers and turns without calls are counted. The queries remain in memory.
+
+The `arms` record has one row per case or ordinary turn. Reactive recall records separate message and covering
+summary ranks, text and vector coverage, arms run, timeouts, seconds and truncated query counts. The actual proactive
+block uses the product's builder, wrapping its recall and render calls to retain only the delivered hit counts and
+target ranks. The proposed block and action reminder use raw chunk hydration (before RRF) and the raw FTS arm;
+the list is up to ten distinct eligible raw rows from the product's recall candidate pool, ordered by best returned
+chunk cosine, with FTS membership, rendered-item token counts and rule matches for reminders. Rows still in the
+fitted tail are excluded. FTS-only rows without a returned cosine do not enter the similarity-ranked list.
+Eligible rows with and without a usable vector are counted separately. No floor or token/item cap is applied to
+these lists. Groups retain their zero-based group numbers; `--ungrouped N` adds separate moments for the first N
+selected groups. `--boundary UTC` labels each built moment before/after (equality is after) and refuses scored cases
+at or after that time. The kept summary provenance models are counted, using `unrecorded` for absent model names
+and `other` for non-model-id strings. The closed record contains no queries, arguments, patterns, snippets or paths.
+Without `--arms`, the count-only record keeps its existing format.
 
 ## Disk and time
 

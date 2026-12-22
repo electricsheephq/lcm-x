@@ -1,0 +1,350 @@
+"""Generated-store proof of the count-only retrieval arms."""
+
+import argparse
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+from contextlib import ExitStack, closing
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from bench.instruments.exact_rerun_rehearsal import read
+from bench.instruments.memory_experiment import asof, fixture, run, stage0, stage0_arms as arms
+from bench.instruments.memory_experiment.tests.test_stage0 import args_for, case, write_cases, sample_args
+from bench.instruments.memory_experiment.tests.test_stage0_local import call, model  # noqa: F401 - shared fake cache fixture
+
+MARKER = "zqstage0armsprivate"
+
+
+@pytest.fixture(autouse=True)
+def guard_only_in_child(monkeypatch):
+    # CLI calls in these unit tests use the fake providers; the subprocess test
+    # installs the irreversible real audit hook in a fresh process.
+    from bench.instruments.exact_rerun_rehearsal.safety import SocketGuard
+
+    monkeypatch.setattr(SocketGuard, "install", lambda self: self)
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser()
+    stage0.arguments(parser.add_subparsers(dest="command"))
+    return parser.parse_args(argv)
+
+
+@pytest.fixture
+def story(tmp_path, model):  # noqa: F811 - pytest injects the imported cache fixture
+    src = tmp_path / (MARKER + "source")
+    src.mkdir()
+    home = src / "home"
+    home.mkdir()
+    payloads = home / asof.PAYLOADS
+    payloads.mkdir()
+    db = src / "story.db"
+    question = MARKER + " always validate the destination"
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        old = w.say("s", "c", "user", question)
+        other = w.say("other", "other", "assistant", MARKER + " unrelated topic")
+        w.summarize("s", [old], MARKER + " summary", level=1)
+        tail = w.say("s", "c", "user", question + " tail")
+        turn = w.say("s", "c", "user", question)
+        act = w.say("s", "c", "assistant", MARKER + " outgoing", tool_calls=[{
+            "type": "function", "id": "1", "function": {"name": "wrapper", "arguments": json.dumps({"calls": [
+                {"tool": "lookup", "args": {"target": MARKER}}, {"tool": "wrapper", "args": {}}, {}]})}}])
+        new = w.say("s", "c", "user", MARKER + " replaced rule")
+        ordinary = [w.say("s", "c", "user", MARKER + f" ordinary {i}") for i in range(5)]
+        last_time = clock.now
+    code, copy, out, error = call(tmp_path, db, model, "arms", processes=1)
+    assert code == 0, error
+    cases = [case("fact", turn, sources=[old], answer=MARKER, answer_alt=[], question=question),
+             case("superseded", turn, old=[old], new=[new], answer=MARKER, stale_answer=question),
+             case("no_answer", turn, question=MARKER + " unknown"),
+             case("action", turn, act=act, trigger="tool_call", rule=[old], rule_in_prompt=False, expected=MARKER, pair=MARKER),
+             case("correct_action", turn, act=act, trigger="outgoing_form", rule=[old], rule_in_prompt=False,
+                  expected=MARKER, pair=MARKER, cued=True)]
+    path = write_cases(tmp_path / (MARKER + "cases"), cases)
+    allow = tmp_path / (MARKER + "tools")
+    allow.write_text(json.dumps({"lookup": ["target"], "$wrappers": {"wrapper": {"list_key": "calls", "name_key": "tool", "arguments_key": "args"}}}))
+    patterns = tmp_path / (MARKER + "patterns")
+    patterns.write_text(MARKER + " always validate\n")
+    return SimpleNamespace(db=copy / "lcm.db", payloads=payloads, path=path, old=old, other=other, tail=tail, gap=tail,
+                           turn=turn, act=act, new=new, ordinary=ordinary, question=question, cases=cases, last_time=last_time,
+                           extra=["--arms", "--carry-vectors", "--model-cache", model, "--local-record", out / "stage0-local.json",
+                                  "--tool-args", allow, "--rule-patterns", patterns], model=model)
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    from hermes_lcm import embedding_provider
+
+    monkeypatch.setattr("socket.has_ipv6", False)
+    from bench.instruments.memory_experiment.tests.fake_local_model import TextEmbedding
+
+    monkeypatch.setattr(embedding_provider, "_load_fastembed", lambda: TextEmbedding)
+    return TextEmbedding
+
+
+def measure(story, tmp_path, *extra):
+    args = parse(args_for(story, tmp_path, *story.extra, *extra))
+    record = stage0.run(args)
+    read.validate(record["arms"], arms.PUBLIC, "arms")
+    assert MARKER not in json.dumps(record)
+    assert not (tmp_path / "work").exists()
+    return record
+
+
+def test_local_recall_blocks_and_reminders(story, fake, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "voyage")
+    monkeypatch.setenv("LCM_RECALL_QUERY_TIMEOUT_S", "0.00001")
+    record = measure(story, tmp_path)
+    measured = record["arms"]
+    assert measured["label"] == "default install, local model" and measured["recall_timeout"] == 8.0
+    fact, change, absent, action, correct = measured["rows"]
+    assert fact["reactive"]["vector"]["message_ranks"]["sources"] is not None, fact["reactive"]
+    assert fact["reactive"]["vector"]["summary_ranks"]["sources"] is not None
+    assert change["reactive"]["query"] == "turn_message"
+    assert change["reactive"]["vector"]["message_ranks"]["old"] is not None
+    assert change["reactive"]["vector"]["message_ranks"]["new"] is None
+    assert absent["reactive"]["vector"]["message_ranks"] == {}
+    assert fact["block"]["injected"] and fact["block"]["items"] >= 1
+    candidates = fact["changed"]["candidates"]
+    assert [c["row"] for c in candidates] == [story.old, story.other]
+    assert candidates[0]["similarity"] == 1.0 > candidates[1]["similarity"]
+    assert all(c["row"] != story.tail for c in candidates)
+    assert fact["changed"]["eligible_with_vector"] == 2 and fact["changed"]["eligible_without_vector"] == 0
+    assert action["calls"]["calls_nested"] == action["calls"]["calls_malformed"] == 1
+    [reminder] = action["reminders"]
+    assert reminder["position"] == [0, 0] and reminder["row"] == story.act
+    assert any(c["row"] == story.old and c["rule_like"] for c in reminder["result"]["candidates"])
+    assert correct["reminders"][0]["position"] == []
+    assert measured["rule_patterns"]["case_matching"] == 1
+    assert measured["rule_patterns"]["random_matching"] == 3
+    assert MARKER not in "".join(capsys.readouterr())
+
+
+def test_group_boundary_and_no_calls(story, fake, tmp_path):
+    sample = tmp_path / "sample.json"
+    argv = sample_args(story, sample, "--payloads", story.payloads, "--ordinary-groups", 1, "--ordinary-group-size", 2)
+    argv[argv.index("--ordinary-first") + 1] = str(story.ordinary[0])
+    stage0.sample_command(parse(argv))
+    boundary = datetime.fromtimestamp(story.last_time, timezone.utc).isoformat()
+    record = measure(story, tmp_path, "--sample", sample, "--ungrouped", 1, "--boundary", boundary)
+    ordinary = [r for r in record["arms"]["rows"] if "group" in r]
+    assert len(ordinary) == 4
+    assert {r["group"] for r in ordinary} == {0}
+    assert [(r["turn"], r["ungrouped"]) for r in ordinary] == [(r["turn"], False) for r in ordinary[2:]] + [(r["turn"], True) for r in ordinary[:2]]
+    assert all(r["calls"]["turns_without_calls"] == 1 for r in ordinary)
+    assert record["arms"]["moments"][0]["boundary"] == "before"
+    assert record["arms"]["moments"][0]["models"] == [{"model": "scripted", "count": 1}]
+    second = tmp_path / "after"
+    second.mkdir()
+    after = measure(story, second, "--boundary", "2000-01-01T00:00:00Z")
+    assert all(r["reason"] == "after_boundary" for r in after["cases"] + after["arms"]["rows"])
+    assert after["arms"]["moments"][0]["boundary"] == "after"
+    equal = tmp_path / "equal"
+    equal.mkdir()
+    with closing(sqlite3.connect(story.db)) as conn:
+        timestamp, = conn.execute("SELECT ingested_at FROM messages WHERE store_id=?", (story.turn,)).fetchone()
+    exact = datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+    assert measure(story, equal, "--boundary", exact)["arms"]["rows"][0]["reason"] == "after_boundary"
+
+
+@pytest.mark.parametrize("mode", ["error", "none"])
+def test_vector_failure_keeps_text(story, fake, monkeypatch, tmp_path, mode):
+    if mode == "error":
+        encode = fake.query_embed
+        def fail(self, texts):
+            if texts == ["memory"]:
+                return encode(self, texts)
+            raise RuntimeError(MARKER)
+        monkeypatch.setattr(fake, "query_embed", fail)
+    else:
+        from hermes_lcm.vector_store import KNNResult
+        from hermes_lcm.readonly_store import ReadOnlyVectorStore
+        monkeypatch.setattr(ReadOnlyVectorStore, "knn_chunks", lambda *_a, **_kw: KNNResult(coverage="none"))
+    fact = measure(story, tmp_path)["arms"]["rows"][0]["reactive"]
+    assert fact["text"]["hits"] > 0 and "hits" not in fact["vector"]
+    assert fact["vector"]["reason"] == ("provider_error" if mode == "error" else "no_vectors")
+
+
+def test_real_guard_in_child(story, tmp_path):
+    argv = args_for(story, tmp_path, *story.extra, "--limit", 1)
+    process = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", *argv],
+                             capture_output=True, text=True, timeout=90)
+    assert process.returncode == 0, process.stderr
+    assert MARKER not in process.stdout + process.stderr
+    assert (tmp_path / "out" / "stage0.json").exists()
+    with (story.model.parent / "modules" / "fastembed.py").open("a") as stream:
+        stream.write("\noriginal_query = TextEmbedding.query_embed\n"
+                     "def socket_query(self, texts):\n"
+                     "    try: socket.socket()\n"
+                     "    except Exception: pass\n"
+                     "    return original_query(self, texts)\n"
+                     "TextEmbedding.query_embed = socket_query\n")
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    argv = args_for(story, blocked, *story.extra, "--limit", 1)
+    process = subprocess.run([sys.executable, "-B", "-m", "bench.instruments.memory_experiment.run", *argv],
+                             capture_output=True, text=True, timeout=90)
+    assert process.returncode == 2 and "socket attempt blocked" in process.stderr
+    assert MARKER not in process.stdout + process.stderr
+    assert not (blocked / "out").exists()
+
+
+@pytest.mark.parametrize("window", ["mkdir", "published"])
+def test_interrupt_windows(tmp_path, monkeypatch, window):
+    out = tmp_path / "out"
+    completed = out / "stage0.json"
+    previous = signal.signal(signal.SIGTERM, stage0.interrupt)
+    try:
+        if window == "mkdir":
+            mkdir = Path.mkdir
+            def interrupted(path, *args, **kwargs):
+                mkdir(path, *args, **kwargs)
+                if path == out:
+                    os.kill(os.getpid(), signal.SIGTERM)
+            monkeypatch.setattr(Path, "mkdir", interrupted)
+        with pytest.raises(KeyboardInterrupt), asof.new_output(out, completed=completed):
+            completed.write_text("{}")
+            os.kill(os.getpid(), signal.SIGTERM)
+        assert completed.exists() == (window == "published")
+        assert out.exists() == (window == "published")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.parametrize("window", ["mkdir", "published"])
+def test_stage0_command_interrupt_windows(story, tmp_path, monkeypatch, capsys, window):
+    out = tmp_path / "out"
+    if window == "mkdir":
+        mkdir = Path.mkdir
+        def stop(path, *args, **kwargs):
+            mkdir(path, *args, **kwargs)
+            if path == out:
+                os.kill(os.getpid(), signal.SIGTERM)
+        monkeypatch.setattr(Path, "mkdir", stop)
+    else:
+        replace = Path.replace
+        def stop(path, target):
+            result = replace(path, target)
+            if target == out / "stage0.json":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+        monkeypatch.setattr(Path, "replace", stop)
+    assert run.main(args_for(story, tmp_path, "--limit", 1)) == (130 if window == "mkdir" else 0)
+    assert out.exists() == (window == "published")
+    if window == "published":
+        read.validate(json.loads((out / "stage0.json").read_text()), stage0.PUBLIC, "stage0.json")
+    assert MARKER not in "".join(capsys.readouterr())
+
+
+def test_voyage_cache_only_and_miss(tmp_path, monkeypatch):
+    from hermes_lcm import tools
+    from bench.instruments.memory_experiment import stage0_embed
+    from bench.instruments.memory_experiment.tests.test_stage0_embed import fill_vectors
+
+    src = tmp_path / "source"
+    src.mkdir()
+    home = src / "home"
+    home.mkdir()
+    payloads = home / asof.PAYLOADS
+    payloads.mkdir()
+    db = src / "story.db"
+    with fixture.Clock() as clock, ExitStack() as stack:
+        w = fixture.Writer(db, home, clock, stack)
+        old = w.say("s", "c", "user", "ferry history " + MARKER)
+        node = w.summarize("s", [old], MARKER + " summary")
+        turn = w.say("s", "c", "user", MARKER + " stored turn")
+        fill_vectors(w, "voyage-4-lite", "voyage-context-4", [(old, "ferry history " + MARKER)], node)
+    path = write_cases(tmp_path / "cases", [case("fact", turn, sources=[old], answer=MARKER, answer_alt=[], question="ferry history?"),
+                                           case("no_answer", turn, question="unknown?")])
+    cache = tmp_path / "cache"
+    assert run.main(["stage0-embed", "--store", str(db), "--cases", str(path), "--provider", "stub",
+                     "--cache", str(cache), "--out", str(tmp_path / "embed")]) == 0
+    with closing(sqlite3.connect(cache / "queries.sqlite3")) as conn, conn:
+        conn.execute("DELETE FROM vectors WHERE hash=?", (stage0_embed.digest("unknown?"),))
+    with path.open("a") as stream:
+        stream.write(json.dumps(case("fact", turn, sources=[old], answer=MARKER, answer_alt=[])) + "\n")
+    story = SimpleNamespace(db=db, payloads=payloads, path=path, extra=["--arms", "--carry-vectors", "--vectors", "voyage", "--cache", cache])
+    original = tools.lcm_recall
+    seen = []
+    def capture(args, **kwargs):
+        seen.append(args["query"])
+        return original(args, **kwargs)
+    monkeypatch.setattr(tools, "lcm_recall", capture)
+    record = measure(story, tmp_path)
+    first, miss, no_question = record["arms"]["rows"]
+    assert first["reactive"]["vector"]["message_ranks"]["sources"] is not None, first
+    assert miss["reactive"]["vector"]["reason"] == "cache_miss" and "hits" not in miss["reactive"]["vector"]
+    assert "hits" in miss["reactive"]["text"] and no_question["reason"] == "no_question"
+    assert seen == ["ferry history?", "ferry history?", "unknown?", "unknown?"]
+    assert all("block" not in row and "changed" not in row for row in (first, miss, no_question))
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE lcm_embedding_profile SET provider='fastembed'")
+    assert run.main(args_for(story, bad, *story.extra)) == 2
+    assert not (bad / "out").exists()
+
+
+def test_local_profile_and_record_refusals(story, fake, tmp_path, capsys):
+    second = tmp_path / "wrong-record"
+    second.mkdir()
+    record = story.extra[story.extra.index("--local-record") + 1]
+    saved = json.loads(record.read_text())
+    saved["model_sha256"] = "0" * 64
+    wrong = tmp_path / (MARKER + "wrong")
+    wrong.write_text(json.dumps(saved))
+    extra = story.extra[:]
+    extra[extra.index("--local-record") + 1] = wrong
+    assert run.main(args_for(story, second, *extra)) == 2
+    assert not (second / "out").exists()
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE lcm_embedding_profile SET provider='voyage'")
+    assert run.main(args_for(story, tmp_path, *story.extra)) == 2
+    assert MARKER not in "".join(capsys.readouterr())
+    assert not (tmp_path / "out").exists()
+
+
+def test_cut_and_equal_reported_scores(story, fake, tmp_path, monkeypatch):
+    from hermes_lcm import tools
+    from hermes_lcm.retrieval_core import apply_prior, rrf_fuse
+
+    scores = [apply_prior(rrf_fuse([[dict(kind="message_excerpt", store_id=row, timestamp=0)]]), set(), 1, 0)[0]["_final_score"]
+              for row in (story.old, story.other)]
+    assert scores[0] == scores[1]
+
+    original = tools.lcm_recall
+    def equal_scores(*a, **kw):
+        data = json.loads(original(*a, **kw))
+        for hit in data.get("hits", []):
+            hit["score"] = 0.02
+        return json.dumps(data)
+    monkeypatch.setattr(tools, "lcm_recall", equal_scores)
+    story.cases[2]["question"] = "unit " * 513
+    write_cases(story.path, story.cases)
+    fact, _, absent, *_ = measure(story, tmp_path)["arms"]["rows"]
+    assert fact["changed"]["candidates"][0]["similarity"] == 1.0
+    assert fact["changed"]["candidates"][1]["similarity"] < 1.0
+    assert absent["reactive"]["vector"]["queries_cut"] == 1
+    assert absent["reactive"]["text"]["queries_cut"] == 0
+
+
+def test_off_record_bytes(story, tmp_path, monkeypatch):
+    # Fixed clocks and an absent turn make the legacy bytes entirely deterministic.
+    write_cases(story.path, [case("no_answer", 99999, question=MARKER)])
+    monkeypatch.setattr(asof.time, "monotonic", lambda: 1.0)
+    result = stage0.run(parse(args_for(story, tmp_path)))
+    case_row = dict(case=0, cohort="no_answer", turn=99999, moment=99999, reason="turn not found")
+    expected = dict(options=dict(carry_vectors=False, window=stage0.prompt.WINDOW, answers=stage0.prompt.ANSWERS,
+                                 reserve=stage0.prompt.RESERVE), counter="estimate", repaired_summaries="unknown",
+                    moments=[dict(turn=99999, build_seconds=0.0, reason="turn not found")], cases=[case_row],
+                    ordinary=[], index_seconds=0.0, totals=stage0.totals([case_row]))
+    assert result == expected
+    assert (tmp_path / "out" / "stage0.json").read_bytes() == (json.dumps(expected, sort_keys=True, indent=1) + "\n").encode()

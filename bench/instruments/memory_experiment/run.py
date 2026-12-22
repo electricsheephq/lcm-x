@@ -515,7 +515,7 @@ def _run(args):
 
                 if args.command == "stage0":
                     rule_hash(args.rule)
-                    stage0.run(args)
+                    stage0.run(args, guard)
                 else:
                     stage0.sample_command(args)
                 report, failed = "count-only record written\n", False
@@ -536,6 +536,10 @@ def _run(args):
         print(line, file=sys.stderr)
         return 75
     except KeyboardInterrupt:  # after the child's group was proven gone
+        published = getattr(args, "_stage0_publishing", None)
+        if published is not None and published.is_file() and not guard.attempted.is_set():
+            print("count-only record written")
+            return 0
         return _interrupted()
     except Stuck:
         print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
