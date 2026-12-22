@@ -296,6 +296,7 @@ def test_bounds():
     # A total above half fails even when every history improves.
     assert score.bars([(off, dict(on, false=3))] * 10)["missed"] == ["B1"]
     good = dict(on, answers=dict(answer_right=40, none_right=20))
+    assert score.bars([(off, dict(good, answers=dict(answer_right=40, none_right=18)))] * 10)["missed"] == ["B2 none"]
     bad = dict(on, answers=dict(answer_right=36, none_right=20))
     result = score.bars([(off, bad)] * 4 + [(off, good)] * 6)
     assert result["answer_mean"] > -5 and result["answer_interval"][0] < -5 < result["answer_interval"][1]
@@ -303,8 +304,11 @@ def test_bounds():
     assert score.bars([(off, dict(good, missing=[dict(reason="other")] * 2))] * 10)["missed"] == ["B4"]
     assert score.bars([(off, dict(good, missing=[dict(reason="copied rollup input")]))] * 10)["missed"] == ["B4"]
     for kind in ("week", "month"):
+        kept = dict(good["kept"], **{kind: 94})
+        assert score.bars([(off, dict(good, kept=kept))] * 10)["missed"] == [f"B3 {kind}"]
         present = dict(good["present"], **{kind: 94})
         assert score.bars([(off, dict(good, present=present))] * 10)["missed"] == [f"B3 {kind} values"]
+    assert score.bars([(off, dict(good, attempts=16))] * 10)["missed"] == ["B5"]
     equal = [(off, on)] * 7 + [(off, off)] * 3
     assert score.bars(equal)["missed"] == ["B1"]
 

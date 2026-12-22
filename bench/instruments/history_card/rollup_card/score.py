@@ -25,7 +25,7 @@ ISO = r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|\s+(?:UTC|G
 DATE = rf"(?:{ISO}|{DAY}\s+{MONTH}{YEAR}|{MONTH}\s+{DAY}{YEAR})"
 SEP = r"\s*(?:to\b|through\b|[-–—])\s*"
 DATES = re.compile(rf"(?<!\w)(?:(?P<early>{DAY})(?:{SEP}|\s+and\s+)(?P<day_month>{DAY}\s+{MONTH}{YEAR})|"
-                   rf"(?P<month_day>{MONTH}\s+{DAY}){SEP}(?P<late>{DAY}{YEAR})(?!\s+[A-Za-z])|"
+                   rf"(?P<month_day>{MONTH}\s+{DAY}){SEP}(?P<late>{DAY}{YEAR})(?!\s+{MONTH}\b)|"
                    rf"(?P<first>{DATE})(?:{SEP}(?P<last>{DATE})|/(?P<slash>\d{{1,2}}))?)(?!\w)", re.I)
 RELATIVE = re.compile(r"\b(yesterday|today|tomorrow)\b", re.I)
 WEEKDAY = re.compile(r"\b(" + "|".join(calendar.day_name) + r")\b", re.I)
@@ -51,9 +51,11 @@ def explicit(text, anchor, *, preserve_backward=False):
                 first = last.replace(day=int(re.match(r"\d+", match["early"])[0]))
             elif match["late"]:
                 first = parse_date(match["month_day"], anchor)
-                month = match["month_day"].split()[0]
-                last = parse_date(month + " " + match["late"], anchor)
-                first = first.replace(year=last.year)
+                late_day = int(re.match(r"\d+", match["late"])[0])
+                year = re.search(r"\d{4}$", match["late"])
+                if year:
+                    first = first.replace(year=int(year[0]))
+                last = first.replace(day=late_day) if first.day < late_day <= calendar.monthrange(first.year, first.month)[1] else first
             else:
                 first = parse_date(match["first"], anchor)
                 last = (parse_date(match["last"], first) if match["last"] else
@@ -91,6 +93,7 @@ def value_matcher(values):
 def heading_info(line, anchor, kind, value_pattern):
     """Recognize headings and coverage labels, including ones that reset a date."""
     markdown = MARKDOWN.match(line)
+    bold = re.fullmatch(r"\s*\*\*[^*]+\*\*\s*:?\s*", line)
     item = LIST.match(line)
     if item and line.rstrip().endswith((".", "!", "?")):
         return None
@@ -106,7 +109,7 @@ def heading_info(line, anchor, kind, value_pattern):
         is_range = given[0] != given[1] or time_range(match)
         if item and is_range:
             return None
-        if markdown or (len(dates) == 1 and (short_label or PERIOD_TITLE.search(clean))):
+        if markdown or (len(dates) == 1 and (short_label or PERIOD_TITLE.search(clean) or (bold and not is_range))):
             inherited = given if len(dates) == 1 and not is_range and not PERIOD_TITLE.search(clean) else None
             return (len(markdown[1]) if markdown else 0, inherited)
     if kind != "month" and WEEKDAY.fullmatch(clean):
@@ -193,9 +196,9 @@ def dated_hits(text, values, kind, start):
         for item in [unit] if indent is not None else sentences(unit, anchor):
             matching = normalize(item)
             period_title = PERIOD_TITLE.match(normalize(unit).lstrip("#* ")) is not None
-            dates = [(m, None if period_title or covers_period(d, anchor, kind) or (kind == "day" and time_range(m)) or
+            dates = [(m, None if period_title or covers_period(d, anchor, kind) or
                       (MARKDOWN.match(unit) and (d[0] != d[1] or time_range(m))) else d)
-                     for m, d in explicit(matching, anchor)]
+                     for m, d in explicit(matching, anchor) if not (kind == "day" and time_range(m))]
             relative = [(m, anchor + timedelta(days={"yesterday": -1, "today": 0, "tomorrow": 1}[m[0].lower()]))
                         for m in RELATIVE.finditer(matching)]
             weekdays = [(m, anchor + timedelta(days=WEEKDAYS[m[0].lower()] - anchor.weekday()))

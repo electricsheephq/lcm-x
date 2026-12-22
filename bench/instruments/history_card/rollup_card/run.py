@@ -121,7 +121,8 @@ def require_codex_home():
 def prompt_input(work):
     require_codex_home()
     try:
-        probe = subprocess.run(["codex", "debug", "prompt-input", *CONTEXT_FLAGS], cwd=work,
+        probe = subprocess.run(["codex", "debug", "prompt-input", *CONTEXT_FLAGS,
+                                "-c", 'model="gpt-6.1-sol"', "-c", 'model_reasoning_effort="low"'], cwd=work,
                                capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         raise StageStop("Codex prompt-input probe failed") from None
@@ -206,13 +207,19 @@ class Ledger:
         return len(self.rows)
 
 
-def verify_pin(result):
+def verify_pin(result, stdin=None):
     metadata = (result.stderr or "") + "\n" + (result.stdout or "")
     model = re.search(r"^model:\s*(\S+)", metadata, re.M)
     effort = re.search(r"^reasoning effort:\s*(\S+)", metadata, re.M)
     if (model and model[1] != "gpt-6.1-sol") or (effort and effort[1] != "low") or (result.returncode == 0 and not (model and effort)):
         raise StageStop("Codex model/effort readback mismatch")
     if result.returncode:
+        try:
+            prompt = Path(stdin.name).read_text()
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+        else:
+            metadata = metadata.replace(prompt, "")
         if c1_budget.LIMIT.search(metadata) or AUTH_FAILURE.search(metadata):
             raise StageStop("Codex usage limit or sign-in failure")
         raise RetryableCall(f"Codex exit {result.returncode}")
@@ -225,13 +232,14 @@ def guarded_codex(original, cmd, **kwargs):
     require_codex_home()
     command = [*cmd[:2], "--ignore-user-config", *CONTEXT_FLAGS, *cmd[2:]]
     try:
-        return verify_pin(original(command, **kwargs))
+        return verify_pin(original(command, **kwargs), kwargs.get("stdin"))
     except subprocess.TimeoutExpired as exc:
         # A partial readback can already show a terminal error.
         def decoded(value):
             return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
         try:
-            verify_pin(SimpleNamespace(returncode=1, stderr=decoded(exc.stderr), stdout=decoded(exc.stdout)))
+            verify_pin(SimpleNamespace(returncode=1, stderr=decoded(exc.stderr), stdout=decoded(exc.stdout)),
+                       kwargs.get("stdin"))
         except RetryableCall:
             raise RetryableCall("Codex timeout") from exc
 

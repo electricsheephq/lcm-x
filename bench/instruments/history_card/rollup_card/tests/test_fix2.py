@@ -5,6 +5,7 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +37,21 @@ from bench.instruments.history_card.rollup_card.tests.test_card import Prepared,
     ("week", "2026-11-16", "- November 16–2: Varnholt-1.", [(16, 16)]),
     ("week", "2026-11-16", "## 2026-11-16 Varnholt-1\n- Varnholt-2", [(16, 16), None]),
     ("week", "2026-11-16", "## 2026-11-16 to 2026-11-18 Varnholt-1\n- Varnholt-2", [None, None]),
+    ("day", "2026-11-17", "- 2026-11-17T08:00 to 2026-11-17T17:40: a set to Varnholt-1", [(17, 17)]),
+    ("day", "2026-11-18", "- 2026-11-17T08:00 to 2026-11-17T17:40: a set to Varnholt-1", [(18, 18)]),
+    ("day", "2026-11-18", "- 2026-11-17T08:00 to 2026-11-17T17:40: tomorrow Varnholt-1", [(19, 19)]),
+    ("day", "2026-11-18", "- 2026-11-17T08:00 to 2026-11-17T17:40: Friday Varnholt-1", [(20, 20)]),
+    ("day", "2026-11-18", "## 2026-11-16\n- 2026-11-17T08:00 to 2026-11-17T17:40: Varnholt-1", [(16, 16)]),
+    ("day", "2026-11-18", "- 2026-11-17T08:00 to 2026-11-17: Varnholt-1", [(17, 17)]),
+    ("day", "2026-11-18", "- 2026-11-17T08:00 to 2026-11-17T17:40: Varnholt-1 on 2026-11-16", [(16, 16)]),
+    ("week", "2026-11-16", "- 2026-11-17T08:00 to 2026-11-17T17:40: Varnholt-1", [(17, 17)]),
+    ("week", "2026-11-16", "## 2026-11-16\n- Varnholt-1\n**2026-11-17 — Assignments, recorded events and open layout questions**\n- Varnholt-2\n**More open layout questions**\n- Varnholt-3", [(16, 16), (17, 17), (17, 17)]),
+    ("week", "2026-11-16", "**2026-11-17 — Assignments, recorded events and open layout questions**:\n- Varnholt-1", [(17, 17)]),
+    ("week", "2026-11-16", "**2026-11-17 — Assignments, recorded events and open layout questions:**\n- Varnholt-1", [(17, 17)]),
+    ("week", "2026-11-16", "## 2026-11-16\n**2026-11-17 — Assignments, recorded events and Varnholt-1**\n- Varnholt-2", [(17, 17), (16, 16)]),
+    ("week", "2026-11-16", "- November 17–19 during the review: Varnholt-1", [(17, 19)]),
+    ("week", "2026-11-16", "- November 16 – 16 assignments: Varnholt-1", [(16, 16)]),
+    ("week", "2026-11-16", "- November 16 – 42 assignments: Varnholt-1", [(16, 16)]),
 ])
 def test_review_dates(kind, start, text, want):
     values = [f"Varnholt-{n}" for n in range(1, len(want) + 1)]
@@ -50,6 +66,15 @@ def test_outside_and_missing():
     measured = score.measure(manifest, dict(rollups=[], answers={}, attempts=0))
     assert not measured["kept"] and not measured["present"]
     assert len(measured["missing"]) == measured["expected"]
+
+
+def test_short_month_ranges():
+    text = "November 16 – 2 assignments; November 17–19 during the review"
+    assert not list(score.outside_dates(text, "2026-11-16"))
+    assert score.dated_values("Varnholt-1 held November 29 to 2 December", ["Varnholt-1"], "week", "2026-11-23") == {
+        ("Varnholt-1", (date(2026, 11, 29), date(2026, 12, 2)))}
+    assert score.dated_values("Varnholt-1 held November 16–16, 2025", ["Varnholt-1"], "week", "2026-11-16") == {
+        ("Varnholt-1", (date(2025, 11, 16), date(2025, 11, 16)))}
 
 
 def test_style_scores():
@@ -86,6 +111,8 @@ for key in ("include_environment_context", "include_permissions_instructions", "
     assert args[args.index(key + "=false") - 1] == "-c"
 assert os.environ["CODEX_HOME"] == os.environ["FAKE_HOME"]
 if args[:2] == ["debug", "prompt-input"]:
+    for setting in ('model="gpt-6.1-sol"', 'model_reasoning_effort="low"'):
+        assert setting in args and args[args.index(setting) - 1] == "-c"
     print(json.dumps([{"id": str(os.getpid()), "role": "developer", "content": [{"type": "input_text", "text": os.environ.get("FAKE_CONTEXT", "fixed prompt")}], "internal_chat_message_metadata_passthrough": {"create_time": os.getpid()}}]))
     sys.exit(0)
 assert args[0] == "exec" and "--ignore-user-config" in args
@@ -168,6 +195,34 @@ def test_timeout_retry_and_cap(fake_codex, tmp_path):
     assert [r["status"] for r in ledger.rows] == ["failed", "failed", "finished"]
     assert run.failed_attempts(ledger.rows)["build"] == 2
     assert run.call_times(ledger.rows)["build"]["max"] >= run.call_times(ledger.rows)["build"]["p95"]
+
+
+@pytest.mark.parametrize("marker", ["429", "not logged in"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_echoed_prompt_is_retryable(fake_codex, tmp_path, marker, timeout):
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text(f"Generated text with {marker} in it.\n")
+    def call(error):
+        def original(cmd, *, stdin):
+            output = "model: gpt-6.1-sol\nreasoning effort: low\n" + stdin.read() + error
+            if timeout:
+                raise subprocess.TimeoutExpired(cmd, 600, stderr=output.encode())
+            return subprocess.CompletedProcess(cmd, 1, "", output)
+        with prompt.open() as stdin:
+            return run.guarded_codex(original, ["codex", "exec"], stdin=stdin)
+    with pytest.raises(run.RetryableCall):
+        call("temporary failure")
+    with pytest.raises(run.StageStop, match="usage limit or sign-in"):
+        call(marker)
+
+
+def test_unreadable_prompt_keeps_error_detection(fake_codex, tmp_path):
+    def original(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "429")
+    with pytest.raises(run.StageStop, match="usage limit or sign-in"):
+        run.guarded_codex(original, ["codex", "exec"])
+    with pytest.raises(run.StageStop, match="usage limit or sign-in"):
+        run.guarded_codex(original, ["codex", "exec"], stdin=SimpleNamespace(name=tmp_path / "missing.txt"))
 
 
 @pytest.mark.usefixtures("product")
