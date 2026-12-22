@@ -691,7 +691,7 @@ return messages from other days.
 If uncovered messages were left out and `uncovered.load_rest` is missing, ask
 `lcm_recent` for that single day. The call may be missing because there was no
 room, or because the lookup failed or ran out of time.
-Replayed rows are listed on the day of their trusted host time. These bounds
+Replayed rows are also listed on the day of their trusted host time. These bounds
 use the same trusted host time or stored-time fallback as `lcm_load_session`.
 Proven head copies may be omitted by `lcm_load_session`.
 A `partial` entry gives a lower bound on the range to read in a sampled or

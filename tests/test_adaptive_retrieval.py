@@ -542,6 +542,16 @@ def test_load_rest_search_leads_keep_distinct_time_bounds():
         assert lead.payload == {"session_id": "session-a", "tool": "lcm_load_session"}
 
 
+def test_many_load_rest_hints_leave_room_for_later_leads():
+    hints = [{"tool": "lcm_load_session", "session_id": f"session-{number % 3}",
+              "time_from": number * 100, "time_to": number * 100 + 50} for number in range(24)]
+    leads = [lead.payload for lead in _extract_search_leads({"load_rest": hints}, exact_store_ids=set())]
+    # The first eight (the newest days) keep their range; the others share one plain lead per session.
+    assert leads[:8] == hints[:8]
+    assert sorted(lead["session_id"] for lead in leads[8:]) == ["session-0", "session-1", "session-2"]
+    assert all(set(lead) == {"session_id"} for lead in leads[8:])
+
+
 def test_summary_handle_is_bounded_lead_progress_not_evidence(
     monkeypatch, tmp_path
 ):
