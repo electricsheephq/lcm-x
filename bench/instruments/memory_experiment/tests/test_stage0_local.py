@@ -121,6 +121,7 @@ def test_copy_parallel_moment_and_operator_config(tmp_path, model, monkeypatch):
     r = record(out)
     assert r["model"] == "BAAI/bge-small-en-v1.5" and r["batch_size"] == 32
     assert r["counter"] in ("exact", "estimate") and r["over_limit"] is False
+    assert r["system_denies_network"] is (sys.platform == "darwin")  # the stand-in model refuses to load without it, too
     assert r["chunks"]["cut"] == 1 and r["summaries"]["embedded"] == 1
     assert r["messages"] == {"local": len(ids), "source": 1, "both": 1, "local_only": len(ids) - 1, "source_only": 0}
     assert r["query_hit"] and all(t["equal"] for t in r["tables"].values())

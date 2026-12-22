@@ -246,11 +246,14 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --model-cache "$MODEL_CACHE" --processes 6 --time-limit-hours 2 --first 5000
 ```
 
-No text leaves the machine, by three means. The model comes from the cache. A guard fails the run on any socket that
-Python opens. ONNX Runtime (seen with 1.29.0 on macOS) also reports its own use to its maker, from native code that the
-guard cannot see; the command switches that off before the library loads. For private text, let the operating system
-deny the network as well, so that nothing depends on a library's switch. On macOS, put this before `python`:
-`sandbox-exec -p '(version 1)(allow default)(deny network*)'`.
+On macOS the operating system denies this command and its workers every network connection: the command starts itself
+again under `sandbox-exec` with `(deny network*)`, tries one native connection, and stops unless that is refused.
+`system_denies_network` in the record says so. macOS does not allow this inside a different sandbox; there the command stops.
+On other systems there is no such block and the record says `false`: do not use private text there.
+
+Three things come on top. The model comes from the cache. A guard fails the run on any socket that Python opens; it cannot
+see what a native library opens. ONNX Runtime (seen with 1.29.0 on macOS) reports its own use to its maker that way, so the
+command switches those reports off before the library loads, in every process.
 
 The product's token counter decides where a long message is split. The exact one must be available offline;
 `--allow-estimate` permits the product's own estimate instead, and the record says which was used.
@@ -271,6 +274,7 @@ no possible query hit. Label numbers from this copy `default install, local mode
 ## Stage 0: count-only recall arms
 
 Add `--arms --carry-vectors --vectors local --model-cache C --local-record R` to `stage0` on the local copy.
+On macOS it then runs behind the same network block as `stage0-local`; `system_denies_network` stands in its record too.
 `R` is the `stage0-local.json` file. The active model/profile, dimension, model and tokenizer file hashes and
 the pinned token counter must agree. The model loads once, offline, before recall. `--recall-timeout S` overrides
 the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:

@@ -17,7 +17,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-from . import asof, clock, prompt, stage0, stage0_embed, stage0_local
+from . import asof, clock, os_network, prompt, stage0, stage0_embed, stage0_local
 
 TARGETS = ("sources", "old", "new", "rule")
 REASONS = (*stage0.REASONS, "after_boundary", "no_question", "no_vectors", "vector_not_run", "provider_error",
@@ -57,7 +57,7 @@ MODEL_ID = re.compile(r"(?:(?:anthropic|openai|openai-codex|google|openrouter)/)
                       r"gpt-[0-9](?:[.][0-9])?(?:-(?:sol|astra|terra|luna|mini|nano|codex))?|"
                       r"gemini-[0-9](?:[.][0-9])?(?:-(?:pro|flash|carbon|neon))?)"
                       r"(?:-20[0-9]{6})?(?:\[1m\])?")
-PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,),
+PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,), "system_denies_network?": bool,
           "model_sha256?": read.keyed_hash, "tokenizer_sha256?": read.keyed_hash, "dimension?": int,
           "model": (*stage0_embed.MODELS, "BAAI/bge-small-en-v1.5"), "counter": ("exact", "estimate"),
           "calls_per_turn": int, "ungrouped": int, "seed": int, "rows": [ROW],
@@ -306,7 +306,7 @@ class Arms:
             artifacts = stage0_local.artifact_record(loaded)
             if any(saved[k] != v for k, v in artifacts.items()) or not stage0_local.valid(self.provider.embed_query("memory"), dim):
                 raise RehearsalError("local model artifact or dimension mismatch")
-            self.record.update(artifacts, label=stage0_local.LABEL, dimension=dim)
+            self.record.update(artifacts, label=stage0_local.LABEL, dimension=dim, system_denies_network=os_network.denied())
             stack.enter_context(patch.object(embedding_maintenance, "local_model_state", lambda *_: ("present", "")))
             stack.enter_context(patch.object(tools, "probe_provider_availability", lambda *_: {"available": True}))
             self.tool_args = tool_allowlist(decoded(args.tool_args.read_text()))

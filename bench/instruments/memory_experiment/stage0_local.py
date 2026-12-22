@@ -22,7 +22,7 @@ from unittest.mock import patch
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, private_file, source_store
 
-from . import asof
+from . import asof, os_network
 from .chain import fixed_counter
 
 LABEL = "default install, local model"
@@ -42,7 +42,7 @@ PUBLIC = {"label": (LABEL,), "model": ("BAAI/bge-small-en-v1.5",), "dimension": 
           "model_sha256": read.keyed_hash, "tokenizer_sha256": read.keyed_hash,
           "chunks": {**COUNTS, "cut": int}, "summaries": COUNTS,
           "messages": dict.fromkeys(("local", "source", "both", "local_only", "source_only"), int),
-          "first": TIMING, "total": TIMING, "projected_seconds": lambda v: v is None or read.number(v),
+          "first": TIMING, "total": TIMING, "system_denies_network": bool, "projected_seconds": lambda v: v is None or read.number(v),
           "processes": int, "batch_size": int, "time_limit_hours": read.number,
           "tables": {t: {"source": {"count": int, "sha256": read.keyed_hash},
                          "copy": {"count": int, "sha256": read.keyed_hash}, "equal": bool} for t in TABLES},
@@ -417,7 +417,8 @@ def run(args, guard):
     config = LCMConfig(database_path=str(db), embeddings_enabled=True, embedding_provider="fastembed",
                        embedding_model=effective_embedding_model("fastembed", ""), embedding_content_policy=POLICY)
     record = dict(label=LABEL, model=config.embedding_model, content_policy=POLICY, provider="fastembed", dtype="float32",
-                  processes=args.processes, batch_size=batch_size(args.processes), time_limit_hours=args.time_limit_hours, stopped=None)
+                  processes=args.processes, batch_size=batch_size(args.processes), time_limit_hours=args.time_limit_hours, stopped=None,
+                  system_denies_network=os_network.denied())
     # FastEmbed imports urllib3, which opens a socket at import only to look for IPv6; the guard counts any socket.
     with quiet_fds(), patch.dict(os.environ, OFFLINE), patch.object(socket, "has_ipv6", False), \
             fixed_counter(None if args.allow_estimate else "exact", offline=True) as record["counter"], asof.new_output(out), source_store(args.store) as (source, _):
