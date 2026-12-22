@@ -1,12 +1,12 @@
 {
-  "source_sha": "eb5b96f4c33f203fd2e2663add8f706bfe5985fa",
-  "tooling_sha": "eb5b96f4c33f203fd2e2663add8f706bfe5985fa",
+  "source_sha": "9d4d24bbcbbae7a31faaaf2e7ce79590973a276f",
+  "tooling_sha": "9d4d24bbcbbae7a31faaaf2e7ce79590973a276f",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
   "file_count": 135,
-  "total_bytes": 6136065,
+  "total_bytes": 6137706,
   "files": [
     {
       "path": "LICENSE",
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "782870ee54de85f5d6ae207f42ee47db4863cfa49a378348dc051c4935be01b4"
+      "sha256": "cc166a7ec16c2108b0ee1a732bb9590d2c9b5044eda5ac933c2b429a156aa499"
     },
     {
       "path": "__init__.py",
@@ -170,8 +170,8 @@
     },
     {
       "path": "embedding_provider.py",
-      "bytes": 94729,
-      "sha256": "52f00903ad8c81633c2745c40147e142f64cda389769b3861f1b41f3e70c9bbd"
+      "bytes": 96370,
+      "sha256": "bc83ee6392a3a60c9154506bcf003e54e4664c73f1058f09fced8ff6071e8649"
     },
     {
       "path": "emission_projection.py",
@@ -401,7 +401,7 @@
     {
       "path": "plugin.yaml",
       "bytes": 921,
-      "sha256": "f5104c2b9ef9284d830d84b4dfe5c56104f259ef665752bca24c8b4a94b58aa0"
+      "sha256": "e77f9c6143ed03a16065d8d01ec6d195178f3e6cb08d306d395866325424a788"
     },
     {
       "path": "plugin_identity.py",
