@@ -117,7 +117,9 @@ RAW_READERS = {
         "_warn_env_range", "from_env", "containment_base_dir", "companion_enable_command",
     },
     "db_bootstrap.py": {"_integrity_check_interval_hours"},
-    "embedding_provider.py": {"probe_provider_availability", "_request", "rerank", "__init__"},
+    # ORT_DISABLE_TELEMETRY is ONNX Runtime's own switch, read with that library's words (#3769), not an LCM_* policy.
+    "embedding_provider.py": {"probe_provider_availability", "_request", "rerank", "__init__",
+                              "_ort_reports_allowed", "_switch_off_ort_reports"},
     "engine.py": {"_set_context_length"},
     # The default-off recorder (#2243): its directory in install, its byte cap and
     # the profile-scoped HERMES_SESSION_* fallback in _command_context.
