@@ -273,7 +273,7 @@ def test_slices_keep_the_order_of_the_texts():
                 texts = incoming.recv()
                 seen.append(texts)
                 outgoing.send([[float(len(t)), float(t.split()[0])] for t in texts])
-        except EOFError:
+        except (EOFError, OSError):
             pass
 
     for _ in range(3):
@@ -290,7 +290,11 @@ def test_slices_keep_the_order_of_the_texts():
     # Each slice holds neighbours in length, so that a short text is not padded to a long one.
     assert all(max(map(len, part)) - min(map(len, part)) <= 25 for part in seen)
     assert len(pipes) == 3
+    # A worker that has not answered at the deadline: no later batch may read from its pipe.
+    unread, send = Pipe(duplex=False)
+    receive, unused = Pipe(duplex=False)
+    silent = [(send, receive)]
     with pytest.raises(Exception, match="timed out"):
-        local.encode_parallel(children, pipes, texts, 0)
+        local.encode_parallel(children, silent, texts[:1], 0)
     with pytest.raises(Exception, match="earlier batch is unfinished"):
-        local.encode_parallel(children, pipes, texts, time.monotonic() + 20)
+        local.encode_parallel(children, silent, texts[:1], time.monotonic() + 20)
