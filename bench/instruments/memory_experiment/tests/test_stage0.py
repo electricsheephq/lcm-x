@@ -188,7 +188,8 @@ def test_empty_answers(story, field, value):
         stage0.cases_from(story.path)
 
 
-def test_compaction_after_rotation(tmp_path):
+@pytest.mark.parametrize("malformed", [False, True])
+def test_compaction_after_rotation(tmp_path, malformed):
     db, home = tmp_path / "rotation.sqlite3", tmp_path / "home"
     home.mkdir()
     with fixture.Clock() as clock, ExitStack() as stack:
@@ -203,6 +204,8 @@ def test_compaction_after_rotation(tmp_path):
         w.rotate("old", "successor")
         w.say("successor", "c", "user", "new session")
     with closing(sqlite3.connect(db)) as conn:
+        if malformed:
+            conn.execute("UPDATE summary_nodes SET source_ids = 'not-json' WHERE summary = 'unrelated summary'")
         assert stage0.source_turn(conn, turn) == dict(turns_to_next_compaction=1, open=False, embedded=False)
 
 
@@ -246,13 +249,27 @@ def sample_args(story, out, *extra):
 
 def test_sample_source_overlap(story, tmp_path, capsys):
     out = story.db.parent / "sample.json"
-    assert run.main(sample_args(story, out, "--ordinary-count", 1)) == 2
+    assert run.main(sample_args(story, out, "--ordinary-count", 1, "--payloads", story.payloads)) == 2
     assert "overlaps the source copy" in capsys.readouterr().err and not out.exists()
     payloads = tmp_path / "other-payloads"
     payloads.mkdir()
+    (payloads / "sentinel").write_text("preserve")
     out = payloads / "sample.json"
     assert run.main(sample_args(story, out, "--ordinary-count", 1, "--payloads", payloads)) == 2
     assert "overlaps the source copy" in capsys.readouterr().err and not out.exists()
+
+
+def test_sample_requires_payloads(story, tmp_path, capsys):
+    payloads = tmp_path / "other-payloads"
+    payloads.mkdir()
+    (payloads / "sentinel").write_text("preserve")
+    out = payloads / "sample.json"
+    before = set(tmp_path.rglob("*"))
+    with pytest.raises(SystemExit) as error:
+        run.main(sample_args(story, out, "--ordinary-count", 1))
+    assert error.value.code == 2
+    assert "arguments are not valid" in capsys.readouterr().err
+    assert set(tmp_path.rglob("*")) == before
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -261,7 +278,7 @@ def test_sample_leaf_link(story, tmp_path, live):
     if live:
         target.write_text("preserve")
     out.symlink_to(target)
-    assert run.main(sample_args(story, out, "--ordinary-count", 1)) == 2
+    assert run.main(sample_args(story, out, "--ordinary-count", 1, "--payloads", story.payloads)) == 2
     assert out.is_symlink() and target.exists() == live
     if live:
         assert target.read_text() == "preserve"
@@ -272,7 +289,8 @@ def test_group_capacity(story, tmp_path, capsys):
     keep.write_text(json.dumps([story.later[2], story.later[2]]) + "\n")
     exclude.write_text(private("5") + "$\n")
     out = tmp_path / "sample.json"
-    spec = sample_args(story, out, "--keep-out", keep, "--ordinary-exclude", exclude, "--ordinary-group-size", 2)
+    spec = sample_args(story, out, "--payloads", story.payloads, "--keep-out", keep,
+                       "--ordinary-exclude", exclude, "--ordinary-group-size", 2)
     # Runs before/after each interruption: [gap,gap2], [between,later0,later1],
     # [later3,later4], [later6,...,later10]. Only five disjoint pairs fit.
     assert run.main([*spec, "--ordinary-groups", "6"]) == 2
@@ -314,7 +332,8 @@ def test_sample(story, tmp_path, capsys, mode):
     keep, exclude = tmp_path / "keep", tmp_path / "exclude"
     keep.write_text(json.dumps([story.later[0], story.later[0]]) + "\n")
     exclude.write_text("\n" + private("1") + "$\n\n")
-    spec = ["stage0-sample", "--store", str(story.db), "--cases", str(story.path), "--keep-out", str(keep),
+    spec = ["stage0-sample", "--store", str(story.db), "--payloads", str(story.payloads),
+            "--cases", str(story.path), "--keep-out", str(keep),
             "--ordinary-row", str(story.turn), "--ordinary-first", str(story.gap), "--ordinary-seed", "12",
             "--ordinary-exclude", str(exclude)]
     mode_args = ["--ordinary-count", "4"] if mode == "independent" else ["--ordinary-groups", "2", "--ordinary-group-size", "2"]

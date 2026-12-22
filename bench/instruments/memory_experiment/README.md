@@ -203,7 +203,7 @@ and sorts in memory (`temp_store=MEMORY`, through `sqlite3.connect`).
 
 ```bash
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-sample \
-  --store "$STORE" --cases "$CASES" --out "$SCRATCH/sample.json" --ordinary-row ID \
+  --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/sample.json" --ordinary-row ID \
   --ordinary-first ID --ordinary-seed 123 --ordinary-count 20
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0 \
   --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --work "$SCRATCH/work" \
@@ -227,8 +227,8 @@ The sample is frozen before measurement, with seed, options, population, exclusi
 their SHA-256. Use `--ordinary-groups G --ordinary-group-size K` for non-overlapping groups of neighboring
 person's turns with none set aside, cut before each group's first turn. `--keep-out FILE` takes inclusive JSON id ranges, one per line.
 `--ordinary-exclude FILE` takes regexes, one per nonblank line. The sample stores the count and hash of matching ids.
-Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is refused. Supply `--payloads` to
-`stage0-sample` when there is a separate payloads folder so it can also refuse outputs inside that folder.
+Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is refused. `stage0-sample` requires
+`--payloads` so it can refuse outputs inside that folder as well as the store's folder.
 The only measurement output is `stage0.json` with public counts, ids, flags, fixed refusal reasons,
 cohort totals, cases touched by a difference, source compaction distances and embedding presence, and moment
 build/verify costs. No case id or private text is included. This stage calls no model and opens no socket.

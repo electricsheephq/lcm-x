@@ -98,7 +98,7 @@ def arguments(commands):
         parser.add_argument("--ordinary-exclude", type=Path)
     for name in ("row", "first", "seed", "count", "groups", "group-size"):
         sample.add_argument(f"--ordinary-{name}", type=int, required=name in ("row", "first", "seed"))
-    sample.add_argument("--payloads", type=Path)
+    sample.add_argument("--payloads", type=Path, required=True)
     for name in ("payloads", "work", "rule"):
         measure.add_argument(f"--{name}", type=Path, required=True)
     measure.add_argument("--sample", type=Path)
@@ -218,7 +218,7 @@ def sample_command(args):
     cases = cases_from(args.cases)
     out = args.out.parent.resolve() / args.out.name
     asof.refuse_output(out, resolve_leaf=False)
-    asof.refuse_source_output(out, args.store, args.payloads or args.store.resolve().parent)
+    asof.refuse_source_output(out, args.store, args.payloads)
     with source_store(args.store) as (conn, _):
         sample = draw(conn, cases, sample_options(args), args.ordinary_exclude)
     read.validate(sample, SAMPLE, "sample")
@@ -246,7 +246,8 @@ def source_turn(conn, turn):
         return {}
     session_id, written = row
     end, = conn.execute("SELECT min(n.created_at) FROM summary_nodes n WHERE n.source_type = 'messages' "
-                        "AND n.created_at > ? AND EXISTS (SELECT 1 FROM json_each(n.source_ids) s "
+                        "AND n.created_at > ? AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(n.source_ids) "
+                        "THEN n.source_ids ELSE '[]' END) s "
                         "JOIN messages m ON m.store_id = s.value WHERE m.session_id = ?)", (written, session_id)).fetchone()
     count, = conn.execute("SELECT count(*) FROM messages WHERE session_id = ? AND role = 'user' AND store_id > ? "
                           "AND (? IS NULL OR ingested_at < ?)", (session_id, turn, end, end)).fetchone()
