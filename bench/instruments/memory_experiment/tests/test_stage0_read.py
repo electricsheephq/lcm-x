@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from bench.instruments.exact_rerun_rehearsal import read
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 from bench.instruments.memory_experiment import run, stage0, stage0_read as reading
 
 
@@ -46,10 +47,10 @@ def case(number, cohort="fact", **extra):
                 embedded=True, open=False, turns_until_compacted=3, **extra)
 
 
-def case_arm(f, text=None, vector=None, **extra):
+def case_arm(f, text=None, vector=None, query="turn_message", **extra):
     row = dict(case=f["case"], turn=f["turn"], moment=f["moment"], **extra)
     if text is not None or vector is not None:
-        row["reactive"] = dict(query="question", text=text, vector=vector)
+        row["reactive"] = dict(query=query, text=text, vector=vector)
     return row
 
 
@@ -374,13 +375,14 @@ def test_voyage_same_questions_only():
     cases = []
     for i in range(4):
         f = case(i)
-        cases.append((f, case_arm(f, recall(3), recall(2, 1))))
+        cases.append((f, case_arm(f, recall(3), recall(2, 1), "question")))
     local = record(cases=cases)
+    local["arms"]["cases_sha256"] = "a" * 64
     hosted = copy.deepcopy(local)
     hosted["arms"]["vectors"] = "voyage"
     hosted["arms"]["rows"][0]["reactive"]["vector"] = recall(4)
     hosted["arms"]["rows"][1]["reactive"]["vector"]["reason"] = "cache_miss"
-    cases.append((f := case(4), case_arm(f, recall(3), recall(2, 1))))
+    cases.append((f := case(4), case_arm(f, recall(3), recall(2, 1), "question")))
     for data, turn in ((local, 1004), (hosted, 2004)):  # the same number, another turn
         data["cases"].append({**f, "turn": turn})
         data["moments"].append(dict(turn=f["moment"], build_seconds=.1))
@@ -389,6 +391,50 @@ def test_voyage_same_questions_only():
     local["arms"]["rows"][3]["reactive"]["vector"]["reason"] = "no_vectors"
     assert reading.reading(local, 0, hosted)["voyage"]["questions"] == [
         {"case": 0, "target": "sources", "local": 1, "hosted": 4}]
+    for other in ("b" * 64, None):  # a case number alone names no question
+        hosted["arms"]["cases_sha256"] = other
+        with pytest.raises(RehearsalError, match="one case file"):
+            reading.reading(local, 0, hosted)
+    del hosted["arms"]["cases_sha256"], local["arms"]["cases_sha256"]
+    with pytest.raises(RehearsalError, match="one case file"):
+        reading.reading(local, 0, hosted)
+
+
+def test_each_measurement_is_read_against_its_own_prompt():
+    wanted = changed(candidate(1, .9, targets=["sources"]))
+    plain = {"out_of_prompt": True, "sources_in_tail": 0}
+    held = {"out_of_prompt": False, "sources_in_tail": 1}
+    shapes = [  # the prompt with the question, the prompt with the turn, what is pushed, more of the row
+        (held, plain, wanted, {}),
+        (plain, held, wanted, {}),
+        (plain, plain, changed(in_prompt=["sources"]), {}),
+        ({"reason": stage0.prompt.NO_ROOM}, {**plain, "touches_case": True}, wanted, {}),
+        (plain, {"reason": stage0.prompt.NO_ROOM}, None, {"reason": stage0.prompt.NO_ROOM}),
+        (plain, None, None, {"reason": "empty_query"})]
+    cases = []
+    for i, (asked, turn, part, extra) in enumerate(shapes):
+        f = case(i, **asked)
+        cases.append((f, case_arm(f, recall(1), recall(1), "question", **({"changed": part} if part else {}),
+                                  **({"prompt": turn} if turn else {}), **extra)))
+    pairs = [ordinary(n, n % 2, changed(), changed()) for n in range(4)]
+    data = reading.reading(record(pairs, cases), 0)
+    assert [c["vector"]["sources"]["state"] for c in data["reactive"]["facts"]] == [P, F, F, "not measured", F, F]
+    table = data["changed"]["case table"]["cases"]
+    assert [c["sources"]["state"] for c in table] == [F, P, P, F, "not measured", "not measured"]
+    assert [c["sources"].get("reason") for c in table[4:]] == [stage0.prompt.NO_ROOM, "empty_query"]
+    assert [c["flagged"] for c in table] == [False] * 3 + [True] + [False] * 2
+
+
+def test_stub_vectors_are_no_measurement(tmp_path):
+    data = record([ordinary(1, 0, changed(), changed()), ordinary(2, 1, changed(), changed())])
+    good, stub, out = tmp_path / "good.json", tmp_path / "stub.json", tmp_path / "out"
+    good.write_text(json.dumps(data))
+    data["arms"].update(vectors="voyage", query_cache="stub")
+    stub.write_text(json.dumps(data))
+    for args in (["--record", stub], ["--record", good, "--voyage-record", stub]):
+        with pytest.raises(SystemExit) as exc:
+            run.main(["stage0-read", *map(str, args), "--split-seed", "0", "--out", str(out)])
+        assert exc.value.code == 2 and not out.exists()
 
 
 def test_command_closed_schema(tmp_path):

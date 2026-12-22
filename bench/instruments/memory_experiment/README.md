@@ -312,9 +312,8 @@ a missing rank there is not a miss.
   omission), with `rule_like` for rows that match a pattern. The first ten rows are listed, and also the first ten that
   match, wherever they stand.
 - In a local run, a case with a written question is fitted with that question under `cases` and with the turn's own text
-  under `arms`. Close to the room limit the two can disagree about what was still in the prompt; each is right for its
-  own prompt. A row whose turn cannot be fitted (`empty_query`, or too long) still holds its asked recall; the reading
-  counts its ranks as not measured and keeps its search time.
+  under `arms`. The two prompts can hold different rows, so the second one is described too, under `prompt`. The reading
+  takes the first for the asked recall and the second for what is pushed.
 - **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
   nor eligible. Eligible rows are counted with and without a usable vector.
 
@@ -342,7 +341,8 @@ below were written before any data was read, and are printed with every result.
   cases or groups, or whose undecided cases could change it, is `not decided`.
 - **Intervals** are exact (Clopper-Pearson, 95%). Turns of one group are alike, so for ordinary turns the unit is the group.
 - A weak result of the local model says nothing certain about the hosted one. The two are never compared, except for
-  written questions that both measured, as a list.
+  written questions that both measured, as a list. Both records must come from the same case file (`cases_sha256`).
+- A record with stub query vectors is refused.
 - A find by a copy of the wanted row counts as found in the proposed block, also where the product's block may miss it.
 
 ## Disk and time

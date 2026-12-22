@@ -1,6 +1,7 @@
 """Generated-store proof of the count-only retrieval arms."""
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -565,7 +566,9 @@ def test_a_long_written_question_takes_no_room_from_what_is_pushed(story, fake, 
     record = measure(story, tmp_path / "again")
     assert record["cases"][2]["reason"] == stage0.prompt.NO_ROOM  # the first part's prompt does hold the question
     long = record["arms"]["rows"][2]
-    assert "reason" not in long
+    assert "reason" not in long and "reason" not in long["prompt"] and long["prompt"]["tail_fitted"] > 0
+    assert ["prompt" in row for row in record["arms"]["rows"][:5]] == ["question" in c for c in story.cases]
+    assert record["arms"]["cases_sha256"] == hashlib.sha256(story.path.read_bytes()).hexdigest()
     for form in ("block", "changed"):
         assert {**long[form], "seconds": 0} == {**short[form], "seconds": 0}
 

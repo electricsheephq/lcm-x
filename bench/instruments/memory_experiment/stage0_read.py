@@ -167,6 +167,16 @@ def hit_at(frame, row, arm, kind, cutoff):
     return next((s for s, _ in hits if not measured(s)), None) or (FOUND if any(r is not None and r <= cutoff for _, r in hits) else MISS)
 
 
+def by_prompt(f, r):
+    """The asked recall is read against the prompt that holds the written question, what is pushed against the prompt
+    that holds the turn's own text. Without a written question the two are one."""
+    if r.get("reactive", {}).get("query") != "question":
+        return (f, r), (f, r)
+    asked = {k: v for k, v in r.items() if k not in ("reason", "changed")}  # both are about the turn's prompt
+    pushed = {**{k: v for k, v in f.items() if k + "?" not in stage0.FITTED}, **r["prompt"]} if "prompt" in r else f
+    return (f, asked), (pushed, r)
+
+
 def reactive(cases):
     facts = [(f, r) for f, r in cases if f["cohort"] == "fact"]
     table = {"cutoffs": list(CUTS), "paired": [], "facts": [], "superseded": []}
@@ -315,7 +325,8 @@ def reading(record, seed, hosted=None):
     def frame(f):
         return {**f, **({"reason": moments[f["moment"]]["reason"]} if "reason" in moments.get(f["moment"], {}) else {})}
     indexed = {r["case"]: r for r in rows if "case" in r}
-    cases = [(frame(f), indexed.get(f["case"], {})) for f in record["cases"]]
+    pairs = [by_prompt(frame(f), indexed.get(f["case"], {})) for f in record["cases"]]
+    asked, cases = [a for a, _ in pairs], [p for _, p in pairs]
     groups = {turn: g for g, turns in enumerate(record.get("sample", {}).get("groups", [])) for turn in turns}
     ordinary_rows = {r["turn"]: r for r in rows if "case" not in r and not r.get("ungrouped")}
     ordinary = [(frame(f), {"group": groups.get(f["turn"]), **ordinary_rows.get(f["turn"], {})}) for f in record["ordinary"]]
@@ -324,7 +335,7 @@ def reading(record, seed, hosted=None):
     numbers = sorted({r["group"] for _, r in ordinary})
     a = sorted(random.Random(seed).sample(numbers, len(numbers) // 2))
     b = sorted(set(numbers) - set(a))
-    out = {"source": arms["vectors"], "rules": list(RULES), "split": {"seed": seed, "A": a, "B": b}, "reactive": reactive(cases)}
+    out = {"source": arms["vectors"], "rules": list(RULES), "split": {"seed": seed, "A": a, "B": b}, "reactive": reactive(asked)}
     if arms["vectors"] == "local":
         out["meaning"] = LOCAL
     for arm in ("changed", "reminder"):
@@ -388,13 +399,16 @@ def reading(record, seed, hosted=None):
                                              for key, shape in zip(("both", "grouped only", "alone only", "neither"),
                                                                    ((FOUND, FOUND), (FOUND, MISS), (MISS, FOUND), (MISS, MISS)))}}
     if hosted is not None:
+        if not arms.get("cases_sha256") or arms["cases_sha256"] != hosted["arms"].get("cases_sha256"):
+            raise RehearsalError("the two records are not from one case file")  # a case number alone names no question
         other = {r["case"]: r for r in hosted["arms"]["rows"] if "case" in r}
         frames = {f["case"]: f for f in hosted["cases"]}
         questions = []
-        for f, r in cases:
+        for f, r in asked:
             h, hf = other.get(f["case"], {}), frames.get(f["case"], {})
             if f["turn"] != hf.get("turn") or any(row.get("reactive", {}).get("query") != "question" for row in (r, h)):
                 continue
+            h = by_prompt(hf, h)[0][1]
             for target in {"fact": ("sources",), "superseded": ("old", "new")}.get(f["cohort"], ()):
                 ranks = [[rank(base, row, "vector", target, kind) for kind in ("message", "summary")] for base, row in ((f, r), (hf, h))]
                 if all(measured(s) for hits in ranks for s, _ in hits):
@@ -497,6 +511,8 @@ def run(args):
     hosted = read.load_public(args.voyage_record, {**stage0.PUBLIC, "arms": stage0_arms.PUBLIC}) if args.voyage_record else None
     if hosted and (record["arms"]["vectors"], hosted["arms"]["vectors"]) != ("local", "voyage"):
         raise RehearsalError("expected local and voyage records")
+    if any(r and r["arms"].get("query_cache") == "stub" for r in (record, hosted)):
+        raise RehearsalError("stub query vectors: there is nothing to read")
     data = reading(record, args.split_seed, hosted)
     read.validate(data, PUBLIC, "stage0-reading.json")
     report = text(data)

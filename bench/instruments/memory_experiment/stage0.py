@@ -33,14 +33,15 @@ OPTIONS = {"row": int, "first": int, "seed": int, "count?": int, "groups?": int,
 SET_ASIDE = dict.fromkeys(("first", "keep_out", "cases", "exclude"), int)
 SAMPLE = {"mode": ("independent", "groups"), "options": OPTIONS, "population": int, "set_aside": SET_ASIDE,
           "turns": [int], "groups": [[int]], "sha256": read.keyed_hash}
+FITTED = {"reason?": REASONS, **{k + "?": v for k, v in {**SIZES, **DIFFERENCES, **SCORING}.items()}}  # what one fitted prompt holds
 PUBLIC = {"options": {"carry_vectors": bool, "limit?": int, "window": int, "answers": int, "reserve": int,
                       "vectors?": ("local", "voyage")},
           "counter": ("exact", "estimate"), "sample?": SAMPLE, "sample_sha256?": read.keyed_hash,
           "repaired_summaries": ("unknown",), "index_seconds": read.number,
           "moments": [{"turn": int, "build_seconds": read.number, "verify_seconds?": read.number,
                        "store_bytes?": int, "reason?": REASONS}],
-          "cases": [{"case": int, "cohort": COHORTS, "turn": int, "moment": int, "reason?": REASONS,
-                     **{k + "?": v for k, v in {**SIZES, **DIFFERENCES, **TIME, **SCORING}.items()}}],
+          "cases": [{"case": int, "cohort": COHORTS, "turn": int, "moment": int, **FITTED,
+                     **{k + "?": v for k, v in TIME.items()}}],
           "ordinary": [{"turn": int, "moment": int, "reason?": REASONS, **TIME}],
           "totals": {"cohorts": {c: {"cases": int, "refused": int, "differences": int, "flagged": int,
                                     **dict.fromkeys(SCORING, int)} for c in COHORTS},

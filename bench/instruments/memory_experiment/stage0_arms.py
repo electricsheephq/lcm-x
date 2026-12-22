@@ -1,5 +1,6 @@
 """Count-only recall and reminder measurements on the rebuilt moments."""
 
+import hashlib
 import json
 import math
 import os
@@ -47,7 +48,7 @@ CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "in_promp
 CALLS = {"calls_seen": int, "calls_malformed": int, "calls_nested": int, "turns_without_calls": int,
          "structured_arguments": int}
 ROW = {"turn": int, "moment": int, "reason?": REASONS, "case?": int, "group?": int, "ungrouped?": bool,
-       "trigger?": stage0.ACTION["trigger"], "absent?": {key + "?": int for key in TARGETS}, "neither?": int,
+       "trigger?": stage0.ACTION["trigger"], "absent?": {key + "?": int for key in TARGETS}, "neither?": int, "prompt?": stage0.FITTED,
        "reactive?": {"query": ("question", "turn_message"), "text": RECALL, "vector": RECALL},
        "block?": BLOCK, "changed?": CHANGED, "reminders?": [{"row": int, "position": [int], "reason?": REASONS,
                                                             "result?": CHANGED}], "calls?": CALLS}
@@ -57,7 +58,7 @@ MODEL_ID = re.compile(r"(?:(?:anthropic|openai|openai-codex|google|openrouter)/)
                       r"gpt-[0-9](?:[.][0-9])?(?:-(?:sol|astra|terra|luna|mini|nano|codex))?|"
                       r"gemini-[0-9](?:[.][0-9])?(?:-(?:pro|flash|carbon|neon))?)"
                       r"(?:-20[0-9]{6})?(?:\[1m\])?")
-PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,), "system_denies_network?": bool, "query_cache?": ("voyage", "stub"),
+PUBLIC = {"vectors": ("local", "voyage"), "cases_sha256?": read.keyed_hash, "recall_timeout": read.number, "label?": (stage0_local.LABEL,), "system_denies_network?": bool, "query_cache?": ("voyage", "stub"),
           "model_sha256?": read.keyed_hash, "tokenizer_sha256?": read.keyed_hash, "dimension?": int,
           "model": (*stage0_embed.MODELS, "BAAI/bge-small-en-v1.5"), "counter": ("exact", "estimate"),
           "calls_per_turn": int, "ungrouped": int, "seed": int, "rows": [ROW],
@@ -283,7 +284,8 @@ class Arms:
         self.seed = sample["options"]["seed"] if sample else 0
         self.keep_out = sample["options"]["keep_out"] if sample else []
         self.record = dict(vectors=args.vectors, recall_timeout=timeout, counter=counter, rows=[], moments=[],
-                           calls_per_turn=args.calls_per_turn, ungrouped=args.ungrouped, seed=self.seed)
+                           calls_per_turn=args.calls_per_turn, ungrouped=args.ungrouped, seed=self.seed,
+                           cases_sha256=hashlib.sha256(args.cases.read_bytes()).hexdigest())
         if self.local:
             if not all((args.model_cache, args.local_record, args.tool_args, args.rule_patterns)) or args.cache:
                 raise RehearsalError("local arms require model cache, local record, tool arguments and rule patterns")
@@ -612,6 +614,8 @@ class Arms:
                 if not query:  # a turn stored without text; what was asked above stands
                     entry["reason"] = "empty_query"
                     continue
+                if "question" in case:  # `cases` describes the prompt with the question; what is pushed is read against this one
+                    entry["prompt"] = stage0.visit_case(base, tools, {**case, "question": query}, query)
                 try:  # what is pushed comes with the turn, so its own text takes the room, not a written question
                     found = prompt.evidence(base, {**case, "question": query}, tools)
                     prompt.render(base, found, "A", case, tools["A"])
