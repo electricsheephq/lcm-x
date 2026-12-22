@@ -272,16 +272,29 @@ class VoyageChunkRejectionBudgetExhausted(VoyageError):
         self.pending_indexes = pending_indexes
 
 
+class ChunkRejectionBudgetExhausted(EmbeddingProviderError):
+    """An HTTP provider's last 400 and the indexes of the unsent pieces in its retry tree."""
+
+    def __init__(self, rejection: EmbeddingProviderError, pending_indexes: tuple[int, ...]):
+        super().__init__(str(rejection))
+        self.status_code = getattr(rejection, "status_code", None)
+        self.pending_indexes = pending_indexes
+
+
 class ChunkDispatchCallbacks:
     """A dispatch hook that can also settle a definitive rejection."""
 
     def __init__(
         self,
         before_dispatch: BeforeDispatch,
-        after_rejection: Callable[[VoyageError, bool], None],
+        after_rejection: Callable[[EmbeddingProviderError, bool], None],
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         self.before_dispatch = before_dispatch
         self.after_rejection = after_rejection
+        # Checked before a retry piece is sent, where no accepted batch is
+        # yielded and the caller has no other chance to stop (#3751).
+        self.stop_requested = stop_requested
 
     def __call__(self, indexes: tuple[int, ...]) -> None:
         self.before_dispatch(indexes)
@@ -1494,8 +1507,114 @@ class VoyageProvider(_ResilientProvider):
         )
 
 
+# The statuses an OpenAI-compatible or Ollama endpoint gives an input over the model's
+# limit; docs/embeddings-setup.md records Ollama answering 413 (#3751).
+_SPLIT_REJECTION_STATUSES = (400, 413)
+
+
+def _embed_splitting_rejected_requests(
+    provider: Any,
+    texts: tuple[str, ...],
+    callbacks: ChunkDispatchCallbacks,
+    *,
+    provider_name: str,
+) -> Iterator[EmbeddedDocumentBatch]:
+    """Send ``texts`` in one request and retry a rejected request in halves (#3751).
+
+    The OpenAI-compatible and Ollama endpoints reject a whole request with HTTP 400
+    (Ollama can answer 413) when one input is over the model's input limit. As the
+    Voyage chunk path does (#3235), a rejected request is split in two and each half
+    sent on its own, so only the input the provider rejects stays without a vector.
+    Each request gets its own dispatch hook call, and every rejection, a lone input
+    in the first request included, is settled through ``callbacks.after_rejection``:
+    ``will_retry`` is true when its pieces are sent again, false for a lone rejected
+    input. Nothing is truncated to fit. A tree with no accepted request records one
+    breaker failure.
+
+    The tree has at most one leaf per input. ``4 * (ceil(log2(n)) + 1)`` rejections
+    bound the requests one batch can cost; past that the last rejection is raised as
+    :class:`ChunkRejectionBudgetExhausted` with the indexes never sent.
+
+    When ``callbacks.stop_requested`` reports a stop before a retry piece is sent,
+    the generator returns with the remaining pieces unsent and undispatched.
+    """
+    deadline = time.monotonic() + max(0.0, float(provider.timeout))
+    rejections_left = 4 * ((len(texts) - 1).bit_length() + 1)
+    pending: list[tuple[int, ...]] = [tuple(range(len(texts)))]
+    rejected_piece = False
+    accepted_piece = False
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EmbeddingProviderError(f"{provider_name} operation deadline exceeded")
+        if rejected_piece and callbacks.stop_requested is not None and callbacks.stop_requested():
+            # A rejection was settled and its pieces were never dispatched;
+            # the caller releases them. Accepted pieces were already yielded.
+            return
+        piece = pending.pop()
+        can_split = len(piece) > 1
+
+        def send(
+            piece: tuple[int, ...] = piece,
+            remaining: float = remaining,
+        ) -> list[list[float]] | EmbeddingProviderError:
+            nonlocal rejections_left
+            try:
+                return provider._request(
+                    tuple(texts[index] for index in piece),
+                    max_attempts=1,
+                    deadline_budget_s=remaining,
+                    before_transport=partial(callbacks, piece),
+                )
+            except EmbeddingProviderError as exc:
+                if getattr(exc, "status_code", None) not in _SPLIT_REJECTION_STATUSES:
+                    raise
+                rejections_left -= 1
+                if rejections_left == 0:
+                    exhausted = ChunkRejectionBudgetExhausted(
+                        exc,
+                        tuple(index for unsent in reversed(pending) for index in unsent),
+                    )
+                    if accepted_piece:
+                        # Preserve the breaker reset from the accepted piece.
+                        exhausted.__cause__ = exc
+                        return exhausted
+                    raise exhausted from exc
+                # The endpoint rejected this piece definitively. Let the
+                # siblings run without changing the breaker count.
+                return exc
+
+        outcome = provider._guarded(send)
+        if isinstance(outcome, ChunkRejectionBudgetExhausted):
+            raise outcome
+        if isinstance(outcome, EmbeddingProviderError):
+            rejected_piece = True
+            callbacks.after_rejection(outcome, can_split)
+            if can_split:
+                midpoint = len(piece) // 2
+                pending.extend((piece[midpoint:], piece[:midpoint]))
+            continue
+        for vector in outcome:
+            if not vector:
+                raise EmbeddingProviderError(f"{provider_name} returned an empty embedding")
+            if provider._dim and len(vector) != provider._dim:
+                raise EmbeddingProviderError(
+                    f"{provider_name} embedding dimension changed within the process"
+                )
+            provider._dim = len(vector)
+        accepted_piece = True
+        yield EmbeddedDocumentBatch(piece, tuple(tuple(vector) for vector in outcome))
+    # Budget exhaustion raises before this point. A completed tree, a lone
+    # rejected input included, counts one breaker failure without an acceptance.
+    if rejected_piece and not accepted_piece:
+        provider.breaker.record_failure()
+
+
 class OllamaProvider(_ResilientProvider):
     provider_id = "ollama"
+    provider_name = "Ollama"
+    # The chunk backfill passes ChunkDispatchCallbacks to embed_document_batches.
+    splits_rejected_requests = True
 
     def __init__(
         self,
@@ -1580,9 +1699,11 @@ class OllamaProvider(_ResilientProvider):
                 # begins, so an automatic identical resend is not safe.
                 raise EmbeddingProviderError(f"Ollama network error: {exc}") from exc
             if not 200 <= response.status < 300:
-                raise EmbeddingProviderError(
+                error = EmbeddingProviderError(
                     f"Ollama embedding request failed ({response.status})"
                 )
+                error.status_code = response.status
+                raise error
             remaining = (
                 None if deadline is None else deadline - time.monotonic()
             )
@@ -1663,6 +1784,12 @@ class OllamaProvider(_ResilientProvider):
         normalized = tuple(self._document_prefix + str(text) for text in texts)
         if not normalized:
             return
+        if isinstance(before_dispatch, ChunkDispatchCallbacks):
+            # A caller that can settle each rejection gets the split retry (#3751).
+            yield from _embed_splitting_rejected_requests(
+                self, normalized, before_dispatch, provider_name=self.provider_name,
+            )
+            return
         indexes = tuple(range(len(normalized)))
         vectors = self._embed(
             normalized,
@@ -1713,6 +1840,8 @@ class OpenAICompatibleProvider(_ResilientProvider):
     """
 
     provider_id = "openai-compatible"
+    provider_name = "OpenAI-compatible"
+    splits_rejected_requests = True
 
     def __init__(
         self,
