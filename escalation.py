@@ -954,7 +954,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             sanitized, removed_codes = _remove_stamp_codes(sanitized, stamp_code)
         faults: list[str] = []
         source = prompt.partition(_SUMMARY_CONTENT_SEPARATOR)[2] if contract_nonce else ""
-        usual_limit = getattr(_summary_call, "usual_limit", None) or max_tokens  # the shortest accepted body follows it
+        # The shortest accepted body follows the usual limit.
+        usual_limit = (getattr(_summary_call, "level_2_limits", None) or (max_tokens,))[0]
         validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, usual_limit, source, faults)
         if sanitized and contract_nonce and not validated:
             _summary_call.contract = failed_check
@@ -1269,8 +1270,9 @@ class CutReplies:
     """#3752: the routes whose level 1 reply was cut at the length limit and rejected.
 
     Level 2 asks for a shorter summary and also halves the output limit, so a route that writes long is cut again.
-    Such a route keeps up to level 1's limit at level 2, as far as the time allows: after the longer reply there must
-    still be time for every later route at its usual limit, and for level 3. No other route or call changes."""
+    Such a route keeps level 1's limit at level 2 if the time allows the whole level 1 call again: where one clock
+    covers all calls, every later route at its usual limit and level 3 must still fit after it. No other route or
+    call changes."""
 
     MARGIN = 0.75  # a route can be slower than it was at level 1: plan with three quarters of its speed
     UNKNOWN_SECONDS = 30.0  # at least, for a later route that failed for another reason: its speed is not known
@@ -1278,25 +1280,22 @@ class CutReplies:
     def __init__(self):
         self.walls: dict[str, float] = {}  # per route key, of its level 1 attempt
         self.routes: set[str] = set()
-        self.level_1_limit = 0  # set when level 2 starts
+        self.larger_limit = 0  # level 1's limit, at most what the caller can use; set when level 2 starts
 
     def level_2_limit(self, route_key: str, usual: int, left: float, later: list[str],
-                      budget: "ForegroundBudget | None") -> int:
-        """For a cut route: ``usual`` or more. ``left``: seconds until the call must have ended."""
-        if self.level_1_limit <= usual:
-            return usual
+                      budget: "ForegroundBudget | None", one_clock: bool) -> int:
+        """For a cut route: the larger limit or ``usual``. ``left``: seconds until the call must have ended.
+        ``one_clock``: the later routes and level 3 share that time (a budget or a deadline)."""
         wall = self.walls[route_key]
-        free = left - _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS  # level 3 needs as much (#666)
-        for key in later:
-            expected = (self.walls[key] * usual / self.level_1_limit if key in self.routes
-                        else max(self.walls.get(key, 0.0), wall, self.UNKNOWN_SECONDS))
-            free -= max(expected / self.MARGIN, _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
-                        budget.estimate(key) if budget is not None and budget.progress else 0.0)
-        if free <= 0:
-            return usual
-        if free * self.MARGIN >= wall:
-            return self.level_1_limit
-        return max(usual, int(self.level_1_limit * free * self.MARGIN / wall))
+        if one_clock:
+            left -= _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS  # level 3 needs as much (#666)
+            for key in later:
+                expected = self.walls.get(key, 0.0)  # whole, also for a cut route: its start does not get shorter
+                if key not in self.routes:
+                    expected = max(expected, wall, self.UNKNOWN_SECONDS)
+                left -= max(expected / self.MARGIN, _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
+                            budget.estimate(key) if budget is not None else 0.0)
+        return max(usual, self.larger_limit) if left * self.MARGIN >= wall else usual
 
 
 def _invoke_summary_llm_chain(
@@ -1426,23 +1425,26 @@ def _invoke_summary_llm_routes(
         if catchup_refusal:
             catchup_deadline = min(budget.step_deadline - budget.leaf_reserve, time.monotonic() + call_timeout)
             budget.catchup_call_deadline = catchup_deadline
-        output_limit, usual_limit = max_tokens, None
-        if (cut_replies is not None and cut_replies.level_1_limit and route_key in cut_replies.routes
+        output_limit, level_2_limits = max_tokens, None
+        if (cut_replies is not None and cut_replies.larger_limit and route_key in cut_replies.routes
                 and not catchup_refusal):
-            usual_limit = max_tokens
+            level_2_limits = (max_tokens, max(max_tokens, cut_replies.larger_limit))
             left = float("inf") if call_timeout is None else call_timeout
-            later = [route_key_prefix + model for model in chain[position + 1:]]
+            later = [key for key in (route_key_prefix + model for model in chain[position + 1:])
+                     if circuit_breaker is None or circuit_breaker.allows(key, prune=False)]
             if budget is not None:
                 left = min(left, budget.time_left())
             elif deadline is not None:
                 left = min(left, deadline - time.monotonic())
-            output_limit = cut_replies.level_2_limit(route_key, max_tokens, left, later, budget)
+            output_limit = cut_replies.level_2_limit(
+                route_key, max_tokens, left, later, budget, budget is not None or deadline is not None)
             if output_limit > max_tokens:
                 logger.info("LCM summary output limit raised after a cut reply (model=%s, limit=%d, usual=%d)",
                             candidate_model or _DEFAULT_ROUTE_KEY, output_limit, max_tokens)
         previous_prep = getattr(_summary_call, "prep", False)
+        previous_limits = getattr(_summary_call, "level_2_limits", None)
         _summary_call.prep = wrap is not None
-        _summary_call.usual_limit = usual_limit  # #3752: set only for a call whose limit ``cut_replies`` chose
+        _summary_call.level_2_limits = level_2_limits  # #3752: usual and larger, when ``cut_replies`` chose one
         try:
             attempt = invoke(
                 prompt, output_limit, model=candidate_model, timeout=call_timeout,
@@ -1450,12 +1452,12 @@ def _invoke_summary_llm_routes(
             )
         finally:
             _summary_call.prep = previous_prep
-            _summary_call.usual_limit = None
+            _summary_call.level_2_limits = previous_limits
             if catchup_refusal:
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
         started, ended = attempt.timing.started, attempt.timing.ended
-        if cut_replies is not None and not cut_replies.level_1_limit:
+        if cut_replies is not None and not cut_replies.larger_limit:
             cut_replies.walls[route_key] = (time.monotonic() if ended is None else ended) - started
             if attempt.fault == "cut_at_limit":
                 cut_replies.routes.add(route_key)
@@ -1865,6 +1867,7 @@ def summarize_with_escalation(
     prompt_scope: str = "",
     one_try: bool = False,
     attempt_outcomes: list | None = None,
+    max_summary_tokens: int = 0,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1887,6 +1890,7 @@ def summarize_with_escalation(
     is no circuit failure, and ``provenance["context_length_error"]`` is set so the caller can retry a smaller
     chunk.
     ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
+    ``max_summary_tokens`` (#3752): the caller summarizes a longer result again, so level 2 is not given more room.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1946,7 +1950,8 @@ def summarize_with_escalation(
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, depth=depth, **context_kwargs)
-    cut_replies.level_1_limit = l1_limit
+    # A longer reply than the source or than ``max_summary_tokens`` could not be used.
+    cut_replies.larger_limit = max(1, min(l1_limit, source_tokens, max_summary_tokens or l1_limit))
     l2_result = _invoke_summary_llm_chain(
         l2_prompt,
         l2_budget * (3 if prompt_version == 2 else 2),

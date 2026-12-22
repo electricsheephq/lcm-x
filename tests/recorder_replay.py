@@ -317,9 +317,9 @@ class Replayer:
         attempt_module = importlib.import_module(self.module.__name__ + ".summary_attempt")
         key = (hashlib.sha256(str(prompt).encode()).hexdigest(), model, max_tokens)
         call = importlib.import_module(self.module.__name__ + ".escalation")._summary_call
-        if (getattr(call, "usual_limit", None) is not None and self.root_attempts
-                and self._key(self.root_attempts[0]["args"])[:2] == key[:2]):
-            # #3752: this limit follows the time left after a cut reply, which a replay does not repeat.
+        recorded = self._key(self.root_attempts[0]["args"]) if self.root_attempts else (None,) * 3
+        if recorded[:2] == key[:2] and recorded[2] in (getattr(call, "level_2_limits", None) or ()):
+            # #3752: which of the two limits follows the time left after a cut reply; a replay does not repeat that.
             event = self.root_attempts[0]
             self.pool[self._key(event["args"])].remove(event)
         else:

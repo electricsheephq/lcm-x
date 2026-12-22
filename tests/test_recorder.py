@@ -2617,17 +2617,17 @@ LONG_3752 = ("Decisions and their details. " * 70, "", 1.0)  # not shorter than 
       [(None, "cut_at_limit", 1.0), (None, "no_hint", 1.0), ("second", "", 1.0)]], [[160, 160, 80], [160, 160, 160]]),
     # another model's text is not accepted: level 2 still follows
     ([[(None, "cut_at_limit", 59.0), LONG_3752, ("done", "", 1.0)]], [[160, 160, 80]]),
-    ([[(None, "no_hint", 1.0), (None, "cut_at_limit", 40.0), LONG_3752, ("done", "", 1.0)]], [[160, 160, 80, 135]]),
+    ([[(None, "no_hint", 1.0), (None, "cut_at_limit", 40.0), LONG_3752, ("done", "", 1.0)]], [[160, 160, 80, 160]]),
 ], ids=["same-text-twice", "level-1-not-shorter", "level-2-not-shorter"])
 def test_3752_a_replay_accepts_another_limit_after_a_cut_reply(recorded, lab, scripts, limits):
     assert _record_and_replay_3752(recorded, scripts) == (0, limits)
 
 
 @needs312
-@pytest.mark.parametrize("root,call", [(0, 0), (0, 1), (1, 0), (1, 2)],
-                         ids=["level-1", "other-model", "next-summary", "level-2-not-cut"])
+@pytest.mark.parametrize("root,call", [(0, 0), (0, 1), (0, 2), (1, 0), (1, 2)],
+                         ids=["level-1", "other-model", "level-2-neither-limit", "next-summary", "level-2-not-cut"])
 def test_3752_a_replay_reports_every_other_limit(recorded, lab, root, call):
-    """Only level 2 of the model that was cut may differ."""
+    """Only level 2 of the model that was cut may differ, and only between its usual and its larger limit."""
     def change(replayer, roots):
         event = roots[root][call]
         replayer.pool[replayer._key(event["args"])].remove(event)

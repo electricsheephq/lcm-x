@@ -144,7 +144,28 @@ def test_the_larger_limit_does_not_raise_the_shortest_accepted_summary(provider,
 def test_the_usual_limit_does_not_outlive_its_call(provider):
     provider(CUT, COMPLETE)
     assert _summarize()[1] == 2
-    assert escalation._summary_call.usual_limit is None
+    assert escalation._summary_call.level_2_limits is None
+
+
+def test_a_summary_inside_the_call_keeps_the_outer_limit(provider):
+    """The nested summary must not clear what the outer reply is checked against."""
+    short = "Kept.\nExpand for details about: it"
+
+    def nest(n):
+        if n == 2:
+            assert _summarize()[1] == 1
+
+    calls = provider(CUT, COMPLETE, ("stop", "{opener}\n" + short + "\n</lcm-summary>"), on_call=nest)
+    assert _summarize() == (short, 2) and len(calls) == 3
+
+
+def test_the_limit_is_at_most_the_source(provider):
+    """A summary that is not shorter than its source is refused, so more room than that is no use."""
+    text = "The source contains decisions and their full supporting details. " * 8
+    tokens = escalation.count_tokens(text)
+    calls = provider(CUT, COMPLETE)
+    assert 80 < tokens < 160 and _summarize(text)[1] == 2
+    assert _limits(calls) == [("", 160), ("", tokens)]
 
 
 def test_a_complete_reply_at_the_limit_is_accepted(provider):
@@ -159,7 +180,7 @@ def test_one_try_stays_one_call(provider):
     assert len(calls) == 1
 
 
-# Time. ``speeds``: tokens per second of each route; every call also takes 3 s to start.
+# Time. ``speeds``: tokens per second of each route, with 3 s to start each call, or a function that gives the seconds.
 
 @pytest.fixture
 def clock(monkeypatch):
@@ -171,7 +192,8 @@ def clock(monkeypatch):
 def _timed(provider, clock, replies, speeds):
     def spend(n):
         call = calls[n - 1]
-        clock.now += 3 + (call["max_tokens"] / speeds[call["model"]])
+        speed = speeds[call["model"]]
+        clock.now += speed(n, call) if callable(speed) else 3 + call["max_tokens"] / speed
 
     calls = provider(*replies, on_call=spend)
     return calls
@@ -185,7 +207,7 @@ def _budget(**kwargs):
 LONG = SOURCE * 40
 
 
-@pytest.mark.parametrize("speed, limit", [(60, 2000), (80, 2660), (100, 3976), (150, 4000)])
+@pytest.mark.parametrize("speed, limit", [(60, 2000), (100, 2000), (110, 4000), (150, 4000)])
 def test_the_limit_leaves_time_for_level_3(provider, clock, speed, limit):
     """115 s are usable. At 60 tokens per second level 2 is what it was; it is never less."""
     calls = _timed(provider, clock, [CUT, CUT], {"": speed})
@@ -208,27 +230,76 @@ def test_a_later_route_of_unknown_speed_gets_a_reserve(provider, clock):
     assert 2000 < first <= 4000 and calls[3]["max_tokens"] == 2000
 
 
-def test_a_plain_deadline_counts_too(provider, clock):
-    calls = _timed(provider, clock, [CUT, CUT], {"": 100})
+def test_a_later_route_that_was_cut_too_keeps_its_time(provider, clock):
+    """Without the reserve the first model takes 26.5 s again and the fallback has no time for its answer."""
+    speeds = {"primary": 170, "fallback": 100}
+    calls = _timed(provider, clock, [CUT, CUT, CUT, COMPLETE], speeds)
+    budget = _budget()
+    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=budget)[1] == 2
+    assert _limits(calls)[2:] == [("primary", 2000), ("fallback", 2000)]
+    assert budget.usable_deadline - clock.now < 4000 / 170 - 2000 / 170  # the larger limit did not fit
+
+
+def test_a_fallback_known_to_be_slow_keeps_its_time(provider, clock):
+    """Also before the first stored leaf, when a quick failure at level 1 hides how slow the route is."""
+    budget = _budget()
+    budget.estimates.record_call("fallback", 70.0)
+    calls = _timed(provider, clock, [CUT, RuntimeError("provider unavailable"), CUT, COMPLETE],
+                   {"primary": lambda n, call: call["max_tokens"] / 160, "fallback": lambda n, call: 2 if n == 2 else 70})
+    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=budget)[1] == 2
+    assert _limits(calls)[2:] == [("primary", 2000), ("fallback", 2000)]
+    assert budget.usable_deadline - clock.now < 12.5  # the larger limit takes 12.5 s more
+
+
+@pytest.mark.parametrize("kind", ["budget", "deadline"])
+def test_a_slow_start_does_not_cost_level_3(provider, clock, kind):
+    """34 s to start: half the tokens do not take half the time."""
+    time_limit = {"budget": _budget()} if kind == "budget" else {"deadline": clock.now + 115}
+    calls = _timed(provider, clock, [CUT, CUT], {"": lambda n, call: 34 + 21 * call["max_tokens"] / 4000})
+    assert _summarize(LONG, token_budget=2000, **time_limit)[1] == 3
+    assert _limits(calls) == [("", 4000), ("", 2000)]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("provider unavailable"), CUT], ids=["error", "cut"])
+def test_calls_with_their_own_time_reserve_nothing(provider, clock, error):
+    """Rollups, repair and preparation: each call has its own timeout, so a fallback takes no time from this one."""
+    calls = _timed(provider, clock, [CUT, error, COMPLETE], {"primary": 110, "fallback": 110})
+    assert _summarize(LONG, token_budget=4000, model="primary", fallback_models=["fallback"], timeout=120)[1] == 2
+    assert _limits(calls)[2:] == [("primary", 8000)]
+
+
+def test_a_closed_fallback_reserves_nothing(provider, clock):
+    breaker = escalation.SummaryCircuitBreaker(failure_threshold=1)
+    breaker.record_failure("fallback")
+    assert not breaker.allows("fallback")
+    calls = _timed(provider, clock, [CUT, COMPLETE], {"primary": 110})
+    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=_budget(),
+                      circuit_breaker=breaker)[1] == 2
+    assert _limits(calls) == [("primary", 4000), ("primary", 4000)]
+
+
+@pytest.mark.parametrize("speed, limit", [(100, 2000), (150, 4000)])
+def test_a_plain_deadline_counts_too(provider, clock, speed, limit):
+    calls = _timed(provider, clock, [CUT, CUT], {"": speed})
     assert _summarize(LONG, token_budget=2000, deadline=clock.now + 100)[1] == 3
-    left = 100 - 43
-    assert _limits(calls) == [("", 4000), ("", int(4000 * (left - 15) * 0.75 / 43))]
+    assert _limits(calls) == [("", 4000), ("", limit)]
 
 
-def test_the_call_timeout_counts_too(provider, clock):
-    calls = _timed(provider, clock, [CUT, COMPLETE], {"": 100})
+@pytest.mark.parametrize("speed, limit", [(90, 2000), (100, 4000)])
+def test_the_call_timeout_counts_too(provider, clock, speed, limit):
+    calls = _timed(provider, clock, [CUT, COMPLETE], {"": speed})
     assert _summarize(LONG, token_budget=2000, timeout=60)[1] == 2
-    assert _limits(calls) == [("", 4000), ("", int(4000 * (60 - 15) * 0.75 / 43))]
+    assert _limits(calls) == [("", 4000), ("", limit)]
 
 
-def test_the_soft_target_counts_once_something_is_stored(provider, clock):
+@pytest.mark.parametrize("speed, limit", [(200, 2000), (400, 4000)])
+def test_the_soft_target_counts_once_something_is_stored(provider, clock, speed, limit):
     budget = _budget(soft=60)
     budget.progress = "leaf"
     budget.estimates.record_call("", 15.0)
-    calls = _timed(provider, clock, [CUT, COMPLETE], {"": 200})
+    calls = _timed(provider, clock, [CUT, COMPLETE], {"": speed})
     assert _summarize(LONG, token_budget=2000, budget=budget)[1] == 2
-    left = 60 - 23
-    assert _limits(calls) == [("", 4000), ("", int(4000 * (left - 15) * 0.75 / 23))]
+    assert _limits(calls) == [("", 4000), ("", limit)]
 
 
 def test_catch_up_keeps_the_usual_limit(provider, clock):
@@ -274,9 +345,28 @@ def test_a_day_rollup_is_stored(provider, engine_and_leaves):
         row = build_day(store, engine._dag, engine._config, engine._session_id, day,
                         circuit_breaker=engine._summary_circuit_breaker)
         assert row["status"] == "ready" and BODY in row["summary"]
-        assert [call["max_tokens"] for call in calls] == [160, 160]
+        assert [call["max_tokens"] for call in calls] == [160, 120]  # never over the hard cap
         breaker = engine._summary_circuit_breaker
         assert breaker.route_status(["primary"], route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX)["provider"] == "scripted"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("slots", [4, 24])
+def test_a_rollup_over_its_hard_cap_does_not_replace_the_fallback(provider, engine_and_leaves, slots):
+    """A finished reply over the cap would be summarized again, with more calls and in the end no rollup."""
+    over = "abc " * 98 + "\n" + SUMMARY
+    assert escalation.count_tokens(over) > 120
+    engine, _, day = engine_and_leaves
+    engine._config.summary_fallback_models = ["fallback"]
+    calls = provider(CUT, RuntimeError("provider unavailable"), CUT, COMPLETE)
+    store = RollupStore(engine._config.database_path)
+    try:
+        row = build_day(store, engine._dag, engine._config, engine._session_id, day,
+                        spend_guard=escalation.SummarySpendGuard(max_calls=slots),
+                        circuit_breaker=engine._summary_circuit_breaker)
+        assert row["status"] == "ready"
+        assert _limits(calls) == [("primary", 160), ("fallback", 160), ("primary", 120), ("fallback", 80)]
     finally:
         store.close()
 
