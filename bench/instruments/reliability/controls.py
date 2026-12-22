@@ -13,7 +13,7 @@ P8_CONTROLS = {"p8-control/archived": "FAIL", "p8-control/other-active": "FAIL",
 # hosts with rows, so v1.0.5 and v1.0.7 gate once the nightly runs them. On acp-process every pinned host
 # is viewer-only, so the controls are UNSUPPORTED there and requiring them would gate (ci.gate reads an empty
 # entry as "not required"). Before #3586 only upstream-uid (2667c960) was required, on both transports (#866).
-P8_MUST_SUPPORT = {None: ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-main"), "acp-process": ()}
+P8_MUST_SUPPORT = {None: ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "upstream-main"), "acp-process": ()}
 
 CONTROLS = {
     # Differential: the host's post-commit-proof persist strip (#494), fixed by #498 (ae1fb16d; 47bd28e7 is its
@@ -21,7 +21,7 @@ CONTROLS = {
     # customer-0.21.2 does not strip the persisted prompt, so it is not part of the pattern. Measured on ref-0.21.5,
     # rs34-0.21.5 and the September upstream-main; #3586 requires it on the pinned hosts, where it has not run yet.
     "PC-1": {"refs": ["47bd28e7", "ae1fb16d"],
-             "hosts": ["upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "rs34-0.21.5", "upstream-main"],
+             "hosts": ["upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "rs34-0.21.5", "upstream-main"],
              "cells": ["baseline/in-place/acp", "acp-trailing/in-place"],
              "expect": {("47bd28e7", "baseline/in-place/acp"): "PASS", ("47bd28e7", "acp-trailing/in-place"): "FAIL",
                         ("ae1fb16d", "baseline/in-place/acp"): "PASS", ("ae1fb16d", "acp-trailing/in-place"): "PASS"},
