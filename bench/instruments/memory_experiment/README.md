@@ -309,6 +309,8 @@ a missing rank there is not a miss.
 - **`reminders`**: the same list for the query of an action (a tool call, an outgoing message, the turn's message for an
   omission), with `rule_like` for rows that match a pattern. The first ten rows are listed, and also the first ten that
   match, wherever they stand.
+- A case's row under `cases` is fitted with its written question, its row under `arms` with the turn's own text. Close
+  to the room limit the two can disagree about what was still in the prompt; each is right for its own prompt.
 - **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
   nor eligible. Eligible rows are counted with and without a usable vector.
 

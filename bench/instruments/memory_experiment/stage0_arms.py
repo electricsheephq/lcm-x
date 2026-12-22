@@ -605,6 +605,9 @@ class Arms:
                     continue
                 case = case or {}
                 targets = member_targets(case)
+                if not query:  # a turn stored without text; what was asked above stands
+                    entry["reason"] = "empty_query"
+                    continue
                 try:  # what is pushed comes with the turn, so its own text takes the room, not a written question
                     found = prompt.evidence(base, {**case, "question": query}, tools)
                     prompt.render(base, found, "A", case, tools["A"])

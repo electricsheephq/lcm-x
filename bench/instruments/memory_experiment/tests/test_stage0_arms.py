@@ -522,6 +522,15 @@ def test_a_long_written_question_takes_no_room_from_what_is_pushed(story, fake, 
         assert {**long[form], "seconds": 0} == {**short[form], "seconds": 0}
 
 
+@pytest.mark.parametrize("text,reason", [("", "empty_query"), (None, "empty_query"), ("unit " * 200_000, stage0.prompt.NO_ROOM)])
+def test_the_turn_decides_the_room_and_a_turn_without_text_says_so(story, fake, tmp_path, text, reason):
+    with closing(sqlite3.connect(story.db)) as conn, conn:
+        conn.execute("UPDATE messages SET content=? WHERE store_id=?", (text, story.turn))
+    row = measure(story, tmp_path)["arms"]["rows"][2]
+    assert row["reason"] == reason and not {"block", "changed", "neither"} & set(row)
+    assert row["reactive"]["query"] == "question" and "hits" in row["reactive"]["text"]  # what was asked stands
+
+
 def test_off_record_bytes(story, tmp_path, monkeypatch):
     from hermes_lcm import tokens
 
