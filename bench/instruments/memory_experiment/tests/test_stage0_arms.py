@@ -212,7 +212,7 @@ def test_the_product_call_guard_does_not_stop_a_long_run(story, fake, monkeypatc
 
 def test_absent_targets_and_a_broken_prompt(story, fake, monkeypatch, tmp_path):
     story.cases[0]["sources"] = [story.old, story.new]  # the second was written after the turn
-    story.cases[3]["rule"] = [99999]
+    story.cases[3]["rule"] = [2**70]
     write_cases(story.path, story.cases)
     measured = measure(story, tmp_path)["arms"]
     assert measured["rows"][0]["absent"] == {"sources": 1} and measured["rows"][3]["absent"] == {"rule": 1}
@@ -237,7 +237,7 @@ def test_copies_and_a_rule_far_down_the_list(story, fake, monkeypatch, tmp_path)
     texts = {**{i: ("user", f"filler {i}") for i in range(1001, 1013)}, 1100: words[story.other], 1200: words[story.tail], **words}
     hits = [(dict(store_id=i, role="user", timestamp=1, snippet="x"), 0.9 - n / 100) for n, i in enumerate(ids)]
     whole = tools.hydrate_chunk_hits
-    monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *a, **kw: whole(*a, **kw) and hits)
+    monkeypatch.setattr(tools, "hydrate_chunk_hits", lambda *a, **kw: whole(*a, **{**kw, "ranked_rows": kw["ranked_rows"][:1]}) and hits)
     enter = arms.ArmMoment.__enter__
 
     def entered(moment):
@@ -254,7 +254,7 @@ def test_copies_and_a_rule_far_down_the_list(story, fake, monkeypatch, tmp_path)
     assert [c["rank"] for c in plain["candidates"]] == list(range(1, 11))
     assert plain["candidates"][0]["copies"] == 1 and all("copies" not in c for c in plain["candidates"][1:])
     assert plain["ranks"] == {"rule": 14} == reminder["ranks"]
-    assert plain["pool"]["copies_in_prompt"] == 1
+    assert plain["pool"]["copies_in_prompt"] == 1 and plain["pool"]["chunks"] == 3  # as found, before the product drops any
     assert [(c["rank"], c["rule_like"]) for c in reminder["candidates"]] == [(n, False) for n in range(1, 11)] + [(14, True)]
 
 

@@ -346,7 +346,7 @@ class Arms:
             return result
 
         def chunk_hits(*args, **kwargs):
-            self.pool_limit = kwargs["knn_limit"]
+            self.pool = kwargs["knn_limit"], len(kwargs["ranked_rows"])  # the product then drops marked copies
             result = hydrate(*args, **kwargs)
             chunks.extend(result)
             return result
@@ -462,7 +462,8 @@ class Arms:
             return result
         text_rows = {hit["store_id"] for hit in fts}
         pool = {hit["store_id"] for hit, _ in chunks}
-        result["pool"] = dict(limit=self.pool_limit if chunks else 0, chunks=len(chunks), rows=len(pool), eligible_rows=len(pool & eligible),
+        limit, found = self.pool if chunks else (0, 0)
+        result["pool"] = dict(limit=limit, chunks=found, rows=len(pool), eligible_rows=len(pool & eligible),
                               copies_in_prompt=0)
         if chunks:  # a full pool says nothing about rows below this
             result["pool"]["lowest"] = round(min(similarity for _, similarity in chunks), 4)
@@ -568,7 +569,7 @@ class Arms:
                 if not self.local and not case.get("question", "").strip():
                     entry["reason"] = "no_question"
                     continue
-                absent = {key: sum(moment.conn.execute("SELECT 1 FROM messages WHERE store_id=?", (i,)).fetchone() is None for i in ids)
+                absent = {key: sum(source_row(moment.conn, i) is None for i in ids)
                           for key, ids in member_targets(case or {}).items()}
                 if any(absent.values()):  # not in this moment's store: no arm can find it, and a missing rank is no miss
                     entry["absent"] = {key: n for key, n in absent.items() if n}
