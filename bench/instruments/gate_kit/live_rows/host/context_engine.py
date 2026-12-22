@@ -60,6 +60,18 @@ class ContextEngine(ABC):
     def has_content_to_compress(self, messages):
         return True
 
+    def bind_host(self, host):
+        pass
+
+    def on_turn_snapshot(self, turn):
+        pass
+
+    def on_compaction_started(self, event):
+        pass
+
+    def on_compaction_ended(self, event):
+        pass
+
     def on_session_start(self, session_id, **kwargs):
         pass
 
