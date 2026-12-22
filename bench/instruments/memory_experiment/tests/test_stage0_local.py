@@ -135,6 +135,8 @@ def test_copy_parallel_moment_and_operator_config(tmp_path, model, monkeypatch):
     with source_store(db) as (conn, _):
         local.copy_store(conn, expected)
     with monkeypatch.context() as patch:
+        # As the command does: a guard that another test left in this process refuses the look-up for IPv6 at import.
+        patch.setattr("socket.has_ipv6", False)
         from bench.instruments.memory_experiment.tests.fake_local_model import TextEmbedding
 
         patch.setattr(embedding_provider, "_load_fastembed", lambda: TextEmbedding)

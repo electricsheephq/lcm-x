@@ -809,6 +809,6 @@ To check a wrapped key, use `stage0-embed --store S --out O --provider voyage --
 output folder. The probe embeds one fixed fictional sentence per distinct model and writes only the
 model, HTTP status, profile dimension, returned length, transport attempts, duration and privacy match
 status. It needs no cases or cache. Failed requests produce a nonzero exit and a record; authentication
-failure stops the run immediately. Rerun with a fresh output folder to resume missing pairs.
+failure stops the run immediately. A probe keeps nothing: a rerun, with a fresh output folder, asks every model again.
 For replay, use one `CachedQueries(path, model, dim, provider)` per model and call `check()` after each
 product recall. The check requires a cache hit and no misses since its preceding call.

@@ -167,9 +167,10 @@ def locked_cache(path):
 @contextmanager
 def cache_file(path, provider, dimensions):
     file = path / "queries.sqlite3"
-    new = not path.exists()
-    if new:
+    if not path.exists():
         path.mkdir(mode=0o700)
+    # Also after a stop before the file was made.
+    if path.is_dir() and stat.S_IMODE(path.stat().st_mode) == 0o700 and not any(path.iterdir()):
         with private_file(file):
             pass
     journal = path / "queries.sqlite3-journal"
@@ -180,14 +181,16 @@ def cache_file(path, provider, dimensions):
         raise RehearsalError("cache is not a private query cache")
     with locked_cache(path), closing(sqlite3.connect(file)) as conn:
         config = json.dumps([provider, dimensions], sort_keys=True)
-        if new:
-            conn.executescript("""
-                CREATE TABLE metadata (id INTEGER PRIMARY KEY, config TEXT NOT NULL, cache TEXT NOT NULL);
-                CREATE TABLE vectors (model TEXT, hash TEXT, vector BLOB NOT NULL, PRIMARY KEY(model, hash));
-                CREATE TABLE response_dimensions (model TEXT PRIMARY KEY, dimension INTEGER NOT NULL);
-                CREATE TABLE queries (kind TEXT, public_id TEXT, hash TEXT, reason TEXT, PRIMARY KEY(kind, public_id));
-            """)
-            with conn:
+        if not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]:
+            with conn:  # all or nothing: a stop here leaves an empty file, and the next run starts again
+                conn.execute("BEGIN")
+                for table in (
+                    "metadata (id INTEGER PRIMARY KEY, config TEXT NOT NULL, cache TEXT NOT NULL)",
+                    "vectors (model TEXT, hash TEXT, vector BLOB NOT NULL, PRIMARY KEY(model, hash))",
+                    "response_dimensions (model TEXT PRIMARY KEY, dimension INTEGER NOT NULL)",
+                    "queries (kind TEXT, public_id TEXT, hash TEXT, reason TEXT, PRIMARY KEY(kind, public_id))",
+                ):
+                    conn.execute("CREATE TABLE " + table)
                 conn.execute("INSERT INTO metadata VALUES (1, ?, ?)", (config, uuid.uuid4().hex))
         else:
             try:  # what a reader will ask for: never report a cache complete that it would refuse
@@ -295,14 +298,20 @@ def request(model, dim, text, provider, stats, guard, *, retries=3):
 
     def transport(**kwargs):
         nonlocal status, served
-        status, served = 0, None
+        status = 0
         stats["requests_sent"] += 1
-        response = ep._default_http_transport(**kwargs)
+        begun = time.monotonic()
+        try:
+            response = ep._default_http_transport(**kwargs)
+        finally:
+            stats["times"].append(time.monotonic() - begun)
         status = response.status if STATUS(response.status) else 0
         try:
             served = json.loads(response.body).get("model")
         except (ValueError, AttributeError):
             pass  # the product judges the body itself
+        if served not in (None, model):  # the product itself would send a 429 again, and a good answer would hide this
+            raise RehearsalError("the response names another model")
         return response
 
     for attempt in range(retries + 1):
@@ -317,18 +326,13 @@ def request(model, dim, text, provider, stats, guard, *, retries=3):
         except Exception:
             reason = "provider_error"
         else:
-            seconds = time.monotonic() - started
             guard.check()
-            stats["times"].append(seconds)
             stats["tokens"] += max(0, client.last_usage_tokens)
-            if served not in (None, model):
-                return None, status, "wrong_model", seconds
-            return vector, status, None, seconds
+            return vector, status, None, time.monotonic() - started
         guard.check()
         seconds = time.monotonic() - started
-        stats["times"].append(seconds)
         if served not in (None, model):
-            reason = "wrong_model"
+            return None, status, "wrong_model", seconds
         # As the product: only a 429 is a sure refusal. After a 5xx the provider may have done, and billed, the work.
         if status != 429 or attempt == retries:
             return None, status, reason, seconds
