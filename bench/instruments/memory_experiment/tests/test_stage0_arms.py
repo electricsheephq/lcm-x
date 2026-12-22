@@ -118,7 +118,10 @@ def test_local_recall_blocks_and_reminders(story, fake, tmp_path, capsys, monkey
     assert candidates[0]["similarity"] == 1.0 > candidates[1]["similarity"]
     assert all(c["row"] != story.tail for c in candidates)
     assert fact["changed"]["eligible_with_vector"] == 2 and fact["changed"]["eligible_without_vector"] == 0
-    assert fact["changed"]["pool"] == dict(limit=80, chunks=3, rows=3, eligible_rows=2)  # the tail's row takes a place
+    pool = dict(fact["changed"]["pool"])
+    assert 0 < pool.pop("lowest") <= candidates[1]["similarity"]
+    assert pool == dict(limit=80, chunks=3, rows=3, eligible_rows=2)  # the tail's row takes a place
+    assert fact["neither"] == 0 and "absent" not in fact and change["absent"] == {"new": 1}
     assert action["calls"]["calls_nested"] == action["calls"]["calls_malformed"] == 1
     [reminder] = action["reminders"]
     assert reminder["position"] == [0, 0] and reminder["row"] == story.act
@@ -142,7 +145,8 @@ def test_group_boundary_and_no_calls(story, fake, tmp_path):
     assert [(r["turn"], r["ungrouped"]) for r in ordinary] == [(r["turn"], False) for r in ordinary[2:]] + [(r["turn"], True) for r in ordinary[:2]]
     assert all(r["calls"]["turns_without_calls"] == 1 for r in ordinary)
     assert record["arms"]["moments"][0]["boundary"] == "before"
-    assert record["arms"]["moments"][0]["models"] == [{"model": "scripted", "count": 1}]
+    assert record["arms"]["moments"][0]["models"] == [{"model": "other", "count": 1}]
+    assert [m["turn"] for m in record["arms"]["moments"] if m.get("ungrouped")] == [r["turn"] for r in ordinary[2:]]
     second = tmp_path / "after"
     second.mkdir()
     after = measure(story, second, "--boundary", "2000-01-01T00:00:00Z")
@@ -172,6 +176,75 @@ def test_vector_failure_keeps_text(story, fake, monkeypatch, tmp_path, mode):
     fact = measure(story, tmp_path)["arms"]["rows"][0]["reactive"]
     assert fact["text"]["hits"] > 0 and "hits" not in fact["vector"]
     assert fact["vector"]["reason"] == ("provider_error" if mode == "error" else "no_vectors")
+
+
+def test_the_product_block_is_recorded_as_delivered(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm.readonly_store import ReadOnlyVectorStore
+    from hermes_lcm.vector_store import KNNResult
+
+    monkeypatch.setattr(ReadOnlyVectorStore, "knn", lambda *_a, **_kw: KNNResult(coverage="none"))
+    block = measure(story, tmp_path)["arms"]["rows"][0]["block"]
+    assert block["reason"] == "no_vectors"
+    assert block["injected"] and block["why"] == "injected" and block["items"] >= 1 and block["tokens"] > 0
+
+
+def test_a_failed_text_search_is_no_miss(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm import tools
+
+    def fail(*_args, **_kwargs):
+        raise TimeoutError(MARKER)
+
+    monkeypatch.setattr(tools, "_lcm_recall_fts_arm", fail)
+    row = measure(story, tmp_path)["arms"]["rows"][0]
+    assert row["reactive"]["text"]["reason"] == "text_not_run" and "message_ranks" not in row["reactive"]["text"]
+    assert row["reactive"]["vector"]["message_ranks"]["sources"] is not None
+    assert row["changed"]["candidates"] and all("text_arm" not in c for c in row["changed"]["candidates"])
+
+
+def test_the_product_call_guard_does_not_stop_a_long_run(story, fake, monkeypatch, tmp_path):
+    from hermes_lcm.embedding_provider import EmbeddingSpendGuard
+
+    init = EmbeddingSpendGuard.__init__
+    monkeypatch.setattr(init, "__defaults__", (3, *init.__defaults__[1:]))  # calls a minute
+    rows = measure(story, tmp_path)["arms"]["rows"]
+    assert all("reason" not in r["block"] and "reason" not in r["changed"] for r in rows)
+
+
+def test_absent_targets_and_a_broken_prompt(story, fake, monkeypatch, tmp_path):
+    story.cases[0]["sources"] = [story.old, story.new]  # the second was written after the turn
+    story.cases[3]["rule"] = [99999]
+    write_cases(story.path, story.cases)
+    measured = measure(story, tmp_path)["arms"]
+    assert measured["rows"][0]["absent"] == {"sources": 1} and measured["rows"][3]["absent"] == {"rule": 1}
+    assert (measured["rule_patterns"]["case_rows"], measured["rule_patterns"]["case_missing"]) == (1, 1)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError(MARKER)
+
+    monkeypatch.setattr(arms.prompt, "render", broken)
+    other = tmp_path / "broken"
+    other.mkdir()
+    assert all(r["reason"] == arms.prompt.BROKEN for r in measure(story, other)["arms"]["rows"])
+
+
+def test_a_copy_counts_as_its_row():
+    hits = [{"store_id": 9, "duplicate_store_ids": [5]}]
+    assert arms.ranks(None, hits, {"sources": {5}, "old": {6}}) == {"sources": 1, "old": None}
+
+
+def test_rows_neither_in_the_prompt_nor_eligible_are_counted():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE messages (store_id INTEGER, session_id TEXT)")
+        conn.executemany("INSERT INTO messages VALUES (?, ?)", [(i, "s") for i in range(1, 11)] + [(11, "other")])
+        moment = SimpleNamespace(conn=conn, chain=lambda: ["s"], frontier=lambda: None,
+                                 engine=SimpleNamespace(_dag=SimpleNamespace(coverage_end=lambda _: 4)))
+        assert arms.Arms.eligible(None, moment, SimpleNamespace(tail=[9, 10])) == ({1, 2, 3, 4, 11}, 4)
+
+
+def test_only_known_model_names_are_public():
+    known = ["claude-opus-5-5", "claude-opus-5-6[1m]", "anthropic/claude-opus-5-5", "gpt-6.2-sol", "openrouter/google/gemini-4-carbon"]
+    private = ["C:/private.gguf", "models/private.gguf", "gpt-private.gguf", "claude-x/private", "private", "/claude-opus-5-5"]
+    assert all(arms.MODEL_ID.fullmatch(name) for name in known) and not any(arms.MODEL_ID.fullmatch(name) for name in private)
 
 
 def test_a_scan_cut_short_is_no_measurement(story, fake, monkeypatch, tmp_path):
@@ -237,24 +310,29 @@ def test_interrupt_windows(tmp_path, monkeypatch, window):
 
 
 @pytest.mark.parametrize("window", ["mkdir", "published"])
-def test_stage0_command_interrupt_windows(story, tmp_path, monkeypatch, capsys, window):
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_stage0_command_interrupt_windows(story, tmp_path, monkeypatch, capsys, window, sig):
+    early = signal.signal(signal.SIGINT, lambda *_: sys.exit(130))  # as the command line has it before the run
     out = tmp_path / "out"
     if window == "mkdir":
         mkdir = Path.mkdir
         def stop(path, *args, **kwargs):
             mkdir(path, *args, **kwargs)
             if path == out:
-                os.kill(os.getpid(), signal.SIGTERM)
+                os.kill(os.getpid(), sig)
         monkeypatch.setattr(Path, "mkdir", stop)
     else:
         replace = Path.replace
         def stop(path, target):
             result = replace(path, target)
             if target == out / "stage0.json":
-                os.kill(os.getpid(), signal.SIGTERM)
+                os.kill(os.getpid(), sig)
             return result
         monkeypatch.setattr(Path, "replace", stop)
-    assert run.main(args_for(story, tmp_path, "--limit", 1)) == (130 if window == "mkdir" else 0)
+    try:
+        assert run.main(args_for(story, tmp_path, "--limit", 1)) == (130 if window == "mkdir" else 0)
+    finally:
+        signal.signal(signal.SIGINT, early)
     assert out.exists() == (window == "published")
     if window == "published":
         read.validate(json.loads((out / "stage0.json").read_text()), stage0.PUBLIC, "stage0.json")

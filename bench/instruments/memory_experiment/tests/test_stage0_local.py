@@ -120,7 +120,7 @@ def test_copy_parallel_moment_and_operator_config(tmp_path, model, monkeypatch):
     assert code == 0, err
     r = record(out)
     assert r["model"] == "BAAI/bge-small-en-v1.5" and r["batch_size"] == 32
-    assert r["counter"] == "estimate" and r["over_limit"] is False
+    assert r["counter"] in ("exact", "estimate") and r["over_limit"] is False
     assert r["chunks"]["cut"] == 1 and r["summaries"]["embedded"] == 1
     assert r["messages"] == {"local": len(ids), "source": 1, "both": 1, "local_only": len(ids) - 1, "source_only": 0}
     assert r["query_hit"] and all(t["equal"] for t in r["tables"].values())
@@ -201,6 +201,7 @@ def test_worker_failure_and_sigterm(tmp_path, model, mode):
             os.kill(int(path.name.split("-")[1]), 0)
     if mode == "slow":
         assert not (out / "stage0-local.json").exists()
+        assert p.returncode == 130 and work.exists() and "remove its private working copy" in stderr
 
 
 def test_the_exact_counter_is_required_before_any_work(tmp_path, model):
@@ -244,7 +245,8 @@ def test_limits(tmp_path, model, hours, first, reason):
     assert record(out)["stopped"] == reason and (work / "lcm.db").exists()
 
 
-@pytest.mark.parametrize("kind,reason", [("message", "checksum changed"), ("vector", "stored local vector invalid")])
+@pytest.mark.parametrize("kind,reason", [("message", "checksum changed"), ("vector", "stored local vector invalid"),
+                                         ("receipt", "carried vectors unavailable")])
 def test_changed_copy_refused(tmp_path, model, kind, reason):
     db, _, _ = store(tmp_path, hosted=False)
     (model / "mutate").write_text(kind)

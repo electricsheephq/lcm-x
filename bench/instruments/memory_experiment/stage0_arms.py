@@ -22,7 +22,7 @@ from . import asof, clock, prompt, stage0, stage0_embed, stage0_local
 TARGETS = ("sources", "old", "new", "rule")
 REASONS = (*stage0.REASONS, "after_boundary", "no_question", "no_vectors", "vector_not_run", "provider_error",
            "cache_miss", "recall_error", "no_calls", "empty_query", "missing_action", "structured_argument", "kept_out",
-           "scan_cut")
+           "scan_cut", "text_not_run")
 COVERAGE = ("ok", "full", "bounded", "full_approx", "none", "disabled")
 
 
@@ -39,25 +39,27 @@ RECALL = {**DIAGNOSTICS, "hits?": int, "message_ranks?": RANKS, "summary_ranks?"
 BLOCK = {**DIAGNOSTICS, "injected": bool, "why": ("injected", "skipped", "timeout", "privacy", "ineligible", "vector_failed"),
          "items": int, "tokens": int, "hit_ranks": RANKS}
 CANDIDATE = {"row": int, "role": ("user", "assistant", "tool", "system", "other"), "similarity": read.number,
-             "tokens": int, "text_arm": bool, "rule_like?": bool}
+             "tokens": int, "text_arm?": bool, "rule_like?": bool}
 # The product returns its nearest chunks up to a limit; rows still in the prompt take places among them.
-POOL = dict.fromkeys(("limit", "chunks", "rows", "eligible_rows"), int)
+POOL = {**dict.fromkeys(("limit", "chunks", "rows", "eligible_rows"), int), "lowest?": read.number}
 CHANGED = {**DIAGNOSTICS, "candidates?": [CANDIDATE], "ranks?": RANKS, "pool?": POOL, "eligible_with_vector": int,
            "eligible_without_vector": int}
 CALLS = {"calls_seen": int, "calls_malformed": int, "calls_nested": int, "turns_without_calls": int,
          "structured_arguments": int}
 ROW = {"turn": int, "moment": int, "reason?": REASONS, "case?": int, "group?": int, "ungrouped?": bool,
+       "absent?": {key + "?": int for key in TARGETS}, "neither?": int,
        "reactive?": {"query": ("question", "turn_message"), "text": RECALL, "vector": RECALL},
        "block?": BLOCK, "changed?": CHANGED, "reminders?": [{"row": int, "position": [int], "reason?": REASONS,
                                                             "result?": CHANGED}], "calls?": CALLS}
-MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,80}(?:/[A-Za-z0-9][A-Za-z0-9_.:-]{0,80})?")
+# Known makers' model names only: a local model's name can be a path.
+MODEL_ID = re.compile(r"(?:(?:anthropic|openai|openai-codex|google|openrouter)/){0,2}(?:claude|gpt|gemini)-[A-Za-z0-9-]{1,60}(?:\.[0-9][A-Za-z0-9-]{0,20})?(?:\[1m\])?")
 PUBLIC = {"vectors": ("local", "voyage"), "recall_timeout": read.number, "label?": (stage0_local.LABEL,),
           "model_sha256?": read.keyed_hash, "tokenizer_sha256?": read.keyed_hash, "dimension?": int,
           "model": (*stage0_embed.MODELS, "BAAI/bge-small-en-v1.5"), "counter": ("exact", "estimate"),
           "calls_per_turn": int, "ungrouped": int, "seed": int, "rows": [ROW],
-          "moments": [{"turn": int, "boundary?": ("before", "after"), "models": [{"model": lambda v: isinstance(v, str)
-                       and MODEL_ID.fullmatch(v) is not None, "count": int}]}],
-          "rule_patterns?": dict.fromkeys(("case_rows", "case_matching", "random_rows", "random_matching"), int)}
+          "moments": [{"turn": int, "ungrouped?": bool, "boundary?": ("before", "after"), "models": [{"model": lambda v: isinstance(v, str)
+                       and (v in ("other", "unrecorded") or MODEL_ID.fullmatch(v) is not None), "count": int}]}],
+          "rule_patterns?": dict.fromkeys(("case_rows", "case_missing", "case_matching", "random_rows", "random_matching"), int)}
 
 
 def arguments(parser):
@@ -177,7 +179,8 @@ def rule_counts(conn, cases, patterns, seed):
     def matches(rows):
         return sum(any(p.search(row[0] or "") for p in patterns) for i in rows if (row := source_row(conn, i)))
 
-    return dict(case_rows=len(ids), case_matching=matches(ids), random_rows=len(sample), random_matching=matches(sample))
+    found = {i for i in ids if source_row(conn, i)}
+    return dict(case_rows=len(found), case_missing=len(ids - found), case_matching=matches(ids), random_rows=len(sample), random_matching=matches(sample))
 
 
 def member_targets(case):
@@ -191,7 +194,7 @@ def ranks(moment, hits, targets, *, summaries=False):
         if summaries and node is not None:
             rows = set(moment.engine._dag.source_message_ids(node, limit=2**63 - 1))
         elif not summaries and node is None:
-            rows = {hit.get("store_id", hit.get("row"))}
+            rows = {hit.get("store_id", hit.get("row")), *hit.get("duplicate_store_ids", [])}  # copies are one hit
         else:
             continue
         for key, ids in targets.items():
@@ -292,7 +295,9 @@ class Arms:
             if (saved["model"] != model or saved["counter"] != counter or dim <= 0 or len(profiles) != 2 or
                     {tuple(p) for p in profiles} != {("fastembed", model, dim, task, "float32") for task in ("summary", "chunk")}):
                 raise RehearsalError("local profile or counter mismatch")
-            self.provider = embedding_provider.FastembedProvider(model, cache_dir=args.model_cache)
+            # The product allows 600 queries a minute; a bare provider allows 60. A guard against cost measures nothing here.
+            self.provider = embedding_provider.FastembedProvider(model, cache_dir=args.model_cache,
+                                                                 spend_guard=embedding_provider.EmbeddingSpendGuard(max_calls=0))
             loaded = self.provider._ensure_local()
             artifacts = stage0_local.artifact_record(loaded)
             if any(saved[k] != v for k, v in artifacts.items()) or not stage0_local.valid(self.provider.embed_query("memory"), dim):
@@ -383,6 +388,8 @@ class Arms:
                 self.diag.setdefault("reason", "scan_cut")  # part of the store was not looked at: no measurement
             if re.search(r"readonly|read-only", payload.get("degraded_reason", ""), re.I):
                 raise RehearsalError("read-only store refused vector recall")
+        elif self.diag["coverage"].get("fts") != "ok":
+            self.diag["reason"] = "text_not_run"  # nothing was looked for: never "no hits"
         if payload.get("error"):
             self.diag.setdefault("reason", "recall_error")
 
@@ -422,12 +429,12 @@ class Arms:
         why = next((name for name, before in counters.items() if getattr(engine, f"_proactive_recall_{name}_count") > before), "ineligible")
         why = "privacy" if why == "privacy_error" else why
         hits = []
-        if message and "reason" not in self.diag:
+        if message:  # what the product delivered, also when a reason says that the vectors were not all there
             hits = [h for h in payloads[0]["hits"] if not h.get("from_current_session")
                     and not str(h.get("session_id") or "").startswith(SIDECAR_SESSION_PREFIX) and h.get("node_id") not in found.nodes
                     and float(h.get("score") or 0) >= engine._config.proactive_recall_min_score and (h.get("snippet") or "").strip()][:lines[-1]]
-        return dict(self.diag, injected=bool(message) and "reason" not in self.diag,
-                    why="vector_failed" if "reason" in self.diag else why, items=len(hits),
+        return dict(self.diag, injected=bool(message),
+                    why="vector_failed" if "reason" in self.diag and not message else why, items=len(hits),
                     tokens=count_message_tokens(message) if hits else 0,
                     hit_ranks={key: min((r for r in (ranks(moment, hits, {key: ids})[key],
                                                    ranks(moment, hits, {key: ids}, summaries=True)[key]) if r is not None), default=None)
@@ -436,8 +443,9 @@ class Arms:
     def eligible(self, moment, found):
         end = moment.engine._dag.coverage_end(moment.frontier())
         chain, tail = set(moment.chain()), set(found.tail)
-        return {row for row, session in moment.conn.execute("SELECT store_id, session_id FROM messages")
-                if row not in tail and (session not in chain or (end is not None and row <= end))}
+        away = {row: session for row, session in moment.conn.execute("SELECT store_id, session_id FROM messages") if row not in tail}
+        eligible = {row for row, session in away.items() if session not in chain or (end is not None and row <= end)}
+        return eligible, len(away) - len(eligible)
 
     def changed(self, moment, query, eligible, covered, targets, *, reminder=False):
         from hermes_lcm import tools
@@ -455,6 +463,8 @@ class Arms:
         text_rows = {hit["store_id"] for hit in fts}
         pool = {hit["store_id"] for hit, _ in chunks}
         result["pool"] = dict(limit=self.pool_limit if chunks else 0, chunks=len(chunks), rows=len(pool), eligible_rows=len(pool & eligible))
+        if chunks:  # a full pool says nothing about rows below this
+            result["pool"]["lowest"] = round(min(similarity for _, similarity in chunks), 4)
         candidates, seen = [], set()
         for hit, similarity in sorted(chunks, key=lambda pair: -pair[1]):
             row = hit["store_id"]
@@ -471,7 +481,9 @@ class Arms:
             snippet = hit["snippet"].strip().replace("\n", " ")
             tokens = prompt.count(f"- [{when}] {snippet} (expand: {_lcm_recall_excerpt_expand_hint(hit)})")
             role = hit["role"] if hit["role"] in ("user", "assistant", "tool", "system") else "other"
-            candidate = dict(row=row, role=role, similarity=round(similarity, 4), tokens=tokens, text_arm=row in text_rows)
+            candidate = dict(row=row, role=role, similarity=round(similarity, 4), tokens=tokens)
+            if result["coverage"].get("fts") == "ok":
+                candidate["text_arm"] = row in text_rows
             if reminder:
                 candidate["rule_like"] = any(p.search(stored["content"] or "") for p in self.patterns)
             candidates.append(candidate)
@@ -525,6 +537,8 @@ class Arms:
             for (model,) in moment.conn.execute("SELECT p.model FROM summary_nodes n LEFT JOIN summary_node_provenance p USING(node_id)"):
                 model_counts["unrecorded" if not model else model if MODEL_ID.fullmatch(model) else "other"] += 1
             meta = dict(turn=turn, models=[dict(model=m, count=n) for m, n in sorted(model_counts.items())])
+            if any(entry.get("ungrouped") for entry, _ in entries):
+                meta["ungrouped"] = True
             if self.boundary is not None:
                 meta["boundary"] = "before" if moment.t_time < self.boundary else "after"
             self.record["moments"].append(meta)
@@ -538,6 +552,10 @@ class Arms:
                 if not self.local and not case.get("question", "").strip():
                     entry["reason"] = "no_question"
                     continue
+                absent = {key: sum(moment.conn.execute("SELECT 1 FROM messages WHERE store_id=?", (i,)).fetchone() is None for i in ids)
+                          for key, ids in member_targets(case or {}).items()}
+                if any(absent.values()):  # not in this moment's store: no arm can find it, and a missing rank is no miss
+                    entry["absent"] = {key: n for key, n in absent.items() if n}
                 query = (source_row(self.conn, entry["turn"])[0] or "") if self.local else ""
                 if case and case["cohort"] in ("fact", "superseded", "no_answer"):
                     question = case.get("question", query)
@@ -553,7 +571,10 @@ class Arms:
                 except prompt.Refused as exc:
                     entry["reason"] = exc.reason
                     continue
-                eligible = self.eligible(moment, found)
+                except Exception:  # noqa: BLE001 - as part 1
+                    entry["reason"] = prompt.BROKEN
+                    continue
+                eligible, entry["neither"] = self.eligible(moment, found)
                 entry["block"] = self.block(moment, query, found, targets)
                 entry["changed"] = self.changed(moment, query, eligible, covered, targets)
                 if not case or case.get("trigger"):

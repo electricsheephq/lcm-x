@@ -307,10 +307,14 @@ def request(model, dim, text, provider, stats, guard, *, retries=3):
             stats["times"].append(time.monotonic() - begun)
         status = response.status if STATUS(response.status) else 0
         try:
-            served = json.loads(response.body).get("model")
+            body = json.loads(response.body)
+            served = body.get("model")
         except (ValueError, AttributeError):
             pass  # the product judges the body itself
         if served not in (None, model):  # the product itself would send a 429 again, and a good answer would hide this
+            usage = body.get("usage")
+            tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+            stats["tokens"] += tokens if type(tokens) is int and tokens > 0 else 0  # billed, though refused here
             raise RehearsalError("the response names another model")
         return response
 

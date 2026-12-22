@@ -81,6 +81,7 @@ if __name__ == "__main__":
                 return provider
             with closing(sqlite3.connect(db)) as conn:
                 sql = ("UPDATE messages SET content='changed' WHERE store_id=1" if (cache / "mutate").read_text() == "message"
+                       else "DELETE FROM metadata WHERE key LIKE 'embedding_catchup:%'" if (cache / "mutate").read_text() == "receipt"
                        else "UPDATE lcm_chunk_vectors SET vec=zeroblob(length(vec))")
                 conn.execute(sql)
                 conn.commit()

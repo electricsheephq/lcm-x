@@ -676,6 +676,7 @@ def test_another_model_in_the_response(story, tmp_path, wire, monkeypatch, capsy
         assert public(tmp_path)["models"][0]["reason"] == "wrong_model"
         return
     assert public(tmp_path)["kinds"]["case_query"]["failed"] == [dict(status=200, reason="wrong_model", count=2)]  # one text, two cases
+    assert public(tmp_path)["models"][0]["tokens"] == 5  # billed, though refused here
     with closing(sqlite3.connect(tmp_path / "cache" / "queries.sqlite3")) as conn:
         assert conn.execute("SELECT COUNT(*) FROM vectors").fetchone() == (0,)
     # A response that names no model is accepted, as the product accepts it; a full rerun says what it did.
