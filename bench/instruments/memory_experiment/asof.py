@@ -112,7 +112,10 @@ def refuse_output(out, *, resolve_leaf=True):
 
 def refuse_source_output(out, source, payloads):
     """Keep the one-at-a-time work and measurement output separate from both source folders."""
-    out = Path(out).resolve()
+    out = Path(out)
+    out = out.parent.resolve() / out.name
+    if out.is_symlink():
+        raise FileExistsError("the output folder already exists")
     roots = (Path(source).resolve().parent, Path(payloads).resolve())
 
     def contains(parent, child):
@@ -131,7 +134,10 @@ def new_output(out):
     try:
         yield
     except BaseException:
-        shutil.rmtree(out)
+        try:
+            shutil.rmtree(out)
+        except FileNotFoundError:  # an interruption just after removing an empty work folder
+            pass
         raise
 
 
@@ -154,7 +160,7 @@ def kept_imports(conn, imported, table, column):
 class Index:
     """Everything the builds of one run need from the source, read once for all moments."""
 
-    def __init__(self, conn, payloads):
+    def __init__(self, conn, payloads, *, guard_sources=False):
         self.conn, self.payloads = conn, Path(payloads).resolve()
         refuse_live(self.payloads / "-")
         tables = [name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
@@ -178,7 +184,7 @@ class Index:
         self.imported_nodes = imports(conn, self.tables, "lcm_imported_summaries", "target_node_id")
         self._read_messages(conn)
         self.provenance = self._rows(conn, "summary_node_provenance")
-        self._read_nodes(conn)
+        self._read_nodes(conn, guard_sources)
         self.migrations = self._rows(conn, "lcm_migration_state")
         self.lineage = conn.execute("SELECT child_session_id, parent_session_id, created_at FROM session_lineage"
                                     ).fetchall() if "session_lineage" in self.tables else []
@@ -237,7 +243,7 @@ class Index:
     def before(self, turn):
         return bisect_left(self.ids, turn)
 
-    def _read_nodes(self, conn):
+    def _read_nodes(self, conn, guard_sources):
         self.node_columns, rows = self._rows(conn, "summary_nodes")
         self.node_rows = {row[0]: row for row in rows}
         # A summary counts from its publication: the later of its creation and the time its provenance row was
@@ -248,10 +254,11 @@ class Index:
                           node_id, max(stamp(created), published.get(node_id, -LATE))), [], []]
                       for node_id, session, kind, created in
                       conn.execute("SELECT node_id, session_id, source_type, created_at FROM summary_nodes")}
+        source_ids = "CASE WHEN json_valid(n.source_ids) THEN n.source_ids ELSE '[]' END" if guard_sources else "n.source_ids"
         for node_id, value, store_id, session, conversation, written in conn.execute(
                 "SELECT n.node_id, j.value, m.store_id, m.session_id, m.conversation_id, m.ingested_at "
                 "FROM summary_nodes n, "
-                "json_each(CASE WHEN json_type(n.source_ids) = 'array' THEN n.source_ids ELSE '[]' END) j "
+                f"json_each(CASE WHEN json_type({source_ids}) = 'array' THEN {source_ids} ELSE '[]' END) j "
                 "LEFT JOIN messages m ON n.source_type = 'messages' AND m.store_id = j.value"):
             entry = self.nodes[node_id]
             if entry[1] == "messages":
@@ -765,19 +772,22 @@ def build(source, payloads, turn, out, *, index=None, decided=None, carry_vector
         return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}
 
 
-def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
+def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False, source_conn=None, remove_work=False,
+                index_factory=None):
     """Index a closed source once. Call visit(folder, public counts) synchronously for each verified moment;
     visit(None, counts with a fixed reason) for a LeftOut. The folder lives only for that call. Work must be new.
     Returns the seconds spent preparing the shared index. Unexpected build/check failures stop the run."""
     from .check import verify
 
-    source, payloads, work = Path(source).resolve(), Path(payloads).resolve(), Path(work).resolve()
-    refuse_output(work)
+    source, payloads, work = Path(source).resolve(), Path(payloads).resolve(), Path(work)
+    work = work.parent.resolve() / work.name
+    refuse_output(work, resolve_leaf=False)
     refuse_source_output(work, source, payloads)
     refuse_live(payloads / "-")
-    with new_output(work), source_store(source) as (conn, _):
+    holder = source_store(source) if source_conn is None else nullcontext((source_conn, None))
+    with new_output(work), holder as (conn, _):
         started = time.monotonic()
-        index = Index(in_memory(conn), payloads)
+        index = (index_factory or Index)(in_memory(conn), payloads)
         index_seconds = time.monotonic() - started
         for turn in turns:
             folder = work / f"moment-{turn}" if sqlite_int(turn) else None
@@ -804,4 +814,6 @@ def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False):
             finally:
                 if created and folder.exists():
                     shutil.rmtree(folder)
+        if remove_work:
+            work.rmdir()
     return index_seconds

@@ -89,7 +89,7 @@ def counter():
 
 
 @contextmanager
-def fixed_counter(want=None):
+def fixed_counter(want=None, *, offline=False):
     """Pin every product counting path, including imported aliases, for the whole run. ``want``: the run's counter
     in another process of it (the gate's tool server), which must find the same or stop."""
     from functools import lru_cache, partial
@@ -97,12 +97,27 @@ def fixed_counter(want=None):
 
     from hermes_lcm import tokens
 
-    kind = counter()
+    if offline:
+        # A cached encoder is usable without a download. Refuse a cache miss
+        # at tiktoken's fetch path, before it can even attempt a socket.
+        encoder = tokens._encoder
+        if not tokens._encoder_ready:
+            try:
+                from tiktoken import load
+
+                with patch.object(load, "read_file", side_effect=OSError):
+                    encoder = tokens._load_encoder()
+            except Exception:  # noqa: BLE001 - the product's estimator fallback
+                encoder = None
+        kind = "exact" if encoder is not None else "estimate"
+    else:
+        kind = counter()
+        encoder = tokens._encoder
     if want is not None and kind != want:
         if want == "exact":
             raise RehearsalError("the run's exact token counter is not available in this process")
         kind = want
-    encoder = tokens._encoder if kind == "exact" else None
+    encoder = encoder if kind == "exact" else None
     fixed = partial(tokens.count_tokens_with_encoder, encoder=encoder)
     @lru_cache(maxsize=2048)
     def cached(text, generation):
@@ -291,6 +306,10 @@ def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, s
     gate = reader.Gate(arm, moment, store, records, cap=cap, budget=answers)
     outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds)
     return outcome, reply, exchange, counts, gate.log
+
+
+def tool_lists(moment):
+    return {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
 
 
 def settle(moment, turn, tools, store, records, i, case, *, window, answers, reserve, cap, step_seconds, route,
@@ -584,7 +603,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             export = private / f"export-{turn}.jsonl"
             served = session and {**session, "export": str(export),
                                   "export_sha256": prompt.file_sha256(export)}
-            tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
+            tools = tool_lists(moment)
             tools_seen.update(tools)
             if load(private / "tools.json") != tools_seen:  # written whole before it is used
                 write(private / "tools.json", tools_seen)

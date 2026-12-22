@@ -199,6 +199,45 @@ goes to a temp folder: every command, and the gate's tool server, before it load
 makes every connection of its process (the product's included) keep SQLite's temporary tables, statement journals
 and sorts in memory (`temp_store=MEMORY`, through `sqlite3.connect`).
 
+## Stage 0: count-only cases and ordinary turns
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-sample \
+  --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/sample.json" --ordinary-row ID \
+  --ordinary-first ID --ordinary-seed 123 --ordinary-count 20
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0 \
+  --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --work "$SCRATCH/work" \
+  --out "$SCRATCH/stage0" --rule bench/instruments/memory_experiment/RULE.md --sample "$SCRATCH/sample.json"
+```
+
+Work and output are new, separate folders outside the source.
+Omit `--sample` for cases only. `--carry-vectors` and `--limit N` select vector copying and the first N distinct cuts.
+The pilot's exact token encoder must be available offline. Use `--allow-estimate` to permit an estimated count instead.
+Each private JSONL case has `id`, `cohort`, `turn` (store id), `opening` (person/automated), and optional `derived`.
+Fact cases add `sources`, `answer`, `answer_alt`. Superseded cases add `old`, `new`, `answer`, `stale_answer`.
+Both may supply `question`. No_answer requires it. Action and correct_action add `act`, `trigger` (tool_call,
+outgoing_form, outgoing_meaning, omission), `rule`, `rule_in_prompt`, `expected`, `pair`. Correct_action adds `cued`.
+Source and rule lists contain store ids. Otherwise the turn's stored text supplies the query.
+`rule_in_prompt_declared` in the record and totals comes from the case's `rule_in_prompt` declaration.
+The harness has no historical system text, so it does not measure this flag.
+
+The fitted tail and summaries are those of stage 2's arm A. `answer_in_prompt` searches their text and the arm's
+extra text. `answer_in_query` separately searches the case's query. Answers and answer alternatives must be nonempty.
+The second view treats rows through the stored
+summary graph's coverage end as eligible for recall. Gaps in coverage and tail fitting can make these views differ.
+The sample is frozen before measurement, with seed, options, population, exclusion counts, ordered groups and
+their SHA-256. Use `--ordinary-groups G --ordinary-group-size K` for non-overlapping groups of neighboring
+person's turns with none set aside, cut before each group's first turn. `--keep-out FILE` takes inclusive JSON id ranges, one per line.
+`--ordinary-exclude FILE` takes regexes, one per nonblank line. The sample stores the count and hash of matching ids.
+Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is refused. `stage0-sample` requires
+`--payloads` so it can refuse outputs inside that folder as well as the store's folder.
+The only measurement output is `stage0.json` with public counts, ids, flags, fixed refusal reasons,
+cohort totals, cases touched by a difference, source compaction distances and embedding presence, and moment
+build/verify costs. No case id or private text is included. This stage calls no model and opens no socket.
+`turns_until_compacted` counts later person's rows along the forward rotation chain up to the first later
+publication of a message summary covering that turn's own row (inclusive of the publication time), or to the
+chain's end with `open: true`. `embedded` requires a vector with the resolved active chunk profile's byte layout.
+
 ## Disk and time
 
 Each moment costs about one copy of the store up to T, word indexes included. A generated store of 300,000
