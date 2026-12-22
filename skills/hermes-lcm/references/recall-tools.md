@@ -205,8 +205,24 @@ with content, and `total_sections` includes them.
 Open summary leads with `lcm_expand(node_id=..., session_id=...)`, using the
 lead's session when present. Leads may also appear in the top-level `leads` list.
 `more_node_ids` groups additional handles by
-session. Open uncovered messages with `lcm_expand(store_id=...)`. A sampled
-count is a lower bound. For exact raw-message windows, use `lcm_grep` with
+session. Open uncovered messages with `lcm_expand(store_id=...)`. Open omitted summary
+parts through their leads.
+When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls
+with the supplied `session_id`, `time_from` and `time_to`. Page with `next_cursor`
+as `after_store_id` until done. Each call reads a range in one session and may
+return messages from other days.
+If uncovered messages were left out and `uncovered.load_rest` is missing, ask
+`lcm_recent` for that single day. The call may be missing because there was no
+room, or because the lookup failed or ran out of time.
+Replayed rows are also listed on the day of their trusted host time. These bounds
+use the same trusted host time or stored-time fallback as `lcm_load_session`.
+Proven head copies may be omitted by `lcm_load_session`.
+A `partial` entry gives a lower bound on the range to read in a sampled or
+uncertain section. `load_rest_more_sessions` counts additional sessions without
+a named call. That count is also a lower bound for a partial section.
+A very busy day may omit messages whose host time lies on another day.
+Sessions that the sample did not show may also be missing.
+A sampled count is a lower bound. For exact raw-message windows, use `lcm_grep` with
 explicit `time_from` and `time_to`. With local days enabled, pass the same
 plain date for both bounds to search the whole day.
 

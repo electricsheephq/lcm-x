@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
+from math import ceil, floor
 from time import monotonic
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -42,6 +43,7 @@ from .rollup_periods import (
 )
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
+from .store import _message_event_time_sql
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -1033,6 +1035,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                 queries, window, now, days, legacy_sections, scope,
                                 enabled, requested_limit, limit, newest, count, deadline,
                             )
+                            _recent_load_rest(queries, sections[:limit], event_time_dates)
                 except _RecentQueryDeadline:
                     if not days and rollups:
                         return legacy_bytes
@@ -1055,7 +1058,13 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                 result["fallback_reason"] = "time_zone"
             if sections is None:
                 sections = _compose_sections(days, window, scope)
-            payload = _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar)
+            # Carried rollups may leave less room than the daily labels suggest.
+            # Try smaller hint shares before falling back to the fit without hints.
+            for hint_divisor in (1, 4, 16, 0):
+                payload = _fit_recent(result.copy(), sections, now, limit, legacy_sections, scope,
+                                      legacy_bytes, calendar, hint_divisor=hint_divisor)
+                if payload != legacy_bytes or not any(section.load_rest for section in sections):
+                    break
     except Exception as exc:
         logger.debug("LCM recent snapshot or composition failed", exc_info=True)
         if legacy_bytes is not None:
@@ -1075,6 +1084,8 @@ class _RecentSection:
     fields: dict[str, Any]
     parts: list[str]
     nodes: list[tuple[str, int]]
+    uncovered: tuple[tuple[int, float], ...] = ()
+    load_rest: dict[str, Any] | None = None
 
 
 def _range(start, end, reason=None):
@@ -1149,6 +1160,60 @@ def _format_uncovered(raw):
     return block
 
 
+def _load_rest_rows(conn, ids, event_time_dates):
+    has_observed_at = event_time_dates and any(
+        column[1] == "observed_at" for column in conn.execute("PRAGMA table_info(messages)")
+    )
+    event_time = _message_event_time_sql(enabled=event_time_dates, has_observed_at=has_observed_at)
+    return {store_id: (session, stamp) for store_id, session, stamp in conn.execute(
+        f"SELECT messages.store_id, messages.session_id, {event_time} FROM json_each(?) source "
+        "CROSS JOIN messages ON messages.store_id = source.value", (json.dumps(list(ids)),),
+    )}
+
+
+def _rest_hints(section, rows):
+    # Uncovered pairs are already ordered by stored write time, newest first.
+    sessions = {}
+    for store_id, _ in section.uncovered:
+        session, stamp = rows[store_id]
+        sessions.setdefault(session, []).append(stamp)
+    partial = section.fields.get("coverage_proof") in {"sampled", "uncertain"}
+    entries = []
+    for session, stamps in list(sessions.items())[:4]:
+        start, end = min(stamps), max(stamps)
+        if partial:
+            start = min(start, section.start.timestamp())
+            end = max(end, section.end.timestamp())
+        entry = {"tool": "lcm_load_session", "session_id": session,
+                 "time_from": floor(start), "time_to": ceil(end)}
+        if partial:
+            entry["partial"] = True
+        entries.append(entry)
+    hints = {"reason": "more_messages", "load_rest": entries}
+    if len(sessions) > 4:
+        hints["load_rest_more_sessions"] = len(sessions) - 4
+    return hints
+
+
+def _recent_load_rest(conn, sections, event_time_dates):
+    targets = [section for section in sections if len(section.uncovered) > _RAW_HANDLES]
+    if not targets:
+        return
+    try:
+        conn.check_deadline()
+        ids = {store_id for section in targets for store_id, _ in section.uncovered}
+        rows = _load_rest_rows(conn, ids, event_time_dates)
+        conn.check_deadline()
+        if len(rows) != len(ids):
+            return
+        hints = [_rest_hints(section, rows) for section in targets]
+        conn.check_deadline()
+    except (_RecentQueryDeadline, sqlite3.Error):
+        return
+    for section, hint in zip(targets, hints):
+        section.load_rest = hint
+
+
 def _period_label(kind, start):
     if kind == "week":
         iso = start.isocalendar()
@@ -1197,7 +1262,7 @@ def _summary_parts(days, label):
     fields["omitted"] = max(0, len(uncovered) - _RAW_HANDLES)
     return _RecentSection(days[-1].start, days[0].end, fields, parts, [
         (node.session_id, node.node_id) for node in ordered
-    ])
+    ], raw.uncovered)
 
 
 def _rollup_section(day, scope, label):
@@ -1209,7 +1274,7 @@ def _rollup_section(day, scope, label):
     if day.raw.uncovered:
         fields["uncovered"] = _format_uncovered(day.raw)
     nodes = [(scope, day.lead)] if day.lead is not None else []
-    return _RecentSection(day.start, day.end, fields, [content], nodes)
+    return _RecentSection(day.start, day.end, fields, [content], nodes, day.raw.uncovered)
 
 
 def _compose_sections(days, window, scope):
@@ -1412,7 +1477,8 @@ def _fit_content(fields, parts, budget):
     fields["content_truncated"] |= len(shown) < len(parts)
 
 
-def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar=UTC_CALENDAR):
+def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes, calendar=UTC_CALENDAR,
+                *, hint_divisor=1):
     cap = result["char_limit"]
     labels = [section.fields["period"] for section in sections]
     sections = sections[:limit]
@@ -1444,6 +1510,39 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     if budget < 0:
         return legacy_bytes
 
+    needs = []
+    for section in sections:
+        need = 0
+        for index, part in enumerate(section.parts):
+            need += _json_text_cost(part[:cap]) + (4 if index else 0)
+            if need >= cap:
+                break
+        needs.append(need)
+
+    # Reserve legacy rollups that have no matching daily section before sharing space.
+    if hint_divisor and any(section.load_rest for section in sections):
+        matched = {_rollup_identity(field) for field, _ in candidates if field.get("kind") == "rollup"}
+        carried = [legacy for legacy in legacy_sections
+                   if legacy["kind"] == "rollup" and _rollup_identity(legacy) not in matched]
+        if carried:
+            reserved = result.copy()
+            _section_metadata(reserved, result["sections"] + carried, len(labels) + len(carried), False)
+            budget = cap - len(_encode_recent(reserved))
+            if budget < 0:
+                return legacy_bytes
+
+    # Give hints a quarter of the free space, or the space left by all requested text.
+    hint_budget = max(budget // 4, budget - sum(needs)) // hint_divisor if hint_divisor else 0
+    for (field, _), section in zip(candidates, sections):
+        if section.load_rest:
+            for hints in (section.load_rest, {"reason": "more_messages"}):
+                size = len(_encode_recent(hints))
+                if size <= hint_budget:
+                    field["uncovered"] = dict(field["uncovered"], **hints)
+                    hint_budget -= size
+                    budget -= size
+                    break
+
     # Extra IDs remain plain lists. Include them whenever the response can fit them.
     omitted_handles = False
     for field, more in candidates:
@@ -1454,14 +1553,6 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
                 budget -= size
             else:
                 omitted_handles = True
-    needs = []
-    for section in sections:
-        need = 0
-        for index, part in enumerate(section.parts):
-            need += _json_text_cost(part[:cap]) + (4 if index else 0)
-            if need >= cap:
-                break
-        needs.append(need)
     today = next((i for i, sec in enumerate(sections)
                   if calendar.day(sec.start) == calendar.day(sec.end) == calendar.day(now)), None)
     fields = [fields for fields, _ in candidates]
