@@ -119,7 +119,7 @@ def unresolved(src, sites, alternatives=ALTERNATIVES, optional=OPTIONAL):
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="LCM_REAL_HERMES_SRC is not set")
 def test_every_hermes_import_resolves_on_the_host():
     src = Path(os.environ["LCM_REAL_HERMES_SRC"]).resolve()
-    assert (src / "agent/context_engine.py").is_file(), "LCM_REAL_HERMES_SRC must be a Hermes source tree"
+    assert _module_file(src, "agent.context_engine"), "LCM_REAL_HERMES_SRC must be a Hermes source tree"
     # A host module named like one of LCM-X's own (tools) is LCM-X's, as the payload build reads it.
     sites = collect_host_imports(REPO_ROOT, HERMES_ROOTS | (_top_level_modules(src) - _top_level_modules(REPO_ROOT)))
     assert sites, "found no Hermes import in LCM-X"
