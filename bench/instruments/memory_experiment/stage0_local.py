@@ -26,6 +26,8 @@ from . import asof
 from .chain import fixed_counter
 
 LABEL = "default install, local model"
+# ONNX Runtime reports to its maker from native code, which SocketGuard cannot see. It reads this switch once, as it loads.
+OFFLINE = {"HF_HUB_OFFLINE": "1", "ORT_DISABLE_TELEMETRY": "1"}
 POLICY = "conversational"
 SLICE = 16  # texts a worker encodes at once
 TABLES = ("messages", "summary_nodes", "summary_node_provenance", "session_lineage", "message_relations",
@@ -417,7 +419,7 @@ def run(args, guard):
     record = dict(label=LABEL, model=config.embedding_model, content_policy=POLICY, provider="fastembed", dtype="float32",
                   processes=args.processes, batch_size=batch_size(args.processes), time_limit_hours=args.time_limit_hours, stopped=None)
     # FastEmbed imports urllib3, which opens a socket at import only to look for IPv6; the guard counts any socket.
-    with quiet_fds(), patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), patch.object(socket, "has_ipv6", False), \
+    with quiet_fds(), patch.dict(os.environ, OFFLINE), patch.object(socket, "has_ipv6", False), \
             fixed_counter(None if args.allow_estimate else "exact", offline=True) as record["counter"], asof.new_output(out), source_store(args.store) as (source, _):
         work.mkdir(mode=0o700)
         copy_store(source, db)

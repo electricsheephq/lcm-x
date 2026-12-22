@@ -7,6 +7,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+# The real library loads ONNX Runtime at import, which reads its telemetry switch then and never again.
+if __name__ == "fastembed":  # not where this file starts the command
+    assert os.environ["ORT_DISABLE_TELEMETRY"] == "1"
 # The real library imports urllib3, which opens and binds a socket at import to look for IPv6.
 if socket.has_ipv6:
     socket.socket(socket.AF_INET6)

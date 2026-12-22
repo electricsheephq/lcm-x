@@ -246,6 +246,12 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --model-cache "$MODEL_CACHE" --processes 6 --time-limit-hours 2 --first 5000
 ```
 
+No text leaves the machine, by three means. The model comes from the cache. A guard fails the run on any socket that
+Python opens. ONNX Runtime (seen with 1.29.0 on macOS) also reports its own use to its maker, from native code that the
+guard cannot see; the command switches that off before the library loads. For private text, let the operating system
+deny the network as well, so that nothing depends on a library's switch. On macOS, put this before `python`:
+`sandbox-exec -p '(version 1)(allow default)(deny network*)'`.
+
 The product's token counter decides where a long message is split. The exact one must be available offline;
 `--allow-estimate` permits the product's own estimate instead, and the record says which was used.
 
