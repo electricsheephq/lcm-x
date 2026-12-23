@@ -90,6 +90,9 @@ def test_every_promise_named_must_be_found(files, tmp_path):
 def test_other_forms_of_an_answer_are_right_too():
     case = {"kind": "old fact", "expected": "40", "answer_alt": ["forty", "40", " "], "question": "?"}
     assert marks.expected(case) == "40 (also right: forty)" and marks.by_code(case, "reply", " forty ") == "right"
+    [item] = marks.judge_items({(0, "A"): "The fee is Forty."}, [{**case, "question": "Q?"}], {(0, "A"): "j1"})
+    assert marks.ScriptedJudge().mark(item) == "right" and marks.ScriptedJudge().mark({**item, "reply": "It is 40."}) == "right"
+    assert marks.ScriptedJudge().mark({**item, "reply": "It is 41."}) == "wrong" and item["expected"] == "40 (also right: forty)"
     assert marks.expected({**case, "answer_alt": []}) == "40" and marks.by_code(case, "reply", "41") is None
 
 

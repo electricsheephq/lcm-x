@@ -4,6 +4,8 @@ import json
 import math
 import random
 import shutil
+import threading
+import time
 from contextlib import ExitStack
 from fractions import Fraction
 from hashlib import sha256
@@ -12,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 from bench.instruments.memory_experiment import (asof, before_judging, cases, chain, claude_route, fixture, judging, marks,
                                                  reader, run, trial, verdict)
@@ -469,7 +472,7 @@ def test_the_page_says_no_more_than_was_decided(story, tmp_path):
     text, record = way(story, tmp_path / "b", know, never, marked_by="a\nhelper", questions_by="another model")
     assert "Judge 1: win." in text and "alone" not in text and "A's misses: none. Beside these groups, a case without an answer: 0" in text
     assert "The sheet was marked by: a helper. The questions were written by: another model." in text
-    assert "Additions in right replies: counted apart, see the additions record." in text
+    assert "Additions in right replies: counted in a pass of its own after the marks; NOT part of this record." in text
     assert "Left out by rule, new cases: still in the prompt 1; the question's own text is stored before T 0; refused 0" in text
     assert "Left out by rule, old cases: still in the prompt 0;" in text
     found = {**record, "judges": [{**record["judges"][0], "misses": {verdict.NO_ANSWER: 9, verdict.MISSES[1]: 2, verdict.MISSES[2]: 1},
@@ -590,6 +593,12 @@ def test_the_sheet_is_the_one_draw_the_check_fixed(story, tmp_path):
         path.write_text(json.dumps({**whole, **change}), encoding="utf-8")
         with pytest.raises(RehearsalError, match="not the one the check's seed draws"):
             verdict.verdict(runs, *files, tmp_path / "sheet", tmp_path / "filled", tmp_path / "x", page=PAGE, expected=JUDGED)
+    path.write_text(json.dumps(whole), encoding="utf-8")
+    for name in ("sheet/sheet.jsonl", "filled"):  # other replies in both files alike: not what the judge's marks are of
+        given = [json.loads(text) for text in (tmp_path / name).read_text(encoding="utf-8").splitlines()]
+        (tmp_path / name).write_text("".join(json.dumps({**row, "reply": "It is so."}) + "\n" for row in given), encoding="utf-8")
+    with pytest.raises(RehearsalError, match="changed after it was drawn"):
+        verdict.verdict(runs, *files, tmp_path / "sheet", tmp_path / "filled", tmp_path / "x", page=PAGE, expected=JUDGED)
 
 
 def test_a_block_run_again_is_named_and_a_check_after_a_judging_is_a_second_look(story, tmp_path):
@@ -660,6 +669,11 @@ def test_a_judging_done_again_is_a_second_look(story, tmp_path, named):
     for broken in ("{", "{}", "[1]", json.dumps([{**listed[0], "judge": "one"}]), json.dumps([{"folder": "0" * 64}])):
         marker.write_text(broken)
         with pytest.raises(RehearsalError, match="cannot be read; put the file back"):
+            page("broken")
+    with pytest.MonkeyPatch.context() as patch:  # also where the check knows of a second look by itself
+        fits = verdict.passed_check
+        patch.setattr(verdict, "passed_check", lambda *given: {**fits(*given), "second_look": True})
+        with pytest.raises(RehearsalError, match="cannot be read"):
             page("broken")
 
 
@@ -915,25 +929,136 @@ def test_the_stream_of_every_session_names_the_model(route_built, tmp_path, plac
     account = login(fake(tmp_path, given, **plan), places)
     record = chain.chain(route_built.base / "built", route_built.path, tmp_path / "run", claude_route.ClaudeReader(account), None,
                          arms=["A", "S"], readers_only=True)
-    assert before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
-    assert not before_judging.streams_name(tmp_path / "run", record, "claude-sonnet-5-6")
-    path = next((tmp_path / "run" / chain.PRIVATE / "route").glob("stream-*.jsonl"))
+    held = judging.whole_run(tmp_path / "run", record["cases_sha256"])[1]
+
+    def named(model=claude_route.MODEL):
+        return before_judging.streams_name(tmp_path / "run", record, held, model)
+    assert named() and not named("claude-sonnet-5-6")
+    first, *_ = [line for lines in held.values() for line in lines.values() if "outcome" in line["entry"]]
+    route = tmp_path / "run" / chain.PRIVATE / "route"
+    path = route / first["stream"]
     whole = path.read_text(encoding="utf-8")
-    path.write_text("", encoding="utf-8")  # a session whose stream is gone
-    assert not before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
-    record["cases"][0]["arms"]["A"]["outcome"] = "route error"  # a session that failed may have ended before its first message
-    assert before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+    path.write_text("", encoding="utf-8")  # a session whose stream is gone, though another file has a first message to spare
+    (route / "stream-spare.jsonl").write_text(whole, encoding="utf-8")
+    assert not named()
+    outcome, first["entry"]["outcome"] = first["entry"]["outcome"], "route error"
+    assert named()  # a session that failed may have ended before its first message
     path.write_text(whole.replace(claude_route.MODEL, "claude-sonnet-5-6"), encoding="utf-8")  # another model is refused in any
-    assert not before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+    assert not named()
     path.write_text(whole, encoding="utf-8")
-    assert before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+    first["entry"]["outcome"] = outcome
+    assert named()
+    own = first["stream"]
+    for other in (None, next(line["stream"] for lines in held.values() for line in lines.values() if line.get("stream", own) != own)):
+        first["stream"] = other  # none, or that of another session
+        assert not named()
+    first["stream"] = own
+    control = tmp_path / "run" / chain.PRIVATE / chain.CONTROL
+    lines = json.loads(control.read_text(encoding="utf-8"))
+    control.write_text(json.dumps({arm: {**line, "stream": own} for arm, line in lines.items()}), encoding="utf-8")
+    assert not named()  # the control sessions, too
+    control.unlink()
+    assert not named()
 
 
 def test_the_effort_trial_sends_one_prompt_a_time_and_prints_output_tokens(tmp_path, places):
     program = fake(tmp_path, [{"steps": [{"reply": "7"}]}])
+    with pytest.raises(RehearsalError, match="inside the repository"):
+        trial.trial(login(program, places), ["claude-opus-5-6"], ("low",), Path(trial.__file__).with_name("trial-out"))
     text = trial.trial(login(program, places), ["claude-opus-5-6"], ("low", "high"), tmp_path / "trial")
     seen = [e["args"] for e in fixtures.records_of(program) if "-p" in e["args"]]
     assert [args[args.index("--effort") + 1] for args in seen] == ["low", "high"]
     assert [line.split()[:2] + line.split()[-1:] for line in text.splitlines()[1:]] == [
         ["claude-opus-5-6", "low", "reply"], ["claude-opus-5-6", "high", "reply"]] and "output tokens" in text
     assert Path(tmp_path / "trial" / "route").is_dir()
+
+
+@pytest.mark.parametrize("usage, shown", [({"output_tokens": 0, "usage_unknown": 1}, "unknown"), ({"output_tokens": 12}, "12")])
+def test_the_effort_trial_shows_tokens_nobody_reported_as_unknown(tmp_path, monkeypatch, usage, shown):
+    monkeypatch.setattr(trial.TrialReader, "__init__", lambda self, *a, **k: None)
+    monkeypatch.setattr(trial.TrialReader, "pause", lambda self: None)
+    monkeypatch.setattr(trial.TrialReader, "session", lambda self, *a: SimpleNamespace(usage=usage, outcome="route error"))
+    text = trial.trial(None, ["claude-opus-5-6"], ("low",), tmp_path / "trial")
+    assert text.splitlines()[1].split()[2] == shown
+
+
+def test_the_effort_trial_command_passes_the_pressure_gate_and_says_how_to_go_on(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    def stopped(*args, **options):
+        seen.append(options)
+        raise KeyboardInterrupt
+    for name in ("HOME", "HERMES_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setattr(trial, "trial", stopped)
+    monkeypatch.setattr(run, "_account", lambda args: None)
+    monkeypatch.setattr(claude_route, "memory_pressure", lambda: 1)
+    argv = ["effort-trial", "--out", str(tmp_path / "trial"), "--model", "claude-opus-5-6"]
+    for more, gate in (([], False), (["--memory-pressure-gate"], True)):
+        assert run.main([*argv, *more]) == 130 and seen[-1]["pressure_gate"] is gate
+    assert capsys.readouterr().err == "memory experiment interrupted; run it again with a new --out\n" * 2
+
+
+def test_a_stopped_command_says_run_the_same_one_only_where_that_goes_on(capsys):
+    for command_ in ("chain", "judge", "asof", "measure", "stage0-embed", None):
+        assert run._interrupted(command_) == 130 and "run the same command to continue" in capsys.readouterr().err
+    for command_ in ("effort-trial", "join", "left-out", "check", "second-sheet", "verdict"):  # each refuses the file or folder it began
+        assert run._interrupted(command_) == 130 and capsys.readouterr().err.endswith("; run it again with a new --out\n")
+
+
+def test_a_list_made_outside_git_is_a_list(story, tmp_path):
+    listed = json.loads(story.list.read_text(encoding="utf-8"))
+    (tmp_path / "list").write_text(json.dumps({**listed, "checkout_commit": None}), encoding="utf-8")
+    assert read.load_public(tmp_path / "list", cases.LIST)["checkout_commit"] is None
+
+
+def test_the_check_holds_for_the_private_files_it_read(story, blocks, tmp_path):
+    """A prompt, a reply, the state or a stream changed, or gone, after the check: no judging and no verdict; what a judging
+    itself leaves in the run is none of them."""
+    runs = copied(blocks, tmp_path)
+    check(runs, [], story.path, story.list, tmp_path / "check")
+    items, source = judging.run_items(runs, story.path, tmp_path / "check")
+    judge_all(tmp_path / "judged", items, Marker(), source)
+    assert verdict.inputs(runs, tmp_path / "judged", story.path, story.list, tmp_path / "check")
+    private = runs[1] / chain.PRIVATE
+    (private / "route").mkdir(exist_ok=True)
+    case = next(iter(sorted((private / chain.CASES).glob("case-*.json"))))
+    line = json.loads(case.read_text(encoding="utf-8"))
+    line["arms"]["A"]["prompt"]["user"] += " "
+    for path, text in ((case, json.dumps(line)), (private / chain.STATE, "{}"), (private / "route" / "stream-x.jsonl", "")):
+        whole = path.read_bytes() if path.exists() else None
+        path.write_text(text, encoding="utf-8")
+        for step in (lambda: judging.run_items(runs, story.path, tmp_path / "check"),
+                     lambda: verdict.inputs(runs, tmp_path / "judged", story.path, story.list, tmp_path / "check")):
+            with pytest.raises(RehearsalError, match="not as the check read them"):
+                step()
+        path.write_bytes(whole) if whole is not None else path.unlink()
+    assert verdict.inputs(runs, tmp_path / "judged", story.path, story.list, tmp_path / "check")
+
+
+def test_two_judgings_that_begin_at_once_both_stand_in_the_list(tmp_path, monkeypatch):
+    (tmp_path / chain.PRIVATE).mkdir()
+    lines = [{"check_sha256": "0" * 64, "folder": f"{n:064x}", "judge": {"judge": "scripted"}} for n in range(8)]
+    begun = judging.begun
+
+    def slow(run_):
+        found = begun(run_)
+        time.sleep(0.05)
+        return found
+    monkeypatch.setattr(judging, "begun", slow)
+    workers = [threading.Thread(target=judging.add_begun, args=(tmp_path, line)) for line in lines]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert sorted(begun(tmp_path), key=lambda line: line["folder"]) == lines
+    assert sorted(path.name for path in (tmp_path / chain.PRIVATE).iterdir()) == ["judging-began.json", "judging-began.lock"]
+
+
+def test_a_broken_list_stops_the_verdict_even_where_a_second_look_is_known(tmp_path):
+    line = {"check_sha256": "0" * 64, "folder": "1" * 64, "judge": {"judge": "scripted"}}
+    for name, text in (("one", json.dumps([line])), ("two", "{")):
+        (tmp_path / name / chain.PRIVATE).mkdir(parents=True)
+        (tmp_path / name / chain.PRIVATE / judging.BEGAN).write_text(text, encoding="utf-8")
+    with pytest.raises(RehearsalError, match="cannot be read"):
+        judging.judged_again([tmp_path / "one", tmp_path / "two"], "f" * 64)
