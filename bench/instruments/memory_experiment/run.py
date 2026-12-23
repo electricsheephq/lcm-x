@@ -13,6 +13,8 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py judge --out FOLDER (--items FILE | --run RUN [--run RUN ...] --cases CASES) --judge ROUTE [--judge-text FILE]
                  [--judge-model MODEL --judge-effort EFFORT]
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
+    run.py join --out CASES --file SET=PATH [--file SET=PATH ...] [--promises IDS]
+    run.py left-out --built OUT --cases CASES --out LIST [--window TOKENS] [--answers TOKENS] [--reserve TOKENS]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 import os
@@ -43,9 +45,13 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, Socke
 
 from .asof import LEFT, REASONS, VECTOR_PARENTS, in_memory, sqlite_int, temp_in_memory
 
-KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
+KINDS = ("old fact", "changed fact", "rule", "action", "no answer", "promise")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
-        "stale?": str, "kind": KINDS, "set?": ("old", "new"), "extra?": {"text": str, "written_at": read.number}}  # extra: arm X's text
+        "stale?": str, "kind": KINDS, "set?": ("old", "new"), "extra?": {"text": str, "written_at": read.number},  # extra: arm X's text
+        # What ``join`` adds, and the fields a line in stage 0's form came with.
+        "source_sha256?": read.keyed_hash, "id?": str, "cohort?": ("fact", "superseded", "no_answer"), "opening?": str,
+        "derived?": dict, "sources?": [int], "old?": [int], "new?": [int], "answer?": str, "answer_alt?": [str],
+        "stale_answer?": str}
 COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "absent_references", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
@@ -178,11 +184,19 @@ def case_snapshot(path):
     return cases, sha256(data).hexdigest()
 
 
+def answer_ids(case):
+    """The messages that hold the case's answer: of a changed fact the new ones alone."""
+    return case.get("new") or case.get("sources") or ([] if case["holds"] is None else [case["holds"]])
+
+
 def answer(conn, case, turn, decided):
     """The case's own checks: its answer must be a kept message, and not one that names a missing saved result."""
-    holds = case["holds"]
-    if case["kind"] == "no answer" and holds is None:
+    if case["kind"] == "no answer" and case["holds"] is None:
         return {}
+    return next(filter(None, (kept(conn, holds, turn, decided) for holds in answer_ids(case) or [None])), {})
+
+
+def kept(conn, holds, turn, decided):
     row = conn.execute("SELECT 1 FROM messages WHERE store_id = ?", (holds,)).fetchone() \
         if sqlite_int(holds) else None
     if row is None or holds >= turn:
@@ -398,6 +412,13 @@ class Parser(argparse.ArgumentParser):
         self.exit(2, "memory experiment: the command's arguments are not valid; see --help\n")
 
 
+def labelled(text):
+    label, _, path = text.partition("=")
+    if label not in ("old", "new") or not path:
+        raise ValueError
+    return label, Path(path)
+
+
 def main(argv=None, *, command=False):
     embedding = list(sys.argv[1:] if argv is None else argv)[:1] == ["stage0-embed"]
     try:
@@ -474,6 +495,15 @@ def _main(argv, command):
         command_.add_argument("--memory-pressure-gate", action="store_true",
                               help="before each session, wait while the system's memory pressure is not normal (macOS)")
     ask.add_argument("--max-export-bytes", type=int, help="stop before any session when a moment's export is larger")
+    join = commands.add_parser("join")
+    join.add_argument("--out", required=True, type=Path, help="the joined case file (private)")
+    join.add_argument("--file", required=True, action="append", type=labelled, help="old=PATH or new=PATH")
+    join.add_argument("--promises", type=Path, help="private file of the ids whose kind is promise, one a line")
+    leaving = commands.add_parser("left-out")
+    for name in ("built", "cases", "out"):
+        leaving.add_argument(f"--{name}", required=True, type=Path)
+    for name, value in (("window", 200_000), ("answers", 32_000), ("reserve", 20_000)):
+        leaving.add_argument(f"--{name}", type=int, default=value, help="as for the chain")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -568,6 +598,15 @@ def _run(args):
                     judging.run_items(args.run, args.cases)
                 record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), runs)
                 report, failed = f"{record['items']} replies judged\n", False
+            elif args.command == "join":
+                from . import cases
+
+                report, failed = json.dumps(cases.join(args.file, args.out, args.promises), indent=1) + "\n", False
+            elif args.command == "left-out":
+                from . import cases
+
+                report, failed = json.dumps(cases.left_out(args.built, args.cases, args.out, window=args.window, answers=
+                                                           args.answers, reserve=args.reserve), indent=1) + "\n", False
             elif args.command == "read":
                 from . import chain
 

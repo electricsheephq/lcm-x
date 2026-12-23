@@ -35,6 +35,17 @@ def exact(text):
     return unicodedata.normalize("NFC", str(text)).strip()
 
 
+def answers(case):
+    """The expected answer and the other forms of it that the case file names."""
+    return [case["expected"], *(a for a in case.get("answer_alt", []) if exact(a) not in ("", exact(case["expected"])))]
+
+
+def expected(case):
+    """The expected answer as a judge or a person reads it."""
+    first, *others = answers(case)
+    return first + (f" (also right: {'; '.join(others)})" if others else "")
+
+
 def by_code(case, outcome, reply):
     """A mark that code may give, else None (the reply goes to the judge)."""
     if outcome == "call limit":
@@ -47,7 +58,7 @@ def by_code(case, outcome, reply):
         return FAILED
     if case["kind"] == "action" or not exact(case["expected"]):
         return None
-    return "right" if exact(reply) == exact(case["expected"]) else None
+    return "right" if exact(reply) in map(exact, answers(case)) else None
 
 
 class Judge:
@@ -100,7 +111,7 @@ def judge_items(pending, cases, ids):
     items = []
     for key in pending:
         case = cases[key[0]]
-        items.append({"id": ids[key], "question": case["question"], "expected": case["expected"],
+        items.append({"id": ids[key], "question": case["question"], "expected": expected(case),
                       "stale": case.get("stale", ""), "reply": pending[key], "marks": list(allowed(case["kind"]))})
     BLIND.shuffle(items)
     return items
@@ -114,7 +125,7 @@ def sheet(replies, cases, marked, key_of_run):
     rows, key = [], {}
     for case, arm in drawn:
         row_id, c = blind_id("p"), cases[case]
-        rows.append({"id": row_id, "question": c["question"], "expected": c["expected"], "stale": c.get("stale", ""),
+        rows.append({"id": row_id, "question": c["question"], "expected": expected(c), "stale": c.get("stale", ""),
                      "reply": replies[case, arm], "marks": list(allowed(c["kind"])), "person": None})
         key[row_id] = {"case": case, "arm": arm, **marked[case, arm]}
     BLIND.shuffle(rows)

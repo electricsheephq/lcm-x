@@ -128,9 +128,29 @@ and `datetime('now')`; `time_ns` used only to name new files is left out:
 A closed, standalone SQLite snapshot (no `-wal`, `-shm` or `-journal` beside it, no writer, not inside a live
 profile) and a copy of the profile's `lcm-large-outputs` folder. The source schema may not be newer than this
 checkout's. The cases file has one JSON object per line: `turn`, `expected`, `holds` (id or null), `kind` (`old
-fact`, `changed fact`, `rule`, `action`, `no answer`), optionally `question`, `stale` and `set` ("old" or "new",
+fact`, `changed fact`, `rule`, `action`, `no answer`, `promise`), optionally `question`, `stale` and `set` ("old" or "new",
 which `chain --only new` reads), and for arm X
 `extra`: `{"text": ..., "written_at": seconds}`. Stage 2 leaves out a case without `question`.
+
+A test whose questions come in several files is joined first, and its left-out cases are listed before any reader runs
+(`cases.py`; both files are private, the screen shows counts only):
+
+- `join --out CASES --file new=PATH --file new=PATH --file old=PATH [--promises IDS]` writes one case file. A line keeps
+  every field it came with; added are `set`, the file's checksum (`source_sha256`) and, for a line in stage 0's form
+  (`cohort` fact, superseded or no_answer, with a question), the fields the chain needs: `kind`, `expected`, `holds` and
+  `stale`. That form has no word for a promise, so `--promises` names those ids, one a line. Refused are the same id
+  twice, a turn that two new files share, the same file twice, a line without a question, and an expected answer that
+  does not fit the kind. Other forms of an answer (`answer_alt`) are right for code too, and the judge reads them.
+  Every message in `sources` (of a changed fact, in `new`) must be kept at T, else stage 1 leaves the case out.
+- `left-out --built OUT --cases CASES --out LIST` lists for each case why it is out by rule, with the prompt builder,
+  token counter and rooms of the readers' runs (`--window`, `--answers`, `--reserve` as there). **"Still in the
+  prompt"**: the newest messages of the prompt, or the messages just before them that would fill the tokens set aside
+  for tool answers and for an arm's own text (52,000), whether a summary covers them or not, hold an answer message or
+  its exact words (the whole text of a message, or five words or more inside another; form, case and spacing set aside).
+  Of a changed fact only the new messages count. An answer that stands only in a summary does not leave a case out.
+  **"The question's own text is stored before T"**: in any session's messages, calls, summaries or saved results. The
+  list also holds T, where the answer stands (`answer_in`), and whether its bare value, not its message, stands in
+  another visible message (counted, no reason to leave out).
 
 ## Commands
 
@@ -822,6 +842,8 @@ the route's home and temp folders are injected, so no test but the live one reac
 
 `tests/test_no_tools.py` proves set-up S: its prompt, built from a conversation that holds every hint, against the
 product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
+
+`tests/test_cases.py` proves the joined case file and the list of cases left out by rule.
 
 `tests/test_models.py` proves the choice of model and effort, the proof of the model per route, the record of the
 program and the stop when it changes.
