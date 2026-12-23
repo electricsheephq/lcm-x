@@ -551,7 +551,40 @@ missing, nothing given is false: not right and not a false answer), and for a ca
 marks of not knowing and "broken reply". A judging without a valid mark is marked "the judging failed"; the command
 then says how many and ends with an error. The same command goes on after a stop and tries a failed judging
 once more; other items, another judge, text or checkout are refused. For a second judge run it again into another
-folder. The runs' folders are only read.
+folder. The runs' folders are only read. Runs are judged only with `--check`, the record of a passed check of exactly
+these runs; `judge.json` holds its hash.
+
+**The check before the judging.** `check` (`before_judging.py`) reads the runs of a test, no mark: the blocks (`--run`,
+once for each), readings of another reader shown apart (`--apart`), the case file and the list of `left-out`. Its
+conditions (`CONDITIONS`): the same pins (case file, store with each moment's hash, checkout, program, rooms, counter);
+another seed in every run; the list fits; every run used its named model and effort (the blocks `claude-opus-5-6`
+at `medium`, those apart `claude-sonnet-5-6` at `low`), and the stream of every session, read again, names that model; each
+new case has three readings under A and S and each old one one, every other set-up one; one prompt for a case and set-up
+in all runs, with the date of T; at most 5% of the sessions of A and of S failed, at most 3 points apart (a prompt that could
+not be built is one); at most 5% of the sessions of A, and of V, hold a search that ended at the product's time limit.
+It prints the conditions, the counts by set-up and the other shortfalls by reason, and ends with an error when one does not hold.
+The cause is then repaired and the whole block runs again, in a new folder with a new seed.
+
+**The verdict.** `verdict` (`verdict.py`) applies the rule that was fixed before the readers ran, and nothing else:
+- Right is the mark "right"; without an answer any not knowing, with a reason or without. "Partly right" is neither right nor
+  false; false are "wrong" and "stale". (`read` keeps its own older rule.)
+- A failed session takes its run's reading of the case from both A and S. A case's score is the share of its counted
+  readings that are right; a case without one is out. Only new cases count that no rule left out.
+- The unit is the moment (T within 12 hours of a neighbour is one). With G moments, n cases, pooled mean m, and each moment's
+  cases k and sum of differences s, half the 95% range is t(G-1) x sqrt(G/(G-1) x sum (s - k m)^2) / n.
+- Under 6 moments, or one with over 40% of the cases: no verdict. Range above 0 and at least 5 points: "win", or "win with more
+  false answers" when A gives false ones on at least 5 points more of the cases; above 0 otherwise: "small gain"; below 0:
+  "loss"; inside -10 to +10, both ends excluded: "tie shown"; else "open".
+- `second-sheet` draws 30 replies of S and 30 of A by a seed for a second marker, without set-up or mark. Ten that differ on
+  right against not right, or A minus S moved by ten points, ask for the judging again by the other judge (`--second`); then there
+  is a verdict only where both agree.
+Beside the verdict stand each set-up's right, partly right, wrong, stale, not knowing and failed, V and G against the others as
+"direction, one reading, not proof", the groups of A's misses, a warning when under 80% are right on ten or more cases still
+in the prompt, and the tables apart. Every session is counted once (for the judge + marked by code + failed + left out
+= set-ups x cases), or the command stops. `verdict.json` and `verdict.txt` hold counts, shares and hashes alone.
+
+`effort-trial --out DIR --model MODEL` sends one made-up prompt once at each effort (`--effort`, default low, medium
+and high) and prints the output tokens: the stream names no effort, so this is the only sign that it is kept.
 
 **The clocks of the list.** During every tool call, and while a prompt is built, `clock.at(T)` sets the process's
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
@@ -792,15 +825,20 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --out "$RUN"
 ```
 
-In steps, the readers first and the judging later:
+In steps, the readers first and the judging later; `chain`, with another `--seed` and `--out`, once for each block:
 
 ```bash
-HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run chain \
-  --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p \
-  --reader-model claude-opus-5-6 --reader-effort medium --arms S,A --seed 1 --only new --readers-only
-HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run judge \
-  --run "$RUN" --cases "$CASES" --out "$JUDGED" --judge claude-p \
+run() { HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run "$@"; }
+run left-out --built "$OUT" --cases "$CASES" --out "$LIST"
+run chain --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --reader-model claude-opus-5-6 \
+  --reader-effort medium --arms S,A --seed 1 --only new --readers-only
+run check --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --left-out "$LIST" --page "$PAGE" --out "$CHECK"
+run judge --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --check "$CHECK" --out "$JUDGED" --judge claude-p \
   --judge-model claude-sonnet-5-6 --judge-effort low --judge-text "$TEXT"
+run second-sheet --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --left-out "$LIST" --check "$CHECK" \
+  --judged "$JUDGED" --seed 7 --out "$SHEET"
+run verdict --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --left-out "$LIST" --check "$CHECK" \
+  --judged "$JUDGED" --sheet "$SHEET" --filled "$FILLED" --out "$VERDICT"
 ```
 
 Optional chain settings are `--window TOKENS`, `--answers TOKENS`, `--reserve TOKENS`, `--cap TOKENS` and
@@ -859,6 +897,10 @@ the route's home and temp folders are injected, so no test but the live one reac
 product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
 
 `tests/test_cases.py` proves the joined case file and the list of cases left out by rule.
+
+`tests/test_verdict.py` proves the rule against the plan's own computation on random results, each line of the table and each
+edge, the whole way from planted readers to the text, each condition of the check, and that a mark lost, doubled or
+changed stops the verdict.
 
 `tests/test_models.py` proves the choice of model and effort, the proof of the model per route, the record of the
 program and the stop when it changes.
@@ -942,7 +984,7 @@ folders, verify that its process groups have stopped (see the section above).
    when in doubt, leave it and say so in the reading's notes. Each entry is written before its session starts, so a
    kill, a stuck end or a cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut
    short) tells you to look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
-2. **The run folder of stage 2,** `$RUN`, and each folder of a judging, `$JUDGED` (it holds the replies too), whole, after copying out what may stay (below): `private/` holds the
+2. **The run folder of stage 2,** `$RUN`, each folder of a judging, `$JUDGED`, and of a second marker's sheet, `$SHEET`, with the filled copy (they hold replies too), whole, after copying out what may stay (below): `private/` holds the
    prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
    store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the
    run's private key, the counts of sessions and stops, the raw streams and error output of every session
@@ -959,7 +1001,7 @@ folders, verify that its process groups have stopped (see the section above).
 6. **The query cache** of `stage0-embed`, the whole folder (vectors made from the written questions, and any
    `-journal` beside them), once no replay or retry needs it.
 
-What may stay is public: `$RUN/run.json`, `$RUN/readers.json`, `$JUDGED/judge.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
+What may stay is public: `$RUN/run.json`, `$RUN/readers.json`, `$JUDGED/judge.json`, `$CHECK`, the verdict and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
 `record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
 
 ## Stage 0 query vectors

@@ -28,10 +28,12 @@ BOUND = {"items_sha256": "set of items", "judge": "judge route", "judge_fingerpr
 RECORD = {
     "judge": marks.NAMES, "judge_text_sha256?": read.keyed_hash, "items_sha256": read.keyed_hash, "items": int,
     "runs?": [read.keyed_hash],  # the readers' records of the runs judged, by hash
-    # The rest of those runs: marked by the judge + by code + failed + left out = set-ups x cases.
+    # The rest of those runs: for the judge + marked by code + failed + left out = set-ups x cases.
     "by_code?": [{"run": read.keyed_hash, "case": int, "set_up": tuple(prompt.SETUPS),
                   "mark": marks.MARKS + marks.ACTION_MARKS + (marks.LIMIT, marks.ROOM, marks.TRIED)}],
     "counts?": dict.fromkeys(("set_ups_times_cases", "for_the_judge", "marked_by_code", "failed", "left_out"), int),
+    "check_sha256?": read.keyed_hash,  # the check that let these runs be judged
+    "checkout_source": read.keyed_hash,
     "failed": int,  # judgings without a valid mark
     "marks": [{"id": reply_id, "mark?": marks.SCORED + marks.ACTION_MARKS + (marks.JUDGING_FAILED,), "by?": ("judge",),
                "reason?": (chain.NO_MARK,), "outcome?": ("judge error",),
@@ -61,72 +63,102 @@ def file_items(path):
     return items
 
 
-# What the runs of one judging share: the cases, the store, the code, the reader and the program, and the rooms.
-SHARED = ("cases_sha256", "built", "checkout_commit", "checkout_source", "reader", "reader_model", "reader_effort",
-          "reader_setting", "program", "counter", "window", "answers", "reserve", "cap", "step_seconds")
+# What the runs of one judging share: the cases, the store, the code, the program and the rooms; and its blocks, or the
+# readings shown apart, the reader.
+OF_READER = ("reader", "reader_model", "reader_effort", "reader_setting")
+SHARED = ("cases_sha256", "built", "checkout_commit", "checkout_source", "program", "counter", "window", "answers",
+          "reserve", "cap", "step_seconds")
 
 
-def belong_together(records):
+def belong_together(blocks, apart=()):
     """Refuse runs that are no blocks of one test: they differ in what they share, two have the same seed, or one does
-    not hold S and A on the same cases. A faulty block is run again whole, never one set-up or some sessions of it."""
-    for key in SHARED:
-        if any(record.get(key) != records[0].get(key) for record in records):
-            raise RehearsalError(f"the runs differ in {key}; they are no blocks of one test")
-    if len({record["seed"] for record in records}) != len(records):
+    not hold S and A on the same cases. A faulty block is run again whole, never one set-up or some sessions of it.
+    ``apart``: the readings of another reader, which a check named so; they share the rest."""
+    every = [*blocks, *apart]
+    for group, keys in ((every, SHARED), (blocks, OF_READER), (apart, OF_READER)):
+        for key in keys:
+            if any(record.get(key) != group[0].get(key) for record in group):
+                raise RehearsalError(f"the runs differ in {key}; they are no blocks of one test")
+    if len({record["seed"] for record in every}) != len(every):
         raise RehearsalError("two runs have the same seed")
-    for record in records:
+    for record in every:
         held = [{row["case"] for row in record["cases"] if "outcome" in row["arms"].get(arm, {})} for arm in ("S", "A")]
         if held[0] != held[1]:
             raise RehearsalError("a run does not hold S and A on the same cases; run the whole block again")
 
 
-def run_items(runs, cases_path):
+def whole_run(run, cases_sha):
+    """(public record, {case: {set-up: its private line}}, the record's hash) of a run that stopped after its readers.
+    One that is invalid, unfinished, of another case file or already judged by its own chain is refused."""
+    run = Path(run)
+    private = run / chain.PRIVATE
+    if (private / "invalid.json").exists():
+        raise RehearsalError("a run folder is marked invalid and cannot be judged")
+    if not (run / chain.READERS_PUBLIC).exists():
+        raise RehearsalError("a run folder holds no record of a run that stopped after its readers")
+    record = read.load_public(run / chain.READERS_PUBLIC, chain.READERS_RUN)
+    if not record["complete"] or record["cases_sha256"] != cases_sha:
+        raise RehearsalError("a run is not complete or is not a run of this case file")
+    held = {}
+    for row in record["cases"]:
+        result = chain.load(private / chain.CASES / f"case-{row['case']}.json")
+        lines = result["arms"] if isinstance(result, dict) else None
+        if lines is None or {arm: line["entry"].get("outcome") for arm, line in lines.items()} != {
+                arm: entry.get("outcome") for arm, entry in row["arms"].items()}:
+            raise RehearsalError("a run's private replies do not match its record")
+        held[row["case"]] = lines
+    return record, held, sha256((run / chain.READERS_PUBLIC).read_bytes()).hexdigest()
+
+
+# What became of each case of each set-up of a run: it goes to the judge, code marked it, its session failed, or no
+# prompt was made for it by rule.
+FATES = ("for_the_judge", "marked_by_code", "failed", "left_out")
+
+
+def fates(record, held):
+    """Each (case, set-up, its private line or None, one of ``FATES``) of a run: every case of every set-up once."""
+    for i, lines in held.items():
+        for arm in record["arms"]:
+            line = lines.get(arm)
+            if line is None or "outcome" not in line["entry"]:
+                yield i, arm, line, "left_out"
+            elif (mark := line["entry"].get("mark")) is not None:
+                yield i, arm, line, "failed" if mark == marks.FAILED else "marked_by_code"
+            elif line["entry"]["outcome"] == "reply":
+                yield i, arm, line, "for_the_judge"
+            else:
+                raise RehearsalError("a session that gave no reply has no mark")
+
+
+def run_items(runs, cases_path, check_path=None):
     """The replies of runs that stopped after their readers, but those that code has marked; and what the public record
     says of the rest, so that every case of every set-up is accounted for: the marks code gave, with run, case and
-    set-up, and the counts. A run that is invalid, unfinished, not of this case file or already judged by its own
-    chain is refused."""
+    set-up, and the counts. ``check_path``: the record of the check between readers and judge (``before_judging``); the
+    command and the verdict ask for it."""
+    from .before_judging import digest, passed_check
+
     cases, cases_sha = case_snapshot(cases_path)
-    items, hashes, records, by_code = [], [], [], []
-    counts = dict.fromkeys(("set_ups_times_cases", "for_the_judge", "marked_by_code", "failed", "left_out"), 0)
-    for run in map(Path, runs):
-        private = run / chain.PRIVATE
-        if (private / "invalid.json").exists():
-            raise RehearsalError("a run folder is marked invalid and cannot be judged")
-        if not (run / chain.READERS_PUBLIC).exists():
-            raise RehearsalError("a run folder holds no record of a run that stopped after its readers")
-        record = read.load_public(run / chain.READERS_PUBLIC, chain.READERS_RUN)
-        if not record["complete"] or record["cases_sha256"] != cases_sha:
-            raise RehearsalError("a run is not complete or is not a run of this case file")
-        records.append(record)
-        hashes.append(sha256((run / chain.READERS_PUBLIC).read_bytes()).hexdigest())
-        counts["set_ups_times_cases"] += len(record["arms"]) * len(record["cases"])
+    items, by_code, counts = [], [], {"set_ups_times_cases": 0, **dict.fromkeys(FATES, 0)}
+    loaded = [whole_run(run, cases_sha) for run in runs]
+    hashes = [sha for *_, sha in loaded]
+    check = passed_check(check_path, hashes, cases_sha) if check_path else {"apart": []}
+    belong_together([record for record, _, sha in loaded if sha not in check["apart"]],
+                    [record for record, _, sha in loaded if sha in check["apart"]])
+    for record, held, sha in loaded:
         pending, ids = {}, {}
-        for row in record["cases"]:
-            result = chain.load(private / chain.CASES / f"case-{row['case']}.json")
-            lines = result["arms"] if isinstance(result, dict) else None
-            if lines is None or {arm: line["entry"].get("outcome") for arm, line in lines.items()} != {
-                    arm: entry.get("outcome") for arm, entry in row["arms"].items()}:
-                raise RehearsalError("a run's private replies do not match its record")
-            counts["left_out"] += len(record["arms"]) - len(lines)  # the whole case was refused
-            for arm, line in lines.items():
-                mark = line["entry"].get("mark")
-                if "outcome" not in line["entry"]:  # the set-up was refused for this case
-                    counts["left_out"] += 1
-                elif mark == marks.FAILED:
-                    counts["failed"] += 1
-                elif mark is not None:
-                    counts["marked_by_code"] += 1
-                    by_code.append({"run": hashes[-1], "case": row["case"], "set_up": arm, "mark": mark})
-                elif line["entry"]["outcome"] == "reply":
-                    pending[row["case"], arm], ids[row["case"], arm] = line["reply"], line["id"]
-        counts["for_the_judge"] += len(pending)
+        for i, arm, line, fate in fates(record, held):
+            counts[fate] += 1
+            if fate == "marked_by_code":
+                by_code.append({"run": sha, "case": i, "set_up": arm, "mark": line["entry"]["mark"]})
+            elif fate == "for_the_judge":
+                pending[i, arm], ids[i, arm] = line["reply"], line["id"]
+        counts["set_ups_times_cases"] += len(record["arms"]) * len(record["cases"])
         items += marks.judge_items(pending, cases, ids, marks.scored)
-    belong_together(records)
-    whole, *parts = counts.values()
-    if whole != sum(parts):
+    if counts["set_ups_times_cases"] != sum(counts[fate] for fate in FATES):
         raise RehearsalError("the runs' replies do not add up to their set-ups and cases")
     marks.BLIND.shuffle(items)  # no run's replies stand together
-    return items, {"runs": hashes, "by_code": by_code, "counts": counts}
+    return items, {"runs": hashes, "by_code": by_code, "counts": counts,
+                   **({"check_sha256": digest(check_path)} if check_path else {})}
 
 
 @reader.INTERRUPTS.counted()
@@ -155,7 +187,7 @@ def judge_folder(out, items, judge, source=None):
                         judged, repeated, private, {})
         text = getattr(judge, "text", None)
         record = {"judge": judge.name, "items_sha256": state["items_sha256"], "items": len(items),
-                  **chain.runs_on(judge),
+                  **chain.runs_on(judge), "checkout_source": state["checkout_source"],
                   **(source or {}), "failed": sum("cause" in judged[i] or not judged[i]["mark"] for i in ids),
                   **({"judge_text_sha256": sha256(text.encode()).hexdigest()} if text else {}),
                   "marks": [{"id": i, **chain.judged_usage(judged[i]), **chain.judged_mark(judged[i], marks.JUDGING_FAILED)} for i in sorted(ids)],

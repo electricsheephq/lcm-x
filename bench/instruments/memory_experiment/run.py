@@ -481,11 +481,17 @@ def _main(argv, command):
     judging.add_argument("--items", type=Path, help="private file of items, one JSON object a line")
     judging.add_argument("--run", action="append", type=Path, help="a run made with --readers-only; may be given again")
     judging.add_argument("--cases", type=Path, help="the runs' case file")
+    judging.add_argument("--check", type=Path, help="the record of `check` over these runs; it must have passed")
     judging.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
     judging.add_argument("--judge-text", type=Path, help="file with the judge's whole instruction (claude-p)")
-    for command_ in (ask, judging):
-        command_.add_argument("--judge-model", help="the model of claude-p's judge, with --judge-effort (README)")
-        command_.add_argument("--judge-effort", help="the effort of claude-p's judge, with --judge-model")
+    trial = commands.add_parser("effort-trial")
+    trial.add_argument("--out", required=True, type=Path, help="a new private folder for the sessions' streams")
+    trial.add_argument("--model", required=True, action="append", help="may be given again")
+    trial.add_argument("--effort", action="append", help="may be given again (default: low, medium, high)")
+    for command_ in (ask, judging, trial):
+        if command_ is not trial:
+            command_.add_argument("--judge-model", help="the model of claude-p's judge, with --judge-effort (README)")
+            command_.add_argument("--judge-effort", help="the effort of claude-p's judge, with --judge-model")
         command_.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
         command_.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
         command_.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the "
@@ -504,6 +510,22 @@ def _main(argv, command):
         leaving.add_argument(f"--{name}", required=True, type=Path)
     for name, value in (("window", 200_000), ("answers", 32_000), ("reserve", 20_000)):
         leaving.add_argument(f"--{name}", type=int, default=value, help="as for the chain")
+    checking = commands.add_parser("check")
+    second = commands.add_parser("second-sheet")
+    deciding = commands.add_parser("verdict")
+    for command_ in (checking, second, deciding):
+        command_.add_argument("--run", required=True, action="append", type=Path, help="a run made with --readers-only")
+        for name in ("cases", "left-out", "out"):
+            command_.add_argument(f"--{name}", required=True, type=Path)
+    checking.add_argument("--apart", action="append", default=[], type=Path, help="a run of the reader shown apart")
+    checking.add_argument("--page", type=Path, help="the page of rules, for its checksum in the record")
+    for command_ in (second, deciding):
+        command_.add_argument("--judged", required=True, type=Path, help="the folder of the judging")
+        command_.add_argument("--check", required=True, type=Path, help="the record of `check`")
+    second.add_argument("--seed", required=True, type=int)
+    deciding.add_argument("--sheet", required=True, type=Path, help="the folder `second-sheet` made")
+    deciding.add_argument("--filled", required=True, type=Path, help="its sheet with the second marker's marks")
+    deciding.add_argument("--second", type=Path, help="the folder of the second judge's judging")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -518,10 +540,11 @@ def _main(argv, command):
         return 0
     if args.command == "chain" and (args.readers_only != (args.judge is None) or args.judge is None and (
             args.judge_model or args.judge_effort)) or args.command == "judge" and (
-            (args.items is None) == (args.run is None) or (args.run is None) != (args.cases is None)):
+            (args.items is None) == (args.run is None) or (args.run is None) != (args.cases is None)
+            or (args.run is None) != (args.check is None)):
         parser.error("")
     args.sandbox = command  # a caller in the same process keeps its process
-    if args.command not in ("chain", "judge"):
+    if args.command not in ("chain", "judge", "effort-trial"):
         if args.command in ("stage0", "stage0-embed", "stage0-local"):
             # Both as KeyboardInterrupt: a finished record must be recognised, whichever signal comes.
             previous = {sig: signal.signal(sig, stage0.interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
@@ -595,9 +618,30 @@ def _run(args):
 
                 check_spacing(args.spacing)
                 items, source = (judging.file_items(args.items), None) if args.run is None else \
-                    judging.run_items(args.run, args.cases)
+                    judging.run_items(args.run, args.cases, args.check)
                 record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), source)
                 report, failed = f"{record['items']} replies judged, {record['failed']} judgings failed\n", record["failed"] > 0
+            elif args.command == "effort-trial":
+                from .reader import check_spacing
+                from .trial import EFFORTS, trial
+
+                check_spacing(args.spacing)
+                report, failed = trial(_account(args), args.model, args.effort or EFFORTS, args.out, spacing=args.spacing), False
+            elif args.command == "check":
+                from . import before_judging
+
+                record = before_judging.check(args.run, args.apart, args.cases, args.left_out, args.out, page=args.page)
+                report, failed = before_judging.lines_of(record), not record["passed"]
+            elif args.command == "second-sheet":
+                from . import verdict
+
+                rows = verdict.second_sheet(args.run, args.judged, args.cases, args.left_out, args.check, args.seed, args.out)
+                report, failed = f"{rows} replies on the sheet\n", False
+            elif args.command == "verdict":
+                from . import verdict
+
+                report, failed = verdict.verdict(args.run, args.judged, args.cases, args.left_out, args.check, args.sheet,
+                                                 args.filled, args.out, second=args.second), False
             elif args.command == "join":
                 from . import cases
 

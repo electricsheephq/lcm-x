@@ -1,0 +1,506 @@
+"""The check between readers and judge, the verdict and the second marker, on planted results and planted readers."""
+
+import json
+import math
+import random
+import shutil
+from contextlib import ExitStack
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
+from bench.instruments.memory_experiment import (asof, before_judging, cases, chain, claude_route, fixture, judging, marks,
+                                                 reader, run, trial, verdict)
+from bench.instruments.memory_experiment.tests import test_route as fixtures
+from bench.instruments.memory_experiment.tests.test_route import chain_plan, fake, login
+from bench.instruments.memory_experiment.tests.test_run_steps import command
+
+places = fixtures.places
+route_built = fixtures.built
+ONE = {"answers": 1500, "reserve": 100}  # small rooms, so that a short story reaches past them
+SCRIPTED = ({"reader": "scripted"}, {"reader": "scripted"})
+G = 7
+IDK = "I don't know."
+
+
+# The rule alone, on planted results.
+
+def reference(sums, sizes, factor):
+    """The rule as the plan's own simulation computes it (written apart from ``verdict``): the last lines of its
+    ``tries``, for one result; ``sums`` holds each moment's sum of differences."""
+    g, n = len(sizes), sum(sizes)
+    mean = sum(sums) / n
+    half = factor * math.sqrt(g / (g - 1) * sum((s - mean * k) ** 2 for s, k in zip(sums, sizes))) / n
+    low, high = mean - half, mean + half
+    win, loss = low > 0 and mean >= .05, high < 0
+    small = low > 0 and not win
+    tie = not win and not small and not loss and low > -.1 and high < .1
+    return low, high, verdict.WIN if win else verdict.SMALL if small else verdict.LOSS if loss else \
+        verdict.TIE if tie else verdict.OPEN
+
+
+def test_the_factor_is_students_t():
+    table = {1: 12.706, 2: 4.303, 3: 3.182, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 11: 2.201, 12: 2.179, 14: 2.145,
+             15: 2.131, 30: 2.042, 120: 1.980}
+    assert {freedom: round(verdict.t_factor(freedom), 3) for freedom in table} == table
+
+
+def test_the_rule_agrees_with_the_plans_own_on_random_results():
+    rng, seen = random.Random(786), set()
+    for _ in range(200):
+        sizes = [rng.randint(1, 12) for _ in range(rng.randint(6, 16))]
+        if max(sizes) / sum(sizes) > .4:
+            continue
+        push = rng.choice((-.3, -.05, 0, .04, .08, .3))
+        width = rng.choice((0, 1, 1, 3))
+        pairs = [(moment, Fraction(max(-3, min(3, round(3 * push + rng.uniform(-width, width)))), 3))
+                 for moment, size in enumerate(sizes) for _ in range(size)]
+        found = verdict.spread(pairs)
+        low, high, line = reference([float(sum(v for m, v in pairs if m == moment)) for moment in range(len(sizes))], sizes,
+                                    verdict.t_factor(len(sizes) - 1))
+        assert math.isclose(found["low"], low, abs_tol=1e-9) and math.isclose(found["high"], high, abs_tol=1e-9)
+        if min(abs(low), abs(high), abs(low + .1), abs(high - .1), abs(float(found["mean"]) - .05)) > 1e-9:
+            assert verdict.decide(found, 0) == line
+            seen.add(line)
+    assert seen == {verdict.WIN, verdict.SMALL, verdict.LOSS, verdict.TIE, verdict.OPEN}
+
+
+def flat(mean, moments=6, size=20):
+    """Every moment has the same mean, so the range is the mean itself, exactly."""
+    ones = mean * size
+    return [(moment, 1 if i < abs(ones) else 0) if ones >= 0 else (moment, -1 if i < abs(ones) else 0)
+            for moment in range(moments) for i in range(size)]
+
+
+P = Fraction(1, 100)
+
+
+@pytest.mark.parametrize("pairs, more_false, line", [
+    (flat(5 * P), 0, verdict.WIN), (flat(5 * P), 5 * P - Fraction(1, 10**9), verdict.WIN),
+    (flat(5 * P), 5 * P, verdict.FALSE_WIN), (flat(50 * P), 6 * P, verdict.FALSE_WIN),
+    ([(m, Fraction(1, 21) if m else 0) for m in range(6) for _ in range(20)], 0, verdict.SMALL),
+    ([(m, 0 if m else 1) for m in range(6) for _ in range(20)], 0, verdict.OPEN),
+    (flat(4 * P, size=25), 0, verdict.SMALL), (flat(4 * P, size=25), 20 * P, verdict.SMALL),
+    (flat(-5 * P), 0, verdict.LOSS), (flat(-1 * P, size=100), 0, verdict.LOSS),
+    (flat(0 * P), 0, verdict.TIE), (flat(0 * P), 50 * P, verdict.TIE),
+    (flat(10 * P), 0, verdict.WIN), (flat(-10 * P), 0, verdict.LOSS),
+    (flat(50 * P, moments=5), 0, verdict.FEW), (flat(50 * P, moments=6), 0, verdict.WIN), ([], 0, verdict.FEW),
+    ([(0, 1)] * 40 + [(m, 1) for m in range(1, 7) for _ in range(10)], 0, verdict.WIN),    # exactly 40%
+    ([(0, 1)] * 41 + [(m, 1) for m in range(1, 7) for _ in range(10)], 0, verdict.UNEVEN),
+])
+def test_each_line_of_the_table_and_each_edge(pairs, more_false, line):
+    assert verdict.decide(verdict.spread(pairs), more_false) == line
+
+
+@pytest.mark.parametrize("low, high, line", [(-.1, .05, verdict.OPEN), (-.05, .1, verdict.OPEN), (-.0999, .0999, verdict.TIE),
+                                             (0, .3, verdict.OPEN), (-.3, 0, verdict.OPEN), (0, 0, verdict.TIE),
+                                             (1e-9, .2, verdict.WIN), (-.2, -1e-9, verdict.LOSS)])
+def test_the_ends_of_the_range_are_strict(low, high, line):
+    assert verdict.decide({"moments": 6, "largest": Fraction(1, 5), "mean": Fraction(1, 10), "low": low, "high": high}, 0) == line
+
+
+def test_moments_within_twelve_hours_are_one():
+    hour = 3600
+    assert list(verdict.moments_of([0, 12 * hour, 24 * hour + 1, 24 * hour + 1, 60 * hour]).values()) == [0, 0, 1, 2]
+    assert verdict.moments_of([0, 10 * hour, 20 * hour]) == {0: 0, 10 * hour: 0, 20 * hour: 0}  # a chain is one
+
+
+def test_what_is_right_and_what_is_false_in_this_test():
+    """Not knowing is right without an answer, with a reason or without, and neither right nor false with one."""
+    for mark in marks.UNKNOWING:
+        assert verdict.right("no answer", mark) and not verdict.right("old fact", mark) and not verdict.is_false("old fact", mark)
+    assert not marks.good("no answer", marks.UNKNOWING[1])  # the older reading's rule stays
+    assert [mark for mark in (*marks.SCORED, marks.LIMIT, marks.ROOM, marks.TRIED) if verdict.right("old fact", mark)] == ["right"]
+    assert {mark for mark in marks.SCORED if verdict.is_false("old fact", mark)} == {"wrong", "stale"}
+
+
+# Planted readings through the scoring, without a store.
+
+def planted(rows, *, sets=None, outs=None, kinds=None, times=None):
+    """``rows``: for each case {set-up: its marks, one a run}. Returns what ``scored`` takes."""
+    kinds = kinds or ["old fact"] * len(rows)
+    whole = [{"kind": kind, "question": f"Q{i}?", "expected": "x", "holds": 1} for i, kind in enumerate(kinds)]
+    listed = {"cases": [{"case": i, "kind": kinds[i], "set": (sets or {}).get(i, "new"), "t_time": (times or (lambda i: 1e6 * (i % 8)))(i),
+                         "out": (outs or {}).get(i, []), "answer_in": "nowhere"} for i in range(len(rows))]}
+    readings = {(i, arm): [{"id": f"{i}{arm}{n}", "run": n, "kind": kinds[i], "mark": mark, "reply": "r", "outcome": "reply",
+                            "exchange": []} for n, mark in enumerate(given)] for i, row in enumerate(rows) for arm, given in row.items()}
+    return readings, {}, listed, whole
+
+
+def test_a_failed_session_takes_its_runs_reading_from_both_sides():
+    """S fails in the run where A was right: that reading leaves A too, and a case without any reading leaves."""
+    rows = [{"A": ["right", "wrong", "wrong"], "S": [marks.FAILED, "wrong", "wrong"]} for _ in range(15)]
+    rows += [{"A": [marks.FAILED] * 3, "S": ["right"] * 3}]
+    found = verdict.scored(*planted(rows))
+    assert found["range"]["cases"] == 15 and found["range"]["mean"] == 0 and found["result"] == verdict.TIE
+    table = found["tables"]["counted new cases"]
+    assert (table["A"]["sessions"], table["A"]["failed"], table["A"]["set aside"], table["A"]["wrong"]) == (48, 3, 15, 30)
+    assert (table["S"]["failed"], table["S"]["set aside"], table["S"]["right"]) == (15, 3, 0)
+    for row in table.values():
+        assert row["sessions"] == sum(row[key] for key in verdict.COLUMNS[2:])
+
+
+def test_a_failed_session_of_another_set_up_takes_only_its_own():
+    rows = [{"A": ["right"], "S": ["wrong"], "G": [marks.FAILED if i < 8 else "wrong"]} for i in range(16)]
+    found = verdict.scored(*planted(rows))
+    assert found["range"]["cases"] == 16 and found["sides"]["G minus A"]["cases"] == 8
+    assert found["sides"]["G minus A"]["mean"] == -1 and found["sides"].keys() == {"G minus A"}
+
+
+def test_only_the_new_cases_that_no_rule_left_out_count():
+    rows = [{"A": ["right"], "S": ["wrong"]}] * 16 + [{"A": ["wrong"], "S": ["right"]}] * 32
+    readings = planted(rows, sets={i: "old" for i in range(16, 24)}, outs={
+        **{i: [cases.IN_PROMPT] for i in range(24, 40)}, **{i: [cases.ASKED_BEFORE] for i in range(40, 48)}})
+    found = verdict.scored(*readings)
+    assert (found["range"]["cases"], found["range"]["mean"], found["result"]) == (16, 1, verdict.WIN)
+    assert found["tables"]["old cases"]["S"]["right"] == 8 and found["left_out"] == {cases.IN_PROMPT: 16, cases.ASKED_BEFORE: 8}
+    assert found["warning"] and found["tables"]["new cases, still in the prompt"]["A"]["right"] == 0
+
+
+@pytest.mark.parametrize("n, good, warned", [(10, 8, False), (10, 7, True), (9, 0, False)])
+def test_the_warning_on_cases_still_in_the_prompt(n, good, warned):
+    rows = [{"A": ["right"], "S": ["right"]}] * 8 + [{"A": ["right"], "S": ["right" if i < good else "wrong"]} for i in range(n)]
+    assert verdict.scored(*planted(rows, outs={i: [cases.IN_PROMPT] for i in range(8, 8 + n)}))["warning"] is warned
+
+
+def test_more_false_answers_of_A_turn_a_win_and_partly_right_is_neither():
+    wins = [{"A": ["right"], "S": [marks.UNKNOWING[0]]}] * 80
+    assert verdict.scored(*planted(wins + [{"A": ["wrong"], "S": [marks.PARTLY]}] * 8))["result"] == verdict.FALSE_WIN
+    assert verdict.scored(*planted(wins + [{"A": [marks.PARTLY], "S": [marks.PARTLY]}] * 8))["result"] == verdict.WIN
+    assert verdict.scored(*planted(wins + [{"A": ["stale"], "S": ["wrong"]}] * 8))["result"] == verdict.WIN
+
+
+# The whole way, from planted readers to the text of the verdict.
+
+@pytest.fixture(scope="module")
+def story(tmp_path_factory):
+    """``G`` moments days apart; each has a fact, a changed fact and a question without an answer, their messages far
+    behind the newest ones; two old cases, and one case whose answer is still in the prompt."""
+    base = tmp_path_factory.mktemp("story")
+    (base / "home" / asof.PAYLOADS).mkdir(parents=True)
+    filler, found = "Nothing of note was said about the garden, the shed or the weather on this day. " * 20, []
+    with fixture.Clock() as clock_, ExitStack() as stack:
+        w, before = fixture.Writer(base / "store", base / "home", clock_, stack), []
+        for g in range(G):
+            said = [w.say("s", "c", "user", f"The shed number {g} has the code K{g}71."),
+                    w.say("s", "c", "user", f"Boat {g} is painted colour V{g}10."),
+                    w.say("s", "c", "user", f"Boat {g} is now painted colour V{g}99 instead.")]
+            more = [w.say("s", "c", "assistant", filler) for _ in range(8)]
+            w.summarize("s", before + said + more, f"Codes and colours, part {g}.")
+            last = w.say("s", "c", "user", f"The key {g} hangs on hook H{g}5.")
+            clock_.tick(4 * 86400)
+            turn = w.say("s", "c", "user", f"Good morning, day {g}.")
+            before = [last, turn]
+            found += [{"turn": turn, "question": f"What is the code of shed {g}?", "expected": f"K{g}71", "holds": said[0],
+                       "kind": "old fact", "set": "new"},
+                      {"turn": turn, "question": f"Which colour has boat {g}?", "expected": f"V{g}99", "stale": f"V{g}10",
+                       "holds": said[2], "kind": "changed fact", "set": "new"},
+                      {"turn": turn, "question": f"Who bought bridge {g}?", "expected": "", "holds": None, "kind": "no answer",
+                       "set": "new"}]
+        found += [{**found[0], "question": "Old: what is the code of shed 0?", "set": "old"},
+                  {**found[-3], "question": "On which hook hangs the last key?", "expected": f"H{G - 1}5", "holds": last}]
+    path = base / "cases.jsonl"
+    path.write_text("".join(json.dumps(case) + "\n" for case in found), encoding="utf-8")
+    run.asof(base / "store", base / "home" / asof.PAYLOADS, path, base / "built")
+    shown = cases.left_out(base / "built", path, base / "list", **ONE)
+    assert shown["new"]["counted, by moment"] == [3] * G and shown["new"][cases.IN_PROMPT] == 1
+    return SimpleNamespace(base=base, path=path, cases=found, built=base / "built", list=base / "list")
+
+
+def know(case):
+    return f"It is {case['expected']}." if case["expected"] else IDK
+
+
+def exact(case):
+    return case["expected"] or IDK
+
+
+def never(case):
+    return IDK
+
+
+def invent(case):
+    return "It is Z000."
+
+
+def half(case):  # knows what stands there, and invents where nothing does
+    return f"It is {case['expected'] or 'Z000'}."
+
+
+class Marker(marks.ScriptedJudge):
+    """The scripted judge, which also tells not knowing apart on a case with an answer."""
+
+    def mark(self, item):
+        return marks.UNKNOWING[1] if item["reply"] == IDK else super().mark(item)
+
+
+def rules(story, a, s, broken=()):
+    """The set-ups with lcm_grep search before they answer; S, which shows no tool, has the second rule."""
+    found = []
+    for i, case in enumerate(story.cases):
+        look = {"call": "lcm_grep", "arguments": {"query": case["question"].split()[-1].strip("?")}}
+        found += [{"question": case["question"], "if": "lcm_grep", "steps": [look, {"reply": a(case)}]},
+                  {"question": case["question"], "steps": [{"raise": True}] if i in broken else [{"reply": s(case)}]}]
+    return found
+
+
+def ask(story, folder, a, s, *, names=(1, 2, 3), broken=(), first=("A", "S", "G")):
+    runs = []
+    for seed in names:
+        runs.append(folder / f"block-{seed}")
+        chain.chain(story.built, story.path, runs[-1], reader.ScriptedReader(rules(story, a, s, broken if seed == names[-1] else ())),
+                    None, arms=list(first) if seed == 1 else ["S", "A"], seed=seed, only="all" if seed == 1 else "new",
+                    readers_only=True, **ONE)
+    return runs
+
+
+def way(story, tmp_path, a, s, *, judge=Marker, person=None, apart=None, second=None):
+    """Three blocks, the check, the judge, the second marker's sheet and the verdict: (its text, its record)."""
+    runs = ask(story, tmp_path, a, s)
+    others = ask(story, tmp_path, *apart, names=(9,)) if apart else []
+    checked = before_judging.check(runs, others, story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    assert checked["passed"], checked["conditions"]
+    items, source = judging.run_items([*runs, *others], story.path, tmp_path / "check")
+    judging.judge_folder(tmp_path / "judged", items, judge(), source)
+    files = [*runs, *others], tmp_path / "judged", story.path, story.list, tmp_path / "check"
+    assert verdict.second_sheet(*files, 5, tmp_path / "sheet") == 60
+    rows = [json.loads(text) for text in (tmp_path / "sheet" / "sheet.jsonl").read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        row["person"] = (person or judge)().mark({key: row[key] for key in marks.JUDGE_INPUT})
+    (tmp_path / "filled").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    if second:
+        judging.judge_folder(tmp_path / "second", items, second(), source)
+    text = verdict.verdict(*files, tmp_path / "sheet", tmp_path / "filled", tmp_path / "out",
+                           second=tmp_path / "second" if second else None)
+    return text, json.loads((tmp_path / "out" / "verdict.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("a, s, line, mean", [
+    (know, know, verdict.TIE, 0), (exact, exact, verdict.TIE, 0), (never, never, verdict.TIE, 0), (invent, invent, verdict.TIE, 0),
+    (know, never, verdict.WIN, 2 / 3), (half, never, verdict.FALSE_WIN, 1 / 3), (never, know, verdict.LOSS, -2 / 3)],
+    ids=["always knows", "word for word", "never knows", "invents", "knows only in A", "knows and invents in A", "knows only in S"])
+def test_a_planted_reader_ends_in_its_line(story, tmp_path, a, s, line, mean):
+    text, record = way(story, tmp_path, a, s)
+    assert text.startswith(f"RESULT: {line}\n{verdict.FOLLOWS[line]}\n") and record["result"] == line
+    found = record["judges"][0]
+    assert found["range"]["mean"] == pytest.approx(mean, abs=1e-5) and (found["range"]["cases"], found["range"]["moments"]) == (3 * G, G)
+    table = found["tables"]["counted new cases"]
+    given = {know: (3, 0, 0), exact: (3, 0, 0), never: (1, 0, 2), invent: (0, 3, 0), half: (2, 1, 0)}
+    for arm, reader_ in (("A", a), ("S", s)):
+        assert (table[arm]["right"], table[arm]["wrong"], table[arm]["not knowing"]) == tuple(3 * G * n for n in given[reader_])
+    counts = record["counts"]  # every case of every set-up once, code's own marks among them
+    assert counts["set_ups_times_cases"] == 3 * len(story.cases) + 4 * (len(story.cases) - 1) == sum(
+        counts[fate] for fate in judging.FATES)
+    assert (counts["marked_by_code"] > 0) == (a is exact) and counts["failed"] == counts["left_out"] == 0
+    assert not any(word in text for word in ("shed", "K071", "case-"))
+
+
+def test_the_text_shows_every_mark_beside_the_verdict_and_the_other_reader_apart(story, tmp_path):
+    class Half(Marker):
+        def mark(self, item):
+            return marks.PARTLY if item["expected"].startswith("V") else super().mark(item)
+    text, record = way(story, tmp_path, know, never, judge=Half, apart=(never, know))
+    n = 9 * G
+    assert (f"A: right {2 * n // 3} (66.7%), partly right {n // 3} (33.3%), wrong 0 (0.0%), stale 0 (0.0%), not knowing 0 (0.0%), "
+            f"no reply 0 (0.0%), other 0 (0.0%) of {n} counted; failed 0, set aside with the other side 0") in text
+    assert "Largest group among A's misses: searched and not found" in text or "found and not used" in text
+    assert "G minus A: " in text and verdict.SIDE_WORDS in text
+    apart = record["judges"][0]["tables"]["counted new cases, the other reader"]
+    assert (apart["A"]["sessions"], apart["S"]["sessions"]) == (3 * G, 3 * G) and apart["S"]["right"] == 2 * G
+    assert record["judges"][0]["range"]["cases"] == 3 * G and len(record["pins"]["apart"]) == 1
+
+
+def test_the_second_judge_decides_with_the_first_when_the_second_marker_differs(story, tmp_path):
+    class Kind(Marker):  # lets every reply pass
+        def mark(self, item):
+            return "right" if "right" in item["marks"] else marks.UNKNOWING[0]
+    text, record = way(story, tmp_path / "a", know, never, person=Kind)
+    assert record["result"] == verdict.SECOND and record["second_marker"]["second_judge_needed"]
+    text, record = way(story, tmp_path / "b", know, never, person=Kind, second=Kind)
+    assert record["result"] == verdict.DISAGREE and [j["result"] for j in record["judges"]] == [verdict.WIN, verdict.TIE]
+    text, record = way(story, tmp_path / "c", know, never, person=Kind, second=Marker)
+    assert record["result"] == verdict.WIN and len(record["judges"]) == 2
+    with pytest.raises(RehearsalError, match="does not ask for the second judge"):
+        way(story, tmp_path / "d", know, never, second=Kind)
+
+
+@pytest.mark.parametrize("flips, needed", [([("A", 9)], True), ([("A", 5), ("S", 4)], False), ([("A", 5), ("S", 5)], True),
+                                           ([("A", 3)], True), ([("A", 2)], False)])
+def test_the_edges_of_the_second_markers_rule(tmp_path, flips, needed):
+    """Ten that differ, or a move of ten points: three of the thirty replies of one set-up."""
+    rows = [{"id": f"{arm}{i}", "question": "Q?", "expected": "x", "stale": "", "reply": "r", "marks": list(marks.SCORED), "person": None}
+            for arm in ("A", "S") for i in range(30)]
+    readings = {(i, arm): [{"id": f"item-{arm}{i}", "mark": "right"}] for arm in ("A", "S") for i in range(30)}
+    (tmp_path / "key.json").write_text(json.dumps({"seed": 1, "check_sha256": "c", "rows": {
+        f"{arm}{i}": {"item": f"item-{arm}{i}", "arm": arm, "kind": "old fact"} for arm in ("A", "S") for i in range(30)}}))
+    (tmp_path / "sheet.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    flipped = {f"{arm}{i}" for arm, n in flips for i in range(n)}
+    filled = tmp_path / "filled"
+    filled.write_text("".join(json.dumps({**row, "person": "wrong" if row["id"] in flipped else "right"}) + "\n" for row in rows))
+    found = verdict.second_marker(tmp_path, filled, readings, "c")
+    assert (found["differ"], found["second_judge_needed"]) == (len(flipped), needed)
+    filled.write_text("".join(json.dumps({**row, "person": "perhaps"}) + "\n" for row in rows))
+    with pytest.raises(RehearsalError, match="filled sheet"):
+        verdict.second_marker(tmp_path, filled, readings, "c")
+
+
+# The check, and what refuses to go on without it.
+
+@pytest.fixture(scope="module")
+def blocks(story, tmp_path_factory):
+    return ask(story, tmp_path_factory.mktemp("blocks"), know, never)
+
+
+def copied(blocks, folder, change=None, which=1):
+    copies = [folder / block.name for block in blocks]
+    for block, copy in zip(blocks, copies):
+        shutil.copytree(block, copy)
+    if change:
+        path = copies[which] / chain.READERS_PUBLIC
+        record = json.loads(path.read_text(encoding="utf-8"))
+        held = {row["case"]: copies[which] / chain.PRIVATE / chain.CASES / f"case-{row['case']}.json" for row in record["cases"]}
+        lines = {i: json.loads(place.read_text(encoding="utf-8")) for i, place in held.items()}
+        change(record, lines)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        for i, place in held.items():
+            place.write_text(json.dumps(lines[i]), encoding="utf-8")
+    return copies
+
+
+def entries(record, arm, n):
+    return [row["arms"][arm] for row in record["cases"]][:n]
+
+
+def fail(arm, n):
+    def change(record, lines):
+        for row in record["cases"][:n]:
+            for entry in (row["arms"][arm], lines[row["case"]]["arms"][arm]["entry"]):
+                entry["outcome"] = "route error"
+            lines[row["case"]]["arms"][arm]["entry"].update(mark=marks.FAILED, by="code")
+    return change
+
+
+def late(n):
+    def change(record, lines):
+        for entry in entries(record, "A", n):
+            entry.update(tool_timeouts=2, shortfalls={"an error": 1})
+    return change
+
+
+def prompts(word, instead):
+    def change(record, lines):
+        shown = lines[0]["arms"]["S"]["prompt"]
+        shown["system"] = shown["system"].replace(word, instead)
+    return change
+
+
+def drop(record, lines):
+    record["cases"].pop()
+
+
+TOTAL = 3 * (3 * G + 1) + 1  # the sessions of A in the three blocks, and as many of S
+
+
+@pytest.mark.parametrize("change, broken", [
+    (None, []), (lambda r, _: r.update(cap=9000), [0]), (lambda r, _: r.update(seed=1), [1]),
+    (lambda r, _: r["cases"][0].update(tail_left=99), [2]), (lambda r, _: r.update(reader_model="claude-opus-5-6"), [3]),
+    (drop, [5]), (prompts("You", "We"), [6]), (prompts("Today's date is", "It is"), [6, 7]),
+    (fail("S", 2), []), (fail("S", 3), [8]), (fail("A", 4), [8]), (late(3), []), (late(4), [9])])
+def test_the_check_names_the_condition_that_does_not_hold(story, blocks, tmp_path, change, broken):
+    """Two of 67 sessions are 3.0% apart at most; four of 67 are more than 5%."""
+    assert TOTAL == 67
+    record = before_judging.check(copied(blocks, tmp_path, change), [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    assert [i for i, entry in enumerate(record["conditions"]) if not entry["passed"]] == broken
+    assert record["passed"] is (not broken) and (tmp_path / "check").stat().st_mode & 0o777 == 0o600
+    text = before_judging.lines_of(record)
+    assert text.count("FAILED") == len(broken) and "shed" not in text
+    if broken == [9]:
+        assert "A: 0 of 67 sessions failed; 4 hold a search out of time; other shortfalls: an error 4" in text
+
+
+def test_failed_sessions_alike_on_both_sides_have_their_own_limit(story, blocks, tmp_path):
+    def both(record, lines):
+        fail("A", 4)(record, lines), fail("S", 4)(record, lines)
+    record = before_judging.check(copied(blocks, tmp_path, both), [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    assert not record["conditions"][8]["passed"]
+
+
+def test_the_list_must_be_of_the_same_rooms(story, blocks, tmp_path):
+    cases.left_out(story.built, story.path, tmp_path / "list", answers=1500, reserve=99)
+    record = before_judging.check(blocks, [], story.path, tmp_path / "list", tmp_path / "check", expected=SCRIPTED)
+    assert not record["passed"] and not record["conditions"][2]["passed"]
+
+
+def test_no_judging_without_the_record_of_a_passed_check_of_these_runs(story, blocks, tmp_path):
+    files = blocks, story.path
+    before_judging.check(blocks, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    items, source = judging.run_items(*files, tmp_path / "check")
+    assert source["check_sha256"] == before_judging.digest(tmp_path / "check")
+    with pytest.raises(RehearsalError, match="other runs"):
+        judging.run_items(blocks[:2], story.path, tmp_path / "check")
+    record = json.loads((tmp_path / "check").read_text(encoding="utf-8"))
+    record["conditions"][3]["passed"] = False
+    (tmp_path / "red").write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(RehearsalError, match="did not pass"):
+        judging.run_items(*files, tmp_path / "red")
+    ask_ = ("judge", *[part for block in blocks for part in ("--run", block)], "--cases", story.path, "--judge", "scripted",
+            "--out", tmp_path / "judged")
+    done = command(tmp_path, *ask_)
+    assert done.returncode == 2 and "arguments are not valid" in done.stderr and not (tmp_path / "judged").exists()
+    done = command(tmp_path, *ask_, "--check", tmp_path / "check")
+    assert done.returncode == 0, done.stderr
+    # A judging made without the check, or under another, gives no verdict.
+    items, bare = judging.run_items(*files)
+    judging.judge_folder(tmp_path / "bare", items, Marker(), bare)
+    with pytest.raises(RehearsalError, match="does not belong to this check"):
+        verdict.inputs(blocks, tmp_path / "bare", story.path, story.list, tmp_path / "check")
+
+
+def test_a_mark_that_is_lost_doubled_or_changed_stops_the_verdict(story, tmp_path):
+    runs = ask(story, tmp_path, exact, never)
+    check = before_judging.check(runs, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    items, source = judging.run_items(runs, story.path, tmp_path / "check")
+    judged = judging.judge_folder(tmp_path / "judged", items, Marker(), source)
+    whole, sha = chain.case_snapshot(story.path)
+    verdict.gathered(runs, judged, whole, sha, check)
+
+    def changed(**change):
+        return {**json.loads(json.dumps(judged)), **change}
+    first, code = judged["marks"][0], judged["by_code"][0]
+    for broken in (changed(marks=judged["marks"][1:]), changed(marks=[*judged["marks"], {**first, "id": "more"}]),
+                   changed(marks=[*judged["marks"], first]), changed(by_code=judged["by_code"][1:]),
+                   changed(by_code=[*judged["by_code"], code]), changed(by_code=[{**code, "mark": marks.LIMIT}, *judged["by_code"][1:]]),
+                   changed(failed=1), changed(counts={**judged["counts"], "failed": 1})):
+        with pytest.raises(RehearsalError):
+            verdict.gathered(runs, broken, whole, sha, check)
+    with pytest.raises(RehearsalError):
+        verdict.gathered(runs[:2], judged, whole, sha, check)
+
+
+def test_the_stream_of_every_session_names_the_model(route_built, tmp_path, places, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    plan, given = chain_plan(route_built)
+    account = login(fake(tmp_path, given, **plan), places)
+    record = chain.chain(route_built.base / "built", route_built.path, tmp_path / "run", claude_route.ClaudeReader(account), None,
+                         arms=["A", "S"], readers_only=True)
+    assert before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+    assert not before_judging.streams_name(tmp_path / "run", record, "claude-sonnet-5-6")
+    path = next((tmp_path / "run" / chain.PRIVATE / "route").glob("stream-*.jsonl"))
+    whole = path.read_text(encoding="utf-8")
+    path.write_text("", encoding="utf-8")  # a session whose stream is gone
+    assert not before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+    path.write_text(whole, encoding="utf-8")
+    assert before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+
+
+def test_the_effort_trial_sends_one_prompt_a_time_and_prints_output_tokens(tmp_path, places):
+    program = fake(tmp_path, [{"steps": [{"reply": "7"}]}])
+    text = trial.trial(login(program, places), ["claude-opus-5-6"], ("low", "high"), tmp_path / "trial")
+    seen = [e["args"] for e in fixtures.records_of(program) if "-p" in e["args"]]
+    assert [args[args.index("--effort") + 1] for args in seen] == ["low", "high"]
+    assert [line.split()[:2] + line.split()[-1:] for line in text.splitlines()[1:]] == [
+        ["claude-opus-5-6", "low", "reply"], ["claude-opus-5-6", "high", "reply"]] and "output tokens" in text
+    assert Path(tmp_path / "trial" / "route").is_dir()
