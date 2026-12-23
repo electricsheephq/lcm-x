@@ -356,7 +356,7 @@ def test_a_product_module_first_loaded_at_T_stops_the_call(spread):
     import hermes_lcm
 
     unloaded = [f"hermes_lcm.{m.name}" for m in pkgutil.iter_modules(hermes_lcm.__path__)
-                if m.name in ("presets", "sanitize", "bypass", "guidance") and f"hermes_lcm.{m.name}" not in sys.modules]
+                if m.name in ("presets", "sanitize", "bypass", "cloud_s3") and f"hermes_lcm.{m.name}" not in sys.modules]
     if not unloaded:
         pytest.skip("every candidate module is loaded already")
     with pytest.raises(RuntimeError, match="first loaded while the clocks read T"), clock.at(spread.t_time):

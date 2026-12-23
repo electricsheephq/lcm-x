@@ -1534,8 +1534,13 @@ class ClaudeJudge(_Claude, Judge):
     session_judge = True
     private = None
 
+    def __init__(self, account, *, text=JUDGE_SYSTEM, **options):
+        """``text``: the judge's whole instruction (its system text)."""
+        super().__init__(account, **options)
+        self.text = text
+
     def flags(self, schema):
-        return [*self.base_flags(), "--max-turns", "3", "--system-prompt", JUDGE_SYSTEM, "--json-schema", schema]
+        return [*self.base_flags(), "--max-turns", "3", "--system-prompt", self.text, "--json-schema", schema]
 
     def fingerprint(self):
         shape = {"model": MODEL, "version": self.account.version, "flags": self.flags("<schema>"),

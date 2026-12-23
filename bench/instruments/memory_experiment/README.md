@@ -128,7 +128,8 @@ and `datetime('now')`; `time_ns` used only to name new files is left out:
 A closed, standalone SQLite snapshot (no `-wal`, `-shm` or `-journal` beside it, no writer, not inside a live
 profile) and a copy of the profile's `lcm-large-outputs` folder. The source schema may not be newer than this
 checkout's. The cases file has one JSON object per line: `turn`, `expected`, `holds` (id or null), `kind` (`old
-fact`, `changed fact`, `rule`, `action`, `no answer`), optionally `question` and `stale`, and for arm X
+fact`, `changed fact`, `rule`, `action`, `no answer`), optionally `question`, `stale` and `set` ("old" or "new",
+which `chain --only new` reads), and for arm X
 `extra`: `{"text": ..., "written_at": seconds}`. Stage 2 leaves out a case without `question`.
 
 ## Commands
@@ -500,6 +501,27 @@ code and from the judge; requests, tokens, tool calls and time per arm. It refus
 key in the run folder, reports clearly when it is missing, and refuses a key that disagrees with the public
 record about a mark or who gave it. It prints no verdict on an arm and no size for a full run (`reading.WORDS`, tested).
 
+**The steps of a run.** `chain --arms S,A` asks only the named set-ups (default: `0,A,N,G,X,A2`), `--seed N` sets the
+order of the set-ups within a case (default 20261218), `--only new` asks only the cases whose `set` is "new" in
+the case file; there every case must then say "old" or "new", and the cases keep their numbers. All three are bound in
+the run's state and stand in the record (`arms`, `seed`, `cases_run`); a continued run must name the same. The control
+case runs for the named set-ups, on the first moment of the asked cases. No choice changes a prompt: the room is always
+that of the default set-ups. `--readers-only` (then without `--judge`) stops when the readers and controls are done.
+Its public record is `readers.json`, whose allowlist has no field for a mark or who gave it, code's own marks included
+(those stay in the private case files); there is no `run.json`, no reading, no judge's input and no person's sheet.
+Such a run cannot go on into judging in its own folder.
+
+`judge` is the judging as a step of its own (`judging.py`), into a new folder: of the replies of one or more
+`--readers-only` runs (`--run`, given once for each, with their `--cases`; whole runs of that case file only; replies
+that code marked are left out), or of a file of items (`--items`, one JSON object a line: `id`, `question`,
+`expected`, `reply`, and optionally `stale` and `marks` ("marks" or "action marks"); any other key is refused, so a
+list of the right marks has to stay apart). `--judge-text FILE` gives the judge's whole instruction in place of the
+built-in one. All items go in one random order, whatever their run. The public record `judge.json` names a reply by its
+random id and holds the hash of the items, of the text and of each run's `readers.json`; which case and set-up an id
+belongs to stands only in the runs' private files. The same command goes on after a stop and tries a failed judging
+once more; other items, another judge, text or checkout are refused. For a second judge run it again into another
+folder. The runs' folders are only read.
+
 **The clocks of the list.** During every tool call, and while a prompt is built, `clock.at(T)` sets the process's
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
 `strftime`, `datetime`, `date`, `time`, `julianday` and `unixepoch` with "now" on every connection opened meanwhile
@@ -724,6 +746,15 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --out "$RUN"
 ```
 
+In steps, the readers first and the judging later:
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run chain \
+  --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --arms S,A --seed 1 --only new --readers-only
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run judge \
+  --run "$RUN" --cases "$CASES" --out "$JUDGED" --judge claude-p --judge-text "$TEXT"
+```
+
 Optional chain settings are `--window TOKENS`, `--answers TOKENS`, `--reserve TOKENS`, `--cap TOKENS` and
 `--step-seconds SECONDS`; read accepts `--person FILLED_SHEET` for a completed private sheet. Before any
 login check starts, the command refuses a non-finite or negative spacing, a step time that is not finite,
@@ -778,6 +809,9 @@ the route's home and temp folders are injected, so no test but the live one reac
 
 `tests/test_no_tools.py` proves set-up S: its prompt, built from a conversation that holds every hint, against the
 product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
+
+`tests/test_run_steps.py` proves the steps: a run that names nothing asks what it asked before, each choice is bound
+and recorded, a run stopped after its readers holds no mark, and the judging of runs and of items.
 
 `tests/test_stage2.py` proves it on the generated conversations: every arm's prompt is the same for the
 conversation stopped at T and for the one rebuilt as of T (a summary repaired after T differs in its wording
@@ -854,7 +888,7 @@ folders, verify that its process groups have stopped (see the section above).
    when in doubt, leave it and say so in the reading's notes. Each entry is written before its session starts, so a
    kill, a stuck end or a cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut
    short) tells you to look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
-2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
+2. **The run folder of stage 2,** `$RUN`, and each folder of a judging, `$JUDGED` (it holds the replies too), whole, after copying out what may stay (below): `private/` holds the
    prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
    store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the
    run's private key, the counts of sessions and stops, the raw streams and error output of every session
@@ -871,7 +905,7 @@ folders, verify that its process groups have stopped (see the section above).
 6. **The query cache** of `stage0-embed`, the whole folder (vectors made from the written questions, and any
    `-journal` beside them), once no replay or retry needs it.
 
-What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
+What may stay is public: `$RUN/run.json`, `$RUN/readers.json`, `$JUDGED/judge.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
 `record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
 
 ## Stage 0 query vectors

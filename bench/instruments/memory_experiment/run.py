@@ -8,6 +8,9 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
+                 [--arms ARM,ARM,...] [--seed N] [--only new] [--readers-only (then no --judge)]
+    run.py judge --out FOLDER (--items FILE | --run RUN [--run RUN ...] --cases CASES) --judge ROUTE [--judge-text FILE]
+                 [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 import os
@@ -40,7 +43,7 @@ from .asof import LEFT, REASONS, VECTOR_PARENTS, in_memory, sqlite_int, temp_in_
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
-        "stale?": str, "kind": KINDS, "extra?": {"text": str, "written_at": read.number}}  # extra: arm X's text
+        "stale?": str, "kind": KINDS, "set?": ("old", "new"), "extra?": {"text": str, "written_at": read.number}}  # extra: arm X's text
 COUNTS = ("messages", "summaries", "summaries_moved", "links", "relations", "payloads", "absent_references", "bytes")
 LEFT_OUT = {kind: dict.fromkeys(reasons, int) for kind, reasons in LEFT.items()}  # every row left out, by reason
 SHA256 = {"store": str, "moment": str, "saved_results": str, "record": str}  # "record": the entry's own counts
@@ -76,6 +79,8 @@ def _scripted_reader(path, args=None):
 def _scripted_judge(args=None):
     from .marks import ScriptedJudge
 
+    if getattr(args, "judge_text", None) is not None:
+        raise RehearsalError("the scripted judge takes no text")
     return ScriptedJudge()
 
 
@@ -110,7 +115,12 @@ def _claude_reader(path, args):
 def _claude_judge(args):
     from .claude_route import ClaudeJudge
 
-    return ClaudeJudge(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
+    text = {}
+    if getattr(args, "judge_text", None) is not None:
+        text["text"] = args.judge_text.read_text(encoding="utf-8").strip()
+        if not text["text"]:
+            raise RehearsalError("the judge's text is empty")
+    return ClaudeJudge(**text, pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
 
 
 # The routes a run may name (reader.NAMES, marks.NAMES); a run names both, and there is no default.
@@ -414,21 +424,33 @@ def _main(argv, command):
         ask.add_argument(f"--{name}", required=True, type=Path)
     ask.add_argument("--reader", required=True, choices=sorted(READERS), help="the reader route; no default")
     ask.add_argument("--reader-script", type=Path, help="private file of the scripted reader's rules")
-    ask.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
+    ask.add_argument("--judge", choices=sorted(JUDGES), help="the judge route; no default; none with --readers-only")
+    ask.add_argument("--arms", help="the set-ups to ask, with commas between (default: 0,A,N,G,X,A2; S only when named)")
+    ask.add_argument("--seed", type=int, help="the seed of the order of the set-ups within a case")
+    ask.add_argument("--only", choices=("all", "new"), default="all", help="which cases to ask")
+    ask.add_argument("--readers-only", action="store_true", help="stop when the readers are done; `judge` marks later")
     ask.add_argument("--window", type=int, default=200_000)
     ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
     ask.add_argument("--reserve", type=int, default=20_000, help="tokens every arm sets aside for an arm's own text")
     ask.add_argument("--cap", type=int, default=8_000, help="tokens of one tool answer")
     ask.add_argument("--step-seconds", type=float, default=None,
                      help="the time a route may take for one step (600), or for one session of claude-p (1200)")
-    ask.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
-    ask.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
-    ask.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the account's "
-                                           "home from the password database; never a surrounding HOME)")
-    ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own temp folder on "
-                                           "macOS; required elsewhere)")
-    ask.add_argument("--memory-pressure-gate", action="store_true",
-                     help="before each session, wait while the system's memory pressure is not normal (macOS)")
+    judging = commands.add_parser("judge")
+    judging.add_argument("--out", required=True, type=Path, help="a folder of this judging alone")
+    judging.add_argument("--items", type=Path, help="private file of items, one JSON object a line")
+    judging.add_argument("--run", action="append", type=Path, help="a run made with --readers-only; may be given again")
+    judging.add_argument("--cases", type=Path, help="the runs' case file")
+    judging.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
+    judging.add_argument("--judge-text", type=Path, help="file with the judge's whole instruction (claude-p)")
+    for command_ in (ask, judging):
+        command_.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
+        command_.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
+        command_.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the "
+                              "account's home from the password database; never a surrounding HOME)")
+        command_.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own "
+                              "temp folder on macOS; required elsewhere)")
+        command_.add_argument("--memory-pressure-gate", action="store_true",
+                              help="before each session, wait while the system's memory pressure is not normal (macOS)")
     ask.add_argument("--max-export-bytes", type=int, help="stop before any session when a moment's export is larger")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
@@ -442,8 +464,11 @@ def _main(argv, command):
         except (RehearsalError, OSError, ValueError):
             parser.exit(2, "memory experiment: stage0-read refused record or output\n")
         return 0
+    if args.command == "chain" and args.readers_only != (args.judge is None) or args.command == "judge" and (
+            (args.items is None) == (args.run is None) or (args.run is None) != (args.cases is None)):
+        parser.error("")
     args.sandbox = command  # a caller in the same process keeps its process
-    if args.command != "chain":
+    if args.command not in ("chain", "judge"):
         if args.command in ("stage0", "stage0-embed", "stage0-local"):
             # Both as KeyboardInterrupt: a finished record must be recognised, whichever signal comes.
             previous = {sig: signal.signal(sig, stage0.interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
@@ -503,11 +528,23 @@ def _run(args):
                 seconds = args.step_seconds if args.step_seconds is not None else \
                     SESSION_SECONDS if args.reader == "claude-p" else STEP_SECONDS
                 check_seconds(seconds), check_spacing(args.spacing), check_tokens(args.window, args.reserve)  # first
+                arms = args.arms.split(",") if args.arms is not None else None
+                chain.chosen(arms)  # refused before a login check
                 record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
-                                     JUDGES[args.judge](args), window=args.window, answers=args.answers,
-                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds,
-                                     max_export_bytes=args.max_export_bytes)
+                                     JUDGES[args.judge](args) if args.judge else None, window=args.window,
+                                     answers=args.answers, reserve=args.reserve, cap=args.cap, step_seconds=seconds,
+                                     max_export_bytes=args.max_export_bytes, arms=arms, only=args.only,
+                                     seed=chain.SEED if args.seed is None else args.seed, readers_only=args.readers_only)
                 report, failed = f"{len(record['cases'])} cases run\n", False
+            elif args.command == "judge":
+                from . import judging
+                from .reader import check_spacing
+
+                check_spacing(args.spacing)
+                items, runs = (judging.file_items(args.items), None) if args.run is None else \
+                    judging.run_items(args.run, args.cases)
+                record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), runs)
+                report, failed = f"{record['items']} replies judged\n", False
             elif args.command == "read":
                 from . import chain
 
