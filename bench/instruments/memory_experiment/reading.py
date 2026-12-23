@@ -6,9 +6,9 @@ import random
 from collections import Counter
 from statistics import median
 
-from .marks import FAILED, LIMIT, ROOM, good
+from .marks import FAILED, LIMIT, ROOM, TRIED, good
 
-NO_REPLY = {FAILED, LIMIT, ROOM}  # marks of a run that gave no reply
+NO_REPLY = {FAILED, LIMIT, ROOM, TRIED}  # marks of a run that gave no reply
 
 
 def ran(entry):

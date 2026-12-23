@@ -24,7 +24,7 @@ atexit.register(REAL.close)
 
 
 READING_PATH = ("engine", "mcp_reader", "tools", "readonly_store", "summary_prefix", "summary_stamps",
-                "rollup_periods", "recent", "inspect_tools", "externalize")
+                "rollup_periods", "recent", "inspect_tools", "externalize", "guidance", "tool_registry")
 
 
 def _product_modules():

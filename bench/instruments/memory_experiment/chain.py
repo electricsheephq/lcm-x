@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-from . import clock, marks, prompt, reader
+from . import bare, clock, marks, prompt, reader
 from .check import MomentChanged
 from .claude_route import PROVIDER_ERRORS
 from .asof import REASONS, refuse_output
@@ -36,7 +36,8 @@ COUNT = ("requests", "request_bytes", *reader.USAGE, "tool_calls", "refused", "t
 TIMES = ("seconds", "tool_seconds")
 # A session route's counts beside them (R8, R10.2), a reply that names one of its arm's tools (R10.3), and the
 # judge's counts for the arm's reply (R7); public, optional.
-SESSION = (*reader.SESSION_COUNTS, "tool_named", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
+# ``tool_words``: set-up S, the tool names and expand hints left in its prompt, all in words of a person or the agent.
+SESSION = (*reader.SESSION_COUNTS, "tool_named", "tool_words", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
            "judge_usage_unknown", "judge_usage_malformed", "judge_retries")
 KINDS_OF_SESSION = ("reader", "control", "judge")
 JUDGE_TIMES = ("judge_seconds",)
@@ -59,14 +60,15 @@ RUN = {
     "route_stops?": {kind: int for kind in KINDS_OF_SESSION}, "last_route_stop?": {"check": reader.ROUTE_WORDS},
     "cases": [{"case": int, "kind": KINDS, "moment?": int, "reason?": REASONS + prompt.CASE_REASONS,
                "summaries_left?": int, "tail_left?": int,
-               "arms": {f"{arm}?": {"mark?": marks.MARKS + marks.ACTION_MARKS + (marks.FAILED, marks.LIMIT, marks.ROOM),
+               "arms": {f"{arm}?": {"mark?": marks.MARKS + marks.ACTION_MARKS + (marks.FAILED, marks.LIMIT, marks.ROOM,
+                                                                                         marks.TRIED),
                                     "by?": ("code", "judge"),
                                     "reason?": prompt.ARM_REASONS + (prompt.BROKEN, NO_MARK),
                                     "outcome?": reader.OUTCOMES + ("judge error",), **{f"{k}?": int for k in COUNT},
                                     **{f"{k}?": int for k in SESSION},
-                                    **{f"{k}?": read.number for k in TIMES + JUDGE_TIMES}} for arm in prompt.ARMS}}],
+                                    **{f"{k}?": read.number for k in TIMES + JUDGE_TIMES}} for arm in prompt.SETUPS}}],
     # R9.1: the control case, once for each arm that ran; R8: sessions started beside those counted; R5.
-    "control?": [{"arm": tuple(prompt.ARMS), "outcome": reader.OUTCOMES, "date?": CONTROL_DATES,
+    "control?": [{"arm": tuple(prompt.SETUPS), "outcome": reader.OUTCOMES, "date?": CONTROL_DATES,
                   **{f"{k}?": int for k in (*COUNT, *reader.SESSION_COUNTS)}, **{f"{k}?": read.number for k in TIMES}}],
     "sessions_started?": {kind: int for kind in KINDS_OF_SESSION},
     "sessions_counted?": {kind: int for kind in KINDS_OF_SESSION}, "subscription_login?": bool,
@@ -292,7 +294,7 @@ def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, s
     if isinstance(route, reader.SessionRoute):
         spec = {**session, "folder": str(moment.db.parent), "arm": arm, "cap": cap, "budget": answers,
                 "definitions": tools}
-        if not prompt.ARMS[arm].search:
+        if not prompt.SETUPS[arm].search:
             spec.update(export=None, export_sha256=None)
         count_session(private, kind)
         try:
@@ -356,6 +358,8 @@ def _arms(result, order, moment, found, case, tools, store, records, answers, ca
                 step_seconds=step_seconds, session=session, private=private)
             counts["prompt_tokens"] = shown.tokens()
             counts["tool_named"] = names_a_tool(reply, tools[arm])
+            if not prompt.SETUPS[arm].tools:
+                counts["tool_words"] = bare.left(shown.system + shown.user)
             line.update(reply=reply, prompt={"system": shown.system, "user": shown.user,
                                              "tools": [t["name"] for t in shown.tools]},
                         exchange=exchange, log=log, entry={"outcome": outcome, **counts})
@@ -813,7 +817,7 @@ def person(out, filled, record):
                 if entry is None:
                     raise RehearsalError("the person's sheet has a row absent from this run's key")
                 if row.get("person") not in row.get("marks", ()) or entry["mark"] is None \
-                        or entry["mark"] in (marks.FAILED, marks.LIMIT, marks.ROOM):
+                        or entry["mark"] in (marks.FAILED, marks.LIMIT, marks.ROOM, marks.TRIED):
                     continue
                 compared, differ = found.get(entry["by"], (0, 0))
                 found[entry["by"]] = (compared + 1, differ + (row["person"] != entry["mark"]))

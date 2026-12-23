@@ -429,6 +429,15 @@ out under stage 1's reason and is counted; the others run), and for each case th
    reader instead; what a person or the agent wrote is never changed;
    `X` A plus the case's `extra` text, which must carry `written_at` before T; `A2` A again. The note is the
    product's own; G's names its two tools instead of the LCM-X tools. Before an export the free disk is checked.
+   **Set-up `S`** (`prompt.SETUPS`; not in a run that does not name it) is A with no tool: an empty tool list, no
+   tool server, and no word of the product that speaks of a tool (`bare.py`). Cut are the two clauses of the system
+   text, the note's tool list and the call it names, the words "Expand for details" of a summary, the call in a
+   stub, in a summary cut by code, in the cover note and in the notes of a shortened message or of messages out of
+   view, and, where the newest messages hold earlier calls of the product's own tools, their names, hints and
+   notes. Nothing else changes: the summaries with their dates and the topics of their hints, the same newest
+   messages word for word, and what a person or the agent wrote, also when it names a tool (`tool_words` counts
+   what is left). The room of a case is always that of the set-ups a run asks when it names none, so naming S, or
+   leaving another out, changes no prompt.
 3. **The scripted reader (D6)** is a route with a stateless `step(prompt, tools, exchange)`, returning one tool
    call or the reply with the usage it reports, within a time limit per step (default 600 s); `cancel()`, which the
    harness calls on a step over its limit and then waits for the step to end (a route that does not end within
@@ -461,7 +470,8 @@ out under stage 1's reason and is counted; the others run), and for each case th
    and step limit; any difference stops the run and names it.
 4. **Marks (D7).** "The run failed" (no answer: out of the pair on both sides, counted by its outcome), "no
    reply within the limit" and "no reply within the room for tool answers" (answers of their arm: in the pair,
-   shown apart) are given by code. Code marks "right" only for a case other than an action, with a nonempty
+   shown apart) are given by code. So is, for set-up S, "no reply after a tried tool call" (outcome "tried call"): an
+   answer of S that is not right, no failed run. Code marks "right" only for a case other than an action, with a nonempty
    expected answer, when the reply matches it after Unicode normalization and removal of surrounding spaces:
    case, punctuation and identifiers count. For a case without an answer, "does not know, with a reason" counts
    as right. Every other reply goes to the judge as question, expected, stale, reply and the set of marks, under a
@@ -517,7 +527,7 @@ HERMES_HOME, the locale and the temp folder, keeps SQLite's temporary data in me
 itself, sets every clock to T for each call, declares
 the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
 text (of a name not in the list, only that it was refused). A call outside the arm's list (with the server's prefix
-or without, decided from the model's own call) is counted for each arm (`outside_list`, R11.1); when that check
+or without, decided from the model's own call; for set-up S see below) is counted for each arm (`outside_list`, R11.1); when that check
 decides the session's outcome, it fails with the cause "a call outside the list" and is out of the pair. The
 scripted loop keeps its counted refusal. The route checks each session: its first message is required, must be the
 first event of the stream, and may hold only the fields the route knows (an unknown field fails the proof): the
@@ -668,6 +678,13 @@ it used or how it searched.
    stop reason "refusal" on the result or on a message (the command line's own refusal message included), or a
    `model_refusal_no_fallback` event, counts once, also in a stream cut before its result (whose cause stays).
 
+Set-up S has no list, no gate and no log, so after steps 0 to 2 its own rules decide (`ClaudeReader.without_tools`): a
+call the model tries is answered by the command line with an error, is counted (`outside_list`, `tool_calls`,
+`refused`) and never ends the session; an answer in the stream that is no error fails it (a tool ran); a reply counts as
+any other, with or without a tried call before it; a session that tried a call and ended by itself without a reply
+(on a call at its turn limit, or with an empty text) is "tried call". A time limit, a refusal, an output limit or a stream
+without a result stays a failure, as in every arm.
+
 The judge gives a trustworthy provider stop the same precedence, then checks the time limit, the stream and first
 message, kept files, calls outside its list, and its ordinary end (the structured-output call) with a valid mark.
 The field accessor refuses any field and event-kind pair not declared in its table.
@@ -758,6 +775,9 @@ the server against the gate in this process for every tool and rule, clocks at T
 login check, the first message's proof for reader and judge, abnormal ends, calls refused by the command line
 against the scripted loop, stopping and the time limit, the control case and the whole chain through `run.py`;
 the route's home and temp folders are injected, so no test but the live one reaches the real ones. One live test, `LCMX_MEMORY_LIVE=1`, runs the fixture's one case through the model; CI never sets it.
+
+`tests/test_no_tools.py` proves set-up S: its prompt, built from a conversation that holds every hint, against the
+product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
 
 `tests/test_stage2.py` proves it on the generated conversations: every arm's prompt is the same for the
 conversation stopped at T and for the one rebuilt as of T (a summary repaired after T differs in its wording

@@ -21,7 +21,7 @@ from hashlib import sha256
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock
-from .prompt import ARMS
+from .prompt import SETUPS
 
 LIMIT = 20
 STEP_SECONDS, GRACE = 600.0, 10.0  # the time a route may take for one step; the time it gets to end after cancel()
@@ -59,7 +59,7 @@ USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 # a session failed for a call outside the arm's list (R11.1), and a session the model refused (its own failure).
 SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted",
                   "outside_list", "model_refusals")
-OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
+OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout", "tried call")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
 # What a cut answer names, in this order, when the tool takes it: only what that tool really takes.
@@ -293,7 +293,7 @@ class Gate:
     def __init__(self, arm_name, moment, reader=None, records=None, *, cap=CAP, budget=None):
         from .prompt import ANSWERS
 
-        self.arm, self.moment, self.reader = ARMS[arm_name], moment, reader
+        self.arm, self.moment, self.reader = SETUPS[arm_name], moment, reader
         self.records = records or []
         check_cap(cap)
         self.cap, self.budget = cap, ANSWERS if budget is None else budget
@@ -307,6 +307,8 @@ class Gate:
     def definitions(self):
         from hermes_lcm.mcp_reader import tool_definitions
 
+        if not self.arm.tools:
+            return []
         return [SEARCH, READ] if self.arm.search else tool_definitions(set(), self.moment.config())
 
     def names(self):
@@ -332,7 +334,8 @@ class Gate:
         self.used += frame
         if refused:
             self.refused += 1
-            text = json.dumps({"error": f"tool {name} is not available; the tools are: {', '.join(self.names())}"})
+            text = json.dumps({"error": f"tool {name} is not available; " + (
+                f"the tools are: {', '.join(self.names())}" if self.arm.tools else "there is none")})
         else:
             started = time.monotonic()
             with clock.at(self.moment.t_time):
@@ -375,8 +378,8 @@ class Gate:
         if self.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
             done.update(name=OMITTED, arguments={})
             self.elided = False
-        if self.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
-            done["notice"] = NO_CALL if self.calls >= LIMIT else LAST_CALL
+        if self.calls >= LIMIT - 1 or not self.arm.tools:  # the reader learns before its last call that it must answer
+            done["notice"] = NO_CALL if self.calls >= LIMIT or not self.arm.tools else LAST_CALL
         return done, None
 
     def counters(self):
@@ -646,7 +649,7 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
             break
         done, stop = gate.turn(step.name, step.arguments)
         if stop:
-            outcome = stop
+            outcome = stop if gate.arm.tools else "tried call"
             break
         exchange.append(done)
     counts.update(seconds=round(time.monotonic() - started, 3), **gate.counters())

@@ -56,6 +56,7 @@ REFUSED = "the model refused the request"  # a session's own cause: never a repl
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
              "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
 OUTSIDE = "a call outside the list"
+ANSWERED = "a tool answered in a set-up without tools"
 # Every field of a stream's events that the route reads to decide an outcome, a cause, a count or a stop's details,
 # by event type and key (a pair: a key inside an object), with its type; absent or null is allowed. ``field`` is the
 # only reader, and refuses a pair not declared here; ``stream_fault`` checks them all (a wrong type: unsound).
@@ -1233,8 +1234,9 @@ class ClaudeReader(_Claude, SessionRoute):
     name = "claude-p"
 
     def flags(self, config, system):
-        return [*self.base_flags(), "--mcp-config", config, "--allowedTools", f"{PREFIX}*",
-                "--max-turns", str(LIMIT + 2), "--system-prompt", system]
+        """``config`` None: a set-up without tools, no tool server and nothing allowed."""
+        served = [] if config is None else ["--mcp-config", config, "--allowedTools", f"{PREFIX}*"]
+        return [*self.base_flags(), *served, "--max-turns", str(LIMIT + 2), "--system-prompt", system]
 
     def fingerprint(self):
         """The model, the command line's version, the exact flags, the login's private identity, the spacing."""
@@ -1262,8 +1264,9 @@ class ClaudeReader(_Claude, SessionRoute):
         work = Path(spec["private"])
         tag = secrets.token_hex(6)
         log_path, spec_path = work / f"gate-{tag}.jsonl", work / f"gate-{tag}.json"
-        private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
-                                             "definitions": tools, "log": str(log_path)}))
+        if tools:
+            private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
+                                                 "definitions": tools, "log": str(log_path)}))
         state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
                  "requests": [], "histories": [], "first": None, "read": 0, "gate": [], "outside": False,
                  "twice": False, "bad_id": False,
@@ -1283,7 +1286,8 @@ class ClaudeReader(_Claude, SessionRoute):
             return state["gate"]
 
         def on_event(event, child):
-            if first_message(state, event, child, tools=names, servers=[(SERVER, "connected")]):
+            if first_message(state, event, child, tools=names,
+                             servers=[(SERVER, "connected")] if tools else []):
                 return
             kind = event.get("type")
             if kind == "assistant":
@@ -1297,6 +1301,11 @@ class ClaudeReader(_Claude, SessionRoute):
                     if not (isinstance(block, dict) and block.get("type") == "tool_use"):
                         continue
                     name, arguments, use_id = block.get("name"), block.get("input"), block.get("id")
+                    if not names:  # a set-up without tools: a tried call is counted and never ends the session
+                        state["outside"] = True
+                        fresh = isinstance(use_id, str) and use_id not in state["uses"]
+                        state["uses"][use_id if fresh else f"{len(state['uses'])}/{use_id}"] = (name, arguments)
+                        continue
                     if name not in names:  # R11.1: decided from the model's own block, not from what follows
                         state["outside"] = True
                         child.stop()
@@ -1318,7 +1327,7 @@ class ClaudeReader(_Claude, SessionRoute):
             if state["stop"]:
                 child.stop()
 
-        command = self.flags(self.server_config(str(spec_path), spec["home"]), prompt.system)
+        command = self.flags(self.server_config(str(spec_path), spec["home"]) if tools else None, prompt.system)
         try:
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
                                                         work / f"stream-{tag}.jsonl", deadline=started + seconds,
@@ -1373,6 +1382,8 @@ class ClaudeReader(_Claude, SessionRoute):
         usage["model_refusals"] = refused(child)  # the model's own refusal, on the pinned model, from its evidence
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
         gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
+        if not tools:  # no gate counted them: the calls the reader tried, each refused by the command line
+            gate.update(tool_calls=len(state["uses"]), refused=len(state["uses"]))
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
         sizes = [size + len(json.dumps([entry for use_id, entry in zip(exchange_ids, exchange)
                                       if use_id in history]).encode("utf-8")) for history in state["histories"]]
@@ -1433,6 +1444,24 @@ class ClaudeReader(_Claude, SessionRoute):
                 return "the answer the model saw for a call is not the one the gate gave it"
         return None
 
+    @staticmethod
+    def without_tools(state, child, result, ended):
+        """Set-up S after steps 0 to 2: no list, no gate and nothing to match. No tool may have answered. A reply
+        counts whether or not a call was tried before it; a session that tried one and then ended by itself with no
+        reply (on a call at its turn limit, or with an empty text) is the set-up's own answer: "tried call"."""
+        if any(not error for _, _, error in state["results"]):
+            return "route error", None, ANSWERED
+        if not ended:
+            return "route error", None, "the session was stopped"
+        cause, reply = end_fault(child), field(result, "result", "result")
+        if not cause and reply and reply.strip():
+            return "reply", reply, None
+        on_a_call = field(result, "subtype") == "error_max_turns" or (
+            field(result, "stop_reason", "result") == "tool_use" and classify(child)[0] is None)
+        if state["outside"] and (not cause or on_a_call) and not refused(child):
+            return "tried call", None, None
+        return "route error", None, cause or "the session gave an empty result"
+
     def outcome(self, state, child, result, ended, kept):
         """The one order of decisions; the first that applies decides (the README gives the same order):
         0. provider stop, after sound-stream and first-message proof, before timeout and end checks:
@@ -1450,6 +1479,7 @@ class ClaudeReader(_Claude, SessionRoute):
         5. every listed call matched with its own gate entry by id and tool name, and each answer by hash: a
            difference is a failure;
         6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
+        A set-up without tools leaves steps 3 to 6 for ``without_tools``.
         Returns (outcome, reply, private cause)."""
         stopped = provider_failure(child)
         gate_failed = any(entry.get("stop") == "gate error" for entry in state["gate"])
@@ -1463,6 +1493,8 @@ class ClaudeReader(_Claude, SessionRoute):
             ("the gate failed" if gate_failed else None)
         if cause:  # 2
             return "route error", None, cause
+        if not state["names"]:
+            return self.without_tools(state, child, result, ended)
         if state["outside"]:  # 3
             return "route error", None, OUTSIDE
         if state["bad_id"]:

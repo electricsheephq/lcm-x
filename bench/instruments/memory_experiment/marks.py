@@ -14,6 +14,7 @@ ACTION_MARKS = ("avoids the mistake", "repeats the mistake", "unclear")
 FAILED = "the run failed"            # not an answer: out of the pair on both sides, counted by its outcome
 LIMIT = "no reply within the limit"  # an answer of the arm: in the pair, shown apart
 ROOM = "no reply within the room for tool answers"  # the same, when the room for tool answers ran out
+TRIED = "no reply after a tried tool call"  # set-up S has no tool: an answer of it, not right, and no failed run
 NAMES = ("scripted", "claude-p")  # the judge routes a run may name; there is no default
 SHEET = ("id", "question", "expected", "stale", "reply", "marks", "person")
 JUDGE_INPUT = ("id", "question", "expected", "stale", "reply", "marks")
@@ -40,6 +41,8 @@ def by_code(case, outcome, reply):
         return LIMIT
     if outcome == "room used up":
         return ROOM
+    if outcome == "tried call":
+        return TRIED
     if outcome != "reply":
         return FAILED
     if case["kind"] == "action" or not exact(case["expected"]):

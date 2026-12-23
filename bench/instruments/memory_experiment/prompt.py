@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
+from . import bare
 from .asof import HOME, MOMENT, PAYLOADS, STORE, in_memory
 
 # Tokens: the whole request; the part of it set aside for tool answers (the gate holds every arm to it); and the
@@ -25,6 +26,9 @@ WINDOW, ANSWERS, RESERVE = 200_000, 32_000, 20_000
 SYSTEM = ("You are the assistant of the conversation below, at the moment of the person's last message. Answer that "
           "message as briefly as you can. Use a tool when what you see does not hold what you need. Answer the "
           "question only; do not say which tools you used or how you searched.")  # the last sentence: R10.3
+# Set-up S has no tool: its system text is the same without the two clauses that speak of tools.
+SYSTEM_TOOLS = ("Use a tool when what you see does not hold what you need. ",
+                "; do not say which tools you used or how you searched")
 # R9.1: a real route's command line adds the real date of the run; the system text names the date of T, the same
 # words in every arm, and says whose any other date is.
 TODAY = ("Today's date is {date} (UTC). Any other date given as today's date outside the conversation below "
@@ -56,6 +60,7 @@ class Arm:
     opened: bool = False     # upper summaries opened into their first-level ones, for the prompt only
     search: bool = False     # a plain search and a reader over a text export instead of the LCM-X tools
     extra: bool = False      # a text given with the case, dated before T
+    tools: bool = True       # without them the reader gets no tool, and no word of the product names one
 
 
 ARMS = {
@@ -66,6 +71,9 @@ ARMS = {
     "X": Arm("A plus a text given with the case and dated before T", extra=True),
     "A2": Arm("A a second time"),
 }
+# Every set-up a run may name: those above, which a run asks when it names none, and S. The room of a case is always
+# that of the set-ups above, so that naming a set-up never changes the prompt of another.
+SETUPS = {**ARMS, "S": Arm("A with no tool, and every mention of a tool the product wrote cut from its text", tools=False)}
 BASE = Arm(ARMS["A"].differs)
 # Why a case is left out for every arm, or for one arm.
 NO_QUESTION, NO_ROOM = "the case has no question", "the window holds no evidence"
@@ -89,9 +97,14 @@ def day_of(t_time):
     return datetime.fromtimestamp(t_time, timezone.utc).strftime("%Y-%m-%d")
 
 
-def system_text(t_time):
-    """The fixed system text with the date of T, the same in every arm."""
-    return SYSTEM + " " + TODAY.format(date=day_of(t_time))
+def system_text(t_time, arm=BASE):
+    """The fixed system text with the date of T, the same in every arm; without the words on tools where it has none."""
+    text = SYSTEM
+    for clause in () if arm.tools else SYSTEM_TOOLS:
+        if clause not in text:
+            raise RehearsalError("the system text's words on tools changed")
+        text = text.replace(clause, "")
+    return text + " " + TODAY.format(date=day_of(t_time))
 
 
 def changed(arm):
@@ -118,6 +131,8 @@ def note_for(arm):
     note = product_note()
     if arm.search:
         note = note.replace(NOTE_TOOLS, SEARCH_TOOLS).replace(NOTE_EXPAND, SEARCH_EXPAND)
+    if not arm.tools:
+        note = note.replace(NOTE_TOOLS, "").replace(": " + NOTE_EXPAND, "")
     return note
 
 
@@ -149,15 +164,18 @@ def undated(part):
     return "\n".join(out + lines[start:])
 
 
-def line(row, search=False):
+def line(row, search=False, tools=True):
     """One stored message as the tail shows it: its role and its text, with the calls it made; for arm G a stub the
-    product wrote names G's reader."""
+    product wrote names G's reader; without ``tools`` (S) what the product wrote names no tool of its own (``bare``)."""
     from hermes_lcm.message_content import normalize_content_value
 
     role, content, calls, tool, *ids = row
     call_id = ids[0] if ids else None
     text = normalize_content_value(content) or ""
     text = plain(text) if search else text
+    if not tools:
+        text = bare.answer(text, tool) if role == "tool" else bare.cut(text)
+        tool = bare.tool_name(tool)
     if role == "tool":
         identity = f", call {call_id}" if call_id else ""
         return f"tool result ({tool or 'tool'}{identity}): {text}"
@@ -168,7 +186,8 @@ def line(row, search=False):
     for call in calls if isinstance(calls, list) else ():
         function = call.get("function") if isinstance(call, dict) else None
         if isinstance(function, dict):
-            text += f"\n(calls {function.get('name')} with {function.get('arguments')}, call {call.get('id')})"
+            name = function.get("name") if tools else bare.tool_name(function.get("name"))
+            text += f"\n(calls {name} with {function.get('arguments')}, call {call.get('id')})"
     return f"{role}: {text.strip()}"
 
 
@@ -277,12 +296,14 @@ class Moment:
 
     def part(self, node_id, form="A"):
         """One summary as the assembler renders it, dated (A); without the dates of its coverage lines (0); or
-        dated without the LCM-X expand hint (G)."""
+        dated without the LCM-X expand hint (G); or dated, with its topics but no hint of a tool (S)."""
         if (node_id, form) not in self._parts:
             if form == "A":
                 text = self.engine._render_summary_part(self.node(node_id), persist=False, trial_lines={})
             elif form == "0":
                 text = undated(self.part(node_id))
+            elif form == "S":
+                text = bare.cut(self.part(node_id))
             else:  # G: the part without the expand line the product's template ends it with
                 text, line_ = self.part(node_id), f"\n[Expand for details: {self.node(node_id).expand_hint}]"
                 text = text[:-len(line_)] if text.endswith(line_) else text
@@ -380,6 +401,12 @@ class Moment:
 
         return self._tail_rows
 
+    def bare_tail(self, store_ids):
+        """The tail as set-up S shows it, its messages read again: only S needs them, and only a tail's few."""
+        return "\n\n".join(line(self.conn.execute(
+            "SELECT role, content, tool_calls, tool_name, tool_call_id FROM messages WHERE store_id = ?",
+            (store_id,)).fetchone(), tools=False) for store_id in store_ids)
+
 
 def fit_tail(rows, room, result_calls=None):
     """The newest rows that fit ``room`` tokens, without a gap; a tool result whose call fell out goes with it."""
@@ -400,7 +427,7 @@ def fit_tail(rows, room, result_calls=None):
 
 
 def summaries(moment, nodes, arm):
-    form = "0" if not arm.dated else "G" if arm.search else "A"
+    form = "0" if not arm.dated else "G" if arm.search else "A" if arm.tools else "S"
     return SEPARATOR.join(moment.part(node_id, form) for node_id in (moment.opened(nodes) if arm.opened else nodes))
 
 
@@ -464,10 +491,11 @@ def render(moment, found, arm_name, case, tools):
     """The prompt of one arm: the case's evidence and tail, changed only where the arm's name says."""
     if arm_name in found.refused:
         raise Refused(found.refused[arm_name])
-    arm = ARMS[arm_name]
-    sections = {"system": system_text(moment.t_time), "note": note_for(arm),
+    arm = SETUPS[arm_name]
+    sections = {"system": system_text(moment.t_time, arm), "note": note_for(arm),
                 "summaries": summaries(moment, found.nodes, arm),
-                "extra": extra_text(arm, case, moment.t_time), "tail": found.tail_text(arm),
+                "extra": extra_text(arm, case, moment.t_time),
+                "tail": found.tail_text(arm) if arm.tools else moment.bare_tail(found.tail),
                 "question": QUESTION_HEAD + found.question}
     shown = Prompt(sections, tools)
     if shown.tokens() > found.window - found.answers:  # held, not only planned
@@ -478,7 +506,8 @@ def render(moment, found, arm_name, case, tools):
 def control(t_time, arm_name, tools):
     """The run's control case for one arm (R9.1): the system text and the arm's note and tools, and only the question
     of today's date; no summary and no message of the store."""
-    return Prompt({"system": system_text(t_time), "note": note_for(ARMS[arm_name]), "summaries": "", "extra": "",
+    arm = SETUPS[arm_name]
+    return Prompt({"system": system_text(t_time, arm), "note": note_for(arm), "summaries": "", "extra": "",
                    "tail": "", "question": QUESTION_HEAD + CONTROL}, tools)
 
 
