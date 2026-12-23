@@ -5,12 +5,13 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:  # a new Hermes release: pin it on a branch, then start this on that branch, no pull request needed
 
 permissions:
   contents: read
 
 concurrency:
-  group: real-host-${{ github.ref }}
+  group: real-host-${{ github.event_name }}-${{ github.ref }}  # a manual run on main must not cancel main's own run
   cancel-in-progress: true
 
 jobs:
