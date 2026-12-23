@@ -8065,8 +8065,12 @@ class LCMEngine(
         from .message_key import resolve_message_key
 
         # A fresh guard: an engine that has not opened its store yet has no ownership decision to read.
-        owner = StoreGuard(self._config.database_path, self._hermes_home, self._config.allow_shared_database)
-        return resolve_message_key(self._db_path, key, owner)
+        with self._storage_lease():
+            owner = StoreGuard(self._config.database_path, self._hermes_home, self._config.allow_shared_database)
+            # A relative config path may now resolve under another working directory.
+            store = self.__dict__.get("_store")
+            path = getattr(store, "db_identity", None) or self._pinned_unload_db_path or self._db_path
+            return resolve_message_key(path, key, owner)
 
     def _database_path_source(self) -> str:
         if self._config.database_path:

@@ -169,6 +169,41 @@ def test_unload_unused_engine_preserves_lazy_storage(unload_lab):
     assert unload_lab.connects == []
 
 
+def test_message_key_read_is_leased_and_never_recreates_unloaded_store(unload_lab, monkeypatch):
+    import hashlib
+
+    from hermes_lcm import message_key
+
+    engine, ctx = unload_lab.register()
+    engine.on_session_start("lookup", platform="cli")
+    engine.ingest([{"role": "user", "content": "find me"}])
+    path = unload_lab.home / "lcm.db"
+    digest = hashlib.sha256(b"user\nfind me").hexdigest()[:12]
+    opened = []
+    original = message_key.open_readonly_connection
+
+    def observe(*args, **kwargs):
+        assert engine._active_storage_leases == 1
+        conn = original(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(message_key, "open_readonly_connection", observe)
+    # Another writer keeps the WAL readable even after this registration unloads.
+    with closing(sqlite3.connect(path)) as writer:
+        row_id, stamp = writer.execute("SELECT store_id, timestamp FROM messages").fetchone()
+        key = f"hermes:lookup:{digest}:{int(stamp * 1000)}:b"
+        ctx.unload_callbacks[0]()
+        assert engine.resolve_message_key(key) == f"lcm:{row_id}"
+        assert engine._active_storage_leases == 0
+        assert engine.__dict__["_store"]._conn is None
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened[0].execute("SELECT 1")
+    path.unlink()
+    assert engine.resolve_message_key(key) is None
+    assert not path.exists()
+
+
 def test_rejected_unload_callback_keeps_legacy_registration(unload_lab, caplog):
     with caplog.at_level(logging.WARNING):
         engine, ctx = unload_lab.register(reject_unload=True)
