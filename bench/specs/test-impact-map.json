@@ -727,7 +727,7 @@
   {
    "id": "M18",
    "name": "Hermes host integration",
-   "behaviour": "Plugs into Hermes hosts from the supported floor (Hermes 1.0.3) through upstream main: hook registration, capability probes, the host-fallback compressor and Hermes config reads.",
+   "behaviour": "Plugs into Hermes hosts from the supported floor (Hermes 1.0.3) through upstream main: hook registration, capability probes, the host-fallback compressor, Hermes config reads and read-only message-key lookup.",
    "paths": [
     "plugin.yaml",
     "__init__.py",
@@ -735,6 +735,7 @@
     "engine.py",
     "bypass.py",
     "plugin_identity.py",
+    "message_key.py",
     "config.py"
    ],
    "symbols": [
@@ -748,6 +749,7 @@
     "_host_has_post_tool_reanchor",
     "BypassMixin",
     "load_hermes_config",
+    "resolve_message_key",
     "_hermes_compression_threshold_with_source"
    ]
   },
