@@ -236,6 +236,49 @@ def test_deliveries_on_both_sides_of_a_row_are_stored_together_once(tmp_path, sa
         assert sum(SENT in text for text in texts(engine)) == 1
 
 
+@pytest.mark.parametrize("moment", MOMENTS)
+@pytest.mark.parametrize("number", [2, 3])
+def test_a_joined_row_that_grows_stores_only_what_is_new(tmp_path, moment, number, mode):
+    """Messages stored together are one stored row with all their ids: its text stands in the joined row once, not once per
+    id. More messages arrive behind the reply before the user writes, and Hermes loads the chat after each."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    sent = [f"parcel {at}" + PAD for at in range(number)]
+    with opened(tmp_path) as engine:
+        lived(engine, chat, moment, sent)
+        engine.ingest(loaded(chat.rows))
+        for late in ("late-0", "late-1", "late-2"):
+            before = stored(engine)
+            chat.rows.append(chat.row(late, "assistant"))
+            engine.ingest(loaded(chat.rows))
+            assert stored(engine) == [*before, ("assistant", late + PAD, None)]
+        go_on(engine, chat, "c", "read")
+        said = "\n".join(texts(engine))
+        assert [said.count(text) for text in (*sent, "late-0", "late-1", "late-2")] == [1] * (number + 3)
+    for name in ("d", "e"):
+        with opened(tmp_path) as engine:
+            before = stored(engine)
+            go_on(engine, chat, name)
+            assert stored(engine) == [*before, *[(row["role"], row["content"], None) for row in chat.rows[-2:]]]
+
+
+def test_the_same_text_stored_twice_stands_twice_in_a_joined_row_that_grows(tmp_path, mode):
+    """Two messages with one text that are two stored rows are two texts of the joined row."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        go_on(engine, chat, "a")
+        for late, text in (("late-0", SENT), ("late-1", SENT), ("late-2", "another one" + PAD), ("late-3", SENT)):
+            before = stored(engine)
+            chat.rows.append(chat.row(late, "assistant", text))
+            engine.ingest(loaded(chat.rows))
+            assert stored(engine) == [*before, ("assistant", text, None)]
+    with opened(tmp_path) as engine:
+        before = stored(engine)
+        go_on(engine, chat, "b")
+        assert stored(engine) == [*before, *[(row["role"], row["content"], None) for row in chat.rows[-2:]]]
+
+
 def calls_of(engine):
     return [(call["function"]["name"], call["function"]["arguments"]) for row in
             engine._store.get_session_messages("S", limit=100_000) for call in row.get("tool_calls") or ()]

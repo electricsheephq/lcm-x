@@ -744,7 +744,7 @@ class IdentityAnchorMixin:
                 if not self._host_uid_calls_stored(calls, {row["store_id"]: row for part in parts for row in part}.values()):
                     out[idx] = (None, new)
                     continue
-                texts = [self._host_uid_texts(part) if part else None for part in parts]
+                texts = self._host_uid_part_texts(parts)
                 content = content.strip()
                 if any(content in part for part in texts if part):
                     continue
