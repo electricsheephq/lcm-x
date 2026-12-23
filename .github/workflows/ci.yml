@@ -386,6 +386,7 @@ jobs:
           - bench/instruments/memory_experiment/tests
           - bench/instruments/gate_kit/tests
           - bench/instruments/history_card/tests
+          - bench/instruments/history_card/rollup_card/tests
           - bench/instruments/long_results/tests
           - bench/instruments/quick_card/tests
           - bench/instruments/reliability
@@ -459,7 +460,7 @@ jobs:
           python scripts/ci/check_tests_ran.py
           --junit reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4}/main.xml
           reports/test-{3.11,3.12,3.13,3.14}/privacy.xml
-          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-exact_rerun_rehearsal-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-rollup_turn_cell-tests,instruments-s2_realclock-tests,instruments-scale389-tests,instruments-store_hint_replay-tests,scoreboard,tools-tests,instruments-long_results-tests,instruments-memory_experiment-tests}.xml
+          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-exact_rerun_rehearsal-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-history_card-rollup_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-rollup_turn_cell-tests,instruments-s2_realclock-tests,instruments-scale389-tests,instruments-store_hint_replay-tests,scoreboard,tools-tests,instruments-long_results-tests,instruments-memory_experiment-tests}.xml
 
   session-end-attribution-cost:
     runs-on: ubuntu-latest
