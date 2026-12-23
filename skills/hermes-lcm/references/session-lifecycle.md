@@ -20,6 +20,23 @@ Errors log only their class and do not escape host finalization; no leaves are
 prepared here. A host failed-turn boundary appended after the callback is stored
 once by the next completed turn or a session-end flush supplied that final history.
 
+After plugin unload (`ctx.on_unload`), physical SQLite and pooled vector
+handles are released at rest while surviving per-agent clones keep their
+logical session, cursor, pending-tail, and compaction-refusal state intact.
+Late host calls reopen the existing database in place under a reference-counted
+storage lease, run the same ingest/compaction/tool paths as before unload, and
+release handles again once all concurrent leases exit. Across fresh-import
+reloads on the same `PluginManager`, hooks continue resolving surviving clones
+through a manager-scoped weak registry and revalidate the selected binding
+under the engine's lifecycle lock.
+
+When the last registration for a profile unloads, surviving clones can
+still ingest and use text recall. Queued embedding jobs may be discarded;
+messages stored while disabled can lack vectors. After re-enable, the next
+session start schedules catch-up for enabled embeddings and rollups.
+Pre-compaction assertion extraction for a compaction during the disabled
+window is not rerun retroactively.
+
 ## Interrupted delegated children
 
 A delegated child (sub-agent) is stored at its turn end, its session end, and

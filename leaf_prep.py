@@ -161,6 +161,7 @@ class _Job:
     context: contextvars.Context = field(repr=False)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
+    owner: object | None = None
 
     @property
     def key(self) -> tuple:
@@ -439,6 +440,9 @@ class _LeafPrep:
         self._generations: Dict[str, int] = {}
         self._worker: Optional[threading.Thread] = None
         self._running = False
+        self._active_db_path: Optional[str] = None
+        self._active_owner: object | None = None
+        self._stop_worker_when_idle = False
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
@@ -486,6 +490,10 @@ class _LeafPrep:
 
     def enqueue(self, job: _Job) -> bool:
         with self._condition:
+            if job.owner is not None:
+                closing = getattr(job.owner, "closing", None)
+                if closing is not None and closing.is_set():
+                    return False
             if job.generation != self._generations.get(job.db_path, 0):
                 return False
             remembered = self._merge_plans.get(job.key)
@@ -496,6 +504,7 @@ class _LeafPrep:
                 self.counters["jobs_superseded"] += 1
             self._jobs[job.key] = job
             self.counters["jobs_enqueued"] += 1
+            self._stop_worker_when_idle = False
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(
                     target=self._run, name="lcm-leaf-prep", daemon=True
@@ -699,15 +708,76 @@ class _LeafPrep:
                 lambda: not self._jobs and not self._running, timeout
             )
 
+    def discard_for_owner(self, owner: object) -> None:
+        """Plugin unload: drop only queued jobs owned by ``owner`` without disturbing other registrations."""
+        if owner is None:
+            return
+        with self._condition:
+            for key in [key for key, job in self._jobs.items() if job.owner is owner]:
+                del self._jobs[key]
+            self._condition.notify_all()
+
+    def wait_idle_for_owner(self, owner: object, timeout: float) -> bool:
+        """True once no job owned by ``owner`` is queued or running."""
+        if owner is None:
+            return True
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: (
+                    self._active_owner is not owner
+                    and not any(job.owner is owner for job in self._jobs.values())
+                ),
+                max(0.0, float(timeout)),
+            )
+
+    def wait_idle_for_paths(self, db_paths, timeout: float) -> bool:
+        """True once no job for any path in ``db_paths`` is queued or running."""
+        targets = {str(p) for p in db_paths if p and str(p) != ":memory:"}
+        if not targets:
+            return True
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: (
+                    self._active_db_path not in targets
+                    and not any(key[0] in targets for key in self._jobs)
+                ),
+                max(0.0, float(timeout)),
+            )
+
+    def stop_if_idle(self, timeout: float = 0.0) -> bool:
+        """Request worker exit once idle so evicted module copies never leak daemon threads."""
+        with self._condition:
+            worker = self._worker
+            if worker is None or not worker.is_alive():
+                self._worker = None
+                self._stop_worker_when_idle = False
+                return True
+            self._stop_worker_when_idle = True
+            self._condition.notify_all()
+        if worker is not threading.current_thread():
+            worker.join(max(0.0, float(timeout)))
+        return not worker.is_alive()
+
     def _run(self) -> None:
         while True:
+            _key = None
+            job = None
             with self._condition:
                 self._running = False
+                self._active_db_path = None
+                self._active_owner = None
                 self._condition.notify_all()
                 while not self._jobs:
+                    if self._stop_worker_when_idle:
+                        if self._worker is threading.current_thread():
+                            self._worker = None
+                        self._stop_worker_when_idle = False
+                        return
                     self._condition.wait()
                 _key, job = self._jobs.popitem(last=False)
                 self._running = True
+                self._active_db_path = job.db_path
+                self._active_owner = job.owner
             try:
                 job.context.run(
                     self._prepare, job
@@ -719,11 +789,26 @@ class _LeafPrep:
                     job.conversation_id,
                     exc_info=True,
                 )
+            finally:
+                if job.owner is None:
+                    try:
+                        from .engine_registry import has_completed_unload_and_no_live_groups
+                    except ImportError:
+                        pass
+                    else:
+                        if has_completed_unload_and_no_live_groups():
+                            self.stop_if_idle(timeout=0.0)
+            _key = None
+            job = None
 
     def _current(self, job: _Job, conn: sqlite3.Connection) -> bool:
         """The job's binding and frontier still hold, and no shutdown/rebind intervened."""
         if self.generation(job.db_path) != job.generation:
             return False
+        if job.owner is not None:
+            closing = getattr(job.owner, "closing", None)
+            if closing is not None and closing.is_set():
+                return False
         row = conn.execute(
             "SELECT current_session_id, current_frontier_store_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
             (job.conversation_id,),
@@ -809,6 +894,8 @@ class _LeafPrep:
         if (
             hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
         ):  # D-7: the host's single aux slot
+            return
+        if job.db_path != ":memory:" and not Path(job.db_path).is_file():
             return
         uri = Path(job.db_path).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
@@ -1473,8 +1560,18 @@ def enqueue_after_turn(engine, history) -> bool:
     ):
         return False
     db_path = str(engine._store.db_path)
+    if db_path != ":memory:" and not Path(db_path).is_file():
+        return False
     config = copy.copy(engine._config)
     recent = engine._redact_active_replay_messages(canonical_value(list(history or [])[-64:]))
+    raw_owner = getattr(engine, "_unload_group", None)
+    owner = raw_owner if getattr(raw_owner, "_is_lcm_unload_group", False) is True else None
+    if owner is not None and owner.closing.is_set():
+        from .engine_registry import has_live_plugin_registration
+        if (
+            getattr(engine, "_built_during_unload", False) or owner.unloaded.is_set()
+        ) and has_live_plugin_registration(str(engine._hermes_home or "")):
+            owner = None
     job = _Job(
         db_path=db_path,
         hermes_home=str(engine._hermes_home or ""),
@@ -1496,6 +1593,7 @@ def enqueue_after_turn(engine, history) -> bool:
         dependent_records=tuple(
             engine._load_generated_ignored_dependent_reply_records()
         ),
+        owner=owner,
     )
     if config.background_leaf_prep_enabled and config.background_merge_prep_enabled:
         try:
@@ -1507,6 +1605,22 @@ def enqueue_after_turn(engine, history) -> bool:
 
 def discard(db_path) -> None:
     _LEAF_PREP.discard(str(db_path))
+
+
+def discard_for_owner(owner: object) -> None:
+    _LEAF_PREP.discard_for_owner(owner)
+
+
+def wait_idle_for_owner(owner: object, timeout: float) -> bool:
+    return _LEAF_PREP.wait_idle_for_owner(owner, timeout)
+
+
+def wait_idle_for_paths(db_paths, timeout: float) -> bool:
+    return _LEAF_PREP.wait_idle_for_paths(db_paths, timeout)
+
+
+def stop_if_idle(timeout: float = 0.0) -> bool:
+    return _LEAF_PREP.stop_if_idle(timeout)
 
 
 def ready_chain(db_path, conversation_id: str, frontier: int) -> List[PreparedLeaf]:

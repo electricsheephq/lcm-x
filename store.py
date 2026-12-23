@@ -34,7 +34,9 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     ensure_message_stem_fts,
+    existing_sqlite_target,
     held_checkpoint,
+    require_existing_db,
     mark_migration_step_complete,
     hold_store_locks,
     put_store_on_host_list,
@@ -1041,7 +1043,8 @@ class MessageStore:
             register_store_check_name(self.db_identity)  # the owner probe opens the resolved path
         if store_guard is not None:
             store_guard(self.db_identity)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not require_existing_db():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
             event_time_dates = (
@@ -1079,22 +1082,37 @@ class MessageStore:
 
     def hold_locks(self) -> None:
         """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""
+        self._held_locks_enabled = True
         if not self._file_locks:
             self._file_locks = {}
             hold_store_locks(self._conn, self.db_identity, self._file_locks)
 
-    def _init_db(self):
+    def _open_store_connection(self, *, require_existing: bool = False) -> None:
+        target_path = self.db_path if str(self.db_path) == ":memory:" else Path(self.db_identity)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
+        else:
+            database, use_uri = str(target_path), False
+        connect_kwargs: tuple[tuple[str, object], ...] = (
+            ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
+        )
+        if use_uri:
+            connect_kwargs = (*connect_kwargs, ("uri", True))
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
         open_connection(ConnectionPolicy(
-            database=str(self.db_path),
-            connect_kwargs=(
-                ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
-            ),
+            database=database,
+            connect_kwargs=connect_kwargs,
             before_row_factory=(refuse_schema_version_too_new, configure_connection),
             row_factory=None,
             on_open=lambda conn: setattr(self, "_conn", conn),
             on_setup_error=None,
         ))
+
+    def _init_db(self):
+        self._open_store_connection(require_existing=False)
+        self._init_schema()
+
+    def _init_schema(self):
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 store_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1969,8 +1987,12 @@ class MessageStore:
     def write_generation(self) -> tuple:
         """A token that changes whenever a committed write may have changed rows this connection reads:
         this connection's own writes (``total_changes``) and another connection's commits
-        (``PRAGMA data_version``)."""
-        return self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
+        (``PRAGMA data_version``), scoped by reopen epoch after connection release."""
+        data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        epoch = getattr(self, "_connection_epoch", 0)
+        if epoch:
+            return self._conn.total_changes, (epoch, data_version)
+        return self._conn.total_changes, data_version
 
     # -- #436 identity anchor: host-time lookup and message relations ---------
 
@@ -3929,20 +3951,63 @@ class MessageStore:
 
     # -- Lifecycle ----------------------------------------------------------
 
-    def close(self) -> None:
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
+        """Reopen the underlying SQLite handle in place while keeping this store's identity and state.
+
+        Callers hold ``LCMEngine._storage_lock`` (never ``_write_lock`` inside
+        ``_storage_lock``, preserving the codebase's ``_write_lock -> _storage_lock`` order).
+        """
+        if self._conn is not None:
+            return
+        was_released = bool(getattr(self, "_released_by_unload", False))
+        try:
+            self._open_store_connection(require_existing=require_existing)
+            has_messages = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+            ).fetchone()
+            if has_messages is None:
+                self._init_schema()
+            if getattr(self, "_held_locks_enabled", False):
+                self.hold_locks()
+            self._connection_epoch = getattr(self, "_connection_epoch", 0) + 1
+            self.__dict__.pop("_released_by_unload", None)
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            if was_released:
+                self._released_by_unload = True
+            raise
+
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
+        self.__dict__.pop("_released_by_unload", None)
         conn = getattr(self, "_conn", None)
         if conn:
             # Graceful shutdown hygiene: checkpoint committed WAL frames before
             # releasing the connection.  This does not run on crash/kill, and
             # PASSIVE can leave frames behind when another reader is active.
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass  # best-effort only; don't let this mask the real close()
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass  # best-effort only; don't let this mask the real close()
             if self._file_locks:
                 release_store_locks(self._file_locks)
             conn.close()
             self._conn = None
+            carried = getattr(self, "_carried_relation_connections", None)
+            if carried is not None:
+                carried.discard(conn)
+            mem_conns = self.__dict__.get("_memory_relation_connections")
+            if isinstance(mem_conns, dict):
+                mem_conns.pop(conn, None)
+            mem_gens = self.__dict__.get("_memory_relation_generations")
+            if isinstance(mem_gens, dict):
+                mem_gens.pop(conn, None)
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

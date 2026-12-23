@@ -25,8 +25,10 @@ from .db_bootstrap import (
     ASSERTION_MIGRATION_STEP,
     configure_connection,
     ensure_assertion_tables,
+    existing_sqlite_target,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
+    require_existing_db,
     run_versioned_migrations,
     verify_assertion_schema,
 )
@@ -218,6 +220,12 @@ class AssertionStore:
 
     def __init__(self, db_path: str | Path, *, read_only: bool = False):
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self.read_only = bool(read_only)
         self._write_lock = threading.RLock()
         self._conn = self._open_connection()
@@ -228,28 +236,43 @@ class AssertionStore:
             self._conn = None  # type: ignore[assignment]
             raise
 
-    def _open_connection(self) -> sqlite3.Connection:
+    def _open_connection(self, *, require_existing: bool = False) -> sqlite3.Connection:
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
         if self.read_only:
-            database = f"file:{quote(str(self.db_path), safe='/')}?mode=ro"
-            connect_kwargs = (
+            database = f"file:{quote(str(target_path), safe='/')}?mode=ro"
+            connect_kwargs: tuple[tuple[str, object], ...] = (
                 ("uri", True), ("timeout", 5.0), ("check_same_thread", False),
                 ("isolation_level", None),
             )
             setup = ("PRAGMA query_only=ON", "PRAGMA busy_timeout=30000")
         else:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            database = str(self.db_path)
+            if require_existing or require_existing_db():
+                database, use_uri = existing_sqlite_target(target_path)
+            else:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                database, use_uri = str(target_path), False
             connect_kwargs = (
                 ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", None),
             )
+            if use_uri:
+                connect_kwargs = (*connect_kwargs, ("uri", True))
             setup = (refuse_schema_version_too_new, configure_connection)
+        opened: list[sqlite3.Connection] = []
+
+        def _close_on_setup_error(_exc: Exception) -> None:
+            if opened:
+                try:
+                    opened[-1].close()
+                except Exception:
+                    pass
+
         return open_connection(ConnectionPolicy(
             database=database,
             connect_kwargs=connect_kwargs,
             before_row_factory=setup,
             row_factory=sqlite3.Row,
-            on_open=None,
-            on_setup_error=None,
+            on_open=opened.append if require_existing else None,
+            on_setup_error=_close_on_setup_error if require_existing else None,
         ))
 
     def _init_db(self) -> None:
@@ -285,6 +308,21 @@ class AssertionStore:
     def connection(self) -> sqlite3.Connection:
         return self._conn
 
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
+        with self._write_lock:
+            if self._conn is not None:
+                return
+            try:
+                self._conn = self._open_connection(require_existing=require_existing)
+                has_table = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lcm_assertions'"
+                ).fetchone()
+                if has_table is None:
+                    self._init_db()
+            except BaseException:
+                self.close()
+                raise
+
     def close(self) -> None:
         with self._write_lock:
             conn = self._conn
@@ -296,6 +334,12 @@ class AssertionStore:
             finally:
                 conn.close()
                 self._conn = None  # type: ignore[assignment]
+
+    def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def commit(self) -> None:
         """Flush completed assertion work without splitting an active publish."""

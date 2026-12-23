@@ -217,6 +217,8 @@ def _raw_proof(conn, sid):
 
 
 def _recover_candidate(engine_cls, config, home, db_path, state_path, conv, bound, sid, platform, window, handle, reason):
+    if str(db_path) != ":memory:" and not Path(db_path).is_file():
+        return
     det = engine_cls(config=copy.deepcopy(config), hermes_home=home)
     det._discard_prepared_leaves = lambda: None
     try:
@@ -301,6 +303,8 @@ def _recover_candidate(engine_cls, config, home, db_path, state_path, conv, boun
 
 def _recover(engine_cls, config, home, db_path, state_path, conv, bound, platform, window, handle):
     try:
+        if db_path != ":memory:" and not Path(db_path).is_file():
+            return
         reason = _handle_reason(handle)
         patterns = [compile_session_patterns(config.ignore_session_patterns),
                     compile_session_patterns(config.stateless_session_patterns)]
@@ -340,7 +344,16 @@ class HostRowRecoveryMixin:
                     "host-row-recovery-db:" + hashlib.sha256(key[0].encode()).hexdigest()[:16],
                     "host-row-recovery:" + hashlib.sha256(repr(key[1:]).encode()).hexdigest()[:16],
                 )
-                if _HOST_ROW_RECOVERY_SCHEDULER.schedule(scheduler_key, lambda: _recover(*args)):
+                group = getattr(self, "_unload_group", None)
+                if group is not None and hasattr(group, "schedule_host_recovery"):
+                    scheduled = group.schedule_host_recovery(
+                        _HOST_ROW_RECOVERY_SCHEDULER, scheduler_key, lambda: _recover(*args),
+                    )
+                else:
+                    scheduled = _HOST_ROW_RECOVERY_SCHEDULER.schedule(
+                        scheduler_key, lambda: _recover(*args),
+                    )
+                if scheduled:
                     _SEEN.add(key)
         except Exception:
             logger.debug("LCM host-row recovery enqueue unavailable")

@@ -59,6 +59,8 @@ _PREPARE_THREAD: threading.Thread | None = None
 # never displaces another engine's callback for the same database.
 _PREPARE_READY: dict[tuple[str, str, int], dict[tuple[str, object], Callable[[], None]]] = {}
 _PREPARE_RETRY: dict[tuple[str, str, int], tuple[int, float]] = {}
+_RETIRED_OWNERS_LOCK = threading.Lock()
+_PENDING_RETIRED_OWNERS: set[object] = set()
 # #1586: 0.82 passes the coverage/CPU bars in the 2-vCPU floor-surrogate probe.
 _LOCAL_IDLE_MULTIPLIER = 0.82
 _SUCCESS_OUTCOMES = frozenset({"complete"})
@@ -173,14 +175,16 @@ def start_local_model_prepare(
     if key is None or not getattr(config, "embeddings_enabled", False):
         return False
     start_error = None
+    db_id = database_identity(db_path) if on_ready is not None else ""
     with _STATE_LOCK:
+        _drain_pending_retired_owners_locked()
         state = _PREPARE.get(key)
         attempts, retry_at = _PREPARE_RETRY.get(key, (0, 0.0))
         exhausted = attempts >= 6 and (state is None or state[0] != "preparing")
         if on_ready is not None and (state is None or state[0] != "present"):
             if state is not None or _PREPARE_THREAD is None or not _PREPARE_THREAD.is_alive():
                 token = on_ready if owner is None else owner
-                _PREPARE_READY.setdefault(key, {})[(database_identity(db_path), token)] = on_ready
+                _PREPARE_READY.setdefault(key, {})[(db_id, token)] = on_ready
         if ((state is not None and state[0] != "unavailable") or (exhausted and on_ready is None)
                 or time.monotonic() < retry_at):
             return False
@@ -221,22 +225,27 @@ def _prepare_local_model(key: tuple[str, str, int], db_path: str | Path, config:
         result = f"error: {exc}"
     if isinstance(result, dict):
         with _STATE_LOCK:
+            _drain_pending_retired_owners_locked()
             _PREPARE[key] = ("present", "")
             _PREPARE_RETRY.pop(key, None)
             callbacks = _PREPARE_READY.pop(key, {})
-        for enqueue in list(callbacks.values()):
+        for (_cb_db, cb_token), enqueue in list(callbacks.items()):
+            with _RETIRED_OWNERS_LOCK:
+                if cb_token in _PENDING_RETIRED_OWNERS:
+                    continue
             try:
                 enqueue()
             except Exception:
                 logger.warning("LCM could not enqueue embedding catch-up after preparation", exc_info=True)
         return
     reason = str(result).rsplit("error: ", 1)[-1].strip()
+    identity = database_identity(db_path)
     with _STATE_LOCK:
+        _drain_pending_retired_owners_locked()
         _PREPARE[key] = ("unavailable", reason)
         attempts = _PREPARE_RETRY.get(key, (0, 0.0))[0]
         if attempts >= 6:
             _PREPARE_RETRY[key] = (attempts, time.monotonic() + min(1800.0, 300.0 * 2 ** min(attempts - 6, 3)))
-        identity = database_identity(db_path)
         first = not _FAILURE_WARNED.get(identity, False)
         _FAILURE_WARNED[identity] = True
     (logger.warning if first else logger.debug)(
@@ -247,12 +256,34 @@ def _prepare_local_model(key: tuple[str, str, int], db_path: str | Path, config:
     )
 
 
-def retire_local_model_prepare(owner) -> None:
-    with _STATE_LOCK:
+def _drain_pending_retired_owners_locked() -> None:
+    with _RETIRED_OWNERS_LOCK:
+        if not _PENDING_RETIRED_OWNERS:
+            return
+        retired = set(_PENDING_RETIRED_OWNERS)
+        _PENDING_RETIRED_OWNERS.clear()
+    for callbacks in _PREPARE_READY.values():
+        for callback_key in list(callbacks):
+            if callback_key[1] in retired:
+                callbacks.pop(callback_key, None)
+
+
+def retire_local_model_prepare(owner, *, deadline: float | None = None) -> None:
+    if owner is None:
+        return
+    acquire_timeout = -1.0 if deadline is None else max(0.0, deadline - time.monotonic())
+    if not _STATE_LOCK.acquire(timeout=acquire_timeout):
+        with _RETIRED_OWNERS_LOCK:
+            _PENDING_RETIRED_OWNERS.add(owner)
+        return
+    try:
+        _drain_pending_retired_owners_locked()
         for callbacks in _PREPARE_READY.values():
             for callback_key in list(callbacks):
                 if callback_key[1] is owner:
                     callbacks.pop(callback_key, None)
+    finally:
+        _STATE_LOCK.release()
 
 
 def _cloud_embedding_catchup_configured(config: Any) -> bool:

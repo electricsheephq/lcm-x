@@ -24,6 +24,7 @@ import time
 import weakref
 from pathlib import Path
 from collections import Counter
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from .message_content import canonical_value
@@ -849,6 +850,8 @@ _LIVE_DELEGATE_CHILD_ROOTS: dict[str, str] = {}
 _LIVE_DELEGATE_CHILD_ENGINES: dict[str, tuple] = {}
 _LIVE_CHILD_MOVED_WARNED: set[str] = set()
 _LIVE_CHILD_STORES_IN_FLIGHT: set[str] = set()
+_LIVE_CHILD_OWNERS: dict[str, object] = {}
+_LIVE_CHILD_OWNER_CONTEXT: ContextVar[object | None] = ContextVar("lcm_live_child_owner", default=None)
 _LIVE_CHILD_PENDING: dict[str, Any] = {}  # the newest store handed over while one was in flight, per child
 _LIVE_CHILD_HANDED_ROWS: dict[str, int] = {}  # rows in the newest list handed over, per child with a store in flight
 _LIVE_CHILD_STORED_ROWS: dict[str, int] = {}  # rows in the newest list whose store succeeded, per such child
@@ -905,8 +908,11 @@ def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
     per child runs at a time: a list handed over meanwhile replaces any older pending one and runs right after it
     (each list holds every earlier row, and the store appends only what is not stored yet).
     """
+    owner = _LIVE_CHILD_OWNER_CONTEXT.get()
     with _LIVE_CHILD_LOCK:
         _LIVE_CHILD_HANDED_ROWS[session_id] = rows
+        if owner is not None:
+            _LIVE_CHILD_OWNERS[session_id] = owner
         if session_id in _LIVE_CHILD_STORES_IN_FLIGHT:
             _LIVE_CHILD_PENDING[session_id] = (operation, rows)
             _count("live_store_queued")
@@ -915,6 +921,7 @@ def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
 
     def finish():  # under _LIVE_CHILD_LOCK
         _LIVE_CHILD_STORES_IN_FLIGHT.discard(session_id)
+        _LIVE_CHILD_OWNERS.pop(session_id, None)
         _LIVE_CHILD_PENDING.pop(session_id, None)
         _LIVE_CHILD_HANDED_ROWS.pop(session_id, None)
         _LIVE_CHILD_STORED_ROWS.pop(session_id, None)
@@ -957,6 +964,35 @@ def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
         logger.debug("LCM live delegated-child store not started: %s", exc)
         return
     worker.join(_LIVE_CHILD_STORE_JOIN_S)
+
+
+def drain_live_child_stores_for_owner(owner: object, timeout: float) -> bool:
+    """Wait at most ``timeout`` seconds for live-child stores belonging to ``owner``."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _LIVE_CHILD_LOCK:
+            owned = {
+                sid for sid in (_LIVE_CHILD_STORES_IN_FLIGHT - _LIVE_CHILD_WARNED)
+                if _LIVE_CHILD_OWNERS.get(sid) is owner
+            }
+            if not owned:
+                return True
+        if time.monotonic() >= deadline:
+            with _LIVE_CHILD_LOCK:
+                waiting = {
+                    sid: max(0, _LIVE_CHILD_HANDED_ROWS.get(sid, 0) - _LIVE_CHILD_STORED_ROWS.get(sid, 0))
+                    for sid in _LIVE_CHILD_STORES_IN_FLIGHT
+                    if sid not in _LIVE_CHILD_WARNED and _LIVE_CHILD_OWNERS.get(sid) is owner
+                }
+                _LIVE_CHILD_WARNED.update(waiting)
+            for sid, unstored in sorted(waiting.items()):
+                logger.warning(
+                    "LCM plugin unload drain timed out after %.1fs: a live delegated-child store is still waiting "
+                    "(likely a busy database); child=%s has up to %d handed-over row(s) not yet stored (#2483)",
+                    timeout, hashlib.sha256(sid.encode("utf-8")).hexdigest()[:12], unstored,
+                )
+            return False
+        time.sleep(0.01)
 
 
 def drain_live_child_stores(timeout: float) -> None:

@@ -62,6 +62,8 @@ def _write_stamp(connection: sqlite3.Connection, profile: str) -> None:
 class StoreOwnerRefused(RuntimeError):
     """The store is stamped for another profile or the opener is unknown."""
 
+    _lcm_store_owner_refused = True
+
 
 class StoreOwnerUnverified(StoreOwnerRefused):
     """The ownership check could not complete and may succeed on retry."""

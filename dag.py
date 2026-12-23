@@ -26,7 +26,9 @@ from .db_bootstrap import (
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
+    existing_sqlite_target,
     held_checkpoint,
+    require_existing_db,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -206,6 +208,12 @@ class SummaryDAG:
     def __init__(self, db_path: str | Path, *, event_time_dates: bool = True):
         self._event_time_dates = event_time_dates
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._conn: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
         self._init_db()
@@ -222,18 +230,32 @@ class SummaryDAG:
         """
         return self._conn
 
-    def _init_db(self):
+    def _open_dag_connection(self, *, require_existing: bool = False) -> None:
+        target_path = getattr(self, "_resolved_db_path", self.db_path)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
+        else:
+            database, use_uri = str(target_path), False
+        connect_kwargs: tuple[tuple[str, object], ...] = (
+            ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
+        )
+        if use_uri:
+            connect_kwargs = (*connect_kwargs, ("uri", True))
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
         open_connection(ConnectionPolicy(
-            database=str(self.db_path),
-            connect_kwargs=(
-                ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
-            ),
+            database=database,
+            connect_kwargs=connect_kwargs,
             before_row_factory=(refuse_schema_version_too_new, configure_connection),
             row_factory=None,
             on_open=lambda conn: setattr(self, "_conn", conn),
             on_setup_error=None,
         ))
+
+    def _init_db(self):
+        self._open_dag_connection(require_existing=False)
+        self._init_schema()
+
+    def _init_schema(self):
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS summary_nodes (
                 node_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1252,15 +1274,36 @@ class SummaryDAG:
             search_rank=row[12] if len(row) > 12 else None,
         )
 
-    def close(self) -> None:
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
+        if self._conn is not None:
+            return
+        try:
+            self._open_dag_connection(require_existing=require_existing)
+            has_nodes = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'summary_nodes'"
+            ).fetchone()
+            if has_nodes is None:
+                self._init_schema()
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            raise
+
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
         conn = getattr(self, "_conn", None)
         if conn:
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass
             conn.close()
             self._conn = None
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

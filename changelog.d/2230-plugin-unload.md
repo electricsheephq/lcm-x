@@ -1,0 +1,1 @@
+- Fix: Register a `ctx.on_unload` callback so unloading or reloading the plugin releases physical SQLite handles, pooled vector stores, and registration-owned background workers within a bounded deadline while keeping surviving agent clones' logical state intact across ephemeral post-unload calls (#2230).
