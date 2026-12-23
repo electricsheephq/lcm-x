@@ -235,6 +235,30 @@ def test_change_to_one_between_two_calls_gives_the_claim_back(make, home, model,
     assert _rows(engine)[key][0] == "ready"
 
 
+@MODES
+def test_change_to_one_during_the_last_call_of_a_failing_build_gives_the_claim_back(make, home, model, first_level):
+    """Level 2 is running when the setting changes and then brings nothing usable: no later call is there to refuse."""
+    _slots(home, 2)
+    engine = make(rollup_from_first_level=first_level, rollup_daily_target_tokens=20, rollup_daily_max_tokens=30)
+    _leaf(engine, MONDAY, "monday fact" + PAD)
+    rollup_builder.mark_stale_for_published_summary(engine._dag, SCOPE, None)
+    key = ("day", MONDAY.isoformat())
+    before = _rows(engine)[key]
+
+    def both_levels_fail_and_the_owner_edits_during_the_second(call):
+        if call == 2:
+            _slots(home, 1)
+        raise TimeoutError("Request timed out.")
+
+    model.hook = both_levels_fail_and_the_owner_edits_during_the_second
+    assert _pass(engine, home) == 1 and len(model.calls) == 2
+    assert _found_again(before, _rows(engine)[key])
+    model.hook = None
+    _slots(home, 2)
+    assert _pass(engine, home) >= 1  # the next pass: no cooldown
+    assert _rows(engine)[key][0] == "ready"
+
+
 @pytest.mark.parametrize(("first_level", "kind"), [(False, "week"), (True, "week"), (False, "month")])
 def test_a_week_or_month_gives_its_claim_back_too(make, home, model, first_level, kind):
     _slots(home, 2)

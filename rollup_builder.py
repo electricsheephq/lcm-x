@@ -1602,7 +1602,7 @@ def run_rollup_maintenance(
             guard = kwargs["spend_guard"] = _OneSlotSpendGuard(kwargs.get("spend_guard"), one_slot)
             try:
                 response = summarize_with_escalation(text, **kwargs)
-                if guard.refused and response[1] == 3:
+                if response[1] == 3 and (guard.refused or one_slot()):
                     stepped_aside = True
                     raise _OneSlot
                 return response
