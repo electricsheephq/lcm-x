@@ -594,10 +594,10 @@ def _run(args):
                 from .reader import check_spacing
 
                 check_spacing(args.spacing)
-                items, runs = (judging.file_items(args.items), None) if args.run is None else \
+                items, source = (judging.file_items(args.items), None) if args.run is None else \
                     judging.run_items(args.run, args.cases)
-                record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), runs)
-                report, failed = f"{record['items']} replies judged\n", False
+                record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), source)
+                report, failed = f"{record['items']} replies judged, {record['failed']} judgings failed\n", record["failed"] > 0
             elif args.command == "join":
                 from . import cases
 

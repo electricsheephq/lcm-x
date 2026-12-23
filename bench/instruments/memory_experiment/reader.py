@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 
+from bench.instruments.exact_rerun_rehearsal.read import REASONS
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock
@@ -127,6 +128,24 @@ def check_room(answers):
     if answers <= margin():
         raise RehearsalError(f"the room for tool answers ({answers} tokens) does not hold one refused call "
                              f"({margin()} tokens)")
+
+
+SHORTFALLS = (*sorted(REASONS), "a search cut short", "an error", "another reason")  # what an answer reports, by reason
+
+
+def shortfalls(text):
+    """(whether an answer of the product's tools ended at its own time limit, the other shortfalls it reports)."""
+    try:
+        found = json.loads(text)
+    except (ValueError, RecursionError):
+        return False, []
+    if not isinstance(found, dict):
+        return False, []
+    late = found.get("timeout") is True
+    named = found.get("degraded_reason") if found.get("degraded") else None
+    reasons = [reason if reason in REASONS else "another reason" for reason in
+               (named.split("; ") if isinstance(named, str) and named else ["another reason"] if found.get("degraded") else [])]
+    return late, reasons + ["a search cut short"] * bool(found.get("partial")) + ["an error"] * ("error" in found and not late)
 
 
 def unwrap(text):
@@ -240,6 +259,10 @@ class Route:
         """What the route is (a real one: its model id and settings); a continued run must find the same."""
         raise NotImplementedError
 
+    def setting(self):
+        """Of the fingerprint, what the runs of one test share and a public record may hold: no login."""
+        return self.fingerprint()
+
 
 class SessionRoute(Route):
     """A route that runs one whole case and arm in one session (R1): the model calls the gate's tools itself, in a
@@ -303,6 +326,7 @@ class Gate:
         self.cap, self.budget = cap, ANSWERS if budget is None else budget
         check_room(self.budget)
         self.calls, self.refused, self.bytes, self.seconds, self.used = 0, 0, 0, 0.0, 0
+        self.late, self.short = 0, {}  # answers that ended at the product's time limit; other shortfalls, by reason
         self.full = self.elided = False  # the room for tool answers is used up; a call itself did not fit
         self.margin = margin()  # kept free until the end, so that a call that does not fit is still answered
         self.log = []  # every request and every tool call, with its size and time (private)
@@ -345,6 +369,10 @@ class Gate:
             with clock.at(self.moment.t_time):
                 if not self.arm.search:
                     text = unwrap(self.reader.call(name, arguments)[0])
+                    late, reasons = shortfalls(text)  # of the whole answer, before the cap cuts it
+                    self.late += late
+                    for reason in reasons:
+                        self.short[reason] = self.short.get(reason, 0) + 1
                 else:
                     text = (search if name == "search" else read)(self.records, arguments)
             self.seconds += time.monotonic() - started
@@ -388,7 +416,7 @@ class Gate:
 
     def counters(self):
         return {"tool_calls": self.calls, "refused": self.refused, "tool_bytes": self.bytes,
-                "tool_seconds": round(self.seconds, 3)}
+                "tool_seconds": round(self.seconds, 3), "tool_timeouts": self.late, "shortfalls": dict(self.short)}
 
 
 def _hit(record, text, at):
@@ -624,10 +652,11 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
     return (step, None, usage) if valid else (None, "bad reply", usage)
 
 
-def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
+def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None, alike=False):
     """One case on one arm: the loop of requests and tool calls. Returns the outcome, the reply, the exchange
     (private) and the counts (public); ``gate.log`` keeps each request and each call (private). Every request is
-    counted, a failed one too, with the tokens the route reports for it."""
+    counted, a failed one too, with the tokens the route reports for it. ``alike``: the run asks set-up S, and a case
+    that ends with an empty reply after a call has the same outcome in every set-up."""
     exchange, counts = [], {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0)}
     started = time.monotonic()
     outcome, reply = "route error", None
@@ -649,7 +678,7 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
             break
         gate.log.append(entry)
         if step.reply is not None:
-            outcome, reply = "reply", step.reply
+            outcome, reply = ("tried call", None) if alike and exchange and not step.reply.strip() else ("reply", step.reply)
             break
         done, stop = gate.turn(step.name, step.arguments)
         if stop:
@@ -700,7 +729,7 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     result = box.get("result")
     counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),
               **dict.fromkeys(SESSION_COUNTS, 0), "tool_calls": 0, "refused": 0, "tool_bytes": 0,
-              "tool_seconds": 0.0}
+              "tool_seconds": 0.0, "tool_timeouts": 0, "shortfalls": {}}
     if not isinstance(result, SessionResult) or result.outcome not in OUTCOMES:
         reported = box.get("error") if isinstance(box.get("error"), dict) else {}
         counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)

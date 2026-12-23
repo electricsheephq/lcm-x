@@ -156,7 +156,7 @@ def test_a_stop_before_the_launch_repeats_no_judging(tmp_path, places):
     program, items = Path(fake(tmp_path, judge_rules=[{"steps": [{"reply": "no such mark"}]}])), ITEMS[:1]
     items = judging.file_items(items_file(tmp_path, items))
     judge = claude_route.ClaudeJudge(login(str(program), places), **SONNET)
-    assert judging.judge_folder(tmp_path / "judged", items, judge)["marks"][0]["mark"] == marks.FAILED
+    assert judging.judge_folder(tmp_path / "judged", items, judge)["marks"][0]["mark"] == marks.JUDGING_FAILED
     whole = program.read_text(encoding="utf-8")
     program.write_text(whole + "\n# another version\n", encoding="utf-8")
     with pytest.raises(reader.RouteStop):

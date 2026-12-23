@@ -33,7 +33,8 @@ def product_texts(ref):
         "lcm_load_session(session_id='s', after_store_id=0); and 2 earlier ranges (store ids 1..4); lcm_grep reaches them"))
     return {"stub": stub, "raw": raw, "projected": projected["content"],
             "notice": survival_fit._NOTICE.format(n=9, first=1, last=9), "ranges": ranges,
-            "warning": survival_fit._WARNING_FITTED.format(n=9), "truncated": escalation._L3_TRUNCATION_MARKER}
+            "warning": survival_fit._WARNING_FITTED.format(n=9), "emergency": survival_fit._WARNING.format(n=9),
+            "truncated": escalation._L3_TRUNCATION_MARKER}
 
 
 @pytest.fixture(scope="module")
@@ -55,7 +56,7 @@ def shown(tmp_path_factory):
         w.summarize("s", rows[:2], f"The pier costs 40.\nExpand for details about: {TOPICS}")
         w.summarize("s", rows[2:4], "Boats leave at nine." + texts["truncated"] + "Boats return at ten.")
         w.summarize("s", rows[4:6], "Filtered replies.\n[Expand for details: ignored-dependent reply]")
-        for name in ("projected", "notice", "ranges", "warning", "raw"):
+        for name in ("projected", "notice", "ranges", "warning", "emergency", "raw"):
             w.say("s", "c", "user", f"{name}: {texts[name]}")
         w.say("s", "c", "assistant", "Let me look.", tool_calls=[
             {"id": call, "type": "function", "function": {"name": name, "arguments": '{"query": "pier"}'}}
@@ -116,6 +117,13 @@ def test_the_rest_of_the_prompt_is_As_word_for_word(shown):
 PIECES = ("; read with lcm_load_session, ", "; and {count} earlier ranges", "next_cursor, and ")
 
 
+def cut_all(text):
+    """Every rule at once; a piece of a stub or a notice stands behind the opening that binds a message's rules."""
+    for opening in ("[Externalized ", "[LCM survival fit: "):
+        text = bare._cut(opening + text, bare.SUMMARY_CUTS + bare.SYSTEM_CUTS + bare.MESSAGE_CUTS)
+    return text
+
+
 def test_a_new_hint_in_a_module_that_writes_prompts_is_seen():
     """Each text constant of those modules that names a tool of the product is one S cuts, or a known other use."""
     seen = 0
@@ -131,7 +139,7 @@ def test_a_new_hint_in_a_module_that_writes_prompts_is_seen():
         for text in parts:
             if bare.names().search(text) and "\\\\" not in text:  # patterns apart
                 seen += 1
-                left = bare.names().search(bare.cut(text.replace("{ref}", "r")))
+                left = bare.names().search(cut_all(text.replace("{ref}", "r")))
                 assert not left or any(piece in text for piece in PIECES), (name, text)
     assert seen >= 6
 
@@ -194,3 +202,83 @@ def test_S_changes_no_other_set_up():
     assert prompt.system_text(1.8e9) == prompt.system_text(1.8e9, prompt.ARMS["G"]) == \
         prompt.SYSTEM + " " + prompt.TODAY.format(date="2027-01-15")
     assert "tool_words?" in chain.RUN["cases"][0]["arms"]["S?"] and claude_route.ClaudeReader.name == "claude-p"
+
+
+HINTS = [  # an answer of one of the product's tools, and the same as S shows it
+    ('{"text": "Boats", "session_hint": "lcm_load_session(session_id=\'s\', anchor_store_id=4)"}', '{"text": "Boats"}'),
+    ('{"expand_hint":"lcm_expand(store_id=4)","text":"Boats"}', '{"text":"Boats"}'),
+    ('{"externalized_expand_hint" : "lcm_expand(store_id=4)", "n": 1}', '{"n": 1}'),
+    ('{"n": 1, "load_rest": [{"tool": "lcm_load_session", "session_id": "s", "time_from": 1}]}', '{"n": 1}'),
+    ('{"load_rest":[{"tool":"lcm_load_session","session_id":"s"}],"n":1}', '{"n":1}'),
+    ('{"expand_hint": "costs of the pier", "n": 1}', '{"expand_hint": "costs of the pier", "n": 1}'),  # topics
+    ('{"expand_hint": null, "n": 1}', '{"expand_hint": null, "n": 1}'),
+    ('{"load_rest": 3, "n": 1}', '{"load_rest": 3, "n": 1}'),
+    ('{"shortened_sections_note": "Open them with lcm_expand(node_id=...)."}', '{}'),
+    ('{"a_note": "Two boats."}', '{"a_note": "Two boats."}'),
+    ('{"text": "I ran lcm_grep."}', '{"text": "I ran tool."}'),
+    (json.dumps({"held": '{"n": 1, "expand_hint": "lcm_expand(store_id=4)"}'}), json.dumps({"held": '{"n": 1}'})),
+    (json.dumps({"held": json.dumps({"in": '{"expand_hint":"lcm_expand(store_id=4)","n":1}'})}),
+     json.dumps({"held": json.dumps({"in": '{"n":1}'})})),
+    ('[{"expand_hint": "lcm_expand(store_id=1)"}, {"expand_hint": "lcm_expand(store_id=2)", "t": "Boats"}]',
+     '[{}, {"t": "Boats"}]'),
+]
+
+
+@pytest.mark.parametrize("given, kept", HINTS)
+def test_a_field_that_proposes_a_call_goes_and_a_topic_stays(given, kept):
+    text, _ = bare.answer(given, "lcm_recall")
+    assert text == kept
+    json.loads(text)
+    assert bare.answer(given, "web_fetch") == (given, 0)  # an answer of another tool is no text of the product
+
+
+def test_what_a_cut_answer_still_says_of_a_call_is_counted():
+    text, renamed = bare.answer('{"n": 1, "expand_hint": "lcm_expand(store_id=', "lcm_recall")
+    assert text == '{"n": 1, "expand_hint": "tool(store_id=' and renamed == 1 and bare.left(text) == 1
+    assert bare.left("a stool (red), an lcm_grep and expand for details") == 2
+
+
+@pytest.fixture
+def tail(tmp_path):
+    """The newest messages of a made-up conversation as S and as A show them."""
+    def build(say):
+        with fixture.Clock() as clock_, ExitStack() as stack:
+            w = fixture.Writer(tmp_path / "store.sqlite3", tmp_path / "home", clock_, stack)
+            say(w)
+            turn = w.say("s", "c", "user", "What now?")
+        asof.build(tmp_path / "store.sqlite3", tmp_path / "home" / asof.PAYLOADS, turn, tmp_path / "m")
+        moment = prompt.Moment.from_folder(tmp_path / "m")
+        with clock.at(moment.t_time), moment:
+            tools = {arm: reader.Gate(arm, moment).definitions for arm in prompt.ARMS}
+            found = prompt.evidence(moment, {"question": "What now?"}, tools)
+            return [prompt.render(moment, found, arm, {}, tools.get(arm, [])) for arm in ("S", "A")]
+    return build
+
+
+def test_a_persons_and_the_agents_own_words_stay_whole(tail):
+    own = "Expand for details: the costs. Then read it with lcm_expand(externalized_ref=\"r\"); ref= is a word of mine."
+    s, a = tail(lambda w: [w.say("s", "c", role, f"{role}: {own}") for role in ("user", "assistant")])
+    assert s.sections["tail"] == a.sections["tail"] and s.sections["tail"].count(own) == 2
+    assert bare.left(s.user) == 4 and s.renamed == 0  # two in each message
+
+
+def test_an_answer_without_a_tools_name_takes_that_of_its_call(tail):
+    hint = '{"text": "Boats.", "expand_hint": "lcm_expand(store_id=4)", "by": "lcm_recall"}'
+
+    def say(w):
+        for call, name in (("c1", "lcm_recall"), ("c2", "web_fetch")):
+            w.say("s", "c", "assistant", "Let me look.", tool_calls=[
+                {"id": call, "type": "function", "function": {"name": name, "arguments": "{}"}}])
+            w.say("s", "c", "tool", hint, tool_call_id=call)
+    s, a = tail(say)
+    assert a.sections["tail"].count(hint) == 2
+    assert s.sections["tail"].count('{"text": "Boats.", "by": "tool"}') == 1 and s.sections["tail"].count(hint) == 1
+    assert s.renamed == 1 and bare.left(s.user) == 2
+
+
+@pytest.mark.parametrize("stop", sorted(claude_route.BAD_STOPS))
+def test_a_message_of_S_stopped_by_the_model_is_no_tried_call(built, tmp_path, places, stop):
+    """The stop stands on a message alone; the result ends in the ordinary way."""
+    steps = [{"call": "lcm_grep", "arguments": {}}, {"reply": "", "message": {"stop_reason": stop}}]
+    got, _, _ = session_of(tmp_path, places, built, [{"steps": steps}], arm="S")
+    assert got[0] == "route error"
