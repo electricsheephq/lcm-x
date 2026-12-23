@@ -1,6 +1,7 @@
 """One made-up prompt sent once for each model and effort: does the effort change what a session writes? The stream
 names no effort, so this is the only sign that the command line keeps to it."""
 
+from .asof import refuse_output
 from .claude_route import ClaudeReader
 from .prompt import Prompt
 from .reader import SESSION_SECONDS
@@ -24,6 +25,7 @@ def trial(account, models, efforts, folder, **options):
     """A line for each session: model, effort, output tokens (thinking included), seconds and how it ended."""
     import time
 
+    refuse_output(folder)
     folder.mkdir(mode=0o700)
     (folder / "route").mkdir(mode=0o700)
     lines = [f"{'model':20} {'effort':8} {'output tokens':>13} {'seconds':>8}  outcome"]
@@ -35,6 +37,7 @@ def trial(account, models, efforts, folder, **options):
             result = route.session(Prompt({"system": SYSTEM, "note": "", "summaries": "", "extra": "", "tail": "",
                                            "question": QUESTION}, []), [],
                                    {"private": str(folder / "route"), "home": "", "root": ""}, SESSION_SECONDS)
-            lines.append(f"{model:20} {effort:8} {result.usage['output_tokens']:>13} "
+            tokens = "unknown" if result.usage.get("usage_unknown") else result.usage["output_tokens"]
+            lines.append(f"{model:20} {effort:8} {tokens:>13} "
                          f"{time.monotonic() - started:>8.1f}  {result.outcome}")
     return "\n".join(lines) + "\n"

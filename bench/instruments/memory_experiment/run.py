@@ -1,5 +1,6 @@
 """The memory experiment: build one store as of each moment of a case file and check them (stage 1); on them,
-build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2).
+build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2); of a test in several runs,
+check them before the judge, judge them, and give the verdict.
 
     run.py survey --store STORE [--cases CASES]
     run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md [--carry-vectors]
@@ -10,11 +11,19 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
                  [--reader-model MODEL --reader-effort EFFORT] [--judge-model MODEL --judge-effort EFFORT]
                  [--arms ARM,ARM,...] [--seed N] [--only new] [--readers-only (then no --judge)]
-    run.py judge --out FOLDER (--items FILE | --run RUN [--run RUN ...] --cases CASES) --judge ROUTE [--judge-text FILE]
-                 [--judge-model MODEL --judge-effort EFFORT]
+                 [--like RUN [--another-reader]]
+    run.py check --run RUN [--run RUN ...] [--apart RUN] [--replaced RUN] --cases CASES --left-out LIST --page FILE
+                 --judge-text FILE --sheet-seed N --out CHECK
+    run.py judge --out FOLDER (--items FILE | --run RUN [--run RUN ...] --cases CASES --check CHECK) --judge ROUTE
+                 [--judge-text FILE] [--judge-model MODEL --judge-effort EFFORT]
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
     run.py join --out CASES --file SET=PATH [--file SET=PATH ...] [--promises IDS]
     run.py left-out --built OUT --cases CASES --out LIST [--window TOKENS] [--answers TOKENS] [--reserve TOKENS]
+    run.py second-sheet --run RUN [--run RUN ...] --judged FOLDER --cases CASES --left-out LIST --check CHECK --out SHEET
+    run.py verdict --run RUN [--run RUN ...] --judged FOLDER [--second FOLDER] --cases CASES --left-out LIST --check CHECK
+                 --sheet SHEET --filled FILE --page FILE --out OUT [--accept-code-change REASON] [--marked-by WHO]
+                 [--questions-by WHO]
+    run.py effort-trial --out OUT --model MODEL [--model MODEL ...] [--effort EFFORT ...]
     run.py read --out RUN [--person FILLED_SHEET]
 """
 import os
@@ -576,8 +585,10 @@ def _main(argv, command):
 
 
 def _interrupted(command=None):
-    print("memory experiment interrupted; " + ("remove its private working copy, or name new folders, before running it again"
-          if command == "stage0-local" else "run the same command to continue the run"), file=sys.stderr)
+    print("memory experiment interrupted; " + {
+        "stage0-local": "remove its private working copy, or name new folders, before running it again",
+        **dict.fromkeys(("effort-trial", "join", "left-out", "check", "second-sheet", "verdict"), "run it again with a new --out"),
+    }.get(command, "run the same command to continue the run"), file=sys.stderr)
     return 130
 
 
@@ -643,7 +654,8 @@ def _run(args):
                 from .trial import EFFORTS, trial
 
                 check_spacing(args.spacing)
-                report, failed = trial(_account(args), args.model, args.effort or EFFORTS, args.out, spacing=args.spacing), False
+                report, failed = trial(_account(args), args.model, args.effort or EFFORTS, args.out, spacing=args.spacing,
+                                       pressure_gate=_pressure(args)), False
             elif args.command == "check":
                 from . import before_judging
 
@@ -711,13 +723,13 @@ def _run(args):
         return int(failed)
     except (MemoryPressure, ExportTooLarge, RouteStop) as error:  # the large-store guards; the route's own stop
         if INTERRUPTS.pending():
-            return _interrupted()
+            return _interrupted(args.command)
         print(error.line, file=sys.stderr)
         return error.code
     except ProviderStop as error:
         line = str(error)  # made first: an interrupt counted on the stop's way out ends the run as the interrupt
         if INTERRUPTS.pending():
-            return _interrupted()
+            return _interrupted(args.command)
         print(line, file=sys.stderr)
         return 75
     except KeyboardInterrupt:  # after the child's group was proven gone
@@ -732,11 +744,11 @@ def _run(args):
         return 3
     except RehearsalError as error:
         if INTERRUPTS.pending():  # an interrupt counted in set-up ends the run as the interrupt
-            return _interrupted()
+            return _interrupted(args.command)
         print(f"memory experiment failed: {error}", file=sys.stderr)
     except Exception as error:  # Fail without printing store-derived exception text.
         if INTERRUPTS.pending():
-            return _interrupted()
+            return _interrupted(args.command)
         blocked = guard is not None and guard.attempted.is_set()
         print("memory experiment failed: " + ("socket attempt blocked" if blocked else
               f"during {args.command} ({type(error).__name__})"), file=sys.stderr)

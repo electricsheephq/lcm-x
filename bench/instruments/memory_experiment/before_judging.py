@@ -35,6 +35,7 @@ SESSIONS = {f"{arm}?": {"ran": int, "failed": int, "with_a_search_out_of_time": 
 RECORD = {"passed": bool, "conditions": [{"condition": CONDITIONS, "passed": bool}],
           "differing_pins": [PINNED], "sessions": SESSIONS, "sessions_apart": SESSIONS,
           "controls_naming_another_date": int, "runs": [read.keyed_hash], "apart": [read.keyed_hash],
+          "private": [read.keyed_hash],  # of each of these runs, in this order, the private files that were read here
           "cases_sha256": read.keyed_hash, "left_out_sha256": read.keyed_hash, "page_sha256": read.keyed_hash,
           "judge_text_sha256": read.keyed_hash, "sheet_seed": int,  # fixed here, before any mark: the judge's text, the draw
           "replaced": [read.keyed_hash], "second_look": bool,  # blocks run again; a judging of any of these runs began before
@@ -46,10 +47,10 @@ def digest(path):
     return sha256(Path(path).read_bytes()).hexdigest()
 
 
-def streams_name(run, record, model):
-    """Every session's own stream, read again apart from the run: one first message at least for each session that did not
-    fail (one that failed may have ended before it), and no message of another model in any."""
-    first = 0
+def streams_name(run, record, held, model):
+    """Every session's own stream, read again apart from the run: the one its private line names, no other session's, has
+    a first message unless the session failed (it may have ended before it), and no message of another model is in any."""
+    first = Counter()
     for path in (Path(run) / chain.PRIVATE / "route").glob("stream-*.jsonl"):
         for line in path.read_bytes().split(b"\n"):
             event = claude_route.read_event(line) if line.strip() else None
@@ -58,11 +59,15 @@ def streams_name(run, record, model):
             if event.get("type") == "system" and event.get("subtype") == "init":
                 if event.get("model") != model:
                     return False
-                first += 1
+                first[path.name] += 1
             if claude_route.other_model(event, model):
                 return False
-    ran = [*(entry for row in record["cases"] for entry in row["arms"].values() if "outcome" in entry), *record.get("control", [])]
-    return first >= sum(not failed(entry) for entry in ran) > 0
+    controls = chain.load(Path(run) / chain.PRIVATE / chain.CONTROL, {})
+    if record.get("control", []) != [controls[arm]["entry"] for arm in record["arms"] if arm in controls]:
+        return False
+    named = [line.get("stream") for line in [*(line for lines in held.values() for line in lines.values()), *controls.values()]
+             if "outcome" in line["entry"] and not failed(line["entry"])]
+    return 0 < len(named) == len(set(named)) and all(first[name] for name in named)
 
 
 def failed(entry):
@@ -178,7 +183,7 @@ def check(runs, apart, cases_path, list_path, out, *, page, judge_text, sheet_se
         wanted = expected[n >= len(runs)]
         named &= all(record.get(key) == wanted.get(key) for key in ("reader", "reader_model", "reader_effort"))
         if record["reader"] == "claude-p":
-            streamed &= streams_name(folders[n], record, wanted["reader_model"])
+            streamed &= streams_name(folders[n], record, held, wanted["reader_model"])
         control += sum(entry.get("date") != "the date of T" for entry in record.get("control", []))
         for row in record["cases"]:
             entry = by_number.get(row["case"], {})
@@ -207,6 +212,7 @@ def check(runs, apart, cases_path, list_path, out, *, page, judge_text, sheet_se
               "differing_pins": differing, "sessions": sessions, "sessions_apart": sessions_of(loaded[len(runs):])[0],
               "controls_naming_another_date": control,
               "runs": [sha for *_, sha in blocks], "apart": [sha for *_, sha in loaded[len(runs):]],
+              "private": [judging.private_sha(run) for run in folders],
               "cases_sha256": cases_sha, "left_out_sha256": digest(list_path),
               "page_sha256": digest(page), "judge_text_sha256": sha256(judge_text.encode()).hexdigest(),
               "sheet_seed": sheet_seed, "replaced": [sha for sha, _ in before], "second_look": any(
@@ -219,14 +225,17 @@ def check(runs, apart, cases_path, list_path, out, *, page, judge_text, sheet_se
     return record
 
 
-def passed_check(path, hashes, cases_sha):
-    """The check's record, when it passed for exactly these runs and this case file."""
+def passed_check(path, runs, cases_sha):
+    """The check's record, when it passed for exactly these runs, as they still are, and this case file."""
     record = read.load_public(Path(path), RECORD)
     if not record["passed"] or not all(entry["passed"] for entry in record["conditions"]) or \
             [entry["condition"] for entry in record["conditions"]] != list(CONDITIONS):
         raise RehearsalError("the check before the judging did not pass")
-    if sorted(hashes) != sorted(record["runs"] + record["apart"]) or record["cases_sha256"] != cases_sha:
+    hashes, checked = [digest(Path(run) / chain.READERS_PUBLIC) for run in runs], record["runs"] + record["apart"]
+    if sorted(hashes) != sorted(checked) or record["cases_sha256"] != cases_sha:
         raise RehearsalError("the check before the judging was made for other runs or another case file")
+    if dict(zip(hashes, map(judging.private_sha, runs))) != dict(zip(checked, record["private"])):
+        raise RehearsalError("a run's private files are not as the check read them")
     return record
 
 

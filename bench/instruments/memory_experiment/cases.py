@@ -19,7 +19,8 @@ from .run import CASE, KINDS, answer_ids, case_snapshot, folder
 IN_PROMPT, ASKED_BEFORE = "still in the prompt", "the question's own text is stored before T"
 WHERE = ("messages", "summary", "nowhere", "none")  # where the answer stands: in that order, the first that holds
 PINS = ("cases_sha256", "built", "counter", "window", "answers", "reserve", "checkout_commit", "checkout_source")
-LIST = {**dict.fromkeys(("cases_sha256", "built", "checkout_source"), read.keyed_hash), "checkout_commit": str,
+LIST = {**dict.fromkeys(("cases_sha256", "built", "checkout_source"), read.keyed_hash), 
+        "checkout_commit": lambda v: v is None or isinstance(v, str),
         "counter": ("exact", "estimate"), **dict.fromkeys(("window", "answers", "reserve"), int),
         "cases": [{"case": int, "id?": str, "turn": int, "kind": KINDS, "set?": ("old", "new"), "t_time?": read.number,
                    "reason?": asof.REASONS + prompt.CASE_REASONS, "out": [(IN_PROMPT, ASKED_BEFORE)],

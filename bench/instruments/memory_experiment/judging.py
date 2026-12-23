@@ -5,8 +5,11 @@ names a judged reply by its random id alone: which case and set-up it belongs to
 replies that code marked did not go to the judge; they stand there with run, case, set-up and mark, so the
 record is not for a second marker's eyes before the blind sheet is filled."""
 
+import fcntl
 import json
+import os
 import re
+import secrets
 from hashlib import sha256
 from pathlib import Path
 
@@ -115,6 +118,15 @@ def whole_run(run, cases_sha):
     return record, held, sha256((run / chain.READERS_PUBLIC).read_bytes()).hexdigest()
 
 
+def private_sha(run):
+    """One hash over what the check reads of a run beside its record: prompts and replies, state, control questions, streams."""
+    private = Path(run) / chain.PRIVATE
+    paths = [*(private / chain.CASES).glob("case-*.json"), private / chain.STATE, private / chain.CONTROL,
+             *(private / "route").glob("stream-*.jsonl")]
+    return sha256(json.dumps({str(path.relative_to(private)): sha256(path.read_bytes()).hexdigest()
+                              for path in paths if path.exists()}, sort_keys=True).encode()).hexdigest()
+
+
 # What became of each case of each set-up of a run: it goes to the judge, code marked it, its session failed, or no
 # prompt was made for it by rule.
 FATES = ("for_the_judge", "marked_by_code", "failed", "left_out")
@@ -147,7 +159,7 @@ def run_items(runs, cases_path, check_path=None):
     items, by_code, place, counts = [], [], [], {"set_ups_times_cases": 0, **dict.fromkeys(FATES, 0)}
     loaded = [whole_run(run, cases_sha) for run in runs]
     hashes = [sha for *_, sha in loaded]
-    check = passed_check(check_path, hashes, cases_sha) if check_path else {"apart": []}
+    check = passed_check(check_path, runs, cases_sha) if check_path else {"apart": []}
     belong_together([record for record, _, sha in loaded if sha not in check["apart"]],
                     [record for record, _, sha in loaded if sha in check["apart"]])
     for record, held, sha in loaded:
@@ -184,12 +196,24 @@ def begun(run):
 
 
 def judged_again(runs, check_sha):
-    """Whether one of the runs was judged under another check than this one, or by one judge into two folders."""
-    for entries in map(begun, runs):
+    """Whether one of the runs was judged under another check than this one, or by one judge into two folders. Every run's
+    list is read first, so that one that cannot be read is never passed over."""
+    for entries in [begun(run) for run in runs]:
         folders = {(json.dumps(entry["judge"], sort_keys=True), entry["folder"]) for entry in entries}
         if any(entry["check_sha256"] != check_sha for entry in entries) or len({judge for judge, _ in folders}) != len(folders):
             return True
     return False
+
+
+def add_begun(run, line):
+    """One more judging in the run's list, unless it stands there; two that begin at once wait for each other."""
+    path = Path(run) / chain.PRIVATE / BEGAN
+    with open(path.with_suffix(".lock"), "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if line not in (entries := begun(run)):
+            new = path.with_name(f"{path.stem}-{secrets.token_hex(4)}.json")
+            chain.write(new, [*entries, line])
+            os.replace(new, path)
 
 
 @reader.INTERRUPTS.counted()
@@ -228,8 +252,7 @@ def judge_folder(out, items, judge, source=None, *, judges=None):
         for run in own.get("folders", ()):  # before the first item is paid; going on in this folder adds nothing
             line = {"check_sha256": source["check_sha256"], "folder": sha256(key.encode()).hexdigest(),
                     "judge": {name: given[name] for name in ("judge", "judge_model", "judge_effort") if name in given}}
-            if line not in (entries := begun(run)):
-                chain.write(Path(run) / chain.PRIVATE / BEGAN, [*entries, line])
+            add_begun(run, line)
         chain.judge_all(judge, [item for item in items if item["id"] not in judged or item["id"] in repeated],
                         judged, repeated, private, {})
         record = {**given, "items_sha256": state["items_sha256"], "items": len(items), "checkout_source": state["checkout_source"],

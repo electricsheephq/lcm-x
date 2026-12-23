@@ -288,7 +288,7 @@ def second_sheet(runs, judge_folder, cases_path, list_path, check_path, out):
     with private_file(Path(out) / "sheet.jsonl") as stream:
         marks.write_lines(stream, rows)
     with private_file(Path(out) / "key.json") as stream:
-        json.dump({"seed": check["sheet_seed"], "check_sha256": digest(check_path),
+        json.dump({"seed": check["sheet_seed"], "check_sha256": digest(check_path), "sheet_sha256": digest(Path(out) / "sheet.jsonl"),
                    "checkout_source": chain.checkout_source(), "rows": key}, stream)
     return len(rows)
 
@@ -316,11 +316,14 @@ def second_marker(sheet, filled, readings, check_sha):
 
 
 def own_sheet(sheet, readings, listed, check):
-    """Refuse a sheet that is not the draw the check fixed before any mark; else the code that drew it."""
+    """Refuse a sheet that is not the draw the check fixed before any mark, or not as it was written; else the code that
+    drew it."""
     held = json.loads((Path(sheet) / "key.json").read_text(encoding="utf-8"))
     if held.get("seed") != check["sheet_seed"] or sorted((row["arm"], row["item"]) for row in held["rows"].values()) != sorted(
             (arm, line["id"]) for arm, lines in drawn(readings, listed, check["sheet_seed"]).items() for line in lines):
         raise RehearsalError("the sheet is not the one the check's seed draws")
+    if held.get("sheet_sha256") != digest(Path(sheet) / "sheet.jsonl"):
+        raise RehearsalError("the blind sheet was changed after it was drawn")
     return held.get("checkout_source")
 
 
@@ -328,7 +331,7 @@ def inputs(runs, judge_folder, cases_path, list_path, check_path):
     """The case file, the list, the check, a judging of these runs, and what the runs share (one of their records)."""
     whole, cases_sha = chain.case_snapshot(cases_path)
     listed = read.load_public(Path(list_path), cases.LIST)
-    check = passed_check(check_path, [digest(Path(run) / chain.READERS_PUBLIC) for run in runs], cases_sha)
+    check = passed_check(check_path, runs, cases_sha)
     judged = read.load_public(Path(judge_folder) / judging.PUBLIC, judging.RECORD)
     if check["left_out_sha256"] != digest(list_path) or judged.get("check_sha256") != digest(check_path):
         raise RehearsalError("the list or the judging does not belong to this check")
@@ -389,8 +392,8 @@ def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled
         raise RehearsalError("a code change is accepted with its reason, and only where the code changed")
     if record["other_code_in"] and not accept:
         record["result"] = CHANGED
-    record.update(given, follows=FOLLOWS[record["result"]],
-                  second_look=check["second_look"] or judging.judged_again(runs, digest(check_path)))
+    again = judging.judged_again(runs, digest(check_path))  # read whatever the check says: a broken list stops the verdict
+    record.update(given, follows=FOLLOWS[record["result"]], second_look=check["second_look"] or again)
     record["pins"] = {"check": digest(check_path), "cases": check["cases_sha256"], "left_out": check["left_out_sha256"],
                       "page": check["page_sha256"], "runs": check["runs"], "apart": check["apart"], "replaced": check["replaced"],
                       "sheet": {"seed": check["sheet_seed"], "filled_sha256": digest(filled)},
@@ -453,7 +456,7 @@ def render(record):
               f"{100 * marker['moved']:.1f} points; second judge needed: {'yes' if marker['second_judge_needed'] else 'no'}.",
               f"The sheet was marked by: {record['marked_by'] or 'not given'}. The questions were written by: "
               f"{record['questions_by'] or 'not given'}.",
-              "Additions in right replies: counted apart, see the additions record.",
+              "Additions in right replies: counted in a pass of its own after the marks; NOT part of this record.",
               "Every session once: " + "; ".join(f"{k.replace('_', ' ')} {n}" for k, n in record["counts"].items()),
               "Blocks by login: " + ("all under one" if len(record["blocks_by_login"]) == 1 else "; ".join(
                   f"{', '.join(map(str, group))} under {'one' if not n else 'another'}"

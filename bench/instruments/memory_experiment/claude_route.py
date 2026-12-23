@@ -1354,6 +1354,7 @@ class ClaudeReader(_Claude, SessionRoute):
         names = [PREFIX + tool["name"] for tool in tools]
         work = Path(spec["private"])
         tag = secrets.token_hex(6)
+        self.stream = f"stream-{tag}.jsonl"  # of the session asked last: its private line names it
         log_path, spec_path = work / f"gate-{tag}.jsonl", work / f"gate-{tag}.json"
         if tools:
             private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
@@ -1421,7 +1422,7 @@ class ClaudeReader(_Claude, SessionRoute):
         command = self.flags(self.server_config(str(spec_path), spec["home"]) if tools else None, prompt.system)
         try:
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
-                                                        work / f"stream-{tag}.jsonl", deadline=started + seconds,
+                                                        work / self.stream, deadline=started + seconds,
                                                         left=work.parent / LEFT,
                                                         later=(lambda: waited(log_path)) if spec.get("vectors") else None)
         except Exception as error:  # Stuck (3) and a stop keep their place; then the route's stop; then the rest
