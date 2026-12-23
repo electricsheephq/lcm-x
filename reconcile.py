@@ -1283,42 +1283,32 @@ class ReconcileMixin:
 
         Hermes (``gateway.message_timestamps``) shows a send time before a user row in the turn it is sent in and in a
         chat it loads, and takes it off when that turn ends. It is one row either way, so it is read as it is stored: a
-        stored row of this chat with its very clock and its very text, with the time or without. Each stored row is one
-        row of the list, and any other row stays as it is shown. A time before LCM's own block goes, or the block would be
+        stored row of this chat with its very clock and its words, with the time or without. Each stored row is one row
+        of the list, and any other row stays as it is shown. A time before LCM's own block goes, or the block would be
         the person's words, unless an older version stored it that way. A block alone is never read with a time.
         The ``budget`` of a compaction gets the way back. The chat is checked last, so nothing here can go into another."""
         bound, read = self._list_binding(), {}
         try:
-            shown = messages if bound[0] and shows_send_times() else ()
+            shown, sent = messages if bound[0] and shows_send_times() else (), {}
             of_parts = {_clock(message) for message in shown if message.get("role") == "user" and type(message.get("content")) is not str}
-            sent = {index: row for index, message in enumerate(shown) if (row := _sent_row(message)) is not None}
-            stored = self._store.find_user_texts_at(bound[1], bound[0], [clock for clock, _text in sent.values()]) if sent else {}
-            left = {clock: Counter(text for text in texts if clock not in of_parts or not _can_be_parts(text))
-                    for clock, texts in stored.items()}
-            pointers = {clock: [text for text in texts if "[Externalized " in text] for clock, texts in left.items()}
+            for index, message in enumerate(shown):
+                if (row := _sent_row(message)) is not None:
+                    sent.setdefault(row[0], []).append((index, row[1]))
+            stored = self._store.find_user_texts_at(bound[1], bound[0], [*sent]) if sent else {}
             proof, file_text = lru_cache(maxsize=None)(self._active_emission_proof), lru_cache(maxsize=None)(self._user_text_in)
-
-            def taken(clock, text):
-                """One stored row with this text, in the row or in its file, if there is one. No other row of the list gets it."""
-                rows = left.get(clock) or Counter()
-                kept = text if rows[text] > 0 else next((kept for kept in pointers.get(clock, ()) if rows[kept] > 0
-                                                         and self._is_in_a_file(text, kept, file_text)), None)
-                if kept is not None:
-                    rows[kept] -= 1
-                return kept is not None
-
-            # The rows that are stored as they are shown come first, so that none of those is taken for another one.
-            sent = {index: (*row, prefix) for index, row in sent.items()
-                    if not taken(*row) and (prefix := host_send_time(messages[index]["timestamp"]))}
-            for index, (clock, text, prefix) in list(sent.items()):
-                other = text[len(prefix):] if text.startswith(prefix) else prefix + text
-                if taken(clock, other):
-                    del sent[index]
-                    if self._behind_own_block(text, proof) != "":
-                        read[index] = _with_text(messages[index], text, other)
-            for index, (_clock_, text, prefix) in sent.items():
-                if text.startswith(prefix) and self._behind_own_block(text[len(prefix):], proof) is not None:
-                    read[index] = _with_text(messages[index], text, text[len(prefix):])
+            for clock, rows in sent.items():
+                texts = [text for text in stored.get(clock, ()) if clock not in of_parts or not _can_be_parts(text)]
+                if texts == [text for _index, text in rows] or not (prefix := host_send_time(messages[rows[0][0]]["timestamp"])):
+                    continue  # all of them are stored as they are shown, or the host shows no time for this clock
+                known = self._stored_texts_in_order(rows, texts, prefix, file_text)
+                for index, text in rows:
+                    timed, kept = text.startswith(prefix), known.get(index)
+                    if kept is None:  # a new row: only the time before LCM's own block goes
+                        kept = text[len(prefix):] if timed and self._behind_own_block(text[len(prefix):], proof) is not None else text
+                    elif not timed and not kept.startswith(prefix):
+                        kept = text  # no time here and in the store: left to the match of the rows, as in a list that never had one
+                    if kept != text and (timed or self._behind_own_block(text, proof) != ""):  # the block alone never gets a time
+                        read[index] = _with_text(messages[index], text, kept)
         except Exception as exc:  # no store or no host to ask proves nothing: the rows stay as they are shown
             logger.debug("LCM could not look up the send times of stored rows: %s", type(exc).__name__)
             read = {}
@@ -1374,16 +1364,53 @@ class ReconcileMixin:
         return as_shown
 
     @staticmethod
-    def _is_in_a_file(text, kept, file_text) -> bool:
-        """The stored user row ``kept`` points to a file with this text, or to files with the long parts of it. No file is
-        read for a text of another length. ``file_text(ref, *kinds)``: what the file of a user row of this chat holds, or None."""
+    def _stored_texts_in_order(rows, texts, prefix, file_text) -> dict:
+        """{index: the text of its stored row} for the user rows ``[(index, text)]`` of one clock and the stored ``texts`` of
+        it, a long one as its file has it. ``prefix``: the time that the host shows for the clock. Hermes loads a text without
+        the whitespace at its edges and then puts the time in front, so a stored row is the same one when only those two
+        differ. Rows with the same words go in order. More of them here than there: the last ones are new. Fewer: the first
+        ones left the list, or those that differ more. As many: they are the same ones. If one of them left the list and
+        another was sent in the same second, nothing here tells the two apart, and the new one is taken for the old one."""
+        def bare(text):
+            return text[len(prefix):] if text.startswith(prefix) else text
+
+        def words(text):  # a text of blanks alone is known by them
+            return bare(text).strip() or bare(text)
+
+        here, there, long, taken, found = {}, {}, set(), set(), {}
+        for index, text in rows:
+            here.setdefault(words(text), []).append((index, text))
+        for place, text in enumerate(texts):
+            there.setdefault(words(text), []).append((place, text))
+            others = [len(said) for said in here if said != words(text)] if "[Externalized " in text else ()
+            if others and (whole := ReconcileMixin._text_in_files(text, file_text, min(others).__le__)) is not None:
+                there.setdefault(words(whole), []).append((place, whole))
+                long.add(words(whole))
+        for said in sorted(here, key=lambda said: said not in long):  # a pasted pointer does not get the row of the long text
+            same, left = here[said], [row for row in there.get(said, ()) if row[0] not in taken]
+            for before in range(min(len(same), len(left)) - 1, -1, -1):  # from the last one; those before it need a row each
+                index, text = same[before]
+                room = range(len(left) - 1, before - 1, -1)
+                at = next((at for alike in (text.__eq__, lambda whole: bare(whole) == bare(text)) for at in room
+                           if alike(left[at][1])), room[0])
+                place, found[index] = left[at]
+                taken.add(place)
+                del left[at:]
+        return found
+
+    @staticmethod
+    def _text_in_files(kept, file_text, fits) -> Optional[str]:
+        """The text of the stored user row ``kept`` that points to a file with it, or to files with the long parts of it. None
+        for any other row and for a text whose length does not ``fits``: no file is read for that one. ``file_text(ref,
+        *kinds)``: what the file of a user row of this chat holds, or None."""
         if whole := _USER_TEXT_RE.match(kept):
-            return (int(whole[1]) == len(text) and is_externalized_placeholder(kept)
-                    and file_text(extract_externalized_ref(kept), "raw_payload", "media_payload") == text)
+            return (file_text(extract_externalized_ref(kept), "raw_payload", "media_payload")
+                    if fits(int(whole[1])) and is_externalized_placeholder(kept) else None)
         parts = list(_USER_TEXT_PART_RE.finditer(kept))
-        if not parts or len(kept) + sum(int(part[1]) - len(part[0]) for part in parts) != len(text):
-            return False
-        return _USER_TEXT_PART_RE.sub(lambda part: file_text(part[2], "ingest_payload") or "", kept) == text
+        if (not parts or not fits(len(kept) + sum(int(part[1]) - len(part[0]) for part in parts))
+                or any(file_text(part[2], "ingest_payload") is None for part in parts)):
+            return None
+        return _USER_TEXT_PART_RE.sub(lambda part: file_text(part[2], "ingest_payload"), kept)
 
     def _user_text_in(self, ref, *kinds) -> Optional[str]:
         """What the file holds, when LCM wrote it for a user row of this chat. A person can paste a pointer to any other."""

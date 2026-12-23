@@ -14,9 +14,9 @@ from hermes_lcm import host_uid_emit
 from hermes_lcm.engine import LCMEngine
 
 from tests.invariants import test_issue_3211_stuck_window_reset as stuck
-from tests.test_host_time_prefix_summary import an_older_version, hermes as hermes, stamped
+from tests.test_host_time_prefix_summary import an_older_version, hermes as hermes, loaded, stamped
 from tests.test_issue_1162_retained_escape import lines as lines
-from tests.test_issue_1674_known_ids import PAD, Chat, deepcopy, loaded, opened, started, stored
+from tests.test_issue_1674_known_ids import PAD, Chat, deepcopy, opened, started, stored
 from tests.test_issue_581_582_store_complete_survival import summaries as summaries
 
 pytestmark = pytest.mark.issue(3774)
@@ -57,10 +57,13 @@ def talked(path, show, turns, compacted, said=None):
     return chat, loaded(rows)
 
 
-def test_the_store_is_the_same_with_and_without_the_hosts_times(tmp_path, summaries):
+@pytest.mark.parametrize("edges", ["{}", "{}\n", "\n {}"], ids=["words", "a line", "blanks in front"])
+def test_the_store_is_the_same_with_and_without_the_hosts_times(tmp_path, summaries, edges):
+    said = {number: edges.format(f"and lamp {number}?") for number in (2, 7, 8, 12, 17)}
+
     def lived(path, show):
         """(stored rows, rows behind the summaries), each as role and text without the host's time."""
-        _chat, rows = talked(path, show, 18, (8, 14))
+        _chat, rows = talked(path, show, 18, (8, 14), said)
         with opened(path) as engine:
             engine.ingest(deepcopy(show(rows)))
             kept = {row["store_id"]: (row["role"], TIME.sub("", str(row["content"])))

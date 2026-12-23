@@ -1627,7 +1627,8 @@ class CompactionMixin:
                                     "LCM depth target missed: target=%d whole_prompt_after=%d leaves=%d reason=%s figure=estimate",
                                     sweep["depth_target_tokens"], whole_prompt, sweep["leaf_passes"], sweep["stop_reason"],
                                 )
-                        self._finish_foreground_budget(budget, returned, current_tokens if (current_tokens or 0) > 0 else messages,
+                        observed = current_tokens if (current_tokens or 0) > 0 else self._as_the_host_shows(messages, budget)
+                        self._finish_foreground_budget(budget, returned, observed,
                                                        automatic=automatic and exit_written and not self._compaction_is_closing())
             finally:
                 if thread_context is not None:

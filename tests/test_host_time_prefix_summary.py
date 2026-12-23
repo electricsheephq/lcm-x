@@ -2,9 +2,9 @@
 sent in and in every chat it loads, LCM's own summary block included, and takes the time off when the turn ends. LCM's
 block must stay generated context, or the next summary reads LCM's own text as the person's words. A person's message is
 one row, with the time and without it."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
-from itertools import count
+from itertools import count, product
 import json
 import re
 from shutil import copytree
@@ -22,8 +22,11 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
 
 from tests import test_issue_534_recovery_descriptors as recovery
+from tests import test_issue_1162_retained_escape as stuck
 from tests.invariants.test_p0_sidecar_ingest import STEER_OPEN
-from tests.test_issue_1674_known_ids import Chat, _state_db, deepcopy, lived, loaded, opened, started, stored
+from tests import test_issue_1674_known_ids as known_ids
+from tests.test_issue_1162_retained_escape import lines as lines
+from tests.test_issue_1674_known_ids import Chat, _state_db, deepcopy, lived, opened, started, stored
 from tests.test_issue_581_582_store_complete_survival import summaries as summaries
 
 pytestmark = pytest.mark.issue(3774)
@@ -47,6 +50,12 @@ def hermes(monkeypatch):
     monkeypatch.setitem(sys.modules, stamps.__name__, stamps)
     monkeypatch.setitem(sys.modules, clock.__name__, clock)
     monkeypatch.setattr(message_content, "_host_time", None, raising=False)  # looked up once per process
+
+
+def loaded(rows):
+    """The rows of a chat that Hermes loads. It takes the whitespace at the edges of a text off, then the time goes in front."""
+    return [{**row, "content": row["content"].strip()} if row["role"] in ("user", "assistant") and isinstance(row["content"], str)
+            else row for row in known_ids.loaded(rows)]
 
 
 def stamped(rows):
@@ -168,23 +177,29 @@ def test_the_overflow_note_is_not_stored_behind_a_time_either(tmp_path, monkeypa
     engine.shutdown()
 
 
-def test_the_prompt_is_stored_once_when_the_host_takes_its_time_off_after_the_turn(tmp_path, summaries):
-    """Hermes sends the live prompt with its time and, when the turn ends, puts the clean text back on the same row."""
+@pytest.mark.parametrize("early", [True, False], ids=["stored in the turn", "stored at its end"])
+@pytest.mark.parametrize("words", ["please look at lamp {}", "please look at lamp {}\n", "\n  please look at lamp {} \n\n"],
+                         ids=["words", "a line", "blanks around it"])
+def test_the_prompt_is_stored_once_when_the_host_takes_its_time_off_after_the_turn(tmp_path, summaries, words, early):
+    """Hermes sends the live prompt with its time and, when the turn ends, puts the clean text back on the same row. The
+    next turn loads the chat, and then the whitespace at the edges is gone too."""
     chat, path = Chat(), tmp_path / "chat"
     lived(path, chat)
     rows = loaded(chat.rows[:-2])
     for number in range(3):
-        prompt = chat.row(f"live-{number}", "user", f"please look at lamp {number}")
+        prompt = chat.row(f"live-{number}", "user", words.format(number))
         with opened(path) as engine:
             before = len(stored(engine))
             live = stamped([*rows, prompt])
-            engine.ingest(deepcopy(live))
+            if early:
+                engine.ingest(deepcopy(live))
             live[-1]["content"] = prompt["content"]
             answer = chat.row(f"live-{number}-answer", "assistant", f"lamp {number} is fine")
             engine.ingest(deepcopy([*live, answer]))
-            added = [r[1] for r in stored(engine)[before:]]
-        assert len([c for c in added if f"lamp {number}" in str(c)]) == 2, added
-        rows = [*rows, prompt, {k: v for k, v in answer.items() if k != "timestamp"}]
+            added = stored(engine)[before:]
+        assert len(texts(added)) == 1 and f"lamp {number}" in texts(added)[0], added
+        assert [row[1] for row in added].count(answer["content"]) == 1, added
+        rows = loaded([*rows, prompt, answer])
 
 
 WAYS_IN = {
@@ -230,7 +245,7 @@ def test_a_stopped_turn_is_not_lost(tmp_path, before, after):
 @pytest.mark.parametrize("before, after", [(stamped, stamped), (stamped, list), (list, stamped)],
                          ids=["times on", "times turned off", "times turned on"])
 @pytest.mark.parametrize("words, stored_as", [
-    ("amber lilac ochre " * 17_000, "[Externalized payload: kind=raw_payload"),
+    ("amber lilac ochre " * 17_000 + "ok?", "[Externalized payload: kind=raw_payload"),
     (f"look: data:image/png;base64,{'QUJDREVG' * 9_000} ok?", "[Externalized payload: kind=media_payload"),
     (f"look: {'QUJDREVG' * 9_000} ok?", "ok?"),
 ], ids=["a long text", "a picture in it", "a file in it"])
@@ -249,6 +264,110 @@ def test_a_long_text_is_one_row_with_its_time_and_without(tmp_path, summaries, m
         pointer = {**next(row for row in rows if row["content"] == words), "content": first[1]}
         monkeypatch.setattr(reconcile, "load_externalized_payload", lambda *a, **k: pytest.fail("the row is known without its file"))
         assert read_by(engine, [*stamped([pointer]), chat.row("new", "user")])[0]["content"] == first[1]
+
+
+@pytest.mark.parametrize("before, after", [(stamped, stamped), (stamped, list), (list, stamped), (list, list)],
+                         ids=["times on", "times turned off", "times turned on", "no times"])
+@pytest.mark.parametrize("words", [
+    "the lamp?\n", "\n  the lamp?", "\n" + "amber lilac ochre " * 17_000 + "\n", f"\n look: {'QUJDREVG' * 9_000} ok? \n",
+    "what is [Externalized payload: kind=raw_payload; role=user; chars=5; ref=a.json]?\n",
+], ids=["a line", "blanks in front", "a long text", "a file in it", "about a pointer"])
+def test_whitespace_at_the_edges_of_a_text_makes_no_second_row(tmp_path, before, after, words):
+    """LCM stores a text as it was sent. Hermes loads it without the whitespace at its edges, then puts the time in front."""
+    chat = Chat()
+    rows = [*chat.turn("edges", texts=(words, None, None)), *chat.turn("last")]
+    started(tmp_path, before(rows))
+    for number in range(2):
+        rows = [*loaded(rows), chat.row(f"after-{number}", "user")]
+        assert [row[0] for row in started(tmp_path, after(rows))] == ["user"]
+
+
+@pytest.mark.parametrize("before", [stamped, list], ids=["times on", "times turned on"])
+@pytest.mark.parametrize("said", [["hi", "\n hi\n"], ["hi\n", " hi"], ["hi\n"], [" hi", "hi\n", " hi"]],
+                         ids=["words first", "blanks in both", "one row", "in turn"])
+def test_texts_of_one_second_that_differ_by_blanks_have_a_row_each(tmp_path, before, said):
+    """The host loads them all as the same words. Those words once more are a new row, and it is stored at once."""
+    rows = [row for at, text in enumerate(said) for row in (asked(text, f"A{at}"), {**OK, "content": f"answer {at}"})]
+    started(tmp_path, before(rows))
+    assert [row[:2] for row in started(tmp_path, stamped([*loaded(rows), asked("hi", "C")]))] == [("user", SHOWN + "hi")]
+
+
+@pytest.mark.parametrize("cold", [True, False], ids=["loaded before each turn", "one process"])
+@pytest.mark.parametrize("said", [["yes"] * 3, ["hi\n", "hi", "hi\n"], [" hi", "hi\n", " hi"]], ids=["the same", "blanks", "blanks in turn"])
+def test_messages_of_one_second_with_the_same_words_are_stored_once_each_and_in_order(tmp_path, said, cold):
+    """Whichever of the turns store their message as they start, with its time, and which ones at their end, without it."""
+    for early in product((True, False), repeat=len(said)):
+        path, chat, rows = tmp_path / "".join("ny"[at] for at in early), [], []
+        with ExitStack() as stack:
+            engine = None
+            for number, text in enumerate(said):
+                if engine is None or cold:
+                    stack.pop_all().close()
+                    engine, rows = stack.enter_context(opened(path)), stamped(loaded(deepcopy(chat)))
+                prompt, answer = asked(text, f"U{number}"), {**OK, "content": f"answer {number}"}
+                live, before = stamped([*rows, prompt]), len(stored(engine))
+                if early[number]:
+                    engine.ingest(deepcopy(live))
+                    assert [row[:2] for row in stored(engine)[before:]] == [("user", SHOWN + text)], (early, number)
+                live[-1]["content"] = text
+                rows = [*live, answer]
+                engine.ingest(deepcopy(rows))
+                assert [row[1].removeprefix(SHOWN) for row in stored(engine)[before:]] == [text, answer["content"]], (early, number)
+                chat += [prompt, answer]
+
+
+@pytest.mark.parametrize("shown, read", [
+    ([SHOWN + "hi"] * 4, [" hi", SHOWN + "hi", "hi", SHOWN + "hi"]), ([SHOWN + "hi"] * 3, [" hi", SHOWN + "hi", "hi"]),
+    ([SHOWN + "hi", "hi"], [SHOWN + "hi", "hi"]), ([SHOWN + " hi"], [" hi"]), ([SHOWN + "hi\n"], ["hi"]),
+    ([SHOWN + "hi"], [SHOWN + "hi"]), ([SHOWN + "hi"] * 2, [" hi", SHOWN + "hi"]),
+], ids=["one more", "all", "the last two", "the first one by its blanks", "none by its text",
+        "the one between by its time", "the first two, in order"])
+def test_rows_of_one_second_with_the_same_words_go_in_order(tmp_path, shown, read):
+    """When the list has fewer of them than the store, the text says which ones they are, and if it does not, they are the last."""
+    started(tmp_path, [row for at, text in enumerate([" hi", SHOWN + "hi", "hi"]) for row in (asked(text, f"A{at}"), OK)])
+    with opened(tmp_path) as engine:
+        assert [row["content"] for row in read_by(engine, [asked(text) for text in shown])] == read
+
+
+@pytest.mark.parametrize("gone", [2, 0, 1], ids=["the last one", "the first one", "the one between"])
+@pytest.mark.parametrize("times", [False, pytest.param(True, marks=pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="#3774, a limit: only the host's id tells the new message from the one that is gone"))],
+    ids=["without times", "with times"])
+def test_a_message_sent_in_the_second_of_one_that_is_gone_is_stored(tmp_path, times, gone):
+    """Three messages of one second with the same words, the one between with a blank in front. One of them leaves the list,
+    and another is sent in that very second. Behind the time the list is the one of a chat that still has the old one, which
+    must not be stored again, so the new one is taken for it. Without times that is so for three equal texts only."""
+    show, chat = stamped if times else deepcopy, []
+    for number, text in enumerate(["hi", " hi", "hi"]):
+        with opened(tmp_path) as engine:
+            rows = show(loaded(deepcopy(chat)))
+            chat += [asked(text, f"U{number}"), {**OK, "content": f"answer {number}"}]
+            engine.ingest([*rows, *deepcopy(chat[-2:])])
+    del chat[2 * gone:2 * gone + 2]
+    with opened(tmp_path) as engine:
+        before = len(stored(engine))
+        engine.ingest(show([*loaded(deepcopy(chat)), asked("hi", "NEW")]))
+        assert [row[1] for row in stored(engine)[before:] if row[0] == "user"] == [SHOWN * times + "hi"]
+
+
+def test_a_row_with_a_time_is_read_with_the_blanks_it_is_stored_with(tmp_path):
+    """One without, here and in the store, is left to the match of the rows, as in a chat that never had a time. Blanks are
+    no text to know."""
+    kept = ["\n hi \n", f"{SHOWN}yes\n", " no\n", f"{SHOWN}\n", f"{SHOWN}\tso\n"]
+    started(tmp_path, [row for at, text in enumerate(kept) for row in (asked(text, f"A{at}"), OK)])
+    with opened(tmp_path) as engine:
+        assert read_by(engine, rows := [asked("hi"), OK, asked("\t"), OK, asked(SHOWN)]) is rows
+        rows = read_by(engine, shown := [asked("hi"), asked(f"{SHOWN}yes"), asked(f"{SHOWN}no"), asked("so")])
+        assert [row["content"] for row in rows] == ["hi", *kept[1:3], kept[4]]
+        assert engine._way_back(shown, rows)(rows) == shown
+
+
+def test_no_file_is_read_for_a_text_that_is_longer_than_what_it_holds(tmp_path, monkeypatch):
+    long = "amber lilac ochre " * 17_000
+    started(tmp_path, [asked(long, "A"), OK])
+    monkeypatch.setattr(reconcile, "load_externalized_payload", lambda *a, **k: pytest.fail("the text cannot be in it"))
+    with opened(tmp_path) as engine:
+        assert read_by(engine, rows := [asked(f"{SHOWN}{long} and the lamp", "B"), OK]) is rows
 
 
 @pytest.mark.parametrize("show", [stamped, list], ids=["times still on", "times turned off"])
@@ -274,8 +393,8 @@ def test_rows_an_older_version_stored_behind_a_time_are_not_stored_again(tmp_pat
     assert len(added) == 2 or request.node.callspec.params["id_mode"] == "off", added
 
 
-@pytest.mark.parametrize("words", ["", "\n\nand the lamp?", f"\n\nread this: {'QUJDREVG' * 512}"],
-                         ids=["the block alone", "a question behind it", "a file in the question behind it"])
+@pytest.mark.parametrize("words", ["", "\n", "\n\nand the lamp?", f"\n\nread this: {'QUJDREVG' * 512}"],
+                         ids=["the block alone", "a line behind it", "a question behind it", "a file in the question behind it"])
 def test_our_block_that_an_older_version_stored_behind_a_time(tmp_path, summaries, monkeypatch, words):
     """With the times on it is known by that row. Once they are off, the block alone is LCM's own again: with a time it
     would be a text of the person. With a question behind it, it is the person's row, and that is read as it is stored."""
@@ -287,11 +406,11 @@ def test_our_block_that_an_older_version_stored_behind_a_time(tmp_path, summarie
         engine.ingest(stamped([shown, OK]))
         assert any(text.startswith(stamped([block])[0]["content"]) for text in texts(stored(engine)))
     for show in (stamped, list):
-        assert texts(started(path, show([dict(shown), OK]))) == []
+        assert texts(started(path, show(loaded([shown, OK])))) == []
     with opened(path) as engine:
-        read = [read_by(engine, show([dict(shown), OK]))[0]["content"] for show in (stamped, list)]
+        read = [read_by(engine, show(loaded([shown, OK])))[0]["content"] for show in (stamped, list)]
     timed = stamped([shown])[0]["content"]
-    assert read == [timed, timed if words else shown["content"]]
+    assert read == [timed, timed if words.strip() else block["content"]]
 
 
 class BrokenClock(dict):
@@ -440,7 +559,12 @@ def test_two_rows_of_one_second_that_differ_by_the_time_stay_two(tmp_path, first
     started(tmp_path, rows)
     rows += [asked(then + "hi", "B"), OK]
     with opened(tmp_path) as engine:
-        assert read_by(engine, rows) is rows and read_by(engine, back := rows[::-1]) is back
+        assert read_by(engine, rows) is rows
+        # The order says which one is stored, not the text. The other way round, this is the list of a chat in which the same
+        # words were sent twice in one second: the stored row, which the host shows the other way by now, then the new one.
+        # By the text the new one would be the stored one, and the answers would be stored again at every load
+        # (test_messages_of_one_second_with_the_same_words_are_stored_once_each_and_in_order).
+        assert [row["content"] for row in read_by(engine, rows[::-1])] == ["ok", first + "hi", "ok", first + "hi"]
     assert texts(started(tmp_path, rows)) == [then + "hi"]
     assert started(tmp_path, rows) == []
 
@@ -729,6 +853,26 @@ def test_the_report_of_a_pass_counts_the_times(tmp_path, summaries):
         assert report["whole_prompt_tokens_after"] == engine._survival_measure(out) + report["fixed_load_tokens"]
 
 
+@pytest.mark.parametrize("id_mode", ["shadow", "on"], indirect=True)  # the id proves which row is out of its place
+def test_a_pass_that_is_too_large_only_with_the_times_counts_as_stuck(tmp_path, summaries, lines, monkeypatch):
+    """``zero_leaf_streak`` in ``lcm_status`` and the doctor: passes over the limit that wanted a summary and stored none. A
+    host that gives no size of its own gets the size of the list with the times."""
+    monkeypatch.setattr(LCMEngine, "_retained_escape_enabled", False)
+    engine, view = stuck._reorder(tmp_path, False)
+    try:
+        view, _trace = stuck._passes(engine, view, 1, lines)  # the row that is out of its place stops the passes after this one
+        sent = [stamped([row])[0] if row.get("timestamp") else row for row in view]
+        engine.threshold_tokens = count_messages_tokens(sent) - 1
+        assert count_messages_tokens(view) < engine.threshold_tokens
+        for passes in (1, 2):
+            engine.compress(deepcopy(sent))
+            engine._clear_persisted_no_progress_hold()
+            engine._no_progress_hold = None
+            assert stuck._streak(engine) == passes
+    finally:
+        engine.shutdown()
+
+
 @pytest.mark.parametrize("block", [False, True], ids=["a question", "LCM's own block"])
 def test_a_pass_that_changes_nothing_returns_the_list_of_the_host(tmp_path, summaries, block):
     """Hermes starts a new part of the chat when the list it gets back is another one."""
@@ -791,12 +935,14 @@ def test_a_pointer_that_a_person_pasted_is_only_a_text(tmp_path, monkeypatch, pa
     assert opened_files == []
 
 
+@pytest.mark.parametrize("blank", ["", " "], ids=["no blank", "a blank before it"])
 @pytest.mark.parametrize("chars", [0, 5])
-def test_a_pointer_to_no_file_is_only_a_text(tmp_path, chars):
+def test_a_pointer_to_no_file_is_only_a_text(tmp_path, chars, blank):
+    """The words around it are not the whole text either."""
     pointer = f"[Externalized LCM ingest payload: kind=ingest_payload; field=content; chars={chars}; bytes={chars}; ref=none.json]"
-    started(tmp_path, [asked(f"{SHOWN}hi{pointer}", "A"), OK])
+    started(tmp_path, [asked(f"{SHOWN}hi{blank}{pointer}", "A"), OK, asked(f"yes{blank}{pointer}", "B"), OK])
     with opened(tmp_path) as engine:
-        assert read_by(engine, rows := [asked("hi" + "-" * chars, "B"), OK]) is rows
+        assert read_by(engine, rows := [asked("hi" + "-" * chars, "C"), OK, asked("hi", "D"), OK, asked(f"{SHOWN}yes", "E"), OK]) is rows
 
 
 def test_the_file_of_a_long_text_is_read_once(tmp_path, monkeypatch):
