@@ -115,15 +115,15 @@ def recall(server, query, **more):
     return json.loads(text)
 
 
-def session(local, tmp_path, places, steps, arm="V", *, seconds=60.0, vectors=None, grace=2.0):
+def session(local, tmp_path, places, steps, arm="V", *, seconds=60.0, vectors=None, grace=2.0, stored=None):
     program = fake(tmp_path, [{"steps": steps}])
     route = claude_route.ClaudeReader(login(program, places), python=local.python)
-    moment = prompt.Moment.from_folder(local.folder)
+    moment = prompt.Moment.from_folder(stored or local.folder)
     tools = reader.Gate(arm, moment).definitions
     for name in ("private", "home"):
         private_folder(tmp_path / name, exist_ok=True)
     spec = {"root": str(REPO), "home": str(tmp_path / "home"), "counter": chain.counter(), "private": str(tmp_path / "private"),
-            "folder": str(local.folder), "arm": arm, "cap": reader.CAP, "budget": prompt.ANSWERS, "definitions": tools,
+            "folder": str(stored or local.folder), "arm": arm, "cap": reader.CAP, "budget": prompt.ANSWERS, "definitions": tools,
             "export": None, "export_sha256": None, **({"vectors": vectors or given(local)} if arm == "V" else {})}
     return reader.ask_session(route, fixtures.shown_for(moment, arm, tools), spec, seconds=seconds, grace=grace)
 
@@ -226,11 +226,13 @@ def test_a_session_whose_recall_ran_without_vectors_has_failed(local, tmp_path, 
 
 
 def test_a_model_that_is_not_the_stores_fails_the_session_without_a_call(local, tmp_path, places):
-    """Another file of the same name, or none: the session has failed, whatever its reader did."""
-    for name, vectors in (("other", given(local, model_sha256="0" * 64)), ("none", given(local, folder=str(tmp_path / "nowhere")))):
+    """Another file of the same name, or none, or a store without vectors: the session has failed, whatever its reader did."""
+    for name, vectors, stored in (("other", given(local, model_sha256="0" * 64), None),
+                                  ("none", given(local, folder=str(tmp_path / "nowhere")), None),
+                                  ("plain", None, local.plain / local.folder.name)):
         folder = tmp_path / name
         folder.mkdir()
-        got, _, _, counts, _ = session(local, folder, places, [{"sleep": 4}, DONE], vectors=vectors)
+        got, _, _, counts, _ = session(local, folder, places, [{"sleep": 4}, DONE], vectors=vectors, stored=stored)
         assert (got, counts["without_vectors"], counts["tool_calls"]) == ("route error", 1, 0)
 
 
