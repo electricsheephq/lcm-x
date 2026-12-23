@@ -19,11 +19,11 @@ This page states what we are building and how we will know it works. The [roadma
 
 1. **Nothing is lost by default.**
    - Every message, tool result and subagent's work the agent sees is kept verbatim and never deleted unless a user or operator deletes it on purpose. Every summary and derived memory links back to the rows it came from.
-   - **We are not there yet: LCM-X can still lose messages in everyday use.** To be safe: after a stopped question, a crash or a message that came into a quiet chat through `hermes send`, write one more message in the same chat and wait for the answer before you type `/new`. Don't use `hermes send` into a chat while its agent is working. The ways we know:
+   - **We are not there yet: LCM-X can still lose messages in everyday use.** To be safe: wait until the answer is there before you type `/new`. After a stopped question, a crash, or a message that came into a quiet chat from outside (`hermes send`, a scheduled job, a webhook), write one more message in the same chat and wait for the answer before you type `/new` or `/undo`. Don't use `hermes send` into a chat while its agent is working. The ways we know:
      - a question you cut off with `/new`, with Stop or a crash and then `/new`, or with Stop and then `/undo` ([#3805](https://github.com/electricsheephq/lcm-x/issues/3805));
      - a question the model's provider refuses; writing on does not save it, so ask it again in other words;
      - a message sent with `hermes send` while the agent is working ([#2116](https://github.com/electricsheephq/lcm-x/issues/2116); partly repaired on the development version, where only `/new` before your next message still loses it);
-     - a message sent into a quiet chat, or a scheduled job's or webhook's result copied into a chat (off by default), when `/new` comes before your next message ([#2853](https://github.com/electricsheephq/lcm-x/issues/2853)).
+     - a message sent into a quiet chat, or a scheduled job's or webhook's result copied into a chat (off by default): LCM-X gets it only with your next message there, and never if `/new` comes first ([#2853](https://github.com/electricsheephq/lcm-x/issues/2853)).
 
      Hermes keeps all of these in its own database. This list goes when the repairs are out.
    - Storing each row exactly once is the goal, and we are not there yet either: some messages can still be stored a second time, for example a picture, the answer before a message from `hermes send`, or messages around a restart. No text is lost when that happens. From v0.34.2 on, each release's Known issues name the cases we know.
