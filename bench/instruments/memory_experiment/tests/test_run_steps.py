@@ -160,32 +160,208 @@ def blocks(built, tmp_path_factory):
 
 def test_runs_are_judged_in_a_folder_of_its_own_and_by_a_second_judge(built, blocks, tmp_path):
     before = {path: path.read_bytes() for block in blocks for path in block.rglob("*") if path.is_file()}
-    items, hashes = judging.run_items(blocks, built.path)
+    items, source = judging.run_items(blocks, built.path)
+    hashes = source["runs"]
     assert len(items) == 8 and len(hashes) == 2 and all(set(item) == set(marks.JUDGE_INPUT) for item in items)
-    record = judging.judge_folder(tmp_path / "judged", items, marks.ScriptedJudge(), hashes)
+    record = judging.judge_folder(tmp_path / "judged", items, marks.ScriptedJudge(), source)
     given = {row["id"]: row["mark"] for row in record["marks"]}
     for block, numbers in zip(blocks, ((1, 2), (1, 2))):  # case 0 was marked by code: an exact answer
         for i in numbers:
             assert {given[line["id"]] for line in private(block, i)["arms"].values()} == {"right" if i == 1 else "wrong"}
     text = (tmp_path / "judged" / judging.PUBLIC).read_text(encoding="utf-8")
-    assert "ferry" not in text and "pier" not in text and '"arm' not in text and '"case' not in text
+    assert "ferry" not in text and "pier" not in text and not any({"case", "set_up"} & set(row) for row in record["marks"])
+    # Code's own marks stand with their run, case and set-up, and every case of every set-up is accounted for.
+    assert sorted(record["by_code"], key=lambda row: row["set_up"]) == [
+        {"run": hashes[0], "case": 0, "set_up": arm, "mark": "right"} for arm in ("A", "S")]
+    assert record["counts"] == {"set_ups_times_cases": 10, "for_the_judge": 8, "marked_by_code": 2, "failed": 0, "left_out": 0}
+    assert record["failed"] == 0
     assert record["runs"] == hashes and record["items"] == 8 and "judge_text_sha256" not in record
 
     class Second(marks.ScriptedJudge):
         def mark(self, item):
             return "wrong"
     again, _ = judging.run_items(blocks, built.path)
-    other = judging.judge_folder(tmp_path / "second", again, Second(), hashes)
+    other = judging.judge_folder(tmp_path / "second", again, Second(), source)
     assert {row["id"] for row in other["marks"]} == set(given) and {row["mark"] for row in other["marks"]} == {"wrong"}
     assert other["items_sha256"] == record["items_sha256"]
     assert {path: path.read_bytes() for block in blocks for path in block.rglob("*") if path.is_file()} == before
 
 
+SEARCH = {"call": "lcm_grep", "arguments": {"query": "ferry"}}
+
+
+def changed_runs(blocks, folder, change):
+    """Copies of the two blocks, ``change(record, private folder)`` done to the second."""
+    import shutil
+
+    copies = [folder / block.name for block in blocks]
+    for block, copy in zip(blocks, copies):
+        shutil.copytree(block, copy)
+    path = copies[1] / chain.READERS_PUBLIC
+    record = json.loads(path.read_text(encoding="utf-8"))
+    change(record, copies[1] / chain.PRIVATE)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return copies
+
+
+def without(arm):
+    def change(record, folder):
+        row = record["cases"][0]
+        path = folder / chain.CASES / f"case-{row['case']}.json"
+        case = json.loads(path.read_text(encoding="utf-8"))
+        for entry in (row["arms"][arm], case["arms"][arm]["entry"]):
+            entry.clear()
+            entry["reason"] = prompt.BROKEN
+        path.write_text(json.dumps(case), encoding="utf-8")
+    return change
+
+
+@pytest.mark.parametrize("change, words", [
+    ({"seed": 1}, "the same seed"), ({"built": "0" * 64}, "differ in built"), ({"checkout_commit": "0" * 40}, "checkout_commit"),
+    ({"checkout_source": "0" * 64}, "checkout_source"), ({"reader_setting": "0" * 64}, "reader_setting"),
+    ({"reader_model": "claude-opus-5-6"}, "reader_model"), ({"reader_effort": "low"}, "reader_effort"),
+    ({"program": {"version": "2.1.355", "sha256": "0" * 64}}, "differ in program"), ({"window": 9}, "differ in window"),
+    (without("S"), "same cases"), (without("A"), "same cases")])
+def test_blocks_of_different_tests_are_not_judged_together(built, blocks, tmp_path, change, words):
+    judging.run_items(blocks, built.path)
+    runs = changed_runs(blocks, tmp_path, change if callable(change) else lambda record, _: record.update(change))
+    with pytest.raises(RehearsalError, match=words):
+        judging.run_items(runs, built.path)
+
+
+def test_every_case_of_every_set_up_is_accounted_for(built, tmp_path, monkeypatch):
+    """A prompt that cannot be built is a failed session, a set-up refused for its room is left out, and an empty reply
+    after a call is code's; with the judge's replies they are all."""
+    render, failing = prompt.render, []
+
+    def broken(moment, found, arm, case, tools):
+        if case["question"] == "Which pier closes?" and arm == "S":
+            failing.append(arm)
+            raise ValueError("made up")
+        if case["question"] == "Which ferry leaves first?":
+            raise prompt.Refused(prompt.ARM_REASONS[0])
+        return render(moment, found, arm, case, tools)
+    monkeypatch.setattr(prompt, "render", broken)
+    rules = [{"question": "When does the last ferry leave?", "steps": [SEARCH, {"reply": ""}]},
+             {"question": "Which pier closes?", "steps": [{"reply": "the south pier"}]}]
+    out = tmp_path / "run"
+    record = go(built, out, rules=rules, arms=["A", "S"])
+    assert failing and record["cases"][2]["arms"]["S"] == {"reason": prompt.BROKEN, "outcome": "route error"}
+    items, source = judging.run_items([out], built.path)
+    assert source["counts"] == {"set_ups_times_cases": 6, "for_the_judge": 1, "marked_by_code": 2, "failed": 1, "left_out": 2}
+    assert len(items) == 1 and [(row["case"], row["mark"]) for row in source["by_code"]] == [(1, marks.TRIED)] * 2
+    record = judging.judge_folder(tmp_path / "judged", items, marks.ScriptedJudge(), source)
+    assert record["counts"] == source["counts"] and record["by_code"] == source["by_code"]
+
+
+def test_a_case_whose_evidence_cannot_be_built_failed_in_every_set_up_only_beside_S(built, tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise ValueError("made up")
+    monkeypatch.setattr(prompt, "evidence", broken)
+    failed = {"reason": prompt.BROKEN, "outcome": "route error"}
+    row = go(built, tmp_path / "with", arms=["A", "S"])["cases"][0]
+    assert row["reason"] == prompt.BROKEN and row["arms"] == {"A": failed, "S": failed}
+    assert private(tmp_path / "with", 0)["arms"]["S"]["entry"]["mark"] == marks.FAILED
+    assert go(built, tmp_path / "without", arms=["A"])["cases"][0]["arms"] == {}  # as before
+    judged = go(built, tmp_path / "judged", marks.ScriptedJudge(), arms=["A", "S"])
+    assert judged["cases"][0]["arms"]["A"] == {**failed, "mark": marks.FAILED, "by": "code"}
+    assert judged["drawn_for_person"] == 0 and chain.reading(tmp_path / "judged")
+
+
+def test_an_empty_reply_after_a_call_counts_the_same_in_S_and_A_only_beside_S(built, tmp_path):
+    rules = [{"question": question, "steps": [SEARCH, {"reply": ""}]} for _, question, _, _ in CASES]
+    both = go(built, tmp_path / "both", marks.ScriptedJudge(), rules, arms=["A", "S"])
+    assert [(e["outcome"], e["mark"]) for e in both["cases"][0]["arms"].values()] == [("tried call", marks.TRIED)] * 2
+    alone = go(built, tmp_path / "alone", marks.ScriptedJudge(), rules, arms=["A"])
+    assert alone["cases"][0]["arms"]["A"]["outcome"] == "reply"
+    empty = [{**rule, "steps": [{"reply": ""}]} for rule in rules]
+    none = go(built, tmp_path / "none", marks.ScriptedJudge(), empty, arms=["A", "S"])
+    assert {e["outcome"] for e in none["cases"][0]["arms"].values()} == {"reply"}  # no call before it
+
+
+def test_answers_that_ended_at_the_products_time_limit_are_counted(built, tmp_path, monkeypatch):
+    """Per session and set-up, also when the cap then cuts the answer; other shortfalls stand by reason."""
+    from hermes_lcm.mcp_reader import StoreReader
+
+    busy = "full-text arm skipped: workers busy"
+    answers = [{"timeout": True, "hits": ["x " * 60000]}, {"timeout": True, "error": "late"},
+               {"degraded": True, "degraded_reason": f"{busy}; summary arm failed: /made/up"}, {"error": "no such row"},
+               {"partial": {"payloads_searched": 1}, "timeout": False}, {"hits": []}]
+    given = iter(answers)
+    monkeypatch.setattr(StoreReader, "call", lambda self, name, arguments: (json.dumps(next(given)), False))
+    rules = [{"question": CASES[0][1], "steps": [SEARCH] * len(answers) + [{"reply": "7"}]},
+             *({"question": question, "steps": [{"reply": "7"}]} for _, question, _, _ in CASES[1:])]
+    out = tmp_path / "run"
+    row = go(built, out, rules=rules, arms=["A", "S"])["cases"]
+    a, s = row[0]["arms"]["A"], row[0]["arms"]["S"]
+    assert a["tool_timeouts"] == 2 and a["shortfalls"] == {
+        busy: 1, "another reason": 1, "a search cut short": 1, "an error": 1}
+    assert (s["tool_timeouts"], s["shortfalls"]) == (0, {}) == (row[1]["arms"]["A"]["tool_timeouts"], row[1]["arms"]["A"]["shortfalls"])
+    assert "/made/up" not in (out / chain.READERS_PUBLIC).read_text(encoding="utf-8")
+
+
+def test_a_reply_of_S_that_names_a_tool_is_counted_by_As_names(built, tmp_path):
+    rules = [{"question": question, "steps": [{"reply": "I would use lcm_grep."}]} for _, question, _, _ in CASES]
+    row = go(built, tmp_path / "run", rules=rules, arms=["S"])["cases"][0]
+    assert row["arms"]["S"]["tool_named"] == 1
+
+
+@pytest.mark.parametrize("change, offered", [({}, marks.SCORED), ({"expected": ""}, marks.UNANSWERED)])
+def test_the_judge_step_offers_partly_right_and_no_other_mark_changes(tmp_path, change, offered):
+    assert judging.file_items(items_file(tmp_path, [{**ITEMS[0], **change}]))[0]["marks"] == list(offered)
+    assert "partly right" in marks.SCORED and "partly right" not in marks.UNANSWERED + marks.MARKS
+    assert set(marks.SCORED) == {*marks.MARKS, "partly right"}
+    assert not any(marks.good(kind, "partly right") for kind in ("old fact", "no answer", "action"))
+    with pytest.raises(RehearsalError):  # a chain's own judging has the marks it had
+        read.validate({"mark": "partly right"}, {"mark": marks.MARKS}, "made-up")
+
+
+def test_runs_offer_the_judge_the_marks_of_each_kind(built, tmp_path):
+    cases = [{**case, **({"kind": "no answer", "expected": ""} if i == 1 else {})} for i, case in enumerate(built.cases)]
+    path = tmp_path / "cases.jsonl"
+    path.write_text("".join(json.dumps(case) + "\n" for case in cases), encoding="utf-8")
+    run.asof(built.base / "store.sqlite3", built.base / "home" / asof.PAYLOADS, path, tmp_path / "built")
+    out = tmp_path / "run"
+    chain.chain(tmp_path / "built", path, out, reader.ScriptedReader(RULES), None, arms=["A", "S"], readers_only=True)
+    items, source = judging.run_items([out], path)
+    assert {item["question"]: tuple(item["marks"]) for item in items} == {
+        "When does the last ferry leave?": marks.UNANSWERED, "Which pier closes?": marks.SCORED}
+
+    class Half(marks.ScriptedJudge):
+        def mark(self, item):
+            return "partly right" if item["expected"] else "wrong"
+    record = judging.judge_folder(tmp_path / "judged", items, Half(), source)
+    assert sorted(row["mark"] for row in record["marks"]) == ["partly right"] * 2 + ["wrong"] * 2
+
+
+def test_a_failed_judging_has_a_word_of_its_own_and_ends_the_command_with_an_error(tmp_path, monkeypatch, capsys):
+    class Broken(marks.ScriptedJudge):
+        def mark(self, item):
+            if item["reply"] == "red":
+                raise ValueError("made up")
+            return super().mark(item)
+    path = items_file(tmp_path, ITEMS)
+    record = judging.judge_folder(tmp_path / "judged", judging.file_items(path), Broken())
+    assert record["failed"] == 1 and {row["id"]: row["mark"] for row in record["marks"]} == {
+        "made-0": "right", "made-1": marks.JUDGING_FAILED, "made-2": "wrong"}
+    assert marks.JUDGING_FAILED != marks.FAILED
+    monkeypatch.setitem(run.JUDGES, "scripted", lambda args: Broken())
+    assert run.main(["judge", "--items", str(path), "--judge", "scripted", "--out", str(tmp_path / "other")]) != 0
+    assert "3 replies judged, 1 judgings failed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reply, mark", [
+    ("I don't know.", "refuses without a reason"), ("I do not know", "refuses without a reason"),
+    ("I don't know because no row says it.", "does not know, with a reason"), ("I don't know the pier. Blue.", "wrong")])
+def test_the_scripted_judge_takes_a_full_stop(reply, mark):
+    assert marks.ScriptedJudge().mark({"marks": list(marks.UNANSWERED), "reply": reply, "expected": "", "stale": ""}) == mark
+
+
 def test_the_items_of_runs_come_only_from_whole_runs_of_the_case_file(built, blocks, tmp_path):
     import shutil
 
-    with pytest.raises(RehearsalError, match="same id"):
-        judging.judge_folder(tmp_path / "twice", judging.run_items([blocks[0]] * 2, built.path)[0], marks.ScriptedJudge())
+    with pytest.raises(RehearsalError, match="same seed"):
+        judging.run_items([blocks[0]] * 2, built.path)
     other = tmp_path / "cases.jsonl"
     other.write_text(built.path.read_text(encoding="utf-8").replace("north", "west"), encoding="utf-8")
     with pytest.raises(RehearsalError, match="this case file"):
@@ -228,7 +404,7 @@ def items_file(tmp_path, rows):
     ({"reply": None}, "allowlist")])
 def test_an_items_file_is_checked(tmp_path, change, words):
     good = judging.file_items(items_file(tmp_path, [*ITEMS, {**ITEMS[0], "id": "x", "stale": "red", "marks": "action marks"}]))
-    assert good[0] == {**ITEMS[0], "stale": "", "marks": list(marks.MARKS)} and good[3]["marks"] == list(marks.ACTION_MARKS)
+    assert good[0] == {**ITEMS[0], "stale": "", "marks": list(marks.SCORED)} and good[3]["marks"] == list(marks.ACTION_MARKS)
     with pytest.raises(RehearsalError, match=words):
         judging.file_items(items_file(tmp_path, [{**ITEMS[0], **change}]))
 
@@ -280,7 +456,7 @@ def test_the_commands_run_the_steps(built, tmp_path):
     record = read.load_public(out / chain.READERS_PUBLIC, chain.READERS_RUN)
     assert (record["arms"], record["seed"], record["cases_run"]) == (["A", "S"], 7, "new")
     done = command(tmp_path, "judge", "--run", out, "--cases", built.path, "--judge", "scripted", "--out", tmp_path / "judged")
-    assert (done.returncode, done.stdout) == (0, "4 replies judged\n"), done.stderr
+    assert (done.returncode, done.stdout) == (0, "4 replies judged, 0 judgings failed\n"), done.stderr
     assert read.load_public(tmp_path / "judged" / judging.PUBLIC, judging.RECORD)["items"] == 4
     for wrong in ((*ask, "--out", out, "--readers-only", "--judge", "scripted"), (*ask, "--out", out),
                   ("judge", "--run", out, "--judge", "scripted", "--out", out),
@@ -308,3 +484,31 @@ def test_S_beside_A_through_the_fake_command_line(route_built, tmp_path, places,
     servers = [("--mcp-config" in e["args"]) for e in records_of(program) if "-p" in e["args"] and
                "--json-schema" not in e["args"]]
     assert sorted(servers) == [False, False, True, True]
+
+
+def test_a_session_of_A_that_ends_by_itself_after_a_call_is_an_answer_only_beside_S(route_built, tmp_path, places, monkeypatch):
+    """The same ending in both set-ups; what the gate's own process counts reaches the public record."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    plan, rules = chain_plan(route_built)
+    rules = [rules[0], {"if": "Answer the question only. Today", "steps": [{"call": "lcm_grep", "arguments": {}}, {"reply": ""}]},
+             {"steps": [{"call": "mcp__store__lcm_expand", "arguments": {"store_id": 999999}}, {"reply": ""}]}]
+    account = login(fake(tmp_path, rules, **plan), places)
+
+    def ask(name, arms):
+        return chain.chain(route_built.base / "built", route_built.path, tmp_path / name, claude_route.ClaudeReader(account),
+                           None, arms=arms, readers_only=True)["cases"][0]["arms"]
+    both = ask("both", ["A", "S"])
+    assert {arm: entry["outcome"] for arm, entry in both.items()} == {"A": "tried call", "S": "tried call"}
+    assert (both["A"]["tool_calls"], both["A"]["tool_timeouts"], both["A"]["shortfalls"]) == (1, 0, {"an error": 1})
+    assert private(tmp_path / "both", 0)["arms"]["A"]["entry"]["mark"] == marks.TRIED
+    assert ask("alone", ["A"])["A"]["outcome"] == "route error"  # as before
+
+
+def test_the_readers_setting_is_the_same_under_another_login(tmp_path, places):
+    """A test's runs may need more than one login; another model or effort is another setting."""
+    program = fake(tmp_path)
+    first, other = login(program, places), login(program, places)
+    other.identity = "0" * 64
+    a, b = claude_route.ClaudeReader(first), claude_route.ClaudeReader(other, spacing=2.0)
+    assert a.setting() == b.setting() and a.fingerprint() != b.fingerprint()
+    assert a.setting() != claude_route.ClaudeReader(first, model="claude-sonnet-5-6", effort="low").setting()

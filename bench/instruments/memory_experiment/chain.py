@@ -34,12 +34,14 @@ PUBLIC, PRIVATE, STATE, CASES, JUDGED = "run.json", "private", "state.json", "ca
 READERS_PUBLIC = "readers.json"  # the public record of a run that stops after its readers: it can hold no mark
 SEED = 20261218  # the order of the arms within a case, of a run that names no other
 CASES_RUN = ("all", "new")  # which cases a run asks: every one, or those the case file calls new
-COUNT = ("requests", "request_bytes", *reader.USAGE, "tool_calls", "refused", "tool_bytes", "prompt_tokens")
+COUNT = ("requests", "request_bytes", *reader.USAGE, "tool_calls", "refused", "tool_bytes", "prompt_tokens",
+         "tool_timeouts")  # the last: tool answers that ended at the product's own time limit
 TIMES = ("seconds", "tool_seconds")
 # A session route's counts beside them (R8, R10.2), a reply that names one of its arm's tools (R10.3), and the
 # judge's counts for the arm's reply (R7); public, optional.
-# ``tool_words``: set-up S, the tool names and expand hints left in its prompt, all in words of a person or the agent.
-SESSION = (*reader.SESSION_COUNTS, "tool_named", "tool_words", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
+# ``tool_words``: set-up S, the tool names, calls and expand hints left in its prompt, in words of a person or the agent;
+# ``tool_renamed``: the tool names in earlier answers of the product's tools that its prompt tells as "tool".
+SESSION = (*reader.SESSION_COUNTS, "tool_named", "tool_words", "tool_renamed", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
            "judge_usage_unknown", "judge_usage_malformed", "judge_retries")
 KINDS_OF_SESSION = ("reader", "control", "judge")
 JUDGE_TIMES = ("judge_seconds",)
@@ -61,6 +63,7 @@ RUNS_ON = {**{f"{kind}_model?": tuple(dict.fromkeys((MODEL, *(model for model, _
            **{f"{kind}_effort?": tuple(effort for _, effort in pairs) for kind, pairs in CHOICES.items()},
            "program?": {"version": lambda v: isinstance(v, str) and VERSION.fullmatch(v) is not None,
                         "sha256": read.keyed_hash}}
+SHORT = {f"{reason}?": int for reason in reader.SHORTFALLS}  # other shortfalls that tool answers reported, by reason
 RUN = {
     "reader": reader.NAMES, "judge": marks.NAMES, "counter": ("exact", "estimate"), "window": int, "answers": int,
     "reserve": int, "cap": int, "step_seconds": read.number, "seed": int, "cases_sha256": read.keyed_hash,
@@ -77,10 +80,11 @@ RUN = {
                                     "by?": ("code", "judge"),
                                     "reason?": prompt.ARM_REASONS + (prompt.BROKEN, NO_MARK),
                                     "outcome?": reader.OUTCOMES + ("judge error",), **{f"{k}?": int for k in COUNT},
-                                    **{f"{k}?": int for k in SESSION},
+                                    **{f"{k}?": int for k in SESSION}, "shortfalls?": SHORT,
                                     **{f"{k}?": read.number for k in TIMES + JUDGE_TIMES}} for arm in prompt.SETUPS}}],
     # R9.1: the control case, once for each arm that ran; R8: sessions started beside those counted; R5.
     "control?": [{"arm": tuple(prompt.SETUPS), "outcome": reader.OUTCOMES, "date?": CONTROL_DATES,
+                  "shortfalls?": SHORT,
                   **{f"{k}?": int for k in (*COUNT, *reader.SESSION_COUNTS)}, **{f"{k}?": read.number for k in TIMES}}],
     "sessions_started?": {kind: int for kind in KINDS_OF_SESSION},
     "sessions_counted?": {kind: int for kind in KINDS_OF_SESSION}, "subscription_login?": bool,
@@ -97,7 +101,9 @@ def without_marks(schema):
     case = schema["cases"][0]
     arms = {arm: {k: v for k, v in fields.items() if k not in ("mark?", "by?")} for arm, fields in case["arms"].items()}
     return {**{k: v for k, v in schema.items() if k not in ("judge", "drawn_for_person")},
-            "cases": [{**case, "arms": arms}]}
+            "cases": [{**case, "arms": arms}], "built": read.keyed_hash,
+            "checkout_commit": lambda v: v is None or isinstance(v, str),  # none outside a checkout
+            "checkout_source": read.keyed_hash, "reader_setting": read.keyed_hash}  # what the runs judged together share
 
 
 READERS_RUN = without_marks(RUN)
@@ -330,12 +336,12 @@ def names_a_tool(reply, tools):
 
 
 def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, step_seconds, session, private,
-            kind="reader", interval=None):
+            kind="reader", interval=None, alike=False):
     """One arm's run on one prompt, the same for a case and for the control: the scripted loop with the gate in
     this process, or one session with the gate in its tool server. Returns outcome, reply, exchange, counts, log."""
     if isinstance(route, reader.SessionRoute):
         spec = {**session, "folder": str(moment.db.parent), "arm": arm, "cap": cap, "budget": answers,
-                "definitions": tools}
+                "definitions": tools, "alike": alike}
         if not prompt.SETUPS[arm].search:
             spec.update(export=None, export_sha256=None)
         count_session(private, kind)
@@ -348,7 +354,7 @@ def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, s
         import time
         interval.append(time.time())
     gate = reader.Gate(arm, moment, store, records, cap=cap, budget=answers)
-    outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds)
+    outcome, reply, exchange, counts = reader.ask(route, shown, gate, step_seconds=step_seconds, alike=alike)
     return outcome, reply, exchange, counts, gate.log
 
 
@@ -391,6 +397,8 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
         return result
     except Exception:  # noqa: BLE001 - one case that cannot be built does not stop the run
         result["row"]["reason"] = prompt.BROKEN
+        if "S" in chosen(arms):
+            result["arms"] = {arm: {"id": marks.blind_id("j"), "reply": None, "entry": unbuilt(True)} for arm in chosen(arms)}
         return result
     result["row"].update(summaries_left=found.left["summaries"], tail_left=found.left["tail"])
     order = chosen(arms)
@@ -406,6 +414,11 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
     return result
 
 
+def unbuilt(alike):
+    """The entry of a prompt that could not be built. In a run that asks set-up S it is a failed session, too."""
+    return {"reason": prompt.BROKEN, **({"outcome": "route error", "mark": marks.FAILED, "by": "code"} if alike else {})}
+
+
 def _arms(result, order, moment, found, case, tools, store, records, answers, cap, step_seconds, route, session,
           private):
     for arm in order:
@@ -416,15 +429,15 @@ def _arms(result, order, moment, found, case, tools, store, records, answers, ca
         except prompt.Refused as refused:
             line["entry"] = {"reason": refused.reason}
         except Exception:  # noqa: BLE001
-            line["entry"] = {"reason": prompt.BROKEN}
+            line["entry"] = unbuilt("S" in order)
         else:
             outcome, reply, exchange, counts, log = run_arm(
                 route, shown, moment, arm, tools[arm], store, records, cap=cap, answers=answers,
-                step_seconds=step_seconds, session=session, private=private)
+                step_seconds=step_seconds, session=session, private=private, alike="S" in order)
             counts["prompt_tokens"] = shown.tokens()
-            counts["tool_named"] = names_a_tool(reply, tools[arm])
+            counts["tool_named"] = names_a_tool(reply, tools[arm] or tools["A"])  # S has none: A's names tell it
             if not prompt.SETUPS[arm].tools:
-                counts["tool_words"] = bare.left(shown.system + shown.user)
+                counts.update(tool_words=bare.left(shown.system + shown.user), tool_renamed=shown.renamed)
             line.update(reply=reply, prompt={"system": shown.system, "user": shown.user,
                                              "tools": [t["name"] for t in shown.tools]},
                         exchange=exchange, log=log, entry={"outcome": outcome, **counts})
@@ -731,6 +744,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         record["cases"] = [{"case": i, "kind": cases[i]["kind"], **results[i]["row"], "arms": {
             arm: {k: v for k, v in line["entry"].items() if k not in ("mark", "by")}  # code's marks are marks too
             for arm, line in results[i]["arms"].items()}} for i in asked if i in results]
+        record.update({key: state[key] for key in ("built", "checkout_commit", "checkout_source")},
+                      reader_setting=route.setting())
         publish(out, READERS_PUBLIC, counted_record(record, private, session, {}, (route,)), READERS_RUN)
         return record
     judged = load(private / JUDGED, {})
@@ -837,9 +852,9 @@ def judging_route(judge):
     return getattr(judge, "name", None) in marks.NAMES and isinstance(judge, marks.Judge)
 
 
-def judged_mark(entry):
-    """What a saved judging says of its reply, for a public record."""
-    return {"mark": marks.FAILED, "by": "judge", "outcome": "judge error"} if "cause" in entry else \
+def judged_mark(entry, failed=marks.FAILED):
+    """What a saved judging says of its reply, for a public record; ``failed``: its word for a judging that failed."""
+    return {"mark": failed, "by": "judge", "outcome": "judge error"} if "cause" in entry else \
         {"mark": entry["mark"], "by": "judge"} if entry["mark"] else {"reason": NO_MARK}
 
 

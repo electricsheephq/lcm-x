@@ -164,18 +164,17 @@ def undated(part):
     return "\n".join(out + lines[start:])
 
 
-def line(row, search=False, tools=True):
+def line(row, search=False, bared=None):
     """One stored message as the tail shows it: its role and its text, with the calls it made; for arm G a stub the
-    product wrote names G's reader; without ``tools`` (S) what the product wrote names no tool of its own (``bare``)."""
+    product wrote names G's reader; for S ``bared`` is the text without the product's words on its tools (``bare``)."""
     from hermes_lcm.message_content import normalize_content_value
 
     role, content, calls, tool, *ids = row
     call_id = ids[0] if ids else None
     text = normalize_content_value(content) or ""
     text = plain(text) if search else text
-    if not tools:
-        text = bare.answer(text, tool) if role == "tool" else bare.cut(text)
-        tool = bare.tool_name(tool)
+    if bared is not None:
+        text, tool = bared, bare.tool_name(tool)
     if role == "tool":
         identity = f", call {call_id}" if call_id else ""
         return f"tool result ({tool or 'tool'}{identity}): {text}"
@@ -186,7 +185,7 @@ def line(row, search=False, tools=True):
     for call in calls if isinstance(calls, list) else ():
         function = call.get("function") if isinstance(call, dict) else None
         if isinstance(function, dict):
-            name = function.get("name") if tools else bare.tool_name(function.get("name"))
+            name = function.get("name") if bared is None else bare.tool_name(function.get("name"))
             text += f"\n(calls {name} with {function.get('arguments')}, call {call.get('id')})"
     return f"{role}: {text.strip()}"
 
@@ -220,6 +219,7 @@ class Evidence:
 class Prompt:
     sections: dict
     tools: list
+    renamed: int = 0  # set-up S: tool names in earlier answers of the product's tools, told as "tool"
 
     @property
     def system(self):
@@ -303,7 +303,7 @@ class Moment:
             elif form == "0":
                 text = undated(self.part(node_id))
             elif form == "S":
-                text = bare.cut(self.part(node_id))
+                text = bare.summary(self.part(node_id))
             else:  # G: the part without the expand line the product's template ends it with
                 text, line_ = self.part(node_id), f"\n[Expand for details: {self.node(node_id).expand_hint}]"
                 text = text[:-len(line_)] if text.endswith(line_) else text
@@ -402,10 +402,29 @@ class Moment:
         return self._tail_rows
 
     def bare_tail(self, store_ids):
-        """The tail as set-up S shows it, its messages read again: only S needs them, and only a tail's few."""
-        return "\n\n".join(line(self.conn.execute(
-            "SELECT role, content, tool_calls, tool_name, tool_call_id FROM messages WHERE store_id = ?",
-            (store_id,)).fetchone(), tools=False) for store_id in store_ids)
+        """(the tail as set-up S shows it, the tool names in answers of the product's tools that became "tool"); its
+        messages are read again: only S needs them, and only a tail's few."""
+        from hermes_lcm.message_content import normalize_content_value
+
+        lines, renamed = [], 0
+        for store_id in store_ids:
+            row = self.conn.execute("SELECT role, content, tool_calls, tool_name, tool_call_id FROM messages "
+                                    "WHERE store_id = ?", (store_id,)).fetchone()
+            text = normalize_content_value(row[1]) or ""
+            if row[0] == "tool":
+                text, n = bare.answer(text, row[3] or self.called(store_id, row[4]))
+                renamed += n
+            else:
+                text = bare.message(text, row[0])
+            lines.append(line(row, bared=text))
+        return "\n\n".join(lines), renamed
+
+    def called(self, store_id, call_id):
+        """The tool behind an answer stored without a tool's name: that of the call with the same id."""
+        row = self.conn.execute("SELECT tool_calls FROM messages WHERE store_id = ?",
+                                (self._result_calls.get(store_id),)).fetchone()
+        return next((call["function"].get("name") for call in json.loads(row[0]) if isinstance(call, dict)
+                     and call.get("id") == call_id and isinstance(call.get("function"), dict)), None) if row else None
 
 
 def fit_tail(rows, room, result_calls=None):
@@ -492,12 +511,13 @@ def render(moment, found, arm_name, case, tools):
     if arm_name in found.refused:
         raise Refused(found.refused[arm_name])
     arm = SETUPS[arm_name]
+    tail, renamed = (found.tail_text(arm), 0) if arm.tools else moment.bare_tail(found.tail)
     sections = {"system": system_text(moment.t_time, arm), "note": note_for(arm),
                 "summaries": summaries(moment, found.nodes, arm),
                 "extra": extra_text(arm, case, moment.t_time),
-                "tail": found.tail_text(arm) if arm.tools else moment.bare_tail(found.tail),
+                "tail": tail,
                 "question": QUESTION_HEAD + found.question}
-    shown = Prompt(sections, tools)
+    shown = Prompt(sections, tools, renamed)
     if shown.tokens() > found.window - found.answers:  # held, not only planned
         raise Refused(OVER)
     return shown

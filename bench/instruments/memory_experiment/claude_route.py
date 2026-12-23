@@ -1318,6 +1318,12 @@ class ClaudeReader(_Claude, SessionRoute):
                  "switches": SWITCHES, "server": SERVER, "login": self.account.identity, "spacing": self.spacing}
         return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
+    def setting(self):
+        """The fingerprint without the login and the spacing: neither reaches the model, and a test's runs may need more
+        than one login."""
+        return sha256(json.dumps({**self.runs_on(), "flags": self.flags("<config>", "<system>"), "switches": SWITCHES,
+                                  "server": SERVER}, sort_keys=True).encode()).hexdigest()
+
     def server_config(self, spec_path, home):
         server = str(Path(__file__).resolve().with_name("gate_server.py"))
         return json.dumps({"mcpServers": {SERVER: {"command": self.python, "args": ["-I", "-B", server, spec_path],
@@ -1343,7 +1349,7 @@ class ClaudeReader(_Claude, SessionRoute):
                                                  "definitions": tools, "log": str(log_path)}))
         state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
                  "requests": [], "histories": [], "first": None, "read": 0, "gate": [], "outside": False,
-                 "twice": False, "bad_id": False,
+                 "twice": False, "bad_id": False, "alike": spec.get("alike", False),
                  "names": names}
 
         def gate_entries():
@@ -1455,7 +1461,8 @@ class ClaudeReader(_Claude, SessionRoute):
         usage["outside_list"] = int(state["outside"])  # R11.1: counted for each arm, whatever decided the outcome
         usage["model_refusals"] = refused(child)  # the model's own refusal, on the pinned model, from its evidence
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
-        gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
+        gate = {**{key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds", "tool_timeouts")},
+                "shortfalls": last.get("shortfalls", {})}
         if not tools:  # no gate counted them: the calls the reader tried, each refused by the command line
             gate.update(tool_calls=len(state["uses"]), refused=len(state["uses"]))
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
@@ -1519,6 +1526,16 @@ class ClaudeReader(_Claude, SessionRoute):
         return None
 
     @staticmethod
+    def ended_on_calls(state, child, result, cause):
+        """A session with a call that ended by itself without a reply: on a call at its turn limit, or with an empty
+        text. No refusal and no limit of the model's own may stand in it (``BAD_STOPS``)."""
+        on_a_call = field(result, "subtype") == "error_max_turns" or (
+            field(result, "stop_reason", "result") == "tool_use" and classify(child)[0] is None)
+        stops = {field(result, "stop_reason", "result")} | {field(e, ("message", "stop_reason"), "assistant")
+                                                            for e in child.events}
+        return bool(state["uses"]) and (not cause or on_a_call) and not stops & BAD_STOPS.keys() and not refused(child)
+
+    @staticmethod
     def without_tools(state, child, result, ended):
         """Set-up S after steps 0 to 2: no list, no gate and nothing to match. No tool may have answered. A reply
         counts whether or not a call was tried before it; a session that tried one and then ended by itself with no
@@ -1530,9 +1547,7 @@ class ClaudeReader(_Claude, SessionRoute):
         cause, reply = end_fault(child), field(result, "result", "result")
         if not cause and reply and reply.strip():
             return "reply", reply, None
-        on_a_call = field(result, "subtype") == "error_max_turns" or (
-            field(result, "stop_reason", "result") == "tool_use" and classify(child)[0] is None)
-        if state["outside"] and (not cause or on_a_call) and not refused(child):
+        if ClaudeReader.ended_on_calls(state, child, result, cause):
             return "tried call", None, None
         return "route error", None, cause or "the session gave an empty result"
 
@@ -1552,7 +1567,8 @@ class ClaudeReader(_Claude, SessionRoute):
            calls up to the stop match as in 5 (calls after the stop with no gate entry are left out);
         5. every listed call matched with its own gate entry by id and tool name, and each answer by hash: a
            difference is a failure;
-        6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
+        6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure, but in a
+           run that also asks set-up S a session that ended by itself on its calls is "tried call", as in S.
         A set-up without tools leaves steps 3 to 6 for ``without_tools``.
         Returns (outcome, reply, private cause)."""
         stopped = provider_failure(child)
@@ -1584,10 +1600,13 @@ class ClaudeReader(_Claude, SessionRoute):
         if not ended:  # the route stopped it for none of the reasons above: never a reply
             return "route error", None, "the session was stopped"
         cause = end_fault(child)  # 6
+        reply = field(result, "result", "result")
+        empty = not reply or not reply.strip()
+        if state.get("alike") and (cause or empty) and self.ended_on_calls(state, child, result, cause):
+            return "tried call", None, None  # a run that asks S too: the same ending counts the same
         if cause:
             return "route error", None, cause
-        reply = field(result, "result", "result")
-        if not reply or not reply.strip():
+        if empty:
             return "route error", None, "the session gave an empty result"
         return "reply", reply, None
 
