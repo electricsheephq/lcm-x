@@ -1120,6 +1120,28 @@ one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
 ceiling for that period.
 
+<a id="rollups-one-compression-call"></a>
+
+**Profiles that allow one compression call at a time.** Hermes gives every
+compression call of a profile one of `auxiliary.compression.max_concurrency`
+slots. At `1`, a rollup build and a compaction would share that one slot, and
+the compaction would wait until the build ends. So LCM-X builds no rollups by
+itself on such a profile, also on a store that already has some. A pass still
+marks outdated rollups stale and logs one INFO line that names the setting. A
+build that is under way when the value becomes `1` makes no further call and
+leaves its row as it was. Ready rollups stay readable, and `lcm_recent` answers
+for the other days from their summaries. `/lcm rollups` and `lcm_inspect` show
+`automatic_builds: off`.
+
+To get automatic rollups back, set the value to `2` or more in the profile's
+`config.yaml` if the model can serve two requests at once, or remove the line.
+Both Hermes and LCM-X read the file again when it changes, so no restart is
+needed; the next background pass builds rollups again. `/lcm rollups rebuild`
+works at `1` too: it first warns that a compaction may have to wait and prints
+the same command with `apply`, which starts the rebuild. Periods beyond the
+command's build limit are not built later by themselves there; run the command
+again for them.
+
 Set `LCM_ROLLUP_BUILDS_PER_TURN` above zero to give each completed turn's
 session a fresh allowance of that many build starts and request a background
 pass. Each turn end replaces any unused allowance. A build spends one slot
@@ -1279,7 +1301,10 @@ ready/stale/building/failed counts for each period kind, oldest stale age,
 and the last error. `/lcm rollups` renders the same data as a
 table. Both paths are read-only and make no LLM calls. When the feature is off
 or its tables are empty, the block remains present with zero counts and null
-age/error values so monitoring consumers do not need a second schema.
+age/error values so monitoring consumers do not need a second schema. The one
+extra field, `automatic_builds`, appears only while
+[one compression call at a time](#rollups-one-compression-call) keeps rollups
+from being built by themselves.
 
 <a id="sensitive-pattern-redaction"></a>
 

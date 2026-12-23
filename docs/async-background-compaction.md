@@ -123,7 +123,8 @@ leaves right after the turn is rejected for five reasons:
   requests. A profile whose provider serializes requests (a local model) sets `max_concurrency: 1`, which turns the
   worker off. A call already in flight cannot yield, so reserving the slot up front is the mechanism; a test starts a
   foreground compression while a slow background call is in flight and asserts the foreground call does not wait on
-  it.
+  it. Background rollup passes follow the same rule at 1: they build nothing and only keep their rows up to date
+  (#3811).
 - It holds no transaction across a model call (a gateway exit can kill it mid-call). Its writes are single statements,
   and each state change is a compare-and-set on the state it leaves plus the claim token the job wrote when it moved
   the batch to `preparing`: completion is `SET state='ready' … WHERE batch_id=? AND state='preparing' AND
