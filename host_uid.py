@@ -568,6 +568,12 @@ class HostUidShadowMixin:
         """What the stored ``rows`` say, stripped as Hermes strips what it joins, the longest text first."""
         return sorted({(self._host_uid_restored(row, "content") or "").strip() for row in rows}, key=len, reverse=True)
 
+    def _host_uid_part_texts(self, parts) -> list:
+        """``_host_uid_texts`` per part of a joined row, None for a part without a stored row. Several ids can name the same
+        stored rows (messages that were stored together): the first says their text, the others nothing."""
+        ids = [{row["store_id"] for row in part} for part in parts]
+        return [None if not part else [""] if ids[at] in ids[:at] else self._host_uid_texts(part) for at, part in enumerate(parts)]
+
     def _host_uid_joined_known(self, messages, joined, bound, ours) -> dict:
         """#2116: ``{index: a stored row}`` for the assistant rows Hermes joined from other rows of its own that are stored
         already: as one row that is literally the same, or in parts. In parts, the stored rows hold the row's calls
@@ -583,7 +589,7 @@ class HostUidShadowMixin:
             found = [row for row in rows if self._host_uid_says_the_same(message, row)]
             if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
                 found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
-                    content.strip(), [None if row in part else self._host_uid_texts(part) for part in parts])]
+                    content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))]
             if found:
                 out[idx] = found[0]
         return out
