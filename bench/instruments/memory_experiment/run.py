@@ -512,7 +512,7 @@ def _main(argv, command):
 def _interrupted(command=None):
     print("memory experiment interrupted; " + {
         "stage0-local": "remove its private working copy, or name new folders, before running it again",
-        "stage0": "name a new output folder before running it again; what it has counted is in partial.json, if that is there",
+        "stage0": "name new output and work folders before running it again; what it has counted is in partial.json, if that is there",
     }.get(command, "run the same command to continue the run"), file=sys.stderr)
     return 130
 

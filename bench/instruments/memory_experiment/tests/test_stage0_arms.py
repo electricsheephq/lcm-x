@@ -704,7 +704,7 @@ def test_a_cut_leaves_the_counts_of_the_rebuilds_done(story, fake, tmp_path, mon
     assert run.main(args_for(story, place, *options)) == (130 if how is signal.SIGTERM else 2)
     said = capsys.readouterr()
     assert MARKER not in said.out + said.err and "run the same command" not in said.err
-    assert ("name a new output folder" in said.err) is (how is signal.SIGTERM)
+    assert ("name new output and work folders" in said.err) is (how is signal.SIGTERM)
     monkeypatch.undo()
     left = place / "out" / "partial.json"
     assert list((place / "out").iterdir()) == [left] and left.stat().st_mode & 0o777 == 0o600 and not (place / "work").exists()
@@ -804,7 +804,7 @@ def test_a_tried_connection_ends_the_run_at_its_rebuild(story, fake, tmp_path):
     assert json.loads(left.read_text())["rebuilds"]["done"] == 1  # the one before it
 
 
-def test_a_partial_record_of_full_size_is_written_in_a_second(story, fake, tmp_path):
+def test_a_partial_record_of_full_size_takes_a_second_of_work(story, fake, tmp_path):
     """Sixty-four rebuilds: twenty groups of ten turns and forty-four moments of a case or a turn alone, each turn with its
     whole pool of candidates for the block and for three reminders."""
     record = measure(story, tmp_path, *planned(story, tmp_path))
@@ -813,9 +813,9 @@ def test_a_partial_record_of_full_size_is_written_in_a_second(story, fake, tmp_p
     full = {**row["changed"], "candidates": pool}
     record["arms"]["rows"] = [{**row, "turn": n, "changed": full, "reminders": [
         {"row": n, "position": [0], "result": full} for _ in range(3)]} for n in range(20 * 10 + 44)]
-    started = time.monotonic()
+    started = time.process_time()  # not the clock: a busy machine makes the write wait
     stage0.save_partial(tmp_path / "partial.json", record, {"arms": arms.PUBLIC}, done=64, of=64, cases=34)
-    assert time.monotonic() - started < 1.0
+    assert time.process_time() - started < 1.0
 
 
 def test_off_record_bytes(story, tmp_path, monkeypatch):

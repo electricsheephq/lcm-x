@@ -238,7 +238,8 @@ build/verify costs. No case id or private text is included.
 Until it stands, `partial.json` holds the same record of the rebuilds done so far, written whole after each one, with
 `complete: false` and `rebuilds` (done, of all). It goes when `stage0.json` is there; after a stop, a time limit or a crash it
 is all that stays in the output folder (after SIGKILL also `partial.json.new` or `stage0.pending`, counts too, and the work folder
-with a rebuilt store). Run it again into a new output folder. It is no finished run: `stage0-read --record` refuses it, and the proof that the source
+with a rebuilt store). Clear a work folder that stayed: it holds private text. Run it again with new
+output and work folders. It is no finished run: `stage0-read --record` refuses it, and the proof that the source
 stayed unchanged is made at the end alone (one that fails there removes it). The moments are rebuilt in a fixed order: those of the cases in the order of the case file, then the
 groups of ordinary turns in the order of the sample, then (`--ungrouped`) the turns of its first groups one by one. So what a
 partial record holds follows from the plan and not from what was found. Without `--arms`, this stage calls no model and opens no socket.
