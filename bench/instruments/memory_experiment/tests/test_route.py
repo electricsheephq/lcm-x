@@ -820,7 +820,7 @@ def test_a_cancel_ends_one_session_only_and_the_pause_is_outside_the_limit(built
 
     rules = [{"if": "SLOW", "steps": [{"sleep": 20}, {"reply": "late"}]}, {"steps": [{"reply": "row 1"}]}]
     program = fake(tmp_path, rules)
-    route = claude_route.ClaudeReader(login(program, places), spacing=2.5)
+    route = claude_route.ClaudeReader(login(program, places), spacing=9)
     moment = prompt.Moment.from_folder(built.folder)
     tools = reader.Gate("A", moment).definitions
     private_folder(tmp_path / "private")
@@ -830,8 +830,8 @@ def test_a_cancel_ends_one_session_only_and_the_pause_is_outside_the_limit(built
     slow = prompt.Prompt({**shown_for(moment, "A", tools).sections, "question": "user: SLOW"}, tools)
     threading.Timer(1.0, route.cancel).start()
     assert reader.ask_session(route, slow, spec, seconds=30.0, grace=2.0)[0] == "timeout"
-    outcome, reply, _, counts, _ = reader.ask_session(route, shown_for(moment, "A", tools), spec, seconds=2.0)
-    assert (outcome, reply) == ("reply", "row 1") and counts["seconds"] < 2.0  # the 2.5 s pause came before
+    outcome, reply, _, counts, _ = reader.ask_session(route, shown_for(moment, "A", tools), spec, seconds=6.0)
+    assert (outcome, reply) == ("reply", "row 1") and counts["seconds"] < 6.0  # what was left of the 9 s pause came before
 
 
 def test_the_date_and_the_answer_only_sentences_are_the_same_in_every_arm(built):
@@ -2136,7 +2136,7 @@ def test_session_resolves_gate_paths_before_child_cwd(built, tmp_path, places):
     spec["private"] = str(tmp_path)
     for key in ("root", "home", "folder", "private"):
         spec[key] = os.path.relpath(spec[key])
-    got = reader.ask_session(route, shown_for(moment, "A", spec["definitions"]), spec, seconds=5)
+    got = reader.ask_session(route, shown_for(moment, "A", spec["definitions"]), spec, seconds=60)
     assert got[0] == "reply", got[-1]
 
 

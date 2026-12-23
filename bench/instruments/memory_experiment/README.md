@@ -907,6 +907,8 @@ run chain --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --reade
   --local-record "$SCRATCH/local-record/stage0-local.json"
 run chain --like "$RUN" --built "$OUT" --cases "$CASES" --out "$RUN2" --reader claude-p --reader-model claude-opus-5-6 \
   --reader-effort medium --arms S,A --seed 2 --only new --readers-only
+run chain --like "$RUN" --built "$OUT" --cases "$CASES" --out "$RUN3" --reader claude-p --reader-model claude-opus-5-6 \
+  --reader-effort medium --arms S,A --seed 3 --only new --readers-only
 run check --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --left-out "$LIST" --page "$PAGE" \
   --judge-text "$TEXT" --sheet-seed 7 --out "$CHECK"
 run judge --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --check "$CHECK" --out "$JUDGED" --judge claude-p \

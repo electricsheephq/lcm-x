@@ -1116,10 +1116,10 @@ def test_a_set_up_check_is_timed_by_its_waits_not_by_its_reads(tmp_path):
     import sys
     import time
 
-    program = "import time\nfor i in range(40):\n    print(i, flush=True)\n    time.sleep(0.01)\n"
+    program = "import time\nfor i in range(160):\n    print(i, flush=True)\n    time.sleep(0.01)\n"
     output = claude_route._polled([sys.executable, "-c", program], {"PATH": "/usr/bin:/bin"}, str(tmp_path),
-                                  seconds=1.5)
-    assert output.split() == [str(i) for i in range(40)]
+                                  seconds=6)
+    assert output.split() == [str(i) for i in range(160)]
     begun = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         claude_route._polled(["/bin/sleep", "30"], {"PATH": "/usr/bin:/bin"}, str(tmp_path), seconds=0.5)
