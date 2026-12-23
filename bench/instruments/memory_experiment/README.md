@@ -630,7 +630,8 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   another one, with another text than the check's or on another program than the readers' gives no verdict.
 - The list, the check, the judgings, the sheet and the verdict must run on the readers' own code (`checkout_source`): else
   "no verdict: the code changed". `--accept-code-change REASON` lets a verdict stand, for a fault in a later step that is
-  repaired without paying the readers again; the steps and the reason then stand in the first line. A repair that changes
+  repaired without paying the readers again; the steps and the reason then stand in the first line. The list is no such step:
+  it is made before the first reader, and the check refuses one made on another program. A repair that changes
   which replies count changes the draw of the blind sheet, too: the filled one is refused, and the 60 are marked again.
 - The moments are made of the cases that count in a comparison alone.
 - `second-sheet` draws 30 replies of S and 30 of A by the check's seed for a second marker, without set-up or mark: hand over a copy of `sheet.jsonl`
