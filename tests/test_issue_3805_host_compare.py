@@ -275,6 +275,40 @@ def test_a_list_without_ids_is_recognized_when_hermes_names_its_rows_later(herme
     assert hermes.stored("one") == texts(rows) and hermes.stored("two") == []
 
 
+def test_a_branch_that_nobody_used_keeps_its_copies(hermes):
+    """/branch writes the chat a second time, for a chat of its own; a list would store it there too."""
+    rows = [*hermes.talk(), *hermes.talk()]
+    hermes.db.execute("UPDATE sessions SET ended_at=1, end_reason='branched' WHERE id='one'")
+    hermes.db.execute("INSERT INTO sessions(id, source, session_key, parent_session_id, model_config) VALUES ('two','telegram','chat','one',?)",
+                      (json.dumps({"_branched_from": "one"}),))
+    hermes.write(*({**row, "message_uid": hermes.row("user")["message_uid"]} for row in rows), sid="two")
+    hermes.new("three")
+    assert hermes.stored("one") == hermes.stored("two") == texts(rows)
+
+
+def test_old_rows_that_get_an_id_after_the_first_start_do_not_come_in(tmp_path):
+    """A large store that comes from a Hermes without message ids gets them over several starts. A compaction before that
+    names the copies it writes, and nothing else says that they are old rows."""
+    hermes = Hermes(tmp_path)
+    hermes.db.execute("INSERT INTO sessions(id, source, session_key) VALUES ('one','telegram','chat')")
+    old = [*hermes.turn(), *hermes.turn()]
+    hermes.write(*({**row, "message_uid": None} for row in old), sid="one")
+    hermes.open("one")
+    hermes.engine.ingest(nameless(old))
+    compared()
+    hermes.engine._store.connection.execute("DELETE FROM metadata WHERE key LIKE 'host_compared:%'")  # an older LCM-X stored them
+    hermes.engine._store.connection.commit()
+    hermes.close()
+    hermes.open("one")
+    compared()
+    hermes.db.execute("UPDATE messages SET active=0, compacted=1 WHERE session_id='one'")
+    kept = [{**row, "timestamp": row["timestamp"] + (row["role"] == "tool")} for row in old[2:]]
+    hermes.write(*kept)
+    rows = [*old, *hermes.talk()]
+    hermes.new("two")
+    assert hermes.stored("one") == texts(rows)
+
+
 def test_the_same_words_from_before_the_first_start_do_not_hide_a_lost_question(hermes):
     rows = [hermes.row("user", "ok"), hermes.row("assistant")]
     hermes.write(*rows)

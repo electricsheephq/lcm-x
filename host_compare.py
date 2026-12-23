@@ -117,7 +117,7 @@ def _missing(host, conn, path, info, after, begin, whole) -> tuple[list, int | N
         if _valid_uid(uid):
             copies.setdefault(uid, []).append((row_id, active))  # a compaction writes kept rows anew, under their ids
     again = rows[-1][0] + 1 if len(rows) == _MAX_ROWS else None
-    lineage = _lineage(path, sid)[0] if copies else None
+    lineage, root = _lineage(path, sid) if copies else (None, None)
     if lineage is None:
         return [], (after + 1 if copies else again)
     known = _known(conn, lineage, copies)
@@ -129,15 +129,14 @@ def _missing(host, conn, path, info, after, begin, whole) -> tuple[list, int | N
     coming = {uid for uid, group in missing.items() if group[0][0] > last}
     if coming:
         again = min(again or 2**63, min(missing[uid][0][0] for uid in coming))
-    if missing.keys() - coming:  # copies of rows from before the first start, or of the chat this one was split from: there a
-        # message that came to Hermes without an id has another one in each of the two, but the same words and time (or call)
-        asked, parent = json.dumps(sorted(missing.keys() - coming)), info["parent_session_id"] or ""
-        coming.update(_one_row(
-            host, "SELECT json_group_array(message_uid) FROM (SELECT message_uid FROM messages WHERE session_id=? AND id<=? AND message_uid IN (SELECT value FROM json_each(?)) "
-            "UNION ALL SELECT message_uid FROM messages WHERE session_id=? AND message_uid IN (SELECT value FROM json_each(?)) "
-            "UNION ALL SELECT m.message_uid FROM messages AS m WHERE m.session_id=? AND m.message_uid IN (SELECT value FROM json_each(?)) AND EXISTS ("
-            "SELECT 1 FROM messages AS p WHERE p.session_id=? AND p.role=m.role AND p.content IS m.content AND p.tool_call_id IS m.tool_call_id AND (p.timestamp=m.timestamp OR p.tool_call_id<>'')))",
-            sid, begin, asked, parent, asked, sid, asked, parent))
+    if missing.keys() - coming:  # copies of rows from before the first start, or of the chat a compaction split this one from. A row
+        # that had no id then has got one of its own in the copy: the words are the same, and the time or (a tool result) the call
+        old = "SELECT 1 FROM messages AS p WHERE (p.session_id=:sid AND p.id<=:begin OR p.session_id=:parent) AND p.role=m.role AND p.content IS m.content AND "
+        coming.update(json.loads(host.execute(
+            "SELECT json_group_array(message_uid) FROM messages AS m WHERE session_id=:sid AND id>:begin AND message_uid IN (SELECT value FROM json_each(:asked)) "
+            "AND (EXISTS (SELECT 1 FROM messages AS p WHERE (p.session_id=:sid AND p.id<=:begin OR p.session_id=:parent) AND p.message_uid=m.message_uid) "
+            f"OR EXISTS ({old} p.timestamp=m.timestamp) OR m.role='tool' AND EXISTS ({old} p.tool_call_id=m.tool_call_id AND p.tool_call_id<>''))",
+            {"sid": sid, "begin": begin, "parent": "" if root == sid else info["parent_session_id"], "asked": json.dumps(sorted(missing.keys() - coming))}).fetchone()[0]))
     ids = [group[0][0] for uid, group in missing.items() if uid not in coming]
     return host.execute("SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(ids),)).fetchall() if ids else [], again
 
