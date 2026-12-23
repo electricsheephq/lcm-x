@@ -582,6 +582,11 @@ def _main(argv, command):
         return _run(args)
 
 
+def _again(line, command):
+    """The words of a stop, for a command that cannot go on in its output folder."""
+    return line.replace("run the same command to continue the run", "run it again with a new --out") if command == "effort-trial" else line
+
+
 def _interrupted(command=None):
     print("memory experiment interrupted; " + {
         "stage0-local": "remove its private working copy, or name new folders, before running it again",
@@ -721,13 +726,13 @@ def _run(args):
     except (MemoryPressure, ExportTooLarge, RouteStop) as error:  # the large-store guards; the route's own stop
         if INTERRUPTS.pending():
             return _interrupted(args.command)
-        print(error.line, file=sys.stderr)
+        print(_again(error.line, args.command), file=sys.stderr)
         return error.code
     except ProviderStop as error:
         line = str(error)  # made first: an interrupt counted on the stop's way out ends the run as the interrupt
         if INTERRUPTS.pending():
             return _interrupted(args.command)
-        print(line, file=sys.stderr)
+        print(_again(line, args.command), file=sys.stderr)
         return 75
     except KeyboardInterrupt:  # after the child's group was proven gone
         published = getattr(args, "_stage0_publishing", None)
@@ -736,8 +741,8 @@ def _run(args):
             return 0
         return _interrupted(args.command)
     except Stuck:
-        print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
-              "then run the same command to continue the run", file=sys.stderr)
+        print(_again("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
+                     "then run the same command to continue the run", args.command), file=sys.stderr)
         return 3
     except RehearsalError as error:
         if INTERRUPTS.pending():  # an interrupt counted in set-up ends the run as the interrupt
