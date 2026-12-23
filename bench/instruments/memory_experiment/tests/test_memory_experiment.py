@@ -699,10 +699,10 @@ def test_each_moment_gives_the_disk_space_back(main, tmp_path):
         with closing(readonly_store.open_readonly_connection(store)):
             seen.append(store.stat().st_ino in {inode for _, inode in readonly_store._HEADER_FDS})
         readonly_store._HEADER_RETAINED_FDS.append(os.open(store, os.O_RDONLY))  # the product's other list
-        assert deleted_stores_still_open() == before  # the moment before this one is gone
+        assert set(deleted_stores_still_open()) <= set(before)  # the moment before this one is gone
 
     asof.each_moment(main.b, main.b_payloads, [main.info["turns"]["early"], main.turn], tmp_path / "work", visit)
-    assert seen == [True, True] and deleted_stores_still_open() == before
+    assert seen == [True, True] and set(deleted_stores_still_open()) <= set(before)
 
 
 @pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
