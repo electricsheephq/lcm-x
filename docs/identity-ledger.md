@@ -24,6 +24,8 @@ summary block that comes back as a user message under the id LCM-X gave it is no
 if a finished compaction never reaches the host, old messages can stay out of the model's sight for longer than before,
 until the next summary is saved. They stay in the store.)
 
+With `LCM_HOST_MESSAGE_UID=on` that look before the write is taken only for a row that Hermes joined from several messages, and for its results.
+
 With `LCM_HOST_MESSAGE_UID=on`, a tool result that comes back under the same message id with text equal to
 Hermes' saved form of the stored image result is kept once. Editing an earlier message in Hermes' terminal
 interface can give a new tool result the id of an older one. If the new result has exactly the same text,

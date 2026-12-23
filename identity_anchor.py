@@ -682,7 +682,7 @@ class IdentityAnchorMixin:
             plan["replayed"].update(plan["positional"])
             # A call the audit adds below the cursor splits its segment: its results at or past the old cursor that
             # are already proven stored stay replayed, so restoring the call never stores them again.
-            added_ids = {call_id for idx in found for key in (_trip_key(messages[idx]),) if key and key[0] == "call"
+            added_ids = {call_id for idx in (*found, *plan.get("joined", ())) for key in (_trip_key(messages[idx]),) if key and key[0] == "call"
                          for call_id in key[1]}
             plan["kept_results"] = {idx for idx in plan["replayed"] if idx >= cursor
                                     for key in (_trip_key(messages[idx]),)  # string ids only, never a raw value
@@ -696,13 +696,14 @@ class IdentityAnchorMixin:
                                len(missed), min(missed), self._session_id)
 
     def _identity_anchor_joined_rows(self, messages, identity_messages, indexes, held) -> Optional[dict]:
-        """#2116: ``{index: (new text, its ids)}`` for the assistant rows in ``indexes`` that hold a message LCM never got.
+        """#2116: ``{index: (new text or None, its ids)}`` for the assistant rows in ``indexes`` that hold a message LCM never got.
 
         ``hermes send`` during a turn saves the message as an assistant row of its own. At the next load Hermes joins it
         with the neighbouring reply or call row, texts by one line break in the order of the ids. The ids decide, not the
         text: at least one names a stored row of this lineage, at least one names none, and every call of the row is a call
         of its stored rows. The new text is what remains between the stored texts; if they do not fit (the host cleaned
-        one), it is the row's whole text. Main's result (a replay by position) stays for a row that is stored whole, one
+        one), it is the row's whole text. None stands for the whole row, calls included: the host changed a call (another
+        name, other arguments, one more copy) and the stored rows do not hold it. Main's result (a replay by position) stays for a row that is stored whole, one
         with an id of ours, one whose stored row was deleted, and a new text equal to a stored row without any id.
         None on a failed read: main's result too, and the next ingest audits the range again (#1353)."""
         from .config import host_message_uid_mode
@@ -738,10 +739,14 @@ class IdentityAnchorMixin:
                         or self._identity_is_lcm_scaffold(message) or self._matches_ignore_message_patterns(messages[idx])):
                     continue
                 stored_calls = {_tool_call_id(call) for part in parts for row in part for call in row.get("tool_calls") or ()}
+                if not {_tool_call_id(call) for call in calls} <= stored_calls:
+                    continue
+                if not self._host_uid_calls_stored(calls, {row["store_id"]: row for part in parts for row in part}.values()):
+                    out[idx] = (None, new)
+                    continue
                 texts = [self._host_uid_texts(part) if part else None for part in parts]
                 content = content.strip()
-                if (not {_tool_call_id(call) for call in calls} <= stored_calls
-                        or any(content in part for part in texts if part)):
+                if any(content in part for part in texts if part):
                     continue
                 text = _joined_new_text(content, texts)
                 if (text and text not in unnamed

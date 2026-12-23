@@ -186,9 +186,11 @@ _DELIVERY = _PROBE.split("history = []\n")[0] + textwrap.dedent(
         raise SystemExit(77)
     turn("question 4", reply("reply 4"))
     with closing(sqlite3.connect((home / "lcm.db").as_uri() + "?mode=ro", uri=True)) as db:
-        stored = [row[0] for row in db.execute(
-            "SELECT content FROM messages WHERE role = 'assistant' AND content != '' ORDER BY store_id")]
-    assert stored == ["reply 1", "reply 2", SENT, "reply 3", "reply 4"], (stored, joined)
+        rows = db.execute("SELECT content, tool_calls FROM messages WHERE role = 'assistant' ORDER BY store_id").fetchall()
+    said = [text for text, _calls in rows if text]
+    calls = [(text, entry["id"]) for text, entries in rows for entry in json.loads(entries or "[]")]
+    assert said == ["reply 1", "reply 2", SENT, "reply 3", "reply 4"], (said, joined)
+    assert calls == ([("", "call-1")] if moment == "call" else []), calls
     """
 )
 
