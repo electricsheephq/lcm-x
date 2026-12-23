@@ -231,6 +231,8 @@ class Probe(logging.Handler):
                     stack.enter_context(patch.object(builder, name, observe_frontier(getattr(builder, name))))
             if limited:
                 stack.enter_context(patch.object(builder, "_summary_controls", limit_timeout))
+                if hasattr(builder, "_call_seconds"):  # a newer builder takes each call's limit from here
+                    stack.enter_context(patch.object(builder, "_call_seconds", lambda kind, config: self.latency / 2))
             stack.callback(builder.logger.setLevel, builder.logger.level)
             builder.logger.setLevel(logging.INFO)
             builder.logger.addHandler(self)
