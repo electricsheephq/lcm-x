@@ -936,7 +936,7 @@ The hint becomes the last line of the summary body. If the body already ends wit
 
 | Fault | Meaning |
 |---|---|
-| `cut_at_limit` | The host reported that the reply reached its length limit, and what arrived was rejected. `parser=<code>` in the warning gives the fault from this table that the cut text showed. |
+| `cut_at_limit` | The host reported that the reply reached its length limit, and the text that arrived failed the check. `parser=<code>` in the warning gives the fault from this table that the cut text showed. A cut reply without any summary text is `empty_reply` or `reasoning_only`. |
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
 | `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |
