@@ -27,6 +27,14 @@ READING_PATH = ("engine", "mcp_reader", "tools", "readonly_store", "summary_pref
                 "rollup_periods", "recent", "inspect_tools", "externalize", "guidance", "tool_registry")
 
 
+class AnyTime(type):
+    """The type of the ``datetime`` put into the product's modules: every ordinary time is an instance of it, as it is
+    of the class it stands in for (the product checks times made outside the clock, too)."""
+
+    def __instancecheck__(cls, value):
+        return isinstance(value, datetime)
+
+
 def _product_modules():
     return [module for name, module in list(sys.modules.items())
             if module is not None and (name == "hermes_lcm" or name.startswith("hermes_lcm."))]
@@ -55,7 +63,7 @@ def clocks(now, parts=None):
     parts = PARTS if parts is None else parts
     connect = sqlite3.connect
 
-    class Frozen(datetime):
+    class Frozen(datetime, metaclass=AnyTime):
         frozen = True
 
         @classmethod
