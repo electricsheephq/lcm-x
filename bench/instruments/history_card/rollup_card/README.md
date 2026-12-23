@@ -1,7 +1,7 @@
 # Day-rollup card
 
 This card tests whether the first-level rollup input setting earns a proposal
-for the default on new stores. It implements the fixed proof-10 bars. It uses
+for the default on new stores. Its bars were fixed before the first model call. It uses
 constructed UTC project conversations, paired stores and the real rollup
 builders. Messages contain relative time words or no time words; their stored
 timestamps carry the dates. The first-level sources target 2,500–6,000 tokens.
