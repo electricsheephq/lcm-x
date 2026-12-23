@@ -1,1 +1,0 @@
-- Changed: the real-host CI checks now also run on Hermes 1.0.8. Hermes 1.0.3 stays the oldest supported Hermes.
