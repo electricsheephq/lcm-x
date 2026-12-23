@@ -10694,6 +10694,8 @@ class LCMEngine(
                     self._record_ingest_failure("identity-anchor pre-match", exc)
                 elif not read_only and audit_from is not None:
                     after_commit.append(lambda exc=exc: self._record_ingest_failure("identity-anchor pre-match", exc))
+            if anchor_plan and anchor_plan.get("unread"):  # #2116: the ids of a joined row could not be read
+                unaudited_from = audit_from
             if anchor_plan and anchor_plan["cursor"] < cursor:
                 cursor = anchor_plan["cursor"]
                 self._ingest_cursor = cursor
@@ -10963,7 +10965,8 @@ class LCMEngine(
                 logger.warning("LCM carried-stamp marker write failed (%s)", type(exc).__name__)
             try:
                 with self._ingest_evidence():
-                    self._identity_anchor_commit(anchor_plan, {idx: stored_at[idx] for idx in anchor_remainders if idx in stored_at})
+                    self._identity_anchor_commit(anchor_plan, {
+                        idx: stored_at[idx] for idx in anchor_remainders if idx in stored_at and idx in anchor_plan["remainders"]})
                 after_commit.append(lambda: self._identity_anchor_remember([
                     (self._message_replay_identity(reconcile_messages[idx], strip_carrier=False), store_id, messages[idx])
                     for idx, store_id in stored_at.items() if idx not in anchor_remainders
@@ -11398,6 +11401,10 @@ class LCMEngine(
                 raw_remainder = _raw_remainder(replay_msg, remainder) if remainder is not None else None
                 if raw_remainder is not None:  # #436 R3: only the new row of a partially-held survivor
                     store_msg = {**replay_msg, "content": raw_remainder, "timestamp": None}
+                    anchor_remainders[absolute_idx] = None
+                joined = (anchor_plan or {}).get("joined", {}).get(absolute_idx)
+                if joined and joined[0] is not None:  # #2116: only the text LCM never got; its calls and other texts are stored
+                    store_msg = {**replay_msg, "content": joined[0], "timestamp": None, "tool_calls": None}
                     anchor_remainders[absolute_idx] = None
                 if (
                     str(original_msg.get("role") or "") == "tool"

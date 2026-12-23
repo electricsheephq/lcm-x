@@ -3464,23 +3464,32 @@ class CompactionMixin:
             (i for i in range(start, len(working)) if ids.get(id(working[i]), 0) > frontier),
             len(working),
         )
+        # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
+        parts = self._host_uid_joined_parts(working[start:end])
+        others = {store_id for held in parts.values() for store_id in held - {min(held)}}
         merged_ids: set[int] = set()
         refused_replay = False
         for collapse in (False, True):  # #535: raw rows first, then a stored merge-append pair as one row
-            raw_tail = rows = self._store.get_session_rows_through(self._session_id, frontier, (1 + collapse) * (end - start))
+            raw_tail = rows = self._store.get_session_rows_through(
+                self._session_id, frontier, (1 + collapse) * (end - start) + len(others))
+            if others and rows and int(rows[-1]["store_id"]) == frontier:
+                rows = [row for row in rows if int(row["store_id"]) not in others][-(1 + collapse) * (end - start):]
             rows = self._collapse_merge_append_bases(rows)[-(end - start):] if collapse and end > start else rows
-            if (carrier or start > scaffold) and (collapse or len(rows) != end - start):  # #526: a rotation child's run is its lineage
+            # #526: a rotation child's run is its lineage. Not with a row in parts (#2116): no summary may name its first part.
+            if not others and (carrier or start > scaffold) and (collapse or len(rows) != end - start):
                 lineage = self._head_lineage_rows(working[start if carrier else start - 1], frontier, (1 + collapse) * (end - start)) or []
                 merged = self._collapse_merge_append_bases(lineage) if collapse else lineage  # collapsed only when a pair is
                 rows = merged if merged and (not collapse or len(merged) < len(lineage)) else rows
             self._load_host_rewrite_overrides(rows)
-            if not rows or len(rows) != end - start or int(rows[-1]["store_id"]) != frontier:
+            if not rows or len(rows) != end - start or int((raw_tail if others else rows)[-1]["store_id"]) != frontier:
                 continue
             try:
                 if all(
-                    self._replay_row_admits(message, row, carrier=carrier and not offset)
+                    int(row["store_id"]) in parts.get(id(message), ())
+                    or self._replay_row_admits(message, row, carrier=carrier and not offset)
                     for offset, (message, row) in enumerate(zip(working[start:end], rows))
                 ):
+                    merged_ids = others
                     break
             except RecursionError:
                 # Exact comparison can also decode stored JSON to recover payload identities.
