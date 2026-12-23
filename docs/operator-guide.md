@@ -801,10 +801,10 @@ untrusted topical data into the trusted policy (only the topic label stays in th
 host forwards `max_tokens`.
 
 If a level 1 reply is cut off at the length limit and rejected (`fault=cut_at_limit` in the log, with the parser's own reason
-as `parser=<code>`), the same model keeps level 1's ceiling at level 2 when the time left allows a call as long as the first
-one. During compaction all calls share one clock. There the model keeps the lower ceiling if a fallback model that failed
-for another reason can still be asked, because how long that model needs is not known. A model never gets more room than its
-source, or than a rollup's hard maximum. The target stays half of level 1's. When a ceiling is raised, the log shows
+as `parser=<code>`), and that model is the last one of the chain (the only model, or the last fallback), it keeps level 1's
+ceiling at level 2 when the time left allows a call as long as the first one. A model with another one behind it keeps the
+lower ceiling, so that the next model gets its turn as before. A model never gets more room than its source, or than a
+rollup's hard maximum. The target stays half of level 1's. When a ceiling is raised, the log shows
 `output limit raised after a cut reply`.
 
 Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a

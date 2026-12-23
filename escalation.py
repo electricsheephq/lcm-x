@@ -1270,31 +1270,22 @@ class CutReplies:
     """#3752: the routes whose level 1 reply was cut at the length limit and rejected.
 
     Level 2 asks for a shorter summary and also halves the output limit, so a route that writes long is cut again.
-    Such a route keeps level 1's limit at level 2 if the time allows the whole level 1 call again: where one clock
-    covers all calls, level 3 and every later route must still fit after it. A later route that was not cut keeps the
-    usual limit for this one: how long its answer takes is not known. No other route or call changes."""
+    The last route of the chain keeps level 1's limit at level 2 if it was cut and the time allows its whole level 1
+    call again, with level 3 after it. A route with another one behind it keeps the usual limit: a longer call or a
+    longer reply there could cost the next route its turn. No other call changes."""
 
     MARGIN = 0.75  # a route can be slower than it was at level 1: plan with three quarters of its speed
 
     def __init__(self):
-        self.walls: dict[str, float] = {}  # per route key, of its level 1 attempt
-        self.routes: set[str] = set()
+        self.walls: dict[str, float] = {}  # per route key cut at level 1: the seconds of that call
         self.larger_limit = 0  # level 1's limit, at most what the caller can use; set when level 2 starts
-        self.raised_before_others = False  # this call has the larger limit and a later route can still be asked
 
-    def level_2_limit(self, route_key: str, usual: int, own: float, shared: float | None,
-                      later: list[str]) -> int:
-        """For a cut route: the larger limit or ``usual``. ``own``: the seconds this call may take. ``shared``: those
-        left for it, the later routes and level 3 together (a budget or a deadline; None: each call has its own)."""
-        wall = self.walls[route_key]
+    def level_2_limit(self, route_key: str, usual: int, own: float, shared: float | None) -> int:
+        """For the last route, cut at level 1: the larger limit or ``usual``. ``own``: the seconds this call may
+        take. ``shared``: those left for it and level 3 together (a budget or a deadline; None: no shared clock)."""
         if shared is not None:
-            if not self.routes.issuperset(later):
-                return usual
-            shared -= _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS  # level 3 needs as much (#666)
-            for key in later:  # its whole level 1 time, also for the usual limit: its start does not get shorter
-                shared -= max(self.walls[key] / self.MARGIN, _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS)
-            own = min(own, shared)
-        return max(usual, self.larger_limit) if own * self.MARGIN >= wall else usual
+            own = min(own, shared - _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS)  # level 3 needs as much (#666)
+        return max(usual, self.larger_limit) if own * self.MARGIN >= self.walls[route_key] else usual
 
 
 def _invoke_summary_llm_chain(
@@ -1425,23 +1416,16 @@ def _invoke_summary_llm_routes(
             catchup_deadline = min(budget.step_deadline - budget.leaf_reserve, time.monotonic() + call_timeout)
             budget.catchup_call_deadline = catchup_deadline
         output_limit, level_2_limits = max_tokens, None
-        if cut_replies is not None:
-            cut_replies.raised_before_others = False
-        if (cut_replies is not None and cut_replies.larger_limit and route_key in cut_replies.routes
-                and not catchup_refusal):
+        if (cut_replies is not None and cut_replies.larger_limit and route_key in cut_replies.walls
+                and position == len(chain) - 1 and not catchup_refusal):
             level_2_limits = (max_tokens, max(max_tokens, cut_replies.larger_limit))
             shared = None
             if budget is not None:
                 shared = budget.time_left()
             elif deadline is not None:
                 shared = deadline - time.monotonic()
-            # A route whose circuit stays open for all that time takes none of it.
-            later = [key for key in (route_key_prefix + model for model in chain[position + 1:])
-                     if circuit_breaker is None
-                     or circuit_breaker.allows(key, now=time.monotonic() + (shared or 0.0), prune=False)]
             output_limit = cut_replies.level_2_limit(
-                route_key, max_tokens, float("inf") if call_timeout is None else call_timeout, shared, later)
-            cut_replies.raised_before_others = output_limit > max_tokens and bool(later)
+                route_key, max_tokens, float("inf") if call_timeout is None else call_timeout, shared)
             if output_limit > max_tokens:
                 logger.info("LCM summary output limit raised after a cut reply (model=%s, limit=%d, usual=%d)",
                             candidate_model or _DEFAULT_ROUTE_KEY, output_limit, max_tokens)
@@ -1461,10 +1445,8 @@ def _invoke_summary_llm_routes(
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
         started, ended = attempt.timing.started, attempt.timing.ended
-        if cut_replies is not None and not cut_replies.larger_limit:
+        if cut_replies is not None and not cut_replies.larger_limit and attempt.fault == "cut_at_limit":
             cut_replies.walls[route_key] = (time.monotonic() if ended is None else ended) - started
-            if attempt.fault == "cut_at_limit":
-                cut_replies.routes.add(route_key)
         if error is not None and not (one_try or catchup_refusal):
             note_error(error)
         if catchup_refusal or (one_try and budget is not None):
@@ -1957,13 +1939,6 @@ def summarize_with_escalation(
     # A longer reply than the source or than ``max_summary_tokens`` could not be used.
     cut_replies.larger_limit = max(1, min(l1_limit, source_tokens, max_summary_tokens or l1_limit))
 
-    def fits(result):
-        """The provider can count tokens otherwise than we do: a raised reply that is too long by our count leaves
-        the turn to the next route."""
-        size = count_tokens(result)
-        return size < source_tokens and not (
-            max_summary_tokens and cut_replies.raised_before_others and size > max_summary_tokens)
-
     l2_result = _invoke_summary_llm_chain(
         l2_prompt,
         l2_budget * (3 if prompt_version == 2 else 2),
@@ -1973,7 +1948,7 @@ def summarize_with_escalation(
         reasoning_effort=reasoning_effort,
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
-        accepts_result=fits,
+        accepts_result=lambda result: count_tokens(result) < source_tokens,
         source_tokens=source_tokens,
         provenance=provenance,
         deadline=deadline,

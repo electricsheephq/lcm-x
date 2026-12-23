@@ -1,4 +1,4 @@
-"""#3752: a model whose level 1 reply was cut at the length limit keeps the larger limit at level 2, if time allows."""
+"""#3752: the last model of the chain, if its level 1 reply was cut at the length limit, keeps that limit at level 2."""
 
 import re
 import sys
@@ -112,13 +112,13 @@ def test_a_fallback_that_finishes_level_1_ends_the_summary(provider):
 
 
 @NOT_CUT
-def test_only_the_cut_route_gets_the_larger_limit(provider, reply):
+def test_a_fallback_that_was_not_cut_keeps_the_usual_limit(provider, reply):
     calls = provider(CUT, reply, CUT, COMPLETE)
     assert _summarize(model="primary", fallback_models=["fallback"]) == (SUMMARY, 2)
-    assert _limits(calls) == [("primary", 160), ("fallback", 160), ("primary", 160), ("fallback", 80)]
+    assert _limits(calls) == [("primary", 160), ("fallback", 160), ("primary", 80), ("fallback", 80)]
 
 
-def test_the_fallback_can_be_the_cut_route(provider):
+def test_a_fallback_that_was_cut_gets_the_larger_limit(provider):
     calls = provider(RuntimeError("provider unavailable"), CUT, RuntimeError("provider unavailable"), COMPLETE)
     assert _summarize(model="primary", fallback_models=["fallback"]) == (SUMMARY, 2)
     assert _limits(calls) == [("primary", 160), ("fallback", 160), ("primary", 80), ("fallback", 160)]
@@ -234,22 +234,36 @@ def test_a_later_route_that_was_not_cut_keeps_the_usual_limit(provider, clock, e
     assert _limits(calls)[2:] == [("primary", 2000), ("fallback", 2000)]
 
 
-def test_a_later_route_that_was_cut_too_keeps_its_time(provider, clock):
-    """Without the reserve the first model takes 26.5 s again and the fallback has no time for its answer."""
-    speeds = {"primary": 170, "fallback": 100}
-    calls = _timed(provider, clock, [CUT, CUT, CUT, COMPLETE], speeds)
-    budget = _budget()
-    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=budget)[1] == 2
-    assert _limits(calls)[2:] == [("primary", 2000), ("fallback", 2000)]
-    assert budget.usable_deadline - clock.now < 4000 / 170 - 2000 / 170  # the larger limit did not fit
+@pytest.mark.parametrize("second", [CUT, RuntimeError("rate limited"), ("stop", CUT[1]), None],
+                         ids=["cut", "error", "rejected", "paused"])
+@pytest.mark.parametrize("kind, timeout", [("budget", 111), ("deadline", 111), ("own", 120), ("none", None)])
+def test_a_route_with_another_one_behind_it_makes_the_same_call_as_before(provider, clock, kind, timeout, second):
+    """Its limit and its timeout, however much time there is: only the last route can get the larger limit."""
+    time = {"budget": {"budget": _budget()}, "deadline": {"deadline": clock.now + 115}, "own": {"timeout": 120},
+            "none": {}}[kind]
+    breaker = escalation.SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=300)
+    if second is None:
+        breaker.record_failure("fallback")
+    replies = [CUT, second, COMPLETE] if second else [CUT, COMPLETE]
+    calls = _timed(provider, clock, replies, {"primary": lambda n, call: 2, "fallback": lambda n, call: 2})
+    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"],
+                      circuit_breaker=breaker, **time)[1] == 2
+    assert _limits(calls)[-1] == ("primary", 2000)
+    expected = timeout if timeout != 111 or second else 113  # a paused fallback took no time at level 1
+    assert calls[-1].get("timeout") == expected
 
 
-def test_a_later_route_that_was_cut_too_counts_whole(provider, clock):
-    """At the edge: half of its 20 s would leave enough for the larger limit of the first model."""
+def test_the_fallback_is_asked_although_its_last_answers_were_slow(provider, clock):
+    """37 s are planned for the fallback and 39 s are left. A longer call of the first model would leave 35 s."""
+    budget = _budget(soft=60)
+    budget.progress = "leaf"
+    budget.estimates.record_call("primary", 4.0)
+    budget.estimates.record_call("fallback", 37.0)
+    clock.now += 4
     calls = _timed(provider, clock, [CUT, CUT, CUT, COMPLETE], {
-        "primary": lambda n, call: 24 * call["max_tokens"] / 4000, "fallback": lambda n, call: 20})
-    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=_budget())[1] == 2
-    assert _limits(calls)[2] == ("primary", 2000)
+        "primary": lambda n, call: 8 * call["max_tokens"] / 4000, "fallback": lambda n, call: 5})
+    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=budget)[1] == 2
+    assert _limits(calls)[2] == ("primary", 2000) and calls[3]["model"] == "fallback"
 
 
 @pytest.mark.parametrize("kind", ["budget", "deadline"])
@@ -259,25 +273,6 @@ def test_a_slow_start_does_not_cost_level_3(provider, clock, kind):
     calls = _timed(provider, clock, [CUT, CUT], {"": lambda n, call: 34 + 21 * call["max_tokens"] / 4000})
     assert _summarize(LONG, token_budget=2000, **time_limit)[1] == 3
     assert _limits(calls) == [("", 4000), ("", 2000)]
-
-
-@pytest.mark.parametrize("error", [RuntimeError("provider unavailable"), CUT], ids=["error", "cut"])
-def test_calls_with_their_own_time_reserve_nothing(provider, clock, error):
-    """Rollups, repair and preparation: each call has its own timeout, so a fallback takes no time from this one."""
-    calls = _timed(provider, clock, [CUT, error, COMPLETE], {"primary": 110, "fallback": 110})
-    assert _summarize(LONG, token_budget=4000, model="primary", fallback_models=["fallback"], timeout=120)[1] == 2
-    assert _limits(calls)[2:] == [("primary", 8000)]
-
-
-@pytest.mark.parametrize("pause, limit", [(300, 4000), (60, 2000)], ids=["stays-paused", "back-during-the-call"])
-def test_a_paused_fallback_reserves_nothing(provider, clock, pause, limit):
-    """Unless its pause ends before the time does: then it can still be asked."""
-    breaker = escalation.SummaryCircuitBreaker(failure_threshold=1, cooldown_seconds=pause)
-    breaker.record_failure("fallback")
-    calls = _timed(provider, clock, [CUT, COMPLETE], {"primary": 110})
-    assert _summarize(LONG, token_budget=2000, model="primary", fallback_models=["fallback"], budget=_budget(),
-                      circuit_breaker=breaker)[1] == 2
-    assert _limits(calls) == [("primary", 4000), ("primary", limit)]
 
 
 @pytest.mark.parametrize("speed, limit", [(100, 2000), (110, 2000), (150, 4000)])
@@ -366,22 +361,25 @@ def test_a_day_rollup_is_stored(provider, engine_and_leaves):
 
 
 @pytest.mark.parametrize("slots", [4, 24])
-@pytest.mark.parametrize("finished", [False, True], ids=["cut-at-the-cap", "over-the-cap-by-our-count"])
-def test_a_rollup_over_its_hard_cap_does_not_replace_the_fallback(provider, engine_and_leaves, finished, slots):
-    """A finished reply over the cap would be summarized again, with more calls and in the end no rollup."""
+@pytest.mark.parametrize("finished", [False, True], ids=["cut-again", "over-the-cap-by-our-count"])
+def test_a_rollup_with_a_failing_fallback_is_stored_as_before(provider, engine_and_leaves, finished, slots):
+    """A finished reply over the hard cap by our count is summarized again; it is not dropped for the fallback."""
     over = "abc " * 98 + "\n" + SUMMARY
     assert escalation.count_tokens(over) > 120
     engine, _, day = engine_and_leaves
     engine._config.summary_fallback_models = ["fallback"]
-    second = ("stop", "{opener}\n" + over + "\n</lcm-summary>") if finished else CUT
-    calls = provider(CUT, RuntimeError("provider unavailable"), second, COMPLETE)
+    down = RuntimeError("provider unavailable")
+    replies = [CUT, down, ("stop", "{opener}\n" + over + "\n</lcm-summary>"), COMPLETE] if finished else [
+        CUT, down, CUT, COMPLETE]
+    calls = provider(*replies)
     store = RollupStore(engine._config.database_path)
     try:
         row = build_day(store, engine._dag, engine._config, engine._session_id, day,
                         spend_guard=escalation.SummarySpendGuard(max_calls=slots),
                         circuit_breaker=engine._summary_circuit_breaker)
-        assert row["status"] == "ready"
-        assert _limits(calls) == [("primary", 160), ("fallback", 160), ("primary", 120), ("fallback", 80)]
+        assert row["status"] == "ready" and BODY in row["summary"]
+        assert _limits(calls) == [("primary", 160), ("fallback", 160), ("primary", 80),
+                                  ("primary", 160) if finished else ("fallback", 80)]
     finally:
         store.close()
 
