@@ -435,6 +435,15 @@ def test_interrupt_windows(tmp_path, monkeypatch, window):
         signal.signal(signal.SIGTERM, previous)
 
 
+def test_a_stop_while_a_record_is_written_leaves_the_last_whole_one_alone(tmp_path):
+    out = tmp_path / "out"
+    with pytest.raises(KeyboardInterrupt), asof.new_output(out, completed=out / "stage0.json", partial=out / "partial.json"):
+        for name in ("partial.json", "partial.json.new", "stage0.pending"):
+            (out / name).write_text(name)
+        raise KeyboardInterrupt
+    assert [path.read_text() for path in out.iterdir()] == ["partial.json"]
+
+
 @pytest.mark.parametrize("window", ["mkdir", "published"])
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_stage0_command_interrupt_windows(story, tmp_path, monkeypatch, capsys, window, sig):
@@ -462,6 +471,7 @@ def test_stage0_command_interrupt_windows(story, tmp_path, monkeypatch, capsys, 
     assert out.exists() == (window == "published")
     if window == "published":
         read.validate(json.loads((out / "stage0.json").read_text()), stage0.PUBLIC, "stage0.json")
+        assert list(out.iterdir()) == [out / "stage0.json"]  # and no partial record beside it
     assert MARKER not in "".join(capsys.readouterr())
 
 
@@ -734,6 +744,21 @@ def test_a_source_that_changed_leaves_no_partial_record(story, fake, tmp_path, m
         os.utime(story.db, ns=(1, 1))
     monkeypatch.setattr(stage0, "save_partial", touched)
     assert run.main(args_for(story, tmp_path, *options)) == 2 and not (tmp_path / "out").exists()
+
+
+def test_a_tried_connection_ends_the_run_at_its_rebuild(story, fake, tmp_path):
+    from bench.instruments.exact_rerun_rehearsal.safety import NetworkBlocked
+
+    seen = []
+
+    def check():
+        seen.append(1)
+        if len(seen) > 1:
+            raise NetworkBlocked
+    with pytest.raises(NetworkBlocked):
+        stage0.run(parse(args_for(story, tmp_path, *planned(story, tmp_path))), SimpleNamespace(check=check))
+    [left] = (tmp_path / "out").iterdir()
+    assert json.loads(left.read_text())["rebuilds"] == {"done": 1, "of": 5}  # the one before it
 
 
 def test_a_partial_record_of_full_size_is_written_in_a_second(story, fake, tmp_path):
