@@ -478,7 +478,9 @@ def _main(argv, command):
     ask.add_argument("--reader", required=True, choices=sorted(READERS), help="the reader route; no default")
     ask.add_argument("--reader-script", type=Path, help="private file of the scripted reader's rules")
     ask.add_argument("--judge", choices=sorted(JUDGES), help="the judge route; no default; none with --readers-only")
-    ask.add_argument("--arms", help="the set-ups to ask, with commas between (default: 0,A,N,G,X,A2; S only when named)")
+    ask.add_argument("--arms", help="the set-ups to ask, with commas between (default: 0,A,N,G,X,A2; S and V only when named)")
+    ask.add_argument("--model-cache", type=Path, help="set-up V: the folder of the local model that stage0-local used")
+    ask.add_argument("--local-record", type=Path, help="set-up V: stage0-local.json of the store stage 1 was built from")
     ask.add_argument("--seed", type=int, help="the seed of the order of the set-ups within a case")
     ask.add_argument("--only", choices=("all", "new"), default="all", help="which cases to ask")
     ask.add_argument("--reader-model", help="the model of claude-p's reader, with --reader-effort (README)")
@@ -601,7 +603,7 @@ def _interrupted(command=None):
 def _run(args):
     from bench.instruments.exact_rerun_rehearsal.run import isolated_home
 
-    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck
+    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck, VectorStop
 
     guard, undo = None, None
     try:
@@ -643,7 +645,8 @@ def _run(args):
                                      answers=args.answers, reserve=args.reserve, cap=args.cap, step_seconds=seconds,
                                      max_export_bytes=args.max_export_bytes, arms=arms, only=args.only,
                                      seed=chain.SEED if args.seed is None else args.seed, readers_only=args.readers_only,
-                                     like=args.like, another_reader=args.another_reader)
+                                     like=args.like, another_reader=args.another_reader, model_cache=args.model_cache,
+                                     local_record=args.local_record)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "judge":
                 from . import judging
@@ -726,7 +729,8 @@ def _run(args):
             guard.check()
         print(report, end="")
         return int(failed)
-    except (MemoryPressure, ExportTooLarge, RouteStop) as error:  # the large-store guards; the route's own stop
+    except (MemoryPressure, ExportTooLarge, RouteStop, VectorStop) as error:  # the large-store guards; the route's own
+        # stop; set-up V's
         if INTERRUPTS.pending():
             return _interrupted(args.command)
         print(_again(error.line, args.command), file=sys.stderr)

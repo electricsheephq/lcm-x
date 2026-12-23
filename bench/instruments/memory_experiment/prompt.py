@@ -61,6 +61,7 @@ class Arm:
     search: bool = False     # a plain search and a reader over a text export instead of the LCM-X tools
     extra: bool = False      # a text given with the case, dated before T
     tools: bool = True       # without them the reader gets no tool, and no word of the product names one
+    vectors: bool = False    # recall also searches by meaning, with the local model's vectors (``meaning``)
 
 
 ARMS = {
@@ -71,9 +72,10 @@ ARMS = {
     "X": Arm("A plus a text given with the case and dated before T", extra=True),
     "A2": Arm("A a second time"),
 }
-# Every set-up a run may name: those above, which a run asks when it names none, and S. The room of a case is always
+# Every set-up a run may name: those above, which a run asks when it names none, S and V. The room of a case is always
 # that of the set-ups above, so that naming a set-up never changes the prompt of another.
-SETUPS = {**ARMS, "S": Arm("A with no tool, and every mention of a tool the product wrote cut from its text", tools=False)}
+SETUPS = {**ARMS, "S": Arm("A with no tool, and every mention of a tool the product wrote cut from its text", tools=False),
+          "V": Arm("A whose recall also searches by meaning, with the local model's vectors", vectors=True)}
 BASE = Arm(ARMS["A"].differs)
 # Why a case is left out for every arm, or for one arm.
 NO_QUESTION, NO_ROOM = "the case has no question", "the window holds no evidence"
@@ -261,10 +263,14 @@ class Moment:
         moment = json.loads((Path(folder) / MOMENT).read_text(encoding="utf-8"))
         return cls(Path(folder) / STORE, Path(folder) / HOME, moment["session"], moment["t_time"])
 
-    def config(self):
+    def config(self, vectors=False):
+        """The product's settings at T; ``vectors``: those of set-up V's store reader, which only its search reads."""
         from hermes_lcm.config import LCMConfig
 
-        return LCMConfig(database_path=str(self.db), embeddings_enabled=False, summary_coverage_line_legacy=True)
+        from .meaning import MODEL
+
+        local = {"embedding_provider": "fastembed", "embedding_model": MODEL} if vectors else {}
+        return LCMConfig(database_path=str(self.db), embeddings_enabled=vectors, summary_coverage_line_legacy=True, **local)
 
     def __enter__(self):
         from hermes_lcm.engine import LCMEngine
