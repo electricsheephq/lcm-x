@@ -566,8 +566,11 @@ at `medium`, those apart `claude-sonnet-5-6` at `low`), and the stream of every 
 new case has three readings under A and S and each old one one, every other set-up one; one prompt for a case and set-up
 in all runs, with the date of T; at most 5% of the sessions of A and of S failed, at most 3 points apart (a prompt that could
 not be built is one); at most 5% of the sessions of A, and of V, hold a search that ended at the product's time limit.
+The runs are exactly one of all cases and two of A and S on the new ones; a fourth is refused, here and by the verdict.
 It prints the conditions, the counts by set-up and the other shortfalls by reason, and ends with an error when one does not hold.
-The cause is then repaired and the whole block runs again, in a new folder with a new seed.
+The cause is then repaired and the whole block runs again, in a new folder with a new seed. So that a changed program or
+checkout is noticed before readers are paid, `chain --like RUN` compares a later block with the first one's record before
+any session, and refuses it by name of what differs (`--another-reader` for the reading shown apart).
 
 **The verdict.** `verdict` (`verdict.py`) applies the rule that was fixed before the readers ran, and nothing else:
 - Right is the mark "right"; without an answer any not knowing, with a reason or without. "Partly right" is neither right nor
@@ -579,11 +582,12 @@ The cause is then repaired and the whole block runs again, in a new folder with 
 - Under 6 moments, or one with over 40% of the cases: no verdict. Range above 0 and at least 5 points: "win", or "win with more
   false answers" when A gives false ones on at least 5 points more of the cases; above 0 otherwise: "small gain"; below 0:
   "loss"; inside -10 to +10, both ends excluded: "tie shown"; else "open".
-- `second-sheet` draws 30 replies of S and 30 of A by a seed for a second marker, without set-up or mark. Ten that differ on
+- `second-sheet` draws 30 replies of S and 30 of A by a seed for a second marker, without set-up or mark: hand over `sheet.jsonl`
+  alone, never `key.json` beside it, nor `judge.json`. Ten that differ on
   right against not right, or A minus S moved by ten points, ask for the judging again by the other judge (`--second`); then there
   is a verdict only where both agree.
 Beside the verdict stand each set-up's right, partly right, wrong, stale, not knowing and failed, V and G against the others as
-"direction, one reading, not proof", the groups of A's misses, a warning when under 80% are right on ten or more cases still
+"direction, one reading, not proof", the groups of A's misses, which blocks ran under different logins (by number), a warning when under 80% are right on ten or more cases still
 in the prompt, and the tables apart. Every session is counted once (for the judge + marked by code + failed + left out
 = set-ups x cases), or the command stops. `verdict.json` and `verdict.txt` hold counts, shares and hashes alone.
 
@@ -835,7 +839,9 @@ In steps, the readers first and the judging later; `chain`, with another `--seed
 run() { HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run "$@"; }
 run left-out --built "$OUT" --cases "$CASES" --out "$LIST"
 run chain --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --reader-model claude-opus-5-6 \
-  --reader-effort medium --arms S,A --seed 1 --only new --readers-only
+  --reader-effort medium --arms S,A,G --seed 1 --readers-only
+run chain --like "$RUN" --built "$OUT" --cases "$CASES" --out "$RUN2" --reader claude-p --reader-model claude-opus-5-6 \
+  --reader-effort medium --arms S,A --seed 2 --only new --readers-only
 run check --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --left-out "$LIST" --page "$PAGE" --out "$CHECK"
 run judge --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --check "$CHECK" --out "$JUDGED" --judge claude-p \
   --judge-model claude-sonnet-5-6 --judge-effort low --judge-text "$TEXT"

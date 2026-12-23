@@ -14,7 +14,7 @@ from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file
 
 from . import asof, cases, chain, judging, marks, prompt
-from .before_judging import COMPARED, digest, passed_check
+from .before_judging import COMPARED, digest, passed_check, rules_blocks
 from .run import answer_ids
 
 APART_SECONDS = 12 * 3600  # two T no further apart than this are one moment, along the whole chain of them
@@ -305,7 +305,21 @@ def inputs(runs, judge_folder, cases_path, list_path, check_path):
     judged = read.load_public(Path(judge_folder) / judging.PUBLIC, judging.RECORD)
     if check["left_out_sha256"] != digest(list_path) or judged.get("check_sha256") != digest(check_path):
         raise RehearsalError("the list or the judging does not belong to this check")
+    records = {digest(Path(run) / chain.READERS_PUBLIC): read.load_public(Path(run) / chain.READERS_PUBLIC, chain.READERS_RUN)
+               for run in runs}
+    if not rules_blocks(*([records[sha] for sha in check[key]] for key in ("runs", "apart"))):
+        raise RehearsalError("a verdict needs exactly the three blocks of the rules")
     return whole, listed, check, judged
+
+
+def logins(runs, check):
+    """The blocks, numbered as the check names them, by the login they ran under; the login itself is not named."""
+    codes = {digest(Path(run) / chain.READERS_PUBLIC): read.load_public(
+        Path(run) / chain.READERS_PUBLIC, chain.READERS_RUN).get("login") for run in runs}
+    found = {}
+    for number, sha in enumerate(check["runs"] + check["apart"], 1):
+        found.setdefault(codes[sha], []).append(number if sha in check["runs"] else "apart")
+    return list(found.values())
 
 
 def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled, out, *, second=None):
@@ -315,7 +329,8 @@ def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled
     readings, apart = gathered(runs, judged, whole, check["cases_sha256"], check)
     first = scored(readings, apart, listed, whole)
     marker = second_marker(sheet, filled, readings, digest(check_path))
-    record = {"judges": [first], "second_marker": marker, "counts": judged["counts"], "result": first["result"]}
+    record = {"judges": [first], "second_marker": marker, "counts": judged["counts"], "result": first["result"],
+              "blocks_by_login": logins(runs, check)}
     judges = [judged]
     if second is not None and not marker["second_judge_needed"]:
         raise RehearsalError("the second marker's rule does not ask for the second judge")
@@ -383,5 +398,8 @@ def render(record):
     lines += [f"Second marker: {marker['differ']} of {marker['replies']} differ on right against not right; A minus S moves by "
               f"{100 * marker['moved']:.1f} points; second judge needed: {'yes' if marker['second_judge_needed'] else 'no'}.",
               "Every session once: " + "; ".join(f"{k.replace('_', ' ')} {n}" for k, n in record["counts"].items()),
+              "Blocks by login: " + ("all under one" if len(record["blocks_by_login"]) == 1 else "; ".join(
+                  f"{', '.join(map(str, group))} under {'one' if not n else 'another'}"
+                  for n, group in enumerate(record["blocks_by_login"]))) + ".",
               "Pins: " + json.dumps(record["pins"], sort_keys=True)]
     return "\n".join(lines) + "\n"

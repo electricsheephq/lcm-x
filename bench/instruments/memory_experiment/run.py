@@ -470,6 +470,9 @@ def _main(argv, command):
     ask.add_argument("--reader-model", help="the model of claude-p's reader, with --reader-effort (README)")
     ask.add_argument("--reader-effort", help="the effort of claude-p's reader, with --reader-model")
     ask.add_argument("--readers-only", action="store_true", help="stop when the readers are done; `judge` marks later")
+    ask.add_argument("--like", type=Path, help="the folder of the test's first block: stop before any reader when this "
+                     "run would differ from it in what the blocks share")
+    ask.add_argument("--another-reader", action="store_true", help="with --like: this is the reading shown apart")
     ask.add_argument("--window", type=int, default=200_000)
     ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
     ask.add_argument("--reserve", type=int, default=20_000, help="tokens every arm sets aside for an arm's own text")
@@ -539,7 +542,7 @@ def _main(argv, command):
             parser.exit(2, "memory experiment: stage0-read refused record or output\n")
         return 0
     if args.command == "chain" and (args.readers_only != (args.judge is None) or args.judge is None and (
-            args.judge_model or args.judge_effort)) or args.command == "judge" and (
+            args.judge_model or args.judge_effort) or args.another_reader and args.like is None) or args.command == "judge" and (
             (args.items is None) == (args.run is None) or (args.run is None) != (args.cases is None)
             or (args.run is None) != (args.check is None)):
         parser.error("")
@@ -610,7 +613,8 @@ def _run(args):
                                      JUDGES[args.judge](args) if args.judge else None, window=args.window,
                                      answers=args.answers, reserve=args.reserve, cap=args.cap, step_seconds=seconds,
                                      max_export_bytes=args.max_export_bytes, arms=arms, only=args.only,
-                                     seed=chain.SEED if args.seed is None else args.seed, readers_only=args.readers_only)
+                                     seed=chain.SEED if args.seed is None else args.seed, readers_only=args.readers_only,
+                                     like=args.like, another_reader=args.another_reader)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "judge":
                 from . import judging

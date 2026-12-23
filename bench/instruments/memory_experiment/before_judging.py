@@ -24,7 +24,8 @@ CONDITIONS = ("the same pins in every run", "every run has its own seed", "the l
               "every run used its named model and effort", "every session's own stream names that model",
               "every case has its readings", "a case and set-up has the same prompt in every run",
               "every prompt gives the date of T", "few sessions failed in A and S, and alike",
-              "few sessions of A and V hold a search that ended at its time limit")
+              "few sessions of A and V hold a search that ended at its time limit",
+              "one run of all cases and two of A and S on the new ones, nothing else")
 SESSIONS = {f"{arm}?": {"ran": int, "failed": int, "with_a_search_out_of_time": int, "shortfalls": chain.SHORT}
             for arm in prompt.SETUPS}
 RECORD = {"passed": bool, "conditions": [{"condition": CONDITIONS, "passed": bool}],
@@ -79,6 +80,29 @@ def sessions_of(loaded):
     return found, readings
 
 
+def rules_blocks(blocks, apart=()):
+    """The runs are the three blocks of the rules, whatever their order: one of all cases, two of A and S on the new ones.
+    A fourth (a faulty block beside its repeat, say) is none of the test. ``apart``: at most one, of A and S on the new."""
+    pair, first = {*COMPARED}, {*COMPARED, "V", "G"}
+    every = [record for record in blocks if record["cases_run"] == "all" and pair <= set(record["arms"]) <= first]
+    new = [record for record in blocks if record["cases_run"] == "new" and set(record["arms"]) == pair]
+    return (len(blocks), len(every), len(new)) == (3, 1, 2) and len(apart) <= 1 and all(
+        record["cases_run"] == "new" and set(record["arms"]) == pair for record in apart)
+
+
+def like(first, now, *, another_reader=False):
+    """Refuse a block before its readers are paid when what the runs of a test share is not what the ``first`` block's
+    record says (a command line that updated itself, another checkout), or when it has the first one's seed. ``now``: the
+    same fields of the run about to start. ``another_reader``: it is the reading shown apart."""
+    held = read.load_public(Path(first) / chain.READERS_PUBLIC, chain.READERS_RUN)
+    differing = [key for key in (*judging.SHARED, *(() if another_reader else judging.OF_READER))
+                 if now.get(key) != held.get(key)]
+    if differing:
+        raise RehearsalError(f"this run would differ from the test's first in {', '.join(differing)}; no reader was asked")
+    if now["seed"] == held["seed"]:
+        raise RehearsalError("this run would have the seed of the test's first; no reader was asked")
+
+
 def few(sessions):
     """(few and alike failed in A and S, few searches out of time in A and V)."""
     def part(arm, key):
@@ -131,7 +155,8 @@ def check(runs, apart, cases_path, list_path, out, *, page=None, expected=(READE
         for i, case in enumerate(whole) for arm in {*COMPARED, *sessions})
     alike, in_time = few(sessions)
     held_ = (not differing, len({record["seed"] for record, *_ in loaded}) == len(loaded), fits, named, streamed,
-             complete, all(len(found) == 1 for found in same_prompt.values()), dated, alike, in_time)
+             complete, all(len(found) == 1 for found in same_prompt.values()), dated, alike, in_time,
+             rules_blocks([record for record, *_ in blocks], [record for record, *_ in loaded[len(runs):]]))
     record = {"passed": all(held_), "conditions": [{"condition": name, "passed": passed}
                                                    for name, passed in zip(CONDITIONS, held_, strict=True)],
               "differing_pins": differing, "sessions": sessions, "sessions_apart": sessions_of(loaded[len(runs):])[0],

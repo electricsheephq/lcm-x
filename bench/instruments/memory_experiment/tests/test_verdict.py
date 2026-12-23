@@ -282,7 +282,10 @@ def way(story, tmp_path, a, s, *, judge=Marker, person=None, apart=None, second=
     (know, know, verdict.TIE, 0), (exact, exact, verdict.TIE, 0), (never, never, verdict.TIE, 0), (invent, invent, verdict.TIE, 0),
     (know, never, verdict.WIN, 2 / 3), (half, never, verdict.FALSE_WIN, 1 / 3), (never, know, verdict.LOSS, -2 / 3)],
     ids=["always knows", "word for word", "never knows", "invents", "knows only in A", "knows and invents in A", "knows only in S"])
-def test_a_planted_reader_ends_in_its_line(story, tmp_path, a, s, line, mean):
+def test_a_planted_reader_ends_in_its_line(story, tmp_path, monkeypatch, a, s, line, mean):
+    def older(kind, mark):
+        raise AssertionError("the older reading's rule is not this test's")
+    monkeypatch.setattr(marks, "good", older)
     text, record = way(story, tmp_path, a, s)
     assert text.startswith(f"RESULT: {line}\n{verdict.FOLLOWS[line]}\n") and record["result"] == line
     found = record["judges"][0]
@@ -295,7 +298,7 @@ def test_a_planted_reader_ends_in_its_line(story, tmp_path, a, s, line, mean):
     assert counts["set_ups_times_cases"] == 3 * len(story.cases) + 4 * (len(story.cases) - 1) == sum(
         counts[fate] for fate in judging.FATES)
     assert (counts["marked_by_code"] > 0) == (a is exact) and counts["failed"] == counts["left_out"] == 0
-    assert not any(word in text for word in ("shed", "K071", "case-"))
+    assert not any(word in text for word in ("shed", "K071", "case-")) and "Blocks by login: all under one." in text
 
 
 def test_the_text_shows_every_mark_beside_the_verdict_and_the_other_reader_apart(story, tmp_path):
@@ -408,6 +411,7 @@ TOTAL = 3 * (3 * G + 1) + 1  # the sessions of A in the three blocks, and as man
     (None, []), (lambda r, _: r.update(cap=9000), [0]), (lambda r, _: r.update(seed=1), [1]),
     (lambda r, _: r["cases"][0].update(tail_left=99), [2]), (lambda r, _: r.update(reader_model="claude-opus-5-6"), [3]),
     (drop, [5]), (prompts("You", "We"), [6]), (prompts("Today's date is", "It is"), [6, 7]),
+    (lambda r, _: r.update(arms=["A", "G", "S"]), [5, 10]),
     (fail("S", 2), []), (fail("S", 3), [8]), (fail("A", 4), [8]), (late(3), []), (late(4), [9])])
 def test_the_check_names_the_condition_that_does_not_hold(story, blocks, tmp_path, change, broken):
     """Two of 67 sessions are 3.0% apart at most; four of 67 are more than 5%."""
@@ -419,6 +423,63 @@ def test_the_check_names_the_condition_that_does_not_hold(story, blocks, tmp_pat
     assert text.count("FAILED") == len(broken) and "shed" not in text
     if broken == [9]:
         assert "A: 0 of 67 sessions failed; 4 hold a search out of time; other shortfalls: an error 4" in text
+
+
+def record_of(cases_run, *arms):
+    return {"cases_run": cases_run, "arms": list(arms)}
+
+
+ALL, NEW = record_of("all", "A", "G", "S", "V"), record_of("new", "A", "S")
+
+
+@pytest.mark.parametrize("blocks, apart, held", [
+    ([ALL, NEW, NEW], [], True), ([NEW, record_of("all", "A", "S"), NEW], [NEW], True),
+    ([ALL, NEW, NEW, NEW], [], False), ([ALL, NEW], [], False), ([ALL, ALL, NEW], [], False), ([NEW, NEW, NEW], [], False),
+    ([ALL, NEW, record_of("new", "A", "S", "G")], [], False), ([record_of("all", "A", "N", "S"), NEW, NEW], [], False),
+    ([ALL, NEW, NEW], [NEW, NEW], False), ([ALL, NEW, NEW], [ALL], False)])
+def test_the_blocks_are_exactly_those_of_the_rules(blocks, apart, held):
+    assert before_judging.rules_blocks(blocks, apart) is held
+
+
+def test_a_verdict_over_a_fourth_block_is_refused(story, tmp_path, monkeypatch):
+    """A faulty block beside its repeat: the check stops it, and so does the verdict when a check did not."""
+    runs = ask(story, tmp_path, know, never, names=(1, 2, 3, 4))
+    found = before_judging.check(runs, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    assert [i for i, entry in enumerate(found["conditions"]) if not entry["passed"]] == [5, 10]
+    for entry in found["conditions"]:
+        entry["passed"] = True
+    (tmp_path / "forced").write_text(json.dumps({**found, "passed": True}), encoding="utf-8")
+    items, source = judging.run_items(runs, story.path, tmp_path / "forced")
+    judging.judge_folder(tmp_path / "judged", items, Marker(), source)
+    with pytest.raises(RehearsalError, match="exactly the three blocks"):
+        verdict.inputs(runs, tmp_path / "judged", story.path, story.list, tmp_path / "forced")
+
+
+def test_a_later_block_that_differs_is_refused_before_a_reader_is_asked(story, blocks, tmp_path, monkeypatch):
+    asked, step = [], reader.ScriptedReader.step
+    monkeypatch.setattr(reader.ScriptedReader, "step", lambda self, *a: (asked.append(1), step(self, *a))[1])
+    route = reader.ScriptedReader(rules(story, know, never))
+
+    def later(name, route=route, **options):
+        return chain.chain(story.built, story.path, tmp_path / name, route, None, **{
+            "arms": ["A", "S"], "seed": 8, "only": "new", "readers_only": True, "like": blocks[0], **ONE, **options})
+    for options, words in (({"cap": 9000}, "in cap;"), ({"seed": 1}, "the seed"), ({"reserve": 99}, "in reserve;"),
+                           ({"route": reader.ScriptedReader([])}, "in reader_setting;")):
+        with pytest.raises(RehearsalError, match=words):
+            later("refused", **options)
+    with monkeypatch.context() as changed:
+        changed.setattr(chain, "runs_on", lambda *routes: {"program": {"version": "2.1.999", "sha256": "0" * 64}})
+        with pytest.raises(RehearsalError, match="in program;"):
+            later("refused")
+    assert asked == [] and not (tmp_path / "refused").exists()
+    assert later("other", route=reader.ScriptedReader([]), another_reader=True)["complete"] and later("good")["complete"]
+
+
+def test_blocks_under_different_logins_are_named_without_the_login(story, blocks, tmp_path):
+    copies = copied(blocks, tmp_path, lambda r, _: r.update(login="a" * 64), which=2)
+    check = {"runs": [before_judging.digest(copy / chain.READERS_PUBLIC) for copy in copies], "apart": []}
+    assert verdict.logins(copies, check) == [[1, 2], [3]] and verdict.logins(blocks, {
+        "runs": [before_judging.digest(block / chain.READERS_PUBLIC) for block in blocks], "apart": []}) == [[1, 2, 3]]
 
 
 def test_failed_sessions_alike_on_both_sides_have_their_own_limit(story, blocks, tmp_path):
