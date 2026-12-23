@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -3950,3 +3951,61 @@ def test_steady_state_hooks_never_resolve_home_paths_per_engine(unload_lab, monk
     assert lookup("perf-s0", "perf-c0") is None
     ctx._manager.home_path = unload_lab.home
     assert lookup("perf-s0", "perf-c0") is clones[0]
+
+
+@pytest.mark.parametrize(
+    ("case", "checkpointed"),
+    [
+        ("same_db", ["store"]),
+        ("relative_path", ["dag", "store"]),
+        ("open_transaction", ["dag", "lifecycle_state", "store"]),
+    ],
+)
+def test_release_checkpoints_shared_wal_once(unload_lab, monkeypatch, case, checkpointed):
+    """The store closes last, so its one held checkpoint moves every helper's frames; otherwise each keeps its own."""
+    from hermes_lcm import dag, lifecycle_state, store
+
+    engine, ctx = unload_lab.register()
+    clone = engine.clone_for_agent()
+    clone.on_session_start("wal-s", platform="cli", conversation_id="wal-c")
+    path = unload_lab.home / "lcm.db"
+    calls: list[str] = []
+    owned: dict[sqlite3.Connection, str] = {}  # background workers checkpoint connections of their own
+    for module in (dag, lifecycle_state, store):
+        def spy(conn, *args, _real=module.held_checkpoint, **kwargs):
+            if conn in owned:
+                calls.append(owned[conn])
+            return _real(conn, *args, **kwargs)
+
+        monkeypatch.setattr(module, "held_checkpoint", spy)
+    # An outside connection keeps the WAL alive: SQLite's own checkpoint on last close cannot hide a missing one.
+    with closing(sqlite3.connect(path)) as peer:
+        clone.ingest([{"role": "user", "content": "WAL_ROW"}])
+        clone._dag.add_node(dag.SummaryNode(session_id="wal-s", summary="WAL_NODE", source_ids=[1]))
+        clone._lifecycle.record_debt("wal-c", kind="raw_backlog", size_estimate=7)
+        assert peer.execute("SELECT count(*) FROM messages").fetchone() == (1,)
+        if case == "relative_path":
+            monkeypatch.chdir(unload_lab.home)
+            clone._dag.db_path = Path("lcm.db")
+        elif case == "open_transaction":
+            clone._store._conn.execute("BEGIN")
+        owned.update({
+            clone._dag._conn: "dag", clone._lifecycle._conn: "lifecycle_state", clone._store._conn: "store",
+        })
+        ctx.unload_callbacks[0]()
+        assert calls == checkpointed
+        assert not clone._has_open_physical_connections()
+        # Copy only the main file, from a child process: opening it here would drop SQLite's POSIX locks (#3534).
+        copy = unload_lab.tmp_path / "main-file-only.db"
+        subprocess.run(
+            [sys.executable, "-c", "import shutil, sys; shutil.copyfile(*sys.argv[1:])", str(path), str(copy)],
+            check=True,
+        )
+    with closing(sqlite3.connect(copy)) as conn:
+        assert conn.execute("SELECT content FROM messages").fetchall() == [("WAL_ROW",)]
+        assert conn.execute("SELECT summary FROM summary_nodes").fetchall() == [("WAL_NODE",)]
+        assert conn.execute(
+            "SELECT debt_size_estimate FROM lcm_lifecycle_state WHERE conversation_id = 'wal-c'"
+        ).fetchall() == [(7,)]
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    path.unlink()  # Windows refuses this while any handle is open.

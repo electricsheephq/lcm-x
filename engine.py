@@ -1980,11 +1980,21 @@ class LCMEngine(
     ) -> None:
         """Close physical SQLite handles while keeping helper objects and logical engine state intact."""
         if str(self._db_path) != ":memory:" and self._storage_ready:
+            store = self.__dict__.get("_store")
+            store_conn = getattr(store, "_conn", None)
+            store_path = str(getattr(store, "db_identity", "") or "")
+            # _store closes last, so its checkpoint covers every frame its siblings committed to the same WAL.
+            store_checkpoints = (
+                store_conn is not None and not store_conn.in_transaction and os.path.isabs(store_path)
+            )
             for attr in self._SQLITE_RELEASE_ORDER:
                 helper = self.__dict__.get(attr)
                 if helper is None or getattr(helper, "_conn", None) is None:
                     continue
-                wait = (
+                covered = store_checkpoints and helper is not store and store_path == str(
+                    getattr(helper, "db_identity", None) or getattr(helper, "db_path", "")
+                )
+                wait = 0.0 if covered else (
                     max(0.0, deadline - time.monotonic())
                     if deadline is not None
                     else (0.0 if checkpoint_wait is None else max(0.0, checkpoint_wait))
