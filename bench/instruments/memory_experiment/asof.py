@@ -791,6 +791,21 @@ def build(source, payloads, turn, out, *, index=None, decided=None, carry_vector
         return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}
 
 
+def release_header(device, inode):
+    """Close the descriptors that the product's reader keeps on one deleted store.
+
+    ``readonly_store`` keeps one for each file until the process ends: closing it would drop SQLite's locks on
+    that file. A deleted store has no locks that matter, and the disk gets its space back only when this is closed."""
+    from hermes_lcm import readonly_store as reader
+
+    with reader._HEADER_FDS_LOCK:
+        cached = reader._HEADER_FDS.pop((device, inode), None)
+        retained = [fd for fd in reader._HEADER_RETAINED_FDS if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == (device, inode)]
+        reader._HEADER_RETAINED_FDS[:] = [fd for fd in reader._HEADER_RETAINED_FDS if fd not in retained]
+        for fd in [cached] * (cached is not None) + retained:
+            os.close(fd)
+
+
 def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False, source_conn=None, remove_work=False,
                 index_factory=None):
     """Index a closed source once. Call visit(folder, public counts) synchronously for each verified moment;
@@ -832,7 +847,9 @@ def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False, so
                                "verify_seconds": time.monotonic() - started, "saved_results": placement})
             finally:
                 if created and folder.exists():
+                    store = (folder / STORE).stat()
                     shutil.rmtree(folder)
+                    release_header(store.st_dev, store.st_ino)
         if remove_work:
             work.rmdir()
     return index_seconds

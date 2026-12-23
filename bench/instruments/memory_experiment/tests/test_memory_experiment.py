@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import ExitStack, closing
@@ -673,6 +674,35 @@ def test_each_moment_checks_and_removes_before_next(main, tmp_path, monkeypatch)
     asof.each_moment(main.b, main.b_payloads, turns, work, visit)
     assert seen == turns and indexes == [1] and len(checked) == 2
     assert not list(work.iterdir())
+
+
+def deleted_stores_still_open():
+    """Every descriptor of this process on a deleted SQLite file: such a file still takes its space on the disk."""
+    found = []
+    for fd in range(3, 1024):
+        try:
+            state = os.fstat(fd)
+            if stat.S_ISREG(state.st_mode) and state.st_nlink == 0 and os.pread(fd, 15, 0) == b"SQLite format 3":
+                found.append(fd)
+        except OSError:
+            pass
+    return found
+
+
+def test_each_moment_gives_the_disk_space_back(main, tmp_path):
+    from hermes_lcm import readonly_store
+
+    before, seen = deleted_stores_still_open(), []
+
+    def visit(folder, _):
+        store = folder / asof.STORE
+        with closing(readonly_store.open_readonly_connection(store)):
+            seen.append(store.stat().st_ino in {inode for _, inode in readonly_store._HEADER_FDS})
+        readonly_store._HEADER_RETAINED_FDS.append(os.open(store, os.O_RDONLY))  # the product's other list
+        assert set(deleted_stores_still_open()) <= set(before)  # the moment before this one is gone
+
+    asof.each_moment(main.b, main.b_payloads, [main.info["turns"]["early"], main.turn], tmp_path / "work", visit)
+    assert seen == [True, True] and set(deleted_stores_still_open()) <= set(before)
 
 
 @pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
