@@ -1269,8 +1269,11 @@ that limit applies to all of them. A build makes a second call when the first on
 fails. So with one summary model a day can take up to 4 minutes and a week or month
 up to 20, and each fallback model adds as much again. Hermes lets a streamed answer
 run longer while text keeps arriving: up to 40 minutes for a call with a 600-second
-limit (read and timed in Hermes 1.0.6). The build holds no database lock during a
-call, and chats, compactions and shutdown do not wait for it.
+limit (read and timed in Hermes 1.0.6). A background build holds no database lock
+during a call, and chats, compactions and shutdown do not wait for it. One case is
+different: with `auxiliary.compression.max_concurrency: 2` and background leaf
+preparation on, a build and a preparation call can take both slots, and a
+compaction then waits for one of them.
 
 `/lcm rollups rebuild` uses the same limits and prints its result only when it has
 finished. A rebuild of a week or month can therefore keep the command busy for that
