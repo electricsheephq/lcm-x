@@ -1128,8 +1128,9 @@ slots. At `1`, a rollup build and a compaction would share that one slot, and
 the compaction would wait until the build ends. So LCM-X builds no rollups by
 itself on such a profile, also on a store that already has some. A pass still
 marks outdated rollups stale and logs one INFO line that names the setting. A
-build that is under way when the value becomes `1` makes no further call and
-leaves its row as it was. Ready rollups stay readable, and `lcm_recent` answers
+build that is under way when the value becomes `1` makes no further call. If the
+running call still brings a usable summary, it is stored; otherwise the row is
+left as it was. Ready rollups stay readable, and `lcm_recent` answers
 for the other days from their summaries. `/lcm rollups` and `lcm_inspect` show
 `automatic_builds: off`.
 
@@ -1138,9 +1139,20 @@ To get automatic rollups back, set the value to `2` or more in the profile's
 Both Hermes and LCM-X read the file again when it changes, so no restart is
 needed; the next background pass builds rollups again. `/lcm rollups rebuild`
 works at `1` too: it first warns that a compaction may have to wait and prints
-the same command with `apply`, which starts the rebuild. Periods beyond the
-command's build limit are not built later by themselves there; run the command
-again for them.
+the same command with `apply`, which starts the rebuild. On other profiles
+`apply` is accepted and changes nothing.
+
+At `1` no later pass finishes what the command leaves open. A week or month whose
+days are not built is only deferred, and `all` builds its day and week again each
+time without reaching the month at the default build limit. So build the missing
+days first with `/lcm rollups rebuild day <date> apply`, then name `week`
+itself, then `month`. After a change of time zone all rollups on such a profile are
+outdated until you rebuild them this way.
+
+LCM-X reads this value from the profile's own `config.yaml` as written. `true`, a
+`${VAR}` reference, a value from Hermes' managed configuration, or a file that is
+broken while Hermes runs can mean `1` to Hermes and nothing to LCM-X. Rollups are
+then still built in the background. Write the number itself.
 
 Set `LCM_ROLLUP_BUILDS_PER_TURN` above zero to give each completed turn's
 session a fresh allowance of that many build starts and request a background
@@ -1276,7 +1288,8 @@ for every requested target** (creating one if it does not yet exist), then
 attempts no more than the configured per-pass limit and prints an outcome for
 every target. Targets beyond the bound are reported as `stale (bounded; not
 attempted)`. A later maintenance pass rebuilds them with the current summary
-model and prompt once the periods are closed and eligible. To apply a changed
+model and prompt once the periods are closed and eligible, except where
+[one compression call at a time](#rollups-one-compression-call) is allowed. To apply a changed
 summary model, prompt, or instructions to unchanged sources across all three
 periods, use `rollups rebuild all` for the date. `rollups rebuild day` rebuilds
 the day, and the containing week and month can restore their published text

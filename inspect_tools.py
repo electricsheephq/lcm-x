@@ -298,7 +298,7 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
         "oldest_stale_age_seconds": None,
         "last_error": None,
     }
-    if enabled and hermes_auxiliary_compression_max_concurrency(str(engine._hermes_home or "")) == 1:
+    if enabled and hermes_auxiliary_compression_max_concurrency(str(getattr(engine, "_hermes_home", "") or "")) == 1:
         payload["automatic_builds"] = "off: auxiliary.compression.max_concurrency is 1"
     # Disabled deployments deliberately avoid even the metadata reads. This
     # keeps the optional feature inert while preserving a stable status shape.
