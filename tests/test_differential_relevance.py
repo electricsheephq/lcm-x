@@ -40,6 +40,7 @@ ENGINE_REACHED_EXCLUSIONS = frozenset({
     "evidence_compiler.py", "evidence_pack.py", "evidence_tools.py", "expand_query_tools.py",
     "expansion_evidence.py", "guidance.py", "inactive_record.py", "inspect_tools.py",
     "level3_repair.py", "maintenance.py", "memory_tools.py", "occurrence_time.py", "presets.py",
+    "message_key.py", "readonly_store.py",  # The host-callable lookup is outside the differential turn.
     "query_view_store.py", "reasoning.py", "recall_delivery.py", "recent.py",
     "recall_session.py",  # Static import only; the contract never selects session delivery.
     "recorder.py", "requirements_compiler.py",

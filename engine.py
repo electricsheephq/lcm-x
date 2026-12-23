@@ -7363,6 +7363,15 @@ class LCMEngine(
             return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
+    def resolve_message_key(self, key: str) -> str | None:
+        """Resolve a Hermes message key without opening the engine's store."""
+        from .message_key import resolve_message_key
+
+        owner = self._storage_owner
+        if owner is not None and owner.decision == "foreign":
+            return None
+        return resolve_message_key(self._db_path, key)
+
     def _database_path_source(self) -> str:
         if self._config.database_path:
             return "config.database_path"

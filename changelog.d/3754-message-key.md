@@ -1,0 +1,1 @@
+- New: Hermes plugins can resolve a recorded message key to its stored LCM-X source with a read-only lookup (#3754).

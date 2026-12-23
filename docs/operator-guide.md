@@ -2281,6 +2281,34 @@ can log a warning that quotes an argument (an unsupported `lcm_grep`
 `session_scope` value), and that warning goes to the same file. Stdout carries
 only protocol lines.
 
+## Resolve message keys from another Hermes plugin
+
+Fetch the engine on each use and never keep it between calls.
+
+```python
+from hermes_cli.plugins import get_plugin_context_engine
+resolve = getattr(get_plugin_context_engine(), "resolve_message_key", None)
+source = resolve(key) if resolve else None   # "lcm:123" or None
+```
+
+The key is `hermes:<session_id>:<h>:<ms>:<b|a>`. Compute `h` from the first 12
+lowercase hex digits of SHA-256 over the UTF-8 bytes of `role + "\n" + content`.
+Use text content as-is, use `json.dumps(content, ensure_ascii=False, sort_keys=True)`
+for structured content, and use the empty string for null content. Use the
+observed UTC time in milliseconds for `ms`.
+
+Use `b` if you stamp before storage. It returns the earliest match from 5 seconds
+before the stamp to 24 hours after it. Use `a` if you stamp after storage. It
+returns the latest match from 24 hours before the stamp to 5 seconds after it.
+Both windows include their endpoints and use the exact session ID. Under `a`,
+a copy stored again at a restart can be the answer. It holds the same text.
+
+Messages with an embedded base64 image, text with lone surrogates, and messages
+containing secrets when `sensitive_patterns_enabled` is on can remain unresolved
+because storage changes the content. The lookup also leaves messages unresolved
+if LCM-X stores them under another session ID, such as after the host starts a
+new session, or if LCM-X does not store them.
+
 ## Import and backfill
 
 ### Historical tool-output sidecars
