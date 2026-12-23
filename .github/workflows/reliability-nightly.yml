@@ -246,8 +246,8 @@ jobs:
         run: test "$BASELINE_STATUS" = ready && test "$COMPARE_STATUS" = 0
 
   alarm:
-    needs: compare
-    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.compare.outputs.alarm != '' }}
+    needs: [compare, latency]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && (needs.compare.outputs.alarm != '' || needs.latency.outputs.failures != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -268,10 +268,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ALARM_RESULT: ${{ needs.compare.outputs.alarm }}
+          LATENCY_FAILURES: ${{ needs.latency.outputs.failures }}
         shell: bash
         run: |
-          printf '%s' "$ALARM_RESULT" | base64 -d | gzip -d > "$RUNNER_TEMP/alarm.json"
-          python -m bench.instruments.reliability.ci alarm --post "$RUNNER_TEMP/alarm.json" --scratch "$RUNNER_TEMP"
+          args=(--scratch "$RUNNER_TEMP")
+          if [[ -n "$ALARM_RESULT" ]]; then
+            printf '%s' "$ALARM_RESULT" | base64 -d | gzip -d > "$RUNNER_TEMP/alarm.json"
+            args+=(--post "$RUNNER_TEMP/alarm.json")
+          fi
+          if [[ -n "$LATENCY_FAILURES" ]]; then
+            args+=(--latency-failures "$LATENCY_FAILURES")
+          fi
+          python -m bench.instruments.reliability.ci alarm "${args[@]}"
 
   publish:
     needs: [compare, alarm]
@@ -298,6 +306,8 @@ jobs:
   latency:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      failures: ${{ steps.failed.outputs.failures }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -434,4 +444,14 @@ jobs:
       - name: Run latency budgets under low file descriptor limit
         run: |
           ulimit -n 1024
-          python -m pytest tests/ -q -m latency
+          python -m pytest tests/ -q -m latency --junitxml="$RUNNER_TEMP/latency.xml"
+
+      - name: Collect failing latency test names
+        id: failed
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/latency.xml" ]]; then
+            failures=$(python -m bench.instruments.reliability.ci alarm --latency-report "$RUNNER_TEMP/latency.xml")
+            printf 'failures=%s\n' "$failures" >> "$GITHUB_OUTPUT"
+          fi
