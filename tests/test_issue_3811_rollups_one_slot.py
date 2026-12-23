@@ -27,7 +27,7 @@ from hermes_lcm.rollup_store import RollupStore
 SCOPE = "S"
 SETTING = "auxiliary.compression.max_concurrency"
 WORKER = "lcm-rollup-maintenance"
-ORDER = "by name and in this order: missing days, then `week`, then `month`, each with `apply`"
+ORDER = "by name and in this order: missing days, then `week`, then `month`, each once it is over and with `apply`"
 TODAY = datetime.now(timezone.utc).date()
 MONDAY = TODAY - timedelta(days=TODAY.weekday() + 14)
 TUESDAY = MONDAY + timedelta(days=1)
@@ -413,7 +413,8 @@ def test_rebuild_command_says_what_no_later_pass_finishes(make, home, model, fir
     engine = make(rollup_from_first_level=first_level)
     day = (TODAY.replace(day=1) - timedelta(days=1)).replace(day=15)
     _leaf(engine, day, "a fact" + PAD)
-    note = f"note: no background pass renews rollups here; next, {ORDER}; if nothing is missing, run the same command again"
+    note = (f"note: no background pass renews rollups here; next, {ORDER}; "
+            "if a build failed and no day is missing, run the same command again")
 
     def rebuild(kind):
         return handle_lcm_command(f"rollups rebuild {kind} {day} apply", engine)
@@ -435,6 +436,23 @@ def test_rebuild_command_says_what_no_later_pass_finishes(make, home, model, fir
         model.hook = None
     _slots(home, 2)
     assert "note:" not in rebuild("day") and "note:" not in rebuild("all")
+
+
+def test_a_failed_period_is_named_too(make, home, model, monkeypatch):
+    engine = make()
+    day = (TODAY.replace(day=1) - timedelta(days=1)).replace(day=15)
+    _leaf(engine, day, "a fact" + PAD)
+    for kind in ("day", "week", "month"):
+        text = handle_lcm_command(f"rollups rebuild {kind} {day} apply", engine)
+    assert "note:" not in text
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(rollup_builder, "_summarize_capped", broken)
+    text = handle_lcm_command(f"rollups rebuild month {day} apply", engine)
+    assert sorted(row[0] for row in _rows(engine).values()) == ["failed", "ready", "ready"]
+    assert "month" in text and "failed" in text and "if a build failed and no day is missing" in text
 
 
 @pytest.mark.parametrize(("kind", "orders"), [("day", False), ("week", True), ("month", True), ("all", True)])

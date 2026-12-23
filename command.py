@@ -469,7 +469,9 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
 _ROLLUPS_OUTPUT_CHAR_LIMIT = 20_000
 
 
-_ONE_SLOT_REBUILD_ORDER = "by name and in this order: missing days, then `week`, then `month`, each with `apply`"
+_ONE_SLOT_REBUILD_ORDER = (
+    "by name and in this order: missing days, then `week`, then `month`, each once it is over and with `apply`"
+)
 
 
 class _RollupBuildOutcome(str, Enum):
@@ -2329,7 +2331,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     if left_open:
         lines.append(
             f"note: no background pass renews rollups here; next, {_ONE_SLOT_REBUILD_ORDER}; "
-            "if nothing is missing, run the same command again"
+            "if a build failed and no day is missing, run the same command again"
         )
     return "\n".join(lines)
 
