@@ -1147,8 +1147,9 @@ At `1` no later pass finishes what the command leaves open. A rebuilt day leaves
 its week and month outdated. A week or month whose days are not built is only
 deferred, and `all` builds its day and week again each time without reaching the
 month at the default build limit. So rebuild by name and in this order: missing
-days with `/lcm rollups rebuild day <date> apply`, then `week`, then `month`. If
-nothing is missing and a build failed, run the same command again. After a change of time zone all rollups on such a profile are
+days with `/lcm rollups rebuild day <date> apply`, then `week`, then `month`, each
+once it is over. If a build failed and no day is missing, run the same command
+again. After a change of time zone all rollups on such a profile are
 outdated until you rebuild them this way.
 
 LCM-X reads this value from the profile's own `config.yaml` as written. `true`, a
