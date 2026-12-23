@@ -30,6 +30,13 @@ reloads on the same `PluginManager`, hooks continue resolving surviving clones
 through a manager-scoped weak registry and revalidate the selected binding
 under the engine's lifecycle lock.
 
+When the last registration for a profile unloads, surviving clones can
+still ingest and use text recall. Queued embedding jobs may be discarded;
+messages stored while disabled can lack vectors. After re-enable, the next
+session start schedules catch-up for enabled embeddings and rollups.
+Pre-compaction assertion extraction for a compaction during the disabled
+window is not rerun retroactively.
+
 ## Interrupted delegated children
 
 A delegated child (sub-agent) is stored at its turn end, its session end, and

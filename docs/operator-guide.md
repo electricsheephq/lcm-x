@@ -501,12 +501,20 @@ session binding, cursor, compaction refusal state, and store helper identities,
 reopen the existing database transiently under a reference-counted storage
 lease for any late host call (without recreating a deleted database or
 re-entering a different profile), and release all SQLite and vector handles
-again when idle. New cloning from the unloaded prototype is refused, and no
-new background maintenance workers are started from unloaded clones. When no
+again when idle. New cloning from the unloaded prototype is refused. When no
 live registration remains in a loaded module, idle maintenance worker threads
 and exit hooks are stopped so repeated fresh-import reloads do not leak
 threads or clones. If the host lacks `on_unload` or rejects registration, stop
 Hermes to release the files.
+
+While the last registration for a profile is disabled, a cached clone can
+still store messages and recall them by text. New messages may not appear
+in semantic search yet: queued embedding work can be dropped at unload,
+and background embeddings and rollups pause. After you re-enable LCM-X
+for that profile, the next session start schedules catch-up for enabled
+embeddings and rollups, including on surviving clones. Pre-compaction
+assertion extraction is different: a compaction that ran while disabled
+does not trigger retroactive extraction when you re-enable the plugin.
 
 ### SQLite connection and descriptor counts
 

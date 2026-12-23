@@ -2348,6 +2348,121 @@ def test_r12_item5_new_agent_built_during_drain_keeps_lcm_engine(diff_trees, mon
 # --- Round 13 blocking sequences from Round 12 maintainer review -------------
 
 
+def _enable_local_embeddings(env: _Env):
+    env.monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "1")
+    env.monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "fastembed")
+    env.monkeypatch.setenv("LCM_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    cmd_mod = importlib.import_module(env.pkg.__name__ + ".command")
+    tools_mod = importlib.import_module(env.pkg.__name__ + ".tools")
+    emb_maint = importlib.import_module(env.pkg.__name__ + ".embedding_maintenance")
+    emb_prov = importlib.import_module(env.pkg.__name__ + ".embedding_provider")
+
+    class _StubFastembedProvider:
+        provider_id = "fastembed"
+        model_id = "BAAI/bge-small-en-v1.5"
+        dim = 4
+
+        def _ensure_local(self):
+            return None
+
+        def embed_query(self, _text):
+            return [1.0, 0.0, 0.0, 0.0]
+
+        def embed_documents(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_texts(self, texts):
+            return self.embed_documents(texts)
+
+        def warmup(self):
+            return [1.0, 0.0, 0.0, 0.0]
+
+    env.monkeypatch.setattr(cmd_mod, "resolve_provider", lambda _cfg, **_k: _StubFastembedProvider())
+    env.monkeypatch.setattr(tools_mod, "_lcm_grep_resolve_provider", lambda _cfg, **_k: _StubFastembedProvider())
+    env.monkeypatch.setattr(emb_prov, "probe_provider_availability", lambda _cfg: {"available": True})
+    env.monkeypatch.setattr(tools_mod, "probe_provider_availability", lambda _cfg: {"available": True})
+    env.monkeypatch.setattr(emb_maint, "local_model_state", lambda _cfg: ("present", ""))
+    env.monkeypatch.setattr(emb_maint, "start_local_model_prepare", lambda *a, **k: False)
+
+
+def _vector_count(path):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT count(*) FROM lcm_chunk_vectors").fetchone()[0]
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["disabled", "queued-behind-active"])
+def test_surviving_clone_defers_embedding_until_reenabled(diff_trees, monkeypatch, queued):
+    import json
+
+    tree, _, prefixes = diff_trees
+    env = _Env(tree, is_branch=True, monkeypatch=monkeypatch, loaded_prefixes=prefixes, tag="disabled")
+    try:
+        _enable_local_embeddings(env)
+        proto, ctx = env.register()
+        clone = proto.clone_for_agent()
+        clone.on_session_start("disabled", platform="cli")
+        assert clone.drain_embedding_maintenance(timeout=5)
+        env.unload(ctx)
+        msgs = [
+            _msg("user" if i % 2 == 0 else "assistant", f"obsidian beacon telemetry item {i}", float(i + 1))
+            for i in range(12)
+        ]
+        clone.ingest(deepcopy(msgs))
+        assert len(env.rows()) == 12
+        if queued:
+            _, enabled = env.register(manager=ctx._manager)
+            _unload_with_queued_embedding(env, enabled, clone)
+        else:
+            clone.on_session_start("disabled", platform="cli")
+        assert clone.drain_embedding_maintenance(timeout=5)
+        assert _vector_count(env.lcm_db) == 0
+        recall = json.loads(clone.handle_tool_call("lcm_recall", {"query": "obsidian beacon telemetry", "limit": 20}))
+        assert len(recall.get("results") or recall.get("hits") or []) == 12
+        assert _open_engine_connections(env) == []
+
+        _, reloaded = env.register(manager=ctx._manager)
+        clone.on_session_start("disabled", platform="cli")
+        assert clone.drain_embedding_maintenance(timeout=5)
+        assert _vector_count(env.lcm_db) == len(env.rows()) == 12
+        env.unload(reloaded)
+        _assert_handles_closed_and_no_recreate(env, lambda: clone.on_session_start("disabled", platform="cli"))
+    finally:
+        env.close()
+
+
+def _unload_with_queued_embedding(env, enabled, clone):
+    engine = importlib.import_module(env.pkg.__name__ + ".engine")
+    scheduler = engine.maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER
+    run_pass = engine.run_incremental_embedding_pass
+    entered, release = threading.Event(), threading.Event()
+    other = engine.LCMEngine(hermes_home=str(env.foreign_home))
+    env.engines.append(other)
+    key = clone._rollup_maintenance_key("embeddings")
+
+    def hold_first(path, *args, **kwargs):
+        if path == env.foreign_home / "lcm.db":
+            entered.set()
+            assert release.wait(15)
+        return run_pass(path, *args, **kwargs)
+
+    env.monkeypatch.setattr(engine, "run_incremental_embedding_pass", hold_first)
+    env.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "0.1")
+    try:
+        other.on_session_start("busy", platform="cli")
+        assert entered.wait(5)
+        clone.on_session_start("disabled", platform="cli")
+        with scheduler._condition:
+            assert key in scheduler._queued_keys
+        env.unload(enabled)
+        with scheduler._condition:
+            assert key not in scheduler._queued_keys
+    finally:
+        release.set()
+        assert other.drain_embedding_maintenance(timeout=5)
+        other.shutdown()
+    assert scheduler.drain({key}, timeout=5)
+
+
 @pytest.mark.parametrize(
     "mode",
     [
@@ -2362,49 +2477,16 @@ def test_r13_item1_surviving_and_drain_built_clones_schedule_background_work(dif
     import json as _json
 
     def scenario(env: _Env):
-        env.monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "1")
-        env.monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "fastembed")
-        env.monkeypatch.setenv("LCM_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+        _enable_local_embeddings(env)
         env.monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "1")
         env.monkeypatch.setenv("LCM_ASSERTIONS_ENABLED", "1")
         env.monkeypatch.setenv("LCM_ASSERTION_EXTRACTION_ENABLED", "1")
         env.monkeypatch.setenv("LCM_BACKGROUND_LEAF_PREP_ENABLED", "1")
         env.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "2.0")
 
-        cmd_mod = importlib.import_module(env.pkg.__name__ + ".command")
-        tools_mod = importlib.import_module(env.pkg.__name__ + ".tools")
-        emb_maint = importlib.import_module(env.pkg.__name__ + ".embedding_maintenance")
-        emb_prov = importlib.import_module(env.pkg.__name__ + ".embedding_provider")
         sched_mod = importlib.import_module(env.pkg.__name__ + ".maintenance_scheduler")
         lp_mod = importlib.import_module(env.pkg.__name__ + ".leaf_prep")
         eng_mod = importlib.import_module(env.pkg.__name__ + ".engine")
-
-        class _StubFastembedProvider:
-            provider_id = "fastembed"
-            model_id = "BAAI/bge-small-en-v1.5"
-            dim = 4
-
-            def _ensure_local(self):
-                return None
-
-            def embed_query(self, _text):
-                return [1.0, 0.0, 0.0, 0.0]
-
-            def embed_documents(self, texts):
-                return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
-
-            def embed_texts(self, texts):
-                return self.embed_documents(texts)
-
-            def warmup(self):
-                return [1.0, 0.0, 0.0, 0.0]
-
-        env.monkeypatch.setattr(cmd_mod, "resolve_provider", lambda _cfg, **_k: _StubFastembedProvider())
-        env.monkeypatch.setattr(tools_mod, "_lcm_grep_resolve_provider", lambda _cfg, **_k: _StubFastembedProvider())
-        env.monkeypatch.setattr(emb_prov, "probe_provider_availability", lambda _cfg: {"available": True})
-        env.monkeypatch.setattr(tools_mod, "probe_provider_availability", lambda _cfg: {"available": True})
-        env.monkeypatch.setattr(emb_maint, "local_model_state", lambda _cfg: ("present", ""))
-        env.monkeypatch.setattr(emb_maint, "start_local_model_prepare", lambda *a, **k: False)
         env.monkeypatch.setattr(
             eng_mod,
             "ModelAssertionExtractor",
