@@ -278,7 +278,10 @@ def test_an_answer_without_a_tools_name_takes_that_of_its_call(tail):
 
 @pytest.mark.parametrize("stop", sorted(claude_route.BAD_STOPS))
 def test_a_message_of_S_stopped_by_the_model_is_no_tried_call(built, tmp_path, places, stop):
-    """The stop stands on a message alone; the result ends in the ordinary way."""
-    steps = [{"call": "lcm_grep", "arguments": {}}, {"reply": "", "message": {"stop_reason": stop}}]
+    """The stop stands on a message alone; the session then ends on a call at its turn limit."""
+    steps = [{"call": "lcm_grep", "arguments": {}},
+             {"event": {"type": "assistant", "message": {"id": "m", "stop_reason": stop, "content": [], "usage": {"input_tokens": 1}}}},
+             {"event": {"type": "result", "subtype": "error_max_turns", "is_error": True, "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 1}}}]
     got, _, _ = session_of(tmp_path, places, built, [{"steps": steps}], arm="S")
     assert got[0] == "route error"
