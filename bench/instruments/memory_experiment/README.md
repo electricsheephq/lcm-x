@@ -261,6 +261,10 @@ The product's token counter decides where a long message is split. The exact one
 Use a closed source snapshot and a pre-warmed FastEmbed cache. The new private copy contains the product's
 conversational chunk and summary vectors for its default local model. Use its `lcm.db` with `stage0 --carry-vectors`
 and the original snapshot's payload folder. `stage0-local.json` records counts, model identity, checksums and timing.
+It also records up to 20 worker faults (class name, phase, peak MB, exit and batch size/timing).
+A failed worker or parent encoding fault gets one retry in fresh workers within the original deadline, for
+at most three batches; timeouts, invalid vectors, interrupts and socket attempts stop without a retry.
+`batches_retried` counts those batches. Stage 0 requires a record with both new fields.
 One process gives the product's own vectors (with the exact counter, a long message that contains special-token
 text such as `<|endoftext|>` may be split at another point; it is still covered whole). With several, texts of similar length are encoded
 together, which changes a value by less than 0.001 (cosine above 0.999999 on 4,578 generated texts).

@@ -79,11 +79,14 @@ def store(tmp_path, n=70, summaries=True, hosted=True):
     return db, home / asof.PAYLOADS, ids
 
 
-def call(tmp_path, db, model, name, *extra, processes=2, asynchronous=False):
+def call(tmp_path, db, model, name, *extra, processes=2, asynchronous=False, guard_only=False):
     work, out = tmp_path / (MARKER + "work" + name), tmp_path / (MARKER + "out" + name)
     args = [sys.executable, "-B", str(model.parent / "modules" / "fastembed.py"), "stage0-local", "--store", str(db), "--work", str(work),
             "--out", str(out), "--model-cache", str(model), "--processes", str(processes), "--allow-estimate", *map(str, extra)]
-    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # Fault injection uses only this stand-in and the Python audit guard. The
+    # existing command tests still require the native network sandbox on macOS.
+    env = {**os.environ, "STAGE0_FAKE_PYTHON_GUARD_ONLY": "1"} if guard_only else None
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     if asynchronous:
         return p, work, out
     stdout, stderr = p.communicate(timeout=90)
@@ -203,6 +206,159 @@ def test_worker_failure_and_sigterm(tmp_path, model, mode):
     if mode == "slow":
         assert not (out / "stage0-local.json").exists()
         assert p.returncode == 130 and work.exists() and "remove its private working copy" in stderr
+
+
+def no_workers(model):
+    pids = list(model.glob("spawn-*"))
+    assert pids
+    for path in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(path.name.split("-")[-1]), 0)
+
+
+def wait_for_pid(p, model, prefix):
+    deadline = time.monotonic() + 30
+    while p.poll() is None and time.monotonic() < deadline:
+        found = list(model.glob(prefix + "*"))
+        if found:
+            return int(found[0].name.split("-")[-1])
+        time.sleep(0.05)
+    pytest.fail("worker did not reach the injected fault")
+
+
+def test_a_refused_priority_does_not_end_the_workers(tmp_path, model):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "mode").write_text("nice-refused")
+    code, _, out, err = call(tmp_path, db, model, "nice", guard_only=True)
+    assert code == 0, err
+    assert record(out)["worker_faults"] == [] and record(out)["stopped"] is None
+
+
+def test_a_fault_while_the_model_loads_has_its_own_name_and_phase(tmp_path, model):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "mode").write_text("load")
+    code, _, out, err = call(tmp_path, db, model, "load", guard_only=True)
+    assert code == 1 and MARKER not in err
+    r = record(out)
+    assert r["stopped"] == "backfill" and r["chunks"]["embedded"] == 0 and r["batches_retried"] == 1
+    assert {(f["kind"], f["error"], f["during"]) for f in r["worker_faults"]} == {("error", "MemoryError", "starting")}
+    no_workers(model)
+
+
+@pytest.mark.parametrize("mode,kind,error", [("once", "error", "RuntimeError"), ("private", "error", "other"),
+                                             ("parent", "parent", "OSError"), ("kill-once", "ended", None)])
+def test_worker_retry_preserves_vectors_and_counts(tmp_path, model, mode, kind, error):
+    db, _, _ = store(tmp_path, hosted=False)
+    code, expected, out, err = call(tmp_path, db, model, "expected", processes=1, guard_only=True)
+    assert code == 0, err
+    original = record(out)
+    assert original["worker_faults"] == [] and original["batches_retried"] == 0
+    (model / "mode").write_text(mode)
+    if mode == "kill-once":
+        p, actual, out = call(tmp_path, db, model, mode, asynchronous=True, guard_only=True)
+        try:
+            os.kill(wait_for_pid(p, model, "kill-pid-"), signal.SIGKILL)
+        finally:
+            stdout, err = p.communicate(timeout=60)
+        assert MARKER not in stdout + err
+        code = p.returncode
+    else:
+        code, actual, out, err = call(tmp_path, db, model, mode, guard_only=True)
+    assert code == 0, err
+    r = record(out)
+    assert r["stopped"] is None and r["batches_retried"] == 1
+    row, = r["worker_faults"]
+    assert row["kind"] == kind and row["error"] == error and row["batch"] == 1
+    assert row["texts"] > 0 and row["longest"] > 0 and row["seconds"] >= 0
+    if kind != "parent":
+        assert row["during"] == "encoding" and row["peak_mb"] > 0
+    if mode == "kill-once":
+        assert row["exit"] == -signal.SIGKILL
+    assert vectors(actual / "lcm.db") == vectors(expected / "lcm.db")
+    assert r["chunks"] == original["chunks"] and r["summaries"] == original["summaries"]
+    no_workers(model)
+
+
+def test_second_worker_fault_stops(tmp_path, model):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "mode").write_text("always")
+    code, _, out, err = call(tmp_path, db, model, "always", guard_only=True)
+    assert code == 1, err
+    r = record(out)
+    assert r["stopped"] == "backfill" and r["batches_retried"] == 1
+    assert r["chunks"]["failed"]["worker"] > 0
+    assert [(row["kind"], row["error"], row["batch"]) for row in r["worker_faults"]] == [
+        ("error", "RuntimeError", 1), ("error", "RuntimeError", 1)]
+    no_workers(model)
+
+
+@pytest.mark.parametrize("mode", ["timeout", "socket", "nan", "zero"])
+def test_worker_faults_without_retry(tmp_path, model, mode):
+    db, _, _ = store(tmp_path, 1, hosted=False)
+    (model / "mode").write_text(mode)
+    code, _, out, err = call(tmp_path, db, model, mode, guard_only=True)
+    assert code == 1, err
+    r = record(out)
+    assert r["stopped"] == "backfill" and r["batches_retried"] == 0
+    if mode == "timeout":
+        assert {row["kind"] for row in r["worker_faults"]} == {"timeout"}
+        assert r["chunks"]["failed"]["worker"] > 0
+    if mode == "socket":
+        assert r["worker_faults"][0]["error"] == "NetworkBlocked"
+    if mode in ("nan", "zero"):
+        assert r["chunks"]["failed"]["invalid_vector"] > 0
+    no_workers(model)
+
+
+def test_fourth_fault_stops(tmp_path, model):
+    db, _, _ = store(tmp_path, 800, summaries=False, hosted=False)
+    (model / "mode").write_text("per-batch")
+    code, _, out, err = call(tmp_path, db, model, "fourth", "--first", 1, guard_only=True)
+    assert code == 1, err
+    r = record(out)
+    assert r["batches_retried"] == 3 and r["stopped"] == "backfill"
+    assert r["chunks"]["failed"]["worker"] > 0
+    assert [row["batch"] for row in r["worker_faults"]] == [2, 3, 4, 5]
+    no_workers(model)
+
+
+def test_retry_keeps_provider_deadline(tmp_path, model):
+    db, _, _ = store(tmp_path, 1, hosted=False)
+    (model / "mode").write_text("retry-timeout")
+    code, _, out, err = call(tmp_path, db, model, "retry-timeout", guard_only=True)
+    assert code == 1, err
+    r = record(out)
+    first, second = r["worker_faults"]
+    assert r["batches_retried"] == 1 and r["stopped"] == "backfill"
+    assert first["kind"] == "error" and second["kind"] == "timeout"
+    assert first["batch"] == second["batch"] == 1
+    assert 1.1 <= first["seconds"] < second["seconds"] < 3.8
+    no_workers(model)
+
+
+def test_sigterm_during_retry(tmp_path, model):
+    db, _, _ = store(tmp_path, 1, hosted=False)
+    (model / "mode").write_text("retry-slow")
+    p, work, out = call(tmp_path, db, model, "retry-slow", asynchronous=True, guard_only=True)
+    try:
+        wait_for_pid(p, model, "retry-pid-")
+    finally:
+        p.send_signal(signal.SIGTERM)
+        stdout, stderr = p.communicate(timeout=60)
+    assert p.returncode == 130 and MARKER not in stdout + stderr
+    assert not (out / "stage0-local.json").exists() and work.exists()
+    assert len(list(model.glob("spawn-*"))) == 4
+    no_workers(model)
+
+
+def test_public_worker_fault_schema():
+    row = dict(kind="error", error="RuntimeError", exit=1, during="encoding", peak_mb=10,
+               texts=1, longest=2, batch=1, seconds=0.1)
+    read.validate([row] * 20, local.PUBLIC["worker_faults"], "worker faults")
+    with pytest.raises(Exception, match="outside the allowlist"):
+        read.validate([row] * 21, local.PUBLIC["worker_faults"], "worker faults")
+    with pytest.raises(Exception, match="outside the allowlist"):
+        read.validate([dict(row, error="private text")], local.PUBLIC["worker_faults"], "worker faults")
 
 
 def test_the_exact_counter_is_required_before_any_work(tmp_path, model):

@@ -6,17 +6,19 @@ import math
 import multiprocessing as mp
 import os
 import re
+import resource
 import signal
 import socket
 import sqlite3
 import struct
+import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from hashlib import file_digest, sha256
 from importlib.metadata import version
 from multiprocessing.connection import wait
 from pathlib import Path
-from threading import Thread
+from threading import Event, Lock, Thread
 from unittest.mock import patch
 
 from bench.instruments.exact_rerun_rehearsal import read
@@ -30,11 +32,37 @@ LABEL = "default install, local model"
 OFFLINE = {"HF_HUB_OFFLINE": "1", "ORT_DISABLE_TELEMETRY": "1"}
 POLICY = "conversational"
 SLICE = 16  # texts a worker encodes at once
+PHASES = (None, "starting", "waiting", "encoding", "socket guard", "sending")
+MAX_FAULTS = 20
+MAX_RETRIES = 3
 TABLES = ("messages", "summary_nodes", "summary_node_provenance", "session_lineage", "message_relations",
           "host_uid_bindings", "lcm_message_copy")
 FAILURES = ("worker", "invalid_vector", "backfill")
 COUNTS = {"found": int, "embedded": int, "failed": dict.fromkeys(FAILURES, int), "characters": int}
 TIMING = {"seconds": read.number, "characters": int}
+
+
+def class_name(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,60}", value) is not None
+
+
+def safe_name(value):
+    return value if class_name(value) else "other"
+
+
+FAULT = {"kind": ("error", "ended", "timeout", "parent"), "error": lambda v: v is None or class_name(v),
+         "exit": lambda v: v is None or type(v) is int, "during": lambda v: v in PHASES,
+         "peak_mb": lambda v: v is None or type(v) is int, "texts": int, "longest": int, "batch": int,
+         "seconds": read.number}
+
+
+def fault_list(value):
+    if not isinstance(value, list) or len(value) > MAX_FAULTS:
+        return False
+    read.validate(value, [FAULT], "worker faults")
+    return True
+
+
 PUBLIC = {"label": (LABEL,), "model": ("BAAI/bge-small-en-v1.5",), "dimension": int,
           "provider": ("fastembed",), "content_policy": (POLICY,), "counter": ("exact", "estimate"), "dtype": ("float32",),
           "versions": dict.fromkeys(("fastembed", "onnxruntime"), lambda v: isinstance(v, str) and
@@ -44,6 +72,7 @@ PUBLIC = {"label": (LABEL,), "model": ("BAAI/bge-small-en-v1.5",), "dimension": 
           "messages": dict.fromkeys(("local", "source", "both", "local_only", "source_only"), int),
           "first": TIMING, "total": TIMING, "system_denies_network": bool, "projected_seconds": lambda v: v is None or read.number(v),
           "processes": int, "batch_size": int, "time_limit_hours": read.number,
+          "worker_faults": fault_list, "batches_retried": lambda v: type(v) is int and 0 <= v <= MAX_RETRIES,
           "tables": {t: {"source": {"count": int, "sha256": read.keyed_hash},
                          "copy": {"count": int, "sha256": read.keyed_hash}, "equal": bool} for t in TABLES},
           "bytes": int, "query_hit": bool, "over_limit": bool, "stopped": lambda v: v in (None, "projection", "time_limit", "backfill")}
@@ -126,73 +155,204 @@ def quiet_fds():
                 os.close(original)
 
 
-def worker(incoming, outgoing, model, cache, parent):
+def worker(incoming, outgoing, model, cache, parent, state):
     with quiet_fds():
+        def sample():
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            state[1] = max(1, math.ceil(rss / (1024**2 if sys.platform == "darwin" else 1024)))
+
+        class WorkerGuard(SocketGuard):
+            def audit(self, event, args):
+                if event.startswith("socket."):
+                    state[2] = 1
+                super().audit(event, args)
+
         try:
-            os.nice(10)
+            sample()
+            with suppress(PermissionError):  # macOS refuses when the priority is already the lowest
+                os.nice(10)
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
-            guard = SocketGuard().install()
+            guard = WorkerGuard().install()
             socket.has_ipv6 = False  # see run()
             logging.disable(logging.CRITICAL)
 
             def watch():
                 while os.getppid() == parent:
-                    time.sleep(0.2)
+                    sample()
+                    time.sleep(0.1)
                 os._exit(1)
 
             Thread(target=watch, daemon=True).start()
             from bench.instruments.history_card.run import load_cells
 
             load_cells()
-            from hermes_lcm.embedding_provider import FastembedProvider
+            from hermes_lcm.embedding_provider import EmbeddingProviderError, FastembedProvider, ProviderNotWarmedUp
 
             provider = FastembedProvider(model, cache_dir=cache)
+            try:
+                provider._ensure_local()  # still "starting": a fault while the model loads is not the texts'
+            except ProviderNotWarmedUp as exc:
+                raise (exc.__cause__ or exc)  # the parent has loaded this model: name the real fault
             while True:
+                state[0] = 2
                 texts = incoming.recv()
-                vectors = provider._encode_local(texts, query=False)
+                state[0] = 3
+                try:
+                    vectors = provider._encode_local(texts, query=False)
+                except EmbeddingProviderError as exc:
+                    # The base error from the local encoder describes a malformed vector response.
+                    if type(exc) is EmbeddingProviderError:
+                        state[3] = 1
+                    raise
+                state[0] = 4
                 guard.check()
+                state[0] = 5
                 outgoing.send(vectors)
-        except BaseException:
-            os._exit(1)
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                state[3] = 1
+            try:
+                outgoing.send(safe_name(type(exc).__name__))
+            finally:
+                os._exit(1)
+
+
+def fault(kind, texts, *, error=None, child=None, state=None):
+    return dict(kind=kind, error=error, exit=child.exitcode if child is not None else None,
+                during=PHASES[state[0]] if state is not None else None,
+                peak_mb=(state[1] or None) if state is not None else None,
+                texts=len(texts), longest=max(map(len, texts), default=0))
+
+
+class ParallelFault(RehearsalError):
+    def __init__(self, rows):
+        super().__init__("local worker failed or timed out")
+        self.rows = rows
+
+
+class InvalidVector(RehearsalError):
+    pass
+
+
+class WorkerPool:
+    def __init__(self, processes, model, cache):
+        self.processes, self.model, self.cache = processes, model, cache
+        self.children, self.pipes, self.details = [], [], {}
+        self.closed = Event()
+        self.lifecycle = Lock()
+        self.encoding = Lock()
+        self.batch = 0
+
+    def kill(self):
+        for child in self.children:
+            if child.is_alive():
+                child.kill()
+
+    def dispose(self):
+        self.kill()
+        for child in self.children:
+            child.join()
+            child.close()
+        for send, receive in self.details:
+            send.close()
+            receive.close()
+        self.children.clear()
+        self.pipes.clear()
+        self.details.clear()
+
+    def restart(self, deadline):
+        with self.lifecycle:
+            self.dispose()
+            if self.closed.is_set() or time.monotonic() >= deadline:
+                return False
+            ctx = mp.get_context("spawn")
+            for _ in range(self.processes):
+                # No process-held lock: diagnostics must survive SIGKILL.
+                state = ctx.RawArray("q", [1, 0, 0, 0])  # phase, peak MB, socket seen, non-retryable error
+                incoming, send = ctx.Pipe(duplex=False)
+                receive, outgoing = ctx.Pipe(duplex=False)
+                with closing(incoming), closing(outgoing):
+                    child = ctx.Process(target=worker, args=(incoming, outgoing, self.model, self.cache, os.getpid(), state), daemon=True)
+                    self.details[(send, receive)] = child, state
+                    child.start()
+                    self.children.append(child)
+                    self.pipes.append((send, receive))
+                if self.closed.is_set() or time.monotonic() >= deadline:
+                    return False
+            return True
+
+    def close(self):
+        # Interrupts arrive in the main thread, including during a restart in
+        # the provider thread. Kill first to wake any blocked send or receive,
+        # then wait for its bookkeeping before closing the handles it uses.
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        try:
+            self.closed.set()
+            with self.lifecycle:
+                self.kill()
+            with self.encoding, self.lifecycle:
+                self.dispose()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+    def encode(self, texts, deadline, dimension, record, limit):
+        with self.encoding:
+            if self.closed.is_set():
+                raise RehearsalError("local worker pool closed")
+            self.batch += 1
+            started = time.monotonic()
+
+            def remember(rows):
+                faults = record["worker_faults"]
+                for row in rows:
+                    if len(faults) < MAX_FAULTS:
+                        faults.append(dict(row, batch=self.batch, seconds=time.monotonic() - started))
+
+            for attempt in range(2):
+                try:
+                    if attempt and not self.restart(deadline):
+                        raise ParallelFault([fault("timeout", [])])
+                    return encode_parallel(self.children, self.pipes, texts, deadline,
+                                           details=self.details, dimension=dimension)
+                except InvalidVector as exc:
+                    remember([fault("parent", texts, error=safe_name(type(exc).__name__))])
+                    limit.failed = "invalid_vector"
+                    raise
+                except ParallelFault as exc:
+                    rows = exc.rows
+                except Exception as exc:
+                    rows = ([fault("timeout", texts)] if time.monotonic() >= deadline else
+                            [fault("parent", texts, error=safe_name(type(exc).__name__))])
+                remember(rows)
+                if (attempt or record["batches_retried"] >= MAX_RETRIES or self.closed.is_set() or
+                        time.monotonic() >= deadline or
+                        any(row["kind"] == "timeout" or row["exit"] in (-signal.SIGINT, -signal.SIGTERM)
+                            for row in rows) or any(state[2] or state[3] for _, state in self.details.values())):
+                    limit.failed = "worker"
+                    raise RehearsalError("local worker failed or timed out") from None
+                record["batches_retried"] += 1
 
 
 @contextmanager
 def pool(processes, model, cache):
-    ctx = mp.get_context("spawn")
-    children, pipes = [], []
-    # Finish recording each child before handling an interrupt.
+    workers = WorkerPool(processes, model, cache)
     signals = {signal.SIGINT, signal.SIGTERM}
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
     try:
         if processes > 1:
-            for _ in range(processes):
-                incoming, send = ctx.Pipe(duplex=False)
-                receive, outgoing = ctx.Pipe(duplex=False)
-                pipes.append((send, receive))
-                with closing(incoming), closing(outgoing):
-                    child = ctx.Process(target=worker, args=(incoming, outgoing, model, cache, os.getpid()), daemon=True)
-                    child.start()
-                    children.append(child)
+            workers.restart(math.inf)
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-        yield children, list(pipes)
+        yield workers
     finally:
         signal.pthread_sigmask(signal.SIG_BLOCK, signals)
         try:
-            for child in children:
-                if child.is_alive():
-                    child.kill()
-            for child in children:
-                child.join()
-                child.close()
-            for send, receive in pipes:
-                send.close()
-                receive.close()
+            workers.close()
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def encode_parallel(children, pipes, texts, deadline):
+def encode_parallel(children, pipes, texts, deadline, *, details=None, dimension=0):
     # The model pads a slice to its longest text: hand out slices of similar length, the longest first,
     # and give a worker its next slice when it returns one.
     order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
@@ -202,20 +362,78 @@ def encode_parallel(children, pipes, texts, deadline):
     pipes.clear()
     if not idle:
         raise RehearsalError("an earlier batch is unfinished")
+    details = details or {}
+    all_pipes = idle[:]
+
+    def row(kind, pair, error=None):
+        child, state = details.get(pair, (None, None))
+        part = busy.get(pair, [])
+        return fault(kind, [texts[i] for i in part], child=child, state=state, error=error)
+
+    def timed_out():
+        return ParallelFault([row("timeout", pair) for pair in busy] or [fault("timeout", [])])
+
+    def ended(pair):
+        child, _ = details.get(pair, (None, None))
+        if child is not None:
+            child.join(timeout=min(0.1, max(0, deadline - time.monotonic())))
+        return row("ended", pair)
+
+    def result(pair, dead=False):
+        try:
+            reply = pair[1].recv()
+        except (EOFError, OSError):
+            if time.monotonic() >= deadline:
+                raise timed_out() from None
+            return ended(pair)
+        if time.monotonic() >= deadline:
+            raise timed_out()
+        if isinstance(reply, str):
+            child, _ = details.get(pair, (None, None))
+            if child is not None:
+                child.join(timeout=min(0.1, max(0, deadline - time.monotonic())))
+            return row("error", pair, safe_name(reply))
+        if (not isinstance(reply, list) or len(reply) != len(busy[pair]) or
+                any(not isinstance(v, list) or not valid(v, dimension or len(v)) for v in reply)):
+            raise InvalidVector("local vector invalid")
+        if dead:
+            return ended(pair)
+        for i, vector in zip(busy.pop(pair), reply, strict=True):
+            vectors[i] = vector
+        idle.append(pair)
+        return None
+
     while slices or busy:
         while slices and idle:
-            send, receive = idle.pop()
-            part = slices.pop()
-            send.send([texts[i] for i in part])
-            busy[receive] = send, part
-        ready = wait([*busy, *(child.sentinel for child in children)], max(0, deadline - time.monotonic()))
-        if not ready or any(child.sentinel in ready for child in children):
-            raise RehearsalError("local worker failed or timed out")
-        for receive in busy.keys() & set(ready):
-            send, part = busy.pop(receive)
-            for i, vector in zip(part, receive.recv(), strict=True):
-                vectors[i] = vector
-            idle.append((send, receive))
+            if time.monotonic() >= deadline:
+                raise timed_out()
+            pair = idle.pop()
+            part = busy[pair] = slices.pop()
+            try:
+                pair[0].send([texts[i] for i in part])
+            except (BrokenPipeError, EOFError):
+                if time.monotonic() >= deadline:
+                    raise timed_out() from None
+                failure = result(pair) if pair[1].poll() else None
+                raise ParallelFault([failure or ended(pair)]) from None
+        ready = wait([*(pair[1] for pair in busy), *(child.sentinel for child in children)], max(0, deadline - time.monotonic()))
+        if not ready or time.monotonic() >= deadline:
+            raise timed_out()
+        faults = []
+        for pair in all_pipes:
+            child, _ = details.get(pair, (None, None))
+            dead = child is not None and child.sentinel in ready
+            if pair[1] in ready or dead and pair[1].poll():
+                # A worker may fail before receiving its first slice.
+                if pair not in busy:
+                    busy[pair] = []
+                failure = result(pair, dead=dead)
+                if failure is not None:
+                    faults.append(failure)
+            elif dead:
+                faults.append(ended(pair))
+        if faults:
+            raise ParallelFault(faults)
     pipes.extend(idle)
     return vectors
 
@@ -252,26 +470,22 @@ def embed(db, config, args, started, record):
     stats = {kind: dict(found=0, embedded=0, failed=dict.fromkeys(FAILURES, 0), characters=0)
              for kind in ("chunks", "summaries")}
     stats["chunks"]["cut"] = 0
-    record.update(stats)
+    record.update(stats, worker_faults=[], batches_retried=0)
     kind = "chunks"
     dimension = 0
     cache = args.model_cache.resolve()
-    with pool(args.processes, config.embedding_model, cache) as (children, pipes):
+    with pool(args.processes, config.embedding_model, cache) as workers:
         class Local(ep.FastembedProvider):
             def __init__(self, model, **kwargs):
                 super().__init__(model, cache_dir=cache, **kwargs)
 
             def _encode_local(self, texts, *, query, before_dispatch=None, deadline=None):
-                if query or not children:
+                if query or args.processes == 1:
                     vectors = super()._encode_local(texts, query=query, before_dispatch=before_dispatch, deadline=deadline)
                 else:
                     if before_dispatch is not None:
                         before_dispatch()
-                    try:
-                        vectors = encode_parallel(children, pipes, texts, deadline)
-                    except Exception:
-                        limit.failed = "worker"
-                        raise RehearsalError("local worker failed or timed out") from None
+                    vectors = workers.encode(texts, deadline, dimension, record, limit)
                 if any(not valid(v, dimension or len(v)) for v in vectors) or len(vectors) != len(texts):
                     limit.failed = "invalid_vector"
                     raise RehearsalError("local vector invalid")
@@ -316,8 +530,12 @@ def embed(db, config, args, started, record):
                           else command._embedding_backfill_summary_run(config, db, **common))
                 if not isinstance(report, dict):
                     raise RehearsalError("local backfill refused")
-                stats[kind]["embedded"] += report["embedded"]
                 failed = len(report["failed"]) + len(report["skipped"])
+                if report["error"] or report["uncertain"] or failed:
+                    # The provider's outer deadline may have returned just before
+                    # its encoder records the fault. Reap it before reading stats.
+                    workers.close()
+                stats[kind]["embedded"] += report["embedded"]
                 stats[kind]["failed"][limit.failed or "backfill"] += failed
                 if limit.failed or report["error"] or report["uncertain"] or failed:
                     record["stopped"] = "backfill"
