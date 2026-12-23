@@ -30,6 +30,11 @@ def default_mode(monkeypatch):
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
 
 
+@pytest.fixture(params=["shadow", "on"])
+def mode(request, default_mode, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", request.param)
+
+
 @contextmanager
 def opened(path, **config):
     engine = LCMEngine(config=LCMConfig(
@@ -121,7 +126,7 @@ def go_on(engine, chat, name, *calls):
 
 
 @pytest.mark.parametrize("moment", MOMENTS)
-def test_the_delivered_text_is_stored_once_at_the_next_turn(tmp_path, moment):
+def test_the_delivered_text_is_stored_once_at_the_next_turn(tmp_path, moment, mode):
     _state_db(tmp_path, [("S", None, None)])
     chat = Chat()
     with opened(tmp_path) as engine:
@@ -141,7 +146,7 @@ def test_the_delivered_text_is_stored_once_at_the_next_turn(tmp_path, moment):
 
 
 @pytest.mark.parametrize("moment", ["before-call", "in-tool", "between-calls"])
-def test_a_joined_call_row_that_keeps_its_time_is_no_different(tmp_path, moment):
+def test_a_joined_call_row_that_keeps_its_time_is_no_different(tmp_path, moment, mode):
     _state_db(tmp_path, [("S", None, None)])
     chat = Chat()
     with opened(tmp_path) as engine:
@@ -158,12 +163,30 @@ def test_a_joined_call_row_that_keeps_its_time_is_no_different(tmp_path, moment)
         assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
 
 
+def test_notes_that_push_the_joined_call_behind_the_cursor_do_not_store_its_result_again(tmp_path):
+    """Two notes of the user and one delivery in the turn: the result of the joined call stands past the cursor then."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        go_on(engine, chat, "a", "read")
+        turn = chat.turn("t", "one", "two", "three")
+        engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn)])
+        chat.rows += [turn[0], *turn[1:3], chat.row("note-1", "user"), *turn[3:5], chat.row("note-2", "user"),
+                      chat.row("sent-0", "assistant", SENT), *turn[5:]]
+        for name in ("b", "c"):
+            turn = chat.turn(name, "read")
+            engine.ingest([*loaded(chat.rows, timed=True), *deepcopy(turn)])
+            chat.rows += turn
+            assert texts(engine).count(SENT) == texts(engine).count("note-1" + PAD) == texts(engine).count("note-2" + PAD) == 1
+            assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
 def texts(engine):
     return [row[1] for row in stored(engine)]
 
 
 @pytest.mark.parametrize("moment", MOMENTS)
-def test_compactions_and_a_restart_keep_one_copy(tmp_path, summaries, moment):
+def test_compactions_and_a_restart_keep_one_copy(tmp_path, summaries, moment, mode):
     _state_db(tmp_path, [("S", None, None)])
     chat = Chat()
     with opened(tmp_path) as engine:
@@ -185,7 +208,7 @@ def test_compactions_and_a_restart_keep_one_copy(tmp_path, summaries, moment):
 
 
 @pytest.mark.parametrize("moment", MOMENTS)
-def test_two_deliveries_at_one_moment_are_stored_together_once(tmp_path, moment):
+def test_two_deliveries_at_one_moment_are_stored_together_once(tmp_path, moment, mode):
     _state_db(tmp_path, [("S", None, None)])
     chat = Chat()
     with opened(tmp_path) as engine:
@@ -198,7 +221,7 @@ def test_two_deliveries_at_one_moment_are_stored_together_once(tmp_path, moment)
 
 
 @pytest.mark.parametrize("said", ["", "I will send it."])
-def test_deliveries_on_both_sides_of_a_row_are_stored_together_once(tmp_path, said):
+def test_deliveries_on_both_sides_of_a_row_are_stored_together_once(tmp_path, said, mode):
     _state_db(tmp_path, [("S", None, None)])
     chat = Chat()
     with opened(tmp_path) as engine:
@@ -211,6 +234,44 @@ def test_deliveries_on_both_sides_of_a_row_are_stored_together_once(tmp_path, sa
     with opened(tmp_path) as engine:
         go_on(engine, chat, "d")
         assert sum(SENT in text for text in texts(engine)) == 1
+
+
+def calls_of(engine):
+    return [(call["function"]["name"], call["function"]["arguments"]) for row in
+            engine._store.get_session_messages("S", limit=100_000) for call in row.get("tool_calls") or ()]
+
+
+@pytest.mark.parametrize("moment", ["before-call", "in-tool", "between-calls"])
+@pytest.mark.parametrize("change", ["arguments", "name", "twice", "shortened"])
+def test_a_call_that_hermes_changed_is_stored_with_the_whole_row_once(tmp_path, moment, change, mode):
+    """The delivery is joined to a call row that Hermes also changed under the same id: broken arguments become "{}"
+    (sanitize_tool_call_arguments), long ones may be cut. The new call must not be lost, and no later load may add a copy."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        lived(engine, chat, moment)
+        row = next(row for at, row in enumerate(chat.rows) if row.get("tool_calls") and any(
+            near["message_uid"] == "sent-0" for near in (chat.rows[at - 1], chat.rows[at + 1])))
+        call = row["tool_calls"][0]
+        if change == "twice":
+            row["tool_calls"].append(deepcopy(call))
+        else:
+            call["function"].update({"arguments": {"arguments": "{}"}, "name": {"name": "write_file"}, "shortened": {
+                "arguments": '{"path": "a...[truncated]"}'}}[change])
+        new, before = (call["function"]["name"], call["function"]["arguments"]), calls_of(engine)
+        go_on(engine, chat, "c")
+        assert calls_of(engine) == [*before, *[new] * len(row["tool_calls"])]
+        assert sum(SENT in text for text in texts(engine)) == 1
+        kept = stored(engine)
+        for name in ("d", "e"):
+            go_on(engine, chat, name)
+        assert [row[:2] for row in stored(engine)] == [*[row[:2] for row in kept],
+                                                      *[(row["role"], row["content"]) for row in chat.rows[-4:]]]
+    for name in ("f", "g"):
+        with opened(tmp_path) as engine:
+            before = stored(engine)
+            go_on(engine, chat, name)
+            assert stored(engine) == [*before, *[(row["role"], row["content"], None) for row in chat.rows[-2:]]]
 
 
 def test_the_same_text_delivered_in_two_turns_is_stored_twice(tmp_path):
@@ -261,6 +322,19 @@ def test_a_read_that_failed_is_asked_again_at_the_next_ingest(tmp_path, monkeypa
         go_on(engine, chat, "d")
         assert texts(engine).count(SENT) == 1
         assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
+@pytest.mark.parametrize("moment", ["before-plain", "before-call"])
+def test_a_joined_row_in_the_list_does_not_make_later_turns_read_the_chat(tmp_path, monkeypatch, moment):
+    _state_db(tmp_path, [("S", None, None)])
+    chat, read = Chat(), []
+    with opened(tmp_path) as engine:
+        lived(engine, chat, moment)
+        go_on(engine, chat, "c")
+        fetch = engine._store.get_batch
+        monkeypatch.setattr(engine._store, "get_batch", lambda ids, *args, **kwargs: read.extend(ids) or fetch(ids, *args, **kwargs))
+        go_on(engine, chat, "d", "read")
+        assert read == []
 
 
 def _forget(engine, *uids):
@@ -354,3 +428,25 @@ def test_an_ignored_delivery_is_not_stored(tmp_path, monkeypatch):
         lived(engine, chat, "in-tool")
         go_on(engine, chat, "c")
         assert not any("the parcel" in text for text in texts(engine))
+
+
+@pytest.mark.parametrize("moment", ["in-tool", "between-calls", "before-plain"])
+def test_a_compaction_that_hermes_never_saved_does_not_stop_the_next_ones(tmp_path, summaries, moment, mode):
+    """Hermes goes on with its old list (it was stopped before it saved the new one): the joined row in it stands for two
+    stored rows, and the rows of that compaction are still taken for its own. Large results make them fill the first part."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    row = chat.row
+    chat.row = lambda uid, role, text=None, **more: row(uid, role, uid + "W3rt" * 30_000 if role == "tool" else text, **more)
+    with opened(tmp_path) as engine:
+        lived(engine, chat, moment)
+        go_on(engine, chat, "c", "read")
+        go_on(engine, chat, "d", "read")
+        engine.compress(loaded(chat.rows), current_tokens=40_000, force=True)
+        assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
+        for name in "ef":
+            go_on(engine, chat, name, "read")
+            out = engine.compress(loaded(chat.rows), current_tokens=40_000, force=True)
+            assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
+            assert len(out) < len(loaded(chat.rows))
+        assert Counter(text for _role, text, _ids in stored(engine))[SENT] == 1

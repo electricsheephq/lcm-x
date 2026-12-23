@@ -500,15 +500,19 @@ class HostUidShadowMixin:
         """#1674, last look before the write, in the default ``shadow`` mode too: which of ``rows``, the (index, row) pairs
         about to be stored, a stored row with the same host id already says literally. The host keeps a message's id
         when it writes the row anew with another time. Any doubt and any fault stores the row, as before; so does one of
-        ``remainders``, the rows that hold only the new part of a message."""
+        ``remainders``, the rows that hold only the new part of a message. ``on`` has decided every other row before, with
+        what other rows claimed left out: there only the rows Hermes joined and their results are looked at (#2116)."""
         try:
-            if host_message_uid_mode() != "shadow":
+            if (mode := host_message_uid_mode()) == "off":
                 return set()
             coming, rows = {idx for idx, _row in rows}, [(idx, row) for idx, row in rows if idx not in remainders]
             wanted = {uid for idx, _row in rows if _valid_uid(uid := messages[idx].get("message_uid"))}
-            joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") == "assistant"
+            # Only a joined row that is about to be stored: one that stays in the list would have every ingest read the whole chat.
+            joined = {idx: [m.get("message_uid"), *absorbed] for idx, _row in rows if (m := messages[idx]).get("role") == "assistant"
                       and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
                       and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
+            if mode == "on" and not joined:
+                return set()
             wanted.update(uid for uids in joined.values() for uid in uids)
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
@@ -518,8 +522,8 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, wanted)
             if not (ours or bound) or not self._uid_recognition_allowed():
                 return set()
-            known = {idx for idx, _row in rows
-                     if messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx])}
+            known = {idx for idx, _row in rows if mode == "shadow"
+                     and messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx])}
             if not bound:
                 return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
@@ -535,6 +539,9 @@ class HostUidShadowMixin:
             held.update(self._host_uid_joined_known(messages, joined, bound, ours))
             hits = set(held)
             self._identity_anchor_tool_segments(messages, 0, hits, {idx: [held[idx]] for idx in hits})
+            if mode == "on":
+                owner = 0  # the last row that is no result
+                hits = {idx for idx, m in enumerate(messages) if (owner := owner if m.get("role") == "tool" else idx) in joined and idx in hits}
             known |= hits & about.keys()
             first_new = min(coming - known, default=len(messages))
             for start in [idx for idx in known if messages[idx].get("tool_calls")
@@ -552,14 +559,19 @@ class HostUidShadowMixin:
             logger.debug("LCM host UID look before the write unavailable", exc_info=True)
             return set()
 
+    def _host_uid_calls_stored(self, calls, rows) -> bool:
+        """Whether the stored ``rows`` hold every one of ``calls`` with its name and arguments, each as often as it comes."""
+        return not Counter(self._literal_tool_calls(calls)) - Counter(
+            call for row in rows for call in self._literal_tool_calls(self._host_uid_restored(row, "tool_calls")))
+
     def _host_uid_texts(self, rows) -> list:
         """What the stored ``rows`` say, stripped as Hermes strips what it joins, the longest text first."""
         return sorted({(self._host_uid_restored(row, "content") or "").strip() for row in rows}, key=len, reverse=True)
 
     def _host_uid_joined_known(self, messages, joined, bound, ours) -> dict:
         """#2116: ``{index: a stored row}`` for the assistant rows Hermes joined from other rows of its own that are stored
-        already: as one row that is literally the same, or in parts. In parts, the row's calls are literally those of the
-        stored rows, and one of these holds what ``_joined_new_text`` leaves of the text without the others."""
+        already: as one row that is literally the same, or in parts. In parts, the stored rows hold the row's calls
+        literally, and one of them holds what ``_joined_new_text`` leaves of the text without the others."""
         out, fetched = {}, {}
         self._host_uid_fetch({sid for uids in joined.values() for uid in uids for sid, _kind in bound.get(uid, ())}, fetched)
         for idx, uids in joined.items():
@@ -569,13 +581,30 @@ class HostUidShadowMixin:
             parts = [[row for sid, _kind in bound.get(uid, ()) if (row := fetched.get(sid))] for uid in uids]
             rows = list({row["store_id"]: row for part in parts for row in part}.values())
             found = [row for row in rows if self._host_uid_says_the_same(message, row)]
-            calls = dict.fromkeys(call for row in rows for call in self._literal_tool_calls(self._host_uid_restored(row, "tool_calls")))
-            if not found and all(parts) and self._literal_tool_calls(message.get("tool_calls")) == list(calls):
+            if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
                 found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
                     content.strip(), [None if row in part else self._host_uid_texts(part) for part in parts])]
             if found:
                 out[idx] = found[0]
         return out
+
+    def _host_uid_joined_parts(self, messages) -> dict:
+        """#2116: ``{id(row): the ids of its stored rows}`` for each assistant row Hermes joined that is stored in parts only."""
+        joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") == "assistant"
+                  and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
+                  and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
+        try:
+            if not joined or host_message_uid_mode() == "off" or (lineage := self._host_uid_lineage_key()[0]) is None:
+                return {}
+            bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids})
+            if not bound or not self._uid_recognition_allowed():
+                return {}
+            known = self._host_uid_joined_known(messages, joined, bound, set())
+            return {id(messages[idx]): {sid for uid in joined[idx] for sid, _kind in bound[uid]} for idx, row in known.items()
+                    if not self._host_uid_says_the_same(messages[idx], row)}
+        except Exception:
+            logger.debug("LCM host UID look at joined rows unavailable", exc_info=True)
+            return {}
 
     def _host_uid_capture(self, messages, identity_messages, start: int, cursor: int, plan, tool_segment,
                           session_id=None, *, store=None):
