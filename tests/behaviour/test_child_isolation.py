@@ -9,6 +9,7 @@ import pytest
 
 from hermes_lcm import message_patterns
 from hermes_lcm.sqlite_util import _SqliteSavepointError
+from tests.engine_helpers import _FakeTimeoutRegexEngine
 from tests.harness import ScriptedSummarizer, assistant, engine_context, pin_char_counter, prose, user
 
 
@@ -414,6 +415,8 @@ def test_store_id_scopes_restore_outer_identity(tmp_path, monkeypatch, site, exi
 def test_running_compress_reader_uses_pass_store_ids(tmp_path, monkeypatch):
     """The provider boundary observes the current pass map, not a preflight map."""
     pin_char_counter(monkeypatch)
+    # Without an active pattern the reader has nothing to read, and `regex` is optional.
+    monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
     with engine_context(tmp_path, window=200_000, fresh_tail_count=2, leaf_chunk_tokens=400,
                         ignore_message_patterns=["never-match-fixture"], temporal_rollups_enabled=False,
                         large_output_externalization_enabled=False) as engine:
