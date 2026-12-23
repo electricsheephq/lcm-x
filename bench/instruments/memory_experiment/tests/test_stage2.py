@@ -356,11 +356,35 @@ def test_a_product_module_first_loaded_at_T_stops_the_call(spread):
     import hermes_lcm
 
     unloaded = [f"hermes_lcm.{m.name}" for m in pkgutil.iter_modules(hermes_lcm.__path__)
-                if m.name in ("presets", "sanitize", "bypass", "guidance") and f"hermes_lcm.{m.name}" not in sys.modules]
+                if m.name in ("presets", "sanitize", "bypass", "cloud_s3") and f"hermes_lcm.{m.name}" not in sys.modules]
     if not unloaded:
         pytest.skip("every candidate module is loaded already")
     with pytest.raises(RuntimeError, match="first loaded while the clocks read T"), clock.at(spread.t_time):
         __import__(unloaded[0])
+
+
+def test_an_ordinary_time_passes_the_products_checks_at_T(spread):
+    """The product asks ``isinstance(value, datetime)`` of times made outside the clock (the days of the rollups do, and
+    give up with a debug line where it fails)."""
+    from datetime import date, datetime, timezone
+
+    from hermes_lcm import reasoning, rollup_builder, rollup_periods, rollup_store
+
+    late = datetime(2027, 1, 15, 23, 30, tzinfo=timezone.utc)
+
+    def found():
+        return (rollup_periods.RollupCalendar("Asia/Tokyo").day(late), rollup_builder._as_date(late),
+                rollup_store.RollupStore._period_starts_for_day(late), reasoning._parse_day(late))
+
+    expected = found()
+    assert expected[0] == date(2027, 1, 16) and expected[1] == expected[3] == date(2027, 1, 15)
+    with clock.at(spread.t_time):
+        assert found() == expected
+        for module in (reasoning, rollup_builder, rollup_periods, rollup_store):
+            assert module.datetime is not datetime and isinstance(late, module.datetime)
+            assert isinstance(module.datetime.now(timezone.utc), module.datetime)
+            assert not any(isinstance(value, module.datetime) for value in (late.date(), late.time(), "2027-01-15", 1.0, None))
+    assert rollup_periods.datetime is datetime
 
 
 class Calls(reader.Route):

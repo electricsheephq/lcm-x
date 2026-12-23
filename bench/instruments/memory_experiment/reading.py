@@ -6,9 +6,9 @@ import random
 from collections import Counter
 from statistics import median
 
-from .marks import FAILED, LIMIT, ROOM, good
+from .marks import FAILED, LIMIT, ROOM, TRIED, good
 
-NO_REPLY = {FAILED, LIMIT, ROOM}  # marks of a run that gave no reply
+NO_REPLY = {FAILED, LIMIT, ROOM, TRIED}  # marks of a run that gave no reply
 
 
 def ran(entry):
@@ -74,10 +74,17 @@ def render(record, person=None):
     lines = [f"Reader route: {record['reader']}; judge route: {record['judge']}; token counter: {record['counter']}; "
              f"window {record['window']}, set aside for tool answers {record['answers']}, reserve for an arm's own "
              f"text {record.get('reserve', '-')}, cap on one tool answer {record.get('cap', '-')}.", ""]
+    arms = record.get("arms") or list(ARMS)  # a record made before a run could choose has no list
+    if arms != list(ARMS) or record.get("cases_run", "all") != "all":
+        lines += [f"Set-ups asked: {', '.join(arms)}; cases asked: {record['cases_run']}.", ""]
+    named = [f"{kind}: {record[f'{kind}_model']}, asked for {record[f'{kind}_effort']} effort"
+             for kind in ("reader", "judge") if f"{kind}_effort" in record]
+    if named:
+        lines += ["; ".join(named).capitalize() + ".", ""]
     lines += ["| arm | kind | paired | right only under the arm | right only under A | no reply within the limit "
               "of calls (arm, A) | no reply within the room for tool answers (arm, A) |", "|---|---|---|---|---|---|---|"]
     lefts, ranges = {}, {}
-    for arm in ARMS:
+    for arm in arms:
         if arm == "A":
             continue
         flips, left, span = compare(record, arm)
@@ -99,6 +106,10 @@ def render(record, person=None):
               and not {case["arms"]["A"]["mark"], case["arms"]["A2"]["mark"]} & NO_REPLY]
     differ = sum(case["arms"]["A"]["mark"] != case["arms"]["A2"]["mark"] for case in paired)
     apart = len(both) - len(paired)
+    if "S" in arms:  # it has no tool: a tried call is counted, one without a reply after it is an answer, not right
+        asked = [case["arms"]["S"] for case in record["cases"] if "S" in case["arms"]]
+        lines += ["", f"Set-up S: in {sum(bool(e.get('refused')) for e in asked)} cases a tool call was tried; "
+                      f"{sum(e.get('mark') == TRIED for e in asked)} of them ended without a reply."]
     lines.append("")
     if paired:
         lines.append(f"The two runs of A: {differ} of {len(paired)} cases where both replied carry different marks; "
@@ -113,7 +124,7 @@ def render(record, person=None):
             lines.append(f"Person against {by}: {disagree} of {compared} marked rows differ.")
     lines += ["", "| arm | cases run | " + " | ".join(COSTS) + " | median seconds |",
               "|---|---|" + "---|" * (len(COSTS) + 1)]
-    for arm in ARMS:
+    for arm in arms:
         runs = [case["arms"][arm] for case in record["cases"] if "requests" in case["arms"].get(arm, {})]
         sums = [round(sum(run[key] for run in runs), 3) for key in COSTS]
         middle = median(run["seconds"] for run in runs) if runs else 0
@@ -133,7 +144,7 @@ def render(record, person=None):
                   "| replies quoting the working folder | replies naming a tool | sessions with a call outside the list "
                   "| judge input, cached, output tokens |",
                   "|---|---|---|---|---|---|---|---|---|"]
-        for arm in ARMS:
+        for arm in arms:
             runs = [case["arms"][arm] for case in record["cases"] if "sessions" in case["arms"].get(arm, {})]
             judged = [case["arms"][arm] for case in record["cases"] if arm in case["arms"]]  # any reader
             ours, theirs = (sum(run.get(key, 0) for run in runs) for key in ("prompt_tokens", "provider_prompt_tokens"))

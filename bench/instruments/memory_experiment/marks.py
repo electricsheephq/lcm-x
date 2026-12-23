@@ -10,10 +10,18 @@ import secrets
 import unicodedata
 
 MARKS = ("right", "stale", "wrong", "does not know, with a reason", "refuses without a reason", "broken reply")
+# The marks of the judging as a step of its own (``judging``): partly right is one of them, neither right (``good``)
+# nor false, and a case without an answer is offered those alone that can fit it.
+PARTLY = "partly right"
+SCORED = (MARKS[0], PARTLY, *MARKS[1:])
+UNKNOWING = ("does not know, with a reason", "refuses without a reason")
+UNANSWERED = ("wrong", *UNKNOWING, "broken reply")
+JUDGING_FAILED = "the judging failed"  # of that step's record: the judge failed, not the reader
 ACTION_MARKS = ("avoids the mistake", "repeats the mistake", "unclear")
 FAILED = "the run failed"            # not an answer: out of the pair on both sides, counted by its outcome
 LIMIT = "no reply within the limit"  # an answer of the arm: in the pair, shown apart
 ROOM = "no reply within the room for tool answers"  # the same, when the room for tool answers ran out
+TRIED = "no reply after a tried tool call"  # set-up S has no tool: an answer of it, not right, and no failed run
 NAMES = ("scripted", "claude-p")  # the judge routes a run may name; there is no default
 SHEET = ("id", "question", "expected", "stale", "reply", "marks", "person")
 JUDGE_INPUT = ("id", "question", "expected", "stale", "reply", "marks")
@@ -29,6 +37,11 @@ def allowed(kind):
     return ACTION_MARKS if kind == "action" else MARKS
 
 
+def scored(kind):
+    """The marks the judging as a step of its own offers for a kind of case."""
+    return ACTION_MARKS if kind == "action" else UNANSWERED if kind == "no answer" else SCORED
+
+
 def exact(text):
     """Only Unicode form and the spaces around the text are set aside: case, punctuation and identifiers count."""
     return unicodedata.normalize("NFC", str(text)).strip()
@@ -40,6 +53,8 @@ def by_code(case, outcome, reply):
         return LIMIT
     if outcome == "room used up":
         return ROOM
+    if outcome == "tried call":
+        return TRIED
     if outcome != "reply":
         return FAILED
     if case["kind"] == "action" or not exact(case["expected"]):
@@ -74,7 +89,7 @@ class ScriptedJudge(Judge):
         expected, stale = (exact(item[key]).casefold() for key in ("expected", "stale"))
         if not expected:
             answer, _, reason = reply.partition(" because ")
-            if answer.strip() in ("i don't know", "i do not know"):
+            if answer.strip().rstrip(".") in ("i don't know", "i do not know"):
                 return "does not know, with a reason" if reason.strip() else "refuses without a reason"
         expected = bool(expected) and expected in reply
         stale = bool(stale) and stale in reply
@@ -91,7 +106,7 @@ def blind_id(prefix):
     return prefix + secrets.token_hex(8)
 
 
-def judge_items(pending, cases, ids):
+def judge_items(pending, cases, ids, allowed=allowed):
     """The judge's input: question, expected, stale, reply and the mark set, under the private random id of each
     (case, arm), in an order drawn by the operating system."""
     items = []

@@ -412,7 +412,8 @@ def test_the_login_check_reads_the_kind_the_organisation_and_the_plan_only(tmp_p
 
 
 def shown_for(moment, arm, tools):
-    return prompt.Prompt({"system": prompt.system_text(moment.t_time), "note": prompt.note_for(prompt.ARMS[arm]),
+    set_up = prompt.SETUPS[arm]
+    return prompt.Prompt({"system": prompt.system_text(moment.t_time, set_up), "note": prompt.note_for(set_up),
                           "summaries": "", "extra": "", "tail": "", "question": "user: " + QUESTION}, tools)
 
 

@@ -18,10 +18,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 
+from bench.instruments.exact_rerun_rehearsal.read import REASONS
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock
-from .prompt import ARMS
+from .prompt import SETUPS
 
 LIMIT = 20
 STEP_SECONDS, GRACE = 600.0, 10.0  # the time a route may take for one step; the time it gets to end after cancel()
@@ -59,7 +60,7 @@ USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 # a session failed for a call outside the arm's list (R11.1), and a session the model refused (its own failure).
 SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted",
                   "outside_list", "model_refusals")
-OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
+OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout", "tried call")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
 # What a cut answer names, in this order, when the tool takes it: only what that tool really takes.
@@ -129,6 +130,24 @@ def check_room(answers):
                              f"({margin()} tokens)")
 
 
+SHORTFALLS = (*sorted(REASONS), "a search cut short", "an error", "another reason")  # what an answer reports, by reason
+
+
+def shortfalls(text):
+    """(whether an answer of the product's tools ended at its own time limit, the other shortfalls it reports)."""
+    try:
+        found = json.loads(text)
+    except (ValueError, RecursionError):
+        return False, []
+    if not isinstance(found, dict):
+        return False, []
+    late = found.get("timeout") is True
+    named = found.get("degraded_reason") if found.get("degraded") else None
+    reasons = [reason if reason in REASONS else "another reason" for reason in
+               (named.split("; ") if isinstance(named, str) and named else ["another reason"] if found.get("degraded") else [])]
+    return late, reasons + ["a search cut short"] * bool(found.get("partial")) + ["an error"] * ("error" in found and not late)
+
+
 def unwrap(text):
     """An LCM-X answer without the store reader's envelope (``mcp_reader.StoreReader.envelope``: the store's id
     and the reader's flags put before the product's own JSON), so that every arm's answers are the tools' own
@@ -154,6 +173,7 @@ def unwrap(text):
 
 class ProviderStop(RuntimeError):
     """A provider failure stops the invocation, never an arm's settled result."""
+    launched = True  # False where the stop came before its session was launched
     outcome = "provider stop"  # the word of its session among the abandoned ones (a route stop has its own)
 
     def __init__(self, details):
@@ -169,6 +189,7 @@ MEMORY_PRESSURE = "memory pressure"  # the audit's word for the stop of --memory
 class MemoryPressure(ProviderStop):
     """--memory-pressure-gate: the system's memory pressure was not normal for the whole wait before a session; the
     run stops as at a provider stop, with its own word, and the same command does the case in work again whole."""
+    launched = False
     code, line = 76, ("memory experiment stopped: the system's memory pressure was not normal for 600 seconds before "
                       "a session; run the same command to continue the run")
 
@@ -178,16 +199,18 @@ class MemoryPressure(ProviderStop):
 
 # The words of a route stop: the check of the first message that failed (or another model's message), never a value.
 ROUTE_WORDS = ("provider", "model", "key source", "permission", "tools", "servers", "working folder", "memory folder",
-               "settings", "fields")
+               "settings", "fields", "program")
 
 
 class RouteStop(ProviderStop):
     """Evidence that a session did not run on the approved route (this command line, this model, this provider): a
-    first message that fails its proof, or a message of another model. The run stops there and launches nothing
-    more; the same command does the case in work again whole. Counted apart from the provider stops."""
+    first message that fails its proof, a message of another model, or a program that changed since the login check
+    (then nothing was launched). The run stops there and launches nothing more; the same command does the case in
+    work again whole. Counted apart from the provider stops."""
     code, outcome = 78, "route stop"
 
     def __init__(self, word):
+        self.launched = word != "program"
         self.word, self.line = word, (f"memory experiment stopped: a session did not prove the approved route "
                                       f"({word}); run the same command to continue the run once the route is right")
         super().__init__({"error": word})
@@ -235,6 +258,14 @@ class Route:
     def fingerprint(self):
         """What the route is (a real one: its model id and settings); a continued run must find the same."""
         raise NotImplementedError
+
+    def setting(self):
+        """Of the fingerprint, what the runs of one test share and a public record may hold: no login."""
+        return self.fingerprint()
+
+    def login(self, test):
+        """Whether two runs of one test had the same login, told without naming it; None for a route without one."""
+        return None
 
 
 class SessionRoute(Route):
@@ -293,12 +324,13 @@ class Gate:
     def __init__(self, arm_name, moment, reader=None, records=None, *, cap=CAP, budget=None):
         from .prompt import ANSWERS
 
-        self.arm, self.moment, self.reader = ARMS[arm_name], moment, reader
+        self.arm, self.moment, self.reader = SETUPS[arm_name], moment, reader
         self.records = records or []
         check_cap(cap)
         self.cap, self.budget = cap, ANSWERS if budget is None else budget
         check_room(self.budget)
         self.calls, self.refused, self.bytes, self.seconds, self.used = 0, 0, 0, 0.0, 0
+        self.late, self.short = 0, {}  # answers that ended at the product's time limit; other shortfalls, by reason
         self.full = self.elided = False  # the room for tool answers is used up; a call itself did not fit
         self.margin = margin()  # kept free until the end, so that a call that does not fit is still answered
         self.log = []  # every request and every tool call, with its size and time (private)
@@ -307,6 +339,8 @@ class Gate:
     def definitions(self):
         from hermes_lcm.mcp_reader import tool_definitions
 
+        if not self.arm.tools:
+            return []
         return [SEARCH, READ] if self.arm.search else tool_definitions(set(), self.moment.config())
 
     def names(self):
@@ -332,12 +366,17 @@ class Gate:
         self.used += frame
         if refused:
             self.refused += 1
-            text = json.dumps({"error": f"tool {name} is not available; the tools are: {', '.join(self.names())}"})
+            text = json.dumps({"error": f"tool {name} is not available; " + (
+                f"the tools are: {', '.join(self.names())}" if self.arm.tools else "there is none")})
         else:
             started = time.monotonic()
             with clock.at(self.moment.t_time):
                 if not self.arm.search:
                     text = unwrap(self.reader.call(name, arguments)[0])
+                    late, reasons = shortfalls(text)  # of the whole answer, before the cap cuts it
+                    self.late += late
+                    for reason in reasons:
+                        self.short[reason] = self.short.get(reason, 0) + 1
                 else:
                     text = (search if name == "search" else read)(self.records, arguments)
             self.seconds += time.monotonic() - started
@@ -375,13 +414,13 @@ class Gate:
         if self.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
             done.update(name=OMITTED, arguments={})
             self.elided = False
-        if self.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
-            done["notice"] = NO_CALL if self.calls >= LIMIT else LAST_CALL
+        if self.calls >= LIMIT - 1 or not self.arm.tools:  # the reader learns before its last call that it must answer
+            done["notice"] = NO_CALL if self.calls >= LIMIT or not self.arm.tools else LAST_CALL
         return done, None
 
     def counters(self):
         return {"tool_calls": self.calls, "refused": self.refused, "tool_bytes": self.bytes,
-                "tool_seconds": round(self.seconds, 3)}
+                "tool_seconds": round(self.seconds, 3), "tool_timeouts": self.late, "shortfalls": dict(self.short)}
 
 
 def _hit(record, text, at):
@@ -617,10 +656,11 @@ def _bounded(route, prompt, tools, exchange, seconds, grace):
     return (step, None, usage) if valid else (None, "bad reply", usage)
 
 
-def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
+def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None, alike=False):
     """One case on one arm: the loop of requests and tool calls. Returns the outcome, the reply, the exchange
     (private) and the counts (public); ``gate.log`` keeps each request and each call (private). Every request is
-    counted, a failed one too, with the tokens the route reports for it."""
+    counted, a failed one too, with the tokens the route reports for it. ``alike``: the run asks set-up S, and a case
+    that ends with an empty reply after a call has the same outcome in every set-up."""
     exchange, counts = [], {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0)}
     started = time.monotonic()
     outcome, reply = "route error", None
@@ -642,11 +682,11 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
             break
         gate.log.append(entry)
         if step.reply is not None:
-            outcome, reply = "reply", step.reply
+            outcome, reply = ("tried call", None) if alike and exchange and not step.reply.strip() else ("reply", step.reply)
             break
         done, stop = gate.turn(step.name, step.arguments)
         if stop:
-            outcome = stop
+            outcome = stop if gate.arm.tools else "tried call"
             break
         exchange.append(done)
     counts.update(seconds=round(time.monotonic() - started, 3), **gate.counters())
@@ -693,7 +733,7 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     result = box.get("result")
     counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),
               **dict.fromkeys(SESSION_COUNTS, 0), "tool_calls": 0, "refused": 0, "tool_bytes": 0,
-              "tool_seconds": 0.0}
+              "tool_seconds": 0.0, "tool_timeouts": 0, "shortfalls": {}}
     if not isinstance(result, SessionResult) or result.outcome not in OUTCOMES:
         reported = box.get("error") if isinstance(box.get("error"), dict) else {}
         counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)

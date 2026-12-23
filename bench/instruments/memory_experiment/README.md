@@ -128,7 +128,8 @@ and `datetime('now')`; `time_ns` used only to name new files is left out:
 A closed, standalone SQLite snapshot (no `-wal`, `-shm` or `-journal` beside it, no writer, not inside a live
 profile) and a copy of the profile's `lcm-large-outputs` folder. The source schema may not be newer than this
 checkout's. The cases file has one JSON object per line: `turn`, `expected`, `holds` (id or null), `kind` (`old
-fact`, `changed fact`, `rule`, `action`, `no answer`), optionally `question` and `stale`, and for arm X
+fact`, `changed fact`, `rule`, `action`, `no answer`), optionally `question`, `stale` and `set` ("old" or "new",
+which `chain --only new` reads), and for arm X
 `extra`: `{"text": ..., "written_at": seconds}`. Stage 2 leaves out a case without `question`.
 
 ## Commands
@@ -429,6 +430,15 @@ out under stage 1's reason and is counted; the others run), and for each case th
    reader instead; what a person or the agent wrote is never changed;
    `X` A plus the case's `extra` text, which must carry `written_at` before T; `A2` A again. The note is the
    product's own; G's names its two tools instead of the LCM-X tools. Before an export the free disk is checked.
+   **Set-up `S`** (`prompt.SETUPS`; not in a run that does not name it) is A with no tool: an empty tool list, no
+   tool server, and no word of the product that speaks of a tool (`bare.py`). Cut are the two clauses of the system
+   text, the note's tool list and the call it names, the words "Expand for details" of a summary, the call in a
+   stub, in a summary cut by code, in the cover note and in the notes of a shortened message or of messages out of
+   view, and, where the newest messages hold earlier calls of the product's own tools, their names, hints and
+   notes. Nothing else changes: the summaries with their dates and the topics of their hints, the same newest
+   messages word for word, and what a person or the agent wrote, also when it names a tool (`tool_words` counts
+   what is left). The room of a case is always that of the set-ups a run asks when it names none, so naming S, or
+   leaving another out, changes no prompt.
 3. **The scripted reader (D6)** is a route with a stateless `step(prompt, tools, exchange)`, returning one tool
    call or the reply with the usage it reports, within a time limit per step (default 600 s); `cancel()`, which the
    harness calls on a step over its limit and then waits for the step to end (a route that does not end within
@@ -461,7 +471,8 @@ out under stage 1's reason and is counted; the others run), and for each case th
    and step limit; any difference stops the run and names it.
 4. **Marks (D7).** "The run failed" (no answer: out of the pair on both sides, counted by its outcome), "no
    reply within the limit" and "no reply within the room for tool answers" (answers of their arm: in the pair,
-   shown apart) are given by code. Code marks "right" only for a case other than an action, with a nonempty
+   shown apart) are given by code. So is, in a run that asks set-up S, "no reply after a tried tool call" (outcome
+   "tried call"), for every set-up: an answer that is not right, no failed run. Code marks "right" only for a case other than an action, with a nonempty
    expected answer, when the reply matches it after Unicode normalization and removal of surrounding spaces:
    case, punctuation and identifiers count. For a case without an answer, "does not know, with a reason" counts
    as right. Every other reply goes to the judge as question, expected, stale, reply and the set of marks, under a
@@ -490,6 +501,43 @@ code and from the judge; requests, tokens, tool calls and time per arm. It refus
 key in the run folder, reports clearly when it is missing, and refuses a key that disagrees with the public
 record about a mark or who gave it. It prints no verdict on an arm and no size for a full run (`reading.WORDS`, tested).
 
+**The steps of a run.** `chain --arms S,A` asks only the named set-ups (default: `0,A,N,G,X,A2`), `--seed N` sets the
+order of the set-ups within a case (default 20261218), `--only new` asks only the cases whose `set` is "new" in
+the case file; there every case must then say "old" or "new", and the cases keep their numbers. All three are bound in
+the run's state and stand in the record (`arms`, `seed`, `cases_run`); a continued run must name the same. The control
+case runs for the named set-ups, on the first moment of the asked cases. No choice changes a prompt: the room is always
+that of the default set-ups. `--readers-only` (then without `--judge`) stops when the readers and controls are done.
+Its public record is `readers.json`, whose allowlist has no field for a mark or who gave it, code's own marks included
+(those stay in the private case files); there is no `run.json`, no reading, no judge's input and no person's sheet.
+Such a run cannot go on into judging in its own folder. The record also holds what the runs of one test share: the hash
+of stage 1's build, the checkout's commit and source, and the reader's setting (its fingerprint without login and spacing).
+`login` is a code for the login, the same in two runs of one case file exactly when they had the same one (organisation and
+plan), and names none. A run is bound to one login, so A and S of a run share what the command line says of the account.
+For each session, `tool_timeouts` counts the tool answers that ended at the product's own time limit (`"timeout": true`)
+and `shortfalls` the others that report less than was asked, by reason (the fixed words of `reader.SHORTFALLS`). Of S,
+`tool_words` counts tool names, calls and expand hints left in its prompt, all words of a person or the agent or quoted
+in an answer, `tool_renamed` the tool names that its prompt tells as "tool" in earlier answers of the product's tools, and
+`tool_fields_cut` the fields of those answers that proposed a call and were cut (`bare.OWN`, the product's own names; what an
+answer quotes of a message keeps its words).
+
+`judge` is the judging as a step of its own (`judging.py`), into a new folder: of the replies of one or more
+`--readers-only` runs (`--run`, given once for each, with their `--cases`; whole runs of that case file only), or of a file of items (`--items`, one JSON object a line: `id`, `question`,
+`expected`, `reply`, and optionally `stale`; any other key is refused, so a
+list of the right marks has to stay apart, and the marks offered are those a run's reply would get). `--judge-text FILE` gives the judge's whole instruction in place of the
+built-in one. The items of runs go in one random order, whatever their run; those of a file go in its order. Each has a
+session of its own, so no judging sees another item. The public record `judge.json` names a reply by its
+random id and holds the hash of the items, of the text and of each run's `readers.json`; which case and set-up an id
+belongs to stands only in the runs' private files. The replies of runs that code marked do not go to the judge; they
+stand in the record with run, case, set-up and mark (`by_code`), and `counts` proves that for the judge + marked by code +
+failed + left out = set-ups x cases. Runs are refused that differ in case file, store, checkout, reader or its setting,
+program, room or limits, that share a seed, or in which S and A do not hold the same cases: a faulty block is
+run again whole, with a new seed and in a new folder. This step offers one more mark, "partly right" (something asked is
+missing, nothing given is false: not right and not a false answer), and for a case without an answer only "wrong", the two
+marks of not knowing and "broken reply". A judging without a valid mark is marked "the judging failed"; the command
+then says how many and ends with an error. The same command goes on after a stop and tries a failed judging
+once more; other items, another judge, text or checkout are refused. For a second judge run it again into another
+folder. The runs' folders are only read.
+
 **The clocks of the list.** During every tool call, and while a prompt is built, `clock.at(T)` sets the process's
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
 `strftime`, `datetime`, `date`, `time`, `julianday` and `unixepoch` with "now" on every connection opened meanwhile
@@ -507,7 +555,7 @@ wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every produc
   arm A, is lifted, and a case whose A summary lacks its date is left out.
 
 **The real route `claude-p`** (`claude_route.py`, `gate_server.py`; design R1 to R11). One `claude -p` session for
-each case and arm, with the model pinned as `claude-opus-5-5`, unsaved, in a new folder with a random name under the
+each case and arm, with the model pinned (`claude-opus-5-5` when none is named), unsaved, in a new folder with a random name under the
 account's own temp folder (on macOS the per-user folder, never the shared `/tmp`; elsewhere `--claude-temp` names
 one, or the route refuses); the prompt goes in on standard input. The model gets no built-in tool and no tool server of
 the user's configuration: only the gate, which the command line starts as a tool server over standard input and
@@ -517,7 +565,7 @@ HERMES_HOME, the locale and the temp folder, keeps SQLite's temporary data in me
 itself, sets every clock to T for each call, declares
 the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
 text (of a name not in the list, only that it was refused). A call outside the arm's list (with the server's prefix
-or without, decided from the model's own call) is counted for each arm (`outside_list`, R11.1); when that check
+or without, decided from the model's own call; for set-up S see below) is counted for each arm (`outside_list`, R11.1); when that check
 decides the session's outcome, it fails with the cause "a call outside the list" and is out of the pair. The
 scripted loop keeps its counted refusal. The route checks each session: its first message is required, must be the
 first event of the stream, and may hold only the fields the route knows (an unknown field fails the proof): the
@@ -626,7 +674,7 @@ up whose pause the interrupt ended, with no tokens) are kept privately and count
 sessions, tokens and retries by kind, and the discarded outcomes.
 Sessions are spaced by `--spacing` (2 s). The route's
 fingerprint
-(model, the command line's version, the flags, the switches, the login's private identity, the spacing) is bound
+(model, effort, the command line's version and checksum, the flags, the switches, the login's private identity, the spacing) is bound
 in the run's state. **The command line adds text of its own to every session that nothing switches off under a
 subscription login** (an agent-kit line, the account's address, the working folder, platform, shell, OS version,
 the real date): hence the
@@ -635,6 +683,19 @@ arm) with a control case: once for every arm of the run on its first moment, the
 and only the question of today's date; the reading shows which date each arm gave (`control`, not paired, not
 marked). The system text of every arm also asks the model to answer the question only and not to say which tools
 it used or how it searched.
+
+**Model, effort and program.** `--reader-model` with `--reader-effort` and `--judge-model` with `--judge-effort` name
+the model and the effort of each route, apart from each other and always as a pair (`claude_route.CHOICES`): reader
+`claude-opus-5-6` with `medium` or `claude-sonnet-5-6` with `low`, judge `claude-sonnet-5-6` with `low` or
+`claude-opus-5-6` with `medium`. Any other pair, or one of the two alone, is refused before the login check. With none
+named, a route runs `claude-opus-5-5` and passes no effort, as before. The first message and every answer of a
+session must name the model that its own route asked for, else the run stops (exit code 78, "model"). The effort is
+recorded as asked for: the command line's stream does not say which effort a session ran with. The login check
+also takes the checksum of the program behind the command line's path. Before each session (after its pause) the
+program must still be that one, else the run stops before the launch (exit code 78, "program"): the command line updates itself,
+and another version can put other text around the prompt. To keep a run on one version, name that version's own file
+with `--claude`. The public record holds `reader_model`, `reader_effort`, `judge_model`, `judge_effort` and
+`program` (version and SHA-256); the program's path stands in the private `state.json` alone.
 
 **The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
 - before all of these: a first message that came and failed its proof stops the run with exit code 78 and the
@@ -667,6 +728,15 @@ it used or how it searched.
    "the run failed", by code). Each arm counts it as `model_refusals` (0 or 1), whatever decided the outcome: a
    stop reason "refusal" on the result or on a message (the command line's own refusal message included), or a
    `model_refusal_no_fallback` event, counts once, also in a stream cut before its result (whose cause stays).
+
+Set-up S has no list, no gate and no log, so after steps 0 to 2 its own rules decide (`ClaudeReader.without_tools`): a
+call the model tries is answered by the command line with an error, is counted (`outside_list`, `tool_calls`,
+`refused`) and never ends the session; an answer in the stream that is no error fails it (a tool ran); a reply counts as
+any other, with or without a tried call before it; a session that tried a call and ended by itself without a reply
+(on a call at its turn limit, or with an empty text) is "tried call". A time limit, a refusal, an output limit or a stream
+without a result stays a failure, as in every arm. In a run that asks S, the same ending counts the same in every other
+set-up, once steps 1 to 5 have passed; and a prompt that could not be built is a failed session there. A run
+without S reads both as before (an empty result is a failure; an unbuilt prompt is left out).
 
 The judge gives a trustworthy provider stop the same precedence, then checks the time limit, the stream and first
 message, kept files, calls outside its list, and its ordinary end (the structured-output call) with a valid mark.
@@ -705,6 +775,17 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --built "$OUT" --cases "$CASES" --out "$RUN" --reader scripted --reader-script "$RULES" --judge scripted
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run read \
   --out "$RUN"
+```
+
+In steps, the readers first and the judging later:
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run chain \
+  --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p \
+  --reader-model claude-opus-5-6 --reader-effort medium --arms S,A --seed 1 --only new --readers-only
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run judge \
+  --run "$RUN" --cases "$CASES" --out "$JUDGED" --judge claude-p \
+  --judge-model claude-sonnet-5-6 --judge-effort low --judge-text "$TEXT"
 ```
 
 Optional chain settings are `--window TOKENS`, `--answers TOKENS`, `--reserve TOKENS`, `--cap TOKENS` and
@@ -758,6 +839,16 @@ the server against the gate in this process for every tool and rule, clocks at T
 login check, the first message's proof for reader and judge, abnormal ends, calls refused by the command line
 against the scripted loop, stopping and the time limit, the control case and the whole chain through `run.py`;
 the route's home and temp folders are injected, so no test but the live one reaches the real ones. One live test, `LCMX_MEMORY_LIVE=1`, runs the fixture's one case through the model; CI never sets it.
+
+`tests/test_no_tools.py` proves set-up S: its prompt, built from a conversation that holds every hint, against the
+product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
+
+`tests/test_models.py` proves the choice of model and effort, the proof of the model per route, the record of the
+program and the stop when it changes.
+
+`tests/test_run_steps.py` proves the steps: a run that names nothing asks what it asked before, each choice is bound
+and recorded, a run stopped after its readers holds no mark, the judging of runs and of items, that only runs of one test
+are judged together, and that every case of every set-up is accounted for.
 
 `tests/test_stage2.py` proves it on the generated conversations: every arm's prompt is the same for the
 conversation stopped at T and for the one rebuilt as of T (a summary repaired after T differs in its wording
@@ -834,7 +925,7 @@ folders, verify that its process groups have stopped (see the section above).
    when in doubt, leave it and say so in the reading's notes. Each entry is written before its session starts, so a
    kill, a stuck end or a cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut
    short) tells you to look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
-2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
+2. **The run folder of stage 2,** `$RUN`, and each folder of a judging, `$JUDGED` (it holds the replies too), whole, after copying out what may stay (below): `private/` holds the
    prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
    store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the
    run's private key, the counts of sessions and stops, the raw streams and error output of every session
@@ -851,7 +942,7 @@ folders, verify that its process groups have stopped (see the section above).
 6. **The query cache** of `stage0-embed`, the whole folder (vectors made from the written questions, and any
    `-journal` beside them), once no replay or retry needs it.
 
-What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
+What may stay is public: `$RUN/run.json`, `$RUN/readers.json`, `$JUDGED/judge.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
 `record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
 
 ## Stage 0 query vectors

@@ -37,7 +37,12 @@ from .reader import (INTERRUPTS, LEFT, LIMIT, OMITTED, POLL, MemoryPressure, Ses
                      ProviderStop, RouteStop, check_spacing)
 from .prompt import whole
 
-MODEL = "claude-opus-5-5"
+MODEL = "claude-opus-5-5"  # of a route that names no other; it then runs with the command line's own effort
+# The model and effort a route may name instead, always both. The effort is what the session was asked for: the
+# command line's stream does not say which effort it ran with.
+CHOICES = {"reader": (("claude-opus-5-6", "medium"), ("claude-sonnet-5-6", "low")),
+           "judge": (("claude-sonnet-5-6", "low"), ("claude-opus-5-6", "medium"))}
+VERSION = re.compile(r"\d{1,6}(?:\.\d{1,6}){1,3}(?: \([A-Za-z ]{1,40}\))?")  # what ``--version`` may say (recorded)
 SERVER = "store"  # one server name for every arm (R2)
 PREFIX = f"mcp__{SERVER}__"
 SWITCHES = {"DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
@@ -56,6 +61,7 @@ REFUSED = "the model refused the request"  # a session's own cause: never a repl
 BAD_STOPS = {"refusal": "a refusal", "max_tokens": "the output limit", "pause_turn": "a paused turn",
              "model_context_window_exceeded": "the context window's limit"}  # stop reasons that are no answer (R10.5)
 OUTSIDE = "a call outside the list"
+ANSWERED = "a tool answered in a set-up without tools"
 # Every field of a stream's events that the route reads to decide an outcome, a cause, a count or a stop's details,
 # by event type and key (a pair: a key inside an object), with its type; absent or null is allowed. ``field`` is the
 # only reader, and refuses a pair not declared here; ``stream_fault`` checks them all (a wrong type: unsound).
@@ -81,6 +87,17 @@ BUILTIN_AGENTS = {"claude", "Explore", "general-purpose", "Plan", "statusline-se
 LOGIN_KEYS = ("loggedIn", "authMethod", "orgId", "subscriptionType")  # all that is read of the login check (R10.1)
 JUDGE_SYSTEM = ("You mark one reply to a question against the expected answer and, where given, the stale answer it "
                 "replaced. Give exactly one of the marks offered, as the schema asks.")
+
+
+def model_choice(kind, model=None, effort=None):
+    """The model and effort of the ``kind`` of route: one of its pairs, or ``MODEL`` and no effort when neither is
+    named. Anything else is refused, one of the two alone included."""
+    if model is None and effort is None:
+        return MODEL, None
+    if (model, effort) not in CHOICES[kind]:
+        raise RehearsalError(f"the {kind}'s model and effort are named together, from: "
+                             + "; ".join(" ".join(pair) for pair in CHOICES[kind]))
+    return model, effort
 
 
 class RouteError(RuntimeError):
@@ -184,6 +201,7 @@ class Account:
     def __init__(self, claude, kind, version, identity, home, temp):
         self.claude, self.kind, self.version, self.identity = claude, kind, version, identity
         self.home, self.temp = str(Path(home).resolve()), str(Path(temp).resolve())
+        self.program = None  # the program that passed the check (``program_of``): every session must run that one
         self.ended_at = None  # when the last session of any route under this login ended (the spacing's clock)
 
     def __repr__(self):
@@ -207,6 +225,7 @@ class Account:
             _remove_empty(tmp)
             raise RehearsalError("the list of the login check's folders could not be written") from None
         try:
+            program = program_of(claude)  # before the checks, so that a change during them is seen at the first launch
             env = child_env(claude, tmp, home)
             status = _polled([claude, "auth", "status", "--json"], env, tmp)
             version = _polled([claude, "--version"], env, tmp).strip()
@@ -226,8 +245,45 @@ class Account:
         org, plan = found.get("orgId"), found.get("subscriptionType")
         if not (isinstance(org, str) and org and isinstance(plan, str) and plan):
             raise RehearsalError("the login check names no organisation or no plan")
+        if not VERSION.fullmatch(version):
+            raise RehearsalError("the command line gives no version the record can hold")
         identity = sha256(f"memory-experiment login\0{org}\0{plan}".encode()).hexdigest()
-        return cls(claude, "claude.ai", version, identity, home, temp)
+        account = cls(claude, "claude.ai", version, identity, home, temp)
+        account.program = program
+        return account
+
+
+def program_of(claude):
+    """The program behind the command line's path (which may be a link that an update moves): its real path, its
+    checksum, and the marks of the file by which a later look can skip reading it again."""
+    path = os.path.realpath(claude)
+    digest = sha256()
+    with open(path, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return {"path": path, "sha256": digest.hexdigest(), "file": _file_marks(info)}
+
+
+def _file_marks(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def same_program(account):
+    """Before each session: the program is still the one that passed the check, else the run stops ("program"). An
+    update puts another file behind the same path, and with it other text around the prompt."""
+    held = getattr(account, "program", None)
+    if held is None:  # an account made without the check
+        return
+    try:
+        if os.path.realpath(account.claude) == held["path"] and _file_marks(os.stat(held["path"])) == held["file"]:
+            return
+        found = program_of(account.claude)
+    except OSError:
+        raise RouteStop("program") from None
+    if (found["path"], found["sha256"]) != (held["path"], held["sha256"]):
+        raise RouteStop("program")
+    held["file"] = found["file"]  # touched, not changed
 
 
 def _polled(args, env, cwd, seconds=60):
@@ -677,10 +733,10 @@ def _flag(value):
 
 
 # R10.4: every field of the first message the route knows, with what it must hold. A field not listed refuses the
-# session; the first seven must be there. ``tools`` and ``mcp_servers`` are checked against the session's own.
+# session; the first seven must be there. ``tools``, ``mcp_servers`` and ``model`` are checked against the session's own.
 INIT_FIELDS = {
     "type": lambda v: v == "system", "subtype": lambda v: v == "init", "tools": None, "mcp_servers": None,
-    "model": lambda v: v == MODEL, "permissionMode": lambda v: v == "dontAsk", "apiKeySource": lambda v: v == "none",
+    "model": None, "permissionMode": lambda v: v == "dontAsk", "apiKeySource": lambda v: v == "none",
     "skills": lambda v: v == [], "slash_commands": lambda v: v == [], "additional_directories": lambda v: v == [],
     "agents": lambda v: _names(v) is not None and set(_names(v)) <= BUILTIN_AGENTS,
     "plugins": lambda v: isinstance(v, list) and all(_builtin_plugin(item) for item in v),
@@ -721,11 +777,11 @@ def _same_folder(reported, cwd):  # a reported folder that cannot be resolved (a
         return False
 
 
-def proof(init, *, tools, servers, cwd=None):
+def proof(init, *, tools, servers, cwd=None, model=MODEL):
     """R3, R10.4: the first message holds only fields the route knows, each as it must be: exactly ``tools`` and
     ``servers`` (name, status), and nothing a session could use besides (no skill, command, extra folder or output
-    style; built-in plugins and agents only, no tool reaches an agent; no key source; the model and the permission
-    mode as set; an empty memory folder), and the working folder made for this session, ``cwd`` (R11.4, compared
+    style; built-in plugins and agents only, no tool reaches an agent; no key source; the session's ``model`` and the
+    permission mode as set; an empty memory folder), and the working folder made for this session, ``cwd`` (R11.4, compared
     after resolving links on both sides). Returns the cause, naming fields and never their values, or None."""
     if not isinstance(init, dict):
         return "the session gave no first message"
@@ -739,6 +795,7 @@ def proof(init, *, tools, servers, cwd=None):
     listed = [(item.get("name"), item.get("status")) if isinstance(item, dict) else item
               for item in listed] if isinstance(listed, list) else None
     bad = [key for key, check in INIT_FIELDS.items() if key in init and check is not None and not check(init[key])]
+    bad += ["model"] if init["model"] != model else []
     bad += ["memory_paths"] if "memory_paths" in init and not _empty_memory(init["memory_paths"], cwd) else []
     if not (isinstance(init["tools"], list) and sorted(map(str, init["tools"])) == sorted(tools)):
         bad.append("tools")
@@ -751,8 +808,8 @@ def proof(init, *, tools, servers, cwd=None):
     return Refusal(f"the first message holds what it may not ({', '.join(sorted(bad))})", word) if bad else None
 
 
-def other_model(event):
-    """An assistant message that names a model other than the pinned one, or the command line's own marker on a
+def other_model(event, asked=MODEL):
+    """An assistant message that names a model other than ``asked``, the session's own, or the command line's own marker on a
     message that carries no error (the marker is allowed only on an error message the command line wrote itself); or
     a sign that the command line moved the session by itself: its `model_refusal_fallback` event or a content block of
     type `fallback`, even with no other model's message."""
@@ -761,7 +818,12 @@ def other_model(event):
             isinstance(block, dict) and block.get("type") == "fallback" for block in content):
         return True
     model = _raw(event, ("message", "model")) if _raw(event, "type") == "assistant" else None  # any type
-    return model is not None and model != MODEL and not (model == SYNTHETIC and _assistant_error(event))
+    return model is not None and model != asked and not (model == SYNTHETIC and _assistant_error(event))
+
+
+def model_of(child):
+    """The model the session was asked to run on (``run_child`` sets it before the stream is read)."""
+    return getattr(child, "model", MODEL)
 
 
 def route_stop(state, child, usage, account):
@@ -770,7 +832,8 @@ def route_stop(state, child, usage, account):
     reading failed or did not end), so that a proof may be unread or unfinished ("fields": not all proved).
     ``child`` is None when the session's end could not be read. The session's usage goes with it, and the
     "unknown" streak starts again."""
-    word = "model" if state.get("other") or child is not None and any(other_model(e) for e in child.events) else \
+    word = "model" if state.get("other") or child is not None and any(
+        other_model(e, model_of(child)) for e in child.events) else \
         getattr(state["proof"], "word", None) or \
         ("fields" if state["seen"] and getattr(child, "unread", False) else None)
     if word:
@@ -795,14 +858,14 @@ def first_message(state, event, child, *, tools, servers):
     state["seen"] += 1
     is_init = event.get("type") == "system" and event.get("subtype") == "init"
     state["inits"] = state.get("inits", 0) + is_init
-    checked = proof(event, tools=tools, servers=servers, cwd=child.cwd) if is_init else None
+    checked = proof(event, tools=tools, servers=servers, cwd=child.cwd, model=model_of(child)) if is_init else None
     if getattr(checked, "word", None) and not getattr(state["proof"], "word", None):
         state["proof"] = checked  # the run's stop (``route_stop``), whatever else is wrong with the stream
     elif state["seen"] == 1:
         state["proof"] = checked if is_init else f"an event came before the first message ({kind_of(event)})"
     elif is_init:
         state["proof"] = state["proof"] or "the stream gave a second first message"
-    state["other"] = state.get("other") or other_model(event)  # kept: a stop after a failed end needs it
+    state["other"] = state.get("other") or other_model(event, model_of(child))  # kept: a stop after a failed end needs it
     if getattr(state["proof"], "word", None) or state["other"] or state["proof"] and state["inits"]:
         child.stop()  # a failed proof or another model stops the run after the session (``route_stop``)
         return True
@@ -981,7 +1044,7 @@ def stream_fault(child):
         return "the command line compacted the session"
     if any(_hook(e) for e in events):
         return "a hook ran in the session"
-    if any(other_model(e) for e in events):
+    if any(other_model(e, model_of(child)) for e in events):
         return "a message came from another model"
     results = [e for e in events if field(e, "type") == "result"]
     if len(results) > 1:
@@ -1045,8 +1108,10 @@ class _Claude:
     """What the reader and the judge share: the command line, the account, the folders it uses, the spacing between
     sessions (outside every limit; one clock, the account's, for reader, control and judge) and the session now
     running."""
+    kind = None  # "reader" or "judge": whose choices of model and effort hold
 
-    def __init__(self, account, *, spacing=0.0, python=None, pressure_gate=False):
+    def __init__(self, account, *, spacing=0.0, python=None, pressure_gate=False, model=None, effort=None):
+        self.model, self.effort = model_choice(self.kind, model, effort)
         check_spacing(spacing)
         self.account, self.claude, self.spacing = account, account.claude, float(spacing)
         self.pressure_gate = pressure_gate
@@ -1077,6 +1142,8 @@ class _Claude:
             until = min(time.monotonic() + PRESSURE_POLL, end)  # the next reading: at most at the end of the wait
             while not INTERRUPTS.pending() and time.monotonic() < until:
                 time.sleep(max(0.0, min(POLL, until - time.monotonic())))
+        if not INTERRUPTS.pending():
+            same_program(self.account)
 
     def cancel(self):
         current = self.current
@@ -1105,9 +1172,15 @@ class _Claude:
             self.current["child"].kill()
 
     def base_flags(self):
-        return ["-p", "--model", MODEL, "--output-format", "stream-json", "--verbose", "--input-format", "text",
+        effort = [] if self.effort is None else ["--effort", self.effort]
+        return ["-p", "--model", self.model, *effort, "--output-format", "stream-json", "--verbose", "--input-format", "text",
                 "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
+
+    def runs_on(self):
+        """What the fingerprint binds of the model and the program (the effort stands in the flags too)."""
+        return {"model": self.model, "effort": self.effort, "version": self.account.version,
+                "program": (getattr(self.account, "program", None) or {}).get("sha256")}
 
     def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None, left=None):
         """One child within the session's deadline (or ``seconds`` from now), input writing included.
@@ -1167,6 +1240,7 @@ class _Claude:
             if marker:
                 private_write(marker, json.dumps({"pid": None}))  # an interrupted launch stays uncertain
             child = current["child"] = Child([self.claude, *flags], child_env(self.claude, tmp, self.home), cwd)
+            child.model = self.model
             if marker:
                 with whole(marker) as stream:
                     json.dump({"pid": child.proc.pid}, stream)
@@ -1230,17 +1304,30 @@ class _Claude:
 
 class ClaudeReader(_Claude, SessionRoute):
     """The reader route ``claude-p``: one fresh, unsaved session for each case and arm (R1, R3, R4)."""
-    name = "claude-p"
+    name, kind = "claude-p", "reader"
 
     def flags(self, config, system):
-        return [*self.base_flags(), "--mcp-config", config, "--allowedTools", f"{PREFIX}*",
-                "--max-turns", str(LIMIT + 2), "--system-prompt", system]
+        """``config`` None: a set-up without tools, no tool server and nothing allowed."""
+        served = [] if config is None else ["--mcp-config", config, "--allowedTools", f"{PREFIX}*"]
+        return [*self.base_flags(), *served, "--max-turns", str(LIMIT + 2), "--system-prompt", system]
 
     def fingerprint(self):
-        """The model, the command line's version, the exact flags, the login's private identity, the spacing."""
-        shape = {"model": MODEL, "version": self.account.version, "flags": self.flags("<config>", "<system>"),
+        """The model and effort, the command line's version and checksum, the exact flags, the login's private
+        identity, the spacing."""
+        shape = {**self.runs_on(), "flags": self.flags("<config>", "<system>"),
                  "switches": SWITCHES, "server": SERVER, "login": self.account.identity, "spacing": self.spacing}
         return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
+
+    def setting(self):
+        """The fingerprint without the login and the spacing. The command line does show the model the account's address
+        (README), but a run is bound to one login, so A and S of a run share it and their difference is safe; a
+        test's runs may need more than one. The record says which runs had another (``login``)."""
+        return sha256(json.dumps({**self.runs_on(), "flags": self.flags("<config>", "<system>"), "switches": SWITCHES,
+                                  "server": SERVER}, sort_keys=True).encode()).hexdigest()
+
+    def login(self, test):
+        """A code that is the same for one login within one ``test`` (its case file's hash) and says nothing else."""
+        return sha256(f"{test}\0{self.account.identity}".encode()).hexdigest()
 
     def server_config(self, spec_path, home):
         server = str(Path(__file__).resolve().with_name("gate_server.py"))
@@ -1262,11 +1349,12 @@ class ClaudeReader(_Claude, SessionRoute):
         work = Path(spec["private"])
         tag = secrets.token_hex(6)
         log_path, spec_path = work / f"gate-{tag}.jsonl", work / f"gate-{tag}.json"
-        private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
-                                             "definitions": tools, "log": str(log_path)}))
+        if tools:
+            private_write(spec_path, json.dumps({**{k: v for k, v in spec.items() if k != "private"},
+                                                 "definitions": tools, "log": str(log_path)}))
         state = {"proof": "the session gave no first message", "seen": 0, "stop": None, "uses": {}, "results": [],
                  "requests": [], "histories": [], "first": None, "read": 0, "gate": [], "outside": False,
-                 "twice": False, "bad_id": False,
+                 "twice": False, "bad_id": False, "alike": spec.get("alike", False),
                  "names": names}
 
         def gate_entries():
@@ -1283,7 +1371,8 @@ class ClaudeReader(_Claude, SessionRoute):
             return state["gate"]
 
         def on_event(event, child):
-            if first_message(state, event, child, tools=names, servers=[(SERVER, "connected")]):
+            if first_message(state, event, child, tools=names,
+                             servers=[(SERVER, "connected")] if tools else []):
                 return
             kind = event.get("type")
             if kind == "assistant":
@@ -1297,6 +1386,11 @@ class ClaudeReader(_Claude, SessionRoute):
                     if not (isinstance(block, dict) and block.get("type") == "tool_use"):
                         continue
                     name, arguments, use_id = block.get("name"), block.get("input"), block.get("id")
+                    if not names:  # a set-up without tools: a tried call is counted and never ends the session
+                        state["outside"] = True
+                        fresh = isinstance(use_id, str) and use_id not in state["uses"]
+                        state["uses"][use_id if fresh else f"{len(state['uses'])}/{use_id}"] = (name, arguments)
+                        continue
                     if name not in names:  # R11.1: decided from the model's own block, not from what follows
                         state["outside"] = True
                         child.stop()
@@ -1318,7 +1412,7 @@ class ClaudeReader(_Claude, SessionRoute):
             if state["stop"]:
                 child.stop()
 
-        command = self.flags(self.server_config(str(spec_path), spec["home"]), prompt.system)
+        command = self.flags(self.server_config(str(spec_path), spec["home"]) if tools else None, prompt.system)
         try:
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
                                                         work / f"stream-{tag}.jsonl", deadline=started + seconds,
@@ -1372,7 +1466,10 @@ class ClaudeReader(_Claude, SessionRoute):
         usage["outside_list"] = int(state["outside"])  # R11.1: counted for each arm, whatever decided the outcome
         usage["model_refusals"] = refused(child)  # the model's own refusal, on the pinned model, from its evidence
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
-        gate = {key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds")}
+        gate = {**{key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds", "tool_timeouts")},
+                "shortfalls": last.get("shortfalls", {})}
+        if not tools:  # no gate counted them: the calls the reader tried, each refused by the command line
+            gate.update(tool_calls=len(state["uses"]), refused=len(state["uses"]))
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
         sizes = [size + len(json.dumps([entry for use_id, entry in zip(exchange_ids, exchange)
                                       if use_id in history]).encode("utf-8")) for history in state["histories"]]
@@ -1433,6 +1530,32 @@ class ClaudeReader(_Claude, SessionRoute):
                 return "the answer the model saw for a call is not the one the gate gave it"
         return None
 
+    @staticmethod
+    def ended_on_calls(state, child, result, cause):
+        """A session with a call that ended by itself without a reply: on a call at its turn limit, or with an empty
+        text. No refusal and no limit of the model's own may stand in it (``BAD_STOPS``)."""
+        on_a_call = field(result, "subtype") == "error_max_turns" or (
+            field(result, "stop_reason", "result") == "tool_use" and classify(child)[0] is None)
+        stops = {field(result, "stop_reason", "result")} | {field(e, ("message", "stop_reason"), "assistant")
+                                                            for e in child.events}
+        return bool(state["uses"]) and (not cause or on_a_call) and not stops & BAD_STOPS.keys() and not refused(child)
+
+    @staticmethod
+    def without_tools(state, child, result, ended):
+        """Set-up S after steps 0 to 2: no list, no gate and nothing to match. No tool may have answered. A reply
+        counts whether or not a call was tried before it; a session that tried one and then ended by itself with no
+        reply (on a call at its turn limit, or with an empty text) is the set-up's own answer: "tried call"."""
+        if any(not error for _, _, error in state["results"]):
+            return "route error", None, ANSWERED
+        if not ended:
+            return "route error", None, "the session was stopped"
+        cause, reply = end_fault(child), field(result, "result", "result")
+        if not cause and reply and reply.strip():
+            return "reply", reply, None
+        if ClaudeReader.ended_on_calls(state, child, result, cause):
+            return "tried call", None, None
+        return "route error", None, cause or "the session gave an empty result"
+
     def outcome(self, state, child, result, ended, kept):
         """The one order of decisions; the first that applies decides (the README gives the same order):
         0. provider stop, after sound-stream and first-message proof, before timeout and end checks:
@@ -1449,7 +1572,9 @@ class ClaudeReader(_Claude, SessionRoute):
            calls up to the stop match as in 5 (calls after the stop with no gate entry are left out);
         5. every listed call matched with its own gate entry by id and tool name, and each answer by hash: a
            difference is a failure;
-        6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure.
+        6. the stop reason is the ordinary end of a turn and the result is not empty: "reply"; else a failure, but in a
+           run that also asks set-up S a session that ended by itself on its calls is "tried call", as in S.
+        A set-up without tools leaves steps 3 to 6 for ``without_tools``.
         Returns (outcome, reply, private cause)."""
         stopped = provider_failure(child)
         gate_failed = any(entry.get("stop") == "gate error" for entry in state["gate"])
@@ -1463,6 +1588,8 @@ class ClaudeReader(_Claude, SessionRoute):
             ("the gate failed" if gate_failed else None)
         if cause:  # 2
             return "route error", None, cause
+        if not state["names"]:
+            return self.without_tools(state, child, result, ended)
         if state["outside"]:  # 3
             return "route error", None, OUTSIDE
         if state["bad_id"]:
@@ -1478,10 +1605,13 @@ class ClaudeReader(_Claude, SessionRoute):
         if not ended:  # the route stopped it for none of the reasons above: never a reply
             return "route error", None, "the session was stopped"
         cause = end_fault(child)  # 6
+        reply = field(result, "result", "result")
+        empty = not reply or not reply.strip()
+        if state.get("alike") and (cause or empty) and self.ended_on_calls(state, child, result, cause):
+            return "tried call", None, None  # a run that asks S too: the same ending counts the same
         if cause:
             return "route error", None, cause
-        reply = field(result, "result", "result")
-        if not reply or not reply.strip():
+        if empty:
             return "route error", None, "the session gave an empty result"
         return "reply", reply, None
 
@@ -1498,15 +1628,20 @@ class ClaudeJudge(_Claude, Judge):
     structured-output tool, the answer bound to the list of marks by a schema. Its first message is proved as the
     reader's is. ``last`` holds the usage and time of the latest call; ``private``, when the chain sets it, is the
     folder where each call's raw stream and error output are kept (mode 600)."""
-    name = "claude-p"
+    name, kind = "claude-p", "judge"
     session_judge = True
     private = None
 
+    def __init__(self, account, *, text=JUDGE_SYSTEM, **options):
+        """``text``: the judge's whole instruction (its system text)."""
+        super().__init__(account, **options)
+        self.text = text
+
     def flags(self, schema):
-        return [*self.base_flags(), "--max-turns", "3", "--system-prompt", JUDGE_SYSTEM, "--json-schema", schema]
+        return [*self.base_flags(), "--max-turns", "3", "--system-prompt", self.text, "--json-schema", schema]
 
     def fingerprint(self):
-        shape = {"model": MODEL, "version": self.account.version, "flags": self.flags("<schema>"),
+        shape = {**self.runs_on(), "flags": self.flags("<schema>"),
                  "switches": SWITCHES, "login": self.account.identity, "spacing": self.spacing}
         return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
