@@ -13,7 +13,7 @@ import sqlite3
 import struct
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from hashlib import file_digest, sha256
 from importlib.metadata import version
 from multiprocessing.connection import wait
@@ -169,7 +169,8 @@ def worker(incoming, outgoing, model, cache, parent, state):
 
         try:
             sample()
-            os.nice(10)
+            with suppress(PermissionError):  # macOS refuses when the priority is already the lowest
+                os.nice(10)
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
             guard = WorkerGuard().install()
@@ -186,9 +187,13 @@ def worker(incoming, outgoing, model, cache, parent, state):
             from bench.instruments.history_card.run import load_cells
 
             load_cells()
-            from hermes_lcm.embedding_provider import EmbeddingProviderError, FastembedProvider
+            from hermes_lcm.embedding_provider import EmbeddingProviderError, FastembedProvider, ProviderNotWarmedUp
 
             provider = FastembedProvider(model, cache_dir=cache)
+            try:
+                provider._ensure_local()  # still "starting": a fault while the model loads is not the texts'
+            except ProviderNotWarmedUp as exc:
+                raise (exc.__cause__ or exc)  # the parent has loaded this model: name the real fault
             while True:
                 state[0] = 2
                 texts = incoming.recv()

@@ -1,6 +1,7 @@
 """Importable, deterministic substitute for fastembed; no model or network."""
 
 import hashlib
+import multiprocessing
 import os
 import socket
 import sys
@@ -31,6 +32,9 @@ class TextEmbedding:
         path = cache / "weights.onnx"
         if not path.exists():
             raise RuntimeError("private path " + str(cache))
+        mode = cache / "mode"
+        if multiprocessing.parent_process() and mode.exists() and mode.read_text() == "load":
+            raise MemoryError("zqprivatelocalvector private message")
         self.cache = cache
         self.model = SimpleNamespace(model=SimpleNamespace(_model_path=str(path)), tokenizer=self)
 
@@ -86,14 +90,14 @@ class TextEmbedding:
         return [1.0 + b for b in hashlib.sha256(text.strip().encode()).digest()[:3]]
 
 
-# The workspace sandbox denies nice(2); exercise the call in the spawned
-# process while leaving the production command fail-closed if it is denied.
-if __name__ in ("__main__", "__mp_main__"):
-    def nice(increment):
-        assert increment == 10
-        return 10
+# In each worker: macOS refuses to lower a priority that is already the lowest.
+if __name__ == "__mp_main__" and "--model-cache" in sys.argv:
+    mode_file = Path(sys.argv[sys.argv.index("--model-cache") + 1]) / "mode"
+    if mode_file.exists() and mode_file.read_text() == "nice-refused":
+        def refused(increment):
+            raise PermissionError(1, "zqprivatelocalvector private message")
 
-    os.nice = nice
+        os.nice = refused
 
 if __name__ == "__main__":
     from bench.instruments.memory_experiment.run import main

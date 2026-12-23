@@ -226,6 +226,25 @@ def wait_for_pid(p, model, prefix):
     pytest.fail("worker did not reach the injected fault")
 
 
+def test_a_refused_priority_does_not_end_the_workers(tmp_path, model):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "mode").write_text("nice-refused")
+    code, _, out, err = call(tmp_path, db, model, "nice", guard_only=True)
+    assert code == 0, err
+    assert record(out)["worker_faults"] == [] and record(out)["stopped"] is None
+
+
+def test_a_fault_while_the_model_loads_has_its_own_name_and_phase(tmp_path, model):
+    db, _, _ = store(tmp_path, hosted=False)
+    (model / "mode").write_text("load")
+    code, _, out, err = call(tmp_path, db, model, "load", guard_only=True)
+    assert code == 1 and MARKER not in err
+    r = record(out)
+    assert r["stopped"] == "backfill" and r["chunks"]["embedded"] == 0 and r["batches_retried"] == 1
+    assert {(f["kind"], f["error"], f["during"]) for f in r["worker_faults"]} == {("error", "MemoryError", "starting")}
+    no_workers(model)
+
+
 @pytest.mark.parametrize("mode,kind,error", [("once", "error", "RuntimeError"), ("private", "error", "other"),
                                              ("parent", "parent", "OSError"), ("kill-once", "ended", None)])
 def test_worker_retry_preserves_vectors_and_counts(tmp_path, model, mode, kind, error):
