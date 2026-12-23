@@ -251,6 +251,46 @@ def test_nothing_from_before_the_first_start_comes_in(tmp_path):
     hermes.close()
 
 
+def nameless(rows):
+    return [{key: value for key, value in row.items() if key != "message_uid"} for row in deepcopy(rows)]
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["in-place", "split"])
+def test_a_list_without_ids_is_recognized_when_hermes_names_its_rows_later(hermes, split):
+    """A row can get its id only when a compaction writes it, long after its list came; into a split chat Hermes writes it a
+    second time, with another id and, for a tool result, another time. Its own summary among the rows is no message."""
+    rows = [*hermes.turn(), *hermes.turn()]
+    hermes.engine.ingest(nameless(rows))
+    hermes.engine.on_turn_complete(nameless(rows), turn_id="1")
+    compared()
+    hermes.write(hermes.row("user", "[CONTEXT COMPACTION \u2014 REFERENCE ONLY] Earlier turns were compacted"), *rows, active=int(split))
+    if split:
+        hermes.db.execute("UPDATE sessions SET ended_at=1, end_reason='compression' WHERE id='one'")
+        hermes.db.execute("INSERT INTO sessions(id, source, session_key, parent_session_id) VALUES ('two','telegram','chat','one')")
+        hermes.write(*({**row, "message_uid": hermes.row("user")["message_uid"], "timestamp": row["timestamp"] + (row["role"] == "tool")}
+                       for row in rows[2:]), sid="two")
+    hermes.close()
+    hermes.open("two" if split else "one")
+    hermes.new("three")
+    assert hermes.stored("one") == texts(rows) and hermes.stored("two") == []
+
+
+def test_the_same_words_from_before_the_first_start_do_not_hide_a_lost_question(hermes):
+    rows = [hermes.row("user", "ok"), hermes.row("assistant")]
+    hermes.write(*rows)
+    hermes.engine.ingest(nameless(rows))
+    hermes.engine.on_turn_complete(nameless(rows), turn_id="1")
+    compared()
+    hermes.engine._store.connection.execute("DELETE FROM metadata WHERE key LIKE 'host_compared:%'")  # an older LCM-X stored them
+    hermes.engine._store.connection.commit()
+    hermes.close()
+    hermes.open("one")
+    hermes.write(hermes.row("user", "ok"))
+    hermes.engine.on_turn_complete(hermes.loaded(), turn_id="2", interrupted=True)
+    hermes.new("two")
+    assert hermes.stored("one") == [*texts(rows), "ok"]
+
+
 def test_an_earlier_database_that_is_put_back_is_compared_from_its_newest_row(tmp_path):
     hermes = Hermes(tmp_path, journal="DELETE").open("one")
     compared()

@@ -8,7 +8,7 @@ A session that is still used brings its visible rows itself, so there only the r
 the ones Hermes took back, refused or archived, and the ones that stand before a stored row. A session that was left (a stopped turn, one that ended, or one with no
 engine here and no running turn) gets every missing row. ``host_compared:<home>`` holds how far Hermes' rows were read
 (its row ids count over all sessions) and where a session that still had unstored rows starts again. It begins at the
-newest row on the first start, so an updated store takes in nothing old.
+newest row on the first start (``stored``: ours at that time), so an updated store takes in nothing old.
 """
 import copy
 import hashlib
@@ -129,12 +129,15 @@ def _missing(host, conn, path, info, after, begin, whole) -> tuple[list, int | N
     coming = {uid for uid, group in missing.items() if group[0][0] > last}
     if coming:
         again = min(again or 2**63, min(missing[uid][0][0] for uid in coming))
-    if missing.keys() - coming:  # copies of rows from before the first start, or of the chat this one was split from
-        asked = json.dumps(sorted(missing.keys() - coming))
+    if missing.keys() - coming:  # copies of rows from before the first start, or of the chat this one was split from: there a
+        # message that came to Hermes without an id has another one in each of the two, but the same words and time (or call)
+        asked, parent = json.dumps(sorted(missing.keys() - coming)), info["parent_session_id"] or ""
         coming.update(_one_row(
             host, "SELECT json_group_array(message_uid) FROM (SELECT message_uid FROM messages WHERE session_id=? AND id<=? AND message_uid IN (SELECT value FROM json_each(?)) "
-            "UNION ALL SELECT message_uid FROM messages WHERE session_id=? AND message_uid IN (SELECT value FROM json_each(?)))",
-            sid, begin, asked, info["parent_session_id"] or "", asked))
+            "UNION ALL SELECT message_uid FROM messages WHERE session_id=? AND message_uid IN (SELECT value FROM json_each(?)) "
+            "UNION ALL SELECT m.message_uid FROM messages AS m WHERE m.session_id=? AND m.message_uid IN (SELECT value FROM json_each(?)) AND EXISTS ("
+            "SELECT 1 FROM messages AS p WHERE p.session_id=? AND p.role=m.role AND p.content IS m.content AND p.tool_call_id IS m.tool_call_id AND (p.timestamp=m.timestamp OR p.tool_call_id<>'')))",
+            sid, begin, asked, parent, asked, sid, asked, parent))
     ids = [group[0][0] for uid, group in missing.items() if uid not in coming]
     return host.execute("SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(ids),)).fetchall() if ids else [], again
 
@@ -171,9 +174,9 @@ def _store_rows(engine, path, info, rows) -> int:
     lineage = _lineage(path, sid)[0]
     messages = []
     for message in (canonical_value(_message(row)) for row in rows):
-        if engine._matches_ignore_message_patterns(message) or engine._host_uid_whole_scaffold(message):
-            continue
         text = normalize_content_value(message.get("content")) or ""
+        if engine._matches_ignore_message_patterns(message) or engine._host_uid_whole_scaffold(message) or text.startswith("[CONTEXT COMPACTION"):
+            continue  # the last one is a summary Hermes wrote itself
         if message["role"] == "tool" and _is_hermes_persisted_output_marker(text):
             recovered = recover_hermes_persisted_output_with_file_stat(text, hermes_home=home)
             message = {**message, "content": recovered[0]} if recovered else message
@@ -187,7 +190,7 @@ def _store_rows(engine, path, info, rows) -> int:
         tool_name_hints=[names.get(i, "") or m.get("tool_name", "") for i, m in enumerate(messages)])
     tokens = [count_message_tokens(m) for m in protected]
     conn, unnamed = store.connection, {}
-    no_id = "NOT EXISTS (SELECT 1 FROM host_uid_bindings AS b WHERE b.store_id=m.store_id AND b.kind IN ('canonical','version'))"
+    no_id = "NOT EXISTS (SELECT 1 FROM host_uid_bindings AS b WHERE b.store_id=m.store_id AND b.kind IN ('canonical','version'))" if store._host_uid_table_exists() else "1"
 
     keys = [_content_key(message) for message in messages]
     asked = [json.dumps(sorted(values)) for values in (
@@ -200,14 +203,16 @@ def _store_rows(engine, path, info, rows) -> int:
                 "role='tool' AND tool_call_id IN (SELECT value FROM json_each(?)) "
                 "OR role<>'tool' AND EXISTS (SELECT 1 FROM json_each(?) WHERE instr(m.tool_calls, value)) "
                 f"OR role<>'tool' AND COALESCE(tool_calls,'') IN ('','[]') AND trim(COALESCE(content,''), char(32,9,10,11,12,13)) IN (SELECT value FROM json_each(?))) AND {no_id}",
-                (sid, after, *asked)) if store._host_uid_table_exists() else ():
+                (sid, after, *asked)):
             row = dict(zip(("role", "content", "tool_call_id", "tool_calls"), values))
             row["tool_calls"] = json.loads(row["tool_calls"] or "[]")
             unnamed.setdefault(_content_key(row), []).append(int(store_id))
 
-    # A row stored without an id (its list came without one, or it is the rest of a joined row) is the same message.
+    # A row stored without an id (its list came without one, or it is the rest of a joined row) is the same message. Not one
+    # from before the first start: no list of that time can hold a message Hermes wrote since, only the same short words.
+    first = (_read_state(conn, "host_compared:" + _tag(path)) or {}).get("stored", 0)
     top = conn.execute("SELECT COALESCE(MAX(store_id),0) FROM messages").fetchone()[0]
-    read_unnamed(0)  # a chat from an older LCM-X can hold very many: read before the write lock, what came since under it
+    read_unnamed(first)  # before the write lock; what came since is read under it
     with store.atomic(immediate=True):
         known = store.host_uid_bindings_for(lineage, [m["message_uid"] for m in messages], _KINDS)
         read_unnamed(top)
@@ -223,10 +228,10 @@ def _store_rows(engine, path, info, rows) -> int:
             else:
                 new.append(i)
         owner = conn.execute("SELECT conversation_id FROM messages WHERE session_id=? ORDER BY store_id DESC LIMIT 1", (sid,)).fetchone()
-        state = None if owner else engine._lifecycle.get_by_session(sid)
+        life = None if owner else engine._lifecycle.get_by_session(sid)
         ids = store._append_protected_batch(
             sid, [protected[i] for i in new], [tokens[i] for i in new], source=info["source"] or "",
-            conversation_id=owner[0] if owner else state.conversation_id if state else info["session_key"] or sid,
+            conversation_id=owner[0] if owner else life.conversation_id if life else info["session_key"] or sid,
             metadata_messages=[messages[i] for i in new],
             metadata_factory=lambda msg, store_id: engine._real_user_scaffold_metadata_rows(msg, store_id, bound=False)) if new else []
         store.add_host_uid_bindings(lineage, bound + [(s, messages[i]["message_uid"], "canonical", "stored_new") for s, i in zip(ids, new)])
@@ -385,7 +390,8 @@ class HostCompareMixin:
                     return
                 state, newest = _read_state(conn, key), _newest(host)
                 if state is None or not self._host_compare_on():  # what comes while nothing is compared is not taken in afterwards
-                    self._store.write_metadata_json([key], json.dumps({"begin": newest, "through": newest, "open": {}}, sort_keys=True))
+                    stored = conn.execute("SELECT COALESCE(MAX(store_id),0) FROM messages").fetchone()[0]
+                    self._store.write_metadata_json([key], json.dumps({"begin": newest, "through": newest, "stored": stored, "open": {}}, sort_keys=True))
                     return
                 state, info = _put_back(state, newest), _session(host, self._session_id)
                 if info and not _passed_over(info, self._config, lambda: [self._session_platform]):

@@ -219,7 +219,7 @@ def test_live_child_default_off_matches_v0300(tmp_path, monkeypatch):
         path, temporal_rollups_enabled=False, embeddings_enabled=False, **kw))
     jobs = []
     monkeypatch.setattr(recovery._HOST_ROW_RECOVERY_SCHEDULER, "schedule",
-                        lambda key, job: key[0].startswith("unended-catchup:") or jobs.append(job) or True)
+                        lambda key, job: key[0].startswith(("unended-catchup:", "host-compare:")) or jobs.append(job) or True)
     monkeypatch.setattr(recovery, "_SEEN", set())
     monkeypatch.setattr(recovery, "_WARNED", set())
     before = recovery.host_row_recovery_counts()
