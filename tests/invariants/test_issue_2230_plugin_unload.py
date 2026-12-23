@@ -3965,6 +3965,9 @@ def test_release_checkpoints_shared_wal_once(unload_lab, monkeypatch, case, chec
     """The store closes last, so its one held checkpoint moves every helper's frames; otherwise each keeps its own."""
     from hermes_lcm import dag, lifecycle_state, store
 
+    # A rollup worker checkpoints this WAL too. While it does, SQLite skips the checkpoints counted here as busy;
+    # draining it instead would let its checkpoint hide a missing one.
+    monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "0")
     engine, ctx = unload_lab.register()
     clone = engine.clone_for_agent()
     clone.on_session_start("wal-s", platform="cli", conversation_id="wal-c")
