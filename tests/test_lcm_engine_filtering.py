@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-
+import pytest
 
 import hermes_lcm.engine as lcm_engine
 
@@ -595,6 +595,73 @@ class TestMessageFiltering:
                 prior_store_id + 1,
                 literal_copy,
             ) is True
+        finally:
+            engine.shutdown()
+
+    @pytest.mark.parametrize("patterns", [[], ["never-match-fixture"]])
+    def test_compaction_does_not_read_the_whole_session_for_each_placeholder(self, tmp_path, monkeypatch, patterns):
+        """Only a stored row that a pattern matches needs the search for an earlier copy."""
+        monkeypatch.setattr("hermes_lcm.ingest_protection._non_tool_text_over_floor", lambda text, config, **_: bool(text))
+        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("visible summary", 1))
+        engine = LCMEngine(
+            config=LCMConfig(
+                database_path=str(tmp_path / "lcm_placeholder_reads.db"),
+                fresh_tail_count=1,
+                leaf_chunk_tokens=10,
+                ignore_message_patterns=patterns,
+                large_output_externalization_enabled=True,
+                large_output_externalization_threshold_chars=50,
+            ),
+            hermes_home=str(tmp_path / "hermes-placeholder-reads"),
+        )
+        try:
+            engine.on_session_start("session", platform="telegram", context_length=1000)
+            ids = [engine._store.append("session", {"role": "user", "content": f"payload {n} " + "x" * 200}) for n in range(6)]
+            messages = [{"role": "user", "content": engine._store.get(store_id)["content"]} for store_id in ids]
+            assert all("Externalized payload:" in message["content"] for message in messages)
+            messages.append({"role": "assistant", "content": "fresh tail response"})
+            reads = []
+            monkeypatch.setattr(engine, "_has_prior_raw_externalized_placeholder_row",
+                                lambda store_id, msg: reads.append(store_id) or False)
+
+            engine.compress(messages, current_tokens=count_messages_tokens(messages))
+
+            assert engine._dag.get_session_nodes("session")
+            assert reads == []
+        finally:
+            engine.shutdown()
+
+    @pytest.mark.parametrize("pattern, copies, ignored", [
+        ("SECRET_PAYLOAD_MARKER", 1, [True, False, True]),  # one copy in the list: the later row stays
+        ("SECRET_PAYLOAD_MARKER", 2, [True, True, True]),
+        ("never-match-fixture", 1, [False, False, False]),
+        ("never-match-fixture", 2, [False, False, False]),
+    ])
+    def test_mapped_placeholder_rows_ignored_by_pattern(self, tmp_path, monkeypatch, pattern, copies, ignored):
+        """First copy, later copy and single row, as decided before the search was moved behind the pattern."""
+        monkeypatch.setattr("hermes_lcm.ingest_protection._non_tool_text_over_floor", lambda text, config, **_: bool(text))
+        engine = LCMEngine(
+            config=LCMConfig(
+                database_path=str(tmp_path / "lcm_mapped_placeholder.db"),
+                ignore_message_patterns=[pattern],
+                large_output_externalization_enabled=True,
+                large_output_externalization_threshold_chars=50,
+            ),
+            hermes_home=str(tmp_path / "hermes-mapped-placeholder"),
+        )
+        try:
+            engine.on_session_start("session", platform="telegram", context_length=1000)
+            twice, once = ("SECRET_PAYLOAD_MARKER " + name + "x" * 200 for name in ("twice", "once"))
+            ids = [engine._store.append("session", {"role": "user", "content": text}) for text in (twice, twice, once)]
+            messages = [{"role": "user", "content": engine._store.get(store_id)["content"]} for store_id in ids]
+            assert messages[0] == messages[1] != messages[2]
+            engine._current_compress_store_ids_by_message_id = {
+                id(message): store_id for message, store_id in zip(messages, ids)}
+            identity = engine._raw_externalized_placeholder_replay_identity
+            engine._current_compress_placeholder_identity_counts = {
+                identity(messages[0]): copies, identity(messages[2]): 1}
+
+            assert [engine._mapped_stored_row_matches_ignore_message_patterns(m) for m in messages] == ignored
         finally:
             engine.shutdown()
 

@@ -388,11 +388,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-For v0.34.1, output with all three opt-in flags enabled is:
+For v0.34.2, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.34.1 (16 tools)
+  ✓ hermes-lcm-x v0.34.2 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -400,23 +400,23 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. v0.34.1 is a patch release on v0.34.0, cut from
-`release/v0.34.0`. The `v0.34.1-rc1` tag carries it first. It requires Hermes
-1.0.3 or newer, as v0.34.0 does. Real-host CI also checks Hermes 1.0.8 (#3775).
+and tag. v0.34.2 is a patch release on v0.34.1, cut from
+`release/v0.34.0`. The `v0.34.2-rc1` tag carries it first. It requires Hermes
+1.0.3 or newer, as v0.34.1 does.
 The gauntlet runs at the last rc tag. The GA tree must be that rc tree plus the
 GA release-notes file.
 
 ### Going back to an earlier release
 
-At the v0.34.1 cut, the latest stable release was v0.34.0, tagged at
-`eb5b96f4c33f203fd2e2663add8f706bfe5985fa`. v0.34.1 changes no tables or columns.
+At the v0.34.2 cut, the latest stable release was v0.34.1, tagged at
+`b160e598b449b9c44caa9540f21a1d51b371ec58`. v0.34.2 changes no tables or columns.
 
 Take a SQLite-safe backup first, and keep the current database: restoring the
 backup instead drops the rows stored since. Stop every Hermes process, then
-reinstall v0.34.0 with
-`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref eb5b96f4c33f203fd2e2663add8f706bfe5985fa`
+reinstall v0.34.1 with
+`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref b160e598b449b9c44caa9540f21a1d51b371ec58`
 and keep the database. If `scripts/install.sh` linked the plugin to a checkout,
-run `git checkout v0.34.0` in that checkout in place of reinstalling. Then start
+run `git checkout v0.34.1` in that checkout in place of reinstalling. Then start
 the processes again.
 
 With cover notes enabled, a version older than v0.34.0 reads a cover note as an ordinary
