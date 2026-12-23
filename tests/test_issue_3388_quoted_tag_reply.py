@@ -283,12 +283,14 @@ def test_host_rejected_reply_logs_only_diagnostics(monkeypatch, caplog, finish_r
     messages = [record.getMessage() for record in caplog.records]
     reply_tokens = escalation.count_tokens(replies[0])
     finish = ", finish=length" if finish_reason == "length" else ""
+    fault = "cut_at_limit" if finish_reason == "length" else "unknown_tag"  # #3752
+    parser = ", parser=unknown_tag" if finish_reason == "length" else ""
     assert messages[0] == (
         "LCM summary discarded output that violated the integrity contract "
-        f"(model=tier-x, check=envelope, fault=unknown_tag, reply_tokens={reply_tokens}{finish}); escalating"
+        f"(model=tier-x, check=envelope, fault={fault}{parser}, reply_tokens={reply_tokens}{finish}); escalating"
     )
     assert messages[1] == "LCM summary contract shape: check=envelope last_line=other"
-    assert "reason=no_content contract=envelope fault=unknown_tag," in messages[2]
+    assert f"reason=no_content contract=envelope fault={fault}," in messages[2]
     assert all("REPLY_MARKER" not in msg and "unusual-sample-tag" not in msg for msg in messages)
 
 
