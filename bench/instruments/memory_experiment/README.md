@@ -602,7 +602,7 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   repaired without paying the readers again; the steps and the reason then stand in the first line. A repair that changes
   which replies count changes the draw of the blind sheet, too: the filled one is refused, and the 60 are marked again.
 - The moments are made of the cases that count in a comparison alone.
-- `second-sheet` draws 30 replies of S and 30 of A by the check's seed for a second marker, without set-up or mark: hand over `sheet.jsonl`
+- `second-sheet` draws 30 replies of S and 30 of A by the check's seed for a second marker, without set-up or mark: hand over a copy of `sheet.jsonl`
   alone, never `key.json` beside it, nor `judge.json`. Ten that differ on
   right against not right, or A minus S moved by ten points, ask for the judging again by the other judge (`--second`); then there
   is a verdict only where both agree. A sheet that is not that draw, or not as it was written, is refused; the seed and the filled sheet's hash are printed.
