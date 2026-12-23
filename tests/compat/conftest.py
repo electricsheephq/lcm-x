@@ -22,7 +22,8 @@ def host_root():
         import agent.context_engine as host
     except ImportError:
         missing_prerequisite("the agent.context_engine host stub is not importable")
-    return Path(host.__file__).resolve().parents[1]
+    # One module up to Hermes 1.0.7, a package from 1.0.8.
+    return next(path.parent for path in Path(host.__file__).resolve().parents if path.name == "agent")
 
 
 @pytest.fixture(scope="session")

@@ -89,6 +89,7 @@ TURN_PATH_FILES = {
 }
 # Explicit exclusions: classify every top-level Python module, not just reachable dependencies.
 NON_TURN_PATH_FILES = {
+    "message_key.py",  # Explicit read-only lookup for other plugins; no LCM turn calls it.
     "ingest_classifier.py",  # Pure, unwired P2 classifier; L1 moves it to TURN_PATH_FILES when wired.
     "recorder.py",  # Default-off recorder (#2243): register() imports it only when LCM_RECORDER_ENABLED is on.
     "recorder_read.py",  # Offline recording reader (#2243): imports nothing from the plugin.
@@ -145,6 +146,7 @@ NON_TURN_PATH_FILES = {
     "recent.py",  # Explicit recent-history tool response only.
     "day_sources.py",  # Read-only source selection for the explicit recent-history tool.
     "requirements_compiler.py",  # Default-off pre-answer compilation.
+    "retention.py",  # Read-only /lcm doctor retention archive operator preview only.
     "retrieval_context.py",  # Retrieval-reader connection bindings only.
     "retrieval_core.py",  # Explicit retrieval; proactive assembly defaults off.
     "runtime_identity.py",  # Status/doctor provenance fields only.

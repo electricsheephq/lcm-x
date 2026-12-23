@@ -132,6 +132,7 @@
     "rerank_model": "rerank-2.5-lite",
     "rerank_window_limit": 0,
     "reserve_tokens_floor": 0,
+    "retention_archive_days": 30,
     "rollup_aggregate_max_tokens": 20000,
     "rollup_builds_per_pass": 2,
     "rollup_builds_per_turn": 0,
@@ -179,7 +180,8 @@
     "recall_exact_rerun_enabled": false,
     "rollup_paged_read_enabled": false,
     "rollup_from_first_level": false,
-    "local_days": false
+    "local_days": false,
+    "cover_notes_enabled": false
   },
   "version": 1
 }

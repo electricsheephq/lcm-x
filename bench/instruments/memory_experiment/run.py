@@ -2,27 +2,41 @@
 build each arm's prompt, let a reader answer, mark the replies and read the result (stage 2).
 
     run.py survey --store STORE [--cases CASES]
-    run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md
+    run.py asof --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md [--carry-vectors]
+    run.py measure --store STORE --payloads FOLDER --cases CASES --out OUT --rule RULE.md [--carry-vectors] [--limit N]
     run.py verify --out OUT [--words WORDS]
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
+                 [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
     run.py read --out RUN [--person FILLED_SHEET]
 """
+import os
+import signal
+import sys
 
+if __name__ == "__main__":  # an interrupt before the run's own handler: the fixed line and 130, never a trace
+    def early_interrupt(*_):
+        if sys.argv[1:2] == ["stage0-embed"]:
+            os.environ.pop("VOYAGE_API_KEY", None)
+        sys.exit(print("memory experiment interrupted; run the same command to continue the run",
+                       file=sys.__stderr__) or 130)
+
+    signal.signal(signal.SIGINT, early_interrupt)
+    if sys.argv[1:2] == ["stage0-embed"]:
+        signal.signal(signal.SIGTERM, early_interrupt)
 import argparse
 import json
 import logging
-import os
-import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
+from threading import Event, Thread
 
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, SocketGuard, refuse_live, source_store
 
-from .asof import LEFT, REASONS, sqlite_int
+from .asof import LEFT, REASONS, VECTOR_PARENTS, in_memory, sqlite_int, temp_in_memory
 
 KINDS = ("old fact", "changed fact", "rule", "action", "no answer")
 CASE = {"turn": int, "question?": str, "expected": str, "holds": lambda v: v is None or type(v) is int,
@@ -34,15 +48,24 @@ RECORD = {
     "cases_sha256": read.keyed_hash,  # binds the case file to the build; stage 2 refuses another
     "cases": [{"case": int, "turn": int, "moment?": int, "reason?": REASONS}],
     "moments": [{"moment": int, "cases": [int], "seconds": read.number, "left_out": LEFT_OUT, "sha256": SHA256,
+                 "vector_counts?": dict.fromkeys(VECTOR_PARENTS, int),
                  **dict.fromkeys(COUNTS, int)}],
 }
 RECORD_NAME = "record.json"
+PLACEMENT = {method: {"files": int, "bytes": int} for method in ("cloned", "copied")}
+MEASURE_FIELDS = {"build_seconds": read.number, "verify_seconds": read.number, "store_bytes": int,
+                  "saved_results": PLACEMENT, "vector_counts?": dict.fromkeys(VECTOR_PARENTS, int)}
+MEASURE = {"moments": [{"turn": int, "reason?": REASONS, "build_seconds": read.number,
+                        **{key.rstrip("?") + "?": value for key, value in MEASURE_FIELDS.items()
+                           if key != "build_seconds"}}],
+           "totals": {"built": int, "left_out": int, **MEASURE_FIELDS}, "index_seconds": read.number,
+           "peak_work_bytes": int, "repaired_summaries": ("unknown",)}
 # The count in advance: from ids, roles, times and import records only, no text.
 SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, "step_seconds": read.number}
-RULE_HASH = "59e7dbfdcbf144c0e793f658fa612c5c92fffac955a9b0f0cf884177b0d63b40"
+RULE_HASH = "ea2d214610271089c9772b3702a49e0e114369a54193ba69d428b3f9852be61f"
 
 
-def _scripted_reader(path):
+def _scripted_reader(path, args=None):
     from .reader import ScriptedReader
 
     if path is None:
@@ -50,16 +73,49 @@ def _scripted_reader(path):
     return ScriptedReader(json.loads(path.read_text(encoding="utf-8")))
 
 
-def _scripted_judge():
+def _scripted_judge(args=None):
     from .marks import ScriptedJudge
 
     return ScriptedJudge()
 
 
-# The routes a run may name (reader.NAMES, marks.NAMES). No real route exists yet; a run names both, and there is
-# no default.
-READERS = {"scripted": _scripted_reader}
-JUDGES = {"scripted": _scripted_judge}
+def _account(args):
+    import shutil
+
+    from .claude_route import Account
+    from .reader import LEFT
+
+    path = args.claude or shutil.which("claude")
+    if not hasattr(args, "account"):  # one parsed invocation; shared by its reader and judge only
+        args.account = Account.check(path, home=args.claude_home, temp=args.claude_temp,
+                                     left=Path(os.environ["HOME"]) / LEFT)  # the isolated home: no run folder yet
+    return args.account
+
+
+def _pressure(args):
+    """--memory-pressure-gate is refused where the system gives no reading of its memory pressure."""
+    from .claude_route import memory_pressure
+
+    if args.memory_pressure_gate and memory_pressure() is None:
+        raise RehearsalError("--memory-pressure-gate needs the system's memory pressure, and this system gives none")
+    return args.memory_pressure_gate
+
+
+def _claude_reader(path, args):
+    from .claude_route import ClaudeReader
+
+    return ClaudeReader(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
+
+
+def _claude_judge(args):
+    from .claude_route import ClaudeJudge
+
+    return ClaudeJudge(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
+
+
+# The routes a run may name (reader.NAMES, marks.NAMES); a run names both, and there is no default.
+READERS = {"scripted": _scripted_reader, "claude-p": _claude_reader}
+JUDGES = {"scripted": _scripted_judge, "claude-p": _claude_judge}
 
 
 def rule_hash(path):
@@ -110,7 +166,7 @@ def answer(conn, case, turn, decided):
     return {}
 
 
-def asof(store, payloads, cases_path, out):
+def asof(store, payloads, cases_path, out, *, carry_vectors=False):
     from .asof import Index, LeftOut, build, new_output, prepare, refuse_output
     from .check import fingerprint
 
@@ -122,7 +178,7 @@ def asof(store, payloads, cases_path, out):
     entries = [{"case": i, "turn": case["turn"]} for i, case in enumerate(cases)]
     moments = []
     with new_output(out), source_store(store) as (conn, _):
-        index = Index(conn, payloads)
+        index = Index(in_memory(conn), payloads)
         for turn in dict.fromkeys(case["turn"] for case in cases):
             members = [i for i, case in enumerate(cases) if case["turn"] == turn]
             try:
@@ -133,9 +189,12 @@ def asof(store, payloads, cases_path, out):
                 members = [i for i in members if "reason" not in entries[i]]
                 if not members:
                     continue
-                counts = build(store, payloads, turn, folder(out, turn), index=index, decided=decided)
+                counts = build(store, payloads, turn, folder(out, turn), index=index, decided=decided,
+                               carry_vectors=carry_vectors)
                 entry = {"moment": turn, "cases": members, "seconds": round(time.monotonic() - started, 3),
                          "left_out": counts["left_out"], **{key: counts[key] for key in COUNTS}}
+                if carry_vectors:
+                    entry["vector_counts"] = counts["vector_counts"]
                 moments.append({**entry, "sha256": {**fingerprint(folder(out, turn)), "record": entry_hash(entry)}})
                 for i in members:
                     entries[i]["moment"] = turn
@@ -149,6 +208,79 @@ def asof(store, payloads, cases_path, out):
     return record
 
 
+def tree_bytes(folder):
+    """Logical file bytes, including any SQLite sidecars present at the sample."""
+    size = 0
+    for parent, _, names in os.walk(folder):
+        for name in names:
+            try:
+                size += (Path(parent) / name).stat().st_size
+            except FileNotFoundError:  # a journal or moment just disappeared
+                pass
+    return size
+
+
+def measure(store, payloads, cases_path, out, *, carry_vectors=False, limit=None):
+    from .asof import each_moment, new_output, placement_counts, refuse_output, refuse_source_output
+
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise RehearsalError("the moment limit must be a nonnegative integer")
+    turns = list(dict.fromkeys(case["turn"] for case in read_cases(cases_path)))[:limit]
+    out = Path(out)
+    out = out.parent.resolve() / out.name
+    refuse_output(out, resolve_leaf=False)
+    refuse_source_output(out, store, payloads)
+    work = out / "work"
+    moments, stopped, sampled_peak, completed_peak = [], Event(), 0, 0
+    totals = {"built": 0, "left_out": 0, "build_seconds": 0.0, "verify_seconds": 0.0,
+              "store_bytes": 0, "saved_results": placement_counts()}
+    if carry_vectors:
+        totals["vector_counts"] = dict.fromkeys(VECTOR_PARENTS, 0)
+
+    def sample():
+        nonlocal sampled_peak
+        while not stopped.wait(0.05):
+            sampled_peak = max(sampled_peak, tree_bytes(work))
+
+    def visit(folder, counts):
+        nonlocal completed_peak
+        entry = {key: counts[key] for key in ("turn", "build_seconds")}
+        totals["build_seconds"] += entry["build_seconds"]
+        if folder is None:
+            entry["reason"] = counts["reason"]
+            totals["left_out"] += 1
+        else:
+            completed_peak = max(completed_peak, tree_bytes(work))
+            entry.update(verify_seconds=counts["verify_seconds"], store_bytes=counts["bytes"],
+                         saved_results=counts["saved_results"])
+            totals["built"] += 1
+            for key in ("verify_seconds", "store_bytes"):
+                totals[key] += entry[key]
+            for method, row in entry["saved_results"].items():
+                for key, value in row.items():
+                    totals["saved_results"][method][key] += value
+            if carry_vectors:
+                entry["vector_counts"] = counts["vector_counts"]
+                for table, count in entry["vector_counts"].items():
+                    totals["vector_counts"][table] += count
+        moments.append(entry)
+
+    with new_output(out):
+        sampler = Thread(target=sample, daemon=True)
+        sampler.start()
+        try:
+            index_seconds = each_moment(store, payloads, turns, work, visit, carry_vectors=carry_vectors)
+        finally:
+            stopped.set()
+            sampler.join()
+        work.rmdir()
+        record = {"moments": moments, "totals": totals, "index_seconds": index_seconds,
+                  "peak_work_bytes": max(sampled_peak, completed_peak), "repaired_summaries": "unknown"}
+        read.validate(record, MEASURE, "measure.json")
+        (out / "measure.json").write_text(json.dumps(record, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+    return record
+
+
 def survey(store, cases_path=None):
     """How many of the person's turns (or of the cases' turns) have a row placed after them, not imported, dated
     more than the step earlier: the moments this store would lose to the clock rule."""
@@ -156,6 +288,7 @@ def survey(store, cases_path=None):
 
     wanted = {case["turn"] for case in read_cases(cases_path)} if cases_path else None
     with source_store(store) as (conn, _):
+        in_memory(conn)
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         imported = imports(conn, tables, "lcm_imported_messages", "target_store_id")
         rows = conn.execute("SELECT store_id, role, ingested_at FROM messages ORDER BY store_id").fetchall()
@@ -180,10 +313,8 @@ def entry_hash(entry):
     return sha256(json.dumps({k: v for k, v in entry.items() if k != "sha256"}, sort_keys=True).encode()).hexdigest()
 
 
-def verify(out, words_path=None):
-    from .check import verify as check
-
-    record = read.load_public(out / RECORD_NAME, RECORD)
+def check_links(out, record):
+    """The case/moment bijection and folder membership, shared by verify and chain."""
     cases = {entry["case"]: entry for entry in record["cases"]}
     moments = {entry["moment"]: entry for entry in record["moments"]}
     mismatch = len(cases) != len(record["cases"]) or len(moments) != len(record["moments"])
@@ -202,7 +333,17 @@ def verify(out, words_path=None):
             mismatch |= entry is None or "reason" in entry or entry.get("moment") != moment["moment"]
     named = {folder(out, turn).name for turn in moments}
     if mismatch or {path.name for path in out.glob("moment-*")} != named:  # no folder the record does not name
-        return "the record's cases do not match its moments\n", True
+        raise RehearsalError("the record's cases do not match its moments")
+
+
+def verify(out, words_path=None):
+    from .check import verify as check
+
+    record = read.load_public(out / RECORD_NAME, RECORD)
+    try:
+        check_links(out, record)
+    except RehearsalError as error:
+        return str(error) + "\n", True
     words = [w for w in words_path.read_text(encoding="utf-8").split() if w] if words_path else []
     lines, failed = [], False
     for moment in record["moments"]:
@@ -210,9 +351,11 @@ def verify(out, words_path=None):
         if hashes.pop("record") != entry_hash(moment):
             problems = ["the record's counts do not match their hash"]
         else:
+            counts = {key: moment[key] for key in COUNTS if key != "summaries_moved"}
+            if "vector_counts" in moment:
+                counts["vector_counts"] = moment["vector_counts"]
             problems = check(folder(out, moment["moment"]), words, expected=hashes,
-                             counts={key: moment[key] for key in COUNTS if key != "summaries_moved"},
-                             turn=moment["moment"])
+                             counts=counts, turn=moment["moment"])
         failed |= bool(problems)
         lines.append(f"moment {moment['moment']}: " + ("; ".join(sorted(set(problems))) or "ok"))
     left = sum("reason" in entry for entry in record["cases"])
@@ -220,14 +363,46 @@ def verify(out, words_path=None):
     return "\n".join(lines) + "\n", failed
 
 
-def main(argv=None):
-    from bench.instruments.exact_rerun_rehearsal.run import isolated_home
+class Parser(argparse.ArgumentParser):
+    """A usage error is one fixed line and exit code 2: the value given (a path, perhaps) is never repeated."""
 
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    def error(self, message):
+        self.exit(2, "memory experiment: the command's arguments are not valid; see --help\n")
+
+
+def main(argv=None, *, command=False):
+    embedding = list(sys.argv[1:] if argv is None else argv)[:1] == ["stage0-embed"]
+    try:
+        return _main(argv, command)
+    except KeyboardInterrupt:  # before the run's handler is installed (arguments, set-up): the fixed line, never a trace
+        return _interrupted()
+    finally:
+        if embedding:
+            os.environ.pop("VOYAGE_API_KEY", None)
+
+
+def _main(argv, command):
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("asof")
     for name in ("store", "payloads", "cases", "out", "rule"):
         build.add_argument(f"--{name}", required=True, type=Path)
+    build.add_argument("--carry-vectors", action="store_true", help="copy stored vectors for the kept rows")
+    timing = commands.add_parser("measure")
+    for name in ("store", "payloads", "cases", "out", "rule"):
+        timing.add_argument(f"--{name}", required=True, type=Path)
+    timing.add_argument("--carry-vectors", action="store_true", help="copy stored vectors for the kept rows")
+    timing.add_argument("--limit", type=int, help="measure the first N distinct turns")
+    from . import stage0, stage0_embed, stage0_local
+
+    stage0.arguments(commands)
+    stage0_embed.arguments(commands)
+    stage0_local.arguments(commands)
+    stage0_reading = commands.add_parser("stage0-read")
+    stage0_reading.add_argument("--record", required=True, type=Path)
+    stage0_reading.add_argument("--voyage-record", type=Path)
+    stage0_reading.add_argument("--split-seed", required=True, type=int)
+    stage0_reading.add_argument("--out", required=True, type=Path)
     count = commands.add_parser("survey")
     count.add_argument("--store", required=True, type=Path)
     count.add_argument("--cases", type=Path)
@@ -244,16 +419,75 @@ def main(argv=None):
     ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
     ask.add_argument("--reserve", type=int, default=20_000, help="tokens every arm sets aside for an arm's own text")
     ask.add_argument("--cap", type=int, default=8_000, help="tokens of one tool answer")
-    ask.add_argument("--step-seconds", type=float, default=600.0, help="the time a route may take for one step")
+    ask.add_argument("--step-seconds", type=float, default=None,
+                     help="the time a route may take for one step (600), or for one session of claude-p (1200)")
+    ask.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
+    ask.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
+    ask.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the account's "
+                                           "home from the password database; never a surrounding HOME)")
+    ask.add_argument("--claude-temp", help="where claude-p makes its working folders (default: the account's own temp folder on "
+                                           "macOS; required elsewhere)")
+    ask.add_argument("--memory-pressure-gate", action="store_true",
+                     help="before each session, wait while the system's memory pressure is not normal (macOS)")
+    ask.add_argument("--max-export-bytes", type=int, help="stop before any session when a moment's export is larger")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
     args = parser.parse_args(argv)
-    guard = None
+    if args.command == "stage0-read":
+        from . import stage0_read
+
+        try:
+            stage0_read.run(args)
+        except (RehearsalError, OSError, ValueError):
+            parser.exit(2, "memory experiment: stage0-read refused record or output\n")
+        return 0
+    args.sandbox = command  # a caller in the same process keeps its process
+    if args.command != "chain":
+        if args.command in ("stage0", "stage0-embed", "stage0-local"):
+            # Both as KeyboardInterrupt: a finished record must be recognised, whichever signal comes.
+            previous = {sig: signal.signal(sig, stage0.interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
+            try:
+                return _run(args)
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+        return _run(args)
+    from .reader import INTERRUPTS
+
+    with INTERRUPTS.installed(keep=command):  # the run's one handler; as the command, never put back
+        return _run(args)
+
+
+def _interrupted(command=None):
+    print("memory experiment interrupted; " + ("remove its private working copy, or name new folders, before running it again"
+          if command == "stage0-local" else "run the same command to continue the run"), file=sys.stderr)
+    return 130
+
+
+def _run(args):
+    from bench.instruments.exact_rerun_rehearsal.run import isolated_home
+
+    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck
+
+    guard, undo = None, None
     try:
+        local = args.command == "stage0-local" or args.command == "stage0" and args.arms and args.vectors == "local"
+        if local and args.sandbox:  # these load the local model
+            from . import os_network
+
+            os_network.enter()  # does not return where it starts the command again
         isolated_home()
-        guard = SocketGuard().install()
+        if args.command == "stage0-embed" and args.provider == "voyage" and not args.list:
+            from .embed_guard import VoyageGuard
+
+            guard = VoyageGuard().install()
+        else:
+            guard = SocketGuard().install()
+        if args.command == "stage0-embed" and (args.provider != "voyage" or args.list):
+            os.environ.pop("VOYAGE_API_KEY", None)
         os.umask(0o077)
+        undo = temp_in_memory()  # before the product is loaded and before any store is opened
         logging.disable(logging.CRITICAL)
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
             from bench.instruments.history_card.run import load_cells
@@ -264,9 +498,15 @@ def main(argv=None):
             elif args.command == "chain":
                 from . import chain
 
-                record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script),
-                                     JUDGES[args.judge](), window=args.window, answers=args.answers,
-                                     reserve=args.reserve, cap=args.cap, step_seconds=args.step_seconds)
+                from .reader import SESSION_SECONDS, STEP_SECONDS, check_seconds, check_spacing, check_tokens
+
+                seconds = args.step_seconds if args.step_seconds is not None else \
+                    SESSION_SECONDS if args.reader == "claude-p" else STEP_SECONDS
+                check_seconds(seconds), check_spacing(args.spacing), check_tokens(args.window, args.reserve)  # first
+                record = chain.chain(args.built, args.cases, args.out, READERS[args.reader](args.reader_script, args),
+                                     JUDGES[args.judge](args), window=args.window, answers=args.answers,
+                                     reserve=args.reserve, cap=args.cap, step_seconds=seconds,
+                                     max_export_bytes=args.max_export_bytes)
                 report, failed = f"{len(record['cases'])} cases run\n", False
             elif args.command == "read":
                 from . import chain
@@ -274,21 +514,74 @@ def main(argv=None):
                 report, failed = chain.reading(args.out, args.person), False
             elif args.command == "asof":
                 rule_hash(args.rule)
-                record = asof(args.store, args.payloads, args.cases, args.out)
+                record = asof(args.store, args.payloads, args.cases, args.out, carry_vectors=args.carry_vectors)
                 report, failed = f"{len(record['moments'])} moments built\n", False
+            elif args.command == "measure":
+                rule_hash(args.rule)
+                record = measure(args.store, args.payloads, args.cases, args.out,
+                                 carry_vectors=args.carry_vectors, limit=args.limit)
+                report, failed = f"{record['totals']['built']} moments measured, {record['totals']['left_out']} left out\n", False
+            elif args.command == "stage0-local":
+                from . import stage0_local
+
+                failed = stage0_local.run(args, guard)
+                report = "local vector record written\n"
+            elif args.command == "stage0-embed":
+                from . import stage0_embed
+
+                record = stage0_embed.run(args, guard)
+                sent, cached, aside, failures = stage0_embed.totals(record)
+                report, failed = f"{sent} sent, {cached} already cached, {aside} set aside, {failures} failed\n", failures > 0
+            elif args.command in ("stage0", "stage0-sample"):
+                from . import stage0
+
+                if args.command == "stage0":
+                    rule_hash(args.rule)
+                    stage0.run(args, guard)
+                else:
+                    stage0.sample_command(args)
+                report, failed = "count-only record written\n", False
             else:
                 report, failed = verify(args.out, args.words)
             guard.check()
         print(report, end="")
         return int(failed)
+    except (MemoryPressure, ExportTooLarge, RouteStop) as error:  # the large-store guards; the route's own stop
+        if INTERRUPTS.pending():
+            return _interrupted()
+        print(error.line, file=sys.stderr)
+        return error.code
+    except ProviderStop as error:
+        line = str(error)  # made first: an interrupt counted on the stop's way out ends the run as the interrupt
+        if INTERRUPTS.pending():
+            return _interrupted()
+        print(line, file=sys.stderr)
+        return 75
+    except KeyboardInterrupt:  # after the child's group was proven gone
+        published = getattr(args, "_stage0_publishing", None)
+        if published is not None and published.is_file() and not guard.attempted.is_set():
+            print("count-only record written")
+            return 0
+        return _interrupted(args.command)
+    except Stuck:
+        print("memory experiment stuck: a child's process group was not proven gone; verify that it has stopped, "
+              "then run the same command to continue the run", file=sys.stderr)
+        return 3
     except RehearsalError as error:
+        if INTERRUPTS.pending():  # an interrupt counted in set-up ends the run as the interrupt
+            return _interrupted()
         print(f"memory experiment failed: {error}", file=sys.stderr)
     except Exception as error:  # Fail without printing store-derived exception text.
+        if INTERRUPTS.pending():
+            return _interrupted()
         blocked = guard is not None and guard.attempted.is_set()
         print("memory experiment failed: " + ("socket attempt blocked" if blocked else
               f"during {args.command} ({type(error).__name__})"), file=sys.stderr)
+    finally:
+        if undo is not None:
+            undo()  # this command's alone, not of a process that called it
     return 2
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(command=True))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -52,8 +53,23 @@ def test_two_connection_initialization_200_times(tmp_path, initial, interleave):
         read_barrier = threading.Barrier(2, timeout=10)
 
         class InterleavedConnection(sqlite3.Connection):
+            def _timed(self, operation, sql, *args):
+                started = time.monotonic()
+                try:
+                    return operation(sql, *args)
+                except sqlite3.Error as error:
+                    error.add_note(
+                        f"elapsed={time.monotonic() - started:.3f}s "
+                        f"sqlite={getattr(error, 'sqlite_errorname', None)} "
+                        f"in_transaction={self.in_transaction} sql={sql.strip()}"
+                    )
+                    raise
+
+            def executescript(self, sql):
+                return self._timed(super().executescript, sql)
+
             def execute(self, sql, parameters=()):
-                result = super().execute(sql, parameters)
+                result = self._timed(super().execute, sql, parameters)
                 if (
                     interleave and not self.in_transaction
                     and sql == "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?"
@@ -75,7 +91,7 @@ def test_two_connection_initialization_200_times(tmp_path, initial, interleave):
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(initialize) for _ in range(2)]
             errors.extend(
-                (iteration, str(error))
+                (iteration, str(error), getattr(error, "__notes__", []))
                 for future in futures
                 if (error := future.exception(timeout=20)) is not None
             )

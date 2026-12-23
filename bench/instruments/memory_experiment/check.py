@@ -8,8 +8,10 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
+
 from .asof import HOME, MOMENT, PAYLOADS, REF, RELATIONS, ROTATION, STORE, AsofError, attached_when_stored, \
-    check_indexes, open_check, quote, stamp
+    check_indexes, in_memory, open_check, quote, stamp, vector_counts
 
 PRESENT = "(EXISTS (SELECT 1 FROM messages m WHERE m.session_id = {0}) OR {0} = :session)"
 PARENT = "(CASE WHEN json_valid(k.value) THEN json_extract(k.value, '$') END)"
@@ -37,16 +39,16 @@ LATER = (
 )
 
 
-def indexes_match(db):
-    """The word indexes' content check (FTS5 integrity-check, rank 1) inside a transaction that is never
+def index_problem(db):
+    """The word and vector index checks inside a transaction that is never
     committed, so a stored artifact is checked as it is now and left unchanged."""
-    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+    with closing(in_memory(sqlite3.connect(db, isolation_level=None))) as conn:
         conn.execute("BEGIN")
         try:
             check_indexes(conn)
-            return True
-        except AsofError:
-            return False
+            return None
+        except AsofError as error:
+            return str(error)
         finally:
             conn.execute("ROLLBACK")
 
@@ -68,6 +70,17 @@ def fingerprint(folder):
     for path in sorted(payloads.iterdir()) if payloads.is_dir() else ():
         files.update(json.dumps([path.name, digest(path), path.stat().st_mtime_ns]).encode() + b"\n")
     return {"store": digest(folder / STORE), "moment": digest(folder / MOMENT), "saved_results": files.hexdigest()}
+
+
+class MomentChanged(RehearsalError):
+    """A moment's integrity could not be established; saved run work is invalid."""
+
+
+def checked_fingerprint(folder):
+    try:
+        return fingerprint(folder)
+    except OSError:
+        raise MomentChanged("a moment changed during the run") from None
 
 
 def kept_counts(folder):
@@ -97,8 +110,13 @@ def verify(folder, words=(), expected=None, counts=None, turn=None):
     from hermes_lcm.readonly_store import open_readonly_connection
 
     folder = Path(folder)
-    if expected is not None and fingerprint(folder) != expected:
-        return ["the artifact does not match its record"]
+    if expected is not None:
+        try:
+            matches = fingerprint(folder) == expected
+        except OSError:
+            matches = False
+        if not matches:
+            return ["the artifact does not match its record"]
     if counts is not None and any(counts[key] != value for key, value in kept_counts(folder).items()):
         return ["a count in the record does not match the store"]
     moment = json.loads((folder / MOMENT).read_text(encoding="utf-8"))
@@ -119,11 +137,17 @@ def verify(folder, words=(), expected=None, counts=None, turn=None):
         open_check(db, folder / HOME)
     except AsofError as error:
         problems.append(str(error))
-    if not indexes_match(db):
-        problems.append("a word index does not match its rows")
+    problem = index_problem(db)
+    if problem and problem not in problems:
+        problems.append(problem)
     namings = {}
     with closing(open_readonly_connection(db)) as conn:
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        actual_vectors = vector_counts(conn) or None
+        if moment.get("vector_counts") != actual_vectors:
+            problems.append("the moment's vector counts do not match the store")
+        if counts is not None and counts.get("vector_counts") != actual_vectors:
+            problems.append("the record's vector counts do not match the store")
         arguments = {"turn": moment["turn"], "t": moment["t_time"], "session": moment["session"]}
         if any(store_id >= moment["turn"] or message_time(store_id, written) > moment["t_time"]
                for store_id, written in conn.execute("SELECT store_id, ingested_at FROM messages")):

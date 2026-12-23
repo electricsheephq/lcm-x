@@ -14,7 +14,7 @@ ACTION_MARKS = ("avoids the mistake", "repeats the mistake", "unclear")
 FAILED = "the run failed"            # not an answer: out of the pair on both sides, counted by its outcome
 LIMIT = "no reply within the limit"  # an answer of the arm: in the pair, shown apart
 ROOM = "no reply within the room for tool answers"  # the same, when the room for tool answers ran out
-NAMES = ("scripted",)  # the judge routes a run may name
+NAMES = ("scripted", "claude-p")  # the judge routes a run may name; there is no default
 SHEET = ("id", "question", "expected", "stale", "reply", "marks", "person")
 JUDGE_INPUT = ("id", "question", "expected", "stale", "reply", "marks")
 BLIND = random.SystemRandom()
@@ -68,7 +68,7 @@ class ScriptedJudge(Judge):
     def mark(self, item):
         if item["marks"] == list(ACTION_MARKS):
             return "unclear"
-        reply = item["reply"].casefold()
+        reply = unicodedata.normalize("NFC", item["reply"]).casefold()
         if not reply.strip():
             return "broken reply"
         expected, stale = (exact(item[key]).casefold() for key in ("expected", "stale"))

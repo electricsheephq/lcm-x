@@ -1,7 +1,9 @@
 """D6: the reader. A route answers one case in a fresh session; the gate serves the arm's tools at T.
 
 A route fills one stateless method: it gets the prompt, the arm's tool list and the whole exchange so far, and
-returns either one tool call or the final reply, with what it reports as usage. The route runs outside the clock
+returns either one tool call or the final reply, with what it reports as usage. A session route (R1) instead runs
+the whole case in one session whose tool server is this gate (``gate_server``), and the same ``Gate.turn`` decides
+every call in both. The route runs outside the clock
 at T; only the gate's tool calls run inside it. The gate refuses at the call any tool the arm does not have and
 says which it has; the loop tells the reader before its last call that it must answer, and stops at 20 calls. A
 failure of the route (an error, a reply that is not a step, a step over its time limit) is the run's outcome,
@@ -9,8 +11,10 @@ never an answer."""
 
 import json
 import math
+import signal
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 
@@ -21,8 +25,10 @@ from .prompt import ARMS
 
 LIMIT = 20
 STEP_SECONDS, GRACE = 600.0, 10.0  # the time a route may take for one step; the time it gets to end after cancel()
+SESSION_SECONDS = 1200.0  # the time a session route may take for a whole case and arm (R8)
+LEFT = "left-by-command-line.jsonl"  # private, in the run folder: where a command line may have left files
 CAP = 8_000  # tokens of one tool answer, in every arm; a longer answer is cut and says how to get the rest
-NAMES = ("scripted",)  # the reader routes a run may name; a real route is added here when it exists
+NAMES = ("scripted", "claude-p")  # the reader routes a run may name; there is no default
 HITS, LINE = 200, 400  # arm G's search: the most hits of one call (lcm_grep's cap; default 10), characters of a hit
 TIME = {"type": ["number", "string"], "description": "Unix seconds or ISO 8601 with a zone; only records of this "
                                                      "time or {} it."}
@@ -47,6 +53,12 @@ READ = {"name": "read", "description": (
         "content_offset": {"type": "integer", "description": "Character offset to start from."}}, "required": ["id"]},
     "annotations": {"readOnlyHint": True}}
 USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
+# What a session route reports besides USAGE: the provider's count of the first request (R8, beside the harness's own
+# count of the prompt), a session whose provider gave no usage, the sessions it took, and a reply that quotes the
+# working folder's random name, which only the command line's own added text holds (R10.2; counted, never replaced),
+# a session failed for a call outside the arm's list (R11.1), and a session the model refused (its own failure).
+SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted",
+                  "outside_list", "model_refusals")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
@@ -100,6 +112,16 @@ def check_seconds(seconds):
         raise RehearsalError("the time limit of a step must be finite, positive and supported by threading")
 
 
+def check_spacing(spacing):
+    if type(spacing) not in (int, float) or not math.isfinite(spacing) or spacing < 0:
+        raise RehearsalError("the spacing between sessions must be a finite number of seconds, zero or more")
+
+
+def check_tokens(window, reserve):
+    if type(window) is not int or type(reserve) is not int or window <= 0 or reserve < 0:
+        raise RehearsalError("the window must be a whole number of tokens above zero, the reserve zero or more")
+
+
 def check_room(answers):
     """The set-aside must hold at least that entry, so that no call can pass it; else the run is refused."""
     if answers <= margin():
@@ -130,8 +152,64 @@ def unwrap(text):
         return text
 
 
+class ProviderStop(RuntimeError):
+    """A provider failure stops the invocation, never an arm's settled result."""
+    outcome = "provider stop"  # the word of its session among the abandoned ones (a route stop has its own)
+
+    def __init__(self, details):
+        self.details, self.kind = details, "reader"
+        super().__init__("provider refused or failed a request" +
+                         "".join(f"; {key} {value}" for key, value in details.items()) +
+                         "; run the same command to continue the run")
+
+
+MEMORY_PRESSURE = "memory pressure"  # the audit's word for the stop of --memory-pressure-gate
+
+
+class MemoryPressure(ProviderStop):
+    """--memory-pressure-gate: the system's memory pressure was not normal for the whole wait before a session; the
+    run stops as at a provider stop, with its own word, and the same command does the case in work again whole."""
+    code, line = 76, ("memory experiment stopped: the system's memory pressure was not normal for 600 seconds before "
+                      "a session; run the same command to continue the run")
+
+    def __init__(self):
+        super().__init__({"error": MEMORY_PRESSURE})
+
+
+# The words of a route stop: the check of the first message that failed (or another model's message), never a value.
+ROUTE_WORDS = ("provider", "model", "key source", "permission", "tools", "servers", "working folder", "memory folder",
+               "settings", "fields")
+
+
+class RouteStop(ProviderStop):
+    """Evidence that a session did not run on the approved route (this command line, this model, this provider): a
+    first message that fails its proof, or a message of another model. The run stops there and launches nothing
+    more; the same command does the case in work again whole. Counted apart from the provider stops."""
+    code, outcome = 78, "route stop"
+
+    def __init__(self, word):
+        self.word, self.line = word, (f"memory experiment stopped: a session did not prove the approved route "
+                                      f"({word}); run the same command to continue the run once the route is right")
+        super().__init__({"error": word})
+        self.args = (self.line,)
+
+
+class ExportTooLarge(RuntimeError):
+    """--max-export-bytes: a moment's export is larger than the limit; the run stops before any session."""
+
+    code = 77
+
+    def __init__(self, size, limit):
+        self.line = f"memory experiment stopped: a moment's export is {size} bytes, over the limit of {limit} bytes"
+        super().__init__(self.line)
+
+
 class Stuck(RuntimeError):
     """A route did not end within its grace time after cancel(): the run stops, and the same command continues."""
+
+
+class StuckRun(Stuck, RehearsalError):
+    """The run stopped because a child's process group was not proven gone; the command exits as "stuck"."""
 
 
 @dataclass
@@ -157,6 +235,33 @@ class Route:
     def fingerprint(self):
         """What the route is (a real one: its model id and settings); a continued run must find the same."""
         raise NotImplementedError
+
+
+class SessionRoute(Route):
+    """A route that runs one whole case and arm in one session (R1): the model calls the gate's tools itself, in a
+    tool server the route starts, until it answers. ``session(prompt, tools, spec, seconds)`` returns a
+    ``SessionResult``; ``cancel()`` must end a session soon after."""
+
+    def step(self, prompt, tools, exchange):
+        raise RehearsalError("a session route answers a whole case, not one step")
+
+    def session(self, prompt, tools, spec, seconds):
+        raise NotImplementedError
+
+
+@dataclass
+class SessionResult:
+    """What a session route returns. ``outcome`` is one of OUTCOMES; ``log`` holds the gate's entries in the order of
+    its calls; ``exchange`` the calls as the model made them (scanned, R9); ``usage`` USAGE and SESSION_COUNTS."""
+    outcome: str
+    reply: str | None = None
+    exchange: list = field(default_factory=list)
+    log: list = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+    gate: dict = field(default_factory=dict)  # the gate's own counters at the end: calls, refused, bytes, seconds
+    requests: int = 0
+    request_bytes: int = 0
+    cause: str | None = None  # private, scanned
 
 
 class ScriptedReader(Route):
@@ -253,6 +358,31 @@ class Gate:
         self.bytes += len(text.encode("utf-8"))
         return text
 
+    def turn(self, name, arguments):
+        """One call as the reader makes it, the same in both routes (the scripted loop and the gate's tool server):
+        ``(entry, None)`` with the exchange entry, or ``(None, outcome)`` when the call ends the case: past the
+        limit of calls, or after the reader was told that the room is used up. Each call run is logged; of a name not in
+        the list, only that it was refused (R10.9)."""
+        if self.calls >= LIMIT:
+            return None, "call limit"
+        if self.full:  # it was told that the room for tool answers is used up, and called again
+            return None, "room used up"
+        called = time.monotonic()
+        text, refused = self.call(name, arguments)
+        self.log.append({"tool": None if refused else name, "bytes": len(text.encode("utf-8")), "refused": refused,
+                         "seconds": round(time.monotonic() - called, 3)})
+        done = {"name": name, "arguments": arguments, "result": text, "refused": refused}
+        if self.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
+            done.update(name=OMITTED, arguments={})
+            self.elided = False
+        if self.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
+            done["notice"] = NO_CALL if self.calls >= LIMIT else LAST_CALL
+        return done, None
+
+    def counters(self):
+        return {"tool_calls": self.calls, "refused": self.refused, "tool_bytes": self.bytes,
+                "tool_seconds": round(self.seconds, 3)}
+
 
 def _hit(record, text, at):
     start = max(0, min(at - LINE // 2, len(text) - LINE))
@@ -331,29 +461,154 @@ def read(records, arguments):
                        **tools._slice_content_for_response(record["text"], max_tokens, offset)})
 
 
+class _Interrupts:
+    """No asynchronous interrupt anywhere in a run. One handler, installed on the main thread for the whole ``chain``
+    command (or one direct call of ``ask_session``, ``_bounded``, ``ClaudeJudge.mark``) and put back at its end, ONLY
+    counts SIGINT. Every wait of the main thread polls the count; a counted interrupt is handled there, synchronously
+    and once (cancel, the child's stop sequence, its group proven gone by ``Child.wait``), then ``end`` raises
+    ``KeyboardInterrupt``: the one place an interrupt ends a run. ``Stuck`` goes first when the proof fails. The
+    ``chain`` command never puts the old handler back (``keep``); for a direct call, an interrupt in the instant after
+    the caller's handler is back is the caller's own and cannot be held: it may replace the call's outcome."""
+
+    def __init__(self):
+        self.count, self.depth, self.previous, self.ran = 0, 0, None, None
+
+    def _handler(self, signum, frame):  # counts, nothing else: the main thread may be anywhere when it runs
+        self.count += 1
+
+    @contextmanager
+    def installed(self, keep=False):
+        """The counting handler over whatever was there (main thread, outermost only), put back exactly at the end."""
+        main = threading.current_thread() is threading.main_thread()
+        outer = main and self.depth == 0
+        if outer:
+            self.count = 0  # before the handler is in: one it counts at once is never reset
+            self.previous = signal.signal(signal.SIGINT, self._handler)
+        self.depth += main
+        try:
+            yield
+        finally:
+            self.depth -= main
+            if outer and not keep:  # signal.signal first runs a handler already due: one before this is counted
+                try:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL if self.previous is None else self.previous)
+                except KeyboardInterrupt:  # one right after: the call's outcome is set; it is counted, never lost
+                    self.count += 1
+
+    @contextmanager
+    def counted(self):
+        """A call's outcome: ``Stuck`` as it is; else, with an interrupt counted (up to the handler's restoring),
+        ``KeyboardInterrupt`` from ``end``, also after a normal return, when its child is gone; else as it ended."""
+        main = threading.current_thread() is threading.main_thread()
+        if main:
+            self.ran = None  # what the call's session ran (``ran``): a late interrupt counts it apart
+        with self.installed():
+            try:
+                yield
+            except (Stuck, KeyboardInterrupt):
+                raise
+            except BaseException as error:  # held past the handler's restoring: a count up to there is looked at
+                caught = error
+            else:
+                caught = None
+        if main and self.count:
+            stop = {"usage": getattr(caught, "usage", None) or (self.ran or {}).get("usage"),
+                    "outcome": caught.outcome} if isinstance(caught, ProviderStop) else {}
+            self.end(caught, **{**(self.ran or {}), **stop})
+        if caught is not None:
+            raise caught
+
+    def pending(self):  # only inside a region: a count left by an earlier call is never read
+        return bool(self.count) and self.depth > 0 and threading.current_thread() is threading.main_thread()
+
+    def end(self, cause=None, usage=None, outcome="interrupted"):
+        """The one place a run ends by an interrupt, reached only after the child's group is proven gone."""
+        error = KeyboardInterrupt()  # it carries the usage of a session that ran: counted apart
+        error.usage, error.outcome = usage, outcome
+        raise error from cause
+
+    def wait(self, done, seconds):
+        """A short polling wait for ``done`` on the main thread: True when it is set; False at ``seconds`` or as
+        soon as an interrupt is counted."""
+        left = seconds
+        for _ in range(max(1, math.ceil(seconds / POLL))):  # a count of slices, not a clock loop
+            if done.wait(min(POLL, max(0.0, left))):
+                return True
+            left -= POLL
+            if self.pending():
+                return False
+        return done.is_set()
+
+
+INTERRUPTS = _Interrupts()
+POLL = 0.05  # how often a wait of the main thread looks at the count, and an interrupt's cleanup cancels again
+
+
+def _cancel_and_wait(route, done, grace=None):
+    """An interrupt's cleanup: cancel again every ``POLL`` (a cancel before the route registered its child is lost)
+    until the worker is done, within one budget; interrupts counted meanwhile change nothing."""
+    deadline = time.monotonic() + max(GRACE if grace is None else grace, getattr(route, "cleanup_grace", 0.0))
+    while time.monotonic() < deadline:
+        route.cancel()
+        if done.wait(min(POLL, max(0.0, deadline - time.monotonic()))):
+            return
+    getattr(route, "force_stop", lambda: None)()
+    raise Stuck("the route did not finish interrupt cleanup within its budget")
+
+
+def _wait_worker(route, done, held, seconds, grace):
+    """The main thread's wait for a route's worker, polling. A counted interrupt is handled here: the session is
+    cancelled and waited for (its child's group proven gone by its ``Child.wait``), then ``end``; the worker's
+    ``Stuck`` goes first. On time out the route is cancelled and gets ``grace``. Returns (timed out, the worker's
+    outcome, None while not done): published in one assignment and read here once, nothing falls between two looks."""
+    ended = INTERRUPTS.wait(done, seconds)
+    if not ended and not INTERRUPTS.pending():
+        route.cancel()
+        INTERRUPTS.wait(done, max(grace, getattr(route, "cleanup_grace", 0.0)))
+    if INTERRUPTS.pending():
+        _cancel_and_wait(route, done)
+    box = held.get("out")  # the one read of the worker's outcome
+    if box is not None and "stuck" in box:
+        raise box["stuck"]
+    if box is not None:  # what ran, a provider's stop too, for an interrupt handled from here to the call's end
+        got = box.get("result", box.get("step", box.get("provider")))
+        INTERRUPTS.ran = {"usage": getattr(got, "usage", box.get("error")) or {}, "outcome": getattr(
+            got, "outcome", "provider stop" if "provider" in box else "interrupted")}
+        if INTERRUPTS.pending():  # a worker not done is the caller's: stuck, never an interrupt's end
+            INTERRUPTS.end(box.get("provider"), **INTERRUPTS.ran)  # a stop leaving: its cause, counted as one
+    return not ended, box
+
+
+@INTERRUPTS.counted()
 def _bounded(route, prompt, tools, exchange, seconds, grace):
     """One step within ``seconds``: (step, outcome, usage). On time out the route is cancelled and the step must end
     within ``grace``, before anything else runs at T; else ``Stuck``."""
-    box = {}
+    held, done, started = {}, threading.Event(), time.monotonic()
 
     def run():
+        box = {}
         try:
             box["step"] = route.step(prompt, tools, exchange)
+        except Stuck as error:
+            box["stuck"] = error
         except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
-            box["error"] = getattr(error, "usage", None)
+            box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+            box["late"] = time.monotonic() - started > seconds  # the clock decides first: a late failure is a timeout
+        finally:
+            held["out"] = box  # the whole outcome, and that it is done, in one assignment
+            done.set()
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
-    worker.join(seconds)
-    if worker.is_alive():
-        route.cancel()
-        worker.join(grace)
-        if worker.is_alive():
+    timed_out, box = _wait_worker(route, done, held, seconds, grace)
+    if timed_out:
+        if box is None:  # not done
+            getattr(route, "force_stop", lambda: None)()
             raise Stuck("a route did not end after its time limit; run the same command again to continue")
         late = box.get("step").usage if isinstance(box.get("step"), Step) else box.get("error")
         return None, "timeout", late if isinstance(late, dict) else {}
     if "error" in box:
-        return None, "route error", box["error"] if isinstance(box["error"], dict) else {}
+        return None, "timeout" if box.get("late") else "route error", box["error"] if isinstance(box["error"], dict) else {}
     step = box.get("step")
     usage = step.usage if isinstance(step, Step) and isinstance(step.usage, dict) else {}
     valid = isinstance(step, Step) and isinstance(step.usage, dict) and (
@@ -389,23 +644,71 @@ def ask(route, prompt, gate, *, step_seconds=STEP_SECONDS, grace=None):
         if step.reply is not None:
             outcome, reply = "reply", step.reply
             break
-        if gate.calls >= LIMIT:
-            outcome = "call limit"
+        done, stop = gate.turn(step.name, step.arguments)
+        if stop:
+            outcome = stop
             break
-        if gate.full:  # it was told that the room for tool answers is used up, and called again
-            outcome = "room used up"
-            break
-        called = time.monotonic()
-        text, refused = gate.call(step.name, step.arguments)
-        gate.log.append({"tool": step.name, "bytes": len(text.encode("utf-8")), "refused": refused,
-                         "seconds": round(time.monotonic() - called, 3)})
-        done = {"name": step.name, "arguments": step.arguments, "result": text, "refused": refused}
-        if gate.elided:  # the call alone did not fit: it ran no tool, and no request carries its arguments
-            done.update(name=OMITTED, arguments={})
-            gate.elided = False
-        if gate.calls >= LIMIT - 1:  # the reader learns before its last call that it must answer
-            done["notice"] = NO_CALL if gate.calls >= LIMIT else LAST_CALL
         exchange.append(done)
-    counts.update(seconds=round(time.monotonic() - started, 3), tool_calls=gate.calls, refused=gate.refused,
-                  tool_bytes=gate.bytes, tool_seconds=round(gate.seconds, 3))
+    counts.update(seconds=round(time.monotonic() - started, 3), **gate.counters())
     return outcome, reply, exchange, counts
+
+
+@INTERRUPTS.counted()
+def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, interval=None):
+    """One case on one arm through a session route (R1): the same returns as ``ask``, the gate's log taken from its
+    tool server. The route ends a session over ``seconds`` itself; one that has not ended ``grace`` later is
+    cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
+    before the clock starts: it is in no limit and in no reported time."""
+    getattr(route, "pause", lambda: None)()
+    if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once, set up, no tokens
+        INTERRUPTS.end(usage={})
+    if interval is not None:
+        interval.append(time.time())
+    held, started, done = {}, time.monotonic(), threading.Event()
+
+    def run():
+        box = {}
+        try:
+            box["result"] = route.session(prompt, spec["definitions"], spec, seconds)
+        except ProviderStop as error:
+            box["provider"] = error
+        except Stuck as error:
+            box["stuck"] = error
+        except Exception as error:  # noqa: BLE001 - a route failure is this run's outcome
+            box["error"], box["cause"] = getattr(error, "usage", None), f"{type(error).__name__}: {error}"
+            box["late"] = time.monotonic() - started > seconds  # the clock decides first: a late failure is a timeout
+        finally:
+            held["out"] = box  # the whole outcome, and that it is done, in one assignment
+            done.set()
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    grace = GRACE if grace is None else grace
+    timed_out, box = _wait_worker(route, done, held, seconds + grace * 3, grace)
+    if box is None:  # not done, after its time out
+        getattr(route, "force_stop", lambda: None)()
+        raise Stuck("a route did not end after its time limit; run the same command again to continue")
+    if "provider" in box:
+        raise box["provider"]
+    result = box.get("result")
+    counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),
+              **dict.fromkeys(SESSION_COUNTS, 0), "tool_calls": 0, "refused": 0, "tool_bytes": 0,
+              "tool_seconds": 0.0}
+    if not isinstance(result, SessionResult) or result.outcome not in OUTCOMES:
+        reported = box.get("error") if isinstance(box.get("error"), dict) else {}
+        counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
+                       if type(value := reported.get(key, 0)) is int and value >= 0})
+        counts.update(requests=1, seconds=round(time.monotonic() - started, 3))
+        outcome = "timeout" if timed_out or box.get("late") else "route error" if "error" in box or result is None \
+            else "bad reply"
+        return outcome, None, [], counts, [{"failed": outcome, "cause": box.get("cause", "no result")}]
+    counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
+                   if type(value := result.usage.get(key, 0)) is int and value >= 0})
+    counts.update({key: value for key, value in result.gate.items() if key in counts})
+    counts.update(requests=result.requests, request_bytes=result.request_bytes,
+                  seconds=round(time.monotonic() - started, 3))
+    if timed_out:
+        return "timeout", None, result.exchange, counts, [*result.log, {"failed": "timeout", "cause": "outer deadline"}]
+    if result.outcome == "reply" and not isinstance(result.reply, str):
+        return "bad reply", None, result.exchange, counts, result.log
+    return result.outcome, result.reply if result.outcome == "reply" else None, result.exchange, counts, result.log

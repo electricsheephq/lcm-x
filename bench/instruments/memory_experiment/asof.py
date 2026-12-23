@@ -6,12 +6,18 @@ the build takes today's state limited to what existed before T (see README, "Wha
 """
 
 import json
+import os
 import re
 import shutil
+import signal
 import sqlite3
+import sys
+import time
 from bisect import bisect_left, bisect_right
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
+from threading import current_thread, main_thread
+from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file, refuse_live, source_store
 
@@ -49,10 +55,26 @@ DROP = (
     "lcm_trajectory_embeddings", "lcm_trajectory_state_embedding_profiles", "lcm_trajectory_state_embeddings",
     "lcm_imported_messages", "lcm_imported_summaries",  # the import script's records; read for times, not copied
 )
+# Opt-in exceptions to DROP, in copy order. Each predicate refers to the rows already kept in the target.
+# Chunk values depend on their kept metadata, not on their embedding date or the spelling of the chunk id.
+SUMMARY_PARENT = "EXISTS (SELECT 1 FROM main.summary_nodes n WHERE n.node_id = s.embedded_id)"
+CHUNK_PARENT = "EXISTS (SELECT 1 FROM main.messages m WHERE m.store_id = s.store_id)"
+CHUNK_META = ("EXISTS (SELECT 1 FROM main.lcm_chunk_meta k JOIN main.messages m ON m.store_id = k.store_id "
+              "WHERE k.chunk_id = s.chunk_id AND k.identity_hash = s.identity_hash)")
+VECTOR_PARENTS = {
+    "lcm_embedding_profile": None,
+    "lcm_embedding_meta": SUMMARY_PARENT,
+    "lcm_embedding_vectors": SUMMARY_PARENT,
+    "lcm_embedding_binary": SUMMARY_PARENT,
+    "lcm_chunk_meta": CHUNK_PARENT,
+    "lcm_chunk_vectors": CHUNK_META,
+    "lcm_chunk_binary": CHUNK_META,
+}
 KNOWN = {*CUT, *KEEP, *FTS, *DROP} | {f"{name}_{part}" for name in (*FTS, "lcm_trajectory_states_fts")
                                       for part in ("data", "idx", "docsize", "config", "content")}
 LAZY = ("summary_node_provenance", "message_relations", "session_lineage", "host_uid_bindings", "lcm_message_copy")
 ROTATION = "rotation_predecessor_session:"
+CATCHUP = "embedding_catchup:"
 # The product's placeholder forms (cloud_copy.EXTERNALIZED_REF_RE and INGEST_PLACEHOLDER_RE); the first group tells
 # a transcript collection (a later update of a stored row) from a placeholder written when the row was stored.
 REF = re.compile(r"\[(GC'd externalized (?:tool output|payload)|Externalized (?:tool output|payload|LCM ingest "
@@ -81,22 +103,60 @@ def stamp(value):
     return float(value) if type(value) in (int, float) else LATE
 
 
-def refuse_output(out):
+def refuse_output(out, *, resolve_leaf=True):
     """Never write inside a live profile or inside this repository."""
     out = Path(out).absolute()
     refuse_live(out)
-    if REPO == out.resolve() or REPO in out.resolve().parents:
+    checked = out.resolve() if resolve_leaf else out
+    if REPO == checked or REPO in checked.parents:
         raise AsofError("the output folder is inside the repository")
 
 
+def refuse_source_output(out, source, payloads):
+    """Keep the one-at-a-time work and measurement output separate from both source folders."""
+    out = Path(out)
+    out = out.parent.resolve() / out.name
+    if out.is_symlink():
+        raise FileExistsError("the output folder already exists")
+    roots = (Path(source).resolve().parent, Path(payloads).resolve())
+
+    def contains(parent, child):
+        # Existing ancestors may have different spellings on a case-insensitive filesystem.
+        return any(ancestor == parent or (parent.exists() and ancestor.exists() and parent.samefile(ancestor))
+                   for ancestor in (child, *child.parents))
+
+    if any(contains(root, out) or contains(out, root) for root in roots):
+        raise AsofError("the output folder overlaps the source copy")
+
+
 @contextmanager
-def new_output(out):
+def new_output(out, *, completed=None):
     """Remove only the folder this attempt created if the build fails."""
-    out.mkdir(mode=0o700)
+    owned = False
+    handlers, pending = {}, []
     try:
+        try:
+            if current_thread() is main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    handler = signal.getsignal(sig)
+                    if callable(handler):
+                        handlers[sig] = handler
+                        signal.signal(sig, lambda signum, frame: pending.append((signum, frame)))
+            out.mkdir(mode=0o700)
+            owned = True
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        for sig, frame in pending:
+            handlers[sig](sig, frame)
         yield
-    except BaseException:
-        shutil.rmtree(out)
+    except BaseException as error:
+        finished = isinstance(error, KeyboardInterrupt) and completed is not None and completed.is_file()
+        if owned and not finished:
+            try:
+                shutil.rmtree(out)
+            except FileNotFoundError:  # an interruption just after removing an empty work folder
+                pass
         raise
 
 
@@ -119,7 +179,7 @@ def kept_imports(conn, imported, table, column):
 class Index:
     """Everything the builds of one run need from the source, read once for all moments."""
 
-    def __init__(self, conn, payloads):
+    def __init__(self, conn, payloads, *, guard_sources=False):
         self.conn, self.payloads = conn, Path(payloads).resolve()
         refuse_live(self.payloads / "-")
         tables = [name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
@@ -143,7 +203,7 @@ class Index:
         self.imported_nodes = imports(conn, self.tables, "lcm_imported_summaries", "target_node_id")
         self._read_messages(conn)
         self.provenance = self._rows(conn, "summary_node_provenance")
-        self._read_nodes(conn)
+        self._read_nodes(conn, guard_sources)
         self.migrations = self._rows(conn, "lcm_migration_state")
         self.lineage = conn.execute("SELECT child_session_id, parent_session_id, created_at FROM session_lineage"
                                     ).fetchall() if "session_lineage" in self.tables else []
@@ -202,7 +262,7 @@ class Index:
     def before(self, turn):
         return bisect_left(self.ids, turn)
 
-    def _read_nodes(self, conn):
+    def _read_nodes(self, conn, guard_sources):
         self.node_columns, rows = self._rows(conn, "summary_nodes")
         self.node_rows = {row[0]: row for row in rows}
         # A summary counts from its publication: the later of its creation and the time its provenance row was
@@ -213,10 +273,11 @@ class Index:
                           node_id, max(stamp(created), published.get(node_id, -LATE))), [], []]
                       for node_id, session, kind, created in
                       conn.execute("SELECT node_id, session_id, source_type, created_at FROM summary_nodes")}
+        source_ids = "CASE WHEN json_valid(n.source_ids) THEN n.source_ids ELSE '[]' END" if guard_sources else "n.source_ids"
         for node_id, value, store_id, session, conversation, written in conn.execute(
                 "SELECT n.node_id, j.value, m.store_id, m.session_id, m.conversation_id, m.ingested_at "
                 "FROM summary_nodes n, "
-                "json_each(CASE WHEN json_type(n.source_ids) = 'array' THEN n.source_ids ELSE '[]' END) j "
+                f"json_each(CASE WHEN json_type({source_ids}) = 'array' THEN {source_ids} ELSE '[]' END) j "
                 "LEFT JOIN messages m ON n.source_type = 'messages' AND m.store_id = j.value"):
             entry = self.nodes[node_id]
             if entry[1] == "messages":
@@ -444,6 +505,26 @@ def plan(index, turn, session, conversation, t_time):
             "namers": namers, "dropped": dropped, "left": left, "absent_references": absent}
 
 
+def temp_in_memory():
+    """From here on every connection this process opens through ``sqlite3.connect``, the product's included (also
+    through a name bound to it after this call), keeps SQLite's temporary tables, statement journals and sorts in memory: no
+    temp folder is used, whatever a SQLite version reads from the environment and when (some read SQLITE_TMPDIR and
+    TMPDIR once, as ``import sqlite3`` initialises the library). Returns the call that puts the original back."""
+    connect = sqlite3.connect
+
+    def connected(*args, **kwargs):
+        return in_memory(connect(*args, **kwargs))
+
+    sqlite3.connect = connected
+    return lambda: setattr(sqlite3, "connect", connect)
+
+
+def in_memory(conn):
+    """A connection of the tool's own keeps its temporary data in memory."""
+    conn.execute("PRAGMA temp_store=MEMORY")
+    return conn
+
+
 def columns(conn, schema, table):
     return [row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({quote(table)})")]
 
@@ -487,6 +568,62 @@ def create_empty(db, home):
     with (closing(MessageStore(db, ingest_protection_config=config, hermes_home=str(home))),
           closing(SummaryDAG(db)), closing(LifecycleStateStore(db))):
         pass
+
+
+def create_vector_tables(conn):
+    from hermes_lcm.db_bootstrap import ensure_chunk_tables, ensure_embedding_tables
+
+    # These functions use executescript; call them before the copy transaction begins.
+    ensure_embedding_tables(conn)
+    ensure_chunk_tables(conn)
+
+
+def copy_vectors(conn, index):
+    """Keep the source's catch-up receipts, profiles and encoded vectors, restricted by the rebuilt rows' ids."""
+    conn.execute("INSERT OR REPLACE INTO main.metadata (key, value) SELECT key, value FROM src.metadata "
+                 "WHERE substr(key, 1, ?) = ?", (len(CATCHUP), CATCHUP))
+    return {table: copy_rows(conn, table, "WHERE " + parent if parent else "") if table in index.tables else 0
+            for table, parent in VECTOR_PARENTS.items()}
+
+
+def vector_counts(conn):
+    tables = {name for (name,) in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")}
+    return {table: conn.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0]
+            for table in VECTOR_PARENTS if table in tables}
+
+
+def check_vectors(conn):
+    from hermes_lcm.db_bootstrap import verify_chunk_schema, verify_embedding_schema
+
+    tables = {name for (name,) in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")}
+    if not tables.intersection(VECTOR_PARENTS):
+        return
+    if verify_embedding_schema(conn) or verify_chunk_schema(conn):
+        raise AsofError("the vector tables do not match the product's schema")
+    for table, parent in VECTOR_PARENTS.items():
+        if parent and conn.execute(f"SELECT 1 FROM main.{table} s WHERE NOT {parent} LIMIT 1").fetchone():
+            raise AsofError("a summary vector has no kept node" if parent == SUMMARY_PARENT
+                            else "a chunk vector has no kept message")
+
+
+def check_vector_catchup(conn, db):
+    """Apply recall's local catch-up gate to active profiles with kept corpus rows."""
+    from hermes_lcm.tools import _recall_catchup_reason
+
+    models = conn.execute(
+        "SELECT DISTINCT model_name FROM lcm_embedding_profile p "
+        "WHERE p.provider = 'fastembed' AND p.active = 1 AND p.archived_at IS NULL AND ("
+        "EXISTS (SELECT 1 FROM lcm_embedding_meta m WHERE m.identity_hash = p.identity_hash) OR "
+        "EXISTS (SELECT 1 FROM lcm_chunk_meta m WHERE m.identity_hash = p.identity_hash))"
+    ).fetchall()
+    engine = SimpleNamespace(_store=SimpleNamespace(db_path=db), current_session_id="",
+                             _config=SimpleNamespace(embeddings_enabled_explicit=True))
+    for (model,) in models:
+        provider = SimpleNamespace(provider_id="fastembed", model_id=model)
+        # Recall with include=all falls back for BOTH arms if either task's local
+        # catch-up reason is set. Cloud catch-up reasons are advisory instead.
+        if any(_recall_catchup_reason(engine, provider, task) for task in ("summary", "chunk")):
+            raise AsofError("carried vectors unavailable")
 
 
 def write(conn, index, plan_, turn):
@@ -540,7 +677,7 @@ def write(conn, index, plan_, turn):
 
 
 def check_indexes(conn):
-    """Each full-text index answers for exactly its content rows (the external-content check, rank 1)."""
+    """Full-text indexes match their rows (rank 1); vector rows have kept parents."""
     for name, content in FTS.items():
         try:
             conn.execute(f"INSERT INTO {name}({name}, rank) VALUES ('integrity-check', 1)")
@@ -549,14 +686,18 @@ def check_indexes(conn):
         if conn.execute(f"SELECT count(*) FROM {name}_docsize").fetchone() != \
                 conn.execute(f"SELECT count(*) FROM {content}").fetchone():
             raise AsofError("a word index does not match its rows")
+    check_vectors(conn)
 
 
 def open_check(db, home):
-    """The product's read-only classes must open the store with all three word indexes usable."""
+    """The product's read-only classes must open the store with usable word indexes and any carried vectors."""
     from hermes_lcm.readonly_store import open_readonly_connection, probe_capabilities
 
     with closing(open_readonly_connection(db)) as conn:
         caps = probe_capabilities(conn, db)
+        check_vectors(conn)
+        if caps.embeddings or caps.chunks:
+            check_vector_catchup(conn, db)
     if not (caps.fts_messages and caps.fts_nodes and caps.stem):
         raise AsofError("the product's read-only classes refuse the word indexes")
     return caps
@@ -568,28 +709,67 @@ def prepare(index, turn):
     return {**plan(index, turn, session, conversation, turn_time(index, turn, written)), "session": session}
 
 
-def build(source, payloads, turn, out, *, index=None, decided=None):
+def clone_file(source, destination):
+    """Try macOS's copy-on-write clone; a filesystem that cannot clone returns False."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+
+    clone = ctypes.CDLL(None).clonefile
+    clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+    clone.restype = ctypes.c_int
+    return clone(os.fsencode(source), os.fsencode(destination), 0) == 0
+
+
+def placement_counts():
+    return {method: {"files": 0, "bytes": 0} for method in ("cloned", "copied")}
+
+
+def place_payload(source, destination, placement):
+    if clone_file(source, destination):
+        shutil.copystat(source, destination)
+        method = "cloned"
+    else:
+        shutil.copy2(source, destination)
+        method = "copied"
+    placement[method]["files"] += 1
+    placement[method]["bytes"] += destination.stat().st_size
+
+
+def build(source, payloads, turn, out, *, index=None, decided=None, carry_vectors=False, placement=None):
     """One store as of the moment just before message ``turn``, in the new folder ``out``.
 
     Returns public counts; raises LeftOut with a fixed reason when the moment cannot be built."""
-    source, payloads, out = Path(source).resolve(), Path(payloads).resolve(), Path(out).resolve()
+    source, payloads, out = Path(source).resolve(), Path(payloads).resolve(), Path(out)
+    # Keep the last component for exclusive mkdir, even if it is a dangling symlink.
+    out = out.parent.resolve() / out.name
     refuse_live(payloads / "-")
-    refuse_output(out)
+    refuse_output(out, resolve_leaf=False)
     holder = source_store(source) if index is None else nullcontext((index.conn, None))
     with ExitStack() as stack, holder as (conn, _):
+        in_memory(conn)
         index = index or Index(conn, payloads)
         decided = decided or prepare(index, turn)
-        stack.enter_context(new_output(out))
+        try:
+            stack.enter_context(new_output(out))
+        except FileExistsError:
+            if out.is_symlink():
+                raise AsofError("the moment path already exists") from None
+            raise
         (out / HOME).mkdir(mode=0o700)
         (out / HOME / PAYLOADS).mkdir(mode=0o700)
         db = out / STORE
         create_empty(db, out / HOME)
-        with closing(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None)) as target:
+        with closing(in_memory(sqlite3.connect(db.as_uri(), uri=True, isolation_level=None))) as target:
             if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                 raise AsofError("the new store did not leave WAL mode")
+            if carry_vectors:
+                create_vector_tables(target)
             target.execute("ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro&immutable=1",))
             target.execute("BEGIN")
             counts = write(target, index, decided, turn)
+            if carry_vectors:
+                counts["vector_counts"] = copy_vectors(target, index)
             target.execute("COMMIT")
             target.execute("DETACH DATABASE src")
             check_indexes(target)
@@ -598,11 +778,78 @@ def build(source, payloads, turn, out, *, index=None, decided=None):
         if any(db.with_name(db.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
             raise AsofError("the new store kept a sidecar")
         for ref in decided["copy"]:  # with its file times: the product orders old-style names by them
-            shutil.copy2(payloads / ref, out / HOME / PAYLOADS / ref)
+            if placement is None:
+                shutil.copy2(payloads / ref, out / HOME / PAYLOADS / ref)
+            else:
+                place_payload(payloads / ref, out / HOME / PAYLOADS / ref, placement)
             (out / HOME / PAYLOADS / ref).chmod(0o600)
         db.chmod(0o600)
         open_check(db, out / HOME)
         with private_file(out / MOMENT) as stream:
             stream.write(json.dumps({"turn": turn, "t_time": decided["t_time"], "session": decided["session"],
-                                     **imported}))
+                                     **imported, **({"vector_counts": counts["vector_counts"]} if carry_vectors else {})}))
         return {**counts, "payloads": len(decided["copy"]), "absent_references": decided["absent_references"], "left_out": decided["left"], "bytes": db.stat().st_size}
+
+
+def release_header(device, inode):
+    """Close the descriptors that the product's reader keeps on one deleted store.
+
+    ``readonly_store`` keeps one for each file until the process ends: closing it would drop SQLite's locks on
+    that file. A deleted store has no locks that matter, and the disk gets its space back only when this is closed."""
+    from hermes_lcm import readonly_store as reader
+
+    with reader._HEADER_FDS_LOCK:
+        cached = reader._HEADER_FDS.pop((device, inode), None)
+        retained = [fd for fd in reader._HEADER_RETAINED_FDS if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == (device, inode)]
+        reader._HEADER_RETAINED_FDS[:] = [fd for fd in reader._HEADER_RETAINED_FDS if fd not in retained]
+        for fd in [cached] * (cached is not None) + retained:
+            os.close(fd)
+
+
+def each_moment(source, payloads, turns, work, visit, *, carry_vectors=False, source_conn=None, remove_work=False,
+                index_factory=None):
+    """Index a closed source once. Call visit(folder, public counts) synchronously for each verified moment;
+    visit(None, counts with a fixed reason) for a LeftOut. The folder lives only for that call. Work must be new.
+    Returns the seconds spent preparing the shared index. Unexpected build/check failures stop the run."""
+    from .check import verify
+
+    source, payloads, work = Path(source).resolve(), Path(payloads).resolve(), Path(work)
+    work = work.parent.resolve() / work.name
+    refuse_output(work, resolve_leaf=False)
+    refuse_source_output(work, source, payloads)
+    refuse_live(payloads / "-")
+    holder = source_store(source) if source_conn is None else nullcontext((source_conn, None))
+    with new_output(work), holder as (conn, _):
+        started = time.monotonic()
+        index = (index_factory or Index)(in_memory(conn), payloads)
+        index_seconds = time.monotonic() - started
+        for turn in turns:
+            folder = work / f"moment-{turn}" if sqlite_int(turn) else None
+            if folder is not None and os.path.lexists(folder):
+                raise AsofError("the moment path already exists")
+            started = time.monotonic()
+            placement = placement_counts()
+            created = False
+            try:
+                try:
+                    decided = prepare(index, turn)
+                    counts = build(source, payloads, turn, folder, index=index, decided=decided,
+                                   carry_vectors=carry_vectors, placement=placement)
+                    created = True  # build returned after exclusively creating the folder; it cleans up on failure
+                except LeftOut as left:
+                    visit(None, {"turn": turn, "reason": left.reason, "build_seconds": time.monotonic() - started})
+                    continue
+                build_seconds = time.monotonic() - started
+                started = time.monotonic()
+                if verify(folder, counts=counts, turn=turn):
+                    raise AsofError("the rebuilt moment failed verification")
+                visit(folder, {**counts, "turn": turn, "build_seconds": build_seconds,
+                               "verify_seconds": time.monotonic() - started, "saved_results": placement})
+            finally:
+                if created and folder.exists():
+                    store = (folder / STORE).stat()
+                    shutil.rmtree(folder)
+                    release_header(store.st_dev, store.st_ino)
+        if remove_work:
+            work.rmdir()
+    return index_seconds

@@ -39,6 +39,15 @@ def test_request_build_on_real_product_child_is_foreground(corpus, tmp_path, mon
     for name in ("_chunk_backfill_run", "_embedding_backfill_summary_run"):
         monkeypatch.setattr(mod("command"), name, getattr(mod("command"), name))
     events = tmp_path/"events.jsonl"
+    prepare_seen = threading.Event()
+    append = common.append
+
+    def record_event(file, value):
+        append(file, value)
+        if file == events and value.get("event") == "prepare" and value.get("foreground"):
+            prepare_seen.set()
+
+    monkeypatch.setattr(common, "append", record_event)
     common.guards(mod, events)
     if path == "recall":
         reader = NS(_config=common.config(mod, db), _hermes_home=str(tmp_path),
@@ -61,9 +70,17 @@ def test_request_build_on_real_product_child_is_foreground(corpus, tmp_path, mon
         a = NS(home=tmp_path/"cold", db=db, out=tmp_path, manifest=tmp_path/"manifest.json",
                lcmx_repo=Path(__file__).resolve().parents[4], hermes_source=tmp_path)
         probes.cold_side(a, True)
+    assert prepare_seen.wait(20), f"foreground prepare never recorded; constructions={built}"
+    if path == "recall":
+        # The request deliberately returns without waiting for local prepare.
+        # Join the actual producer before inspecting the final observations.
+        thread = mod("embedding_maintenance")._PREPARE_THREAD
+        assert thread is not None, f"prepare worker missing; constructions={built}"
+        thread.join(20)
+        assert not thread.is_alive(), f"prepare worker did not finish; constructions={built}"
     recorded = [json.loads(line) for line in events.read_text().splitlines()]
-    assert any(e.get("event") == "prepare" and e["foreground"] for e in recorded)
-    assert not any(request for _, request in built)
+    assert any(e.get("event") == "prepare" and e["foreground"] for e in recorded), recorded
+    assert not any(request for _, request in built), built
 
 
 @pytest.mark.parametrize("coverage,reason,arms,expected", [

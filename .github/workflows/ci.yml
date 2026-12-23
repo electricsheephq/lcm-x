@@ -89,7 +89,11 @@ jobs:
       - name: Use the runtime SQLite library
         uses: ./.github/actions/sqlite-runtime
 
-      - name: Stub hermes-agent ABC
+      # One definition, aliased by the Windows collect-only job (*host-stub-abc);
+      # a second copy drifted before (#3178 review).
+      - &host-stub-abc
+        name: Stub hermes-agent ABC
+        shell: bash
         run: |
           mkdir -p agent
           cat > agent/__init__.py <<'STUB'
@@ -156,6 +160,18 @@ jobs:
 
               def has_content_to_compress(self, messages):
                   return True
+
+              def bind_host(self, host):
+                  pass
+
+              def on_turn_snapshot(self, turn):
+                  pass
+
+              def on_compaction_started(self, event):
+                  pass
+
+              def on_compaction_ended(self, event):
+                  pass
 
               def on_session_start(self, session_id, **kwargs):
                   pass
@@ -283,6 +299,37 @@ jobs:
         shard: [1, 2, 3, 4]
     steps: *test-shard-steps
 
+  windows-collect:
+    # Windows cannot run the POSIX-only suite, but pytest aborts at collection
+    # the moment a swept module or test file imports fcntl (#3178). Collecting
+    # the suite on windows-latest keeps that collection path from regressing.
+    name: collect-only (${{ matrix.python-version }}, windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test dependencies
+        # Collection imports every test module; nothing here runs SQLite
+        # queries, so the runtime-library step is unnecessary.
+        run: pip install pytest==9.1.1 pytest-xdist==3.8.0 numpy hypothesis==6.141.1
+
+      # Same stub the shards build, shared by anchor so the two cannot drift (#3178).
+      - *host-stub-abc
+
+      - name: Collect the suite
+        shell: bash
+        run: python -m pytest tests/ --collect-only -q -m "not latency" --ignore=tests/test_embedding_privacy.py -p no:randomly
+
   test-311-result:
     name: test (3.11)
     needs: test
@@ -339,6 +386,7 @@ jobs:
           - bench/instruments/memory_experiment/tests
           - bench/instruments/gate_kit/tests
           - bench/instruments/history_card/tests
+          - bench/instruments/history_card/rollup_card/tests
           - bench/instruments/long_results/tests
           - bench/instruments/quick_card/tests
           - bench/instruments/reliability
@@ -412,7 +460,7 @@ jobs:
           python scripts/ci/check_tests_ran.py
           --junit reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4}/main.xml
           reports/test-{3.11,3.12,3.13,3.14}/privacy.xml
-          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-exact_rerun_rehearsal-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-rollup_turn_cell-tests,instruments-s2_realclock-tests,instruments-scale389-tests,instruments-store_hint_replay-tests,scoreboard,tools-tests,instruments-long_results-tests,instruments-memory_experiment-tests}.xml
+          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-exact_rerun_rehearsal-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-history_card-rollup_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-rollup_turn_cell-tests,instruments-s2_realclock-tests,instruments-scale389-tests,instruments-store_hint_replay-tests,scoreboard,tools-tests,instruments-long_results-tests,instruments-memory_experiment-tests}.xml
 
   session-end-attribution-cost:
     runs-on: ubuntu-latest

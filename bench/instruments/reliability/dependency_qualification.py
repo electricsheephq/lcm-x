@@ -11,7 +11,10 @@ import errno
 import json
 import os
 from pathlib import Path
-import pty
+try:  # Windows: pty is POSIX-only; guarded so import succeeds there (#3178).
+    import pty
+except ModuleNotFoundError:
+    pty = None
 import re
 import select
 import shutil
@@ -26,16 +29,19 @@ COMPANION = "hermes-lcm-x-local-embeddings"
 SOURCE = "electricsheephq/lcm-x/companions/" + COMPANION
 GIB = 1024**3
 # The pinned CI hosts (hosts.ci.json). All install plugin dependencies through the package manager (PM).
-HOSTS = ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-main")
+HOSTS = ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "upstream-main")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def allocated_bytes(root: Path) -> int:
-    """Allocated blocks, counting a hard-linked inode once within this tree."""
+    """Allocated blocks, counting a hard-linked inode once within this tree. Skips files that vanish during the walk."""
     seen, total = set(), 0
     for directory, _, files in os.walk(root):
         for name in files:
-            stat = (Path(directory) / name).lstat()
+            try:
+                stat = (Path(directory) / name).lstat()
+            except FileNotFoundError:
+                continue
             inode = stat.st_dev, stat.st_ino
             if inode not in seen:
                 total += stat.st_blocks * 512

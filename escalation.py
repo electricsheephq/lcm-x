@@ -952,12 +952,13 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens, source, faults)
         if sanitized and contract_nonce and not validated:
             _summary_call.contract = failed_check
-            _summary_call.fault = faults[0]
+            cut = finish_reason == "length"  # #3752: the cut explains the missing end; the parser's fault stays beside it
+            _summary_call.fault = "cut_at_limit" if cut else faults[0]
             logger.warning(
                 "LCM summary discarded output that violated the integrity contract "
-                "(model=%s, check=%s, fault=%s, reply_tokens=%d%s); escalating",
-                model or "<default>", failed_check, _summary_call.fault, count_tokens(sanitized),
-                ", finish=length" if finish_reason == "length" else "",
+                "(model=%s, check=%s, fault=%s%s, reply_tokens=%d%s); escalating",
+                model or "<default>", failed_check, _summary_call.fault, f", parser={faults[0]}" if cut else "",
+                count_tokens(sanitized), ", finish=length" if cut else "",
             )
             logger.info("LCM summary contract shape: check=%s last_line=%s", failed_check, _summary_contract_shape(sanitized))
         elif validated and removed_codes:

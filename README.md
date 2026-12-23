@@ -549,7 +549,7 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3, Hermes 1.0.5 and the
+set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3, Hermes 1.0.5, Hermes 1.0.7, Hermes 1.0.8 and the
 pinned upstream main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
 plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
 `python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.
@@ -670,6 +670,9 @@ Available commands:
 - `/lcm doctor source apply` - backup-first normalization of legacy blank-source
   rows to `unknown`
 - `/lcm doctor retention` - read-only retention analysis
+- `/lcm doctor retention archive` - read-only whole-database preview of summarized,
+  frontier-below, aged raw-row candidates plus a per-table footprint of `lcm.db` and
+  the externalized payload store; nothing is deleted or modified
 - `/lcm backup` - timestamped SQLite backup. The snapshot holds the database only; copy the externalized payload directory named in the output alongside it when moving a backup to another host.
 - `/lcm rotate` - read-only preview of an in-place tail-preserving compact of
   the active session
@@ -1416,6 +1419,7 @@ normal message constructs an agent, or in a genuinely sessionless process,
 
 The store is damaged. Stop every Hermes process and follow
 [Recover a damaged store](docs/operations/recover-damaged-store.md).
+[SQLite audit hook and store locks](docs/sqlite-audit-hook.md).
 
 ### Errors in one process after `hermes update` or an LCM-X update
 

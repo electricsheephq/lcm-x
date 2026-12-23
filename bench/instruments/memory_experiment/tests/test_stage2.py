@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -997,7 +998,7 @@ def test_the_person_sheet_reads_back(ran, tmp_path):
     for row in rows:
         row["person"] = key[row["id"]]["mark"] if row is not rows[0] else row["marks"][-1]
     filled.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    found = chain.person(ran.out, filled)
+    found = chain.person(ran.out, filled, json.loads((ran.out / chain.PUBLIC).read_text()))
     counted = [row for row in rows if key[row["id"]]["mark"] not in (marks.LIMIT, None)]
     assert sum(compared for compared, _ in found.values()) == len(counted)
     assert "Person against" in chain.reading(ran.out, filled)
@@ -1093,14 +1094,15 @@ def test_a_stopped_run_continues_where_it_stopped(ran, tmp_path, monkeypatch):
     record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     total = sum(1 for row in ran.record["cases"] for v in row["arms"].values() if "outcome" in v)
     settled = sum(1 for line in kept[0]["arms"].values() if "exchange" in line)
-    assert settled == 6 and calls.count(2) == total - settled and record["complete"]
+    control = len(record["control"])  # R9.1: the control case once for each arm, after every case is settled
+    assert settled == 6 and control == 6 and calls.count(2) == total - settled + control and record["complete"]
     assert marks_of(record) == marks_of(ran.record) and case_files(out)[0] == kept[0]
     before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in out.rglob("*") if path.is_file()}
     tools = json.loads((out / chain.PRIVATE / "tools.json").read_text())
     assert set(tools) == set(prompt.ARMS) and all(tools.values())
     again = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
     after = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in out.rglob("*") if path.is_file()}
-    assert again == record and after == before and calls.count(2) == total - settled
+    assert again == record and after == before and calls.count(2) == total - settled + control
 
 
 def test_the_run_folder_appears_with_its_state_and_lost_records_are_built_again(ran, tmp_path, monkeypatch):
@@ -1169,6 +1171,7 @@ def test_a_continued_run_is_bound_to_everything_that_can_change_an_answer(ran, t
     reserve, the set-aside, the cap and the time limit; any difference stops the run and says which."""
     out = tmp_path / "run"
     chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert re.fullmatch("[0-9a-f]{40}", chain.load(out / chain.PRIVATE / chain.STATE).get("checkout_commit", ""))
     change = dict(change)
     route = reader.ScriptedReader(RULES[:-1] if change.pop("route", None) else RULES)
     if change.pop("counter", None):
@@ -1176,8 +1179,9 @@ def test_a_continued_run_is_bound_to_everything_that_can_change_an_answer(ran, t
     if change.pop("judge", None):
         monkeypatch.setattr(marks.ScriptedJudge, "fingerprint", lambda self: "another judge")
     if change.pop("built", None):
-        digest = chain.digest
-        monkeypatch.setattr(chain, "digest", lambda path: "0" * 64 if Path(path).name == run.RECORD_NAME else digest(path))
+        read_bytes = Path.read_bytes
+        monkeypatch.setattr(Path, "read_bytes", lambda path: read_bytes(path) +
+                            (b" " if path.name == run.RECORD_NAME else b""))
     with pytest.raises(RehearsalError, match=f"another {re.escape(words)}$"):
         chain.chain(ran.base / "built", ran.path, out, route, marks.ScriptedJudge(), **change)
 
@@ -1492,3 +1496,634 @@ def test_stage2_readme_examples_run(ran, tmp_path):
         line = line.replace("python -B", shlex.quote(sys.executable) + " -B")
         done = subprocess.run(["/bin/bash", "-c", line], cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
         assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u0085"], ids=["U2028", "U0085"])
+def test_unicode_line_files_survive_kill_and_resume(main, tmp_path, separator):
+    case = {"turn": main.turn, "question": f"Which{separator}pier?", "expected": "blue pier",
+            "holds": 2, "kind": "old fact"}
+    path, built, out = tmp_path / "cases.jsonl", tmp_path / "built", tmp_path / "run"
+    path.write_text(json.dumps(case, ensure_ascii=False) + "\n", encoding="utf-8")
+    run.asof(main.b, main.b_payloads, path, built)
+    reply = f"The{separator}blue pier is open."
+    route = reader.ScriptedReader([{"question": case["question"], "steps": [{"reply": reply}]}])
+    import signal
+    home = tmp_path / "process-home"
+    home.mkdir()
+    env = {**os.environ, "HOME": str(home), "HERMES_HOME": str(home)}
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps([{ "question": case["question"], "steps": [{"reply": reply}]}]))
+    code = ("import os, signal, sys\nfrom pathlib import Path\n"
+            "from bench.instruments.memory_experiment import marks, run\n"
+            "original = marks.ScriptedJudge.mark\n"
+            "def killed(self, item):\n"
+            "    marker = Path(sys.argv[1])\n"
+            "    if not marker.exists():\n"
+            "        marker.write_text('killed once')\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return original(self, item)\n"
+            "marks.ScriptedJudge.mark = killed\n"
+            "sys.exit(run.main(sys.argv[2:]))\n")
+    command = [sys.executable, "-B", "-c", code, str(tmp_path / "killed"), "chain", "--built", str(built),
+               "--cases", str(path), "--out", str(out), "--reader", "scripted", "--reader-script", str(rules),
+               "--judge", "scripted"]
+    killed = subprocess.run(command, cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    resumed = subprocess.run(command, cwd=REPO, env=env, capture_output=True, text=True, timeout=120)
+    assert resumed.returncode == 0, resumed.stderr
+    record = chain.load(out / chain.PUBLIC)
+    judge = marks.ScriptedJudge()
+    private = out / chain.PRIVATE
+    with (private / "judge-input.jsonl").open() as stream:
+        items = [json.loads(line) for line in stream]
+    with (private / "person-sheet.jsonl").open() as stream:
+        sheet = [json.loads(line) for line in stream]
+    assert items and all(item["question"] == case["question"] and item["reply"] == reply for item in items)
+    assert record["drawn_for_person"] == len(sheet) == 1
+    assert sheet[0]["question"] == case["question"] and sheet[0]["reply"] == reply
+    for row in sheet:
+        row["person"] = "right"
+    filled = tmp_path / "filled.jsonl"
+    with filled.open("w") as stream:
+        marks.write_lines(stream, sheet)
+    assert chain.person(out, filled, json.loads((out / chain.PUBLIC).read_text())) == {"judge": (1, 0)}
+    assert chain.chain(built, path, out, route, judge) == record
+
+
+@pytest.mark.parametrize("expected, stale, reply, wanted", [
+    ("café", "", "The cafe\u0301 is open", "right"),
+    ("", "café", "The cafe\u0301 is open", "stale"),
+    ("", "", "The cafe\u0301 is open", "wrong"),
+])
+def test_scripted_judge_normalizes_both_answers(expected, stale, reply, wanted):
+    assert marks.ScriptedJudge().mark({"expected": expected, "stale": stale, "reply": reply,
+                                       "marks": list(marks.MARKS)}) == wanted
+
+
+def test_tail_renders_call_ids_in_every_arm(tmp_path):
+    db, home = tmp_path / "store.sqlite3", tmp_path / "home"
+    home.mkdir()
+    with fixture.Clock() as c, ExitStack() as stack:
+        w = fixture.Writer(db, home, c, stack)
+        for call in ("call-a", "call-b"):
+            w.say("s", "c", "assistant", "", tool_calls=[
+                {"id": call, "type": "function", "function": {"name": "f", "arguments": "{}"}}])
+        for call in ("call-b", "call-a"):
+            w.say("s", "c", "tool", "same result", tool_call_id=call, tool_name="f")
+        turn = w.say("s", "c", "user", "Question?")
+    asof.build(db, home / asof.PAYLOADS, turn, tmp_path / "built")
+    moment = prompt.Moment.from_folder(tmp_path / "built")
+    _, shown = prompts(moment, {"question": "Question?", "extra": {"text": "x", "written_at": moment.t_time - 1}})
+    tails = [p.sections["tail"] for p in shown.values()]
+    assert set(shown) == set(prompt.ARMS) - {"N"}
+    assert len(set(tails)) == 1
+    assert all(tails[0].count(call) == 2 for call in ("call-a", "call-b"))
+
+
+@pytest.mark.parametrize("change", ["case", "moment", "counts"])
+def test_chain_checks_stage1_links_before_running(ran, tmp_path, monkeypatch, change):
+    original = (ran.base / "built" / run.RECORD_NAME).read_bytes()
+    data = json.loads(original)
+    if change == "case":
+        data["cases"][0]["moment"] += 1
+    elif change == "moment":
+        data["moments"][0]["cases"] = []
+    else:
+        data["moments"][0]["messages"] += 1
+    record_path = ran.base / "built" / run.RECORD_NAME
+    monkeypatch.setattr(reader, "ask", lambda *a, **k: pytest.fail("reader reached invalid record"))
+    try:
+        record_path.write_text(json.dumps(data))
+        with pytest.raises(RehearsalError, match="record"):
+            chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
+                        marks.ScriptedJudge())
+        assert not (tmp_path / "run").exists()
+    finally:
+        record_path.write_bytes(original)
+
+
+def test_judge_exception_is_failed_run_with_private_cause(ran, tmp_path, monkeypatch):
+    judge, out = marks.ScriptedJudge(), tmp_path / "run"
+    def broken(item):
+        raise ValueError("synthetic judge fault")
+    monkeypatch.setattr(judge, "mark", broken)
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), judge)
+    judged = chain.load(out / chain.PRIVATE / chain.JUDGED)
+    assert judged and all(entry.get("cause") == "ValueError: synthetic judge fault" for entry in judged.values())
+    key = chain.load(out / chain.PRIVATE / "judge-key.json")
+    for i, arm in key.values():
+        assert record["cases"][i]["arms"][arm]["mark"] == marks.FAILED
+        assert record["cases"][i]["arms"][arm]["outcome"] == "judge error"
+    assert "synthetic judge fault" not in (out / chain.PUBLIC).read_text()
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_changed_moment_work_cannot_be_reused(ran, tmp_path, monkeypatch, restore):
+    out = tmp_path / "run"
+    path = run.folder(ran.base / "built", ran.cases[0]["turn"]) / asof.MOMENT
+    original, mark = path.read_bytes(), marks.ScriptedJudge.mark
+    def changed(self, item):
+        path.write_bytes(original + b" ")
+        return mark(self, item)
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", changed)
+    try:
+        with pytest.raises(RehearsalError, match="moment changed"):
+            chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+        if restore:
+            path.write_bytes(original)
+        else:
+            data = chain.load(ran.base / "built" / run.RECORD_NAME)
+            data["moments"][0]["sha256"].update(check.fingerprint(path.parent))
+            record_path = ran.base / "built" / run.RECORD_NAME
+            saved = record_path.read_bytes()
+            record_path.write_text(json.dumps(data))
+        monkeypatch.setattr(chain, "settle", lambda *a, **k: pytest.fail("reused poisoned run"))
+        with pytest.raises(RehearsalError, match="invalid|another|moment"):
+            chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    finally:
+        path.write_bytes(original)
+        if not restore and 'saved' in locals():
+            record_path.write_bytes(saved)
+
+
+def test_stage1_record_has_one_snapshot_for_selection_and_identity(ran, tmp_path, monkeypatch):
+    import hashlib
+    path = ran.base / "built" / run.RECORD_NAME
+    original, read_bytes, open_ = path.read_bytes(), Path.read_bytes, Path.open
+    seen = []
+    replacement = json.loads(original)
+    replacement["cases"][0].pop("moment")
+    replacement["cases"][0]["reason"] = asof.REASONS[0]
+    def changed():
+        seen.append(1)
+        path.write_text(json.dumps(replacement))
+    class Snapshot:
+        def __enter__(self):
+            import io
+            return io.StringIO(original.decode())
+        def __exit__(self, *exc):
+            changed()
+    def opening(self, *args, **kwargs):
+        if self == path and (args[0] if args else kwargs.get("mode", "r")) == "r":
+            return Snapshot()
+        return open_(self, *args, **kwargs)
+    def reading_bytes(self):
+        data = read_bytes(self)
+        if self == path:
+            changed()
+        return data
+    monkeypatch.setattr(Path, "open", opening)
+    monkeypatch.setattr(Path, "read_bytes", reading_bytes)
+    out = tmp_path / "run"
+    try:
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+        assert seen == [1]
+        assert chain.load(out / chain.PRIVATE / chain.STATE)["built"] == hashlib.sha256(original).hexdigest()
+    finally:
+        path.write_bytes(original)
+
+
+def test_resume_binds_harness_checkout_commit(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    state = chain.load(out / chain.PRIVATE / chain.STATE)
+    assert re.fullmatch("[0-9a-f]{40}", state.get("checkout_commit", ""))
+    monkeypatch.setattr(chain, "checkout_commit", lambda: "f" * 40)
+    with pytest.raises(RehearsalError, match="checkout commit"):
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+
+def test_interrupted_moment_rebuilds_saved_work(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    path = run.folder(ran.base / "built", ran.cases[0]["turn"]) / asof.MOMENT
+    original = path.read_bytes()
+    def interrupted(*args, **kwargs):
+        path.write_bytes(original + b" ")
+        raise KeyboardInterrupt
+    environ, settle = dict(os.environ), chain.settle
+    try:
+        with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):  # only this patch ends here
+            m.setattr(chain, "settle", interrupted)
+            chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    finally:
+        path.write_bytes(original)
+    assert chain.settle is settle and dict(os.environ) == environ  # nothing else of the test was put back
+    exported, export = [], prompt.export
+    monkeypatch.setattr(prompt, "export", lambda moment, target: (exported.append(moment.t_time),
+                                                               export(moment, target))[1])
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert record["complete"] and len(exported) == len(ran.before)
+
+
+@pytest.mark.parametrize("relative", ["bench/instruments/memory_experiment/chain.py", "tokens.py"])
+def test_resume_binds_uncommitted_source(ran, tmp_path, monkeypatch, relative):
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    original = Path.read_bytes
+    source = REPO / relative
+    monkeypatch.setattr(Path, "read_bytes", lambda p: original(p) + (b"\n# changed\n" if p == source else b""))
+    with pytest.raises(RehearsalError, match="checkout source"):
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert "checkout_source" not in (out / chain.PUBLIC).read_text()
+
+
+def test_saved_case_checks_its_moment_hash(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    path = out / chain.PRIVATE / chain.CASES / "case-0.json"
+    saved = chain.load(path)
+    saved["sha256"] = {"store": "wrong"}
+    chain.write(path, saved)
+    settled, settle = [], chain.settle
+    monkeypatch.setattr(chain, "settle", lambda *a, **k: (settled.append(a[5]), settle(*a, **k))[1])
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert settled == [0] and marks_of(record) == marks_of(ran.record)
+
+
+def test_inflight_hash_is_checked_before_reuse(ran, tmp_path):
+    out = tmp_path / "run"
+    chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    chain.write(out / chain.PRIVATE / "inflight.json", {"moment": ran.cases[0]["turn"], "sha256": {"store": "wrong"}})
+    with pytest.raises(RehearsalError, match="interrupted moment.*hash"):
+        chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+
+def test_export_checks_source_even_when_restored_before_chain_check(ran, tmp_path, monkeypatch):
+    export = prompt.export
+    def changed(moment, path):
+        original = moment.db.read_bytes()
+        try:
+            with closing(sqlite3.connect(moment.db)) as conn, conn:
+                conn.execute("UPDATE messages SET content = 'changed export text'")
+            return export(moment, path)
+        finally:
+            moment.db.write_bytes(original)
+    monkeypatch.setattr(prompt, "export", changed)
+    with pytest.raises(RehearsalError, match="export.*moment|moment.*export"):
+        chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+
+def test_export_moment_binding_is_checked_before_reuse(main, tmp_path, monkeypatch):
+    private = tmp_path / "private"
+    private.mkdir()
+    turn = main.turn
+    with main.moment:
+        chain.moment_records(main.moment, private, turn)
+        path = private / f"export-{turn}.jsonl"
+        chain.write(path.with_name(path.name + ".moment.json"), {"store": "wrong"})
+        exported, export = [], prompt.export
+        monkeypatch.setattr(prompt, "export", lambda *a: (exported.append(1), export(*a))[1])
+        chain.moment_records(main.moment, private, turn)
+    assert exported == [1]
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "invalid"])
+def test_chain_uses_public_loader_for_invalid_stage1(ran, tmp_path, bad):
+    path = ran.base / "built" / run.RECORD_NAME
+    original = path.read_bytes()
+    try:
+        path.write_bytes(b'{"cases":[],' + original[1:] if bad == "duplicate" else b'{broken')
+        with pytest.raises(RehearsalError, match="record.json field JSON is invalid or has duplicate keys"):
+            chain.chain(ran.base / "built", ran.path, tmp_path / "run", reader.ScriptedReader(RULES),
+                        marks.ScriptedJudge())
+        assert not (tmp_path / "run").exists()
+    finally:
+        path.write_bytes(original)
+
+
+@pytest.mark.parametrize("failure", ["missing", "override", "failed"])
+def test_checkout_git_failure_has_clear_refusal(monkeypatch, failure):
+    def broken(*a, **k):
+        if failure == "missing":
+            raise FileNotFoundError("git")
+        raise subprocess.CalledProcessError(128, "git")
+    if failure == "override":
+        monkeypatch.setenv("GIT_DIR", "/nonexistent-generated-git-dir")
+    monkeypatch.setattr(subprocess, "run", broken)
+    with pytest.raises(RehearsalError, match="checkout.*[Gg]it|[Gg]it.*checkout"):
+        chain.checkout_commit()
+
+
+def test_chain_docstring_names_interrupted_work():
+    assert "in-progress marker" in chain.__doc__
+    assert "export" in chain.__doc__ and "unfinished case" in chain.__doc__
+
+
+@pytest.mark.parametrize("phase", ["resume", "final", "export-start", "export-end"])
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_fingerprint_read_failure_respects_run_boundary(ran, tmp_path, monkeypatch, phase, error):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    if phase == "resume":
+        invoke()
+    before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    digest = check.digest
+    export = prompt.export
+    active = phase == "resume"
+    fired = []
+    def failing(path, *args, **kwargs):
+        if active and not fired:
+            fired.append(1)
+            raise error("synthetic private path")
+        return digest(path, *args, **kwargs)
+    def exporting(*args, **kwargs):
+        nonlocal active
+        active = phase == "export-start"
+        if phase == "export-end":
+            # The start fingerprint hashes the store and moment, then the end check starts.
+            calls = []
+            def ending(path, *a, **k):
+                calls.append(1)
+                if len(calls) == 3:
+                    fired.append(1)
+                    raise error("synthetic private path")
+                return digest(path, *a, **k)
+            monkeypatch.setattr(check, "digest", ending)
+        return export(*args, **kwargs)
+    def judging(self, item):
+        nonlocal active
+        active = phase == "final"
+        return "wrong"
+    monkeypatch.setattr(check, "digest", failing)
+    monkeypatch.setattr(prompt, "export", exporting)
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", judging)
+    with pytest.raises(RehearsalError, match="moment") as caught:
+        invoke()
+    assert fired and "synthetic private path" not in str(caught.value)
+    if phase == "resume":
+        assert {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+        monkeypatch.setattr(check, "digest", digest)
+        assert invoke()["complete"]
+        return
+    assert chain.load(out / chain.PRIVATE / "invalid.json")
+    monkeypatch.setattr(check, "digest", digest)
+    with pytest.raises(RehearsalError, match="invalid"):
+        invoke()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("mistake", ["wrong-build", "copy-times", "changed-moment"])
+def test_initial_moment_refusal_leaves_run_unchanged(ran, tmp_path, monkeypatch, stopped, mistake):
+    built, out = ran.base / "built", tmp_path / "run"
+    def invoke(source=built):
+        return chain.chain(source, ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    if stopped:
+        ask, calls = reader.ask, []
+        def interrupt(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 9:
+                raise KeyboardInterrupt
+            return ask(*args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "ask", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                invoke()
+    else:
+        invoke()
+    before = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    source = built
+    if mistake != "changed-moment":
+        source = tmp_path / "other-built"
+        shutil.copytree(built, source)
+    moment = run.folder(source, ran.cases[0]["turn"])
+    if mistake == "copy-times":
+        payload = next((moment / asof.HOME / asof.PAYLOADS).iterdir())
+        saved = payload.stat()
+        os.utime(payload, ns=(saved.st_atime_ns, saved.st_mtime_ns + 1_000_000_000))
+        assert check.fingerprint(moment) != ran.before[ran.cases[0]["turn"]]
+    else:
+        path = moment / asof.MOMENT
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+    try:
+        with pytest.raises(RehearsalError, match="moment.*record"):
+            invoke(source)
+    finally:
+        if mistake == "changed-moment":
+            path.write_bytes(original)
+    assert {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+    def stable(value):
+        if isinstance(value, dict):
+            return {k: stable(v) for k, v in value.items() if k not in chain.TIMES}
+        if isinstance(value, list):
+            return [stable(v) for v in value]
+        return value
+    got = stable(invoke())
+    assert ("abandoned" in got) == stopped  # fix2 III: what ran in the case cut off is counted apart
+    got.pop("abandoned", None)
+    assert got == stable(ran.record)
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_verify_fingerprint_read_failure_refuses(main, monkeypatch, error):
+    expected = check.fingerprint(main.rebuilt)
+    def failing(*args):
+        raise error("synthetic private path")
+    monkeypatch.setattr(check, "digest", failing)
+    assert check.verify(main.rebuilt, expected=expected) == ["the artifact does not match its record"]
+
+
+def test_second_interruption_preserves_case_exclusion(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    invoke()
+    private = out / chain.PRIVATE
+    turn = ran.cases[0]["turn"]
+    chain.write(private / "inflight.json", {"moment": turn, "case": 0, "sha256": ran.before[turn]})
+    original = chain.moment_records
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(chain, "moment_records", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        invoke()
+    monkeypatch.setattr(chain, "moment_records", original)
+    settled, settle = [], chain.settle
+    monkeypatch.setattr(chain, "settle", lambda *a, **k: (settled.append(a[5]), settle(*a, **k))[1])
+    invoke()
+    assert settled == [0]
+
+
+def test_judge_failure_is_private_and_its_reply_stays_drawn(ran, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    def broken(self, item):
+        raise ValueError("synthetic judge fault")
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", broken)
+    record = chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    key = chain.load(out / chain.PRIVATE / "person-key.json")
+    replies = sum(e.get("outcome") in ("reply", "judge error") for row in record["cases"] for e in row["arms"].values())
+    assert len(key) == math.ceil(replies / 10)  # fix2 III: drawn from the replies; a failed judging changes nothing
+    for row in record["cases"]:
+        saved = chain.load(out / chain.PRIVATE / chain.CASES / f"case-{row['case']}.json")
+        for arm, entry in row["arms"].items():
+            if entry.get("outcome") == "judge error":
+                assert saved["arms"][arm]["entry"] == entry
+
+
+@pytest.mark.parametrize("drop", ["hash", "inflight"])
+def test_regenerated_case_rebuilds_person_sheet_and_key(ran, tmp_path, monkeypatch, drop):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    invoke()
+    private = out / chain.PRIVATE
+    if drop == "hash":
+        path = private / chain.CASES / "case-0.json"
+        saved = chain.load(path)
+        saved["sha256"] = {}
+        chain.write(path, saved)
+    else:
+        turn = ran.cases[0]["turn"]
+        chain.write(private / "inflight.json", {"moment": turn, "case": 0, "sha256": ran.before[turn]})
+    chain.write(private / "person-key.json", {"stale": {}})
+    (private / "person-sheet.jsonl").write_text('{"id":"stale"}\n')
+    sheet, calls = marks.sheet, []
+    monkeypatch.setattr(marks, "sheet", lambda *a, **k: (calls.append(1), sheet(*a, **k))[1])
+    invoke()
+    assert calls == [1]
+    assert "stale" not in chain.load(private / "person-key.json")
+    assert all(json.loads(line)["id"] != "stale"
+               for line in (private / "person-sheet.jsonl").read_text().splitlines())
+
+
+@pytest.mark.parametrize("source", ["moment", "payload"])
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_moment_content_read_failure_invalidates(ran, tmp_path, monkeypatch, source, error):
+    out = tmp_path / "run"
+    built = ran.base / "built"
+    reading_bytes, reading_text = Path.read_bytes, Path.read_text
+    fired = []
+    def fail(path):
+        if not fired and ((source == "moment" and path.name == asof.MOMENT) or
+                          (source == "payload" and path.parent.name == asof.PAYLOADS)):
+            fired.append(1)
+            raise error("synthetic private path")
+    def read_bytes(path):
+        fail(path)
+        return reading_bytes(path)
+    def read_text(path, *a, **k):
+        fail(path)
+        return reading_text(path, *a, **k)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(RehearsalError, match="moment") as caught:
+        chain.chain(built, ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    assert fired and "synthetic private path" not in str(caught.value)
+    assert chain.load(out / chain.PRIVATE / "invalid.json")
+    with pytest.raises(RehearsalError, match="invalid"):
+        chain.chain(built, ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+
+@pytest.mark.parametrize("target", ["person-key.json", "person-sheet.jsonl", "person-source.json"])
+@pytest.mark.parametrize("after", [False, True])
+def test_missing_person_key_rebuild_survives_each_replacement(ran, tmp_path, monkeypatch, target, after):
+    out = tmp_path / "run"
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    invoke()
+    private = out / chain.PRIVATE
+    (private / "person-key.json").unlink()
+    replace = os.replace
+    fired = []
+    def interrupted(src, dst):
+        stop = Path(dst).name == target and not fired
+        # Invalidating the binding is allowed to finish; stop at publication instead.
+        if target == "person-source.json" and chain.load(src) is None:
+            stop = False
+        if stop and not after:
+            fired.append(1)
+            raise RuntimeError("interrupted replacement")
+        replace(src, dst)
+        if stop and after:
+            fired.append(1)
+            raise RuntimeError("interrupted replacement")
+    monkeypatch.setattr("os.replace", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted replacement"):
+        invoke()
+    assert fired
+    def matching():
+        sheet = [json.loads(line) for line in (private / "person-sheet.jsonl").read_text().splitlines()]
+        key = chain.load(private / "person-key.json", {})
+        return {row["id"] for row in sheet} == set(key)
+    assert chain.load(private / "person-source.json") is None or matching()
+    monkeypatch.setattr("os.replace", replace)
+    assert invoke()["complete"] and matching()
+
+
+def test_person_rejects_rows_missing_from_key(ran, tmp_path):
+    row = json.loads((ran.out / chain.PRIVATE / "person-sheet.jsonl").read_text().splitlines()[0])
+    row.update(id="unknown-row", person=row["marks"][0])
+    filled = tmp_path / "filled.jsonl"
+    filled.write_text(json.dumps(row) + "\n")
+    with pytest.raises(RehearsalError, match="row.*key"):
+        chain.person(ran.out, filled, json.loads((ran.out / chain.PUBLIC).read_text()))
+
+
+@pytest.mark.parametrize("content", ["{", "[]", "null", "{}", '{"session":"s"}', b"\xff"])
+def test_malformed_moment_read_invalidates_even_after_restoration(ran, tmp_path, monkeypatch, content):
+    out = tmp_path / "run"
+    reading = Path.read_text
+    fired = []
+    def read_text(path, *args, **kwargs):
+        if path.name == asof.MOMENT and not fired:
+            fired.append(1)
+            return content.decode("utf-8") if isinstance(content, bytes) else content
+        return reading(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+    with pytest.raises(RehearsalError, match="moment changed"):
+        invoke()
+    assert fired and chain.load(out / chain.PRIVATE / "invalid.json")
+    monkeypatch.setattr(Path, "read_text", reading)
+    with pytest.raises(RehearsalError, match="invalid"):
+        invoke()
+
+
+# Bot round 1 (pull request 3713): each case below failed on the head the round reviewed.
+
+
+def test_a_failed_judging_of_a_case_done_anew_is_not_repeated_under_its_old_id(ran, tmp_path, monkeypatch):
+    """A case done anew gets new blind ids: a failed judging saved under an old id stays in the record of
+    judgings and is not tried again (before, the continued run failed on it every time)."""
+    out = tmp_path / "run"
+    private = out / chain.PRIVATE
+
+    def invoke():
+        return chain.chain(ran.base / "built", ran.path, out, reader.ScriptedReader(RULES), marks.ScriptedJudge())
+
+    real = marks.ScriptedJudge.mark
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", lambda self, item: (_ for _ in ()).throw(ValueError("fault")))
+    invoke()
+    path = private / chain.CASES / "case-0.json"
+    old = {line["id"] for line in chain.load(path)["arms"].values()}
+    assert any("cause" in chain.load(private / chain.JUDGED)[i] for i in old & set(chain.load(private / chain.JUDGED)))
+    saved = chain.load(path)
+    saved["sha256"] = {}  # case 0 is done anew
+    chain.write(path, saved)
+    monkeypatch.setattr(marks.ScriptedJudge, "mark", real)
+    before = chain.load(private / chain.JUDGED)
+    record = invoke()
+    new = {line["id"] for line in chain.load(path)["arms"].values()}
+    judged = chain.load(private / chain.JUDGED)
+    assert old.isdisjoint(new) and all("cause" not in judged[i] for i in new & set(judged))
+    assert {i: judged[i] for i in old & set(before)} == {i: before[i] for i in old & set(before)}  # kept as they were
+    assert record["complete"]
+
+
+def test_a_person_key_ahead_of_its_record_is_refused(ran, tmp_path):
+    """The person's key and the published record must hold the same machine marks: a key written ahead of its
+    record (a continued run read in between, or cut off there) is refused, never compared half new."""
+    out = tmp_path / "copy"
+    shutil.copytree(ran.out, out)
+    key = json.loads((out / chain.PRIVATE / "person-key.json").read_text())
+    rows = [json.loads(line) for line in (out / chain.PRIVATE / "person-sheet.jsonl").read_text().splitlines()]
+    filled = tmp_path / "filled.jsonl"
+    filled.write_text("".join(json.dumps({**row, "person": row["marks"][0]}) + "\n" for row in rows))
+    assert "Person against" in chain.reading(out, filled)
+    first = rows[0]["id"]
+    key[first] = {**key[first], "mark": next(m for m in rows[0]["marks"] if m != key[first]["mark"]), "by": "judge"}
+    chain.write(out / chain.PRIVATE / "person-key.json", key)
+    with pytest.raises(RehearsalError, match="differ"):
+        chain.reading(out, filled)

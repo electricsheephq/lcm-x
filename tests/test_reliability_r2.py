@@ -1019,7 +1019,7 @@ def test_ci_gate_issue_transports_scope_an_acp_only_exemption(monkeypatch):
 
 def test_ci_gate_held_composite_issue_declares_nothing_on_the_pinned_hosts():
     """#821 (a held composite vs its durable parts after a crash on rotation) was declared on r34.4 and upstream-uid
-    only. Both retired with the Hermes 1.0.3 floor (#3586), so a FAIL on either pinned host gates."""
+    only. Both retired with the Hermes 1.0.3 floor (#3586), so a FAIL on any pinned host gates."""
     fail = {"verdict": "FAIL", "targets": [519, 549, 821, 861], "failed_bars": {"B1": {}, "B3": {}, "B4": {}, "B5": {}, "B8": {}}}
     assert 821 not in cells.ISSUES and 821 not in cells.ISSUE_HOSTS
     for host in json.loads(ci.CI_HOSTS.read_text())["hosts"]:
@@ -1030,11 +1030,11 @@ def test_ci_gate_held_composite_issue_declares_nothing_on_the_pinned_hosts():
 def test_p8_controls_must_be_scorable_in_process_on_the_pinned_hosts():
     """#866, #3586: a missing or UNSUPPORTED P8 control row on a pinned host gates in-process; on acp-process every
     pinned host is viewer-only and the controls may report UNSUPPORTED."""
-    assert controls.P8_MUST_SUPPORT == {None: ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-main"),
+    assert controls.P8_MUST_SUPPORT == {None: ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "upstream-main"),
                                         "acp-process": ()}
     assert set(controls.P8_MUST_SUPPORT[None]) == set(json.loads(ci.CI_HOSTS.read_text())["hosts"])
-    for host, gates in (("upstream-v1.0.3", True), ("upstream-v1.0.5", True), ("upstream-main", True),
-                        ("another-host", False)):
+    for host, gates in (("upstream-v1.0.3", True), ("upstream-v1.0.5", True), ("upstream-v1.0.7", True), ("upstream-v1.0.8", True),
+                        ("upstream-main", True), ("another-host", False)):
         for transport in (None, "acp-process"):
             unsupported = {cell: {"verdict": "UNSUPPORTED", "failed_bars": {}} for cell in controls.P8_CONTROLS}
             rows = [{**r, "host": host} for r in full_set(transport, **unsupported)]

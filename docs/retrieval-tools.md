@@ -682,7 +682,24 @@ Sections are newest first and fit within 20,000 serialized characters.
 are listed in `more_days` and counted in `total_sections`. The same limit bounds
 summary leads across the sections and the top-level `leads` list, with extra node
 IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
-or an uncovered message with `lcm_expand(store_id=...)`. Complete legacy answers
+or an uncovered message with `lcm_expand(store_id=...)`. Open omitted summary
+parts through their leads.
+When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls
+with the supplied `session_id`, `time_from` and `time_to`. Page with `next_cursor`
+as `after_store_id` until done. Each call reads a range in one session and may
+return messages from other days.
+If uncovered messages were left out and `uncovered.load_rest` is missing, ask
+`lcm_recent` for that single day. The call may be missing because there was no
+room, or because the lookup failed or ran out of time.
+Replayed rows are also listed on the day of their trusted host time. These bounds
+use the same trusted host time or stored-time fallback as `lcm_load_session`.
+Proven head copies may be omitted by `lcm_load_session`.
+A `partial` entry gives a lower bound on the range to read in a sampled or
+uncertain section. `load_rest_more_sessions` counts additional sessions without
+a named call. That count is also a lower bound for a partial section.
+A very busy day may omit messages whose host time lies on another day.
+Sessions that the sample did not show may also be missing.
+Complete legacy answers
 keep their original bytes. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
 unless it serves the same rollup itself.

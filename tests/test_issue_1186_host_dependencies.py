@@ -109,6 +109,24 @@ def test_allocated_measurement_counts_hardlinks_once(tmp_path):
     assert allocated_bytes(tmp_path) == first.stat().st_blocks * 512
 
 
+def test_allocated_measurement_ignores_disappearing_files(tmp_path, monkeypatch):
+    first = tmp_path / "one"
+    first.write_bytes(b"x" * 8192)
+    vanishing = tmp_path / "vanishing"
+    vanishing.write_bytes(b"x" * 4096)
+
+    original_walk = os.walk
+
+    def fake_walk(root, *args, **kwargs):
+        for directory, dirs, files in original_walk(root, *args, **kwargs):
+            if vanishing.exists():
+                vanishing.unlink()
+            yield directory, dirs, sorted(files, key=lambda name: name != "vanishing")
+
+    monkeypatch.setattr(os, "walk", fake_walk)
+    assert allocated_bytes(tmp_path) == first.stat().st_blocks * 512
+
+
 def test_approved_archive_digests_cover_exactly_the_pinned_hosts():
     import importlib.util
     spec = importlib.util.spec_from_file_location("dependency_probe", REPO / "bench/instruments/reliability/dependency_probe.py")
@@ -124,7 +142,7 @@ def test_workflow_keeps_exact_host_arms_and_failure_artifacts():
     workflow = (REPO / ".github/workflows/real-host.yml").read_text()
     assert "dependency-qualification:" in workflow
     qualification = workflow.split("  dependency-qualification:", 1)[1]
-    assert "host: [upstream-v1.0.3, upstream-v1.0.5, upstream-main]" in qualification
+    assert "host: [upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, upstream-main]" in qualification
     assert "route: [native, installer]" in qualification
     assert "bench.instruments.reliability.ci prep" in qualification
     assert "tests/test_issue_1186_host_dependencies.py" in qualification

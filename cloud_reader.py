@@ -6,7 +6,10 @@ import ast
 from concurrent.futures import Future, wait
 from contextlib import closing
 import copy
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import hashlib
 import json
 import os
@@ -209,7 +212,7 @@ def removed_sha256(copy_folder):
 
 
 class Child:
-    def __init__(self, argv, budget, folder=None):
+    def __init__(self, argv, budget, folder=None, *, days_from=None):
         self.fd = None
         self.process = None
         self.guard = threading.Lock()
@@ -223,8 +226,12 @@ class Child:
                 mode, held = folder.lstat(), os.fstat(self.fd)
                 if not stat.S_ISDIR(mode.st_mode) or (mode.st_dev, mode.st_ino) != (held.st_dev, held.st_ino):
                     raise ValueError('bad view folder')
+            env = os.environ.copy()
+            env.pop('LCMX_DAYS_FROM', None)
+            if days_from is not None:
+                env['LCMX_DAYS_FROM'] = days_from
             self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=subprocess.DEVNULL, close_fds=True)
+                                            stderr=subprocess.DEVNULL, close_fds=True, env=env)
         except Exception:
             self.close()
             raise
@@ -347,7 +354,8 @@ class Replica:
         if self.pending:
             self.status = 'ok' if self.child else 'warming'
             return
-        self.pending = Child(reader_args(self.argv, folder), self.budget, folder)
+        self.pending = Child(reader_args(self.argv, folder), self.budget, folder,
+                             days_from=self.argv[self.argv.index('--hermes-home') + 1])
         self.target, self.target_folder, self.target_digests = generation, folder, digests
         self.probe = Future()
         child, probe = self.pending, self.probe
@@ -657,6 +665,7 @@ class Merger:
 
 
 def main():
+    os.environ.pop('LCMX_DAYS_FROM', None)  # Also keep the local exec fallbacks on their own calendar.
     try:
         argv = json.loads(os.environ['LCMX_LOCAL_READER_CMD'])
         if not isinstance(argv, list) or not argv or not all(isinstance(v, str) for v in argv):

@@ -24,6 +24,7 @@ from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
 from .sqlite_util import _sqlite_savepoint
+from .summary_prefix import is_cover_note
 from .summary_stamps import strip_leading_coverage_lines
 from .tokens import count_tokens
 
@@ -310,6 +311,8 @@ def _scope_frontier_staged(
         candidates: list[CoverageNode] = []
         meta: dict[int, dict[str, object]] = {}
         for row in rows:
+            if is_cover_note(row[2]):
+                continue
             node_id = int(row[0])
             source_type = str(row[4] or "")
             source_node_ids: tuple[int, ...] = ()

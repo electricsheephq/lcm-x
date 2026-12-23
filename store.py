@@ -40,6 +40,7 @@ from .db_bootstrap import (
     mark_migration_step_complete,
     hold_store_locks,
     put_store_on_host_list,
+    register_store_check_name,
     release_store_locks,
     refuse_schema_version_too_new,
     run_versioned_migrations,
@@ -1037,6 +1038,9 @@ class MessageStore:
         self._ingest_prelock_state = None
         self.db_path = Path(db_path)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
+        if str(self.db_path) != ":memory:":
+            register_store_check_name(self.db_path)
+            register_store_check_name(self.db_identity)  # the owner probe opens the resolved path
         if store_guard is not None:
             store_guard(self.db_identity)
         if not require_existing_db():
@@ -1613,6 +1617,17 @@ class MessageStore:
             store_ids,
         ).fetchall()
         return {row[0]: self._row_to_dict(row) for row in rows}
+
+    def get_batch_chunked(self, store_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+        """Read a large set of store IDs, preserving get_batch's store-ID order."""
+        if len(store_ids) <= 500:
+            return self.get_batch(store_ids)
+        ids = sorted(set(store_ids))
+        rows = {}
+        with self._read_snapshot():
+            for start in range(0, len(ids), 500):
+                rows.update(self.get_batch(ids[start:start + 500]))
+        return rows
 
     @contextmanager
     def _read_snapshot(self):
@@ -2718,6 +2733,14 @@ class MessageStore:
         if not row:
             return None, None
         return row[0], row[1]
+
+    def get_time_bounds_json(self, store_ids: List[int]) -> tuple[float | None, float | None]:
+        """Read time bounds for a large source list using one SQL parameter."""
+        return self._conn.execute(
+            "SELECT MIN(timestamp), MAX(timestamp) FROM messages "
+            "WHERE store_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(store_ids),),
+        ).fetchone()
 
     # -- Metadata key/value JSON --------------------------------------------
 

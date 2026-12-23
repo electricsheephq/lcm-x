@@ -15,6 +15,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.host_uid_emit import identity_emit_enabled
 from hermes_lcm.stuck_window import _candidate_text
+from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants import test_issue_2819_escape_memo_eviction as field
 from tests.invariants import test_issue_2819_trimmed_store as trimmed_store
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
@@ -892,3 +893,33 @@ def test_t_spent_candidate_is_not_offered(stalled, lines):
     assert "nothing to reset" in _dry(engine).lower()
     assert "nothing to reset" in handle_lcm_command(COMMAND + " apply", engine).lower()
     assert _snapshot(engine) == before
+
+
+def test_forced_reset_retry_flags_a_fitting_recovery_floor(stalled, lines, monkeypatch):
+    engine, view = stalled
+    _arm(engine)
+    _, published = _pass(engine, view, lines)
+    engine.record_rejected_compaction()
+    engine.note_turn_complete()
+    newest = next(row for row in reversed(view) if row["role"] == "user")
+    engine._config.max_assembly_tokens = 100_000
+    cap = 100
+    monkeypatch.setattr(engine, "_overflow_recovery_assembly_cap", lambda **kwargs: cap)
+    assemble = engine._assemble_context
+
+    # Inject loss in the ordinary assembly while leaving the reset and recovery paths real.
+    def summary_only_on_first_assembly(*args, **kwargs):
+        if kwargs.get("assembly_cap_override") == cap and not kwargs.get("stub_over_cap_tool_results"):
+            assert engine._compress_forced_overflow is True
+            return [{"role": "user", "content": "[Recent Summary] only", "display_metadata": {"model_only": True}}]
+        return assemble(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_assemble_context", summary_only_on_first_assembly)
+    result = engine.compress(view, current_tokens=500_000, bypass_cooldown=True)
+
+    assert newest["content"] in [row["content"] for row in result if row["role"] == "user"], result
+    assert _frontier(engine) == published["frontier"]
+    assert engine._last_compression_status == "sanitized"
+    assert engine._recovery_floor_shortfall is True
+    assert count_messages_tokens(result) <= cap
+    assert engine.get_status()["overflow_recovery_failed"] is True

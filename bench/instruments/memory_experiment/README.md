@@ -5,8 +5,8 @@ closed copy of an LCM-X store, its folder of saved tool results and a file of ca
 store for each moment T (the point just before a person's message), holding what the copy held at T. Stage 2
 (D4 to D8 and "Reading", [below](#stage-2-prompt-arms-reader-marks)): on those stores it builds each arm's prompt,
 lets a reader answer with the arm's tools, marks the reply and reads the result. No product code change; every
-step opens the stores with the product's read-only classes. In this checkout the reader and the judge are
-scripted stand-ins: no model, no network.
+step opens the stores with the product's read-only classes. The scripted routes use no model and no network.
+The `claude-p` route sends the prompts and tool answers of a case to its provider.
 
 ## What it does
 
@@ -36,22 +36,37 @@ scripted stand-ins: no model, no network.
 - **Every row left out is counted:** `record.json` holds, per moment, `left_out` by kind (messages, summaries,
   links, relations, saved results) and fixed reason (`asof.LEFT`), with absent file references counted separately as `absent_references`, so that what is kept and what is left out add
   up to the source. A summary that falls because a source fell is counted under its source's reason.
-- **Left empty:** lifecycle state, ledgers, rollups, vectors, notes and assertions, query views, trajectories,
+- **Left empty:** lifecycle state, ledgers, rollups, vectors (unless requested below), notes and assertions, query views, trajectories,
   every other metadata key. A table the builder does not know that holds rows stops the run.
+- **Optional vectors:** add `--carry-vectors` to stage 1's `asof` command to copy all embedding profiles and the
+  summary embedding metadata, vector and binary rows for kept node ids. Chunk metadata is copied for kept
+  message store ids, and chunk vector and binary rows for chunk ids in that kept metadata. The product creates
+  the seven tables. Nothing is embedded anew. This is a counterfactual: every kept row has the vector it has
+  in the source store today, whatever the date of embedding. The source's `embedding_catchup:*` receipts are
+  copied verbatim; other embedding-related tables stay empty or absent. Build and verify refuse a moment when
+  the product's catch-up gate would disable recall for an active FastEmbed profile with kept corpus rows
+  (`carried vectors unavailable`). The reader needs a matching embedding profile and query provider.
 - **Indexes** are filled by the product's own triggers, checked with the full-text `integrity-check` (rank 1),
-  and the store is closed in rollback-journal mode and opened once with `probe_capabilities`.
+  and the store is closed in rollback-journal mode and opened once with `probe_capabilities`. Carried vectors
+  are checked against the kept node and message ids.
 
 Each case left out gets one fixed reason (`asof.REASONS`). `record.json` is public: ids, counts and reasons only,
 checked against an allowlist; it also holds the SHA-256 of the case file and, per moment, the SHA-256 of the store, of the moment file and of the
 folder of saved results (names, bytes, file times), and a hash of the moment's own counts. `verify` refuses a
 folder that does not match them, an entry whose counts do not match their hash, and counts that differ from what
-the rebuilt store shows by itself; a copy of the output must keep the file times.
+the rebuilt store shows by itself; a copy of the output must keep the file times. Both the moment file and the
+public record contain `vector_counts` (one count per table, including zero) when vectors were carried.
+The field is absent with the default-off setting. The existing store, moment and record hashes bind these rows
+and counts, and `verify` checks the counts and rejects vector rows whose node or message is absent.
 Everything else in the output folder is private (mode 600/700). The output folder may not lie inside a live
-profile or inside this repository.
+profile or inside this repository. To tell, the commands test whether a file named `config.yaml` exists in each
+folder above the store's copy, the saved results and the output folder (the account's home among them when the
+scratch folder lies under it): an existence test only, nothing is opened (`exact_rerun_rehearsal/safety.py:55`).
 
 ## What a store cannot show (today's state, limited to what existed before T)
 
-- A summary repaired after T keeps today's wording, size and producer (`summary_node_provenance`).
+- A kept summary may carry wording written after T because a level-3 repair keeps its identity and dates, and
+  the stored data cannot show which summaries were repaired.
 - "Created before T" is read as "published before T where the store records it": a summary's time is the later
   of its creation and its provenance row's time. A summary prepared before T and published after it, with no
   provenance row (the product writes one only with an escalation level), keeps its creation time and is kept.
@@ -92,21 +107,21 @@ profile or inside this repository.
 Found by running the reader's five tools under a traced `time.time` and by searching the modules they load
 for `time.time`, `time_ns`, `datetime.now`, `utcnow`, `strftime('%s','now')`, `unixepoch(`, `CURRENT_TIMESTAMP`
 and `datetime('now')`; `time_ns` used only to name new files is left out:
-- Python wall clock in ranking: `store.py:390`, `store.py:407`, `store.py:419` (message hybrid and FTS sort keys),
-  `dag.py:94`, `dag.py:110`, `dag.py:123` (summary sort keys), `tools.py:158` (combined sort key),
-  `tools.py:4983` and `tools.py:5794` (`lcm_recall`).
-- The database's own clock, `strftime('%s','now')`, in hybrid ranking SQL: `store.py:367`, `store.py:3783`,
+- Python wall clock in ranking: `store.py:391`, `store.py:408`, `store.py:420` (message hybrid and FTS sort keys),
+  `dag.py:94`, `dag.py:110`, `dag.py:123` (summary sort keys), `tools.py:159` (combined sort key),
+  `tools.py:4989` and `tools.py:5800` (`lcm_recall`).
+- The database's own clock, `strftime('%s','now')`, in hybrid ranking SQL: `store.py:368`, `store.py:3806`,
   `dag.py:79`. Freezing Python's clock does not change these.
 - Calendar "now" for relative dates and day windows: `rollup_periods.py:367`, `recent.py:480` (`lcm_recent`),
   `summary_stamps.py:203` (dated summary lines in the prompt), `inspect_tools.py:349` (stale-rollup age).
 - Saved-result lookup by call id: `externalize.py:1436` (`time_ns`, which decides whether a file has settled).
-- File times: `tools.py:1779` orders old-style saved-result names (without a date in the name) by the file's
+- File times: `tools.py:1785` orders old-style saved-result names (without a date in the name) by the file's
   modification time; the build keeps those times when it copies.
-- Not on the five tools' path, listed for stage 2 to judge: `tools.py:6266` and `tools.py:6286` (embedding
+- Not on the five tools' path, listed for stage 2 to judge: `tools.py:6272` and `tools.py:6292` (embedding
   health, read by the doctor command), `adaptive_retrieval.py:771` (how long an adaptive retrieval state lives,
-  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:619`
+  in the engine), `query_view_store.py:586` (query views, left empty in the new store), `command.py:622`
   (retention scan). Stamps that only write a new row's time are left out.
-- Deadlines use `time.monotonic` (for example `tools.py:496`); they bound work, not what counts as now.
+- Deadlines use `time.monotonic` (for example `tools.py:497`); they bound work, not what counts as now.
 
 ## What the copy needs
 
@@ -122,7 +137,11 @@ From the repository root, with `SCRATCH` an isolated scratch folder holding an e
 `PAYLOADS` the copied `lcm-large-outputs` folder, `CASES` the private case file and a fresh `$SCRATCH/out`:
 
 ```bash
-sqlite3 -readonly "$STORE" "PRAGMA integrity_check; SELECT value FROM metadata WHERE key='schema_version';"
+sqlite3 -init /dev/null -readonly "file:$STORE?mode=ro&immutable=1" "PRAGMA temp_store=MEMORY; SELECT CASE \
+  WHEN (SELECT group_concat(integrity_check) FROM pragma_integrity_check) = 'ok' AND v GLOB '[0-9]*' AND NOT v \
+  GLOB '*[^0-9]*' AND length(v) < 10 AND length(CAST(v AS BLOB)) = length(v) THEN 'integrity ok; schema version ' \
+  || v ELSE 'the SQLite check failed' END FROM (SELECT (SELECT value FROM metadata WHERE key = 'schema_version') \
+  AS v);" 2>/dev/null || echo "the SQLite check failed"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run survey \
   --store "$STORE" --cases "$CASES"
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run asof \
@@ -130,6 +149,9 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --rule bench/instruments/memory_experiment/RULE.md
 HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run verify \
   --out "$SCRATCH/out"
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run measure \
+  --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/measure" \
+  --rule bench/instruments/memory_experiment/RULE.md --limit 10
 ```
 
 Each moment's store is `out/moment-<turn>/store.sqlite3`; open it with `home` beside it as the Hermes home so the
@@ -143,12 +165,222 @@ many of the person's turns (or of the cases' turns) this store would lose to the
 The `--cases` option for `survey` is optional. To also scan for marker words, add `--words "$PRIVATE_WORDS_FILE"`
 to `verify`, setting `PRIVATE_WORDS_FILE` to a private file of words first.
 
+For work that needs a moment only briefly, `asof.each_moment(store, payloads, turns, work, visit,
+carry_vectors=False)` builds from one shared source index in the given order, in a fresh work folder.
+It checks each moment and calls `visit(folder, counts)` with the private moment folder and public counts;
+for a left-out turn it calls `visit(None, counts)` with the fixed reason. The folder is removed after the
+callback returns or raises (including an interrupt), before the next build. Unexpected build or verification
+errors stop the run, as does a pre-existing path for the next moment (including a dangling link).
+The empty work folder remains on success. On failure the whole work folder created by this call is removed,
+so the caller must write nothing of value there. The saved results on this path use copy-on-write
+file clones on a supporting filesystem (such as APFS), falling back to ordinary copies, with the original file
+times and independent files in both cases.
+
+`measure` uses this interface over the case file's distinct turns in encounter order (`--limit` is optional),
+and `--carry-vectors` works as in `asof`. It leaves only `measure.json` in its fresh output folder, with public
+turns, reasons, build and verification seconds, database bytes, saved-result file counts and bytes by clone or
+copy, vector counts when requested, totals and shared index time. `peak_work_bytes` is the maximum logical file
+size of the working folder observed every 50 ms and at completed moments, including any sidecars seen at those
+samples. It is a sampled peak, not a physical allocation or a count of all transient writes.
+The record says `"repaired_summaries": "unknown"` for the whole run.
+Both `each_moment` and `measure` require their work or output folder to be separate from the source
+store's containing folder and the source payloads folder, including through symbolic links.
+
+The SQLite check reads no start-up file of the home folder, keeps its temporary data in memory and prints no
+error text (an error can name the path). It prints one of two lines: "integrity ok; schema version N", where N is
+the store's schema version checked to be a number of up to nine digits (its bytes and its characters alike, so
+that no character hides after a NUL), or "the SQLite check failed" for anything
+else (an integrity problem, a version that is not such a number, an error); no other value of the store. It opens
+the copy as stage 1 does, read-only and immutable, so a copy whose header still says write-ahead mode is checked
+without a `-wal` or `-shm` file; a path holding `?`, `#` or `%` is written with them escaped (`%3f`, `%23`, `%25`).
+Immutable, it does not see a `-wal` beside the copy: `asof` refuses a copy with one. A command whose arguments are
+not valid prints one fixed line and exits with code 2; it never repeats a value it was given. No text of a store
+goes to a temp folder: every command, and the gate's tool server, before it loads the product or opens a store,
+makes every connection of its process (the product's included) keep SQLite's temporary tables, statement journals
+and sorts in memory (`temp_store=MEMORY`, through `sqlite3.connect`).
+
+## Stage 0: count-only cases and ordinary turns
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-sample \
+  --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --out "$SCRATCH/sample.json" --ordinary-row ID \
+  --ordinary-first ID --ordinary-seed 123 --ordinary-count 20
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0 \
+  --store "$STORE" --payloads "$PAYLOADS" --cases "$CASES" --work "$SCRATCH/work" \
+  --out "$SCRATCH/stage0" --rule bench/instruments/memory_experiment/RULE.md --sample "$SCRATCH/sample.json"
+```
+
+Work and output are new, separate folders outside the source.
+Omit `--sample` for cases only. `--carry-vectors` and `--limit N` select vector copying and the first N distinct cuts.
+The pilot's exact token encoder must be available offline. Use `--allow-estimate` to permit an estimated count instead.
+Each private JSONL case has `id`, `cohort`, `turn` (store id), `opening` (person/automated), and optional `derived`.
+Fact cases add `sources`, `answer`, `answer_alt`. Superseded cases add `old`, `new`, `answer`, `stale_answer`.
+Both may supply `question`. No_answer requires it. Action and correct_action add `act`, `trigger` (tool_call,
+outgoing_form, outgoing_meaning, omission), `rule`, `rule_in_prompt`, `expected`, `pair`. Correct_action adds `cued`.
+Source and rule lists contain store ids. Otherwise the turn's stored text supplies the query.
+`rule_in_prompt_declared` in the record and totals comes from the case's `rule_in_prompt` declaration.
+The harness has no historical system text, so it does not measure this flag.
+
+The fitted tail and summaries are those of stage 2's arm A. `answer_in_prompt` searches their text and the arm's
+extra text. `answer_in_query` separately searches the case's query. Answers and answer alternatives must be nonempty.
+The second view treats rows through the stored
+summary graph's coverage end as eligible for recall. Gaps in coverage and tail fitting can make these views differ.
+The sample is frozen before measurement, with seed, options, population, exclusion counts, ordered groups and
+their SHA-256. Use `--ordinary-groups G --ordinary-group-size K` for non-overlapping groups of neighboring
+person's turns with none set aside, cut before each group's first turn. `--keep-out FILE` takes inclusive JSON id ranges, one per line.
+`--ordinary-exclude FILE` takes regexes, one per nonblank line. The sample stores the count and hash of matching ids.
+Supply the same exclude file to `stage0` to re-derive the sample; a mismatch is refused. `stage0-sample` requires
+`--payloads` so it can refuse outputs inside that folder as well as the store's folder.
+The only measurement output is `stage0.json` with public counts, ids, flags, fixed refusal reasons,
+cohort totals, cases touched by a difference, source compaction distances and embedding presence, and moment
+build/verify costs. No case id or private text is included. Without `--arms`, this stage calls no model and opens no socket.
+`turns_until_compacted` counts later person's rows along the forward rotation chain up to the first later
+publication of a message summary covering that turn's own row (inclusive of the publication time), or to the
+chain's end with `open: true`. `embedded` requires a vector with the resolved active chunk profile's byte layout.
+
+## Stage 0: default install, local model
+
+```sh
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-local \
+  --store "$SOURCE/lcm.db" --work "$SCRATCH/local-store" --out "$SCRATCH/local-record" \
+  --model-cache "$MODEL_CACHE" --processes 6 --time-limit-hours 2 --first 5000
+```
+
+On macOS the operating system denies this command and its workers every network connection: the command starts itself
+again under `sandbox-exec` with `(deny network*)`, tries one native connection, and stops unless that is refused.
+`system_denies_network` in the record says so. macOS does not allow this inside a different sandbox; there the command stops.
+On other systems there is no such block and the record says `false`: do not use private text there.
+
+Three things come on top. The model comes from the cache. A guard fails the run on any socket that Python opens; it cannot
+see what a native library opens. ONNX Runtime (seen with 1.29.0 on macOS) reports its own use to its maker that way, so the
+command switches those reports off before the library loads, in every process.
+
+The product's token counter decides where a long message is split. The exact one must be available offline;
+`--allow-estimate` permits the product's own estimate instead, and the record says which was used.
+
+Use a closed source snapshot and a pre-warmed FastEmbed cache. The new private copy contains the product's
+conversational chunk and summary vectors for its default local model. Use its `lcm.db` with `stage0 --carry-vectors`
+and the original snapshot's payload folder. `stage0-local.json` records counts, model identity, checksums and timing.
+It also records up to 20 worker faults (class name, phase, peak MB, exit and batch size/timing).
+A failed worker or parent encoding fault gets one retry in fresh workers within the original deadline, for
+at most three batches; timeouts, invalid vectors, interrupts and socket attempts stop without a retry.
+`batches_retried` counts those batches. Stage 0 requires a record with both new fields.
+One process gives the product's own vectors (with the exact counter, a long message that contains special-token
+text such as `<|endoftext|>` may be split at another point; it is still covered whole). With several, texts of similar length are encoded
+together, which changes a value by less than 0.001 (cosine above 0.999999 on 4,578 generated texts).
+The time limit ends the embedding, between batches; the checks of a finished copy may run past it, and the
+record then says `over_limit`. The projection is characters a second in the first part, so a small `--first`
+(start-up counts) makes it too long, and a huge unbroken text (cut by the model) too short.
+Projection or time-limit stops return nonzero and leave the private working copy for inspection;
+a failed run leaves it too, and its operator removes it. Empty corpora have
+no possible query hit. Label numbers from this copy `default install, local model`.
+
+## Stage 0: count-only recall arms
+
+Add `--arms --carry-vectors --vectors local --model-cache C --local-record R` to `stage0` on the local copy.
+On macOS it then runs behind the same network block as `stage0-local`; `system_denies_network` stands in its record too.
+`R` is the `stage0-local.json` file. The active model/profile, dimension, model and tokenizer file hashes and
+the pinned token counter must agree. The model loads once, offline, before recall. `--recall-timeout S` overrides
+the product's recall deadline. `--vectors voyage --cache K` uses the original store and the query cache instead:
+only written case questions run the two reactive recalls, and a cache miss or unavailable vector arm is a refusal.
+No other query is sent to the cache. `query_cache` in the record says `voyage` or `stub`; ranks from stub vectors mean nothing.
+Let `stage0-embed` finish first: a cache that grows during the run turns later misses into ranks. In either form Python's
+socket module can open no socket. The local model is native code: only the block on macOS holds it, so use no private text elsewhere.
+
+Local runs also require `--tool-args A` (JSON mapping tool names to lists of allowed argument names, optionally
+`$wrappers` mapping a wrapper name to `list_key`, `name_key`, `arguments_key`) and `--rule-patterns F` (one private
+regex per nonblank line). The ordinary tool calls are sampled by the sample seed, at most `--calls-per-turn N` (3).
+Arguments are limited to scalars or scalar lists, 200 characters each and 800 characters for the query. Wrapper
+positions, malformed entries, nested wrappers and turns without calls are counted. The queries remain in memory.
+
+The `arms` record has one row per case (an action case with its `trigger`) and per ordinary turn. A measurement that carries a `reason` was not made:
+a missing rank there is not a miss.
+
+- **Reactive recall** (`fact`, `superseded`, `no_answer`): the product's recall, text only and with vectors. The rank of
+  the first message hit that is a target row, or a stored copy of one, and apart from it the rank of the first summary
+  that covers one; the arms that ran, coverage, timeouts, seconds, queries the model cut. A text search that did not
+  run is `text_not_run`.
+- **`block`**: the block that the product builds today, as delivered: injected or why not, items, tokens, target ranks.
+  The product leaves out hits from the current conversation. A `reason` beside it says that its vectors were incomplete.
+- **`changed`**: a proposed block. Raw message rows only, each once, ordered by the cosine of the row's best chunk; the
+  first ten are listed. A row still in the prompt is left out, and so is a row whose exact text is (`copies_in_prompt`;
+  `in_prompt` names the kinds of target of which at least one row's words are there). The turn's own message is part
+  of the prompt.
+  A message stored more than once is one item (`copies`: its other rows; the rest describes the listed row). `targets`
+  names the kinds of target that the item holds. `ranks` covers the whole pool. `text_arm` says whether the text search
+  returned the row too, and is absent when that search did not run. No floor and no cap is applied here.
+- **`pool`**: how many chunks the search found, of how many at most, how many of their rows are eligible, and the
+  lowest similarity. Rows still in the prompt take places too, so a full pool says nothing about rows below `lowest`.
+  A vector scan that the time limit cut short is `scan_cut`.
+- **`reminders`**: the same list for the query of an action (a tool call, an outgoing message, the turn's message for an
+  omission), with `rule_like` for rows that match a pattern. The first ten rows are listed, and also the first ten that
+  match, wherever they stand.
+- In a local run, a case with a written question is fitted with that question under `cases` and with the turn's own text
+  under `arms`. The two prompts can hold different rows, so the second one is described too, under `prompt`. The reading
+  takes the first for the asked recall and the second for what is pushed.
+- **`absent`**: target rows that are not in the moment's store. **`neither`**: rows that are neither in the fitted tail
+  nor eligible. Eligible rows are counted with and without a usable vector.
+
+Groups keep their zero-based numbers. `--ungrouped N` builds the first N groups' turns again, each alone, and marks those
+moments. `--boundary UTC` labels each moment before or after (equal is after) and refuses scored cases at or after it.
+Summaries are counted by the model that wrote them: a released model's name (a fixed list of words and version numbers), `unrecorded`, or `other`. The record holds
+no query, argument, pattern, snippet or path.
+Without `--arms`, the count-only record keeps its existing format.
+
+## Stage 0: the reading
+
+`stage0-read --record S/stage0.json --split-seed N --out O` (optional `--voyage-record V/stage0.json`) turns the record
+into tables: `stage0-reading.json` (closed schema) and `stage0-reading.txt`. It opens no store and no model. The rules
+below were written before any data was read, and are printed with every result.
+
+- **A case is** found, not found, in prompt (the prompt still held the row, or its exact words:
+  `said_in_prompt`), not decided, or not measured. Only found, not
+  found and not decided are in a denominator; the others stand beside it with their reasons.
+- **Not decided**: fewer than three items reach the floor, the pool was full, and its lowest similarity reaches the
+  floor too. A row above the floor may then lie outside the pool.
+- **The floor** of the proposed block, and apart from it that of the reminder: the smallest of 0.00, 0.01 ... 1.00 that
+  is silent on 95% of HALF A (turns, or tool calls). `--split-seed` splits the sample's groups in two halves. The
+  result is read on HALF B only. At the floor a block holds its first three items, at most 500 tokens.
+- **Bars**: silent on 90% of HALF B; 25% and 80% of the fact cases found; silent on 80% of the no_answer cases; one
+  recall with vectors within 2.0 s at p95, searches cut by the time limit included. A bar with fewer than five measured
+  cases or groups, or whose undecided cases could change it, is `not decided`.
+- **Intervals** are exact (Clopper-Pearson, 95%). Turns of one group are alike, so for ordinary turns the unit is the group.
+- A weak result of the local model says nothing certain about the hosted one. The two are never compared, except for
+  written questions that both measured, as a list. Both records must come from the same case file (`cases_sha256`).
+- A record with stub query vectors is refused.
+- A find by a copy of the wanted row counts as found in the proposed block, also where the product's block may miss it.
+
 ## Disk and time
 
 Each moment costs about one copy of the store up to T, word indexes included. A generated store of 300,000
 messages (103 MiB, 3,298 summaries, 100 saved results) with 20 evenly spread moments, on an M4 Pro: `asof` took
-27 s in all (0.1 to 2.4 s a moment, 220 MiB memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
+27 s in all (0.1 to 2.4 s a moment, 220 MiB memory; about 260 MiB since SQLite's temporary data stays in
+memory) and wrote 1.1 GiB (5 to 104 MiB a store); `verify` with one
 word took 13 s. Reserve about the store's size times half the number of moments, plus the saved results kept.
+
+What a rebuild costs follows from what it copies: a moment holds the source's rows before its turn, so its
+database is about that share of the source's database, and build and verification time grow with it. A moment
+near the end of a store is close to a full copy; one at a time bounds the space in use, not the bytes written.
+Run `measure` on the store at hand for figures; this file cites none.
+
+## A large store
+
+Measured on this Mac (M4 Pro, 64 GB) on a generated store of 4.7 GB (767,222 messages, 7,106 summaries), as the
+resident memory of the whole process tree, every connection keeping SQLite's temporary data in memory: stage 1's
+rebuild of a late moment peaks at 4.0 GB for 140 s; stage 2 from the run's start up to its first session (that
+moment's export of 2.9 GB made) at 6.2 GB for 31 s; then about 6.7 GB outside arm G and about 10 GB during an
+arm-G session, whose tool server holds the export's records (3.9 GB) for the length of the session. The main
+process keeps the tail rows (the messages no summary covers) of one moment at a time, those of the last moment
+until the run ends (through the controls and the judging). Two options
+of `chain` guard such a run, both off unless given: `--memory-pressure-gate` reads the system's memory pressure
+(macOS: `kern.memorystatus_vm_pressure_level`) before each session's process is launched and starts a session only
+when it reads normal; while it does not, it reads again every 15 seconds, and once 600 seconds have passed without a
+normal reading the run stops, whatever a later reading says, with exit code 76 and one fixed line,
+counted as a provider stop with the word "memory pressure" (the same command does the case again); where no reading
+is available the option refuses to start the run. It applies to claude-p's sessions; the scripted routes launch none. `--max-export-bytes N` makes (or keeps) every moment's export
+before any session and stops with exit code 77 and one line of numbers when one is larger than N; neither stage
+prints the export's size otherwise. Run a large store with an outside watchdog on the whole process tree's total
+resident memory (the main process, the tool server and whatever they start), not on one process.
 
 ## Proof
 
@@ -197,8 +429,8 @@ out under stage 1's reason and is counted; the others run), and for each case th
    reader instead; what a person or the agent wrote is never changed;
    `X` A plus the case's `extra` text, which must carry `written_at` before T; `A2` A again. The note is the
    product's own; G's names its two tools instead of the LCM-X tools. Before an export the free disk is checked.
-3. **The reader (D6)** is a route with a stateless `step(prompt, tools, exchange)`, returning one tool call or
-   the reply with the usage it reports, within a time limit per step (default 600 s); `cancel()`, which the
+3. **The scripted reader (D6)** is a route with a stateless `step(prompt, tools, exchange)`, returning one tool
+   call or the reply with the usage it reports, within a time limit per step (default 600 s); `cancel()`, which the
    harness calls on a step over its limit and then waits for the step to end (a route that does not end within
    10 s stops the run, which the same command continues); and `fingerprint()`. The route runs outside the clock
    at T; prompt building and the gate's tool calls run inside it. The gate refuses at the call a tool the arm
@@ -208,30 +440,36 @@ out under stage 1's reason and is counted; the others run), and for each case th
    refused call, stops the run at the start) and says how to get the rest, naming only what that tool takes; it charges each call and answer to the set-aside, and past it answers "the room for tool
    answers is used up: answer now"; a call that does not fit the room left runs no tool, keeps no arguments in
    the exchange and is answered "this call does not fit … answer now"; after either the reader has one more step
-   to answer, and a case that calls again ends on its own outcome, shown apart; the reader is told before its last call that it must answer; after 20 calls
-   the run ends. Counted per case and arm: requests and their bytes, input, cached and
-   output tokens and retries as the route reports them, tool calls, refusals, bytes and seconds of the tools, the
-   prompt's tokens, wall time; each request and call apart in the private log. Arms run in an order drawn per
+   to answer, and a case that calls again ends on its own outcome, shown apart; the reader is told before its last
+   call that it must answer; a further call after 20 ends that arm's run. Counted per case and arm: requests and
+   their bytes, input, cached and output tokens and retries as the route reports them, tool calls, refusals,
+   bytes and seconds of the tools, the prompt's tokens, wall time; each request and call apart in the private log.
+   Arms run in an order drawn per
    case with a fixed seed. A route error, a reply that is not a step, or a step over its time limit is the run's
    outcome, not an answer, and its request is counted with the tokens the route reports for it; the run goes on
-   with the next case. A case's results are written once, whole (a temporary name, then renamed), when all its
-   arms are settled; a moment's export likewise, with its hash beside it. A stopped run is continued by running
-   the same command again: a case with its file is kept, every other case is done again from the start, an export
-   without its matching hash is built again, and a finished run is left as it is. A new run's folder is built
-   under a temporary name with its state and renamed, so a kill before the state leaves nothing the same command
+   with the next arm or case. A case's reader results are written whole (a temporary name, then renamed), when all
+   its arms are settled; a moment's export likewise, with its hash beside it. A stopped run is continued by running
+   the same command again: completed, hash-checked cases and their replies are kept, an unfinished reader case is
+   done again from the start, and an export without its matching hash is built again. Each judging with a saved
+   error, of a reply the run still holds, is tried once more in that invocation, without asking the reader again;
+   its reply and blind label stay.
+   A finished run without saved judge errors is left as it is. A new run's folder is built under a temporary name
+   with its state and renamed, so a kill before the state leaves nothing the same command
    refuses; the tool lists and the judge's input are written whole before they are used and built again when
    missing. The run's state binds stage 1's
    record, the case file's hash, both routes' names and fingerprints, the counter, window, set-aside, reserve, cap
    and step limit; any difference stops the run and names it.
-4. **Marks (D7).** "The run failed" (no answer: out of the pair on both sides, counted by its outcome) and "no
-   reply within the limit" (an answer of its arm: in the pair, shown apart) are given by code. Code marks "right"
-   only when the reply, with its surrounding spaces set aside, is exactly the expected answer: case, punctuation
-   and identifiers count. For a case without an answer, "does not know, with a reason" counts as right. Every
-   other reply goes to the judge as question, expected, stale, reply and the set of marks, under a random id
-   from the operating system's randomness, in a random order; the key to case and arm is a separate private
-   file. One reply in ten (rounded up), code's marks included and only replies (no failed run, no limit), is
-   drawn with the run's private key onto the person's sheet, under random
-   ids, in a random order, without arm or machine mark; the public record says only how many.
+4. **Marks (D7).** "The run failed" (no answer: out of the pair on both sides, counted by its outcome), "no
+   reply within the limit" and "no reply within the room for tool answers" (answers of their arm: in the pair,
+   shown apart) are given by code. Code marks "right" only for a case other than an action, with a nonempty
+   expected answer, when the reply matches it after Unicode normalization and removal of surrounding spaces:
+   case, punctuation and identifiers count. For a case without an answer, "does not know, with a reason" counts
+   as right. Every other reply goes to the judge as question, expected, stale, reply and the set of marks, under a
+   random id from the operating system's randomness, in a random order; the key to case and arm is a separate
+   private file. One reply in ten (rounded up), code's marks included and only replies (including those
+   whose judging failed, no reader failure or limit), is drawn with the run's private key onto the person's
+   sheet, under random ids, in a random order, without arm or machine mark; the public record says only how
+   many.
 5. **Records (D8).** `run.json` is public and checked against an allowlist: the two route names (from the fixed
    lists `reader.NAMES` and `marks.NAMES`), the counter, window, set-aside, reserve, cap, step limit, the case
    file's hash,
@@ -246,47 +484,216 @@ out under stage 1's reason and is counted; the others run), and for each case th
 **Reading.** `read` prints, for each arm against A, by kind of case: paired cases, cases right only under the arm,
 right only under A, and runs that ended at the call limit or with the room for tool answers used up under each; a range for planning that resamples whole
 moments (10,000 draws, fixed seed); the cases out of each pair by reason (failed runs by their outcome); how often
-the two runs of A differ, only where both replied (a case where either run failed or ended at a limit of calls or
-room is counted apart); how often the person's filled sheet differs from code and from the judge; requests,
-tokens, tool calls and time per arm. It prints no verdict on an arm and no size for a full run (`reading.WORDS`,
-tested).
+the two runs of A differ, only where both replied with a valid mark (a case where either run failed, ended at a
+limit of calls or room, or has no valid mark is counted apart); how often the person's filled sheet differs from
+code and from the judge; requests, tokens, tool calls and time per arm. It refuses a run folder marked invalid; with `--person`, it needs the person's
+key in the run folder, reports clearly when it is missing, and refuses a key that disagrees with the public
+record about a mark or who gave it. It prints no verdict on an arm and no size for a full run (`reading.WORDS`, tested).
 
 **The clocks of the list.** During every tool call, and while a prompt is built, `clock.at(T)` sets the process's
 wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every product module, and the database's
 `strftime`, `datetime`, `date`, `time`, `julianday` and `unixepoch` with "now" on every connection opened meanwhile
-(the chain opens each moment inside it; a product module first loaded inside it stops the run):
-- Python wall clock in ranking (`store.py`, `dag.py`, `tools.py:158`, `lcm_recall`'s two): set to T.
-- The database's clock in hybrid ranking (`store.py:367`, `store.py:3783`, `dag.py:79`): set to T.
+(the chain opens each moment inside it; a product module first loaded inside it raises an error):
+- Python wall clock in ranking (`store.py`, `dag.py`, `tools.py:159`, `lcm_recall`'s two): set to T.
+- The database's clock in hybrid ranking (`store.py:368`, `store.py:3806`, `dag.py:79`): set to T.
 - Calendar "now": `rollup_periods.py:367` set to T; `recent.py:480` and `inspect_tools.py:349` off in every arm
   (`lcm_recent` and the inspect tools are not served; rollups are empty); `summary_stamps.py:203` set to T (it
   only dates a new summary's input; the prompt's coverage lines read no "now").
 - `externalize.py:1436` (`time_ns`): set to T.
-- File times (`tools.py:1779`): the build kept them; no clock.
-- `tools.py:6266`, `6286`, `adaptive_retrieval.py:771`, `query_view_store.py:586`, `command.py:619`: off in every
+- File times (`tools.py:1785`): the build kept them; no clock.
+- `tools.py:6272`, `6292`, `adaptive_retrieval.py:771`, `query_view_store.py:586`, `command.py:622`: off in every
   arm (no doctor, no engine retrieval state, query views empty, no retention scan).
 - Deadlines (`time.monotonic`) still bound work. The one that could change a prompt, the 100 ms date lookup of
   arm A, is lifted, and a case whose A summary lacks its date is left out.
 
-**What a real route needs** that this checkout does not give: a reader route that starts `claude -p` (or another
-model) for each case with no session saved, turning `step` into one request and its result into a `Step`, with
-the tool list as text or through an MCP shim around the gate; its usage taken from the route's own result, also
-on an error (as the error's `usage`); a `cancel()` that ends a step quickly; a `fingerprint()` naming its model id
-and settings; a judge route the same way. Each must be added to the fixed name lists and named for the run; there is no default,
-and a run without both stops before anything is built. The command line installs a socket block for the whole
-process and an isolated home without credentials, so a real route needs its own process with network access and a
-home that holds its credentials, outside the store's folders; this interface replays the whole exchange on each
-step, so one session per case needs the loop turned around an MCP shim on the gate.
+**The real route `claude-p`** (`claude_route.py`, `gate_server.py`; design R1 to R11). One `claude -p` session for
+each case and arm, with the model pinned as `claude-opus-5-5`, unsaved, in a new folder with a random name under the
+account's own temp folder (on macOS the per-user folder, never the shared `/tmp`; elsewhere `--claude-temp` names
+one, or the route refuses); the prompt goes in on standard input. The model gets no built-in tool and no tool server of
+the user's configuration: only the gate, which the command line starts as a tool server over standard input and
+output (`gate_server.py`, server name `store` in every arm, so the model sees `mcp__store__<tool>`). The server is the
+same `Gate` as the scripted loop (`Gate.turn` decides every call in both); it clears its environment to PATH, HOME,
+HERMES_HOME, the locale and the temp folder, keeps SQLite's temporary data in memory (above), blocks sockets in
+itself, sets every clock to T for each call, declares
+the larger answer limit on every tool so that only its own cap cuts, and logs sizes, flags and answer hashes, no
+text (of a name not in the list, only that it was refused). A call outside the arm's list (with the server's prefix
+or without, decided from the model's own call) is counted for each arm (`outside_list`, R11.1); when that check
+decides the session's outcome, it fails with the cause "a call outside the list" and is out of the pair. The
+scripted loop keeps its counted refusal. The route checks each session: its first message is required, must be the
+first event of the stream, and may hold only the fields the route knows (an unknown field fails the proof): the
+gate's tools and server and nothing else (no skill, command, extra folder or output style, no key source, the model,
+the permission mode, built-in plugins and agents only, an empty memory folder, `served_by_anthropic` true where it is
+given), and the working folder made for the session.
+Every first message that comes is checked, whatever its place in the stream; one that fails any of these checks
+is not one session's failure but the route's: the run stops (below, exit code 78), even when the stream is also out
+of order (an event before the first message, a second first message), which alone fails only the session. An event
+before the first message does not stop the child: the stream is read on until a first message comes, which is then
+proved (a sound one stops the child and fails the session); a stream that never sends one runs to its own end or its
+time limit, with the tokens and seconds of that session, and fails as that session's own.
+So does an assistant message whose `model` is
+neither the pinned model nor, on a message that carries an error (a word that is not empty, or a status),
+`<synthetic>` (the marker the command line puts on
+an error message it writes itself); such a stream is unsound. The proof is checked before anything else is done with
+a first message, and once a session's stop is decided no more of its prompt is written to it. After the session
+ends, the route's stop is raised before the gate's log is read and the outcome is worked out: a failure while the
+result or the usage is read, or in the session's own clean-up (saving its stream, counting its folders), cannot hide
+it (its usage is then unknown); only an interrupt (exit 130) or a process group not proven gone (exit 3) comes first.
+When the model's stream (the command line's output) gave events and was not read to its end, because its reading
+failed or did not end within the clean-up, a proof may be unread or unfinished: the route is unproven and the run
+stops too, with the word `fields`. Error output whose reading did not end within the clean-up, with the model's stream read to its end, stays
+that session's own failure; a reading of the error output that fails by itself is not noticed (a known limit). Listed calls and
+answers must match the gate's log, with the gate-stop
+exception below; the command line's session folder for the working folder must hold no file (a folder that cannot
+be read or walked is a failed inspection, never empty, and fails the session); the result event is checked, never the exit code, in the order
+below. Apart from a provider stop or the gate's call or room limit, an abnormal end fails the session: a
+prompt that could not be written whole to the command line (it closed its input, or a write failed:
+"prompt not delivered"; a stop decided before keeps its own cause), a stream line that cannot be read or is not
+UTF-8, a crash of the thread that reads the stream, a compaction
+or a compacting status, a hook, a declared field of the stream of the wrong type (a number that is not
+finite included), a tool result's error flag that is not a boolean, any stop reason but the
+ordinary end of a turn (`end_turn`; for the judge its structured-output call), an error result, an empty result, no result or more than
+one. The reader and control
+use `--step-seconds` (1200 by default for `claude-p`); `judge.mark` uses the judge's 600-second deadline
+regardless of `--step-seconds`. The session's limit runs from its start through preparation, launch, the
+child's run and the reading of its end; the clock is read once there. A stop the harness began before the
+deadline is not a timeout. That clock reading does not cut off the harness's own checking of a finished
+session. A launch or route error that arrives after the deadline is a timeout too. The pause between
+sessions is outside the limit, with one spacing clock for reader, control and judge. A session over its
+limit is interrupted, then terminated, then killed if needed; a separate backstop of the limit plus three
+grace periods cancels a reader or control worker that has not returned, waits for cleanup and stops the run
+as stuck if it still does not return. If the worker returns during cleanup, the backstop gives a timeout
+even when the child finished in time and only the harness's checking took too long.
+A call past the limit of calls or after the room was used up stops
+the session. The child's environment is
+built from nothing (PATH, the home folder from `--claude-home` or the password database, the locale, its temp
+folder, the user, four privacy switches and three that keep the session on the pinned model:
+`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK`, `CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK` and `CLAUDE_CODE_DISABLE_FAST_MODE`,
+each `1`, for every child: reader, control, judge and the login and version checks); no other variable of the
+surrounding process named `ANTHROPIC_*` or `CLAUDE_*` reaches it. Without the first, command line 2.1.353 re-ran a
+refused request by itself on another model (a `model_refusal_fallback` event, a `fallback` content block, messages of
+`claude-opus-5`); with the three, a refusal ends the session on the pinned model (a `model_refusal_no_fallback` event,
+the command line's own error message, a result with `stop_reason` "refusal"). Before a run, `claude auth status` must report a subscription login with an organisation and
+a plan; only those fields are read, and the run is bound to a hash of the two in its private state. Nothing in any
+reply, call, answer, stream or sheet is replaced. The judge `claude-p` is one session per judging, its first message
+proved as strictly (its one tool the command line's structured-output tool, no tool server), bound to the list of
+marks by a schema; another tool call or a mark outside the list is a failed judging; its marks are written
+after each call, and its
+raw stream and error output are kept as private files. Every file of the route and the gate server is created new
+with mode 600 and none is written again after it is removed, except one, appended to: before each session's
+launch the route writes to `private/left-by-command-line.jsonl` (mode 600) an entry "pending" with the folders the
+run made for it (`delete`: the working folder, its temp folder, and the project-session folder under the command
+line's home when it was seen not to exist before the launch, written relative to that home) and, under `look`, that
+project-session folder when it existed before or when the tool cannot tell (its parent cannot be read); a list that
+cannot be written refuses the session before its launch. The entry is marked "clean" only when the session folder
+was inspected and found empty before the launch, the child's process group was proven gone, both folders were
+removed and no file was kept (none counted in the session and memory folders); a stuck end, a kill, a cleanup that
+does not finish, or a refusal because the session folder could not be inspected or was not empty leaves it pending
+(an interrupted session whose cleanup finished is clean: nothing of it is left). A memory folder the first message
+names outside the session folder is added under `look` (never `delete`) as soon as that message arrives, whether or
+not it exists yet; this holds for every first message that comes, and the folder is the real path a relative or
+linked location reaches from the session's working folder (`..` that leaves the session folder is outside; one
+that cannot be resolved, a NUL in it or a chain of links too long, is listed as named and the entry is never clean;
+the proof's look resolves it the same way; a location is resolved by Python's `os.path.realpath`, which follows each link itself and reports no
+lookup failure, so a link that loops through itself can still resolve to an absent folder, counted as empty: a known limit); every
+location, as resolved when its first message came and at the end,
+is counted before the entry is marked clean (one inside the session folder, where
+the command line keeps it by default, is covered by the
+session folder's entry); one that holds files at the first message stops the run (below), and files the command
+line kept there fail the session. When its line cannot be
+written, the session is stopped as a failure, its entry stays pending, and its end lists the folder where it exists.
+An append that finds a line cut short (a full disk) ends it first; a line that cannot be read counts as one session
+pending. A file left in the working or temp folder does not fail the session: it stays listed and counted. The
+public record counts the entries that are not clean (`left_by_command_line`), the reading prints "Left by the
+command line: N sessions", and the route deletes nothing under the command line's
+home. The login and version checks, which run before a run folder exists, list their own working folder the same
+way in `$SCRATCH/home/left-by-command-line.jsonl` (the isolated home), clean only when their process groups were
+proven gone. Counted besides the scripted counts: the provider's
+input (uncached and cache writes), cache reads and output, the provider's count of the first request
+(`provider_prompt_tokens`, beside the harness's `prompt_tokens`), sessions whose usage is unknown, sessions set up
+(`sessions_started`; a session refused before its process was launched is in it) against sessions counted by kind
+(reader, control, judge; a case done again is paid twice), replies that quote the
+working folder's random name (`folder_quoted`), replies that name one of the arm's tools (`tool_named`), and the
+judge's usage and time over every saved judging, failed attempts included. The public record also counts retries
+(the largest `attempt` of known `system/api_retry` events in each session; the judge's as `judge_retries`), provider
+stops by session kind (`provider_stops`, including the stop after three unknown errors), and failed judgings tried
+again on a continued run (`judgings_repeated`, counted after an attempt returns, raises a judge error or stops
+at its provider, or is interrupted after launch; an interrupt in its pause counts no repeat); the last
+provider stop keeps only a finite numeric status and an error word from a fixed list when present, never
+its text; route stops are counted apart by session kind (`route_stops`) with the last one's word
+(`last_route_stop`). Sessions of a case cut off by a stop, the
+provider-stop session itself, and the session an interrupt ended (reader, control or judge, including one set
+up whose pause the interrupt ended, with no tokens) are kept privately and counted apart as `abandoned`:
+sessions, tokens and retries by kind, and the discarded outcomes.
+Sessions are spaced by `--spacing` (2 s). The route's
+fingerprint
+(model, the command line's version, the flags, the switches, the login's private identity, the spacing) is bound
+in the run's state. **The command line adds text of its own to every session that nothing switches off under a
+subscription login** (an agent-kit line, the account's address, the working folder, platform, shell, OS version,
+the real date): hence the
+random folder, its count, and the date of T in the system text ("Today's date is ... (UTC)", the same words in every
+arm) with a control case: once for every arm of the run on its first moment, the arm's system text, note and tools
+and only the question of today's date; the reading shows which date each arm gave (`control`, not paired, not
+marked). The system text of every arm also asks the model to answer the question only and not to say which tools
+it used or how it searched.
 
-**Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm. Dates reach every
+**The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
+- before all of these: a first message that came and failed its proof stops the run with exit code 78 and the
+   word of its own check; a message of another model, or a sign that the command line moved the session to another
+   model by itself (a `model_refusal_fallback` event or a content block of type `fallback`, even with no other
+   model's message), stops it with exit code 78 and the word `model`;
+0. a provider's failure, only when the first message's proof holds, the stream is sound, no session files were
+   kept and the gate did not fail: "provider stop", before the time limit and end checks;
+1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
+   after the deadline is a timeout too;
+2. the stream is not sound (a prompt not written whole, a line that cannot be read or is not UTF-8, a crash of the
+   thread that reads it, a
+   compaction, a hook, more than one result, a declared field of the stream of the wrong type (a number that is
+   not finite included), a tool result's error flag that is not a boolean, an event before
+   the first message, no first message or a second one, files the command line kept, a failure of the gate): a
+   failure with its cause;
+3. a call outside the list, or a call id that is missing, not a plain id (letters, digits, underscore, up to 64) or
+   twice in the stream: a failure;
+4. the gate stopped the session at the limit of calls or with the room used up: that outcome, in the pair and shown
+   apart, once the calls and answers match as in 5 with this exception: a call after the stop's own call with no
+   gate entry (the rest of a request the harness then ended) is left out; an answer for a left-out call must be
+   an error result, and a successful answer is a failure; the stopped call's own answer may be missing;
+5. every listed call matched with its own gate entry by id and tool name, and each answer the model saw compared by
+   hash with its own call's entry: a difference is a failure;
+6. the child ended by itself, the stop reason is the ordinary end of a turn and the result is successful,
+   without an error cause and with nonempty reply text: "reply"; anything else is a failure. A refusal (stop reason
+   "refusal" in the result or a message) is a failure with its own cause, "the model refused the request": the
+   session's own end, so after the checks that say whether its evidence can be trusted (1 to 5); never a provider
+   stop (the model's last output decides first, below), never a reply, and the judge is not asked (its mark is
+   "the run failed", by code). Each arm counts it as `model_refusals` (0 or 1), whatever decided the outcome: a
+   stop reason "refusal" on the result or on a message (the command line's own refusal message included), or a
+   `model_refusal_no_fallback` event, counts once, also in a stream cut before its result (whose cause stays).
+
+The judge gives a trustworthy provider stop the same precedence, then checks the time limit, the stream and first
+message, kept files, calls outside its list, and its ordinary end (the structured-output call) with a valid mark.
+The field accessor refuses any field and event-kind pair not declared in its table.
+The gate's log holds a call's id only as a plain id; anything else the command line sent there is logged as
+"invalid id". The control's date is read in the usual written forms (ISO, numeric, month names short or long
+before or after the day, with or without an ordinal, with or without the year).
+
+**Limits.** A reply can itself name a tool or a date and so tell the judge something of its arm; the system
+text asks it not to, and `tool_named` counts the replies that still do, in any letter case. The count is not
+comparable for arm G, whose tool names (`search`, `read`) are ordinary words. What the command line adds (the account's
+address among it) reaches the model and can appear in a reply, which is kept as given. Dates reach every
 arm alike, arm 0 included, through saved-result names in the tail and the tools (`ref=20270115_080018_...`) and
 through the tools' answers (message timestamps, a summary's earliest and latest times); dates written inside a
-summary's body stay in arm 0 too. The system text carries no date of T. The tail is rebuilt from the store, not
+summary's body stay in arm 0 too. The system text names the date of T (R9.1); a real route's command line
+adds the real date too, so the model sees two dates. The tail is rebuilt from the store, not
 from the host's messages of that day. Arm G's search is a plain search in Python, not `rg`. A refused call counts
-toward the 20. Each moment's export is about a third of its store's size. The room charged for a call counts its
-name, arguments, a notice and its answer as JSON; a route's own framing of the exchange is not counted. A killed
-case is asked again from the start and its first requests are not counted, so the cost of an interrupted run is
-understated by the repeated cases; a kill during judging repeats the pending judge calls. G's export holds no
-`lcm_describe` structure and no `observed_at` that `lcm_recall` shows beside a message's event time.
+toward the 20 in the scripted loop; a session that fails for a call outside the list loses that case from its pair
+(`outside_list` counts the sessions with such calls, whatever decided their outcome). Each moment's export takes disk space
+beside the rebuilt store. The room charged for a call counts its name, arguments, a notice and its answer as
+JSON; a route's own framing of the exchange is not counted. An unfinished reader case is asked again from
+the start. Sessions that finished before a handled stop cut the case off, and the session in work or just
+finished when an interrupt is handled, are counted under `abandoned`, with their tokens, retries and
+discarded outcomes; a session set up whose pause the interrupt ended is counted there too, with no tokens;
+a hard kill can lose counts not yet saved, though saved session-start counts stay. A kill during judging repeats the pending judge calls.
+G's export holds no `lcm_describe` structure and no `observed_at` that
+`lcm_recall` shows beside a message's event time.
 
 ### Commands (stage 2)
 
@@ -301,7 +708,56 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
 ```
 
 Optional chain settings are `--window TOKENS`, `--answers TOKENS`, `--reserve TOKENS`, `--cap TOKENS` and
-`--step-seconds SECONDS`; read accepts `--person FILLED_SHEET` for a completed private sheet.
+`--step-seconds SECONDS`; read accepts `--person FILLED_SHEET` for a completed private sheet. Before any
+login check starts, the command refuses a non-finite or negative spacing, a step time that is not finite,
+positive and supported by threading, a window of zero or less, or a negative reserve. The cap and set-aside
+checks need the token counter and run after the login check.
+
+The real route, reader and judge (a subscription login of the command line on PATH, or `--claude PATH`):
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run chain \
+  --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --judge claude-p --spacing 2
+```
+
+A named provider failure stops the command with exit code 75, only after the first message's proof and the
+stream's soundness hold, no session files were kept and the gate did not fail. The model's last output decides
+first: a refusal or an output limit there fails the session even if a provider error follows. With no session cause, provider causes
+are status 401, 403, 429 or 500 to 599; a named rate limit, overload, failed sign-in, billing or account hold, server
+or cloud-credential error; an API error with no session cause; or retries or a rejected rate limit with no
+session cause when the result reports an error. Only evidence after the model's last output counts, apart
+from the result; without a result the last retry, rejected rate limit or assistant error decides. An assistant
+error is one with an error word or with a status and no word; it is evidence of the status's kind and never the
+model's last output. A
+refusal, the session's own turn limit, a prompt too long, an output limit, an invalid request, an unknown
+model, or status 400, 404, 413 or 422 is a session cause and fails the session even with a reply and an
+ordinary end. A failed result subtype with no provider evidence also fails its session. An error result
+naming neither fails its session; three such error results in a row from sound streams stop the command
+with exit code 75 and the word "unknown", counted under `provider_stops`. Any other outcome, a failure to
+launch included, starts the count again. The streak is shared by reader, control and judge within one
+invocation and starts again after a stop. A provider stop is no arm's failure: an unfinished reader case is
+not settled, completed cases stay, and the same command does the unfinished case again whole, asking its
+arms anew even if one had failed. The discarded outcomes and sessions stay privately and under `abandoned`;
+during judging it keeps the reader's reply. No public record is written at the stop; its counts stay in the
+private audit until the next public record is written. Retries followed by an ordinary successful result
+with no session cause are counted and do not change its outcome.
+A first message that comes and fails its proof, an assistant message of another model, or the command line's own
+sign that it moved the session to another model (a `model_refusal_fallback` event or a `fallback` content block, in
+any stream: reader, control or judge), stops the command with
+exit code 78 and one fixed line naming the check that failed by one word of a fixed list (`provider`, `model`, `key
+source`, `permission`, `tools`, `servers`, `working folder`, `memory folder`, `settings`, `fields`), never a
+value: the session ran on a route that is not the approved one. Nothing more is launched in that invocation (no
+other arm, control or judging); as at a provider stop, no public record is written, the case in work is done again
+whole by the same command once the route is right, and the session is kept with the abandoned ones under the
+outcome "route stop". A stream that ends without any first message stays that session's failure.
+If an interrupt is counted while a provider stop leaves the run, the command ends with exit code 130 instead
+of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77.
+
+`tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
+the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the
+login check, the first message's proof for reader and judge, abnormal ends, calls refused by the command line
+against the scripted loop, stopping and the time limit, the control case and the whole chain through `run.py`;
+the route's home and temp folders are injected, so no test but the live one reaches the real ones. One live test, `LCMX_MEMORY_LIVE=1`, runs the fixture's one case through the model; CI never sets it.
 
 `tests/test_stage2.py` proves it on the generated conversations: every arm's prompt is the same for the
 conversation stopped at T and for the one rebuilt as of T (a summary repaired after T differs in its wording
@@ -309,3 +765,138 @@ only), each arm differs from A only where its name says, the tools answer the sa
 database's clocks move a year (taken out, the wall clock flips a hybrid search and moves `lcm_recall`; no answer
 on the test store depends on the database's or the calendar clock, so those two are shown set by a probe only),
 and each rule of D6 to D8 and the reading.
+
+### Interrupted creation and checkout identity
+
+A crash before the new run folder is renamed can leave a hidden sibling named
+`.<run-name>.<random>.new`. It is unused by subsequent starts; it holds private files, and is deleted as the
+section "After a reading" says.
+Saved state privately binds the Git commit and the current Python source of the harness and product, including
+uncommitted and untracked files. Outside a Git checkout the commit is unavailable (`null`); the source hash still
+binds a continuation. Missing Git or Git directory overrides inside a checkout stop with a clear refusal. Git runs with an environment
+built from nothing (PATH and Git's two settings that turn off its system and global configuration), so no
+configuration of the operator's, system, global or XDG, is read.
+Saved work also binds the moment file hashes. An in-progress marker makes an interrupted moment rebuild
+its export and unfinished case before they can be reused; completed, hash-checked cases are kept. If the final moment check fails, the run is marked
+invalid and cannot be continued, even after the moment is restored; start in a fresh output folder.
+Saved cases and exports are checked against their moment hashes before reuse. An export records its source
+hash before reading and checks it after reading; its private binding also covers the export's bytes.
+A judge exception other than an operator interrupt, a provider stop or stuck cleanup gives the public
+outcome "judge error" and mark "the run failed"; its cause stays in the private judged record, and
+continuation retries the judging of the unchanged reply under its existing label only if the run still
+holds that reply. Every saved attempt keeps its record and counts; the person's sheet, its ids and its binding
+stay, and only the key's mark for a row whose judging failed changes. A run admits one invocation at a time. Each launched child has a private
+process-group receipt; a continuation refuses a group still present or an uncertain launch. Verify that
+group has stopped before retrying; remove an uncertain receipt only after independently establishing
+cleanup. The operator's interrupt is counted by a handler that never raises into the run; each main-thread
+wait polls the count. The login and version checks also poll it, run in their own process groups and must
+prove those groups gone after an interrupt or timeout; otherwise the command stops as stuck with exit code 3.
+Their output is taken only once it has ended and the check's leader has exited; one that closes its output
+and keeps running times out.
+An interrupt before the run's handler is installed (while the arguments are read or any command is set up,
+`read` included, and while the command's own module loads) ends the command with the same fixed line and exit
+code 130, never a trace. Only one in Python's own start, or in the module's first few lines before that handler, is
+still Python's: the process ends without a line, or with Python's trace (which names the checkout's path).
+An interrupt handled during a session cancels the session, stops the child and proves that its whole process
+group is gone (its id answers "no such process"). The command then ends with exit code 130
+and one line; repeated interrupts do not shorten cleanup. If that proof fails or the worker could not end
+its child, it stops as stuck, with exit code 3 and one line. An interrupt counted during setup followed by
+a refusal ends with exit code 130; one counted while a provider stop leaves the run ends it with exit code
+130 instead of 75; one counted after the chain returns leaves exit code 0. The command
+keeps its counting handler until the process ends. A real route is called only from the main thread;
+a reader's or a control's session runs in a worker of that call.
+Older checkouts cannot parse the new `run.json` fields or routes. Each completed chain writes `reading.txt`,
+which can be read without Python after a rollback. Keep the matching harness for fresh reports or person sheets;
+rolling back the checkout does not convert saved artifacts or permit resuming under a different source identity.
+
+## After a reading: what to delete
+
+A reading leaves private copies of the person's history on the disk. When the reading is done, and the same way
+after a run that was interrupted, stopped as stuck or given up, delete all of the following. Before a stuck run's
+folders, verify that its process groups have stopped (see the section above).
+
+1. **What the command line left:** read `$RUN/private/left-by-command-line.jsonl` and
+   `$SCRATCH/home/left-by-command-line.jsonl` (the login and version checks') before you delete those folders.
+   Each line names an `entry`; an entry with a line marked "clean" left nothing. For every other entry, delete
+   each folder under `delete`: the folders the run made for that session (its working folder and its temp folder,
+   under `--claude-temp`, else the account's own temp folder, and the project-session folder under the command
+   line's home, `.claude/projects/` followed by the working folder's full real path with every character other
+   than a letter or a digit replaced by `-`, so `/private/var/.../T/tmpe8_6g3ji` gives
+   `-private-var-...-T-tmpe8-6g3ji`, with the memory folder in it). A `home_relative` place lies under the command
+   line's home (`--claude-home`, else the account's home); a `path` place is a full path; one that no longer
+   exists is gone already. A folder under `look` existed before the session (or the tool could not tell, or the
+   first message named it as a memory folder outside the session folder): do not delete it. The tool cannot tell
+   which files there are the run's. Its line gives, once known, `files`, the files it held when listed, and `since`,
+   the launch's second (seconds since 1970): aids, not a rule for deleting. List the files newer than `since` on
+   macOS with `find "$PLACE" -type f -newerBt "$(date -r $((SINCE - 1)) '+%Y-%m-%d %H:%M:%S')"` (birth time; with GNU
+   tools, `-newerct` and `date -d @$((SINCE - 1))`, which also lists an older file changed since), open each, and
+   remove only a file that holds the run's own text (a prompt, a reply, text of the store). Leave every other file;
+   when in doubt, leave it and say so in the reading's notes. Each entry is written before its session starts, so a
+   kill, a stuck end or a cleanup that did not finish leaves it pending and listed; a line that cannot be read (cut
+   short) tells you to look at the folders the run made as for a pending entry. The tool deletes nothing there itself.
+2. **The run folder of stage 2,** `$RUN`, whole, after copying out what may stay (below): `private/` holds the
+   prompts, replies and the exchanges with the tools' answers (`cases/`), each moment's export of the rebuilt
+   store and its hashes, the judge's input, marks and key, the person's sheet and its key, the state with the
+   run's private key, the counts of sessions and stops, the raw streams and error output of every session
+   (`route/stream-*`, `judge-stream-*`), abandoned ones included, the gate's logs (`route/gate-*.jsonl`) and any
+   specification a kill left (`route/gate-*.json`), launch receipts (`child-*.process.json`), files half written
+   when an interrupt or a kill came (`*.new`) and the list of step 1. Beside `$RUN`: the lock `.<run-name>.lock`
+   and any hidden `.<run-name>.<random>.new` folder.
+3. **The output of stage 1,** `$SCRATCH/out` (`$OUT`), whole: each moment's rebuilt store (`moment-*/store.sqlite3`,
+   with any `-wal`, `-shm` or `-journal` beside it), its saved results (`moment-*/home/`) and moment file.
+4. **The isolated home,** `$SCRATCH/home`, whole: it holds the login check's list of step 1.
+5. **The copies and private inputs:** the store's copy `$STORE` (with any `-wal`, `-shm` or `-journal` beside it),
+   the copied saved results `$PAYLOADS`, the case file `$CASES`, the scripted reader's rules `$RULES`, a file of
+   marker words, and the person's filled sheet wherever it was filled in or copied.
+6. **The query cache** of `stage0-embed`, the whole folder (vectors made from the written questions, and any
+   `-journal` beside them), once no replay or retry needs it.
+
+What may stay is public: `$RUN/run.json` and `$RUN/reading.txt` (ids, marks, counts, tokens, times) and stage 1's
+`record.json` (ids, counts, reasons and hashes). Copy them out of the folders first if they are to be kept.
+
+## Stage 0 query vectors
+
+```bash
+HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run stage0-embed \
+  --store "$STORE" --cases "$CASES" \
+  --cache "$SCRATCH/query-cache" --out "$SCRATCH/embed-record" --provider stub
+```
+
+For Voyage, supply `VOYAGE_API_KEY` in the process environment through the operator's secret wrapper and
+select `--provider voyage`. This is the only stage-0 command that can send anything off-machine. Its socket audit
+guard allows DNS resolution for `api.voyageai.com:443` and TCP connections to addresses returned by that
+resolution on port 443. The product builds the HTTPS request with its usual certificate verification.
+The key is removed before the record is written and on exit. Routed profile environments are refused.
+
+The only selected queries are the owner's written questions for fact, superseded and no-answer cases,
+with surrounding whitespace stripped. No text of the store is sent. A missing question, an empty
+question, or any row of the case in a `--keep-out` range sets the case aside. As a guard against
+accidental pastes, a credential-related word or an unbroken run of at least 24 characters also sets it aside.
+Action cases are ignored.
+
+Run with `--list --store S --cases C --out O` and the same optional `--keep-out` as the embedding run.
+Omit provider and cache. The blocking guard applies. The list records case numbers, send or set-aside
+decisions, counts and a selection hash. Review the written questions privately. For Voyage, pass the
+reviewed `selection_sha256` as `--expect-selection SHA`; a mismatch refuses the run before any request.
+The hash binds each case number, decision and text to be sent.
+
+The configured summary and chunk models must agree with the store's active Voyage profiles and their
+privacy revisions must match recall's default. The private cache folder (0700) contains
+`queries.sqlite3` (0600), with model names, query hashes, float32 vectors and public-id mappings.
+It contains no query text. Keep it with the copied store. Reuse it with a fresh `--out` to skip valid
+pairs already cached. Returned vectors may be larger than profile dimensions: the cache retains the
+returned length and recall cuts it. The retained prefix must contain a nonzero value.
+The public `stage0-embed.json` contains counts, model names, fixed
+status/reason words and the selection hash. Per-kind found/set-aside count selected ids; sent/cached/failed count id-model
+outcomes, while per-model requests and seconds cover every transport attempt, failed ones and retries too.
+Only a 429 is retried: after a 5xx the provider may already have done, and billed, the work. The stub uses
+deterministic vectors at profile dimensions and blocks all sockets. Stub and Voyage caches cannot mix, and a
+response that names another model than the one asked for stops the run.
+
+To check a wrapped key, use `stage0-embed --store S --out O --provider voyage --probe` with a fresh
+output folder. The probe embeds one fixed fictional sentence per distinct model and writes only the
+model, HTTP status, profile dimension, returned length, transport attempts, duration and privacy match
+status. It needs no cases or cache. Failed requests produce a nonzero exit and a record; authentication
+failure stops the run immediately. A probe keeps nothing: a rerun, with a fresh output folder, asks every model again.
+For replay, use one `CachedQueries(path, model, dim, provider)` per model and call `check()` after each
+product recall. The check requires a cache hit and no misses since its preceding call.

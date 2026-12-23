@@ -65,6 +65,10 @@ def _calls(notice: str) -> list[tuple[int, int, dict]]:
     return calls
 
 
+# The host's ContextEngine: one module up to Hermes 1.0.7, a package from 1.0.8.
+HOST_LAYOUTS = ("context_engine.py", "context_engine/__init__.py")
+
+
 def _syspaths() -> list[str]:
     """The host stub and dependency directories of this process, never this tree."""
     found = []
@@ -72,7 +76,7 @@ def _syspaths() -> list[str]:
         path = Path(entry).resolve() if entry else None
         if path is None or not path.is_dir() or path == TREE or TREE in path.parents:
             continue
-        if entry.endswith("site-packages") or (path / "agent" / "context_engine.py").is_file():
+        if entry.endswith("site-packages") or any((path / "agent" / name).is_file() for name in HOST_LAYOUTS):
             found.append(str(path))
     return found
 

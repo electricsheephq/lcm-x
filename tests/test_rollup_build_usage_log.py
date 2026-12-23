@@ -41,6 +41,13 @@ def clock(monkeypatch):
 
     monkeypatch.setattr(rollup_builder, "datetime", Clock)
     monkeypatch.setattr(rollup_store, "datetime", Clock)
+    # This file checks usage accounting for a committed, synthetic source.
+    # Advance only the builder's elapsed clock, so scheduler load cannot spend
+    # the maintenance budget before it reaches the provider call.
+    from itertools import count
+
+    ticks = count()
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: next(ticks) / 1000)
     return Clock
 
 
@@ -137,7 +144,8 @@ def _assert_usage(caplog, *, requests, input_tokens, output_tokens, level=1, pas
 
 
 def test_one_accepted_request(rollup, run, provider, caplog):
-    assert run() == 1
+    started = run()
+    assert started == 1, (started, provider.call_count, _row(rollup), caplog.text)
     assert provider.call_count == 1
     assert _row(rollup)["summary"] == ACCEPTED
     _assert_usage(caplog, requests=1, input_tokens=count_tokens(rollup[3]), output_tokens=count_tokens(ACCEPTED))

@@ -95,6 +95,7 @@ CONFIG_ROWS = (
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
     ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', False),
     ('local_days', 'LCM_LOCAL_DAYS', 'bool', False),
+    ('cover_notes_enabled', 'LCM_COVER_NOTES_ENABLED', 'bool', False),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
     ('critical_budget_pressure_ratio', 'LCM_CRITICAL_BUDGET_PRESSURE_RATIO', 'float', 0.0),
@@ -166,6 +167,7 @@ CONFIG_ROWS = (
     ('summary_prompt_version', 'LCM_SUMMARY_PROMPT_VERSION', 'int', 1),
     ('summary_spend_max_calls', 'LCM_SUMMARY_SPEND_MAX_CALLS', 'int', 24),
     ('summary_timeout_ms', 'LCM_SUMMARY_TIMEOUT_MS', 'int', 120000),
+    ('retention_archive_days', 'LCM_RETENTION_ARCHIVE_DAYS', 'int', 30),
     # config._parse_str_env -> LCMConfig.from_env (construction time).
     ('custom_instructions', 'LCM_CUSTOM_INSTRUCTIONS', 'str', ''),
     ('extraction_model', 'LCM_EXTRACTION_MODEL', 'str', ''),

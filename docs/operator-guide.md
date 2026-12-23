@@ -421,6 +421,10 @@ provenance through upgrade, rollback and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
+- **v0.33.0.** It changes no tables or columns; keep the database. v0.32.1 ignores the profile stamp, so the guard
+  against a store stamped for another profile is off again. It treats rollups that v0.33.0 set aside as out of date
+  and builds them again: in a session with more than 4,096 summaries those fail on its old limit, and rollups that
+  every summary route refused for their size can trip its rollup stop, as before (#3634).
 - **v0.32.1.** The store's format is the same as in v0.32.0; keep the database. On an SQLite that needs the damage guard (older than 3.51.3, other than 3.44.6 to 3.44.x and 3.50.7 to 3.50.x, which have SQLite's own fix) the guard is gone again after going back (#1085). A reply in a chat that is not the current one, whose
   long command output v0.32.1 stored in full, is stored only with that chat's next message (#3602); nothing stored
   is lost.
@@ -663,7 +667,7 @@ each flag is true and no deprecation entry in `config_source_warnings`.
 to the host's built-in compressor and are not read by LCM-X. How much one LCM-X
 compaction summarises is set by `LCM_LEAF_CHUNK_TOKENS`, and how long it may take by
 `LCM_FOREGROUND_SOFT_SECONDS` / `LCM_FOREGROUND_HARD_SECONDS`; the summary DAG depth
-is `LCM_INCREMENTAL_MAX_DEPTH` (table below).
+is `LCM_INCREMENTAL_MAX_DEPTH` (table below). The cover-note threshold follows the leaf chunk budget.
 
 With `LCM_TURN_START_DEFER_CEILING` enabled, LCM-X checks the ceiling against the
 live compaction trigger, including after Hermes or the LCM assembly cap lowers
@@ -756,6 +760,7 @@ Useful environment variables:
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | `false` | Build UTC day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one UTC date. |
 | `LCM_LOCAL_DAYS` | `false` | Use the days of `LCM_SUMMARY_TIME_ZONE` for rollups and `lcm_recent`. See [Local days](#local-days). |
+| `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's UTC date. Zero or negative removes the limit. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
@@ -865,6 +870,10 @@ With the setting on, `lcm_grep` and `lcm_recall` accept plain `YYYY-MM-DD` dates
 Use the same date for `time_from` and `time_to` to search the whole local day. The response names
 the zone in `time_zone`. Search rejects dates the zone skipped and compact date strings such as
 `20261125`. Unix seconds and timestamps with an offset or `Z` keep their meaning.
+When a search goes across stores, every reader resolves plain dates using the caller's local-days
+setting and time zone. If the caller has local days off, all stores refuse plain dates. The readers
+read both settings when they start: after a change, restart the session, or the stores can search
+different hours.
 
 The store notes the zone its rollups were built for. When the zone or the setting changes, the next
 maintenance pass marks every rollup stale, adds the days, weeks and months the content now falls in,
@@ -936,16 +945,23 @@ follows a line that names the kind (`LCM summary discarded empty output`, `... r
 source. A route opens with `LCM summary route circuit opened for <route> after N failure(s)` or
 `... after N rejected result(s)`. For a contract rejection, the result line adds `contract=<check> fault=<code>`
 after `reason=no_content`. The warning includes `check`, `fault`, and `reply_tokens`, the token count of the
-reply checked against the contract. It adds `finish=length` if the host reports that it reached its length limit.
+reply checked against the contract. If the host reports that the reply reached its length limit, the warning adds
+`finish=length`, the fault is `cut_at_limit`, and `parser=<code>` beside it holds the fault found in the text.
 The INFO line remains `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
 These diagnostics omit reply text and tag names.
+
+If `cut_at_limit` returns often for one model, that model needs more room than the limit allows (with some
+providers, hidden reasoning counts toward it). The second try asks for a
+shorter summary and also has a lower limit, so the same model can be cut again. Add a fallback summary model that finishes
+its replies (`LCM_SUMMARY_FALLBACK_MODELS`), or choose another summary model.
 
 `hint_after_closer` is logged when the only `</lcm-summary>` is followed by a single recognized expansion hint.
 The hint becomes the last line of the summary body. If the body already ends with a hint, that hint is kept.
 
 | Fault | Meaning |
 |---|---|
+| `cut_at_limit` | The host reported that the reply reached its length limit, and the text that arrived failed the check. `parser=<code>` in the warning gives the fault from this table that the cut text showed. |
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
 | `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |
@@ -1874,6 +1890,14 @@ The `embedding_provider_health` check warns when the configured provider cannot 
 
 The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass, including `hidden_rows_left`. `/lcm doctor` shows the streak and estimate as an observation at the same point. Compaction works through these stored messages first, so the chat gets shorter only once the walk reaches messages the host still shows. Use `/new` to start a fresh chat while keeping this one searchable with `lcm_recall` or `lcm_grep` with `session_scope=all`.
 
+When a session has cover notes, `lcm_status` reports their node and message counts in `dag.cover_notes`. `/lcm status` and `/lcm doctor` show the same counts as `cover_notes`. The message count covers stored source rows without a summary. Cover notes are excluded from the compression ratio and summary-quality diagnostics. If the note figures cannot be read, `lcm_status` reports both `dag.compression_ratio` and `dag.cover_notes` as `"unknown"`. With cover notes off, both commands name `LCM_COVER_NOTES_ENABLED` when their hidden-backlog estimate exceeds the note threshold. The estimate uses the active session’s rows. See the setting table before opting in.
+
+Cover notes contain counts and dates. Use `lcm_expand` on a note or `lcm_grep` to read the stored messages. A message covered by a note leaves the prompt if the host sends it again. It stays stored and reachable through both tools. Daily rollups omit stretches covered by notes. Retention preview counts those stretches as covered and can list a session consisting entirely of notes as an archive candidate. Review that behavior before enabling archive apply or making notes the default.
+
+Forced overflow can write notes. Extraction or assertion extraction disables note creation for the chat. The note path still requires an available summary route. The #628 level-3 merge restriction concerns model summaries. Cover notes contain only metadata and stay out of merges.
+
+An older LCM-X version can merge a cover note as a regular leaf. After an upgrade back, a note merged by the older version can appear in daily rollup wording. The stored messages remain accessible.
+
 The `two_window_replay_copies` check counts unstamped repeats and exact stamped copies in sessions shared by multiple windows. The JSON detail includes `unstamped`, `stamped_exact`, total row and session counts, and samples of session and store IDs. A genuine new message with the same replay identity and no stamp or host UID can count as well. See the v0.30.5 known issue in [Exactly-once ingest](exactly-once-ingest.md#38-lineage-a8).
 The check scans at most 20,000 in-scope rows, the most recently written sessions first, and reports a partial count past that limit.
 
@@ -1931,6 +1955,7 @@ Available commands:
 - `/lcm doctor source` - read-only scan for legacy blank-source rows
 - `/lcm doctor source apply` - backup-first normalization of legacy blank-source rows to `unknown`
 - `/lcm doctor retention` - read-only retention analysis
+- `/lcm doctor retention archive` - read-only whole-database preview: which closed sessions' raw rows are already fully summarized, below the published frontier, unpinned, assertion-free, aged past `LCM_RETENTION_ARCHIVE_DAYS` (default 30) and unbound, plus a per-table byte footprint of `lcm.db` (dbstat when available) and the externalized payload store size. Nothing is deleted or modified; no row-level apply command ships — there is no supported store reset (`/lcm rotate` previews a compact but is read-only and its apply is refused, #1141) — because deliberate raw-row deletion changes what recall and resume see and needs archive-readback doctrine settled first.
 - `/lcm backup` - timestamped SQLite backup. The snapshot holds the database only; copy the externalized payload directory named in the output alongside it when moving a backup to another host.
 - `/lcm rotate` - read-only preview of an in-place tail-preserving compact of the active session
 - `/lcm rotate apply` - refused on Hermes (#1141); use `/compress here N`
@@ -2278,6 +2303,52 @@ never carry argument text or `.env` values, but the production tool code it runs
 can log a warning that quotes an argument (an unsupported `lcm_grep`
 `session_scope` value), and that warning goes to the same file. Stdout carries
 only protocol lines.
+
+## Resolve message keys from another Hermes plugin
+
+Fetch the engine on each use and never keep it between calls.
+
+```python
+from hermes_cli.plugins import get_plugin_context_engine
+resolve = getattr(get_plugin_context_engine(), "resolve_message_key", None)
+source = resolve(key) if resolve else None   # "lcm:123" or None
+```
+
+The key is `hermes:<session_id>:<h>:<ms>:<b|a>`. Compute `h` from the first 12
+lowercase hex digits of SHA-256 over the UTF-8 bytes of `role + "\n" + content`.
+Use text content as-is, use `json.dumps(content, ensure_ascii=False, sort_keys=True)`
+for structured content, and use the empty string for null content. Use the
+observed UTC time in milliseconds for `ms`.
+
+In `pre_llm_call`, Hermes can hold two texts for the current user message: the
+clean one in `user_message`, and the one the model sees in the last user row of
+`conversation_history` (with an image description, a quoted reply or a restart
+note, for example). LCM-X stores one or the other, depending on when it first
+reads the turn. If the two differ, make a key for each and try both.
+
+Use `b` if you stamp before storage. It returns the earliest match from 5 seconds
+before the stamp to 24 hours after it. Use `a` if you stamp after storage. It
+returns the latest match from 24 hours before the stamp to 5 seconds after it.
+Both windows include their endpoints and use the exact session ID. Under `a`,
+a copy stored again at a restart can be the answer. It holds the same text.
+
+An answer names a stored message with the same session, role and text. If that
+text occurs more than once in the window, it can be another occurrence: a "Done."
+repeated within 5 seconds of the stamp, or an earlier or later one when the
+message itself was not stored with the same text.
+
+Some messages can remain unresolved because storage changes the content: text of
+more than about 100,000 characters or 25,000 tokens, tool results over the
+configured threshold (12,000 characters by default), embedded base64 data, runaway
+repeated assistant output, text with lone surrogates, and secrets when
+`sensitive_patterns_enabled` is on. The lookup also leaves messages unresolved
+if LCM-X stores them under another session ID, such as after the host starts a
+new session, joins them with the next user message, or does not store them.
+
+One lookup reads at most 5,000 messages of the session, starting at the stamp's
+side of the window. A match behind more messages than that stays unresolved, so
+`None` does not prove that a message was not stored. A store that belongs to
+another Hermes profile is refused, as everywhere else in LCM-X.
 
 ## Import and backfill
 

@@ -91,6 +91,7 @@ READER_NOTE = (
     " Large tool outputs are searched too, and partial says when a search was cut."
 )
 PROFILE_ENV_EXTRA_KEYS = ("FASTEMBED_CACHE_PATH",)
+DAY_ENV_KEYS = frozenset({"LCM_LOCAL_DAYS", "LCM_SUMMARY_TIME_ZONE"})
 TOKENIZER_WAIT_S = 30.0
 
 _QUALIFIED_ID = re.compile(r"([0-9a-f]{32}):(.*)", re.DOTALL)
@@ -113,7 +114,7 @@ class ForeignStoreError(ValueError):
 
 # -- Profile configuration ------------------------------------------------------
 
-def read_profile_env(hermes_home: str | Path) -> dict[str, str]:
+def read_profile_env(hermes_home: str | Path, *, only_keys: frozenset[str] | None = None) -> dict[str, str]:
     """Parse ONLY ``LCM_*`` (plus FASTEMBED_CACHE_PATH) assignments from ``<home>/.env``.
 
     The file also holds provider keys; every other line is skipped unparsed, so no other
@@ -121,7 +122,8 @@ def read_profile_env(hermes_home: str | Path) -> dict[str, str]:
     profile loader reads it (python-dotenv's parser; utf-8-sig, else latin-1): its quoting,
     escapes and comments; a later line overrides an earlier one, a bare key unsets it, and a
     line that parser rejects sets nothing. Not reproduced: ``${VAR}`` expansion, values
-    spanning lines, and the administrator-managed ``.env`` layer.
+    spanning lines, and the administrator-managed ``.env`` layer. When supplied,
+    ``only_keys`` narrows the assignments parsed to an explicit set of profile keys.
     """
     try:
         raw = (Path(hermes_home) / ".env").read_bytes()
@@ -138,6 +140,8 @@ def read_profile_env(hermes_home: str | Path) -> dict[str, str]:
             continue
         key = binding.group(1) or binding.group(2)
         if not (key.startswith("LCM_") or key in PROFILE_ENV_EXTRA_KEYS):
+            continue
+        if only_keys is not None and key not in only_keys:
             continue
         rest = line[binding.end():]
         if binding.group(3) is None:  # no "=": a bare key unsets it, unless more than a comment follows
@@ -156,7 +160,8 @@ def read_profile_env(hermes_home: str | Path) -> dict[str, str]:
     return found
 
 
-def apply_profile_environment(hermes_home: str | Path, environ: MutableMapping[str, str] | None = None) -> list[str]:
+def apply_profile_environment(hermes_home: str | Path, environ: MutableMapping[str, str] | None = None,
+                              *, days_from: str | Path | None = None) -> list[str]:
     """Make this dedicated process's environment the profile's LCM view; return the keys set.
 
     The reader's own ``LCM_*`` values (``LCM_HERMES_BASE_DIR`` included) are dropped first:
@@ -166,6 +171,11 @@ def apply_profile_environment(hermes_home: str | Path, environ: MutableMapping[s
     for key in [name for name in env if name.startswith("LCM_")]:
         del env[key]
     profile = read_profile_env(hermes_home)
+    if days_from is not None:
+        # A replica searches the caller's calendar, including its unset defaults.
+        for key in DAY_ENV_KEYS:
+            profile.pop(key, None)
+        profile.update(read_profile_env(Path(days_from).expanduser(), only_keys=DAY_ENV_KEYS))
     env.update(profile)
     env["HERMES_HOME"] = str(hermes_home)
     return sorted(profile)
@@ -610,7 +620,8 @@ def main(argv: list[str] | None = None) -> int:
     stdin = open(sys.stdin.fileno(), "r", encoding="utf-8", errors="replace", closefd=False)
     try:
         hermes_home = str(Path(options.hermes_home).expanduser().resolve())
-        profile_keys = apply_profile_environment(hermes_home)
+        days_from = os.environ.pop("LCMX_DAYS_FROM", None) or None
+        profile_keys = apply_profile_environment(hermes_home, days_from=days_from)
         config = LCMConfig.from_env()
         reader = StoreReader(options.store, hermes_home, config=config)
         start_warmup(reader)

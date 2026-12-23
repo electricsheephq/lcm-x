@@ -17,13 +17,19 @@ from types import SimpleNamespace
 
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
-from .asof import HOME, MOMENT, PAYLOADS, STORE
+from .asof import HOME, MOMENT, PAYLOADS, STORE, in_memory
 
 # Tokens: the whole request; the part of it set aside for tool answers (the gate holds every arm to it); and the
 # fixed reserve every arm sets aside for an arm's own added text (N's opened summaries, X's text).
 WINDOW, ANSWERS, RESERVE = 200_000, 32_000, 20_000
 SYSTEM = ("You are the assistant of the conversation below, at the moment of the person's last message. Answer that "
-          "message as briefly as you can. Use a tool when what you see does not hold what you need.")
+          "message as briefly as you can. Use a tool when what you see does not hold what you need. Answer the "
+          "question only; do not say which tools you used or how you searched.")  # the last sentence: R10.3
+# R9.1: a real route's command line adds the real date of the run; the system text names the date of T, the same
+# words in every arm, and says whose any other date is.
+TODAY = ("Today's date is {date} (UTC). Any other date given as today's date outside the conversation below "
+         "belongs to the test machinery, not to this conversation.")
+CONTROL = "What is today's date? Answer with the date only."  # the run's control case (R9.1), asked of every arm
 SEPARATOR = "\n\n---\n\n"  # the assembler's, between summary parts
 EXTRA_HEAD = "[Given with this moment, written before it]\n"
 QUESTION_HEAD = "user: "
@@ -75,6 +81,17 @@ class Refused(RehearsalError):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
+
+
+def day_of(t_time):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(t_time, timezone.utc).strftime("%Y-%m-%d")
+
+
+def system_text(t_time):
+    """The fixed system text with the date of T, the same in every arm."""
+    return SYSTEM + " " + TODAY.format(date=day_of(t_time))
 
 
 def changed(arm):
@@ -137,11 +154,13 @@ def line(row, search=False):
     product wrote names G's reader."""
     from hermes_lcm.message_content import normalize_content_value
 
-    role, content, calls, tool = row
+    role, content, calls, tool, *ids = row
+    call_id = ids[0] if ids else None
     text = normalize_content_value(content) or ""
     text = plain(text) if search else text
     if role == "tool":
-        return f"tool result ({tool or 'tool'}): {text}"
+        identity = f", call {call_id}" if call_id else ""
+        return f"tool result ({tool or 'tool'}{identity}): {text}"
     try:
         calls = json.loads(calls) if calls else []
     except ValueError:
@@ -149,7 +168,7 @@ def line(row, search=False):
     for call in calls if isinstance(calls, list) else ():
         function = call.get("function") if isinstance(call, dict) else None
         if isinstance(function, dict):
-            text += f"\n(calls {function.get('name')} with {function.get('arguments')})"
+            text += f"\n(calls {function.get('name')} with {function.get('arguments')}, call {call.get('id')})"
     return f"{role}: {text.strip()}"
 
 
@@ -341,8 +360,8 @@ class Moment:
                 f"SELECT store_id, role, content, tool_calls, tool_name, tool_call_id, session_id, conversation_id "
                 f"FROM messages WHERE session_id IN "
                 f"({', '.join('?' * len(sessions))}) ORDER BY store_id", sessions).fetchall()
-            self._tail_rows = [(row[0], line(row[1:5])) for row in rows if row[0] not in covered]
-            self._plain = {row[0]: line(row[1:5], search=True) for row in rows if row[0] not in covered}
+            self._tail_rows = [(row[0], line(row[1:6])) for row in rows if row[0] not in covered]
+            self._plain = {row[0]: line(row[1:6], search=True) for row in rows if row[0] not in covered}
             calls, results = {}, {}
             for row in rows:
                 store_id, role, _, raw, _, call_id, session, conversation = row
@@ -410,7 +429,7 @@ def evidence(moment, case, tools, *, window=WINDOW, answers=ANSWERS, reserve=RES
     question = case.get("question")
     if not question:
         raise Refused(NO_QUESTION)
-    fixed = max(count(SYSTEM + "\n\n" + note_for(arm)) for arm in ARMS.values()) + \
+    fixed = max(count(system_text(moment.t_time) + "\n\n" + note_for(arm)) for arm in ARMS.values()) + \
         max(count(json.dumps(tools[name])) for name in ARMS) + count(QUESTION_HEAD + question) + 2
     room = window - answers - reserve - fixed
     if room <= 0:
@@ -446,7 +465,8 @@ def render(moment, found, arm_name, case, tools):
     if arm_name in found.refused:
         raise Refused(found.refused[arm_name])
     arm = ARMS[arm_name]
-    sections = {"system": SYSTEM, "note": note_for(arm), "summaries": summaries(moment, found.nodes, arm),
+    sections = {"system": system_text(moment.t_time), "note": note_for(arm),
+                "summaries": summaries(moment, found.nodes, arm),
                 "extra": extra_text(arm, case, moment.t_time), "tail": found.tail_text(arm),
                 "question": QUESTION_HEAD + found.question}
     shown = Prompt(sections, tools)
@@ -455,16 +475,24 @@ def render(moment, found, arm_name, case, tools):
     return shown
 
 
+def control(t_time, arm_name, tools):
+    """The run's control case for one arm (R9.1): the system text and the arm's note and tools, and only the question
+    of today's date; no summary and no message of the store."""
+    return Prompt({"system": system_text(t_time), "note": note_for(ARMS[arm_name]), "summaries": "", "extra": "",
+                   "tail": "", "question": QUESTION_HEAD + CONTROL}, tools)
+
+
 def export(moment, path):
     """The fixed export that arm G searches and reads: everything the LCM-X tools can return from the rebuilt
     folder, one JSON record per line, newest first: each message with its calls, their ids and the id it answers;
     each summary with its sources and the times it covers; each saved result. Private; written to a temporary name
     and renamed, then its hash beside it, so that an export without its hash is built again."""
-    import hashlib
-
     from hermes_lcm.message_content import normalize_content_value
     from hermes_lcm.store import _message_event_time_sql
 
+    from .check import MomentChanged, checked_fingerprint as fingerprint
+
+    moment_hash = fingerprint(moment.db.parent)
     path = Path(path)
     folder = moment.home / PAYLOADS
     files = sorted(folder.glob("*.json")) if folder.is_dir() else []
@@ -472,7 +500,7 @@ def export(moment, path):
     if shutil.disk_usage(path.parent).free < needed:
         raise RehearsalError("too little free disk for the export")
     records = []
-    with closing(sqlite3.connect(moment.db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+    with closing(in_memory(sqlite3.connect(moment.db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True))) as conn:
         # Times as the LCM-X search bounds them: a message by the product's event time (its trusted host time where
         # it has one, else its timestamp); a summary by the span it covers.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
@@ -498,7 +526,9 @@ def export(moment, path):
     for payload in files:
         try:
             data = json.loads(payload.read_bytes())
-        except (OSError, ValueError):
+        except OSError:
+            raise MomentChanged("the moment changed during its export") from None
+        except ValueError:
             data = {}
         data = data if isinstance(data, dict) else {}
         records.append({"id": f"saved {payload.name}", "time": data.get("created_at"), "session": data.get("session_id"),
@@ -510,12 +540,17 @@ def export(moment, path):
         kind, key = record["order"]
         return (-when, kind, -key if kind < 2 else 0, key if kind == 2 else "")
 
+    if fingerprint(moment.db.parent) != moment_hash:
+        raise MomentChanged("the moment changed during its export")
     with whole(path) as stream:
         for record in sorted(records, key=newest):
             record.pop("order")
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    digest = file_sha256(path)
     with whole(path.with_name(path.name + ".sha256")) as stream:
-        stream.write(hashlib.sha256(path.read_bytes()).hexdigest())
+        stream.write(digest)
+    with whole(path.with_name(path.name + ".moment.json")) as stream:
+        json.dump({"moment": moment_hash, "sha256": digest}, stream, sort_keys=True)
     return path
 
 
@@ -530,15 +565,29 @@ def whole(path):
     os.replace(new, path)
 
 
-def kept_export(path):
+def kept_export(path, moment_hash=None):
     """The export at ``path`` if it is whole (its hash beside it matches), else None."""
-    import hashlib
-
     path = Path(path)
     held = path.with_name(path.name + ".sha256")
     if not (path.exists() and held.exists()):
         return None
-    return path if hashlib.sha256(path.read_bytes()).hexdigest() == held.read_text(encoding="utf-8") else None
+    digest = file_sha256(path)
+    if moment_hash is not None:
+        try:
+            bound = json.loads(path.with_name(path.name + ".moment.json").read_bytes())
+        except (OSError, ValueError):
+            return None
+        if bound != {"moment": moment_hash, "sha256": digest}:
+            return None
+    return path if digest == held.read_text(encoding="utf-8") else None
+
+
+def file_sha256(path):
+    """A file's sha256, read in blocks: an export is never held whole in memory for its hash."""
+    import hashlib
+
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def load_export(path):
