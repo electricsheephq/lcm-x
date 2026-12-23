@@ -67,6 +67,7 @@ def _uid_recognition_pass(operation):
 
 
 HOST_UID_COUNTER_KEY = "host_uid:counters"
+_ORPHAN_NOTE = "[Orphan recovery: "  # Hermes puts it in place of an interrupted result each time it loads the chat
 _MAX_UID_CHARS = 256
 _MAX_LINEAGE_HOPS = 256
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
@@ -350,8 +351,10 @@ class HostUidShadowMixin:
                    and not self._host_uid_whole_scaffold(row) for row in messages)
 
     def _uid_placeholder_source(self, message, source):
-        """Accept the canonical output of a pruned tool result in the bound session."""
-        if (not source or message.get("role") != "tool" or message.get("content") != _HERMES_PRUNED_TOOL_PLACEHOLDER
+        """Accept the canonical output of a tool result in the bound session that Hermes shows as pruned or as interrupted."""
+        content = message.get("content")
+        if (not source or message.get("role") != "tool"
+                or content != _HERMES_PRUNED_TOOL_PLACEHOLDER and not (isinstance(content, str) and content.startswith(_ORPHAN_NOTE))
                 or source.get("session_id") != self._session_id or source.get("role") != "tool"
                 or source.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER
                 or not (call_id := message.get("tool_call_id")) or source.get("tool_call_id") != call_id):
@@ -559,6 +562,32 @@ class HostUidShadowMixin:
             logger.debug("LCM host UID look before the write unavailable", exc_info=True)
             return set()
 
+    def _host_uid_joined_users_known(self, messages, indexes) -> set:
+        """#3805: the user rows Hermes joined ("a\\n\\nb") from rows that are stored one by one: nothing of them is new."""
+        joined = {idx: [m.get("message_uid"), *absorbed] for idx in indexes if (m := messages[idx]).get("role") == "user"
+                  and isinstance(m.get("content"), str) and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed}
+        known = set()
+        try:
+            if not joined or not self._host_compare_on() or (lineage := self._host_uid_lineage_key()[0]) is None:
+                return known
+            bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids if _valid_uid(uid)})
+            rows: dict = {}
+            self._host_uid_fetch({sid for items in bound.values() for sid, _kind in items}, rows)
+            for idx, uids in joined.items():
+                rest = messages[idx]["content"].strip() + "\n\n"
+                for uid in uids:
+                    text = next((text for text in self._host_uid_texts([rows[sid] for sid, _kind in bound.get(uid, ()) if rows.get(sid)])
+                                 if text and rest.startswith(text + "\n\n")), None)
+                    if text is None:
+                        break
+                    rest = rest[len(text) + 2:]
+                else:
+                    if not rest:
+                        known.add(idx)
+        except Exception:
+            logger.debug("LCM host UID look at joined user rows unavailable", exc_info=True)
+        return known
+
     def _host_uid_calls_stored(self, calls, rows) -> bool:
         """Whether the stored ``rows`` hold every one of ``calls`` with its name and arguments, each as often as it comes."""
         return not Counter(self._literal_tool_calls(calls)) - Counter(
@@ -595,8 +624,9 @@ class HostUidShadowMixin:
         return out
 
     def _host_uid_joined_parts(self, messages) -> dict:
-        """#2116: ``{id(row): the ids of its stored rows}`` for each assistant row Hermes joined that is stored in parts only."""
-        joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") == "assistant"
+        """#2116: ``{id(row): the ids of its stored rows}`` for each row Hermes joined that is stored in parts only."""
+        users = self._host_uid_joined_users_known(messages, range(len(messages)))
+        joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if (m.get("role") == "assistant" or idx in users)
                   and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
                   and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
         try:
@@ -605,9 +635,9 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids})
             if not bound or not self._uid_recognition_allowed():
                 return {}
-            known = self._host_uid_joined_known(messages, joined, bound, set())
-            return {id(messages[idx]): {sid for uid in joined[idx] for sid, _kind in bound[uid]} for idx, row in known.items()
-                    if not self._host_uid_says_the_same(messages[idx], row)}
+            known = self._host_uid_joined_known(messages, {idx: uids for idx, uids in joined.items() if idx not in users}, bound, set())
+            return {id(messages[idx]): {sid for uid in joined[idx] for sid, _kind in bound[uid]} for idx in joined
+                    if idx in users or idx in known and not self._host_uid_says_the_same(messages[idx], known[idx])}
         except Exception:
             logger.debug("LCM host UID look at joined rows unavailable", exc_info=True)
             return {}
@@ -762,6 +792,9 @@ class HostUidShadowMixin:
                     bind(target, uid, "canonical", "anchor_replay")
             else:
                 delta["replay.skipped.unmapped_replay" if unmapped else "skipped.not_stored"] += 1
+        # A joined row brings the text of its other rows too: the comparison with Hermes' rows must not store them again.
+        writes.extend((stored, part, "part", "joined") for idx, stored in stored_at.items() if idx in valid and idx not in remainders
+                      for part in absorbed(messages[idx]) if part not in bindings and part not in engine)
         store.add_host_uid_bindings(lineage, writes)
         store.record_host_uid_checks(lineage, checks)
         if aliases:

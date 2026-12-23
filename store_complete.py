@@ -188,7 +188,7 @@ class StoreCompleteMixin:
                     conn, row, load_coverage=load_coverage,
                 )]
                 page.extend(visible)
-                covered = self._store_complete_node_covered([int(row["store_id"]) for row in batch])
+                covered = self._store_complete_left_out([int(row["store_id"]) for row in batch])
                 if len(batch) < limit or any(
                     int(row["store_id"]) not in covered and int(row["store_id"]) not in excluded_ids
                     and row.get("role") != "system" and not self._matches_ignore_message_patterns(row, stored_row=True)
@@ -266,6 +266,10 @@ class StoreCompleteMixin:
                  "whitespace": _OWNER_WHITESPACE, "delegate": _DELEGATE_SOURCE},
             ).fetchone()
         return value if next_row else value[0]
+
+    def _store_complete_left_out(self, store_ids) -> set:
+        """Rows no leaf reads: covered ones, and ones Hermes took back or refused."""
+        return self._store_complete_node_covered(store_ids) | self._host_taken_back(store_ids)
 
     def _store_complete_node_covered(self, store_ids) -> set:
         """Rows an existing message-sourced summary (any session) already covers: never reclaimed."""
@@ -589,7 +593,7 @@ class StoreCompleteMixin:
         blocked = set(_match_occurrences(candidates, self._stored_row_forms, occurrences)) if occurrences else set()
         copies = {sid for sid, matches in twins.items() if not truncated and sid not in blocked and any(t in twin_covered for t in matches)}
         result = self._last_hidden_backlog = HiddenBacklog(
-            len(set(loose) - self._store_complete_node_covered(loose) - copies), truncated)
+            len(set(loose) - self._store_complete_left_out(loose) - copies), truncated)
         if result:
             self._compress_run.store_ids_by_message_id = full_map
         elif truncated:
@@ -650,7 +654,7 @@ class StoreCompleteMixin:
         loose = [row for row in rows if int(row["store_id"]) not in
                  taken | passive | (set() if escape_retained else set(full_map.values()))]
         ignored = {int(row["store_id"]) for row in loose if self._matches_ignore_message_patterns(row, stored_row=True)}
-        covered = self._store_complete_node_covered([int(row["store_id"]) for row in loose if int(row["store_id"]) not in ignored])
+        covered = self._store_complete_left_out([int(row["store_id"]) for row in loose if int(row["store_id"]) not in ignored])
         candidates = [row for row in loose if int(row["store_id"]) not in ignored | covered]
         placeholder_twins = self._store_complete_placeholder_twins(self._store.connection, rows)
         not_shown = placeholder_twins.keys() | getattr(full_map, "held", {}).keys()
