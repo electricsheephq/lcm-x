@@ -48,6 +48,7 @@ from .recognition_matching import (
 )
 from .config import identity_anchor_enabled, uid_recognition_enabled
 from .fresh_tail import tool_group_safe_end
+from .message_analysis import _tool_call_id
 from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching
 from .store import _normalize_observed_at
 from .tokens import count_messages_tokens
@@ -527,7 +528,8 @@ class IdentityAnchorMixin:
         in the tail of this session or a verified ancestor, each copy used once) and no ignore pattern drops was never stored. When there
         is such a row, every other row of the range must be accounted for too (#2071's rule, here for the parent
         list): ``_identity_anchor_unaccounted`` adds the rows provably never stored, and keeps its unsure cases as
-        replays. The cursor moves back to the first row to store; every other row from there stays a replay."""
+        replays. An assistant row the host joined with a message LCM never got is such a row too (#2116,
+        ``_identity_anchor_joined_rows``). The cursor moves back to the first row to store; every other row from there stays a replay."""
         from .reconcile import _proof_user_identity
 
         span = max(64, 2 * (cursor - start))
@@ -565,11 +567,17 @@ class IdentityAnchorMixin:
             return (int(row["store_id"]), "canonical") in bindings.get(uid, ())
 
         missed, deferred, audited = [], [], set()
+        merged = []  # #2116: assistant rows the host joined from several of its rows
         inserted = None
         for idx in range(start, cursor):
             if idx in excluded:
                 continue
             identity = identity_at(idx)
+            if (messages[idx].get("role") == "assistant" and messages[idx].get("_absorbed_message_uids")
+                    and idx not in plan["replayed"] and idx not in plan["remainders"]
+                    and (idx not in stamps or identity_messages[idx].get("tool_calls"))):  # rows the checks below skip
+                merged.append(idx)
+                continue
             if idx not in stamps:  # #633: an unstamped user row the host inserted (a /steer), not a rewrite
                 if identity is None or identity[0] != "user":
                     continue
@@ -639,6 +647,11 @@ class IdentityAnchorMixin:
                     plan.setdefault("matched", {})[idx] = [copies[-1]]  # host-uid shadow only
                     continue
                 missed.append(idx)
+        if merged:
+            joined = self._identity_anchor_joined_rows(messages, identity_messages, merged, held)
+            plan["unread"] = joined is None
+            plan["joined"] = joined or {}
+            missed.extend(plan["joined"])
         # Topic 9 (T1-479..486): an index the audit has not proven stored is never marked stored. The call-id scan
         # also runs when every audited row is accounted for (route C: a host merge before the cursor), because the
         # audit never examines call and result rows.
@@ -681,6 +694,64 @@ class IdentityAnchorMixin:
                 logger.warning("LCM identity-anchor: host changed its list before the cursor; %d row(s) from %d are "
                                "neither stored nor compaction outputs; storing them: session=%s",
                                len(missed), min(missed), self._session_id)
+
+    def _identity_anchor_joined_rows(self, messages, identity_messages, indexes, held) -> Optional[dict]:
+        """#2116: ``{index: (new text, its ids)}`` for the assistant rows in ``indexes`` that hold a message LCM never got.
+
+        ``hermes send`` during a turn saves the message as an assistant row of its own. At the next load Hermes joins it
+        with the neighbouring reply or call row, texts by one line break in the order of the ids. The ids decide, not the
+        text: at least one names a stored row of this lineage, at least one names none, and every call of the row is a call
+        of its stored rows. The new text is what remains between the stored texts; if they do not fit (the host cleaned
+        one), it is the row's whole text. Main's result (a replay by position) stays for a row that is stored whole, one
+        with an id of ours, one whose stored row was deleted, and a new text equal to a stored row without any id.
+        None on a failed read: main's result too, and the next ingest audits the range again (#1353)."""
+        from .config import host_message_uid_mode
+        from .host_uid import _joined_new_text, _valid_uid
+
+        out, ids_of = {}, {}
+        for idx in indexes:
+            uid, absorbed = messages[idx].get("message_uid"), messages[idx]["_absorbed_message_uids"]
+            if isinstance(absorbed, (list, tuple)) and all(_valid_uid(part) for part in (uid, *absorbed)):
+                ids_of[idx] = list(dict.fromkeys([uid, *absorbed]))
+        if not ids_of or host_message_uid_mode() == "off":
+            return out
+        try:
+            lineage, problem = self._host_uid_lineage_key()
+            if lineage is None:
+                return None if problem == "read_error" else out
+            bound = self._store.host_uid_bindings_for(
+                lineage, {uid for ids in ids_of.values() for uid in ids},
+                ("canonical", "version", "alias_candidate", "engine"))
+            ours = self.__dict__.get("_engine_uids_pending", {}).keys() | {
+                uid for uid, items in bound.items() if any(kind == "engine" for _sid, kind in items)}
+            rows: dict = {}
+            self._host_uid_fetch({sid for uid, items in bound.items() if uid not in ours for sid, _kind in items}, rows)
+            named = self._store.host_uid_uids_of_stores(lineage, [row["store_id"] for group in held.values() for row in group])
+            unnamed = {key[1].strip() for key, group in held.items() if key[0] == "assistant"
+                       and any(int(row["store_id"]) not in named for row in group)} - {""}
+            for idx, ids in ids_of.items():
+                message, new = identity_messages[idx], [uid for uid in ids if uid not in bound]
+                content, calls = message.get("content"), message.get("tool_calls") or []
+                parts = [[rows[sid] for sid, _kind in bound.get(uid, ()) if rows.get(sid)] for uid in ids]
+                if (len(new) in (0, len(ids)) or not ours.isdisjoint(ids) or not isinstance(content, str)
+                        or not isinstance(calls, list) or any(not part for uid, part in zip(ids, parts) if uid in bound)
+                        or self._identity_is_lcm_scaffold(message) or self._matches_ignore_message_patterns(messages[idx])):
+                    continue
+                stored_calls = {_tool_call_id(call) for part in parts for row in part for call in row.get("tool_calls") or ()}
+                texts = [self._host_uid_texts(part) if part else None for part in parts]
+                content = content.strip()
+                if (not {_tool_call_id(call) for call in calls} <= stored_calls
+                        or any(content in part for part in texts if part)):
+                    continue
+                text = _joined_new_text(content, texts)
+                if (text and text not in unnamed
+                        and not self._matches_ignore_message_patterns({"role": "assistant", "content": text})):
+                    out[idx] = (text, new)
+        except Exception as exc:
+            self._raise_ingest_busy(exc)
+            logger.warning("LCM joined-row ids unavailable (%s); keeping positional replays", type(exc).__name__)
+            return None
+        return out
 
     def _identity_anchor_trip_unproven(self, messages, start, cursor, plan, matched, excluded, missed,
                                        rewritten) -> list[int]:
