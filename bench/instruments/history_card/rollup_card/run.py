@@ -34,7 +34,8 @@ CAP = 2000
 LIVE_STAGES = ("summarise", "build", "read")
 SUMMARY_TIMEOUT_MS = 600_000
 CONTEXT_FLAGS = tuple(flag for name in ("include_environment_context", "include_permissions_instructions",
-                      "include_apps_instructions", "skills.include_instructions") for flag in ("-c", f"{name}=false"))
+                      "include_apps_instructions", "skills.include_instructions", "features.apps")
+                      for flag in ("-c", f"{name}=false"))
 AUTH_FAILURE = re.compile(r"\b(?:401|403|unauthorized|authentication failed|invalid (?:api key|token)|"
                           r"(?:not|must be) logged in|not authenticated|authentication required|failed to authenticate|"
                           r"(?:sign|log)[ -]?in (?:required|failed|again)|please (?:sign|log)[ -]?in|"
@@ -141,7 +142,7 @@ def prompt_input(work):
     text = probe.stdout
     now = date.today()
     month = rf"(?:{now:%B}|{now:%b})\.?"
-    forbidden = (r"current_date|time[_ -]?zone|AGENTS\.md instructions|"
+    forbidden = (r"current_date|time[_ -]?zone|AGENTS\.md instructions|mcp__codex_apps__|"
                  rf"{now:%Y-%m}|{now:%Y/%m}|{month}\s+(?:\d{{1,2}},?\s+)?{now.year}|"
                  rf"{now.year}\s+{month}")
     if re.search(forbidden, text, re.I):
