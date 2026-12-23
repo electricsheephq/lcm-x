@@ -7891,6 +7891,8 @@ class LCMEngine(
                 after_store_id = max(after_store_id, row_store_id)
 
     def _mapped_stored_row_matches_ignore_message_patterns(self, msg: Dict[str, Any]) -> bool:
+        if not self._compiled_ignore_message_patterns:
+            return False
         store_id = msg.get("store_id")
         content = normalize_content_value(msg.get("content")) or ""
         has_externalized_placeholder = self._content_has_externalized_placeholder_ref(content)
@@ -7900,16 +7902,20 @@ class LCMEngine(
             mapped_from_active_placeholder = has_externalized_placeholder and store_id is not None
         if store_id is None:
             return False
-        if mapped_from_active_placeholder and self._has_prior_raw_externalized_placeholder_row(int(store_id), msg):
-            raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
-            if self._current_compress_placeholder_identity_counts.get(raw_identity, 0) <= 1:
-                return False
         try:
             stored = self._store.get(int(store_id))
         except Exception:
             logger.debug("LCM stored ignore-pattern lookup failed", exc_info=True)
             return False
-        return bool(stored and self._matches_ignore_message_patterns(stored, stored_row=True))
+        if not (stored and self._matches_ignore_message_patterns(stored, stored_row=True)):
+            return False
+        # Asked last: the search for an earlier copy reads the whole session.
+        raw_identity = self._raw_externalized_placeholder_replay_identity(msg) if mapped_from_active_placeholder else None
+        return not (
+            mapped_from_active_placeholder
+            and self._current_compress_placeholder_identity_counts.get(raw_identity, 0) <= 1
+            and self._has_prior_raw_externalized_placeholder_row(int(store_id), msg)
+        )
 
     def _copy_active_replay_messages_preserving_generated_ids(
         self,
