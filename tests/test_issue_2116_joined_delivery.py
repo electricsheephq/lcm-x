@@ -493,3 +493,34 @@ def test_a_compaction_that_hermes_never_saved_does_not_stop_the_next_ones(tmp_pa
             assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
             assert len(out) < len(loaded(chat.rows))
         assert Counter(text for _role, text, _ids in stored(engine))[SENT] == 1
+
+
+def test_a_rotated_child_without_rows_of_its_own_goes_on_after_an_unsaved_compaction(tmp_path, summaries):
+    """Two joined rows went over into the child, and its unsaved compaction ended between them, in the parent's rows. The
+    list is then as long as the lineage, by accident: no row may be taken out for it, and the pass must not fail."""
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    with opened(tmp_path) as engine:
+        engine._config.fresh_tail_count = 5
+        lived(engine, chat, "before-plain")
+        go_on(engine, chat, "m")
+        question, answer = chat.turn("n")
+        engine.ingest([*loaded(chat.rows), deepcopy(question), deepcopy(answer)])
+        chat.rows += [question, chat.row("sent-n", "assistant"), answer]
+        out = engine.compress(loaded(chat.rows), current_tokens=40_000, force=True)
+        assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
+        chat.rows = [row if row.get("message_uid") else chat.row(f"kept-{at}", row["role"], row["content"]) for at, row in enumerate(out)]
+        _state_db(tmp_path, [("S", None, "compression"), ("S1", "S", None)])
+        engine.on_session_start("S1", boundary_reason="compression", old_session_id="S", platform="telegram",
+                                context_length=48_000, conversation_id="conv")
+        engine._config.fresh_tail_count = 4
+        go_on(engine, chat, "c")
+        engine.compress(loaded(chat.rows), current_tokens=40_000, force=True)  # Hermes never saves this one
+        assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
+        assert engine._store.get_session_rows_through("S1", engine._last_compacted_store_id, 1) == []
+        for name in "de":
+            go_on(engine, chat, name)
+            engine.compress(loaded(chat.rows), current_tokens=40_000, force=True)
+            assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
+        said = "\n".join(row["content"] for sid in ("S", "S1") for row in engine._store.get_session_messages(sid, limit=100_000))
+        assert said.count(SENT) == said.count("sent-n" + PAD) == 1
