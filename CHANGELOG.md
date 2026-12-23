@@ -12,7 +12,8 @@ A patch release on `release/v0.34.0`. One fix; no setting, default, table or col
 
 - Fix: a compaction no longer reads the whole stored chat again for each stored-away tool output in the list. In a chat with tens of thousands
   of stored messages these reads could take minutes before the first summary and use up the compaction's time limit, so that the list stayed
-  long. `LCM_IGNORE_MESSAGE_PATTERNS` drops the same messages as before (#3800, for #3799).
+  long. `LCM_IGNORE_MESSAGE_PATTERNS` drops the same messages as before; with it set,
+  some of these reads remain, for the tool outputs a pattern matches (#3800, for #3799).
 
 ## v0.34.1 (ONNX Runtime's usage reports are switched off)
 

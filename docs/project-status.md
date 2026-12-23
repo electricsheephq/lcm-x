@@ -22,7 +22,7 @@ Each release since v0.27.0 has its own notes on the [releases page](https://gith
 
 v0.34.2 is a patch release on v0.34.1. It requires Hermes 1.0.3 or newer, as v0.34.1 does.
 A compaction no longer reads the whole stored chat again for each tool output that LCM-X has
-stored away (#3800, for #3799). No setting, default, table or column changes.
+stored away, except where `LCM_IGNORE_MESSAGE_PATTERNS` matches one (#3800, for #3799). No setting, default, table or column changes.
 
 To go back, stop every Hermes process, reinstall v0.34.1 with
 `hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref b160e598b449b9c44caa9540f21a1d51b371ec58`
