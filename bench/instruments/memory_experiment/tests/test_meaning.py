@@ -213,7 +213,7 @@ CUT, FAULT = sqlite3.OperationalError("interrupted"), sqlite3.OperationalError("
 
 
 @pytest.mark.parametrize("searches, more, counted", [  # counted: by meaning, without, out of time
-    (WHOLE, {}, (1, 0, 0)), (WHOLE, {"words": "capped"}, (1, 0, 0)),
+    (WHOLE, {}, (1, 0, 0)), (WHOLE, {"words": "capped"}, (1, 0, 0)), ({"chunk": (8.1, "full")}, {"words": "capped"}, (1, 0, 0)),
     ({"chunk": (8.1, CUT)}, {}, (0, 0, 1)), ({"summary": (8.1, CUT)}, {}, (0, 0, 1)),
     ({"summary": (8.1, CUT)}, {"include": "summaries"}, (0, 0, 1)), ({"chunk": (8.1, CUT)}, {"words": "capped"}, (0, 0, 1)),
     ({"chunk": (7.8, CUT)}, {}, (0, 1, 0)), ({"chunk": (7.8, CUT)}, {"words": "capped"}, (0, 1, 0)),
@@ -237,15 +237,20 @@ def test_a_recall_that_the_time_limit_cut_counts_once_as_that(local, monkeypatch
     def ends(arm, *result):
         def search(*args, **kwargs):
             at, what = {**WHOLE, **searches}[arm]
-            clock[0] = max(clock[0], begun + at)
+            ended = max(clock[0], begun + at)
+            clock[0] = clock[0] if what == "read back" else ended
             if isinstance(what, Exception):
                 raise what
             if what == "read back":  # the vectors were read whole, and their hits are not
                 monkeypatch.setattr(tools, "run_knn", lambda *a, **k: KNNResult([("1", 1.0, "summary")], coverage="full"))
-                monkeypatch.setattr(tools, "hydrate_semantic_nodes", lambda *a, **k: (_ for _ in ()).throw(CUT))
+                monkeypatch.setattr(tools, "hydrate_semantic_nodes", lambda *a, **k: read_back(ended))
                 return summary_arm(*args, **kwargs)
             return ([] if "nothing" in what else [{**HIT, "store_id": local.ids[0]}], what.split(",")[0], None, None, *result)
         return search
+
+    def read_back(ended):
+        clock[0] = ended
+        raise CUT
 
     def words(*args, deadline, **kwargs):
         clock[0] = max(clock[0], deadline)
