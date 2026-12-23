@@ -116,8 +116,8 @@ def recall(server, query, **more):
     return json.loads(text)
 
 
-def session(local, tmp_path, places, steps, arm="V", *, seconds=60.0, vectors=None, grace=2.0, stored=None):
-    program = fake(tmp_path, [{"steps": steps}])
+def session(local, tmp_path, places, steps, arm="V", *, seconds=60.0, vectors=None, grace=2.0, stored=None, **plan):
+    program = fake(tmp_path, [{"steps": steps}], **plan)
     route = claude_route.ClaudeReader(login(program, places), python=local.python)
     moment = prompt.Moment.from_folder(stored or local.folder)
     tools = reader.Gate(arm, moment).definitions
@@ -332,6 +332,59 @@ def test_the_time_the_model_takes_is_not_the_sessions(local, tmp_path, places):
         slow.unlink()
 
 
+@pytest.fixture
+def slow(local):
+    """The model takes as long as this file says."""
+    place = local.model / "slow"
+    yield place
+    place.unlink()
+
+
+@pytest.mark.parametrize("kills", [True, False])  # the command line kills its tool server at its end, or waits for it
+@pytest.mark.parametrize("good", [True, False])
+def test_a_reply_before_the_model_is_there_waits_for_the_proof(local, tmp_path, places, slow, good, kills):
+    """The load is settled before the session counts: a wrong model is not taken for a good one because nothing was said
+    of it yet; with the right one the reply stays as it was. The wait is in no limit and in no reported time."""
+    slow.write_text("7")
+    started = time.monotonic()
+    got, reply, _, counts, log = session(local, tmp_path, places, [DONE], seconds=6.0, grace=0.3, kills=kills,
+                                         vectors=given(local, **({} if good else {"model_sha256": "0" * 64})))
+    whole = time.monotonic() - started
+    assert (got, reply, counts["without_vectors"]) == (("reply", DONE["reply"], 0) if good else ("route error", None, 1)), log
+    assert whole > 7 and counts["seconds"] < whole - 3 and (counts["tool_calls"], counts["searches_by_meaning"]) == (0, 0)
+
+
+def test_a_load_that_does_not_end_is_unknown_and_never_zero(local, tmp_path, places, slow, monkeypatch):
+    """No word of the gate is no proof: the session has failed. The wait that was cut short is credited like a whole one."""
+    monkeypatch.setattr(claude_route, "LOAD_SECONDS", 3.0, raising=False)
+    slow.write_text("90")
+    started = time.monotonic()
+    got, reply, _, counts, log = session(local, tmp_path, places, [DONE], kills=True)
+    assert (got, reply, counts["without_vectors"]) == ("route error", None, "unknown"), log
+    assert any("waits_since" in entry for entry in log) and not any("waited" in entry for entry in log)
+    assert 0 < counts["seconds"] < time.monotonic() - started - 2.5 and time.monotonic() - started < 25  # and no longer
+
+
+def test_a_session_of_V_that_gave_no_result_is_unknown_and_stops_the_run(local, tmp_path, places, monkeypatch):
+    """The route's worker raised: nobody saw the vectors. The case is asked again; were it kept, the check would refuse."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    real = claude_route.ClaudeReader.session
+
+    def raised(self, shown, tools, spec, seconds):
+        if spec["arm"] == "V":
+            raise RuntimeError("made up")
+        return real(self, shown, tools, spec, seconds)
+    monkeypatch.setattr(claude_route.ClaudeReader, "session", raised)
+    got, reply, _, counts, _ = session(local, tmp_path, places, [DONE])
+    assert (got, reply, counts.get("without_vectors")) == ("route error", None, "unknown")
+    assert "without_vectors" not in session(local, tmp_path, places, [DONE], "A")[3]
+    held = before_judging.sessions_of([({"cases": [{"case": i, "arms": {"V": row}} for i, row in enumerate(
+        ({"outcome": "reply", "searches_by_meaning": 1, "without_vectors": 0}, {"outcome": got, **counts}))]},)])[0]
+    assert held["V"]["without_vectors"] == 1 and not before_judging.by_meaning(held)
+    with pytest.raises(reader.VectorStop):
+        chained(local, tmp_path, places, "run")
+
+
 def chained(local, tmp_path, places, out, arms=("A", "S", "V"), *, built=None, route=None, steps=None, **options):
     """A run of these set-ups through the fake command line."""
     today = prompt.day_of(prompt.Moment.from_folder(local.folder).t_time)
@@ -360,15 +413,21 @@ def test_V_beside_A_and_S_from_the_embedded_store_to_the_check(local, tmp_path, 
         chained(local, tmp_path, places, "run", local_record=tmp_path / "other.json")
 
 
-@pytest.mark.parametrize("change, held", [({}, True), ({"without_vectors": 1}, False), ({"searches_by_meaning": 0}, False)])
+@pytest.mark.parametrize("change, held", [({}, True), ({"without_vectors": 1}, False), ({"without_vectors": "unknown"}, False),
+                                          ({"searches_by_meaning": 0}, False)])
 def test_the_check_wants_vectors_in_every_session_of_V(change, held):
-    """A reply whose record does not speak of vectors had none; a session that failed for another reason says nothing."""
+    """A session whose record does not speak of vectors is no proof of them, failed or not; a prompt that could not be
+    built is no session."""
     good = {"outcome": "reply", "searches_by_meaning": 1, "without_vectors": 0}
 
     def sessions(*rows):
         return before_judging.sessions_of([({"cases": [{"case": i, "arms": {"V": row}} for i, row in enumerate(rows)]},)])[0]
     assert before_judging.by_meaning(sessions({**good, **change})) is held
-    assert before_judging.by_meaning(sessions(good, {**good, "searches_by_meaning": 0}, {"outcome": "timeout"}))
+    assert before_judging.by_meaning(sessions(good, {**good, "searches_by_meaning": 0}, {"outcome": "timeout", "without_vectors": 0}))
+    assert not before_judging.by_meaning(sessions(good, {"outcome": "timeout"}))
+    assert before_judging.by_meaning(sessions(good, chain.unbuilt(True))) and not before_judging.by_meaning(sessions(chain.unbuilt(True)))
+    for value, allowed in ((0, True), (1, True), ("unknown", True), ("none", False), (None, False), (True, False)):
+        assert chain.MEANING["without_vectors?"](value) is allowed
     assert not before_judging.by_meaning(sessions(good, {"outcome": "reply"})) and before_judging.by_meaning({})
     assert before_judging.CONDITIONS[-1].startswith("every session of V had its vectors")
 

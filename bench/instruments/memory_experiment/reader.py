@@ -22,7 +22,7 @@ from bench.instruments.exact_rerun_rehearsal.read import REASONS
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock
-from .meaning import LOAD_SECONDS, searched
+from .meaning import LOAD_SECONDS, UNKNOWN, searched, waited
 from .prompt import SETUPS
 
 LIMIT = 20
@@ -205,12 +205,12 @@ NO_VECTORS = "no vectors"  # the audit's word for the stop after a session of se
 
 
 class VectorStop(ProviderStop):
-    """A session of set-up V had no vectors, or one of its recalls ran without them: no block that keeps such a session
+    """A session of set-up V had no vectors, or did not show them, or one of its recalls ran without them: no block that keeps such a session
     passes the check, so the run stops as at a provider stop, with its own word, and the same command does the case in
     work again whole."""
     code, outcome = 79, "route error"
-    line = ("memory experiment stopped: a session of set-up V had no vectors, or a recall of it ran without them; check the "
-            "local model's folder, then run the same command to continue the run")
+    line = ("memory experiment stopped: a session of set-up V had no vectors, did not show that it had them, or had a recall "
+            "without them; check the local model's folder, then run the same command to continue the run")
 
     def __init__(self, usage):
         super().__init__({"error": NO_VECTORS})
@@ -760,7 +760,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     result = box.get("result")
     counts = {"requests": 0, "request_bytes": 0, "seconds": 0.0, **dict.fromkeys(USAGE, 0),
               **dict.fromkeys(SESSION_COUNTS, 0), "tool_calls": 0, "refused": 0, "tool_bytes": 0,
-              "tool_seconds": 0.0, "tool_timeouts": 0, "shortfalls": {}}
+              "tool_seconds": 0.0, "tool_timeouts": 0, "shortfalls": {},
+              **({MEANING[1]: UNKNOWN} if spec.get("vectors") else {})}  # until the gate's own word is there
     if not isinstance(result, SessionResult) or result.outcome not in OUTCOMES:
         reported = box.get("error") if isinstance(box.get("error"), dict) else {}
         counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
@@ -772,9 +773,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                    if type(value := result.usage.get(key, 0)) is int and value >= 0})
     counts.update({key: value for key, value in result.gate.items() if key in counts or key in MEANING})
-    waited = sum(entry.get("waited", 0) for entry in result.log)  # for set-up V's model: no part of the session's time
     counts.update(requests=result.requests, request_bytes=result.request_bytes,
-                  seconds=round(time.monotonic() - started - waited, 3))
+                  seconds=round(time.monotonic() - started - waited(result.log), 3))  # less the wait for V's model
     if timed_out:
         return "timeout", None, result.exchange, counts, [*result.log, {"failed": "timeout", "cause": "outer deadline"}]
     if result.outcome == "reply" and not isinstance(result.reply, str):

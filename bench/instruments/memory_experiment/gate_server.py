@@ -182,6 +182,8 @@ def main(argv=None):
         sys.path.insert(0, spec["root"])
         from bench.instruments.memory_experiment import meaning
 
+        if not spec.get("only_load"):
+            meaning.outlast()
         kept = {**meaning.block_network(), **meaning.environment(vectors["folder"])}
         socket.has_ipv6 = False  # the model's library opens a socket at import only to look for it
     clear_environment(spec["home"])
@@ -224,7 +226,8 @@ def main(argv=None):
                 out.write(json.dumps(reply) + "\n")
                 out.flush()
     if vectors:
-        os._exit(0)  # the model may still be loading: nothing waits for it
+        server.loading.end()
+        os._exit(0)  # a load that did not end in its time is not waited for
     return 0
 
 

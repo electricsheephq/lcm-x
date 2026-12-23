@@ -5,6 +5,7 @@ it is loaded from the folder the caller gives, without a download and without th
 import json
 import os
 import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -17,7 +18,8 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 from . import asof, prompt
 
 MODEL = "BAAI/bge-small-en-v1.5"
-LOAD_SECONDS = 120.0  # the most a session's first call waits for the model; a later one never does
+LOAD_SECONDS = 120.0  # the most a session's first call, or its end without one, waits for the model; a later call never does
+UNKNOWN = "unknown"  # ``without_vectors`` of a session whose gate said neither that it had its vectors nor that it had none
 FILES = ("model_sha256", "tokenizer_sha256")
 ARMS = ("summary", "chunk")  # recall's two searches by meaning
 WITH = ("full", "full_approx", "bounded")  # what recall says of one that ran over vectors
@@ -114,10 +116,11 @@ def started(vectors, folder, session, python):
 
 class Loading:
     """The model and the store's vectors, loaded in the tool process beside its first answers, so that the command line
-    never waits for them; only a first call that comes before they are there does, and says how long (``waited``)."""
+    never waits for them; only a first call that comes before they are there does, or the end of a session that made none,
+    and says how long (``waited``)."""
 
     def __init__(self, spec, log):
-        self.spec, self.log, self.store = spec, log, None
+        self.spec, self.log, self.store, self.settled = spec, log, None, False
         self.thread = threading.Thread(target=self._load, daemon=True)
 
     def _load(self):
@@ -140,25 +143,47 @@ class Loading:
         self.log({"vectors": True} if self.store is not None else
                  {"stop": "gate error", "cause": cause, "call": None, "tool": None, "without_vectors": 1})
 
-    def wait(self):
-        """The store with its vectors, for the first call; its wait is logged and is no part of the session's time."""
-        started = time.monotonic()
+    def settle(self):
+        """Wait once until the load has said how it ended; the wait is logged and is no part of the session's time."""
+        if self.settled:
+            return
+        self.settled, started = True, time.monotonic()
         self.log({"waits_since": started})  # the clock of the machine, the same in every process of it
         self.thread.join(LOAD_SECONDS)
         self.log({"waited": round(time.monotonic() - started, 3)})
+
+    def wait(self):
+        """The store with its vectors, for the first call."""
+        self.settle()
         if self.store is None:
             raise NoVectors
         return self.store
 
+    def end(self):
+        """The session has ended: what it was, with vectors or without, is said before the process ends."""
+        if self.thread.is_alive():
+            self.settle()
 
-def waited(log_path):
-    """How long the first call of a session waited for the model, by its gate's log (whole lines only), or has by now."""
+
+def said(log_path):
+    """What a gate's log holds by now, whole lines only."""
     try:
-        lines = Path(log_path).read_bytes().split(b"\n")[:-1]
+        return [json.loads(line) for line in Path(log_path).read_bytes().split(b"\n")[:-1] if line.strip()]
     except OSError:
-        return 0.0
+        return []
+
+
+def without_vectors(entries):
+    """1 when the gate said that the session had no vectors, 0 when it said that it had them and no recall ran without them.
+    Silence is no proof: ``UNKNOWN``."""
+    return 1 if any(entry.get("without_vectors") for entry in entries) else \
+        0 if any(entry.get("vectors") is True for entry in entries) else UNKNOWN
+
+
+def waited(entries):
+    """How long a session waited for the model, by what its gate said, or has by now."""
     found = {}
-    for entry in map(json.loads, filter(bytes.strip, lines)):
+    for entry in entries:
         found.update({key: entry[key] for key in ("waits_since", "waited") if key in entry})
     since = found.get("waits_since")
     return found["waited"] if "waited" in found else 0.0 if since is None else \
@@ -170,6 +195,21 @@ def environment(folder):
     from .stage0_local import OFFLINE
 
     return {**OFFLINE, "FASTEMBED_CACHE_PATH": folder}
+
+
+def outlast():
+    """The command line kills the process it started for its tools half a second after the session's end, before a load
+    still going on can be told. So that process only stands for this one, which it starts: this one sees its input end and
+    settles its load first. It stays in the session's process group, by which the route ends it and proves it gone."""
+    from . import os_network
+
+    if os_network.ENTERED in os.environ:  # started again under the system's block: it is that one already
+        return
+    child = os.fork()
+    if child:
+        for number in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(number, signal.SIG_DFL)
+        os._exit(int(os.waitpid(child, 0)[1] != 0))
 
 
 def block_network():

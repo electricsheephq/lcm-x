@@ -87,9 +87,9 @@ def sessions_of(loaded):
                     count["ran"] += 1
                     count["failed"] += failed(entry)
                     count["with_a_search_out_of_time"] += entry.get("tool_timeouts", 0) > 0
-                    if prompt.SETUPS[arm].vectors:  # an answer whose record does not say that it had vectors had none
+                    if prompt.SETUPS[arm].vectors:  # silence is no proof, also of a failed session; a prompt not built had none
                         for key, true in (("searched_by_meaning", entry.get("searches_by_meaning", 0) > 0), (
-                                "without_vectors", entry.get("without_vectors", int(not failed(entry))) > 0)):
+                                "without_vectors", entry.get("without_vectors") != 0 and entry.get("reason") != prompt.BROKEN)):
                             count[key] = count.get(key, 0) + true
                     for reason, n in entry.get("shortfalls", {}).items():
                         count["shortfalls"][reason] = count["shortfalls"].get(reason, 0) + n
@@ -248,7 +248,7 @@ def lines_of(record):
                          f"search out of time; other shortfalls: "
                          + ("; ".join(f"{reason} {n['shortfalls'][reason]}" for reason in reader.SHORTFALLS
                                       if reason in n["shortfalls"]) or "none")
-                         + (f"; {n['searched_by_meaning']} searched by meaning, {n['without_vectors']} had no vectors"
+                         + (f"; {n['searched_by_meaning']} searched by meaning, {n['without_vectors']} had no vectors or did not show them"
                             if "without_vectors" in n else ""))
     if record["second_look"]:
         lines.append("SECOND LOOK: a judging of one of these blocks, or of one they replace, had begun")

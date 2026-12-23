@@ -33,7 +33,7 @@ from types import SimpleNamespace
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
-from .meaning import waited
+from .meaning import LOAD_SECONDS, UNKNOWN, said, waited, without_vectors
 from .reader import (INTERRUPTS, LEFT, LIMIT, OMITTED, POLL, MemoryPressure, SessionResult, SessionRoute, Stuck,
                      ProviderStop, RouteStop, check_spacing)
 from .prompt import whole
@@ -1183,13 +1183,15 @@ class _Claude:
         return {"model": self.model, "effort": self.effort, "version": self.account.version,
                 "program": (getattr(self.account, "program", None) or {}).get("sha256")}
 
-    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None, left=None, later=None):
+    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None, left=None, later=None,
+                  told=None):
         """One child within the session's deadline (or ``seconds`` from now), input writing included.
         Returns (child, ended by itself, files the command line kept for the folder or ``UNINSPECTED``, the folder's
         name). Before the launch the folders this session owns are written to ``left`` as pending (a list that cannot
         be written refuses the session); they are marked clean only when the folders were removed and nothing was
         kept; folders that existed before and hold kept files are added to look at, never to delete. ``later()``: seconds
-        the deadline has moved by (what a call waited for set-up V's model)."""
+        the deadline has moved by (what a call waited for set-up V's model). ``told()``: whether that load has said how it
+        ended; the tool server is left to say so, for ``LOAD_SECONDS`` at most, after a child that ended by itself."""
         deadline = time.monotonic() + seconds if deadline is None else deadline
         current = self.current = self.current or {"cancelled": threading.Event(), "child": None}
         cwd = tempfile.mkdtemp(dir=self.temp)
@@ -1252,7 +1254,12 @@ class _Claude:
             if later is not None:
                 while not child._leader(deadline + (given := later())) and later() > given and not INTERRUPTS.pending():
                     time.sleep(POLL)  # a call waits for the model as the limit passes
-                deadline += later()
+                deadline, begun = deadline + later(), time.monotonic()
+                while child.proc.poll() is not None and time.monotonic() < begun + LOAD_SECONDS and not (
+                        told() or child.stopping.is_set() or current["cancelled"].is_set() or INTERRUPTS.pending()):
+                    if child.group_gone(0):  # it looks once, and sleeps
+                        break
+                deadline += time.monotonic() - begun  # no part of the session's time
             ended = child.wait(deadline) and not current["cancelled"].is_set()
             # The one reading of the clock that decides step 1: the limit covers the session from its start through
             # its preparation, the launch, the child's run and the reading of its end, and nothing after. A stop the
@@ -1424,7 +1431,8 @@ class ClaudeReader(_Claude, SessionRoute):
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
                                                         work / self.stream, deadline=started + seconds,
                                                         left=work.parent / LEFT,
-                                                        later=(lambda: waited(log_path)) if spec.get("vectors") else None)
+                                                        **({"later": lambda: waited(said(log_path)), "told": lambda: without_vectors(
+                                                            said(log_path)) != UNKNOWN} if spec.get("vectors") else {}))
         except Exception as error:  # Stuck (3) and a stop keep their place; then the route's stop; then the rest
             if not isinstance(error, (Stuck, ProviderStop)):
                 route_stop(state, None, getattr(error, "usage", None) or {"sessions": 1, "usage_unknown": 1},
@@ -1440,6 +1448,7 @@ class ClaudeReader(_Claude, SessionRoute):
         finally:
             route_stop(state, child, usage, self.account)
         gate_entries()
+        state["silent"] = bool(spec.get("vectors")) and without_vectors(state["gate"]) == UNKNOWN
         outcome, reply, cause = self.outcome(state, child, result, ended, kept)
         try:
             if outcome == "provider stop":
@@ -1478,7 +1487,7 @@ class ClaudeReader(_Claude, SessionRoute):
                 "shortfalls": last.get("shortfalls", {})}
         if spec.get("vectors"):
             gate.update(searches_by_meaning=last.get("searches_by_meaning", 0),
-                        without_vectors=int(any(entry.get("without_vectors") for entry in state["gate"])))
+                        without_vectors=without_vectors(state["gate"]))
         if not tools:  # no gate counted them: the calls the reader tried, each refused by the command line
             gate.update(tool_calls=len(state["uses"]), refused=len(state["uses"]))
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
@@ -1576,7 +1585,7 @@ class ClaudeReader(_Claude, SessionRoute):
            limit runs from the session's start to the reading of the child's end, and the clock is read once, there;
         2. the stream is not sound (a line that cannot be read or is not UTF-8, a crash of its reader, a compaction,
            a hook, more than one result, an event before the first message, no first message or a second one, files
-           the command line kept, a failure of the gate): a failure with its cause. Before all of these, a first
+           the command line kept, a failure of the gate, in set-up V its silence on its vectors): a failure with its cause. Before all of these, a first
            message that came and failed its proof, or another model's message, stops the run (``route_stop``);
         3. a call outside the list, or a call id that is missing, not a plain id or twice in the stream: a failure;
         4. the gate stopped the session at the limit of calls or with the room used up: that outcome, once the
@@ -1596,7 +1605,8 @@ class ClaudeReader(_Claude, SessionRoute):
         cause = (stream_fault(child) if child.crashed or child.failed else None) or state["proof"] or \
             stream_fault(child) or \
             kept_cause(kept, "session") or \
-            ("the gate failed" if gate_failed else None)
+            ("the gate failed" if gate_failed else None) or \
+            ("the gate did not say whether it had its vectors" if state.get("silent") else None)
         if cause:  # 2
             return "route error", None, cause
         if not state["names"]:

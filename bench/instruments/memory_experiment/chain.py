@@ -67,6 +67,7 @@ RUNS_ON = {**{f"{kind}_model?": tuple(dict.fromkeys((MODEL, *(model for model, _
            "program?": {"version": lambda v: isinstance(v, str) and VERSION.fullmatch(v) is not None,
                         "sha256": read.keyed_hash}}
 VECTORS = {"model": (meaning.MODEL,), **dict.fromkeys(meaning.FILES, read.keyed_hash)}  # set-up V: the local model and its files
+MEANING = {"searches_by_meaning?": int, "without_vectors?": lambda v: type(v) is int or v == meaning.UNKNOWN}  # of its sessions
 SHORT = {f"{reason}?": int for reason in reader.SHORTFALLS}  # other shortfalls that tool answers reported, by reason
 RUN = {
     "reader": reader.NAMES, "judge": marks.NAMES, "counter": ("exact", "estimate"), "window": int, "answers": int,
@@ -84,12 +85,12 @@ RUN = {
                                     "by?": ("code", "judge"),
                                     "reason?": prompt.ARM_REASONS + (prompt.BROKEN, NO_MARK),
                                     "outcome?": reader.OUTCOMES + ("judge error",), **{f"{k}?": int for k in COUNT},
-                                    **{f"{k}?": int for k in (*SESSION, *reader.MEANING)}, "shortfalls?": SHORT,
+                                    **{f"{k}?": int for k in SESSION}, **MEANING, "shortfalls?": SHORT,
                                     **{f"{k}?": read.number for k in TIMES + JUDGE_TIMES}} for arm in prompt.SETUPS}}],
     # R9.1: the control case, once for each arm that ran; R8: sessions started beside those counted; R5.
     "control?": [{"arm": tuple(prompt.SETUPS), "outcome": reader.OUTCOMES, "date?": CONTROL_DATES,
                   "shortfalls?": SHORT,
-                  **{f"{k}?": int for k in (*COUNT, *reader.SESSION_COUNTS, *reader.MEANING)}, **{f"{k}?": read.number for k in TIMES}}],
+                  **{f"{k}?": int for k in (*COUNT, *reader.SESSION_COUNTS)}, **MEANING, **{f"{k}?": read.number for k in TIMES}}],
     "sessions_started?": {kind: int for kind in KINDS_OF_SESSION},
     "sessions_counted?": {kind: int for kind in KINDS_OF_SESSION}, "subscription_login?": bool,
     # III: what ran in a case a stop cut off (done again, counted once above) and a session a provider stop ended.

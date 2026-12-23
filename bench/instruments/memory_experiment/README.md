@@ -560,15 +560,19 @@ message or none of a summary, when stage0-local's record is of another model, or
 very files that embedded the store.
 - The model is loaded in the gate's own process, from that folder, without a download; on macOS the system denies that process
   every connection, as for `stage0-local`. It loads beside the first answers, so the command line waits for nothing. A first call that
-  comes before it is there waits (120 seconds at most), and the session's time limit moves by exactly that wait,
-  which its reported `seconds` leave out.
+  comes before it is there waits (120 seconds at most), and so does the end of a session that made none: the gate says how the load
+  ended before it ends itself, and the route lets it. The session's time limit moves by exactly that wait, which its reported
+  `seconds` leave out. The command line kills the process it started for its tools soon after the session's end, so for V that process
+  only starts the gate and stands for it; the gate stays in the session's process group.
 - A moment holds the vectors of its kept rows alone, so nothing written after T is found.
 - Of each session `searches_by_meaning` counts the recalls that searched by meaning. `without_vectors` is 1 when the process had no
-  vectors or a recall ran without them; the session has then failed ("route error"), whatever it replied, and the run stops at once
-  with exit code 79 and one fixed line, counted as a provider stop with the word "no vectors": check the model's folder, and the same
+  vectors or a recall ran without them, 0 only when the gate said that it had them, and "unknown" when it said neither (a load that
+  did not end, a session without a result). With 1 or "unknown" the session has failed, whatever it replied, and the run stops
+  at once with exit code 79 and one fixed line, counted as a provider stop with the word "no vectors": check the model's folder, and the same
   command does the case again whole. A recall that the product's time limit cut, however its answer says so, is counted as that
   (`tool_timeouts`, once) and fails nothing; it has searched by meaning, too, if both searches ran and scored something. One refused
-  for its arguments searched nothing. The check wants `without_vectors` 0 in all of V's sessions and a search by meaning in some, and prints in how many.
+  for its arguments searched nothing. The check wants `without_vectors` 0 in all of V's sessions, the failed ones
+  too, and a search by meaning in some, and prints in how many.
 - `lcm_grep` searches by meaning in V, too, when its reader asks for that mode; in A the product answers it with word search.
 
 `judge` is the judging as a step of its own (`judging.py`), into a new folder: of the replies of one or more
