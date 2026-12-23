@@ -1403,6 +1403,14 @@ def test_round3_retrieval_fixed_db_identity_across_chdir_and_manager_isolation(
     assert engine_registry.resolve_active_lcm_engine(session_id="shared_sess", registry=reg_b, hermes_home=str(h_other)) is None
     assert engine_registry.has_resident_lcm_engine(registry=reg_a, hermes_home=str(h_m))
     assert not engine_registry.has_resident_lcm_engine(registry=reg_b, hermes_home=str(h_m))
+    for token, home, expected in (
+        (e_m._module_load_token, h_m, True),
+        (object(), h_m, False),
+        (e_m._module_load_token, h_other, False),
+    ):
+        assert engine_registry.has_resident_lcm_engine(
+            registry=reg_b, same_module_token=token, same_module_home=str(home),
+        ) is expected
     assert not engine_registry.has_resident_lcm_engine(registry=reg_b, hermes_home=str(h_other))
     assert engine_registry.has_resident_lcm_engine() is True
     # #753 empty-lifecycle GC must protect live bound sessions across sibling managers sharing a DB.

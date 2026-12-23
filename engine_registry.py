@@ -30,6 +30,8 @@ from .plugin_identity import is_lcm_engine_name
 
 logger = logging.getLogger(__name__)
 
+# Hermes evicts and reimports the whole package under the same dotted name.
+_MODULE_LOAD_TOKEN = object()
 _ACTIVE_ENGINE_REGISTRY_LOCK = threading.RLock()
 _ACTIVE_ENGINE_COLD_START_LOCK = threading.RLock()
 _ACTIVE_ENGINES_BY_SESSION_ID = weakref.WeakValueDictionary()
@@ -1065,14 +1067,15 @@ def _maps_have_resident(
     by_home_conversation: "weakref.WeakValueDictionary",
     registry: _ManagerEngineRegistry | None = None,
     unmanaged_only: bool = False,
-    same_module: str = "",
+    same_module_token: object | None = None,
     same_module_home: str = "",
+    sibling: bool = False,
 ) -> bool:
     def _is_active_resident(engine: Any) -> bool:
         if engine is None or getattr(engine, "_stable_use_closed", False):
             return False
-        if getattr(engine, "_unloaded_from_plugin", False):
-            if not (same_module and type(engine).__module__ == same_module):
+        if sibling or getattr(engine, "_unloaded_from_plugin", False):
+            if same_module_token is None or getattr(engine, "_module_load_token", None) is not same_module_token:
                 return False
             if same_module_home and not _engine_matches_home(engine, same_module_home):
                 return False
@@ -1098,7 +1101,7 @@ def has_resident_lcm_engine(
     *,
     registry: _ManagerEngineRegistry | None = None,
     hermes_home: str = "",
-    same_module: str = "",
+    same_module_token: object | None = None,
     same_module_home: str = "",
 ) -> bool:
     """Return whether any live LCM runtime is currently registered.
@@ -1107,10 +1110,9 @@ def has_resident_lcm_engine(
     registries and the module-local registry (preserving #852 refusal across
     sibling managers and profiles while excluding unloaded engines). When
     ``registry`` is provided, checks residents in that manager home-agnostically
-    (including non-shut-down surviving engines from ``same_module`` to match
-    ``main`` during CLI ``/branch`` and unload gaps) plus any matching
-    unmanaged module-local engines, without letting another manager's unrelated
-    session block this manager's cold bind.
+    plus matching unmanaged engines. A cold bind also sees surviving clones
+    and sibling managers in the same module load and profile, as they share
+    the host's module-local binding map even across a registration gap.
     """
     legacy_maps_patched = (
         _ACTIVE_ENGINES_BY_SESSION_ID is not _MODULE_BY_SESSION_SENTINEL
@@ -1131,23 +1133,25 @@ def has_resident_lcm_engine(
                 by_conversation=registry.by_conversation,
                 by_home_session=registry.by_home_session,
                 by_home_conversation=registry.by_home_conversation,
-                same_module=same_module,
+                same_module_token=same_module_token,
                 same_module_home=norm_same_home,
             ):
                 return True
-    elif not legacy_maps_patched and not home_maps_patched:
+    scan_siblings = registry is not None and same_module_token is not None and bool(norm_same_home)
+    if scan_siblings or (registry is None and not legacy_maps_patched and not home_maps_patched):
         reg_lock, all_regs = _all_manager_registries_store()
         with reg_lock:
-            registries = list(all_regs)
+            registries = [reg for reg in all_regs if reg is not registry]
         for reg in registries:
             with reg.lock:
                 if _maps_have_resident(
-                    home_key,
+                    "" if scan_siblings else home_key,
+                    sibling=scan_siblings,
                     by_session=reg.by_session,
                     by_conversation=reg.by_conversation,
                     by_home_session=reg.by_home_session,
                     by_home_conversation=reg.by_home_conversation,
-                    same_module=same_module,
+                    same_module_token=same_module_token,
                     same_module_home=norm_same_home,
                 ):
                     return True
@@ -1160,7 +1164,7 @@ def has_resident_lcm_engine(
             by_home_conversation={} if legacy_only_patched else _ACTIVE_ENGINES_BY_HOME_CONVERSATION_ID,
             registry=registry,
             unmanaged_only=registry is not None,
-            same_module=same_module,
+            same_module_token=same_module_token,
             same_module_home=norm_same_home,
         )
 
@@ -1517,12 +1521,12 @@ def use_cold_lcm_engine(
                     return ActiveEngineUseResult(ActiveEngineUseStatus.BINDING_CHANGED)
                 if live_home:
                     effective_home = live_home
-            selected_module = type(selected).__module__
+            selected_token = getattr(selected, "_module_load_token", None)
             selected_home = effective_home or _engine_home_key(selected)
             if has_resident_lcm_engine(
                 registry=effective_registry,
                 hermes_home=effective_home,
-                same_module=selected_module,
+                same_module_token=selected_token,
                 same_module_home=selected_home,
             ):
                 return ActiveEngineUseResult(
@@ -1540,7 +1544,7 @@ def use_cold_lcm_engine(
                     if has_resident_lcm_engine(
                         registry=effective_registry,
                         hermes_home=effective_home,
-                        same_module=selected_module,
+                        same_module_token=selected_token,
                         same_module_home=selected_home,
                     ):
                         return ActiveEngineUseResult(

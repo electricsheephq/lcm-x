@@ -48,6 +48,7 @@ from .engine_registry import (
     _ACTIVE_ENGINES_BY_CONVERSATION_ID,  # noqa: F401  (re-exported for tests)
     _ACTIVE_ENGINES_BY_SESSION_ID,  # noqa: F401  (re-exported for tests)
     _CURRENT_UNLOAD_GROUP,
+    _MODULE_LOAD_TOKEN,
     _UnloadedDatabaseMissingError,
     _normalize_home_path,
     ActiveEngineUseResult,
@@ -1138,6 +1139,7 @@ class LCMEngine(
     # store, and prepared leaves (#787) publish inside compress(). A class attribute and the bool singleton, so the
     # fresh type(self)(...) that clone_for_agent() builds carries it too.
     compacts_outside_compress = False
+    _module_load_token = _MODULE_LOAD_TOKEN
     # #2872: the host's built-in default (agent/context_compressor.py 3b421578:2801); the host's idle compaction reads it
     # (turn_context_compaction.py 3b421578:171).
     summary_target_ratio = 0.20

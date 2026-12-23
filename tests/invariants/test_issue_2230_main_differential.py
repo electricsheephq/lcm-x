@@ -1,6 +1,7 @@
 """Main-against-branch differential acceptance suite for #2230 plugin unload.
 
-Always runs full branch-side invariants (never skipped on shallow CI shards).
+Always runs the branch-side invariants. Without a base, the comparison
+is reported as skipped only after those checks finish.
 When a comparison base tree is available (via ``LCMX_2230_BASE_TREE``,
 ``LCMX_2230_BASE_REF``, or auto-detected ``upstream/main`` / ``origin/main`` /
 ``main`` != ``HEAD``), runs every scenario identically against ``main`` and asserts
@@ -11,7 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 import gc
 import importlib
@@ -93,6 +94,7 @@ class _Env:
         self.loaded_prefixes = loaded_prefixes
         self.tag = tag
         self._load_counter = 0
+        self.packages = []
         self.tmpdir = tempfile.TemporaryDirectory(prefix=f"lcm2230-{tag}-")
         self.root = Path(self.tmpdir.name)
         self.home = self.root / "home"
@@ -121,7 +123,37 @@ class _Env:
         self._load_counter += 1
         name = f"_diff2230_{self.tag}_{self._load_counter}"
         self.loaded_prefixes.append(name)
-        return _load(self.tree, name)
+        pkg = _load(self.tree, name)
+        self.packages.append(pkg)
+        return pkg
+
+    def reimport(self):
+        # _load evicts both the package and every dotted child, as Hermes does.
+        old = self.pkg
+        pkg = _load(self.tree, old.__name__)
+        self.packages.append(pkg)
+        assert pkg is not old and pkg.__name__ == old.__name__
+        return pkg
+
+    @contextmanager
+    def draining(self, proto, ctx):
+        if not self.is_branch:
+            yield
+            return
+        self.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "10")
+        release = threading.Event()
+        group = proto._unload_group
+        assert group.start_worker(threading.Thread(target=release.wait, args=(15,), daemon=True))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            unload = pool.submit(self.unload, ctx)
+            try:
+                assert group.closing.wait(5) and not group.unloaded.is_set()
+                yield
+                assert not group.unloaded.is_set()
+            finally:
+                release.set()
+                unload.result(timeout=5)
+        assert group.unloaded.is_set()
 
     def register(self, *, pkg=None, manager=None, profile_scoped: bool = True, supports_unload: bool = True):
         pkg = pkg or self.pkg
@@ -260,8 +292,8 @@ class _Env:
                     drain(timeout=2.0)
                 except Exception:
                     pass
-        for prefix in self.loaded_prefixes:
-            db_mod = sys.modules.get(prefix + ".db_bootstrap")
+        for pkg in self.packages:
+            db_mod = getattr(pkg, "db_bootstrap", None)
             join_fn = getattr(db_mod, "join_background_db_workers_for_paths", None)
             if callable(join_fn):
                 try:
@@ -282,15 +314,15 @@ class _Env:
         if not self.is_branch:
             import atexit
 
-            for prefix in self.loaded_prefixes:
-                retrieval_mod = sys.modules.get(prefix + ".retrieval_core")
+            for pkg in self.packages:
+                retrieval_mod = getattr(pkg, "retrieval_core", None)
                 reset_pool = getattr(retrieval_mod, "_reset_vector_store_pool", None)
                 if callable(reset_pool):
                     try:
                         reset_pool()
                     except Exception:
                         pass
-                sched_mod = sys.modules.get(prefix + ".maintenance_scheduler")
+                sched_mod = getattr(pkg, "maintenance_scheduler", None)
                 if sched_mod is not None:
                     for sched_name in ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER"):
                         sched = getattr(sched_mod, sched_name, None)
@@ -334,17 +366,26 @@ def _assert_main_parity(label: str, main_result, branch_result, *, exact: bool =
     assert not extra_dups, f"[{label}] branch duplicated rows beyond main: {extra_dups}"
     unseen_dups = {k: v for k, v in bc.items() if k not in mc and v > 1}
     assert not unseen_dups, f"[{label}] branch duplicated rows absent from main: {unseen_dups}"
-    if main_result and isinstance(main_result[0], tuple) and len(main_result[0]) == 4:
+    if branch_result and isinstance(branch_result[0], tuple) and len(branch_result[0]) == 4:
         m_content = Counter((r[2], r[3]) for r in main_result)
         b_content = Counter((r[2], r[3]) for r in branch_result)
         cross_session_dups = {
             k: (b_content[k], m_content[k])
             for k in b_content
-            if b_content[k] > m_content[k]
+            if b_content[k] > max(1, m_content[k])
         }
         assert not cross_session_dups, (
             f"[{label}] branch duplicated content across sessions beyond main: {cross_session_dups}"
         )
+
+
+@pytest.mark.parametrize("baseline", [[], [("A", "A", "assistant", "prior")]])
+def test_parity_allows_new_content_once_but_not_across_sessions(baseline):
+    first = ("B", "B", "user", "new")
+    duplicate = ("C", "C", "user", "new")
+    _assert_main_parity("new", baseline, [*baseline, first])
+    with pytest.raises(AssertionError, match="duplicated content across sessions"):
+        _assert_main_parity("duplicate", baseline, [*baseline, first, duplicate])
 
 
 def _open_engine_connections(env: _Env) -> list[str]:
@@ -381,7 +422,7 @@ def _run_differential(diff_trees, monkeypatch, label: str, fn, *, exact: bool = 
         finally:
             b_env.close()
     if main_tree is None:
-        return None, b_rows
+        pytest.skip("Branch assertions ran; no main comparison tree (set LCMX_2230_BASE_REF or LCMX_2230_BASE_TREE)")
     with monkeypatch.context() as main_patch:
         m_env = _Env(main_tree, is_branch=False, monkeypatch=main_patch, loaded_prefixes=prefixes, tag="main")
         try:
@@ -471,10 +512,11 @@ def test_item1_transient_readonly_pending_tail_not_dropped(diff_trees, monkeypat
         _ = engine_mod
         env.unload(cur_ctx)
         _assert_handles_closed_and_no_recreate(env, lambda: e.on_session_end("s1", [q0, a0, q1, a1]))
+        if env.is_branch:
+            assert len(out) == 4
         return out
 
-    _, b_rows = _run_differential(diff_trees, monkeypatch, f"item1-{reload_mode}", scenario)
-    assert len(b_rows) == 4
+    _run_differential(diff_trees, monkeypatch, f"item1-{reload_mode}", scenario)
 
 
 @pytest.mark.parametrize("window", ["gap", "draining"])
@@ -672,16 +714,18 @@ def test_item5b_empty_reset_lifecycle_history_matches_main(diff_trees, monkeypat
         e.should_compress_preflight(deepcopy(q))
         out = env.rows()
         _assert_handles_closed_and_no_recreate(env, lambda: e.should_compress_preflight(deepcopy(q)))
+        if env.is_branch:
+            expected_sid = "B" if history == "debt" else "A"
+            assert out == [(expected_sid, expected_sid, "user", "first turn")]
         return out
 
-    _, b_rows = _run_differential(diff_trees, monkeypatch, f"item5b-{history}", scenario)
-    expected_sid = "B" if history == "debt" else "A"
-    assert b_rows == [(expected_sid, expected_sid, "user", "first turn")]
+    _run_differential(diff_trees, monkeypatch, f"item5b-{history}", scenario)
 
 
 @pytest.mark.parametrize("source", ["cli", "desktop"])
 @pytest.mark.parametrize("used_a", [False, True])
-def test_item6_tui_desktop_branch_during_unload_stores_after_fresh_import(diff_trees, monkeypatch, source, used_a):
+@pytest.mark.parametrize("reload_mode", ["fresh-import", "same-name", "old-hook-gap"])
+def test_item6_tui_desktop_branch_during_unload_stores_after_fresh_import(diff_trees, monkeypatch, source, used_a, reload_mode):
     def scenario(env: _Env):
         proto1, ctx1 = env.register()
         seed = [_msg("user", "seed q0", 1.0), _msg("assistant", "seed a0", 2.0)]
@@ -694,7 +738,10 @@ def test_item6_tui_desktop_branch_during_unload_stores_after_fresh_import(diff_t
             ("A", source, None, 1.0, None, None),
             ("B", source, "A", 3.0, None, None),
         ])
-        proto2, ctx2 = env.register(pkg=env.fresh_pkg(), manager=ctx1._manager)
+        ctx2 = ctx1
+        if reload_mode != "old-hook-gap":
+            pkg = env.reimport() if reload_mode == "same-name" else env.fresh_pkg()
+            _, ctx2 = env.register(pkg=pkg, manager=ctx1._manager)
         if used_a:
             e_a.should_compress_preflight(deepcopy(seed))
         view = deepcopy(seed)
@@ -710,7 +757,7 @@ def test_item6_tui_desktop_branch_during_unload_stores_after_fresh_import(diff_t
                 )
             ctx2.hooks["post_llm_call"](session_id="B", platform=source, conversation_history=deepcopy(view))
             b_now = env.session_rows("B")
-            assert len(b_now) == 2 + 2 * idx
+            assert len(b_now) == (0 if reload_mode == "old-hook-gap" else 2 + 2 * idx)
             stages[f"turn{idx}"] = b_now
         all_rows = env.rows()
         env.unload(ctx2)
@@ -720,7 +767,7 @@ def test_item6_tui_desktop_branch_during_unload_stores_after_fresh_import(diff_t
         )
         return {**stages, "final": all_rows}
 
-    _run_differential(diff_trees, monkeypatch, f"item6-{source}-used{used_a}", scenario)
+    _run_differential(diff_trees, monkeypatch, f"item6-{source}-used{used_a}-{reload_mode}", scenario, exact=True)
 
 
 @pytest.mark.parametrize("timing", ["gap", "draining", "same-module-before", "same-module-after",
@@ -1808,6 +1855,29 @@ def test_diff_council_cross_session_dispatch_race(diff_trees, monkeypatch):
     _run_differential(diff_trees, monkeypatch, "council-cross-session-race", scenario, exact=True)
 
 
+def test_second_session_after_drain_and_same_name_reload(diff_trees, monkeypatch):
+    def scenario(env: _Env):
+        proto, ctx = env.register()
+        clone = proto.clone_for_agent()
+        with env.draining(proto, ctx):
+            clone.on_session_start("first", platform="cli")
+            clone.ingest([_msg("user", "first session", 1.0)])
+        new_proto, new_ctx = env.register(pkg=env.reimport(), manager=ctx._manager)
+        assert type(new_proto).__module__ == type(proto).__module__
+        assert type(new_proto) is not type(proto)
+        history, stages = [], {}
+        for i in range(3):
+            history.extend([_msg("user", f"q{i}", 2.0 + i * 2), _msg("assistant", f"a{i}", 3.0 + i * 2)])
+            new_ctx.hooks["post_llm_call"](session_id="second", platform="cli", conversation_history=deepcopy(history))
+            stages[i] = env.session_rows("second")
+            assert len(stages[i]) == len(history)
+        env.unload(new_ctx)
+        _assert_handles_closed_and_no_recreate(env, lambda: clone.on_session_start("first", platform="cli"))
+        return stages
+
+    _run_differential(diff_trees, monkeypatch, "second-session-same-name", scenario, exact=True)
+
+
 # --- Round 12 blocking sequences from maintainer review ----------------------
 
 
@@ -2498,8 +2568,9 @@ def test_r13_item1_surviving_and_drain_built_clones_schedule_background_work(dif
 
 
 @pytest.mark.parametrize("mode", ["reloaded", "draining"])
-def test_r13_item2_two_managers_same_profile_different_sessions_after_reload(diff_trees, monkeypatch, mode):
-    """Manager B (reloaded or draining) cold-binds its own session even while Manager A holds a different session."""
+@pytest.mark.parametrize("shared_load", [False, True])
+def test_r13_item2_two_managers_same_profile_different_sessions_after_reload(diff_trees, monkeypatch, mode, shared_load):
+    """A resident in this load blocks cold binding, but a resident in another load does not."""
     def scenario(env: _Env):
         env.monkeypatch.setenv("LCM_SHUTDOWN_COMPACTION_WAIT_S", "2.0")
         pkg_a = env.fresh_pkg()
@@ -2508,51 +2579,25 @@ def test_r13_item2_two_managers_same_profile_different_sessions_after_reload(dif
         clone_a.on_session_start("mgr-a-sess", platform="cli")
         clone_a.ingest([_msg("user", "a q1", 1.0), _msg("assistant", "a a1", 2.0)])
 
-        pkg_b1 = env.fresh_pkg()
+        pkg_b1 = pkg_a if shared_load else env.fresh_pkg()
         proto_b1, ctx_b1 = env.register(pkg=pkg_b1, profile_scoped=True)
         b_msgs = [_msg("user", "b q1", 3.0), _msg("assistant", "b a1", 4.0)]
 
+        cur_ctx_b = ctx_b1
         if mode == "reloaded":
             env.unload(ctx_b1)
-            pkg_b2 = env.fresh_pkg()
-            _, ctx_b2 = env.register(pkg=pkg_b2, manager=ctx_b1._manager, profile_scoped=True)
-            ctx_b2.hooks["post_llm_call"](
+            pkg_b2 = pkg_a if shared_load else env.fresh_pkg()
+            _, cur_ctx_b = env.register(pkg=pkg_b2, manager=ctx_b1._manager)
+        with env.draining(proto_b1, ctx_b1) if mode == "draining" else nullcontext():
+            cur_ctx_b.hooks["post_llm_call"](
                 session_id="mgr-b-sess",
                 conversation_id="mgr-b-sess",
                 platform="cli",
                 conversation_history=deepcopy(b_msgs),
             )
-            cur_ctx_b = ctx_b2
-        else:
-            if env.is_branch:
-                hold_drain = threading.Event()
-                blocker = threading.Thread(target=hold_drain.wait, args=(10.0,), daemon=True)
-                assert proto_b1._unload_group.start_worker(blocker)
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    fut_unload = pool.submit(env.unload, ctx_b1)
-                    try:
-                        assert proto_b1._unload_group.closing.wait(5)
-                        assert not proto_b1._unload_group.unloaded.is_set()
-                        ctx_b1.hooks["post_llm_call"](
-                            session_id="mgr-b-sess",
-                            conversation_id="mgr-b-sess",
-                            platform="cli",
-                            conversation_history=deepcopy(b_msgs),
-                        )
-                    finally:
-                        hold_drain.set()
-                    fut_unload.result(timeout=5)
-            else:
-                ctx_b1.hooks["post_llm_call"](
-                    session_id="mgr-b-sess",
-                    conversation_id="mgr-b-sess",
-                    platform="cli",
-                    conversation_history=deepcopy(b_msgs),
-                )
-            cur_ctx_b = ctx_b1
 
         b_rows = env.session_rows("mgr-b-sess")
-        assert len(b_rows) == 2
+        assert len(b_rows) == (0 if shared_load else 2)
         clone_a.shutdown()
         env.unload(ctx_a)
         env.unload(cur_ctx_b)
@@ -2568,7 +2613,7 @@ def test_r13_item2_two_managers_same_profile_different_sessions_after_reload(dif
             )
         return {"b_rows": b_rows}
 
-    _run_differential(diff_trees, monkeypatch, f"r13-item2-two-mgr-diff-sess-{mode}", scenario, exact=True)
+    _run_differential(diff_trees, monkeypatch, f"r13-item2-two-mgr-diff-sess-{mode}-{shared_load}", scenario, exact=True)
 
 
 @pytest.mark.parametrize("reload_mode", ["fresh-import", "same-module"])
@@ -2602,19 +2647,19 @@ def test_r13_item3_two_managers_different_profiles_reusing_session_id_unset_home
             platform="cli",
             conversation_history=[_msg("user", "prof-b q1", 3.0), _msg("assistant", "prof-b a1", 4.0)],
         )
-
-        def read_db(path: Path):
-            if not path.exists():
-                return []
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
-                return conn.execute(
-                    "SELECT session_id, conversation_id, role, content FROM messages ORDER BY store_id"
-                ).fetchall()
-
-        rows_a = read_db(home_a / "lcm.db")
-        rows_b = read_db(home_b / "lcm.db")
-        if env.is_branch or reload_mode == "fresh-import":
-            assert len(rows_a) == 2 and len(rows_b) == 2
+        rows_a = env.rows(home_a / "lcm.db")
+        rows_b = env.rows(home_b / "lcm.db")
+        expected_a, expected_b = [
+            [("shared-sid", "shared-sid", "user", f"{profile} q1"),
+             ("shared-sid", "shared-sid", "assistant", f"{profile} a1")]
+            for profile in ("prof-a", "prof-b")
+        ]
+        if not env.is_branch and reload_mode == "same-module":
+            # Main's module-local map sends B's rows to A. Pin the divergence,
+            # never require the candidate to reproduce that profile leak.
+            assert (rows_a, rows_b) == (expected_a + expected_b, [])
+        else:
+            assert (rows_a, rows_b) == (expected_a, expected_b)
 
         env.unload(ctx_a)
         env.unload(ctx_b2)
@@ -2622,22 +2667,16 @@ def test_r13_item3_two_managers_different_profiles_reusing_session_id_unset_home
             assert _open_engine_connections(env) == []
             (home_a / "lcm.db").unlink()
             (home_b / "lcm.db").unlink()
-        return {"rows_a": rows_a, "rows_b": rows_b}
+        return rows_a + rows_b
 
-    if reload_mode == "fresh-import":
-        _run_differential(diff_trees, monkeypatch, f"r13-item3-two-profiles-unset-home-{reload_mode}", scenario, exact=True)
-    else:
-        branch_root, _, prefixes = diff_trees
-        with monkeypatch.context() as branch_patch:
-            b_env = _Env(branch_root, is_branch=True, monkeypatch=branch_patch, loaded_prefixes=prefixes, tag="branch")
-            try:
-                out = scenario(b_env)
-            finally:
-                b_env.close()
-        assert len(out["rows_a"]) == 2 and len(out["rows_b"]) == 2
+    _run_differential(diff_trees, monkeypatch, f"r13-item3-two-profiles-unset-home-{reload_mode}", scenario, exact=True)
 
 
-@pytest.mark.parametrize("mode", ["same-module-reload", "inflight-disable-no-reload", "fresh-import-reload"])
+@pytest.mark.parametrize("mode", [
+    "same-module-reload", "inflight-disable-no-reload", "fresh-import-reload", "inflight-same-name",
+    "inflight-then-same-name", "draining", "sibling-gap", "sibling-draining", "sibling-reload",
+    "hook-gap", "hook-draining", "hook-reload",
+])
 def test_r13_item4_cli_branch_three_turns_no_cross_session_duplication(diff_trees, monkeypatch, mode):
     """CLI /branch from A to R matches main across 3 turns without cross-session duplicate rows."""
     def scenario(env: _Env):
@@ -2660,7 +2699,18 @@ def test_r13_item4_cli_branch_three_turns_no_cross_session_duplication(diff_tree
         env.bind(e, "R")
 
         cur_ctx = ctx1
-        if mode == "same-module-reload":
+        draining_proto, draining_ctx = proto1, ctx1
+        if mode.startswith(("sibling-", "hook-")):
+            other, cur_ctx = env.register()
+            if mode.startswith("hook-"):
+                draining_proto, draining_ctx = other, cur_ctx
+            if not mode.endswith("draining"):
+                env.unload(draining_ctx)
+            if mode.endswith("reload"):
+                _, reloaded = env.register(manager=draining_ctx._manager)
+                if mode == "hook-reload":
+                    cur_ctx = reloaded
+        elif mode == "same-module-reload":
             env.unload(ctx1)
             if env.is_branch:
                 _, cur_ctx = env.register(manager=ctx1._manager)
@@ -2668,56 +2718,71 @@ def test_r13_item4_cli_branch_three_turns_no_cross_session_duplication(diff_tree
             env.unload(ctx1)
             _, cur_ctx = env.register(pkg=env.fresh_pkg(), manager=ctx1._manager)
 
-        history = deepcopy(seed)
-        checkpoints = {}
-        for turn_idx in range(3):
-            u = history + [_msg("user", f"R q{turn_idx + 2}", float(10 + 2 * turn_idx))]
-            e.should_compress_preflight(deepcopy(u))
-            t = u + [_msg("assistant", f"R a{turn_idx + 2}", float(11 + 2 * turn_idx))]
-            with closing(sqlite3.connect(env.state_db)) as db, db:
-                db.execute(
-                    "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('R', 'assistant', ?, ?, NULL)",
-                    (t[-1]["content"], t[-1]["timestamp"]),
-                )
-            if mode == "inflight-disable-no-reload" and turn_idx == 0 and env.is_branch:
-                er = importlib.import_module(env.pkg.__name__ + ".engine_registry")
-                orig_resolve = er.resolve_active_lcm_engine
-                entered, release = threading.Event(), threading.Event()
+        def turns(cur_ctx):
+            history = deepcopy(seed)
+            checkpoints = {}
+            for turn_idx in range(3):
+                u = history + [_msg("user", f"R q{turn_idx + 2}", float(10 + 2 * turn_idx))]
+                if turn_idx == 0 or mode != "inflight-then-same-name":
+                    e.should_compress_preflight(deepcopy(u))
+                t = u + [_msg("assistant", f"R a{turn_idx + 2}", float(11 + 2 * turn_idx))]
+                with closing(sqlite3.connect(env.state_db)) as db, db:
+                    db.execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('R', 'assistant', ?, ?, NULL)",
+                        (t[-1]["content"], t[-1]["timestamp"]),
+                    )
+                if mode.startswith("inflight-") and turn_idx == 0:
+                    er = importlib.import_module(env.pkg.__name__ + ".engine_registry")
+                    orig_resolve = er.resolve_active_lcm_engine
+                    entered, release = threading.Event(), threading.Event()
 
-                def pausing_resolve(*args, **kwargs):
-                    if kwargs.get("session_id") == "R" and not entered.is_set():
-                        entered.set()
-                        assert release.wait(5)
-                    return orig_resolve(*args, **kwargs)
+                    def pausing_resolve(*args, **kwargs):
+                        if kwargs.get("session_id") == "R" and not entered.is_set():
+                            entered.set()
+                            assert release.wait(5)
+                        return orig_resolve(*args, **kwargs)
 
-                er.resolve_active_lcm_engine = pausing_resolve
-                try:
-                    with ThreadPoolExecutor(max_workers=1) as pool:
-                        fut = pool.submit(
-                            cur_ctx.hooks["post_llm_call"],
-                            session_id="R",
-                            platform="cli",
-                            conversation_history=deepcopy(t),
-                        )
-                        assert entered.wait(5)
-                        env.unload(ctx1)
-                        release.set()
-                        fut.result(timeout=5)
-                finally:
-                    er.resolve_active_lcm_engine = orig_resolve
-            else:
-                cur_ctx.hooks["post_llm_call"](
-                    session_id="R",
-                    platform="cli",
-                    conversation_history=deepcopy(t),
-                )
-            history = t
-            checkpoints[f"turn{turn_idx + 1}"] = env.rows()
+                    er.resolve_active_lcm_engine = pausing_resolve
+                    try:
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            fut = pool.submit(
+                                cur_ctx.hooks["post_llm_call"],
+                                session_id="R",
+                                platform="cli",
+                                conversation_history=deepcopy(t),
+                            )
+                            assert entered.wait(5)
+                            env.unload(ctx1)
+                            if mode == "inflight-same-name":
+                                _, cur_ctx = env.register(pkg=env.reimport(), manager=ctx1._manager)
+                            release.set()
+                            fut.result(timeout=5)
+                            if mode == "inflight-then-same-name":
+                                _, cur_ctx = env.register(pkg=env.reimport(), manager=ctx1._manager)
+                    finally:
+                        er.resolve_active_lcm_engine = orig_resolve
+                else:
+                    cur_ctx.hooks["post_llm_call"](
+                        session_id="R",
+                        platform="cli",
+                        conversation_history=deepcopy(t),
+                    )
+                history = t
+                checkpoints[f"turn{turn_idx + 1}"] = env.rows()
 
-        e.on_session_end("R", deepcopy(history))
-        checkpoints["end"] = env.rows()
-        if mode != "inflight-disable-no-reload":
-            env.unload(cur_ctx)
+            e.on_session_end("R", deepcopy(history))
+            checkpoints["end"] = env.rows()
+            return checkpoints, history
+
+        with env.draining(draining_proto, draining_ctx) if mode.endswith("draining") else nullcontext():
+            checkpoints, history = turns(cur_ctx)
+        for ctx in env.ctxs:
+            env.unload(ctx)
+        if mode.startswith(("sibling-", "hook-")) or mode == "draining":
+            assert len(checkpoints["end"]) == 9
+        if mode == "inflight-then-same-name":
+            assert len(checkpoints["turn1"]) == 5
+            assert len(checkpoints["turn2"]) == 13
         _assert_handles_closed_and_no_recreate(env, lambda: e.on_session_end("R", deepcopy(history)))
         return checkpoints
 
