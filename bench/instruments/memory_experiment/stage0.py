@@ -1,6 +1,7 @@
 """The count-only frame. Private inputs stay in memory; no reader is run."""
 
 import json
+import os
 import random
 import re
 from contextlib import ExitStack
@@ -47,6 +48,10 @@ PUBLIC = {"options": {"carry_vectors": bool, "limit?": int, "window": int, "answ
           "totals": {"cohorts": {c: {"cases": int, "refused": int, "differences": int, "flagged": int,
                                     **dict.fromkeys(SCORING, int)} for c in COHORTS},
                      "differences": int, "flagged_cases": [int]}}
+
+# The record so far, on disk after each rebuild: it never passes for a finished one, nor a finished one for it.
+PARTIAL = {**{key: rule for key, rule in PUBLIC.items() if key != "index_seconds"}, "index_seconds?": read.number,
+           "complete": lambda v: v is False, "rebuilds": {"done": int, "of": int}}
 
 
 def unique(pairs):
@@ -344,6 +349,16 @@ def totals(cases):
             "flagged_cases": [r["case"] for r in cases if r.get("touches_case")]}
 
 
+def save_partial(path, record, schema, done, of):
+    """The counts of the rebuilds done, checked as the finished record is, whole on disk before the next one begins."""
+    so_far = {**record, "totals": totals(record["cases"]), "complete": False, "rebuilds": {"done": done, "of": of}}
+    read.validate(so_far, {**PARTIAL, **schema}, path.name)
+    with prompt.whole(path) as stream:
+        stream.write(json.dumps(so_far, sort_keys=True) + "\n")  # on one line: written after every rebuild
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -368,9 +383,9 @@ def run(args, guard=None):
               "moments": [], "cases": [], "ordinary": []}
     if args.limit is not None:
         record["options"]["limit"] = args.limit
-    complete = out / "stage0.json"
+    complete, partial = out / "stage0.json", out / "partial.json"
     with fixed_counter(None if args.allow_estimate else "exact", offline=True) as counter, \
-            asof.new_output(out, completed=complete), ExitStack() as source_stack, ExitStack() as arm_stack:
+            asof.new_output(out, completed=complete, partial=partial), ExitStack() as source_stack, ExitStack() as arm_stack:
         conn, _ = source_stack.enter_context(source_store(args.store))
         record["counter"] = counter
         members, ordinary = {}, {}
@@ -440,26 +455,41 @@ def run(args, guard=None):
                 entries.extend((dict(turn=i, moment=turn, group=groups[i], ungrouped=False), None) for i in ordinary.get(turn, []))
                 arms.visit(folder, turn, entries, counts.get("reason"))
 
-        turns = list(dict.fromkeys([*members, *ordinary]))[:args.limit]
-        record["index_seconds"] = asof.each_moment(args.store, args.payloads, turns, work, visit,
+        turns = list(dict.fromkeys([*members, *ordinary]))[:args.limit]  # the cases first: a cut costs the least
+        extra = [(i, groups[i]) for group in list(ordinary.values())[:args.ungrouped] if group[0] in turns for i in group] \
+            if arms and arms.local and args.ungrouped else []
+        done, schema = 0, {"arms": stage0_arms.PUBLIC} if arms else {}
+
+        def rebuilt(folder, counts):
+            nonlocal done
+            visit(folder, counts)
+            done += 1
+            if guard is not None:
+                guard.check()
+            save_partial(partial, record, schema, done, len(turns) + len(extra))
+
+        record["index_seconds"] = asof.each_moment(args.store, args.payloads, turns, work, rebuilt,
                                                    carry_vectors=args.carry_vectors, source_conn=conn, remove_work=True,
                                                    index_factory=make_index)
-        if arms and arms.local and args.ungrouped:
+        if extra:
             individual = True
-            extra = [(i, groups[i]) for group in list(ordinary.values())[:args.ungrouped] if group[0] in turns for i in group]
             ungrouped = iter(g for _, g in extra)
-            if extra:
-                asof.each_moment(args.store, args.payloads, [i for i, _ in extra], work, visit,
-                                 carry_vectors=True, source_conn=conn, remove_work=True, index_factory=make_index)
+            asof.each_moment(args.store, args.payloads, [i for i, _ in extra], work, rebuilt,
+                             carry_vectors=True, source_conn=conn, remove_work=True, index_factory=make_index)
         record["totals"] = totals(record["cases"])
-        read.validate(record, {**PUBLIC, **({"arms": stage0_arms.PUBLIC} if arms else {})}, "stage0.json")
-        arm_stack.close()
-        source_stack.close()  # prove the original copy is unchanged before publishing
-        if guard is not None:
-            guard.check()
+        read.validate(record, {**PUBLIC, **schema}, "stage0.json")
+        try:
+            arm_stack.close()
+            source_stack.close()  # prove the original copy is unchanged before publishing
+            if guard is not None:
+                guard.check()
+        except Exception:
+            partial.unlink(missing_ok=True)  # no cut: the run's own proofs refuse its counts
+            raise
         pending = out / "stage0.pending"
         with private_file(pending) as stream:
             stream.write(json.dumps(record, sort_keys=True, indent=1) + "\n")
         args._stage0_publishing = complete
         pending.replace(complete)
+        partial.unlink(missing_ok=True)
     return record

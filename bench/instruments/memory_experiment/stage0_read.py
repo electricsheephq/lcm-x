@@ -54,7 +54,7 @@ REPLAY = {**FLOOR, "silence?": COUNT, "bar?": BAR, "groups?": [GROUP], "group in
           "lowest middle highest?": [int], "interval note?": (GROUPS,), "speaking tokens?": STATS,
           "all tokens?": STATS, "seconds?": STATS, "replayed tokens?": {"closed": int, "open lower bound": int},
           "case table?": CASE_TABLE, "recall bars?": [BAR], "no answer bar?": BAR, "sensitivity?": [SENSITIVITY]}
-PUBLIC = {"source": ("local", "voyage"), "meaning?": (LOCAL,), "rules": [RULES], "split": {"seed": int, "A": [int], "B": [int]},
+PUBLIC = {"source": ("local", "voyage"), "partial?": stage0.PARTIAL["rebuilds"], "meaning?": (LOCAL,), "rules": [RULES], "split": {"seed": int, "A": [int], "B": [int]},
           "reactive": {**{arm: {kind: [PAIR] for kind in ("message", "summary", "either")} for arm in ("text", "vector")},
                        "cutoffs": [int], "paired": [{key: PAIR for key in ("both", "text only", "vector only", "neither")}],
                        "facts": [REACTIVE_CASE], "superseded": [REACTIVE_CASE], "seconds": STATS, "timeouts": int, "not timed": int, "time bar": ("reached", "not reached", UNKNOWN), "recall bars": [BAR]},
@@ -333,10 +333,12 @@ def reading(record, seed, hosted=None):
     ordinary = [(frame(f), {"group": groups.get(f["turn"]), **ordinary_rows.get(f["turn"], {})}) for f in record["ordinary"]]
     if any(r["group"] is None for _, r in ordinary):
         raise RehearsalError("ordinary group missing")
-    numbers = sorted({r["group"] for _, r in ordinary})
+    # A record cut short is split as the whole one will be: over the plan's groups, not those that came first.
+    numbers = sorted(set(groups.values()) if "rebuilds" in record else {r["group"] for _, r in ordinary})
     a = sorted(random.Random(seed).sample(numbers, len(numbers) // 2))
     b = sorted(set(numbers) - set(a))
-    out = {"source": arms["vectors"], "rules": list(RULES), "split": {"seed": seed, "A": a, "B": b}, "reactive": reactive(asked)}
+    out = {"source": arms["vectors"], "rules": list(RULES), "split": {"seed": seed, "A": a, "B": b}, "reactive": reactive(asked),
+           **({"partial": record["rebuilds"]} if "rebuilds" in record else {})}
     if arms["vectors"] == "local":
         out["meaning"] = LOCAL
     for arm in ("changed", "reminder"):
@@ -504,11 +506,14 @@ def text(data):
              *(f"{key}: {shown(value)}" for key, value in data["ungrouped"].items() if key != "note")]
     if "voyage" in data:
         rows += ["", SAME, *(f'  case {q["case"]} {q["target"]}: local {q["local"]}, hosted {q["hosted"]}' for q in data["voyage"]["questions"])]
+    if "partial" in data:  # above the first line and under the empty one before each table
+        note = "PARTIAL: {done} of {of} rebuilds".format(**data["partial"])
+        rows = [note, *(line for row in rows for line in ((row, note) if row == "" else (row,)))]
     return "\n".join(rows) + "\n"
 
 
 def run(args):
-    record = read.load_public(args.record, {**stage0.PUBLIC, "arms": stage0_arms.PUBLIC})
+    record = read.load_public(args.partial or args.record, {**(stage0.PARTIAL if args.partial else stage0.PUBLIC), "arms": stage0_arms.PUBLIC})
     hosted = read.load_public(args.voyage_record, {**stage0.PUBLIC, "arms": stage0_arms.PUBLIC}) if args.voyage_record else None
     if hosted and (record["arms"]["vectors"], hosted["arms"]["vectors"]) != ("local", "voyage"):
         raise RehearsalError("expected local and voyage records")

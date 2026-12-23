@@ -441,7 +441,7 @@ def test_stub_vectors_are_no_measurement(tmp_path):
     stub.write_text(json.dumps(data))
     for first, second in ((stub, None), (good, stub)):
         with pytest.raises(RehearsalError, match="stub query vectors"):
-            reading.run(SimpleNamespace(record=first, voyage_record=second, split_seed=0, out=out))
+            reading.run(SimpleNamespace(record=first, partial=None, voyage_record=second, split_seed=0, out=out))
         assert not out.exists()
 
 
