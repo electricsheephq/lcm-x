@@ -469,6 +469,12 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
 _ROLLUPS_OUTPUT_CHAR_LIMIT = 20_000
 
 
+_ONE_SLOT_REBUILD_NOTE = (
+    "build missing days first with `/lcm rollups rebuild day <date> apply`, "
+    "then name `week` or `month` itself, not `all`"
+)
+
+
 class _RollupBuildOutcome(str, Enum):
     READY = "ready"
     DEFERRED = "deferred"
@@ -554,7 +560,7 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
         "- /lcm rollups: show temporal-rollup status for the current session",
-        "- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set; at the "
+        "- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; at the "
         "default limits a day can take up to 4 minutes and a week or month up to 20, longer with fallback models or "
         "a model that keeps sending text",
         "- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch",
@@ -2079,7 +2085,8 @@ def _rollups_status_text(engine) -> str:
     if "time_zone_configured" in status:
         lines.append(
             f"note: these rollups are days of {status['time_zone']}; the configured zone is "
-            f"{status['time_zone_configured']}; the next maintenance pass rebuilds them"
+            f"{status['time_zone_configured']}"
+            + ("" if "automatic_builds" in status else "; the next maintenance pass rebuilds them")
         )
     if "automatic_builds" in status:
         lines.extend([
@@ -2089,7 +2096,7 @@ def _rollups_status_text(engine) -> str:
             "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
             "in the profile's config.yaml, or remove the line; no restart is needed, the next background pass builds "
             "rollups again",
-            "note: `/lcm rollups rebuild` still works",
+            f"note: `/lcm rollups rebuild` still works: {_ONE_SLOT_REBUILD_NOTE}",
         ])
     lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
@@ -2163,13 +2170,13 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "status: refused",
             "error: no active session",
         ])
-    # Only a profile that allows one compression call at a time asks for `apply`.
-    one_slot = hermes_auxiliary_compression_max_concurrency(str(engine._hermes_home or "")) == 1
-    apply = one_slot and bool(tokens) and tokens[-1].lower() in {"apply", "--apply"}
+    # Only a profile that allows one compression call at a time asks for `apply`; the others accept it.
+    one_slot = hermes_auxiliary_compression_max_concurrency(str(getattr(engine, "_hermes_home", "") or "")) == 1
+    apply = bool(tokens) and tokens[-1].lower() in {"apply", "--apply"}
     if apply:
         tokens = tokens[:-1]
     if not tokens or len(tokens) > 2:
-        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date.")
+        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date and `apply`.")
 
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
@@ -2316,6 +2323,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             if outcome.detail:
                 rendered += f" ({outcome.detail})"
         lines.append(f"- {outcome.period_kind} {outcome.period_start}: {rendered}")
+    if one_slot and any(
+        outcome.period_kind != "day" and (not outcome.attempted or outcome.outcome is _RollupBuildOutcome.DEFERRED)
+        for outcome in outcomes
+    ):
+        lines.append(f"note: no background pass finishes these periods here; {_ONE_SLOT_REBUILD_NOTE}")
     return "\n".join(lines)
 
 
@@ -2325,7 +2337,7 @@ def _rollups_text(tokens: list[str], engine) -> str:
     elif tokens[0].lower() == "rebuild":
         result = _rollups_rebuild_text(tokens[1:], engine)
     else:
-        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date]`.")
+        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date] [apply]`.")
     return _bounded_rollups_text(result)
 
 

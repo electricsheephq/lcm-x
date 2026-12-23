@@ -32,7 +32,7 @@ HELP = """LCM command help
 - /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)
 - /lcm rotate apply: refused on Hermes (#1141); use /compress here N
 - /lcm rollups: show temporal-rollup status for the current session
-- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set
+- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; at the default limits a day can take up to 4 minutes and a week or month up to 20, longer with fallback models or a model that keeps sending text
 - /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch
 - /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance
 - /lcm preset suggest: preview the best shipped preset for the current engine state

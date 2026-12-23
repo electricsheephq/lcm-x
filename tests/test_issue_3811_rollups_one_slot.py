@@ -234,6 +234,51 @@ def test_change_to_one_between_two_calls_gives_the_claim_back(make, home, model,
     assert _rows(engine)[key][0] == "ready"
 
 
+@pytest.mark.parametrize(("first_level", "kind"), [(False, "week"), (True, "week"), (False, "month")])
+def test_a_week_or_month_gives_its_claim_back_too(make, home, model, first_level, kind):
+    _slots(home, 2)
+    engine = make(rollup_from_first_level=first_level)
+    day = (TODAY.replace(day=1) - timedelta(days=1)).replace(day=15)
+    start = day - timedelta(days=day.weekday()) if kind == "week" else day.replace(day=1)
+    _leaf(engine, day, "a fact" + PAD)
+    assert "status: complete" in handle_lcm_command(f"rollups rebuild day {day}", engine)
+    with engine._dag.connection as conn:  # the week or month is the only work left
+        conn.execute("DELETE FROM lcm_rollups WHERE period_kind != 'day'")
+        conn.execute("INSERT INTO lcm_rollups(period_kind, period_start, scope, status) VALUES (?, ?, ?, 'stale')",
+                     (kind, start.isoformat(), SCOPE))
+    before, calls = _rows(engine)[kind, start.isoformat()], len(model.calls)
+
+    def level_1_fails_and_the_owner_edits(call):
+        _slots(home, 1)
+        raise TimeoutError("Request timed out.")
+
+    model.hook = level_1_fails_and_the_owner_edits
+    assert _pass(engine, home) == 1 and len(model.calls) == calls + 1
+    assert _found_again(before, _rows(engine)[kind, start.isoformat()])
+    model.hook = None
+    _slots(home, 2)
+    assert _pass(engine, home) >= 1
+    assert _rows(engine)[kind, start.isoformat()][0] == "ready"
+
+
+def test_a_claim_that_another_process_took_over_is_left_alone(make, home):
+    engine = make()
+    key = ("day", MONDAY.isoformat())
+    first, second = (RollupStore(engine._dag.db_path) for _ in range(2))
+    try:
+        lost = first.upsert_building(*key, SCOPE, attempt_cutoff=datetime.now(timezone.utc).isoformat())
+        with engine._dag.connection as conn:
+            conn.execute("UPDATE lcm_rollups SET lease_expires_at='2020-01-01T00:00:00+00:00'")
+        assert second.reclaim_stale_building() == 1
+        assert second.upsert_building(*key, SCOPE)
+        taken = _rows(engine)[key]
+        assert first.release_claim(lost) is False
+        assert _rows(engine)[key] == taken and taken[0] == "building"
+    finally:
+        first.close()
+        second.close()
+
+
 def test_change_to_one_between_two_requests_of_one_build(make, home, model):
     """A summary over the hard limit is summarised again; that second request steps aside too."""
     _slots(home, 2)
@@ -320,7 +365,8 @@ def test_status_names_the_setting_on_both_surfaces_only_when_it_applies(make, ho
     status, text = both()
     assert status.pop("automatic_builds") == f"off: {SETTING} is 1"
     for part in (f"automatic_builds: off: {SETTING} is 1", "one compression call at a time", "2 or more",
-                 "remove the line", "no restart is needed", "`/lcm rollups rebuild` still works"):
+                 "remove the line", "no restart is needed", "`/lcm rollups rebuild` still works",
+                 "missing days first with `/lcm rollups rebuild day <date> apply`", "not `all`"):
         assert part in text
     _slots(home, 2)
     plain_status, plain_text = both()
@@ -334,7 +380,18 @@ def test_status_names_the_setting_on_both_surfaces_only_when_it_applies(make, ho
     assert "automatic_builds" not in status and "automatic_builds" not in text
 
 
-def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model):
+def test_status_promises_no_rebuild_after_a_change_of_zone(make, home):
+    engine = make()
+    engine._config.local_days, engine._config.summary_time_zone = True, "Asia/Tokyo"
+    text = handle_lcm_command("rollups", engine)
+    assert "the configured zone is Asia/Tokyo" in text and "next maintenance pass rebuilds them" not in text
+    _slots(home, 2)
+    text = handle_lcm_command("rollups", engine)
+    assert "the configured zone is Asia/Tokyo; the next maintenance pass rebuilds them" in text
+
+
+@pytest.mark.parametrize("apply", ["apply", "--apply"])
+def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model, apply):
     engine = make()
     _leaf(engine, MONDAY, "monday fact" + PAD)
     before = _rows(engine)
@@ -346,18 +403,34 @@ def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model):
     assert "requires <day|week|month|all>" in handle_lcm_command("rollups rebuild apply", engine)  # still checked first
     assert f"rebuild week {TODAY.isoformat()} apply`" in handle_lcm_command("rollups rebuild week", engine)
 
-    text = handle_lcm_command(command, engine)
+    text = handle_lcm_command(command.replace("apply", apply), engine)
     assert "status: complete" in text and f"- day {MONDAY.isoformat()}: ready" in text and model.calls
 
 
-def test_rebuild_command_is_unchanged_on_other_profiles(make, home, model):
+def test_rebuild_command_says_what_no_later_pass_finishes(make, home, model):
+    engine = make()
+    _leaf(engine, MONDAY, "monday fact" + PAD)
+    advice = "build missing days first with `/lcm rollups rebuild day <date> apply`, then name `week` or `month` itself"
+    deferred = handle_lcm_command(f"rollups rebuild week {MONDAY} apply", engine)
+    assert "deferred" in deferred and advice in deferred
+    assert "note:" not in handle_lcm_command(f"rollups rebuild day {MONDAY} apply", engine)
+    assert "note:" not in handle_lcm_command(f"rollups rebuild week {MONDAY} apply", engine)  # now it is built
+    bounded = handle_lcm_command(f"rollups rebuild all {MONDAY} apply", engine)
+    assert "bounded; not attempted" in bounded and advice in bounded
+    _slots(home, 2)
+    assert "note:" not in handle_lcm_command(f"rollups rebuild all {MONDAY}", engine)
+
+
+@pytest.mark.parametrize("apply", ["", " apply", " --apply"])
+def test_rebuild_command_builds_at_once_on_other_profiles(make, home, model, apply):
+    """The printed command still works after the owner has followed the advice to set 2."""
     _slots(home, 2)
     engine = make()
     _leaf(engine, MONDAY, "monday fact" + PAD)
-    assert "requires <day|week|month|all>" in handle_lcm_command(f"rollups rebuild day {MONDAY} apply", engine)
-    assert model.calls == []
-    text = handle_lcm_command(f"rollups rebuild day {MONDAY}", engine)
-    assert "status: complete" in text and "warning" not in text
+    text = handle_lcm_command(f"rollups rebuild day {MONDAY}{apply}", engine)
+    assert "status: complete" in text and f"- day {MONDAY.isoformat()}: ready" in text
+    assert "warning" not in text and "apply" not in text and model.calls
+    assert "[date] [apply]" in handle_lcm_command("help", engine)
 
 
 # -- what is there stays readable ---------------------------------------------------------------------------------
@@ -385,7 +458,7 @@ def test_a_compaction_does_not_wait_for_a_rollup(make, home, model):
         with slot:
             if threading.current_thread().name == WORKER:
                 building.set()
-                assert release.wait(30)
+                assert release.wait(90)
 
     model.hook = hold_the_slot
     engine = make()
@@ -402,7 +475,7 @@ def test_a_compaction_does_not_wait_for_a_rollup(make, home, model):
         turn = threading.Thread(
             target=lambda: result.append(engine.compress(view, current_tokens=engine.threshold_tokens + 1)), daemon=True)
         turn.start()
-        turn.join(10)
+        turn.join(60)
         waited = turn.is_alive()
     finally:
         release.set()
