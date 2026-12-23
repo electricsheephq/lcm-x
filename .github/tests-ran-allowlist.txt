@@ -21,6 +21,7 @@ tests/test_catchup_budget_grid.py  # Needs LCMX_GRID_BASE, a copy of the base tr
 tests/compat/test_issue_3074_api_content_restore.py  # Needs a real Hermes SessionDB (hermes_state on the path); its cases execute in the pinned-host full suite (host-suite.yml).
 tests/invariants/test_portA_mode_unset_identity.py  # Needs PORTA_MAIN_REF / PORTA_UID_ON_REF, pinned checkouts of main and the release line; every cell skips without them. The two-tree uid-port gates run by hand on each head of the port PRs, with results in the PR.
 tests/test_real_host_cold_compress.py  # Needs a real Hermes with the gateway's cold plugin engine route; real-host.yml runs it, and its pinned hosts skip it because they are older. Run by hand on v0.23.6 and v1.0.2, with results in the PR (#3509).
+tests/test_real_host_message_key.py  # Needs a real Hermes (its plugin manager and turn loop); real-host.yml runs it on the pinned hosts (#3754).
 tests/test_real_host_open_store_list.py  # Needs a real Hermes; real-host.yml runs it, and it skips on pinned hosts whose @folder does not ask the list of open databases. Run by hand on v0.23.6, v1.0.2 and v1.0.3.
 tests/test_real_host_persistence_handle.py  # Needs a real Hermes; real-host.yml runs it, and its pinned hosts check only the old handle because they are older. Run by hand on v0.23.6 and v1.0.2, which hand over the new one.
 tests/test_real_host_profile_store_guard.py  # Needs a real Hermes (its profile naming and list of open databases); real-host.yml runs it on the pinned hosts (#1340).
