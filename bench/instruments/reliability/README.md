@@ -468,7 +468,21 @@ and upstream-main (60f02fd5), `p8-control/{archived,other-active,random-snapshot
 `p8-control/none` PASS; upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin have not run them yet.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
 stay on LCM-X v0.32.x. upstream-v1.0.8 is the newest Hermes release (a6a70598, pinned 2026-12-22), following
-upstream-v1.0.7 (364f6582, pinned 2026-12-19) and upstream-v1.0.5 (e84079c3, pinned 2026-12-16). These three pins run in real-host.yml and host-suite.yml. The nightly
+upstream-v1.0.7 (364f6582, pinned 2026-12-19) and upstream-v1.0.5 (e84079c3, pinned 2026-12-16). These three pins run in real-host.yml and host-suite.yml. To check a
+newer Hermes release without a pull request, change these five places on a branch:
+
+- `hosts.ci.json`: its pin.
+- `real-host.yml`: its name in both host lists and in the three `if:` lines.
+- `dependency_probe.py`: its sha with the Python and uv digests, in `APPROVED_ARCHIVES`. Without it the
+  dependency-qualification jobs fail, whatever the host does.
+- `dependency_qualification.py`: its name in `HOSTS`. Without it those jobs treat the host as one from before the package
+  manager, skip those checks and can still pass.
+- `tests/test_issue_1186_host_dependencies.py`: the host list that it expects.
+
+Push the branch and start the run with `gh workflow run real-host.yml --ref <branch>`. #3775 is an example of a full host
+update, which also covers the other workflows.
+
+The nightly
 uses the matrix above. upstream-main is a recent upstream main commit (1eb1c8f2 since 2026-12-16; the floor
 re-pinned it to 60f02fd5); the September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated
 upstream head and the 0.21.x hosts (the 0.21.3 floor and the 0.21.5 and r34 hosts) were retired then, and no
