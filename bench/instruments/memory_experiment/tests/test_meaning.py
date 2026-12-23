@@ -201,6 +201,8 @@ def test_V_differs_from_A_in_the_search_alone(local, tmp_path, places, monkeypat
     ({"provenance": {"coverage": {"fts": "ok", "summary": "disabled", "chunk": "disabled"}}}, "without"),
     ({"provenance": {"coverage": {"fts": "ok"}}}, "without"), ({"hits": []}, "without"), ([], "without"),
     ({"provenance": {"coverage": {"fts": "ok", "summary": "none"}}, "timeout": True}, "late"),
+    ({"provenance": {"coverage": {"fts": "ok", "summary": "none", "chunk": "none"}}, "degraded_reason":
+      "query embedding failed: fastembed embedding circuit is cooling down"}, "late"),
     ({"error": "deadline", "timeout": True}, "late"), ({"error": "query is required"}, None),
     ({"error": "Error executing lcm_recall: made up"}, "without")])
 def test_what_an_answer_says_of_its_search(answer, kind):

@@ -21,8 +21,9 @@ LOAD_SECONDS = 120.0  # the most a session's first call waits for the model; a l
 FILES = ("model_sha256", "tokenizer_sha256")
 ARMS = ("summary", "chunk")  # recall's two searches by meaning
 WITH = ("full", "full_approx", "bounded")  # what recall says of one that ran over vectors
-# How recall words the query's embedding at its time limit: ended by it, or no free worker for as long as it lasts.
-OVER = ("operation deadline exceeded", "worker capacity exhausted")
+# How recall words the query's embedding at its time limit: ended by it, no free worker for as long as it lasts, or the pause
+# after two of these in a row (a fault that is no end of time stops the session at its first recall, before any pause).
+OVER = ("operation deadline exceeded", "worker capacity exhausted", "embedding circuit is cooling down")
 
 
 class NoVectors(RuntimeError):
