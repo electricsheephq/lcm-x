@@ -201,6 +201,22 @@ class MemoryPressure(ProviderStop):
         super().__init__({"error": MEMORY_PRESSURE})
 
 
+NO_VECTORS = "no vectors"  # the audit's word for the stop after a session of set-up V without vectors
+
+
+class VectorStop(ProviderStop):
+    """A session of set-up V had no vectors, or one of its recalls ran without them: no block that keeps such a session
+    passes the check, so the run stops as at a provider stop, with its own word, and the same command does the case in
+    work again whole."""
+    code, outcome = 79, "route error"
+    line = ("memory experiment stopped: a session of set-up V had no vectors, or a recall of it ran without them; check the "
+            "local model's folder, then run the same command to continue the run")
+
+    def __init__(self, usage):
+        super().__init__({"error": NO_VECTORS})
+        self.usage = usage
+
+
 # The words of a route stop: the check of the first message that failed (or another model's message), never a value.
 ROUTE_WORDS = ("provider", "model", "key source", "permission", "tools", "servers", "working folder", "memory folder",
                "settings", "fields", "program")
@@ -374,16 +390,16 @@ class Gate:
             text = json.dumps({"error": f"tool {name} is not available; " + (
                 f"the tools are: {', '.join(self.names())}" if self.arm.tools else "there is none")})
         else:
-            started = time.monotonic()
+            started, cut = time.monotonic(), False
             with clock.at(self.moment.t_time):
                 if not self.arm.search:
                     text = unwrap(self.reader.call(name, arguments)[0])
                     if self.arm.vectors and name == "lcm_recall":
-                        kind = searched(text)
+                        kind, cut = searched(text, self.reader.config.recall_query_timeout_s, time.monotonic() - started)
                         self.by_meaning += kind == "by meaning"
                         self.without |= kind == "without"
                     late, reasons = shortfalls(text)  # of the whole answer, before the cap cuts it
-                    self.late += late
+                    self.late += late or cut
                     for reason in reasons:
                         self.short[reason] = self.short.get(reason, 0) + 1
                 else:
@@ -756,8 +772,9 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                    if type(value := result.usage.get(key, 0)) is int and value >= 0})
     counts.update({key: value for key, value in result.gate.items() if key in counts or key in MEANING})
+    waited = sum(entry.get("waited", 0) for entry in result.log)  # for set-up V's model: no part of the session's time
     counts.update(requests=result.requests, request_bytes=result.request_bytes,
-                  seconds=round(time.monotonic() - started, 3))
+                  seconds=round(time.monotonic() - started - waited, 3))
     if timed_out:
         return "timeout", None, result.exchange, counts, [*result.log, {"failed": "timeout", "cause": "outer deadline"}]
     if result.outcome == "reply" and not isinstance(result.reply, str):

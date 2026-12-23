@@ -31,13 +31,14 @@ _start, _query = TextEmbedding.__init__, TextEmbedding.query_embed
 
 
 def start(self, **given):
+    self.broken = Path(given["cache_dir"]) / "broken"  # it fails after the start
     slow = Path(given["cache_dir"]) / "slow"
     time.sleep(float(slow.read_text()) if slow.exists() else 0)
     _start(self, **given)
 
 
 def query_embed(self, texts):
-    if any("zqfails" in text for text in texts):
+    if any("zqfails" in text or text != "warmup" and self.broken.exists() for text in texts):
         raise RuntimeError("made up")
     return _query(self, texts)
 
@@ -196,7 +197,6 @@ def test_V_differs_from_A_in_the_search_alone(local, tmp_path, places, monkeypat
 
 @pytest.mark.parametrize("answer, kind", [
     ({"provenance": {"coverage": {"fts": "ok", "summary": "full", "chunk": "full_approx"}}}, "by meaning"),
-    ({"provenance": {"coverage": {"summary": "bounded"}}}, "by meaning"),
     ({"provenance": {"coverage": {"fts": "ok", "summary": "full", "chunk": "none"}}}, "without"),
     ({"provenance": {"coverage": {"fts": "ok", "summary": "disabled", "chunk": "disabled"}}}, "without"),
     ({"provenance": {"coverage": {"fts": "ok"}}}, "without"), ({"hits": []}, "without"), ([], "without"),
@@ -204,7 +204,77 @@ def test_V_differs_from_A_in_the_search_alone(local, tmp_path, places, monkeypat
     ({"error": "deadline", "timeout": True}, "late"), ({"error": "query is required"}, None),
     ({"error": "Error executing lcm_recall: made up"}, "without")])
 def test_what_an_answer_says_of_its_search(answer, kind):
-    assert meaning.searched(json.dumps(answer)) == kind
+    assert meaning.searched(json.dumps(answer), 8.0, 9.0) == (kind, kind == "late")
+
+
+HIT = {"kind": "message_excerpt", "snippet": SAID, "role": "user", "from_current_session": False, "session_id": "s", "timestamp": 1.0}
+WHOLE = {"summary": (0, "full"), "chunk": (0, "full")}  # what each search by meaning does: when it ends, and with what
+CUT, FAULT = sqlite3.OperationalError("interrupted"), sqlite3.OperationalError("disk I/O error")
+
+
+@pytest.mark.parametrize("searches, more, counted", [  # counted: by meaning, without, out of time
+    (WHOLE, {}, (1, 0, 0)), (WHOLE, {"words": "capped"}, (1, 0, 0)),
+    ({"chunk": (8.1, CUT)}, {}, (0, 0, 1)), ({"summary": (8.1, CUT)}, {}, (0, 0, 1)),
+    ({"summary": (8.1, CUT)}, {"include": "summaries"}, (0, 0, 1)), ({"chunk": (8.1, CUT)}, {"words": "capped"}, (0, 0, 1)),
+    ({"chunk": (7.8, CUT)}, {}, (0, 1, 0)), ({"chunk": (7.8, CUT)}, {"words": "capped"}, (0, 1, 0)),
+    ({"chunk": (0.1, FAULT)}, {}, (0, 1, 0)), ({"chunk": (8.1, FAULT)}, {}, (0, 1, 0)),
+    ({"chunk": (8.1, TimeoutError())}, {}, (0, 0, 1)),  # the product says "timeout" itself: still one
+    ({"summary": (8.1, "read back")}, {}, (0, 0, 1)), ({"summary": (0.1, "read back")}, {}, (0, 1, 0)),
+    ({}, {"embedding": "slow"}, (0, 0, 1)), ({}, {"embedding": "no worker"}, (0, 0, 1)), ({}, {"embedding": "broken"}, (0, 1, 0)),
+    ({"chunk": (8.1, "bounded")}, {}, (1, 0, 1)), ({"summary": (8.1, "bounded")}, {"include": "summaries"}, (1, 0, 1)),
+    ({"chunk": (8.1, "bounded, nothing")}, {}, (1, 0, 1)),
+    ({"chunk": (8.1, "bounded, nothing")}, {"include": "verbatim"}, (0, 0, 1))])
+def test_a_recall_that_the_time_limit_cut_counts_once_as_that(local, monkeypatch, searches, more, counted):
+    """The product's own answers, its searches replaced and its clock set by hand: ended by its limit is no missing vector,
+    and a fault is no end of time."""
+    import threading
+
+    from hermes_lcm import embedding_maintenance, embedding_provider, mcp_reader, tools
+    from hermes_lcm.vector_store import KNNResult
+
+    clock, begun = [100.0], 100.0
+
+    def ends(arm, *result):
+        def search(*args, **kwargs):
+            at, what = {**WHOLE, **searches}[arm]
+            clock[0] = max(clock[0], begun + at)
+            if isinstance(what, Exception):
+                raise what
+            if what == "read back":  # the vectors were read whole, and their hits are not
+                monkeypatch.setattr(tools, "run_knn", lambda *a, **k: KNNResult([("1", 1.0, "summary")], coverage="full"))
+                monkeypatch.setattr(tools, "hydrate_semantic_nodes", lambda *a, **k: (_ for _ in ()).throw(CUT))
+                return summary_arm(*args, **kwargs)
+            return ([] if "nothing" in what else [{**HIT, "store_id": local.ids[0]}], what.split(",")[0], None, None, *result)
+        return search
+
+    def words(*args, deadline, **kwargs):
+        clock[0] = max(clock[0], deadline)
+        return [], {"timeout": True}
+
+    def embed(*args, **kwargs):
+        def late():
+            time.sleep(0.2)
+        if more.get("embedding") == "broken":
+            raise RuntimeError("made up")
+        if "embedding" in more:
+            monkeypatch.setattr(embedding_provider, "_LOCAL_EMBED_WORKER_SLOTS",
+                                threading.BoundedSemaphore(1) if more["embedding"] == "slow" else SimpleNamespace(acquire=lambda timeout: False))
+            embedding_provider._run_blocking_with_deadline(late, timeout=0.01, provider="FastEmbed")
+        return [1.0, 0.0]
+    summary_arm = tools._lcm_recall_summary_arm
+    provider = SimpleNamespace(provider_id="fastembed", model_id=meaning.MODEL)
+    monkeypatch.setattr(mcp_reader.StoreReader, "_embedding_gate", lambda self, conn: (True, []))
+    monkeypatch.setattr(embedding_maintenance, "local_model_state", lambda config: ("present",))
+    for name, value in {"probe_provider_availability": lambda config: {"available": True}, "_resolve_recall_provider": lambda *a, **k: provider,
+                        "_lcm_recall_has_usable_vector_corpus": lambda *a, **k: True, "_lcm_grep_embed_query": embed,
+                        "_lcm_recall_summary_arm": ends("summary", [], None), "_lcm_recall_chunk_arm": ends("chunk"),
+                        **({"_lcm_recall_fts_arm": words} if "words" in more else {})}.items():
+        monkeypatch.setattr(tools, name, value)
+    monkeypatch.setattr(tools.time, "monotonic", lambda: clock[0])
+    moment = prompt.Moment.from_folder(local.folder)
+    gate = reader.Gate("V", moment, mcp_reader.StoreReader(moment.db, moment.home, config=moment.config(vectors=True), environ={}))
+    text, refused = gate.call("lcm_recall", {"query": SAID, "include": more.get("include", "all")})
+    assert not refused and (gate.by_meaning, int(gate.without), gate.late) == counted, text
 
 
 def test_a_session_whose_recall_ran_without_vectors_has_failed(local, tmp_path, places):
@@ -247,8 +317,9 @@ def test_the_time_the_model_takes_is_not_the_sessions(local, tmp_path, places):
             folder.mkdir()
             started = time.monotonic()
             got, _, _, counts, log = session(local, folder, places, steps, seconds=5.0, grace=0.3)
-            waited = sum(entry.get("waited", 0) for entry in log)
+            whole, waited = time.monotonic() - started, sum(entry.get("waited", 0) for entry in log)
             assert got == outcome and waited > 3 and counts["searches_by_meaning"] == 1, name
+            assert 0 < counts["seconds"] <= whole - waited + 0.01  # the wait is not the session's time
             assert outcome == "reply" or time.monotonic() - started < 5 + waited + 8
     finally:
         slow.unlink()
@@ -335,6 +406,62 @@ def test_a_vector_missing_for_a_row_that_was_kept_is_refused(local, tmp_path):
         meaning.check_store(folder, entry, saved)
     with pytest.raises(RehearsalError, match="holds no vectors"):
         meaning.check_store(folder, {}, saved)
+
+
+@pytest.mark.parametrize("table", ["lcm_embedding_vectors", "lcm_chunk_vectors"])
+def test_a_moment_without_one_vector_for_each_search_is_refused(local, tmp_path, monkeypatch, table):
+    """A moment before the first summary: its recall would search by meaning in one place of two."""
+    checked = asof.check_vector_catchup
+    monkeypatch.setattr(asof, "check_vector_catchup", lambda *given: pytest.fail("after the count"))
+    built = tmp_path / "built"
+    shutil.copytree(local.built, built)
+    with closing(sqlite3.connect(run.folder(built, local.turn) / asof.STORE)) as conn, conn:
+        conn.execute(f"DELETE FROM {table}")
+    entry, saved = {"vector_counts": {"lcm_chunk_meta": 3}}, meaning.saved_model(local.record)
+    with pytest.raises(RehearsalError, match="does not hold the local model's vectors"):
+        meaning.check_store(run.folder(built, local.turn), entry, saved)
+    monkeypatch.setattr(asof, "check_vector_catchup", checked)
+    meaning.check_store(local.folder, entry, saved)
+
+
+def test_a_session_of_V_without_vectors_stops_the_run_and_the_same_command_does_the_case_again(local, tmp_path, places, monkeypatch):
+    """Nothing of the case is kept and nothing more is asked; then the whole case runs again, no session of it alone, and
+    what ran before stays counted apart."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def asked():
+        return [e for e in fixtures.records_of(str(tmp_path / "fake" / "claude")) if "-p" in e["args"]]
+    monkeypatch.setattr(chain.random.Random, "shuffle", lambda self, arms: arms.sort(key=("A", "V", "S").index))
+    broken = local.model / "broken"
+    broken.touch()
+    try:
+        with pytest.raises(reader.VectorStop) as stop:
+            chained(local, tmp_path, places, "run")
+    finally:
+        broken.unlink()
+    private = tmp_path / "run" / chain.PRIVATE
+    assert len(asked()) == 2 and not list((private / chain.CASES).glob("*")) and not (tmp_path / "run" / chain.READERS_PUBLIC).exists()
+    assert "set-up V had no vectors" in stop.value.line and "run the same command to continue the run" in stop.value.line
+    audit = json.loads((private / "audit.json").read_text(encoding="utf-8"))
+    assert audit["last_provider_stop"] == {"error": "no vectors"} and audit["provider_stops"]["reader"] == 1
+    record, _ = chained(local, tmp_path, places, "run")
+    assert {arm: line["outcome"] for arm, line in record["cases"][0]["arms"].items()} == dict.fromkeys(("A", "S", "V"), "reply")
+    assert record["cases"][0]["arms"]["V"]["without_vectors"] == 0
+    assert record["sessions_started"]["reader"] == 5 and record["sessions_counted"]["reader"] == 3
+    assert record["abandoned"]["sessions"]["reader"] == 2 and record["last_provider_stop"] == {"error": "no vectors"}
+
+
+def test_a_control_session_of_V_without_vectors_stops_the_run_too(local, tmp_path, places, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ask = reader.ask_session
+
+    def broken(route, shown, spec, **more):
+        found = ask(route, shown, spec, **more)
+        return (*found[:3], {**found[3], "without_vectors": int(spec["arm"] == "V" and prompt.CONTROL in shown.user)}, found[4])
+    monkeypatch.setattr(reader, "ask_session", broken)
+    with pytest.raises(reader.VectorStop) as stop:
+        chained(local, tmp_path, places, "run")
+    assert stop.value.kind == "control" and "V" not in json.loads((tmp_path / "run" / chain.PRIVATE / chain.CONTROL).read_text("utf-8"))
 
 
 def test_a_run_that_does_not_name_V_is_as_before():

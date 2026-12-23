@@ -544,16 +544,20 @@ answer quotes of a message keeps its words).
 `BAAI/bge-small-en-v1.5`: the same prompt, tools, cap, room and limits, byte by byte. It runs only when named and only on `claude-p`.
 One store serves every block of a test, embedded before the first: `stage0-local` on the closed copy, `asof --carry-vectors` on
 the copy that made, then `chain` with `--model-cache` and `--local-record` (commands below). The other set-ups never look at the
-vectors. Before the first session the run is refused when a moment does not hold this model's vectors for all it keeps, when
-stage0-local's record is of another model, or when one start of the tool process cannot load the very files that embedded the store.
+vectors. Before the first session the run is refused when a moment does not hold this model's vectors for all it keeps, or none of a
+message or none of a summary, when stage0-local's record is of another model, or when one start of the tool process cannot load the
+very files that embedded the store.
 - The model is loaded in the gate's own process, from that folder, without a download; on macOS the system denies that process
   every connection, as for `stage0-local`. It loads beside the first answers, so the command line waits for nothing. A first call that
-  comes before it is there waits (120 seconds at most), and the session's time limit moves by exactly that wait.
+  comes before it is there waits (120 seconds at most), and the session's time limit moves by exactly that wait,
+  which its reported `seconds` leave out.
 - A moment holds the vectors of its kept rows alone, so nothing written after T is found.
 - Of each session `searches_by_meaning` counts the recalls that searched by meaning. `without_vectors` is 1 when the process had no
-  vectors or a recall ran without them; the session has then failed ("route error"), whatever it replied. A recall that ended at the
-  product's time limit before its vectors were searched is counted as that (`tool_timeouts`) and fails nothing; one refused for its
-  arguments searched nothing. The check wants `without_vectors` 0 in all of V's sessions and a search by meaning in some, and prints in how many.
+  vectors or a recall ran without them; the session has then failed ("route error"), whatever it replied, and the run stops at once
+  with exit code 79 and one fixed line, counted as a provider stop with the word "no vectors": check the model's folder, and the same
+  command does the case again whole. A recall that the product's time limit cut, however its answer says so, is counted as that
+  (`tool_timeouts`, once) and fails nothing; it has searched by meaning, too, if both searches ran and scored something. One refused
+  for its arguments searched nothing. The check wants `without_vectors` 0 in all of V's sessions and a search by meaning in some, and prints in how many.
 - `lcm_grep` searches by meaning in V, too, when its reader asks for that mode; in A the product answers it with word search.
 
 `judge` is the judging as a step of its own (`judging.py`), into a new folder: of the replies of one or more
@@ -946,7 +950,8 @@ other arm, control or judging); as at a provider stop, no public record is writt
 whole by the same command once the route is right, and the session is kept with the abandoned ones under the
 outcome "route stop". A stream that ends without any first message stays that session's failure.
 If an interrupt is counted while a provider stop leaves the run, the command ends with exit code 130 instead
-of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77.
+of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77, a
+session of set-up V without vectors (above) with 79.
 
 `tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
 the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the

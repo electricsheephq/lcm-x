@@ -75,7 +75,7 @@ RUN = {
     **RUNS_ON, "vectors?": VECTORS,
     "complete": bool, "drawn_for_person": int, "judgings_repeated?": int, "left_by_command_line?": int,
     "provider_stops?": {kind: int for kind in KINDS_OF_SESSION},
-    "last_provider_stop?": {"status?": read.number, "error?": (*PROVIDER_ERRORS, reader.MEMORY_PRESSURE)},
+    "last_provider_stop?": {"status?": read.number, "error?": (*PROVIDER_ERRORS, reader.MEMORY_PRESSURE, reader.NO_VECTORS)},
     "route_stops?": {kind: int for kind in KINDS_OF_SESSION}, "last_route_stop?": {"check": reader.ROUTE_WORDS},
     "cases": [{"case": int, "kind": KINDS, "moment?": int, "reason?": REASONS + prompt.CASE_REASONS,
                "summaries_left?": int, "tail_left?": int,
@@ -353,7 +353,10 @@ def run_arm(route, shown, moment, arm, tools, store, records, *, cap, answers, s
             spec.pop("vectors", None)
         count_session(private, kind)
         try:
-            return reader.ask_session(route, shown, spec, seconds=step_seconds, interval=interval)
+            asked = reader.ask_session(route, shown, spec, seconds=step_seconds, interval=interval)
+            if asked[3].get("without_vectors"):
+                raise reader.VectorStop({key: asked[3][key] for key in (*reader.USAGE, *reader.SESSION_COUNTS)})
+            return asked
         except (reader.ProviderStop, KeyboardInterrupt) as error:
             error.kind = kind
             raise

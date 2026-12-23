@@ -21,27 +21,36 @@ LOAD_SECONDS = 120.0  # the most a session's first call waits for the model; a l
 FILES = ("model_sha256", "tokenizer_sha256")
 ARMS = ("summary", "chunk")  # recall's two searches by meaning
 WITH = ("full", "full_approx", "bounded")  # what recall says of one that ran over vectors
+# How recall words the query's embedding at its time limit: ended by it, or no free worker for as long as it lasts.
+OVER = ("operation deadline exceeded", "worker capacity exhausted")
 
 
 class NoVectors(RuntimeError):
     """The tool process of V has no vectors, or a recall ran without them: the session fails."""
 
 
-def searched(answer):
-    """What one answer of recall says of its search: "by meaning"; "late", ended at the product's time limit before both
-    of its searches by meaning were done (counted with the other searches out of time); None, a call refused for its
-    arguments, which searched nothing; else "without"."""
+def searched(answer, limit, seconds):
+    """What one answer of recall says of its search, and whether the product's time limit cut it, however it says so (such
+    a call is counted with the other searches out of time): "by meaning"; "late", cut before anything was scored by meaning
+    or before one of the two searches was done; None, a call refused for its arguments, which searched nothing; else
+    "without". ``limit``: recall's own, in seconds; ``seconds``: what the call took, asked only where the answer names no
+    time: a read of the hits that was interrupted at the limit and one interrupted by a fault have the same words."""
     try:
         found = json.loads(answer)
-        coverage = found.get("provenance", {}).get("coverage", {})
+        told = found.get("provenance", {})
+        coverage, elapsed = told.get("coverage", {}), told.get("elapsed_ms", {}).get("total")
     except (ValueError, AttributeError, RecursionError):
-        return "without"
-    ran = [coverage[arm] for arm in ARMS if arm in coverage]
-    if ran and all(value in WITH for value in ran):
-        return "by meaning"
-    if found.get("timeout") is True:
-        return "late"
-    return None if "error" in found and not str(found["error"]).startswith("Error executing") else "without"
+        return "without", False
+    ran, reason = {arm: coverage[arm] for arm in ARMS if arm in coverage}, str(found.get("degraded_reason"))
+    late = found.get("timeout") is True or any(words in reason for words in OVER) or "bounded" in ran.values() or (
+        "none" in ran.values() and (elapsed >= limit * 1000 if elapsed is not None else
+                                    "arm failed: interrupted" in reason and seconds >= limit))
+    if ran and all(value in WITH for value in ran.values()) and any(  # V sets no other bound than the time; a bounded
+            value != "bounded" or arm in told.get("arms_run", ()) for arm, value in ran.items()):  # one may have no hits
+        return "by meaning", late
+    if late:
+        return "late", True
+    return None if "error" in found and not str(found["error"]).startswith("Error executing") else "without", False
 
 
 def saved_model(local_record):
@@ -66,7 +75,8 @@ def check_store(folder, entry, saved):
     with closing(open_readonly_connection(db)) as conn:
         profiles = {tuple(row) for row in conn.execute("SELECT provider, model_name, dim, task, dtype FROM lcm_embedding_profile "
                                                        "WHERE active = 1 AND archived_at IS NULL")}
-        if profiles != wanted or not conn.execute("SELECT 1 FROM lcm_chunk_vectors LIMIT 1").fetchone():
+        if profiles != wanted or not all(conn.execute(f"SELECT 1 FROM {table} s WHERE {asof.VECTOR_PARENTS[table]} LIMIT 1").fetchone()
+                                         for table in ("lcm_embedding_vectors", "lcm_chunk_vectors")):  # one of each search
             raise RehearsalError("set-up V: a moment does not hold the local model's vectors")
         asof.check_vector_catchup(conn, db)
 

@@ -600,7 +600,7 @@ def _interrupted(command=None):
 def _run(args):
     from bench.instruments.exact_rerun_rehearsal.run import isolated_home
 
-    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck
+    from .reader import INTERRUPTS, ExportTooLarge, MemoryPressure, ProviderStop, RouteStop, Stuck, VectorStop
 
     guard, undo = None, None
     try:
@@ -726,7 +726,8 @@ def _run(args):
             guard.check()
         print(report, end="")
         return int(failed)
-    except (MemoryPressure, ExportTooLarge, RouteStop) as error:  # the large-store guards; the route's own stop
+    except (MemoryPressure, ExportTooLarge, RouteStop, VectorStop) as error:  # the large-store guards; the route's own
+        # stop; set-up V's
         if INTERRUPTS.pending():
             return _interrupted(args.command)
         print(_again(error.line, args.command), file=sys.stderr)
