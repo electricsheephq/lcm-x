@@ -194,7 +194,12 @@ def answer(content, **fields):
     ("K071", "The list:\nK071\nand more", True), ('the "blue" door', 'It is the "blue" door.', True), ("Zürich", "in Zürich", True),
     ("東京", "to 東京 .", True), ("blue door", "the >>>blue<<< door", True), ("Müller", json.dumps({"to": "a\nMüller"}), True),
     ("40", "It is 40.", True), ("40", "It is 40 or 41", True), ("40", "It is 40.5 or 1,040 or 40 000 or 12:40 or 2027-01-40", False),
-    ("40", "no number", False), ("K071", "no code", False)])
+    ("40", "no number", False), ("K071", "no code", False), ("8000", "no number", False),
+    ("17:30", "from 17:30-18:30", True), ("18:30", "from 17:30-18:30", True), ("09:15", "at 09:15:00 sharp", True),
+    ("2026-03-05", "2026-03-05T09:15:00", True), ("09:15", "2026-03-05T09:15:00", True), ("40", "10,40,50", True),
+    ("50", "10,40,50", True), ("40", "40-50", True), ("50", "40-500, then 40/50", True), ("10,40,50", "10,40,50", True),
+    ("40", "1,040,000 or 40,500 or 40,000,000 or 40.5-50.5 or 40-50-60 or 12:40-13:40 or 40:00", False),
+    ("500", "1,500,000", False), ("9", "9:00-17:00", False), ("09:15", "at 09:15:32", False), ("03", "2026-03-05T03:15", False)])
 def test_a_miss_of_A_is_read_in_the_opened_answer(value, content, held):
     """The words stored are read as a reader sees them, in an answer cut short, too; ids, ranks, hints and the repeated
     query are not found answers."""
@@ -203,6 +208,14 @@ def test_a_miss_of_A_is_read_in_the_opened_answer(value, content, held):
         assert verdict.miss(case, {"exchange": [{"result": text}]}) == verdict.MISSES[2 if held else 1], text
     assert verdict.miss(case, {"exchange": [{"result": answer("no word of it", store_id=7)}]}) == verdict.MISSES[2]
     assert verdict.miss(case, {"exchange": []}) == verdict.MISSES[0]
+
+
+def test_a_saved_results_preview_and_a_calls_arguments_are_stored_words():
+    case = {"kind": "old fact", "question": "Q?", "expected": "K071", "holds": 7}
+    call = {"id": "call_1", "type": "function", "function": {"name": "note", "arguments": json.dumps({"code": "K071"})}}
+    for row, held in (({"kind": "tool_result", "content_preview": "The code: K071"}, True), ({"content": "", "tool_calls": [call]}, True),
+                      ({"content": "", "tool_calls": [{**call, "id": "K071", "function": {"name": "K071", "arguments": "{}"}}]}, False)):
+        assert verdict.miss(case, {"exchange": [{"result": json.dumps({"messages": [row]})}]}) == verdict.MISSES[2 if held else 1]
 
 
 # The whole way, from planted readers to the text of the verdict.
@@ -593,6 +606,64 @@ def test_a_block_run_again_is_named_and_a_check_after_a_judging_is_a_second_look
     first = ask(story, tmp_path / "new", know, never)
     assert not check(first, [], *files, tmp_path / "fifth")["second_look"]
     assert check(first, [], *files, tmp_path / "sixth", replaced=[runs[0]])["second_look"]  # or one they replace
+
+
+@pytest.fixture
+def named(monkeypatch):
+    """Scripted judges under the models of the rules, so that a second judge is another judge."""
+    monkeypatch.setattr(chain, "runs_on", lambda *routes: next(({"judge_model": pair[0], "judge_effort": pair[1]} for route in routes
+                                                                if (pair := getattr(route, "pair", None))), {}))
+
+
+class First(Marker):
+    pair = "claude-sonnet-5-6", "low"
+
+
+class Second(Marker):
+    pair = "claude-opus-5-6", "medium"
+
+
+def test_a_judging_done_again_is_a_second_look(story, tmp_path, named):
+    """A second folder of one judge, or a judging under another check that was made before any judging, stands in the
+    verdict's first line; the second judge the sheet asks for and a judging that goes on in its folder do not."""
+    class Kind(Marker):
+        def mark(self, item):
+            return "right" if "right" in item["marks"] else marks.UNKNOWING[0]
+    text, record = way(story, tmp_path, know, never, judge=First, person=Kind, second=Second)
+    assert not record["second_look"] and "SECOND LOOK" not in text and len(record["judges"]) == 2
+    assert [entry["record_sha256"] for entry in record["pins"]["judges"]] == [
+        before_judging.digest(tmp_path / name / judging.PUBLIC) for name in ("judged", "second")]
+    runs = [tmp_path / f"block-{seed}" for seed in (1, 2, 3)]
+    files = story.path, story.list
+    marker = runs[0] / chain.PRIVATE / judging.BEGAN
+    listed = json.loads(marker.read_text(encoding="utf-8"))
+    assert [(Path(entry["folder"]).name, entry["judge"]["judge_model"]) for entry in listed] == [
+        ("judged", "claude-sonnet-5-6"), ("second", "claude-opus-5-6")]
+
+    def page(name):
+        return verdict.verdict(runs, tmp_path / "judged", *files, tmp_path / "check", tmp_path / "sheet", tmp_path / "filled",
+                               tmp_path / name, page=PAGE, second=tmp_path / "second", expected=JUDGED).splitlines()[0]
+    items, source = judging.run_items(runs, story.path, tmp_path / "check")
+    judge_all(tmp_path / "judged", items, First(), source)  # it goes on in its own folder
+    assert json.loads(marker.read_text(encoding="utf-8")) == listed and not page("same").startswith("SECOND LOOK")
+    judge_all(tmp_path / "again", items, First(), source)
+    assert page("twice").startswith("SECOND LOOK; RESULT: ")
+    for run_ in runs:  # as if the second folder had never been, but another check had let a judging through
+        (run_ / chain.PRIVATE / judging.BEGAN).write_text(json.dumps([listed[0], {**listed[1], "check_sha256": "0" * 64}]))
+    assert page("other").startswith("SECOND LOOK; RESULT: ")
+    marker.write_text("{")
+    with pytest.raises(RehearsalError, match="cannot be read"):
+        page("broken")
+
+
+def test_two_checks_before_any_judging_are_one_look_each(story, tmp_path, named):
+    runs = ask(story, tmp_path, know, never)
+    for name, seed in (("one", 5), ("two", 6)):
+        assert not check(runs, [], story.path, story.list, tmp_path / name, sheet_seed=seed)["second_look"]
+    for name in ("one", "two"):
+        items, source = judging.run_items(runs, story.path, tmp_path / name)
+        judge_all(tmp_path / f"judged-{name}", items, First(), source)
+        assert judging.judged_again(runs, before_judging.digest(tmp_path / name)) is (name == "two")
 
 
 @pytest.mark.parametrize("flips, needed", [([("A", 9)], True), ([("A", 5), ("S", 4)], False), ([("A", 5), ("S", 5)], True),

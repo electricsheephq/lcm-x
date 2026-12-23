@@ -17,7 +17,9 @@ from . import chain, marks, prompt, reader
 from .run import case_snapshot
 
 PUBLIC, INPUT = "judge.json", "judge-input.jsonl"
-BEGAN = "judging-began.json"  # private, left in the folder of each run judged: a check made after it is a second look
+# Private, in the folder of each run judged: every judging of it that began, by its check, its judge and its folder. A check
+# made after one is a second look, and so is a judging under another check or by the same judge in another folder.
+BEGAN = "judging-began.json"
 FINAL = "final-marks.jsonl"  # private: each marked reply's id with its run, case, set-up and mark, once all marks are there
 
 
@@ -169,6 +171,24 @@ def run_items(runs, cases_path, check_path=None):
                    **({"check_sha256": digest(check_path)} if check_path else {})}
 
 
+def begun(run):
+    """The judgings of a run that began, in order."""
+    path = Path(run) / chain.PRIVATE / BEGAN
+    found = chain.load(path) if path.exists() else []
+    if not isinstance(found, list):
+        raise RehearsalError("a run's list of its judgings cannot be read")
+    return found
+
+
+def judged_again(runs, check_sha):
+    """Whether one of the runs was judged under another check than this one, or by one judge into two folders."""
+    for entries in map(begun, runs):
+        folders = {(json.dumps(entry["judge"], sort_keys=True), entry["folder"]) for entry in entries}
+        if any(entry["check_sha256"] != check_sha for entry in entries) or len({judge for judge, _ in folders}) != len(folders):
+            return True
+    return False
+
+
 @reader.INTERRUPTS.counted()
 def judge_folder(out, items, judge, source=None, *, judges=None):
     """Every item to the judge once, into ``out``; the same call continues a stopped judging, pays only what is left
@@ -202,8 +222,11 @@ def judge_folder(out, items, judge, source=None, *, judges=None):
                 marks.write_lines(stream, items)
         judged = chain.load(private / chain.JUDGED, {})
         repeated = {item_id for item_id, entry in judged.items() if "cause" in entry}
-        for run in own.get("folders", ()):
-            chain.write(Path(run) / chain.PRIVATE / BEGAN, {"check_sha256": source["check_sha256"]})
+        for run in own.get("folders", ()):  # before the first item is paid; going on in this folder adds nothing
+            line = {"check_sha256": source["check_sha256"], "folder": str(out),
+                    "judge": {key: given[key] for key in ("judge", "judge_model", "judge_effort") if key in given}}
+            if line not in (entries := begun(run)):
+                chain.write(Path(run) / chain.PRIVATE / BEGAN, [*entries, line])
         chain.judge_all(judge, [item for item in items if item["id"] not in judged or item["id"] in repeated],
                         judged, repeated, private, {})
         record = {**given, "items_sha256": state["items_sha256"], "items": len(items), "checkout_source": state["checkout_source"],
