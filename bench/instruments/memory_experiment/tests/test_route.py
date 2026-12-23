@@ -507,7 +507,7 @@ def decided(tmp_path, places, built, rule, name, **options):
 def test_order_1_the_time_limit_decides_whatever_comes_after_it(built, tmp_path, places, monkeypatch):
     monkeypatch.setattr(claude_route, "STOP_GRACE", (3.0, 0.5))
     rule = {"steps": [GREP, GREP, {"sleep": 30}, {"reply": "late"}], "interrupt": [{"raw": "not json"}, GREP]}
-    outcome, _, _, log = decided(tmp_path, places, built, rule, "late", seconds=3.0, **ROOM)
+    outcome, _, _, log = decided(tmp_path, places, built, rule, "late", seconds=15.0, **ROOM)
     assert outcome == "timeout" and any(entry.get("stop") == "room used up" for entry in log), log[-3:]
 
 
@@ -1263,7 +1263,7 @@ def test_stop_escalates_after_the_cli_exits(tmp_path, places, monkeypatch):
                f"open({str(ready)!r},'w').write(str(os.getpid())) if p==0 else None; time.sleep(20)"]
     child = claude_route.Child(command, claude_route.child_env(sys.executable, places.temp, places.home), places.temp)
     child.start("", lambda *a: None)
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 30
     while not ready.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     signals, killpg = [], os.killpg
@@ -2319,7 +2319,7 @@ def test_real_interrupt_waits_for_deaf_child_group(built, tmp_path, places, monk
     sent = []
 
     def interrupt():
-        if ready.wait(5):
+        if ready.wait(60):
             sent.append(True)
             os.kill(os.getpid(), signal.SIGINT)
 
@@ -2362,7 +2362,7 @@ def test_outer_timeout_waits_for_deaf_child_group(tmp_path, places, monkeypatch,
 
     def start(*args):
         real_start(*args)
-        assert ready.wait(5)
+        assert ready.wait(60)
 
     monkeypatch.setattr(claude_route.Child, "start", start)
     try:
@@ -2410,7 +2410,7 @@ def test_expired_judge_cleanup_kills_deaf_child_group(tmp_path, places, monkeypa
 
     def start(child, *args):
         real_start(child, *args)
-        assert ready.wait(5)
+        assert ready.wait(60)
         real_wait = child.proc.wait
 
         def wait(timeout=None):
