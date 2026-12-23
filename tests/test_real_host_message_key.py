@@ -2,6 +2,7 @@
 
 import importlib.util
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -108,7 +109,8 @@ def test_real_host_records_and_resolves_message_keys(tmp_path):
     if host is None:
         pytest.skip("no real Hermes runtime available (set LCM_REAL_HERMES_PYTHON)")
     python, source = host
-    if not source and (spec := importlib.util.find_spec("hermes_cli")) and spec.origin:
+    # Only pytest's own interpreter shares its import path: another one must find its own Hermes.
+    if not source and python == sys.executable and (spec := importlib.util.find_spec("hermes_cli")) and spec.origin:
         source = str(Path(spec.origin).resolve().parents[1])
     home = tmp_path / "hermes-home"
     recorder = home / "plugins" / "message-key-recorder"

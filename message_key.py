@@ -6,6 +6,7 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Callable
 
 from .db_bootstrap import read_existing_schema_version
 from .readonly_store import MIN_SCHEMA_VERSION, open_readonly_connection
@@ -43,8 +44,10 @@ def _parse_key(key: str) -> tuple[str, str, int, str] | None:
     return session_id, digest, stamp_ms, direction
 
 
-def resolve_message_key(db_path: str | Path, key: str) -> str | None:
-    """Return the first eligible match in the key's scan order."""
+def resolve_message_key(
+    db_path: str | Path, key: str, check_owner: Callable[[str, sqlite3.Connection], None],
+) -> str | None:
+    """Return the first eligible match in the key's scan order. ``check_owner`` raises for a store of another profile."""
     parsed = _parse_key(key)
     if parsed is None:
         return None
@@ -56,6 +59,7 @@ def resolve_message_key(db_path: str | Path, key: str) -> str | None:
     bounds = ((stamp_ms - before) / 1000, (stamp_ms + after) / 1000)
     try:
         with closing(open_readonly_connection(db_path, timeout=0.5)) as conn:
+            check_owner(str(Path(db_path).resolve()), conn)
             if read_existing_schema_version(conn) < MIN_SCHEMA_VERSION:
                 logger.debug("Message key lookup unavailable")
                 return None

@@ -6,13 +6,13 @@ import logging
 import sqlite3
 import time
 from contextlib import closing
-from types import SimpleNamespace
 
 import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.message_key import _QUERY
+from hermes_lcm.store_owner import STAMP_KEY, StoreOwnerRefused
 from tests.test_issue_1931_delegate_children import DELEGATE, host as host
 from tests.test_issue_2482_interrupted_child import HostChild
 
@@ -229,17 +229,34 @@ def test_read_during_write_and_after_shutdown(make_engine):
         assert writer.resolve_message_key(lookup) == f"lcm:{store_id}"
 
 
-def test_foreign_owner_refuses_lookup(make_engine, monkeypatch):
-    writer, db = make_engine()
-    reader, _ = make_engine(db)
-    ingest(writer, db, [USER])
-    reader._storage_owner = SimpleNamespace(decision="foreign")
-
-    def unexpected_open(*args, **kwargs):
-        pytest.fail("foreign store must not be opened")
-
-    monkeypatch.setattr("hermes_lcm.message_key.open_readonly_connection", unexpected_open)
-    assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000)) is None
+@pytest.mark.parametrize(
+    ("stamp", "shared", "found"), [("other-profile", False, False), ("other-profile", True, True), (None, False, True)]
+)
+def test_another_profiles_store_is_refused_before_the_engine_opens(tmp_path, stamp, shared, found):
+    """The engine's own open and the lookup agree, whichever runs first."""
+    db = tmp_path / "other" / "lcm.db"
+    writer = LCMEngine(config=LCMConfig(database_path=str(db)), hermes_home=str(tmp_path / "other"))
+    [(store_id, _)] = ingest(writer, db, [USER])
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DELETE FROM metadata WHERE key = ?", (STAMP_KEY,))
+        if stamp:
+            conn.execute("INSERT INTO metadata (key, value) VALUES (?, ?)", (STAMP_KEY, stamp))
+    reader = LCMEngine(
+        config=LCMConfig(database_path=str(db), allow_shared_database=shared), hermes_home=str(tmp_path / "home"))
+    try:
+        lookup = key(stamp=time.time_ns() // 1_000_000)
+        expected = f"lcm:{store_id}" if found else None
+        assert reader.resolve_message_key(lookup) == expected
+        assert "_store" not in vars(reader)
+        if found:
+            assert reader._store.db_path == db
+        else:
+            with pytest.raises(StoreOwnerRefused):
+                reader._store
+        assert reader.resolve_message_key(lookup) == expected
+    finally:
+        reader.shutdown()
+        writer.shutdown()
 
 
 def test_old_schema_returns_none(make_engine):

@@ -78,6 +78,9 @@ WRITES_AS_SELF = {
 # caller here is #497's connector contract (Phase 5), not something the model
 # can reach today.
 HOST_ONLY = {
+    # #3754: a lookup for plugins inside the host process; no tool or command reaches it. It answers only with the
+    # row id of a message whose session, time and text hash the caller already has, and refuses a foreign store.
+    "resolve_message_key",
     "enable_teams", "setup_teams", "disable_teams", "preflight_teams",
     "update_model", "shutdown", "clone_for_agent", "drain_rollup_maintenance",
     # Hermes reset callback (#1306): requires the engine object and a finalized

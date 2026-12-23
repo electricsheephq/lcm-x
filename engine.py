@@ -7367,10 +7367,9 @@ class LCMEngine(
         """Resolve a Hermes message key without opening the engine's store."""
         from .message_key import resolve_message_key
 
-        owner = self._storage_owner
-        if owner is not None and owner.decision == "foreign":
-            return None
-        return resolve_message_key(self._db_path, key)
+        # A fresh guard: an engine that has not opened its store yet has no ownership decision to read.
+        owner = StoreGuard(self._config.database_path, self._hermes_home, self._config.allow_shared_database)
+        return resolve_message_key(self._db_path, key, owner)
 
     def _database_path_source(self) -> str:
         if self._config.database_path:

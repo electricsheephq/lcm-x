@@ -2309,6 +2309,11 @@ because storage changes the content. The lookup also leaves messages unresolved
 if LCM-X stores them under another session ID, such as after the host starts a
 new session, or if LCM-X does not store them.
 
+One lookup reads at most 5,000 messages of the session, starting at the stamp's
+side of the window. A match behind more messages than that stays unresolved, so
+`None` does not prove that a message was not stored. A store that belongs to
+another Hermes profile is refused, as everywhere else in LCM-X.
+
 ## Import and backfill
 
 ### Historical tool-output sidecars
