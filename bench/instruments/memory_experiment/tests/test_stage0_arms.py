@@ -453,20 +453,14 @@ def test_a_folder_another_process_made_is_left_as_it_is(tmp_path):
     out.mkdir()
     for name in ("partial.json", "stage0.json"):
         (out / name).write_text(name)
-    previous = signal.signal(signal.SIGTERM, stage0.interrupt)
-    mkdir = Path.mkdir
 
-    def stopped(path, *args, **kwargs):
-        os.kill(os.getpid(), signal.SIGTERM)
-        return mkdir(path, *args, **{**kwargs, "exist_ok": False})
-    try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(Path, "mkdir", stopped)
-            with pytest.raises((KeyboardInterrupt, FileExistsError)), \
-                    asof.new_output(out, completed=out / "stage0.json", partial=out / "partial.json"):
-                pytest.fail("the folder was taken")
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+    def stopped(sig):  # a stop that lands before the folder is made
+        raise KeyboardInterrupt
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(asof.signal, "getsignal", stopped)
+        with pytest.raises(KeyboardInterrupt), \
+                asof.new_output(out, completed=out / "stage0.json", partial=out / "partial.json"):
+            pytest.fail("the folder was taken")
     assert sorted(path.name for path in out.iterdir()) == ["partial.json", "stage0.json"]
 
 
