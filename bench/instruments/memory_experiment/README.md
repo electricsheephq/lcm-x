@@ -575,8 +575,10 @@ holds for each its id, run, case, set-up and mark, code's own included: a later 
 once more; other items, another judge, text or checkout are refused. For a second judge run it again into another
 folder. Runs are judged only with `--check`, the record of a passed check of exactly these runs; `judge.json` holds its hash.
 Before the first item the command refuses a judge the rules do not name, a text other than the one `check` fixed
-(so `--judge-text` is needed), and a program other than the readers'. In the folder of each run judged it leaves
-`private/judging-began.json`; it writes nothing else there.
+(so `--judge-text` is needed), and a program other than the readers'. In the folder of each run judged
+`private/judging-began.json` lists every judging that began (its check, judge and folder); it writes nothing else there. So
+each judge runs once: a stopped judging goes on in its own folder (which may have been renamed), for one started again in a new
+folder is a second look. A list that cannot be read stops the judging and the verdict: put the file back, never delete it.
 
 **The check before the judging.** `check` (`before_judging.py`) reads the runs of a test, no mark: the blocks (`--run`,
 once for each), readings of another reader shown apart (`--apart`), the case file and the list of `left-out`. Its
@@ -592,8 +594,8 @@ It prints the conditions, the counts by set-up and the other shortfalls by reaso
 The cause is then repaired and the whole block runs again, in a new folder with a new seed; `--replaced RUN` names the old one,
 whose hash the record keeps. Three things are fixed here, before any mark, and the later steps take no other: the page of
 rules (`--page`), the judge's text (`--judge-text`; the hash is that of the text without white space around it) and the seed of
-the blind sheet (`--sheet-seed`). A check made after a judging of one of its blocks, or of a replaced one, began is a second look;
-the verdict's first line says so. The record also says whether the code changed since the readers ran. So that a changed program or
+the blind sheet (`--sheet-seed`). A check made after a judging of one of its blocks, or of a replaced one, began is a second look,
+and so is a judging under another check, or the same judge in two folders; the verdict's first line says so. The record also says whether the code changed since the readers ran. So that a changed program or
 checkout is noticed before readers are paid, `chain --like RUN` compares a later block with the first one's record before
 any session, and refuses it by name of what differs (`--another-reader` for the reading shown apart).
 
@@ -611,7 +613,8 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   another one, with another text than the check's or on another program than the readers' gives no verdict.
 - The list, the check, the judgings, the sheet and the verdict must run on the readers' own code (`checkout_source`): else
   "no verdict: the code changed". `--accept-code-change REASON` lets a verdict stand, for a fault in a later step that is
-  repaired without paying the readers again; the steps and the reason then stand in the first line.
+  repaired without paying the readers again; the steps and the reason then stand in the first line. A repair that changes
+  which replies count changes the draw of the blind sheet, too: the filled one is refused, and the 60 are marked again.
 - The moments are made of the cases that count in a comparison alone.
 - `second-sheet` draws 30 replies of S and 30 of A by the check's seed for a second marker, without set-up or mark: hand over `sheet.jsonl`
   alone, never `key.json` beside it, nor `judge.json`. Ten that differ on
@@ -619,7 +622,11 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   is a verdict only where both agree. A sheet that is not that draw is refused; the seed and the filled sheet's hash are printed.
 - A reading of A that is not right on a case with an answer is one of three groups: not searched, searched and not found, found
   and not used. Found means that an answer message stood in what the tools gave (by its id), or the answer's value in the stored
-  words there, opened as a reader sees them; "40" inside 40.5, 1,040 or 12:40 is another number. Only a win names the largest.
+  words there, opened as a reader sees them; "40" inside 40.5, 1,040 or 12:40 is another number, in "10,40,50" or "40-50" it is
+  not. Not seen, which moves a miss from the third group to the second and never the verdict: a number in two joined by a comma
+  ("40,50"), in a list of groups of three digits, before three digits after a space ("2024 100"), in three joined by "-", in two that
+  do not rise ("40-1") or that "/" joins, a time with seconds, and a word in a script without spaces that another follows. The other way,
+  one of a rising pair that is a phone number or an id ("555-1234", "12-40") can count as found. Only a win names the largest.
 Beside the verdict stand each set-up's right, partly right, wrong, stale, not knowing and failed, V and G against the others as
 "direction, one reading, not proof", the groups of A's misses, which blocks ran under different logins (by number), a warning when under 80% are right on ten or more cases still
 in the prompt, and the tables apart. Without a verdict the figures stand as "by judge 1 alone". `--marked-by` and `--questions-by` say on

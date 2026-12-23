@@ -389,12 +389,15 @@ def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled
         raise RehearsalError("a code change is accepted with its reason, and only where the code changed")
     if record["other_code_in"] and not accept:
         record["result"] = CHANGED
-    record.update(given, follows=FOLLOWS[record["result"]], second_look=check["second_look"])
+    record.update(given, follows=FOLLOWS[record["result"]],
+                  second_look=check["second_look"] or judging.judged_again(runs, digest(check_path)))
     record["pins"] = {"check": digest(check_path), "cases": check["cases_sha256"], "left_out": check["left_out_sha256"],
                       "page": check["page_sha256"], "runs": check["runs"], "apart": check["apart"], "replaced": check["replaced"],
                       "sheet": {"seed": check["sheet_seed"], "filled_sha256": digest(filled)},
-                      "judges": [{key: entry[key] for key in ("judge", "judge_model", "judge_effort", "judge_text_sha256",
-                                                              "program") if key in entry} for entry in judges],
+                      "judges": [{**{key: entry[key] for key in ("judge", "judge_model", "judge_effort", "judge_text_sha256",
+                                                                 "program") if key in entry},
+                                  "record_sha256": digest(Path(place) / judging.PUBLIC)}
+                                 for entry, place in zip(judges, (judge_folder, second))],
                       "checkout_commit": shared["checkout_commit"], "checkout_source": shared["checkout_source"]}
     Path(out).mkdir(mode=0o700)
     with private_file(Path(out) / "verdict.json") as stream:

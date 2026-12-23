@@ -13,7 +13,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file
 
-from . import asof, clock, prompt, stage0
+from . import asof, clock, prompt, reader, stage0
 from .run import CASE, KINDS, answer_ids, case_snapshot, folder
 
 IN_PROMPT, ASKED_BEFORE = "still in the prompt", "the question's own text is stored before T"
@@ -105,7 +105,8 @@ def plain(text):
 ESCAPES = re.compile(r'(?:\\u[0-9a-fA-F]{4})+|\\["\\/bfnrt]')
 # The fields of the product's answers that hold stored words, whole or cut short with the answer; its ids, ranks, times
 # and hints, and the query it repeats, are none.
-STORED = re.compile(r'"(?:content|snippet|summary|text)"\s*:\s*"((?:[^"\\]|\\.)*)', re.DOTALL)
+STORED = re.compile(r'"(?:content|content_preview|snippet|summary|text|arguments)"\s*:\s*"((?:[^"\\]|\\.)*)', re.DOTALL)
+CUT = reader.CUT.split("{")[0]  # where the harness's own note begins, at the end of an answer it cut
 
 
 def unescaped(text):
@@ -128,8 +129,9 @@ def strings(value):
 
 
 def quoted(answer):
-    """The stored words in an answer of the product's tools, opened, without the marks around a word that matched."""
-    for text in STORED.findall(str(answer or "")):
+    """The stored words in an answer of the product's tools, a stored call's arguments among them, opened, without the marks
+    around a word that matched."""
+    for text in STORED.findall(str(answer or "").split(CUT)[0]):
         yield from strings(re.sub(">>>|<<<", "", unescaped(text)))
 
 
@@ -163,9 +165,32 @@ def visible(moment, tail, room):
     return seen
 
 
+NUMBER = r"\d{1,18}(?:[.:]\d{1,18})*"
+
+
+def ranged(found):
+    """A range, given apart: its numbers rise ("40-1" is an id), or both are times ("22:00-06:00")."""
+    first, last = found.groups()
+    low, high = ([int(part) for part in re.split("[.:]", number)] for number in (first, last))
+    return f"{first} - {last}" if low < high or ":" in first and ":" in last else found[0]
+
+
+# Where a number stands joined to its neighbours and is one of its own all the same; each is given apart, in this order.
+JOINED = ((re.compile(r"(\d{4}-\d\d-\d\d)t(?=\d\d:)"), r"\1 "),  # a date before its time
+          (re.compile(r"(?<![\w.:])(\d{1,2}:\d\d):00(?![\w:])"), r"\1"),  # a time with its full minute
+          (re.compile(rf"(?<![\w.,:/-])({NUMBER})-({NUMBER})(?!\w|[.,:/-]\d)"), ranged),  # three are a date
+          (re.compile(r"(?<![\w.,:/-])(?!\d{1,3}(?:,\d{3})+(?![\w,]))\d+(?:,\d+){2,}(?!\w|[.,:/-]\d)"),  # a list, no grouped number
+           lambda found: found[0].replace(",", ", ")))
+
+
 def names(value, text):
     """``value`` stands in ``text`` as words of its own; a number inside another number, an amount, a time or a date ("40"
-    in 40.5, 1,040, 40 000, 12:40) does not."""
+    in 40.5, 1,040, 40 000, 12:40) does not, one in a list, a range or a full time ("10,40,50", "40-50") does."""
+    if value[:1].isdigit() or value[-1:].isdigit():
+        apart = text
+        for pattern, given in JOINED:
+            apart = pattern.sub(given, apart)
+        text = f"{text}\n{apart}"
     before, after = (r"(?<!\d[.,:/-])" if value[:1].isdigit() else "", r"(?![.,:/-]\d| \d{3}(?!\d))" if value[-1:].isdigit() else "")
     return bool(value) and re.search(rf"(?<!\w){before}{re.escape(value)}(?!\w){after}", text) is not None
 
