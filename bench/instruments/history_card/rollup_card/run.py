@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -86,11 +87,10 @@ def counter_identity():
     return status
 
 
-def identity(root, pilot):
+def identity(root):
     sha = git("rev-parse", "HEAD")
-    scope = ["--", ".", ":(exclude)bench/**"] if pilot else []
-    if git("status", "--porcelain", "--untracked-files=normal", *scope):
-        raise StageStop("dirty worktree outside the permitted pilot bench scope")
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise StageStop("dirty worktree; a clean checkout is required")
     receipt = root / "run.json"
     expected = dict(commit=sha, route=ROUTE, card_sha256=card_hash(), python=sys.version,
                     token_counter=counter_identity())
@@ -116,6 +116,16 @@ def require_codex_home():
     defaults = homes | {(home / ".codex").resolve() for home in homes}
     if not value or Path(value).resolve() in defaults or not Path(value).is_dir():
         raise StageStop("set CODEX_HOME to an existing isolated Codex home")
+    try:
+        with (Path(value) / "config.toml").open("rb") as stream:
+            config = tomllib.load(stream)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        raise StageStop("cannot read Codex home config.toml") from None
+    settings = config.keys() - {"cli_auth_credentials_store", "shell_environment_policy"}
+    if settings:
+        raise StageStop("the Codex home has settings of its own: " + ", ".join(sorted(settings)))
 
 
 def prompt_input(work):
@@ -265,8 +275,8 @@ def live_model(work, ledger, context, *, prepared=None):
         yield
 
 
-def product(sha, pilot):
-    seam.load_engine(dict(worktree=str(ROOT), sha=sha), allow_bench_edits=pilot)
+def product(sha):
+    seam.load_engine(dict(worktree=str(ROOT), sha=sha))
 
 
 @contextmanager
@@ -667,8 +677,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Fix the token counter before any stage creates or accesses stored data.
         os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="hermes-", dir=root)
-        product(git("rev-parse", "HEAD"), args.pilot)
-        sha = identity(root, args.pilot)
+        product(git("rev-parse", "HEAD"))
+        sha = identity(root)
         ledger = Ledger(root / "attempts.json")
         if not args.pilot:
             require_pilot(root)

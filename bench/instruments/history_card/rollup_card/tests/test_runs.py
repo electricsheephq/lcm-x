@@ -161,6 +161,28 @@ def test_prompt_input(fake_codex, tmp_path, monkeypatch):
         run.prompt_input(two)
 
 
+def test_prompt_input_home_config(fake_codex, tmp_path):
+    config = Path(os.environ["CODEX_HOME"]) / "config.toml"
+    fingerprint = run.prompt_input(tmp_path)
+    config.write_text('cli_auth_credentials_store = "file"\n[shell_environment_policy]\ninherit = "none"\n')
+    assert run.prompt_input(tmp_path) == fingerprint
+    config.write_text('model = "fixture-value"\n[features]\nfixture = true\n')
+    with pytest.raises(run.StageStop) as exc:
+        run.prompt_input(tmp_path)
+    assert str(exc.value) == "the Codex home has settings of its own: features, model"
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_prompt_input_unreadable_home_config(fake_codex, tmp_path, directory):
+    config = Path(os.environ["CODEX_HOME"]) / "config.toml"
+    if directory:
+        config.mkdir()
+    else:
+        config.write_text('model = "unterminated-fixture-value')
+    with pytest.raises(run.StageStop, match="cannot read Codex home config.toml"):
+        run.prompt_input(tmp_path)
+
+
 @pytest.mark.usefixtures("product")
 def test_summary_retry_and_pin(fake_codex, tmp_path, monkeypatch):
     ledger = run.Ledger(tmp_path / "attempts.json")
@@ -251,8 +273,14 @@ def test_build_retry_reader_and_timeout(fake_codex, tmp_path):
 
 
 def test_identities(tmp_path, monkeypatch):
+    def git(*args):
+        if args == ("rev-parse", "HEAD"):
+            return "sha"
+        assert args == ("status", "--porcelain", "--untracked-files=normal")
+        return ""
+    monkeypatch.setattr(run, "git", git)
     monkeypatch.setattr(run, "counter_identity", lambda: {"counter": "char_estimate", "state": "unavailable"})
-    run.identity(tmp_path, True)
+    run.identity(tmp_path)
     receipt = run.load(tmp_path / "run.json")
     assert receipt["card_sha256"] == run.card_hash() and receipt["python"] == sys.version
     run.save(tmp_path / "pilot-score.json", dict(verdict="PASS", identity=receipt))
@@ -264,5 +292,25 @@ def test_identities(tmp_path, monkeypatch):
             run.require_pilot(tmp_path)
         run.save(tmp_path / "run.json", wrong)
         with pytest.raises(run.StageStop, match="identity changed"):
-            run.identity(tmp_path, True)
+            run.identity(tmp_path)
         run.save(tmp_path / "run.json", receipt)
+
+
+def test_product_requires_clean_checkout(monkeypatch):
+    def load_engine(arm, *, allow_bench_edits=False):
+        assert not allow_bench_edits
+    monkeypatch.setattr(run.seam, "load_engine", load_engine)
+    run.product("sha")
+
+
+def test_identity_rejects_dirty_checkout(tmp_path, monkeypatch):
+    def git(*args):
+        if args == ("rev-parse", "HEAD"):
+            return "sha"
+        assert args == ("status", "--porcelain", "--untracked-files=normal")
+        return " M bench/instruments/compaction_probe/track_s/s2/s2lib/seam.py"
+    monkeypatch.setattr(run, "git", git)
+    monkeypatch.setattr(run, "counter_identity", lambda: {"counter": "char_estimate", "state": "unavailable"})
+    with pytest.raises(run.StageStop, match="dirty worktree"):
+        run.identity(tmp_path)
+    assert not (tmp_path / "run.json").exists()

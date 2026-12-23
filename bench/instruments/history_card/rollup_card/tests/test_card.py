@@ -21,7 +21,8 @@ def product():
             monkeypatch.setattr(socket, name, forbidden)
         for name in ("connect", "connect_ex", "sendto"):
             monkeypatch.setattr(socket.socket, name, forbidden)
-        run.product(run.git("rev-parse", "HEAD"), True)
+        # Prepared tests may run with local edits to the bench.
+        run.seam.load_engine(dict(worktree=str(run.ROOT), sha=run.git("rev-parse", "HEAD")), allow_bench_edits=True)
         from hermes_lcm import tokens
         monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
         yield
@@ -284,7 +285,7 @@ class FixedReader:
 
 
 def test_bounds():
-    arm = dict(false=4, answers=dict(answer_right=40, none_right=20), kept=dict(day=100, week=100, month=100),
+    arm = dict(false=4, empty_false=0, answers=dict(answer_right=40, none_right=20), kept=dict(day=100, week=100, month=100),
                eligible=dict(day=100, week=100, month=100), present=dict(day=100, week=100, month=100), expected=50, missing=[], attempts=10)
     off, on = deepcopy(arm), deepcopy(arm)
     on.update(false=2, attempts=15, missing=[dict(reason="other")], kept=dict(day=95, week=95, month=95),
@@ -320,7 +321,7 @@ def test_bounds():
     (20, 79, 21, "relative", []),
 ])
 def test_b2_mute_bounds(right_off, right_on, wrong_on, form, missed):
-    arm = dict(kept=dict(day=4, week=4, month=4), eligible=dict(day=4, week=4, month=4),
+    arm = dict(empty_false=0, kept=dict(day=4, week=4, month=4), eligible=dict(day=4, week=4, month=4),
                present=dict(day=4, week=4, month=4), expected=20, missing=[], attempts=10)
     pairs = []
     for i in range(10):

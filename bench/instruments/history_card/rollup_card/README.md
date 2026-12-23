@@ -17,7 +17,9 @@ The model stages use Track S's Codex Sol low lane and reader. They spend model
 calls. Set `CODEX_HOME` to an existing dedicated, signed-in Codex home. Each stage
 gets a fresh `HERMES_HOME`. The card leaves sign-in material alone. The summary
 and reader commands ignore user configuration and disable environment context,
-permissions instructions, apps instructions and skill instructions. Before each
+permissions instructions, apps instructions and skill instructions. A `config.toml`
+in the Codex home must be readable TOML with only `cli_auth_credentials_store`
+and `shell_environment_policy` as permitted top-level keys. Before each
 live stage an offline `codex debug prompt-input` probe checks for leaked dates,
 time zone and global instructions and pins the length and SHA-256 of the
 model-visible input (transport IDs and creation timestamps excluded).
@@ -37,8 +39,8 @@ python -m "$CARD" score --out "$OUT" --pilot
 ```
 
 Only proceed after the pilot gate passes. If it misses, revise the constructed
-history before the ten and use a fresh output directory. Keep the final design's bars fixed. A pilot may use
-bench-only local edits. Measured stages require a clean checkout. If the commit
+history before the ten and use a fresh output directory. Keep the final design's bars fixed.
+Both pilot and measured stages require a clean checkout. If the commit
 changes, use a fresh run and pilot at that commit.
 
 ```sh
@@ -72,6 +74,7 @@ Otherwise the 90% on-minus-off answer interval's lower end must exceed −5 poin
 and mean on-minus-off none accuracy must be ≥ −5 points. The score names the form,
 reports answerable right and none wrong for both arms, and both intervals.
 Fewer than 20 off-arm false dates takes precedence and yields INCONCLUSIVE.
+The score reports wrong dates on empty days as separate totals over all ten histories (`empty_false_off`, `empty_false_on`), which no bar uses.
 Scores include a diagnostic count for questions whose fact was said outside the window.
 The attempt journal includes tokens reported by the lanes and failed attempts.
 

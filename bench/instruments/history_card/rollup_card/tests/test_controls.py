@@ -132,12 +132,16 @@ def test_controls(tmp_path, capsys):
 
 
 def test_equal_false_counts_and_empty_days():
-    arm = dict(false=4, answers=dict(answer_right=40, none_right=20), kept=dict(day=4, week=4, month=4),
+    arm = dict(false=4, empty_false=0, answers=dict(answer_right=40, none_right=20), kept=dict(day=4, week=4, month=4),
                eligible=dict(day=4, week=4, month=4), present=dict(day=4, week=4, month=4), expected=20, missing=[], attempts=10)
     # The total ratio passes (12/40), but three tied histories do not improve.
     result = score.bars([(arm, dict(arm, false=0))] * 7 + [(arm, arm)] * 3)
     assert result["false_off"] == 40 and result["false_on"] == 12
     assert result["improved"] == 7 and result["missed"] == ["B1"]
+    with_empty = score.bars([(dict(arm, empty_false=i), dict(arm, false=0, empty_false=2 * i))
+                             for i in range(7)] + [(dict(arm, empty_false=8), dict(arm, empty_false=3))] * 3)
+    assert (with_empty["empty_false_off"], with_empty["empty_false_on"]) == (45, 51)
+    assert with_empty["gates"] == result["gates"] and with_empty["verdict"] == result["verdict"]
 
     manifest = mini(1)
     value = manifest["facts"][0]["value"]

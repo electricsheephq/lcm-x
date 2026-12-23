@@ -306,6 +306,7 @@ def bars(pairs):
         raise ValueError("ten finished histories required")
     off, on = zip(*pairs)
     false_off, false_on = sum(x["false"] for x in off), sum(x["false"] for x in on)
+    empty_false_off, empty_false_on = sum(x["empty_false"] for x in off), sum(x["empty_false"] for x in on)
     improved = sum(a["false"] > b["false"] for a, b in pairs)
     answer = [(b["answers"].get("answer_right", 0) - a["answers"].get("answer_right", 0)) * 100 / 40 for a, b in pairs]
     none = [(b["answers"].get("none_right", 0) - a["answers"].get("none_right", 0)) * 100 / 20 for a, b in pairs]
@@ -338,6 +339,7 @@ def bars(pairs):
     verdict = "INCONCLUSIVE" if false_off < 20 else "MISS" if misses else "PASS"
     return dict(verdict=verdict, missed=misses if verdict == "MISS" else [], gates=gates,
                 false_off=false_off, false_on=false_on, improved=improved, answer_mean=mean(answer),
+                empty_false_off=empty_false_off, empty_false_on=empty_false_on,
                 b2_form=b2_form, answer_right_off=answer_right_off, answer_right_on=answer_right_on,
                 none_wrong_off=none_wrong_off, none_wrong_on=none_wrong_on,
                 answer_interval=answer_interval, none_mean=mean(none), none_interval=none_interval, kept={k: float(v) for k, v in kept.items()},
