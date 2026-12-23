@@ -999,6 +999,20 @@ def test_the_effort_trial_command_passes_the_pressure_gate_and_says_how_to_go_on
     assert capsys.readouterr().err == "memory experiment interrupted; run it again with a new --out\n" * 2
 
 
+
+@pytest.mark.parametrize("stop, code", [(reader.ProviderStop({"error": "rate_limit"}), 75), (reader.RouteStop("model"), 78),
+                                        (reader.MemoryPressure(), 76), (reader.Stuck("made up"), 3)])
+def test_an_effort_trial_that_is_stopped_asks_for_a_new_folder(tmp_path, monkeypatch, capsys, stop, code):
+    def stopped(*args, **options):
+        raise stop
+    for name in ("HOME", "HERMES_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setattr(trial, "trial", stopped)
+    monkeypatch.setattr(run, "_account", lambda args: None)
+    assert run.main(["effort-trial", "--out", str(tmp_path / "trial"), "--model", "claude-opus-5-6"]) == code
+    said = capsys.readouterr().err
+    assert "run it again with a new --out" in said and "the same command" not in said
+
 def test_a_stopped_command_says_run_the_same_one_only_where_that_goes_on(capsys):
     for command_ in ("chain", "judge", "asof", "measure", "stage0-embed", None):
         assert run._interrupted(command_) == 130 and "run the same command to continue" in capsys.readouterr().err

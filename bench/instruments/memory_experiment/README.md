@@ -595,7 +595,8 @@ The cause is then repaired and the whole block runs again, in a new folder with 
 whose hash the record keeps. Three things are fixed here, before any mark, and the later steps take no other: the page of
 rules (`--page`), the judge's text (`--judge-text`; the hash is that of the text without white space around it) and the seed of
 the blind sheet (`--sheet-seed`). The record holds one hash over the private files the check read of each run (prompts, replies, state, control questions,
-streams); the judging and the verdict refuse runs in which one of them has changed or is gone. A check made after a judging of one of its blocks, or of a replaced one, began is a second look,
+streams); the judging and the verdict refuse runs in which one of them has changed or is gone, so keep the run folders whole until
+the verdict. A check made after a judging of one of its blocks, or of a replaced one, began is a second look,
 and so is a judging under another check, or the same judge in two folders; the verdict's first line says so. The record also says whether the code changed since the readers ran. So that a changed program or
 checkout is noticed before readers are paid, `chain --like RUN` compares a later block with the first one's record before
 any session, and refuses it by name of what differs (`--another-reader` for the reading shown apart).
@@ -617,7 +618,7 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   repaired without paying the readers again; the steps and the reason then stand in the first line. A repair that changes
   which replies count changes the draw of the blind sheet, too: the filled one is refused, and the 60 are marked again.
 - The moments are made of the cases that count in a comparison alone.
-- `second-sheet` draws 30 replies of S and 30 of A by the check's seed for a second marker, without set-up or mark: hand over `sheet.jsonl`
+- `second-sheet` draws 30 replies of S and 30 of A by the check's seed for a second marker, without set-up or mark: hand over a copy of `sheet.jsonl`
   alone, never `key.json` beside it, nor `judge.json`. Ten that differ on
   right against not right, or A minus S moved by ten points, ask for the judging again by the other judge (`--second`); then there
   is a verdict only where both agree. A sheet that is not that draw, or not as it was written, is refused; the seed and the filled sheet's hash are printed.
