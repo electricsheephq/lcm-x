@@ -1,7 +1,9 @@
 """Judging as a step of its own: given items, one named judge with its text, one new folder. The items are a file (the
 made-up replies that test a judge) or the replies of one or more runs that stopped after their readers; the same
-runs can go to a second judge in a second folder. The judge learns no run, no set-up and no case, and the public
-record names a reply by its random id alone: which case and set-up it belongs to stays in the run's own folder."""
+runs can go to a second judge in a second folder. The judge learns no run, no set-up and no case. The public record
+names a judged reply by its random id alone: which case and set-up it belongs to stays in the run's own folder. The
+replies that code marked did not go to the judge; they stand there with run, case, set-up and mark, so the
+record is not for a second marker's eyes before the blind sheet is filled."""
 
 import json
 import re
@@ -15,14 +17,13 @@ from . import chain, marks, prompt, reader
 from .run import case_snapshot
 
 PUBLIC, INPUT = "judge.json", "judge-input.jsonl"
-SETS = {"marks": marks.SCORED, "action marks": marks.ACTION_MARKS}
 
 
 def reply_id(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) is not None
 
 
-ITEM = {"id": reply_id, "question": str, "expected": str, "stale?": str, "reply": str, "marks?": tuple(SETS)}
+ITEM = {"id": reply_id, "question": str, "expected": str, "stale?": str, "reply": str}
 BOUND = {"items_sha256": "set of items", "judge": "judge route", "judge_fingerprint": "judge route's text or model",
          "checkout_commit": "checkout commit", "checkout_source": "checkout source"}
 RECORD = {
@@ -45,7 +46,8 @@ RECORD = {
 
 
 def file_items(path):
-    """The items of a file, one JSON object a line, each checked; no other key is taken (a key of right marks, say)."""
+    """The items of a file, one JSON object a line, each checked; no other key is taken (a key of right marks, say). The
+    marks offered are those a run's reply would get: they follow from whether there is an expected answer."""
     items = []
     for text in Path(path).read_text(encoding="utf-8").split("\n"):
         if text.strip():
@@ -56,7 +58,6 @@ def file_items(path):
             read.validate(item, ITEM, "items")
             items.append({**{key: item[key] for key in ("id", "question", "expected", "reply")},
                           "stale": item.get("stale", ""), "marks": list(
-                              SETS[item["marks"]] if "marks" in item else
                               marks.scored("old fact" if item["expected"].strip() else "no answer"))})
     return items
 

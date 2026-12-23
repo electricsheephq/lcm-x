@@ -1319,10 +1319,15 @@ class ClaudeReader(_Claude, SessionRoute):
         return sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
     def setting(self):
-        """The fingerprint without the login and the spacing: neither reaches the model, and a test's runs may need more
-        than one login."""
+        """The fingerprint without the login and the spacing. The command line does show the model the account's address
+        (README), but a run is bound to one login, so A and S of a run share it and their difference is safe; a
+        test's runs may need more than one. The record says which runs had another (``login``)."""
         return sha256(json.dumps({**self.runs_on(), "flags": self.flags("<config>", "<system>"), "switches": SWITCHES,
                                   "server": SERVER}, sort_keys=True).encode()).hexdigest()
+
+    def login(self, test):
+        """A code that is the same for one login within one ``test`` (its case file's hash) and says nothing else."""
+        return sha256(f"{test}\0{self.account.identity}".encode()).hexdigest()
 
     def server_config(self, spec_path, home):
         server = str(Path(__file__).resolve().with_name("gate_server.py"))

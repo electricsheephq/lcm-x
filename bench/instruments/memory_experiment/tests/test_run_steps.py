@@ -400,11 +400,11 @@ def items_file(tmp_path, rows):
 
 
 @pytest.mark.parametrize("change, words", [
-    ({"right_mark": "right"}, "unexpected"), ({"id": "a name with spaces"}, "allowlist"), ({"marks": "others"}, "allowlist"),
+    ({"right_mark": "right"}, "unexpected"), ({"id": "a name with spaces"}, "allowlist"), ({"marks": "marks"}, "unexpected"),
     ({"reply": None}, "allowlist")])
 def test_an_items_file_is_checked(tmp_path, change, words):
-    good = judging.file_items(items_file(tmp_path, [*ITEMS, {**ITEMS[0], "id": "x", "stale": "red", "marks": "action marks"}]))
-    assert good[0] == {**ITEMS[0], "stale": "", "marks": list(marks.SCORED)} and good[3]["marks"] == list(marks.ACTION_MARKS)
+    good = judging.file_items(items_file(tmp_path, [*ITEMS, {**ITEMS[0], "id": "x", "stale": "red"}]))
+    assert good[0] == {**ITEMS[0], "stale": "", "marks": list(marks.SCORED)} and good[3]["stale"] == "red"
     with pytest.raises(RehearsalError, match=words):
         judging.file_items(items_file(tmp_path, [{**ITEMS[0], **change}]))
 
@@ -498,6 +498,8 @@ def test_a_session_of_A_that_ends_by_itself_after_a_call_is_an_answer_only_besid
         return chain.chain(route_built.base / "built", route_built.path, tmp_path / name, claude_route.ClaudeReader(account),
                            None, arms=arms, readers_only=True)["cases"][0]["arms"]
     both = ask("both", ["A", "S"])
+    assert json.loads((tmp_path / "both" / chain.READERS_PUBLIC).read_text())["login"] == claude_route.ClaudeReader(
+        account).login(chain.case_snapshot(route_built.path)[1])
     assert {arm: entry["outcome"] for arm, entry in both.items()} == {"A": "tried call", "S": "tried call"}
     assert (both["A"]["tool_calls"], both["A"]["tool_timeouts"], both["A"]["shortfalls"]) == (1, 0, {"an error": 1})
     assert private(tmp_path / "both", 0)["arms"]["A"]["entry"]["mark"] == marks.TRIED
@@ -511,4 +513,6 @@ def test_the_readers_setting_is_the_same_under_another_login(tmp_path, places):
     other.identity = "0" * 64
     a, b = claude_route.ClaudeReader(first), claude_route.ClaudeReader(other, spacing=2.0)
     assert a.setting() == b.setting() and a.fingerprint() != b.fingerprint()
+    assert a.login("test") == claude_route.ClaudeReader(first).login("test") != b.login("test")
+    assert a.login("test") != a.login("another test") and first.identity not in a.login("test")
     assert a.setting() != claude_route.ClaudeReader(first, model="claude-sonnet-5-6", effort="low").setting()

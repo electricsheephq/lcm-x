@@ -214,11 +214,16 @@ HINTS = [  # an answer of one of the product's tools, and the same as S shows it
     ('{"expand_hint": null, "n": 1}', '{"expand_hint": null, "n": 1}'),
     ('{"load_rest": 3, "n": 1}', '{"load_rest": 3, "n": 1}'),
     ('{"shortened_sections_note": "Open them with lcm_expand(node_id=...)."}', '{}'),
-    ('{"a_note": "Two boats."}', '{"a_note": "Two boats."}'),
+    ('{"scope_note": "Two boats."}', '{"scope_note": "Two boats."}'),
+    ('{"release_note": "lcm_grep now needs two words", "tip_hint": "lcm_grep(1)"}',  # no field of the product
+     '{"release_note": "tool now needs two words", "tip_hint": "tool(1)"}'),
+    (json.dumps({"text": '{"release_note": "lcm_grep now needs two words", "expand_hint": "lcm_expand(1)"}'}),  # quoted
+     json.dumps({"text": '{"release_note": "tool now needs two words", "expand_hint": "tool(1)"}'})),
+    ('{"result": "cut short, \\"expand_hint\\": \\"lcm_expand(', '{"result": "cut short, \\"expand_hint\\": \\"tool('),
     ('{"text": "I ran lcm_grep."}', '{"text": "I ran tool."}'),
-    (json.dumps({"held": '{"n": 1, "expand_hint": "lcm_expand(store_id=4)"}'}), json.dumps({"held": '{"n": 1}'})),
-    (json.dumps({"held": json.dumps({"in": '{"expand_hint":"lcm_expand(store_id=4)","n":1}'})}),
-     json.dumps({"held": json.dumps({"in": '{"n":1}'})})),
+    (json.dumps({"result": '{"n": 1, "expand_hint": "lcm_expand(store_id=4)"}'}), json.dumps({"result": '{"n": 1}'})),
+    (json.dumps([{"type": "text", "text": json.dumps({"result": '{"expand_hint":"lcm_expand(store_id=4)","n":1}'})}]),
+     json.dumps([{"type": "text", "text": json.dumps({"result": '{"n":1}'})}])),
     ('[{"expand_hint": "lcm_expand(store_id=1)"}, {"expand_hint": "lcm_expand(store_id=2)", "t": "Boats"}]',
      '[{}, {"t": "Boats"}]'),
 ]
@@ -226,15 +231,16 @@ HINTS = [  # an answer of one of the product's tools, and the same as S shows it
 
 @pytest.mark.parametrize("given, kept", HINTS)
 def test_a_field_that_proposes_a_call_goes_and_a_topic_stays(given, kept):
-    text, _ = bare.answer(given, "lcm_recall")
+    text, _, cut = bare.answer(given, "lcm_recall")
     assert text == kept
-    json.loads(text)
-    assert bare.answer(given, "web_fetch") == (given, 0)  # an answer of another tool is no text of the product
+    fields = [sum(value.count(name) for name in ("_hint", "load_rest", "_note")) for value in (given, kept)]
+    assert cut == fields[0] - fields[1]  # each field that went is counted
+    assert bare.answer(given, "web_fetch") == (given, 0, 0)  # an answer of another tool is no text of the product
 
 
 def test_what_a_cut_answer_still_says_of_a_call_is_counted():
-    text, renamed = bare.answer('{"n": 1, "expand_hint": "lcm_expand(store_id=', "lcm_recall")
-    assert text == '{"n": 1, "expand_hint": "tool(store_id=' and renamed == 1 and bare.left(text) == 1
+    text, renamed, cut = bare.answer('{"n": 1, "expand_hint": "lcm_expand(store_id=', "lcm_recall")
+    assert text == '{"n": 1, "expand_hint": "tool(store_id=' and (renamed, cut) == (1, 0) and bare.left(text) == 1
     assert bare.left("a stool (red), an lcm_grep and expand for details") == 2
 
 
@@ -273,7 +279,17 @@ def test_an_answer_without_a_tools_name_takes_that_of_its_call(tail):
     s, a = tail(say)
     assert a.sections["tail"].count(hint) == 2
     assert s.sections["tail"].count('{"text": "Boats.", "by": "tool"}') == 1 and s.sections["tail"].count(hint) == 1
-    assert s.renamed == 1 and bare.left(s.user) == 2
+    assert (s.renamed, s.cut, a.cut) == (1, 1, 0) and bare.left(s.user) == 2
+
+
+def test_the_list_of_the_products_own_fields_is_whole():
+    """Every field name of the product that ends like a hint or a note is one S looks at, or a known other."""
+    others = {"rebuild_hint",                                 # names a command of the person's, no tool
+              "closing_hint", "no_hint",                      # reasons of a refused summary, never an answer's field
+              "add_note", "supersede_note", "overflow_note"}  # two operations on entities and a kind of message
+    found = {name for path in PRODUCT.glob("*.py") for name in re.findall(
+        r"""["'](\w+_(?:hint|note)|load_rest)["']""", path.read_text(encoding="utf-8"))}
+    assert set(bare.OWN) <= found and found - set(bare.OWN) <= others, found - set(bare.OWN) - others
 
 
 @pytest.mark.parametrize("stop", sorted(claude_route.BAD_STOPS))

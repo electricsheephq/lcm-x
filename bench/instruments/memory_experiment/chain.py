@@ -40,8 +40,10 @@ TIMES = ("seconds", "tool_seconds")
 # A session route's counts beside them (R8, R10.2), a reply that names one of its arm's tools (R10.3), and the
 # judge's counts for the arm's reply (R7); public, optional.
 # ``tool_words``: set-up S, the tool names, calls and expand hints left in its prompt, in words of a person or the agent;
-# ``tool_renamed``: the tool names in earlier answers of the product's tools that its prompt tells as "tool".
-SESSION = (*reader.SESSION_COUNTS, "tool_named", "tool_words", "tool_renamed", "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
+# ``tool_renamed``: the tool names in earlier answers of the product's tools that its prompt tells as "tool";
+# ``tool_fields_cut``: the fields of those answers that proposed a call and were cut.
+SESSION = (*reader.SESSION_COUNTS, "tool_named", "tool_words", "tool_renamed", "tool_fields_cut",
+           "judge_input_tokens", "judge_cached_tokens", "judge_output_tokens",
            "judge_usage_unknown", "judge_usage_malformed", "judge_retries")
 KINDS_OF_SESSION = ("reader", "control", "judge")
 JUDGE_TIMES = ("judge_seconds",)
@@ -103,7 +105,8 @@ def without_marks(schema):
     return {**{k: v for k, v in schema.items() if k not in ("judge", "drawn_for_person")},
             "cases": [{**case, "arms": arms}], "built": read.keyed_hash,
             "checkout_commit": lambda v: v is None or isinstance(v, str),  # none outside a checkout
-            "checkout_source": read.keyed_hash, "reader_setting": read.keyed_hash}  # what the runs judged together share
+            "checkout_source": read.keyed_hash, "reader_setting": read.keyed_hash,
+            "login?": read.keyed_hash}  # what the runs judged together share
 
 
 READERS_RUN = without_marks(RUN)
@@ -437,7 +440,8 @@ def _arms(result, order, moment, found, case, tools, store, records, answers, ca
             counts["prompt_tokens"] = shown.tokens()
             counts["tool_named"] = names_a_tool(reply, tools[arm] or tools["A"])  # S has none: A's names tell it
             if not prompt.SETUPS[arm].tools:
-                counts.update(tool_words=bare.left(shown.system + shown.user), tool_renamed=shown.renamed)
+                counts.update(tool_words=bare.left(shown.system + shown.user), tool_renamed=shown.renamed,
+                              tool_fields_cut=shown.cut)
             line.update(reply=reply, prompt={"system": shown.system, "user": shown.user,
                                              "tools": [t["name"] for t in shown.tools]},
                         exchange=exchange, log=log, entry={"outcome": outcome, **counts})
@@ -746,6 +750,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
             for arm, line in results[i]["arms"].items()}} for i in asked if i in results]
         record.update({key: state[key] for key in ("built", "checkout_commit", "checkout_source")},
                       reader_setting=route.setting())
+        if login := route.login(cases_sha):
+            record["login"] = login
         publish(out, READERS_PUBLIC, counted_record(record, private, session, {}, (route,)), READERS_RUN)
         return record
     judged = load(private / JUDGED, {})
