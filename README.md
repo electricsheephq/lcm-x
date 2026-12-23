@@ -197,11 +197,11 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 
 ## Project status
 
-This tree is v0.34.1 (plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on v0.34.0. The
+This tree is v0.34.2 (plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on v0.34.1. The
 [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) marks the latest
 stable release. See [project status](docs/project-status.md) for the release summary
 and how releases are made and qualified.
-It requires Hermes 1.0.3 or newer (#3586), as v0.34.0 does. On an older Hermes, stay on v0.32.x.
+It requires Hermes 1.0.3 or newer (#3586), as v0.34.1 does. On an older Hermes, stay on v0.32.x.
 This release carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
@@ -216,7 +216,7 @@ separate proof planes; do not describe an arbitrary `main` checkout as the
 installed stable product.
 
 The `release/v0.34.0` branch, cut from `main` at `52a6d9ea`, carries the identity
-`hermes-lcm-x v0.34.1`. The `v0.34.1-rc1` tag carries it first. Verify a release by its tag and commit.
+`hermes-lcm-x v0.34.2`. The `v0.34.2-rc1` tag carries it first. Verify a release by its tag and commit.
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
 `LCM_ASSERTIONS_ENABLED` adds `lcm_query_state`, `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
 adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
@@ -386,11 +386,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-For v0.34.1, output with all three opt-in flags enabled is:
+For v0.34.2, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.34.1 (16 tools)
+  ✓ hermes-lcm-x v0.34.2 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -1528,8 +1528,8 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project conduct expectations
 and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 See the [releases page](https://github.com/electricsheephq/lcm-x/releases),
 [tags page](https://github.com/electricsheephq/lcm-x/tags), and
-[CHANGELOG](CHANGELOG.md) for version history. At the v0.34.1 cut, the latest stable
-release was `v0.34.0` (`eb5b96f4c33f203fd2e2663add8f706bfe5985fa`).
+[CHANGELOG](CHANGELOG.md) for version history. At the v0.34.2 cut, the latest stable
+release was `v0.34.1` (`b160e598b449b9c44caa9540f21a1d51b371ec58`).
 Verify the exact SHA before installation.
 
 ## License
