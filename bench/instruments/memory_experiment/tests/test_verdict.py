@@ -197,7 +197,7 @@ def answer(content, **fields):
     ("40", "no number", False), ("K071", "no code", False), ("8000", "no number", False),
     ("17:30", "from 17:30-18:30", True), ("18:30", "from 17:30-18:30", True), ("09:15", "at 09:15:00 sharp", True),
     ("2026-03-05", "2026-03-05T09:15:00", True), ("09:15", "2026-03-05T09:15:00", True), ("40", "10,40,50", True),
-    ("50", "10,40,50", True), ("50", "7" * 5000 + "-8 or 50", True), ("40", "40-50", True), ("50", "40-500, then 40/50", True), ("10,40,50", "10,40,50", True),
+    ("50", "10,40,50", True), ("50", "7" * 5000 + "-8 or 50", True), ("40", "40-50", True), ("40", "40-500", True), ("50", "40/50", False), ("10,40,50", "10,40,50", True),
     ("40", "1,040,000 or 40,500 or 40,000,000 or 40.5-50.5 or 40-50-60 or 12:40-13:40 or 40:00", False),
     ("22:00", "22:00-06:00", True), ("40", "40-1 or 40-40", False), ("500", "1,500,000", False), ("9", "9:00-17:00", False), ("09:15", "at 09:15:32", False), ("03", "2026-03-05T03:15", False)])
 def test_a_miss_of_A_is_read_in_the_opened_answer(value, content, held):
@@ -637,8 +637,7 @@ def test_a_judging_done_again_is_a_second_look(story, tmp_path, named):
     files = story.path, story.list
     marker = runs[0] / chain.PRIVATE / judging.BEGAN
     listed = json.loads(marker.read_text(encoding="utf-8"))
-    assert [(Path(entry["folder"]).name, entry["judge"]["judge_model"]) for entry in listed] == [
-        ("judged", "claude-sonnet-5-6"), ("second", "claude-opus-5-6")]
+    assert [entry["judge"]["judge_model"] for entry in listed] == ["claude-sonnet-5-6", "claude-opus-5-6"]
 
     def page(name):
         return verdict.verdict(runs, tmp_path / "judged", *files, tmp_path / "check", tmp_path / "sheet", tmp_path / "filled",
@@ -651,9 +650,34 @@ def test_a_judging_done_again_is_a_second_look(story, tmp_path, named):
     for run_ in runs:  # as if the second folder had never been, but another check had let a judging through
         (run_ / chain.PRIVATE / judging.BEGAN).write_text(json.dumps([listed[0], {**listed[1], "check_sha256": "0" * 64}]))
     assert page("other").startswith("SECOND LOOK; RESULT: ")
-    marker.write_text("{")
-    with pytest.raises(RehearsalError, match="cannot be read"):
-        page("broken")
+    for broken in ("{", "{}", "[1]", json.dumps([{**listed[0], "judge": "one"}]), json.dumps([{"folder": "0" * 64}])):
+        marker.write_text(broken)
+        with pytest.raises(RehearsalError, match="cannot be read; put the file back"):
+            page("broken")
+
+
+def test_a_judging_folder_is_known_by_its_key_and_not_by_its_path(story, tmp_path, named):
+    """Moved away and the same command given again, it is a second judging; stopped, renamed and gone on with, it is one."""
+    runs = ask(story, tmp_path, know, never)
+    check(runs, [], story.path, story.list, tmp_path / "check")
+    items, source = judging.run_items(runs, story.path, tmp_path / "check")
+    marked = []
+
+    class Stops(First):
+        def mark(self, item):
+            marked.append(item["id"])
+            if len(marked) == 3:
+                raise KeyboardInterrupt
+            return super().mark(item)
+    with pytest.raises(KeyboardInterrupt):
+        judge_all(tmp_path / "judged", items, Stops(), source)
+    (tmp_path / "judged").rename(tmp_path / "renamed")
+    judge_all(tmp_path / "renamed", items, First(), source)
+    sha = before_judging.digest(tmp_path / "check")
+    assert [len(judging.begun(run_)) for run_ in runs] == [1, 1, 1] and not judging.judged_again(runs, sha)
+    (tmp_path / "renamed").rename(tmp_path / "away")
+    judge_all(tmp_path / "renamed", items, First(), source)
+    assert [len(judging.begun(run_)) for run_ in runs] == [2, 2, 2] and judging.judged_again(runs, sha)
 
 
 def test_two_checks_before_any_judging_are_one_look_each(story, tmp_path, named):

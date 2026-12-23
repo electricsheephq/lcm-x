@@ -561,7 +561,8 @@ folder. Runs are judged only with `--check`, the record of a passed check of exa
 Before the first item the command refuses a judge the rules do not name, a text other than the one `check` fixed
 (so `--judge-text` is needed), and a program other than the readers'. In the folder of each run judged
 `private/judging-began.json` lists every judging that began (its check, judge and folder); it writes nothing else there. So
-each judge runs once: a stopped judging goes on in its own folder, for one started again in a new folder is a second look.
+each judge runs once: a stopped judging goes on in its own folder (which may have been renamed), for one started again in a new
+folder is a second look. A list that cannot be read stops the judging and the verdict: put the file back, never delete it.
 
 **The check before the judging.** `check` (`before_judging.py`) reads the runs of a test, no mark: the blocks (`--run`,
 once for each), readings of another reader shown apart (`--apart`), the case file and the list of `left-out`. Its
@@ -607,9 +608,9 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   and not used. Found means that an answer message stood in what the tools gave (by its id), or the answer's value in the stored
   words there, opened as a reader sees them; "40" inside 40.5, 1,040 or 12:40 is another number, in "10,40,50" or "40-50" it is
   not. Not seen, which moves a miss from the third group to the second and never the verdict: a number in two joined by a comma
-  ("40,50"), in a list of groups of three digits, before three digits after a space ("2024 100"), in three joined by "-" or "/" or
-  in two that do not rise ("40-1"), a time with seconds, and a word in a script without spaces that another follows. Only a
-  win names the largest.
+  ("40,50"), in a list of groups of three digits, before three digits after a space ("2024 100"), in three joined by "-", in two that
+  do not rise ("40-1") or that "/" joins, a time with seconds, and a word in a script without spaces that another follows. The other way,
+  one of a rising pair that is a phone number or an id ("555-1234", "12-40") can count as found. Only a win names the largest.
 Beside the verdict stand each set-up's right, partly right, wrong, stale, not knowing and failed, V and G against the others as
 "direction, one reading, not proof", the groups of A's misses, which blocks ran under different logins (by number), a warning when under 80% are right on ten or more cases still
 in the prompt, and the tables apart. Without a verdict the figures stand as "by judge 1 alone". `--marked-by` and `--questions-by` say on

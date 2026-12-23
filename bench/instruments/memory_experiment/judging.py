@@ -172,11 +172,14 @@ def run_items(runs, cases_path, check_path=None):
 
 
 def begun(run):
-    """The judgings of a run that began, in order."""
+    """The judgings of a run that began, in order. A folder is named by the hash of its own key, which goes where it goes."""
     path = Path(run) / chain.PRIVATE / BEGAN
     found = chain.load(path) if path.exists() else []
-    if not isinstance(found, list):
-        raise RehearsalError("a run's list of its judgings cannot be read")
+    try:
+        read.validate(found, [{"check_sha256": read.keyed_hash, "folder": read.keyed_hash, "judge": {
+            key: rule for key, rule in RECORD.items() if key in ("judge", "judge_model?", "judge_effort?")}}], BEGAN)
+    except RehearsalError:
+        raise RehearsalError("a run's list of its judgings cannot be read; put the file back as it was") from None
     return found
 
 
@@ -215,7 +218,7 @@ def judge_folder(out, items, judge, source=None, *, judges=None):
              "judge_fingerprint": judge.fingerprint(), "checkout_commit": chain.checkout_commit(),
              "checkout_source": chain.checkout_source(), "program_path": chain.program_path(judge)}
     with chain.owned(out, judge):
-        chain.open_run(out, state, BOUND)
+        key = chain.open_run(out, state, BOUND)
         private = out / chain.PRIVATE
         if not (private / INPUT).exists():
             with chain.whole(private / INPUT) as stream:
@@ -223,8 +226,8 @@ def judge_folder(out, items, judge, source=None, *, judges=None):
         judged = chain.load(private / chain.JUDGED, {})
         repeated = {item_id for item_id, entry in judged.items() if "cause" in entry}
         for run in own.get("folders", ()):  # before the first item is paid; going on in this folder adds nothing
-            line = {"check_sha256": source["check_sha256"], "folder": str(out),
-                    "judge": {key: given[key] for key in ("judge", "judge_model", "judge_effort") if key in given}}
+            line = {"check_sha256": source["check_sha256"], "folder": sha256(key.encode()).hexdigest(),
+                    "judge": {name: given[name] for name in ("judge", "judge_model", "judge_effort") if name in given}}
             if line not in (entries := begun(run)):
                 chain.write(Path(run) / chain.PRIVATE / BEGAN, [*entries, line])
         chain.judge_all(judge, [item for item in items if item["id"] not in judged or item["id"] in repeated],
