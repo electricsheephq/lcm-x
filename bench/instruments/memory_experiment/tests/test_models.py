@@ -184,7 +184,9 @@ def test_a_version_the_record_cannot_hold_is_refused(tmp_path, places, monkeypat
 
 def test_the_commands_refuse_a_wrong_choice_before_the_login(tmp_path):
     items, out = items_file(tmp_path, ITEMS), tmp_path / "judged"
-    ask = ("judge", "--items", items, "--out", out, "--claude", "/nonexistent/claude")
+    temp = tmp_path / "claude-temp"  # named: Linux has no folder of the account's own, and would refuse that first
+    temp.mkdir(mode=0o700)
+    ask = ("judge", "--items", items, "--out", out, "--claude", "/nonexistent/claude", "--claude-temp", temp)
     for extra, code, words in (
             (("--judge", "claude-p", "--judge-model", SONNET["model"]), 2, "named together"),
             (("--judge", "claude-p", "--judge-model", SONNET["model"], "--judge-effort", "max"), 2, "named together"),
