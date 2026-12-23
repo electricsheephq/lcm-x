@@ -57,6 +57,17 @@ def ingest(engine, db, messages):
         ).fetchall()
 
 
+def quiet_copy(db, target):
+    """An open WAL connection to a copy of ``db`` that no engine, and so no background work, ever touches."""
+    held = sqlite3.connect(target)
+    with closing(sqlite3.connect(db)) as source:
+        source.backup(held)
+    assert held.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    with held:
+        held.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('other', 'user', 'x', 0)")
+    return held
+
+
 def test_one_turn(make_engine):
     engine, db = make_engine()
     before = time.time_ns() // 1_000_000
@@ -175,28 +186,32 @@ def test_never_opened_store_creates_nothing(make_engine):
     assert "_store" not in vars(engine)
 
 
-def test_open_store_contents_and_files_are_unchanged(make_engine):
+def test_open_store_contents_and_files_are_unchanged(make_engine, tmp_path):
     writer, db = make_engine()
-    reader, _ = make_engine(db)
     [(store_id, _)] = ingest(writer, db, [USER])
-    wal = db.with_suffix(".db-wal")
-    before = db.read_bytes(), wal.stat().st_size, set(db.parent.iterdir())
-    assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000)) == f"lcm:{store_id}"
-    assert (db.read_bytes(), wal.stat().st_size, set(db.parent.iterdir())) == before
+    copy = tmp_path / "copy" / "lcm.db"
+    copy.parent.mkdir()
+    reader, _ = make_engine(copy)
+    with closing(quiet_copy(db, copy)):
+        wal = copy.with_suffix(".db-wal")
+        before = copy.read_bytes(), wal.read_bytes(), set(copy.parent.iterdir())
+        assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000)) == f"lcm:{store_id}"
+        assert (copy.read_bytes(), wal.read_bytes(), set(copy.parent.iterdir())) == before
     assert "_store" not in vars(reader)
 
 
-def test_stopped_wal_creates_no_sidecars(make_engine):
+def test_stopped_wal_creates_no_sidecars(make_engine, tmp_path):
     writer, db = make_engine()
     ingest(writer, db, [USER])
-    writer.shutdown()
-    assert db.read_bytes()[18:20] == b"\x02\x02"
-    before = set(db.parent.iterdir())
-    assert not {db.with_suffix(".db-wal"), db.with_suffix(".db-shm")} & before
-    start = time.monotonic()
-    assert writer.resolve_message_key(key(stamp=time.time_ns() // 1_000_000)) is None
-    assert time.monotonic() - start < 0.5
-    assert set(db.parent.iterdir()) == before
+    copy = tmp_path / "copy" / "lcm.db"
+    copy.parent.mkdir()
+    reader, _ = make_engine(copy)
+    quiet_copy(db, copy).close()  # the last writer closes: SQLite removes both sidecars
+    assert copy.read_bytes()[18:20] == b"\x02\x02"
+    assert set(copy.parent.iterdir()) == {copy}
+    before = copy.read_bytes()
+    assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000)) is None
+    assert set(copy.parent.iterdir()) == {copy} and copy.read_bytes() == before
 
 
 def test_read_during_write_and_after_shutdown(make_engine):
