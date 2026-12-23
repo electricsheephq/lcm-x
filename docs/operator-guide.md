@@ -927,11 +927,16 @@ The INFO line remains `LCM summary contract shape: check=<check> last_line=<list
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
 These diagnostics omit reply text and tag names.
 
+If `cut_at_limit` returns often for one model, that model writes longer than the limit allows. The second try asks for a
+shorter summary and also has a lower limit, so the same model can be cut again. Add a fallback summary model that finishes
+its replies (`LCM_SUMMARY_FALLBACK_MODELS`), or choose another summary model.
+
 `hint_after_closer` is logged when the only `</lcm-summary>` is followed by a single recognized expansion hint.
 The hint becomes the last line of the summary body. If the body already ends with a hint, that hint is kept.
 
 | Fault | Meaning |
 |---|---|
+| `cut_at_limit` | The host reported that the reply reached its length limit, and what arrived was rejected. `parser=<code>` in the warning gives the fault from this table that the cut text showed. |
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
 | `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |
