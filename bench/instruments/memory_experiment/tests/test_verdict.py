@@ -197,9 +197,9 @@ def answer(content, **fields):
     ("40", "no number", False), ("K071", "no code", False), ("8000", "no number", False),
     ("17:30", "from 17:30-18:30", True), ("18:30", "from 17:30-18:30", True), ("09:15", "at 09:15:00 sharp", True),
     ("2026-03-05", "2026-03-05T09:15:00", True), ("09:15", "2026-03-05T09:15:00", True), ("40", "10,40,50", True),
-    ("50", "10,40,50", True), ("40", "40-50", True), ("50", "40-500, then 40/50", True), ("10,40,50", "10,40,50", True),
+    ("50", "10,40,50", True), ("50", "7" * 5000 + "-8 or 50", True), ("40", "40-50", True), ("50", "40-500, then 40/50", True), ("10,40,50", "10,40,50", True),
     ("40", "1,040,000 or 40,500 or 40,000,000 or 40.5-50.5 or 40-50-60 or 12:40-13:40 or 40:00", False),
-    ("500", "1,500,000", False), ("9", "9:00-17:00", False), ("09:15", "at 09:15:32", False), ("03", "2026-03-05T03:15", False)])
+    ("22:00", "22:00-06:00", True), ("40", "40-1 or 40-40", False), ("500", "1,500,000", False), ("9", "9:00-17:00", False), ("09:15", "at 09:15:32", False), ("03", "2026-03-05T03:15", False)])
 def test_a_miss_of_A_is_read_in_the_opened_answer(value, content, held):
     """The words stored are read as a reader sees them, in an answer cut short, too; ids, ranks, hints and the repeated
     query are not found answers."""

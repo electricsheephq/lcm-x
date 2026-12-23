@@ -165,11 +165,20 @@ def visible(moment, tail, room):
     return seen
 
 
-NUMBER = r"\d+(?:[.:]\d+)*"
+NUMBER = r"\d{1,18}(?:[.:]\d{1,18})*"
+
+
+def ranged(found):
+    """A pair or range, given apart: its numbers rise ("40-1" is an id), or both are times ("22:00-06:00")."""
+    first, mark, last = found.groups()
+    low, high = ([int(part) for part in re.split("[.:]", number)] for number in (first, last))
+    return f"{first} {mark} {last}" if low < high or ":" in first and ":" in last else found[0]
+
+
 # Where a number stands joined to its neighbours and is one of its own all the same; each is given apart, in this order.
 JOINED = ((re.compile(r"(\d{4}-\d\d-\d\d)t(?=\d\d:)"), r"\1 "),  # a date before its time
           (re.compile(r"(?<![\w.:])(\d{1,2}:\d\d):00(?![\w:])"), r"\1"),  # a time with its full minute
-          (re.compile(rf"(?<![\w.,:/-])({NUMBER})([/-])({NUMBER})(?!\w|[.,:/-]\d)"), r"\1 \2 \3"),  # a pair or range; three are a date
+          (re.compile(rf"(?<![\w.,:/-])({NUMBER})([/-])({NUMBER})(?!\w|[.,:/-]\d)"), ranged),  # three are a date
           (re.compile(r"(?<![\w.,:/-])(?!\d{1,3}(?:,\d{3})+(?![\w,]))\d+(?:,\d+){2,}(?!\w|[.,:/-]\d)"),  # a list, no grouped number
            lambda found: found[0].replace(",", ", ")))
 

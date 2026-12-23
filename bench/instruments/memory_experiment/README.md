@@ -607,8 +607,9 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   and not used. Found means that an answer message stood in what the tools gave (by its id), or the answer's value in the stored
   words there, opened as a reader sees them; "40" inside 40.5, 1,040 or 12:40 is another number, in "10,40,50" or "40-50" it is
   not. Not seen, which moves a miss from the third group to the second and never the verdict: a number in two joined by a comma
-  ("40,50"), in a list of groups of three digits, before three digits after a space ("2024 100"), in three joined by "-" or "/", a
-  time with seconds, and a word in a script without spaces that another follows. Only a win names the largest.
+  ("40,50"), in a list of groups of three digits, before three digits after a space ("2024 100"), in three joined by "-" or "/" or
+  in two that do not rise ("40-1"), a time with seconds, and a word in a script without spaces that another follows. Only a
+  win names the largest.
 Beside the verdict stand each set-up's right, partly right, wrong, stale, not knowing and failed, V and G against the others as
 "direction, one reading, not proof", the groups of A's misses, which blocks ran under different logins (by number), a warning when under 80% are right on ten or more cases still
 in the prompt, and the tables apart. Without a verdict the figures stand as "by judge 1 alone". `--marked-by` and `--questions-by` say on
