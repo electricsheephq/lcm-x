@@ -540,6 +540,22 @@ in an answer, `tool_renamed` the tool names that its prompt tells as "tool" in e
 `tool_fields_cut` the fields of those answers that proposed a call and were cut (`bare.OWN`, the product's own names; what an
 answer quotes of a message keeps its words).
 
+**Set-up V, search by meaning** (`meaning.py`), is A whose recall also searches the vectors of the local model
+`BAAI/bge-small-en-v1.5`: the same prompt, tools, cap, room and limits, byte by byte. It runs only when named and only on `claude-p`.
+One store serves every block of a test, embedded before the first: `stage0-local` on the closed copy, `asof --carry-vectors` on
+the copy that made, then `chain` with `--model-cache` and `--local-record` (commands below). The other set-ups never look at the
+vectors. Before the first session the run is refused when a moment does not hold this model's vectors for all it keeps, when
+stage0-local's record is of another model, or when one start of the tool process cannot load the very files that embedded the store.
+- The model is loaded in the gate's own process, from that folder, without a download; on macOS the system denies that process
+  every connection, as for `stage0-local`. It loads beside the first answers, so the command line waits for nothing. A first call that
+  comes before it is there waits (120 seconds at most), and the session's time limit moves by exactly that wait.
+- A moment holds the vectors of its kept rows alone, so nothing written after T is found.
+- Of each session `searches_by_meaning` counts the recalls that searched by meaning. `without_vectors` is 1 when the process had no
+  vectors or a recall ran without them; the session has then failed ("route error"), whatever it replied. A recall that ended at the
+  product's time limit before its vectors were searched is counted as that (`tool_timeouts`) and fails nothing; one refused for its
+  arguments searched nothing. The check wants `without_vectors` 0 in all of V's sessions and a search by meaning in some, and prints in how many.
+- `lcm_grep` searches by meaning in V, too, when its reader asks for that mode; in A the product answers it with word search.
+
 `judge` is the judging as a step of its own (`judging.py`), into a new folder: of the replies of one or more
 `--readers-only` runs (`--run`, given once for each, with their `--cases`; whole runs of that case file only), or of a file of items (`--items`, one JSON object a line: `id`, `question`,
 `expected`, `reply`, and optionally `stale`; any other key is refused, so a
@@ -779,7 +795,7 @@ with `--claude`. The public record holds `reader_model`, `reader_effort`, `judge
    model's message), stops it with exit code 78 and the word `model`;
 0. a provider's failure, only when the first message's proof holds, the stream is sound, no session files were
    kept and the gate did not fail: "provider stop", before the time limit and end checks;
-1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
+1. the session went over its time limit (in V moved by the wait for the model), or was cancelled: "timeout"; a launch failure or route error arriving
    after the deadline is a timeout too;
 2. the stream is not sound (a prompt not written whole, a line that cannot be read or is not UTF-8, a crash of the
    thread that reads it, a
@@ -852,13 +868,19 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --out "$RUN"
 ```
 
-In steps, the readers first and the judging later; `chain`, with another `--seed` and `--out`, once for each block:
+In steps, the readers first and the judging later; `chain`, with another `--seed` and `--out`, once for each block. The first two
+commands and the options `--carry-vectors`, `--model-cache` and `--local-record` are for set-up V; without V leave them out, V from
+`--arms`, and give `asof` the snapshot itself:
 
 ```bash
 run() { HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run "$@"; }
+run stage0-local --store "$STORE" --work "$SCRATCH/local-store" --out "$SCRATCH/local-record" --model-cache "$MODEL_CACHE"
+run asof --store "$SCRATCH/local-store/lcm.db" --payloads "$PAYLOADS" --cases "$CASES" --out "$OUT" \
+  --rule bench/instruments/memory_experiment/RULE.md --carry-vectors
 run left-out --built "$OUT" --cases "$CASES" --out "$LIST"
 run chain --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --reader-model claude-opus-5-6 \
-  --reader-effort medium --arms S,A,G --seed 1 --readers-only
+  --reader-effort medium --arms S,A,V,G --seed 1 --readers-only --model-cache "$MODEL_CACHE" \
+  --local-record "$SCRATCH/local-record/stage0-local.json"
 run chain --like "$RUN" --built "$OUT" --cases "$CASES" --out "$RUN2" --reader claude-p --reader-model claude-opus-5-6 \
   --reader-effort medium --arms S,A --seed 2 --only new --readers-only
 run check --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --left-out "$LIST" --page "$PAGE" \
@@ -925,6 +947,8 @@ the route's home and temp folders are injected, so no test but the live one reac
 
 `tests/test_no_tools.py` proves set-up S: its prompt, built from a conversation that holds every hint, against the
 product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
+
+`tests/test_meaning.py` proves set-up V on a store embedded, built and asked in the README's order, with a stand-in for the model.
 
 `tests/test_cases.py` proves the joined case file and the list of cases left out by rule.
 

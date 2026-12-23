@@ -169,8 +169,8 @@ def server_spec(tmp_path, folder, arm, *, cap=reader.CAP, budget=prompt.ANSWERS,
 class Protocol:
     """The gate's tool server as the command line drives it: lines of the tool protocol."""
 
-    def __init__(self, spec_path, env=None):
-        self.proc = subprocess.Popen([sys.executable, "-I", "-B", str(Path(gate_server.__file__)), str(spec_path)],
+    def __init__(self, spec_path, env=None, python=sys.executable):
+        self.proc = subprocess.Popen([python, "-I", "-B", str(Path(gate_server.__file__)), str(spec_path)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                      env=env or {"PATH": "/usr/bin:/bin"})
         self.ident = 0

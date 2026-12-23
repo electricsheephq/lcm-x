@@ -22,6 +22,7 @@ from bench.instruments.exact_rerun_rehearsal.read import REASONS
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import clock
+from .meaning import LOAD_SECONDS, searched
 from .prompt import SETUPS
 
 LIMIT = 20
@@ -60,6 +61,9 @@ USAGE = ("input_tokens", "cached_tokens", "output_tokens", "retries")
 # a session failed for a call outside the arm's list (R11.1), and a session the model refused (its own failure).
 SESSION_COUNTS = ("provider_prompt_tokens", "usage_unknown", "usage_malformed", "sessions", "folder_quoted",
                   "outside_list", "model_refusals")
+# Set-up V: how many of a session's recalls searched by meaning, and whether its tool process had no vectors or one of
+# its recalls ran without them (1; the session has failed).
+MEANING = ("searches_by_meaning", "without_vectors")
 OUTCOMES = ("reply", "call limit", "room used up", "route error", "bad reply", "timeout", "tried call")
 LAST_CALL = "Answer now: at most one more tool call will run, and after it you must answer."
 NO_CALL = "Answer now: no tool call is left."
@@ -330,6 +334,7 @@ class Gate:
         self.cap, self.budget = cap, ANSWERS if budget is None else budget
         check_room(self.budget)
         self.calls, self.refused, self.bytes, self.seconds, self.used = 0, 0, 0, 0.0, 0
+        self.by_meaning, self.without = 0, False  # set-up V: recalls over vectors; one ran without them
         self.late, self.short = 0, {}  # answers that ended at the product's time limit; other shortfalls, by reason
         self.full = self.elided = False  # the room for tool answers is used up; a call itself did not fit
         self.margin = margin()  # kept free until the end, so that a call that does not fit is still answered
@@ -373,6 +378,10 @@ class Gate:
             with clock.at(self.moment.t_time):
                 if not self.arm.search:
                     text = unwrap(self.reader.call(name, arguments)[0])
+                    if self.arm.vectors and name == "lcm_recall":
+                        kind = searched(text)
+                        self.by_meaning += kind == "by meaning"
+                        self.without |= kind == "without"
                     late, reasons = shortfalls(text)  # of the whole answer, before the cap cuts it
                     self.late += late
                     for reason in reasons:
@@ -420,7 +429,8 @@ class Gate:
 
     def counters(self):
         return {"tool_calls": self.calls, "refused": self.refused, "tool_bytes": self.bytes,
-                "tool_seconds": round(self.seconds, 3), "tool_timeouts": self.late, "shortfalls": dict(self.short)}
+                "tool_seconds": round(self.seconds, 3), "tool_timeouts": self.late, "shortfalls": dict(self.short),
+                **({MEANING[0]: self.by_meaning} if self.arm.vectors else {})}
 
 
 def _hit(record, text, at):
@@ -698,7 +708,8 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     """One case on one arm through a session route (R1): the same returns as ``ask``, the gate's log taken from its
     tool server. The route ends a session over ``seconds`` itself; one that has not ended ``grace`` later is
     cancelled, and one that still does not end stops the run (``Stuck``). The route's pause between sessions comes
-    before the clock starts: it is in no limit and in no reported time."""
+    before the clock starts: it is in no limit and in no reported time. What a call of set-up V waited for its model is
+    beyond ``seconds``, too: the route adds it to its own limit, and this one leaves room for the most it can be."""
     getattr(route, "pause", lambda: None)()
     if INTERRUPTS.pending():  # nothing runs yet: an interrupt in the pause ends the call at once, set up, no tokens
         INTERRUPTS.end(usage={})
@@ -724,7 +735,7 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
     grace = GRACE if grace is None else grace
-    timed_out, box = _wait_worker(route, done, held, seconds + grace * 3, grace)
+    timed_out, box = _wait_worker(route, done, held, seconds + grace * 3 + (LOAD_SECONDS if spec.get("vectors") else 0), grace)
     if box is None:  # not done, after its time out
         getattr(route, "force_stop", lambda: None)()
         raise Stuck("a route did not end after its time limit; run the same command again to continue")
@@ -744,7 +755,7 @@ def ask_session(route, prompt, spec, *, seconds=SESSION_SECONDS, grace=None, int
         return outcome, None, [], counts, [{"failed": outcome, "cause": box.get("cause", "no result")}]
     counts.update({key: value for key in (*USAGE, *SESSION_COUNTS)
                    if type(value := result.usage.get(key, 0)) is int and value >= 0})
-    counts.update({key: value for key, value in result.gate.items() if key in counts})
+    counts.update({key: value for key, value in result.gate.items() if key in counts or key in MEANING})
     counts.update(requests=result.requests, request_bytes=result.request_bytes,
                   seconds=round(time.monotonic() - started, 3))
     if timed_out:

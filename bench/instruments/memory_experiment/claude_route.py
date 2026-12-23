@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .marks import Judge
+from .meaning import waited
 from .reader import (INTERRUPTS, LEFT, LIMIT, OMITTED, POLL, MemoryPressure, SessionResult, SessionRoute, Stuck,
                      ProviderStop, RouteStop, check_spacing)
 from .prompt import whole
@@ -1182,12 +1183,13 @@ class _Claude:
         return {"model": self.model, "effort": self.effort, "version": self.account.version,
                 "program": (getattr(self.account, "program", None) or {}).get("sha256")}
 
-    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None, left=None):
+    def run_child(self, flags, stdin_text, seconds, on_event, raw_path=None, *, deadline=None, left=None, later=None):
         """One child within the session's deadline (or ``seconds`` from now), input writing included.
         Returns (child, ended by itself, files the command line kept for the folder or ``UNINSPECTED``, the folder's
         name). Before the launch the folders this session owns are written to ``left`` as pending (a list that cannot
         be written refuses the session); they are marked clean only when the folders were removed and nothing was
-        kept; folders that existed before and hold kept files are added to look at, never to delete."""
+        kept; folders that existed before and hold kept files are added to look at, never to delete. ``later()``: seconds
+        the deadline has moved by (what a call waited for set-up V's model)."""
         deadline = time.monotonic() + seconds if deadline is None else deadline
         current = self.current = self.current or {"cancelled": threading.Event(), "child": None}
         cwd = tempfile.mkdtemp(dir=self.temp)
@@ -1247,6 +1249,10 @@ class _Claude:
             child.start(stdin_text, watched)
             if current["cancelled"].is_set():
                 child.stop()
+            if later is not None:
+                while not child._leader(deadline + (given := later())) and later() > given and not INTERRUPTS.pending():
+                    time.sleep(POLL)  # a call waits for the model as the limit passes
+                deadline += later()
             ended = child.wait(deadline) and not current["cancelled"].is_set()
             # The one reading of the clock that decides step 1: the limit covers the session from its start through
             # its preparation, the launch, the child's run and the reading of its end, and nothing after. A stop the
@@ -1416,7 +1422,8 @@ class ClaudeReader(_Claude, SessionRoute):
         try:
             child, ended, kept, folder = self.run_child(command, prompt.user, seconds, on_event,
                                                         work / f"stream-{tag}.jsonl", deadline=started + seconds,
-                                                        left=work.parent / LEFT)
+                                                        left=work.parent / LEFT,
+                                                        later=(lambda: waited(log_path)) if spec.get("vectors") else None)
         except Exception as error:  # Stuck (3) and a stop keep their place; then the route's stop; then the rest
             if not isinstance(error, (Stuck, ProviderStop)):
                 route_stop(state, None, getattr(error, "usage", None) or {"sessions": 1, "usage_unknown": 1},
@@ -1468,6 +1475,9 @@ class ClaudeReader(_Claude, SessionRoute):
         last = next((e for e in reversed(state["gate"]) if "tool_calls" in e), {})
         gate = {**{key: last.get(key, 0) for key in ("tool_calls", "refused", "tool_bytes", "tool_seconds", "tool_timeouts")},
                 "shortfalls": last.get("shortfalls", {})}
+        if spec.get("vectors"):
+            gate.update(searches_by_meaning=last.get("searches_by_meaning", 0),
+                        without_vectors=int(any(entry.get("without_vectors") for entry in state["gate"])))
         if not tools:  # no gate counted them: the calls the reader tried, each refused by the command line
             gate.update(tool_calls=len(state["uses"]), refused=len(state["uses"]))
         size = len((prompt.system + prompt.user + json.dumps(tools)).encode("utf-8"))
