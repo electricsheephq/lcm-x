@@ -244,6 +244,16 @@ def test_what_a_cut_answer_still_says_of_a_call_is_counted():
     assert bare.left("a stool (red), an lcm_grep and expand for details") == 2
 
 
+@pytest.mark.parametrize("before", ["\n", "\t", "\r", "\u2014", "\u00e9", " ", "("])
+def test_a_tools_name_right_after_an_escape_is_seen(before):
+    """In a tool's JSON answer a line break before a name is written as two signs, the last of them a letter."""
+    for given in (json.dumps({"text": f"First.{before}lcm_expand(store_id=4)"}),
+                  json.dumps({"text": json.dumps({"held": f"First.{before}lcm_expand(store_id=4)"})})):
+        text, renamed, _ = bare.answer(given, "lcm_recall")
+        assert text == given.replace("lcm_expand", "tool") and renamed == 1 and (bare.left(given), bare.left(text)) == (1, 1)
+    assert bare.left("xlcm_grep, my_lcm_grep and a stool(1)") == 0
+
+
 @pytest.fixture
 def tail(tmp_path):
     """The newest messages of a made-up conversation as S and as A show them."""
