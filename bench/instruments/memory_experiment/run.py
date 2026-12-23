@@ -136,14 +136,17 @@ def _claude_reader(path, args):
     return ClaudeReader(**_model(args, "reader"), pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
 
 
+def _judge_text(args):
+    text = args.judge_text.read_text(encoding="utf-8").strip()
+    if not text:
+        raise RehearsalError("the judge's text is empty")
+    return text
+
+
 def _claude_judge(args):
     from .claude_route import ClaudeJudge
 
-    text = {}
-    if getattr(args, "judge_text", None) is not None:
-        text["text"] = args.judge_text.read_text(encoding="utf-8").strip()
-        if not text["text"]:
-            raise RehearsalError("the judge's text is empty")
+    text = {} if getattr(args, "judge_text", None) is None else {"text": _judge_text(args)}
     return ClaudeJudge(**text, **_model(args, "judge"), pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
 
 
@@ -521,14 +524,21 @@ def _main(argv, command):
         for name in ("cases", "left-out", "out"):
             command_.add_argument(f"--{name}", required=True, type=Path)
     checking.add_argument("--apart", action="append", default=[], type=Path, help="a run of the reader shown apart")
-    checking.add_argument("--page", type=Path, help="the page of rules, for its checksum in the record")
+    checking.add_argument("--replaced", action="append", default=[], type=Path, help="a block that was run again; may be given again")
+    checking.add_argument("--judge-text", required=True, type=Path, help="file with the judge's whole instruction: no other judges")
+    checking.add_argument("--sheet-seed", required=True, type=int, help="the seed of the second marker's sheet")
+    for command_ in (checking, deciding):
+        command_.add_argument("--page", required=True, type=Path, help="the page of rules")
     for command_ in (second, deciding):
         command_.add_argument("--judged", required=True, type=Path, help="the folder of the judging")
         command_.add_argument("--check", required=True, type=Path, help="the record of `check`")
-    second.add_argument("--seed", required=True, type=int)
     deciding.add_argument("--sheet", required=True, type=Path, help="the folder `second-sheet` made")
     deciding.add_argument("--filled", required=True, type=Path, help="its sheet with the second marker's marks")
     deciding.add_argument("--second", type=Path, help="the folder of the second judge's judging")
+    deciding.add_argument("--accept-code-change", metavar="REASON", help="a verdict although a step after the readers ran on "
+                          "other code; the reason stands in the first line")
+    deciding.add_argument("--marked-by", help="who filled the sheet, for the page")
+    deciding.add_argument("--questions-by", help="who wrote the questions, for the page")
     reading = commands.add_parser("read")
     reading.add_argument("--out", required=True, type=Path)
     reading.add_argument("--person", type=Path, help="the person's filled sheet (private)")
@@ -625,6 +635,8 @@ def _run(args):
                     judging.run_items(args.run, args.cases, args.check)
                 record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), source)
                 report, failed = f"{record['items']} replies judged, {record['failed']} judgings failed\n", record["failed"] > 0
+                if source and record["checkout_source"] != source["own"]["wanted"]["checkout_source"]:
+                    report += "THE CODE CHANGED since the readers ran: no verdict without --accept-code-change and its reason\n"
             elif args.command == "effort-trial":
                 from .reader import check_spacing
                 from .trial import EFFORTS, trial
@@ -634,18 +646,21 @@ def _run(args):
             elif args.command == "check":
                 from . import before_judging
 
-                record = before_judging.check(args.run, args.apart, args.cases, args.left_out, args.out, page=args.page)
+                record = before_judging.check(args.run, args.apart, args.cases, args.left_out, args.out, page=args.page,
+                                              judge_text=_judge_text(args), sheet_seed=args.sheet_seed, replaced=args.replaced)
                 report, failed = before_judging.lines_of(record), not record["passed"]
             elif args.command == "second-sheet":
                 from . import verdict
 
-                rows = verdict.second_sheet(args.run, args.judged, args.cases, args.left_out, args.check, args.seed, args.out)
+                rows = verdict.second_sheet(args.run, args.judged, args.cases, args.left_out, args.check, args.out)
                 report, failed = f"{rows} replies on the sheet\n", False
             elif args.command == "verdict":
                 from . import verdict
 
                 report, failed = verdict.verdict(args.run, args.judged, args.cases, args.left_out, args.check, args.sheet,
-                                                 args.filled, args.out, second=args.second), False
+                                                 args.filled, args.out, page=args.page, second=args.second,
+                                                 accept=args.accept_code_change, marked_by=args.marked_by,
+                                                 questions_by=args.questions_by), False
             elif args.command == "join":
                 from . import cases
 

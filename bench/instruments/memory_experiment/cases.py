@@ -1,6 +1,7 @@
 """The case file of a test whose questions come in several files, and which of its cases are left out by rule, both
 settled before any reader runs. Everything written here is private; the commands print counts only."""
 
+import contextlib
 import json
 import re
 import unicodedata
@@ -101,18 +102,35 @@ def plain(text):
     return " ".join(unicodedata.normalize("NFC", str(text or "")).casefold().split())
 
 
+ESCAPES = re.compile(r'(?:\\u[0-9a-fA-F]{4})+|\\["\\/bfnrt]')
+# The fields of the product's answers that hold stored words, whole or cut short with the answer; its ids, ranks, times
+# and hints, and the query it repeats, are none.
+STORED = re.compile(r'"(?:content|snippet|summary|text)"\s*:\s*"((?:[^"\\]|\\.)*)', re.DOTALL)
+
+
+def unescaped(text):
+    return ESCAPES.sub(lambda found: json.loads(f'"{found[0]}"'), text)
+
+
 def strings(value):
-    """Every text inside a JSON value; a text that is JSON itself (a call's arguments) is opened too."""
+    """Every text inside a JSON value; a text that is JSON itself (a call's arguments) is opened too. One that JSON was cut
+    out of, or that quotes some, is given a second time without its escapes, as deep as they go."""
     if isinstance(value, str):
         yield value
         if value.lstrip()[:1] in ("{", "["):
-            try:
+            with contextlib.suppress(ValueError, RecursionError):
                 value = json.loads(value)
-            except (ValueError, RecursionError):
-                return
+        while isinstance(value, str) and (opened := unescaped(value)) != value:
+            yield (value := opened)
     if isinstance(value, (dict, list)):
         for inner in value.values() if isinstance(value, dict) else value:
             yield from strings(inner)
+
+
+def quoted(answer):
+    """The stored words in an answer of the product's tools, opened, without the marks around a word that matched."""
+    for text in STORED.findall(str(answer or "")):
+        yield from strings(re.sub(">>>|<<<", "", unescaped(text)))
 
 
 def stored_texts(moment):
@@ -130,7 +148,7 @@ def stored_texts(moment):
 def visible(moment, tail, room):
     """The messages an assistant without search would see: the prompt's own newest ones, and before them, newest
     first, as many as fit ``room`` tokens, whether a summary covers them or not; the one that crosses the edge
-    counts, and so does any that lies between those of the prompt. Returns {store id: (its text, its line)}."""
+    counts, and so does any that lies between those of the prompt. Returns {store id: (its text, its line and every text inside it)}."""
     sessions, tail, seen = moment.chain(), set(tail), {}
     first = min(tail, default=None)
     for row in moment.conn.execute(
@@ -141,12 +159,15 @@ def visible(moment, tail, room):
             if room <= 0:
                 break
             room -= prompt.count(text + "\n\n")
-        seen[row[0]] = plain(row[2]), plain(text)
+        seen[row[0]] = plain(row[2]), [plain(text), *(plain(inner) for part in row[2:4] for inner in strings(part))]
     return seen
 
 
 def names(value, text):
-    return bool(value) and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text) is not None
+    """``value`` stands in ``text`` as words of its own; a number inside another number, an amount, a time or a date ("40"
+    in 40.5, 1,040, 40 000, 12:40) does not."""
+    before, after = (r"(?<!\d[.,:/-])" if value[:1].isdigit() else "", r"(?![.,:/-]\d| \d{3}(?!\d))" if value[-1:].isdigit() else "")
+    return bool(value) and re.search(rf"(?<!\w){before}{re.escape(value)}(?!\w){after}", text) is not None
 
 
 def judged(moment, case, found, room):
@@ -155,7 +176,7 @@ def judged(moment, case, found, room):
     if case["kind"] == "no answer" or not ids:
         return {"out": [], "answer_in": "none", "value_in_messages": False}
     seen = visible(moment, found.tail, room)
-    contents = {text for text, _ in seen.values()}
+    contents, lines = {text for text, _ in seen.values()}, [line for _, given in seen.values() for line in given]
 
     def held(store_id):
         if store_id in seen:
@@ -164,9 +185,9 @@ def judged(moment, case, found, room):
         words = plain(row[0]) if row else ""
         # A copy: the same whole text, or one of five words or more inside another message (a shorter one, "yes, at
         # nine", would be found inside messages that say something else).
-        return bool(words) and (words in contents or len(words.split()) >= 5 and any(words in line for _, line in seen.values()))
+        return bool(words) and (words in contents or len(words.split()) >= 5 and any(words in line for line in lines))
     values = [plain(value) for value in (case["expected"], *case.get("answer_alt", []))]
-    value = any(names(v, line) for v in values for _, line in seen.values())
+    value = any(names(v, line) for v in values for line in lines)
     if any(held(store_id) for store_id in ids):
         return {"out": [IN_PROMPT], "answer_in": "messages", "value_in_messages": value}
     summaries = plain(prompt.summaries(moment, found.nodes, prompt.BASE))
