@@ -41,12 +41,13 @@ def still_hermetic(tmp_path):
 def test_provider_shapes(built, tmp_path, places, monkeypatch, mode, kind):
     monkeypatch.setattr(claude_route, "STOP_GRACE", (0.1, 0.1))
     rule = {"mode": mode, "steps": []}
+    seconds = 6 if mode == "retry_timeout" else 60  # only that one waits for its end; starting the program alone may take 2 s
     def call():
         if kind == "reader":
-            return session_of(tmp_path, places, built, [rule], seconds=2)[0]
+            return session_of(tmp_path, places, built, [rule], seconds=seconds)[0]
         judge = claude_route.ClaudeJudge(login(fake(tmp_path, judge_rules=[rule]), places))
         mark = judge.mark({"question": "q", "expected": "e", "stale": "", "reply": "r",
-                           "marks": list(marks.MARKS)}, seconds=2)
+                           "marks": list(marks.MARKS)}, seconds=seconds)
         return mark, judge.last
     if mode == "provider":  # an error result that names no cause: the session's failure (II, unknown)
         if kind == "reader":

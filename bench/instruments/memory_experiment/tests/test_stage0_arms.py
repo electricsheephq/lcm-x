@@ -8,6 +8,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -434,6 +435,35 @@ def test_interrupt_windows(tmp_path, monkeypatch, window):
         signal.signal(signal.SIGTERM, previous)
 
 
+def test_a_stop_while_a_record_is_written_leaves_the_last_whole_one_alone(tmp_path):
+    out = tmp_path / "out"
+    with pytest.raises(KeyboardInterrupt), asof.new_output(out, completed=out / "stage0.json", partial=out / "partial.json"):
+        for name in ("partial.json", "partial.json.new", "stage0.pending"):
+            (out / name).write_text(name)
+        (out / "folder" / "inner").mkdir(parents=True)
+        (out / "folder" / "inner" / "file").write_text("x")
+        (out / "link").symlink_to(tmp_path)
+        raise KeyboardInterrupt
+    assert [path.read_text() for path in out.iterdir()] == ["partial.json"] and tmp_path.exists()
+
+
+def test_a_folder_another_process_made_is_left_as_it_is(tmp_path):
+    """Both records of someone else in it: this attempt did not make the folder, so it takes nothing away."""
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("partial.json", "stage0.json"):
+        (out / name).write_text(name)
+
+    def stopped(sig):  # a stop that lands before the folder is made
+        raise KeyboardInterrupt
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(asof.signal, "getsignal", stopped)
+        with pytest.raises(KeyboardInterrupt), \
+                asof.new_output(out, completed=out / "stage0.json", partial=out / "partial.json"):
+            pytest.fail("the folder was taken")
+    assert sorted(path.name for path in out.iterdir()) == ["partial.json", "stage0.json"]
+
+
 @pytest.mark.parametrize("window", ["mkdir", "published"])
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_stage0_command_interrupt_windows(story, tmp_path, monkeypatch, capsys, window, sig):
@@ -461,6 +491,7 @@ def test_stage0_command_interrupt_windows(story, tmp_path, monkeypatch, capsys, 
     assert out.exists() == (window == "published")
     if window == "published":
         read.validate(json.loads((out / "stage0.json").read_text()), stage0.PUBLIC, "stage0.json")
+        assert list(out.iterdir()) == [out / "stage0.json"]  # and no partial record beside it
     assert MARKER not in "".join(capsys.readouterr())
 
 
@@ -624,6 +655,167 @@ def test_rows_without_text_are_not_the_same_words(story, fake, tmp_path, text):
     record = measure(story, tmp_path)
     assert all("said_in_prompt" not in part for part in [*record["cases"], record["arms"]["rows"][0]["prompt"]])
     assert not any("in_prompt" in row.get("changed", {}) for row in record["arms"]["rows"])
+
+
+def planned(story, tmp_path):
+    """The arguments of a run of five rebuilds: the cases' moment, two groups of two turns, and the first group's turns alone."""
+    sample = tmp_path / "sample.json"
+    argv = sample_args(story, sample, "--payloads", story.payloads, "--ordinary-groups", 2, "--ordinary-group-size", 2)
+    argv[argv.index("--ordinary-first") + 1] = str(story.ordinary[0])
+    stage0.sample_command(parse(argv))
+    return [*story.extra, "--sample", sample, "--ungrouped", 1]
+
+
+def untimed(value):
+    """A record without what a clock gave."""
+    if isinstance(value, dict):
+        return {key: untimed(inner) for key, inner in value.items() if not key.endswith("seconds")}
+    return [untimed(inner) for inner in value] if isinstance(value, list) else value
+
+
+@pytest.mark.parametrize("cut", [1, 3, 4, 5])
+@pytest.mark.parametrize("how", [signal.SIGTERM, RuntimeError])
+def test_a_cut_leaves_the_counts_of_the_rebuilds_done(story, fake, tmp_path, monkeypatch, capsys, cut, how):
+    """Stopped or broken in the rebuild after ``cut``, a run leaves the record of those done, alone and private. The tables
+    say so; as a finished record it is refused, and a finished one as a part."""
+    options = planned(story, tmp_path)
+    whole = measure(story, tmp_path, *options)
+    turns = [m["turn"] for m in whole["moments"]]
+    alone = [r["turn"] for r in whole["arms"]["rows"] if r.get("ungrouped")]
+    assert turns[0] == story.turn and len(turns) == 3 and len(alone) == 2  # the cases' moment first
+    place, started, visit = tmp_path / "cut", [], asof.prepare
+    place.mkdir()
+
+    def stopped(index, turn):
+        started.append(turn)
+        if len(started) == cut + 1:
+            if how is RuntimeError:
+                raise RuntimeError(MARKER)
+            os.kill(os.getpid(), how)
+        return visit(index, turn)
+    if cut < 5:
+        monkeypatch.setattr(asof, "prepare", stopped)
+    else:  # after the last rebuild, before the record is written
+        def late(*_args):
+            raise KeyboardInterrupt if how is signal.SIGTERM else RuntimeError(MARKER)
+        kept = stage0.totals
+        calls = []
+        monkeypatch.setattr(stage0, "totals", lambda cases: kept(cases) if calls.append(1) or len(calls) <= 5 else late())
+    assert run.main(args_for(story, place, *options)) == (130 if how is signal.SIGTERM else 2)
+    said = capsys.readouterr()
+    assert MARKER not in said.out + said.err and "run the same command" not in said.err
+    assert ("name new output and work folders" in said.err) is (how is signal.SIGTERM)
+    monkeypatch.undo()
+    left = place / "out" / "partial.json"
+    assert list((place / "out").iterdir()) == [left] and left.stat().st_mode & 0o777 == 0o600 and not (place / "work").exists()
+    part = read.load_public(left, {**stage0.PARTIAL, "arms": arms.PUBLIC})
+    assert part["complete"] is False and part["rebuilds"] == {"done": cut, "of": 5, "cases": 1}
+    done = min(cut, 3)
+    assert untimed(part["moments"]) == untimed(whole["moments"][:done])
+    assert untimed(part["cases"]) == untimed(whole["cases"]) and part["totals"] == whole["totals"]
+    assert untimed(part["ordinary"]) == untimed([r for r in whole["ordinary"] if r["moment"] in turns[:done]])
+    expected = [r for r in whole["arms"]["rows"] if not r.get("ungrouped") and r["moment"] in turns[:done]
+                or r.get("ungrouped") and r["turn"] in alone[:cut - done]]
+    assert untimed(part["arms"]["rows"]) == untimed(expected)
+
+    def tables(name, option, path):
+        return run.main(["stage0-read", option, str(path), "--split-seed", "1", "--out", str(place / name)])
+    assert tables("read", "--partial", left) == 0
+    text = (place / "read" / "stage0-reading.txt").read_text(encoding="utf-8")
+    note = f"PARTIAL: {cut} of 5 rebuilds"
+    assert text.startswith(note + "\n") and text.count("\n\n") == text.count("\n\n" + note + "\n") == text.count(note) - 1 >= 5
+    finished = tmp_path / "out" / "stage0.json"
+    assert tables("whole", "--record", finished) == 0
+    split = [json.loads((place / name / "stage0-reading.json").read_text())["split"] for name in ("read", "whole")]
+    assert split[0] == split[1] and "PARTIAL" not in (place / "whole" / "stage0-reading.txt").read_text(encoding="utf-8")
+    for option, path in (("--record", left), ("--partial", finished)):
+        with pytest.raises(SystemExit):
+            tables("refused", option, path)
+    assert not (place / "refused").exists() and MARKER not in left.read_text() + "".join(capsys.readouterr())
+
+
+def test_a_stop_taken_for_a_searchs_own_error_ends_the_run_before_its_rebuild_counts(story, fake, tmp_path, monkeypatch):
+    options, turn = planned(story, tmp_path), stage0.source_turn
+
+    def swallowed(index, i):
+        if i != story.turn:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except KeyboardInterrupt:
+                pass  # as the database does with an error raised inside its own call
+        return turn(index, i)
+    monkeypatch.setattr(stage0, "source_turn", swallowed)
+    assert run.main(args_for(story, tmp_path, *options)) == 130
+    [left] = (tmp_path / "out").iterdir()
+    assert left.name == "partial.json" and json.loads(left.read_text())["rebuilds"]["done"] == 1
+    monkeypatch.undo()
+    again = tmp_path / "again"
+    again.mkdir()
+    assert measure(story, again, *story.extra)["cases"]  # a later run does not remember the stop
+
+
+def test_the_finished_record_is_the_same_with_and_without_the_partial_one(story, fake, tmp_path, monkeypatch):
+    options = planned(story, tmp_path)
+    monkeypatch.setattr(asof.time, "monotonic", lambda: 1.0)
+    monkeypatch.setattr("time.perf_counter", lambda: 1.0)
+    found, seen, save = [], [], stage0.save_partial
+    for name in ("with", "without"):
+        place = tmp_path / name
+        place.mkdir()
+        monkeypatch.setattr(stage0, "save_partial", lambda path, *rest, on=name == "with", **more: seen.append(
+            (save(path, *rest, **more), path.exists())[1]) if on else None)
+        measure(story, place, *options)
+        assert list((place / "out").iterdir()) == [place / "out" / "stage0.json"]
+        found.append((place / "out" / "stage0.json").read_bytes())
+    assert found[0] == found[1] and seen == [True] * 5
+
+
+def test_a_text_planted_in_the_record_is_refused_in_the_partial_one_too(story, fake, tmp_path, monkeypatch, capsys):
+    options, turn = planned(story, tmp_path), stage0.source_turn
+    monkeypatch.setattr(stage0, "source_turn", lambda index, i: {**turn(index, i), **({"said": MARKER} if i != story.turn else {})})
+    assert run.main(args_for(story, tmp_path, *options)) == 2
+    [left] = (tmp_path / "out").iterdir()
+    assert left.name == "partial.json" and json.loads(left.read_text())["rebuilds"]["done"] == 1  # the one before it
+    assert MARKER not in left.read_text() + "".join(capsys.readouterr())
+
+
+def test_a_source_that_changed_leaves_no_partial_record(story, fake, tmp_path, monkeypatch):
+    options, save = planned(story, tmp_path), stage0.save_partial
+
+    def touched(path, *rest, **more):
+        save(path, *rest, **more)
+        os.utime(story.db, ns=(1, 1))
+    monkeypatch.setattr(stage0, "save_partial", touched)
+    assert run.main(args_for(story, tmp_path, *options)) == 2 and not (tmp_path / "out").exists()
+
+
+def test_a_tried_connection_ends_the_run_at_its_rebuild(story, fake, tmp_path):
+    from bench.instruments.exact_rerun_rehearsal.safety import NetworkBlocked
+
+    seen = []
+
+    def check():
+        seen.append(1)
+        if len(seen) > 1:
+            raise NetworkBlocked
+    with pytest.raises(NetworkBlocked):
+        stage0.run(parse(args_for(story, tmp_path, *planned(story, tmp_path))), SimpleNamespace(check=check))
+    [left] = (tmp_path / "out").iterdir()
+    assert json.loads(left.read_text())["rebuilds"]["done"] == 1  # the one before it
+
+
+def test_a_partial_record_of_full_size_takes_seconds_not_minutes(story, fake, tmp_path):
+    """Sixty-four rebuilds: twenty groups of ten turns and forty-four moments of a case or a turn alone, each turn with its
+    whole pool of candidates for the block and for three reminders."""
+    record = measure(story, tmp_path, *planned(story, tmp_path))
+    [row] = [r for r in record["arms"]["rows"] if r.get("case") == 0]
+    pool = [{**row["changed"]["candidates"][0], "rank": n} for n in range(80)]
+    full = {**row["changed"], "candidates": pool}
+    record["arms"]["rows"] = [{**row, "turn": n, "changed": full, "reminders": [
+        {"row": n, "position": [0], "result": full} for _ in range(3)]} for n in range(20 * 10 + 44)]
+    started = time.process_time()  # not the clock: a busy machine makes the write wait
+    stage0.save_partial(tmp_path / "partial.json", record, {"arms": arms.PUBLIC}, done=64, of=64, cases=34)
+    assert time.process_time() - started < 5.0  # usually about one; 64 such writes are minutes in a run of hours
 
 
 def test_off_record_bytes(story, tmp_path, monkeypatch):
