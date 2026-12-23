@@ -139,6 +139,12 @@ def _missing(host, conn, path, info, after, begin, whole) -> tuple[list, int | N
     return host.execute("SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(ids),)).fetchall() if ids else [], again
 
 
+def _joined_of(message, parts) -> bool:
+    """Whether a user row of the list is exactly these rows of Hermes, one after the other."""
+    texts = [_message(row)["content"] if row else None for row in parts]
+    return isinstance(message["content"], str) and all(isinstance(text, str) and text for text in texts) and message["content"].strip() == "\n\n".join(texts)
+
+
 def _in_call_order(messages) -> list:
     """Hermes writes the results of parallel calls as they finish and loads them in the order of the calls."""
     out, calls, results = [], {}, []
@@ -399,26 +405,29 @@ class HostCompareMixin:
                 return
             known = self._store.host_uid_bindings_for(
                 self._host_uid_lineage_key()[0], {uid for uids in names.values() for uid in uids if _valid_uid(uid)}, _KINDS)
-            path, wanted = self._state_db_path(), set()
+            joined = []
             for idx, uids in names.items():  # only at the front of what is new, so that the order stays
                 if known.keys() >= set(uids):
                     continue
-                message = messages[idx]
-                if idx in remainders or message.get("role") not in ("user", "assistant") or message.get("tool_calls") \
-                        or len(uids) < 2 or not all(map(_valid_uid, uids)):
+                role = messages[idx].get("role")
+                if role not in ("user", "assistant") or len(uids) < 2 or not all(map(_valid_uid, uids)) or role == "assistant" and idx in remainders:
                     break
-                wanted.update(set(uids) - known.keys())
-            if not wanted:
+                joined.append((messages[idx], uids))
+            if not joined:
                 return
+            path, take = self._state_db_path(), {}
             with closing(_open(path)) as host:
                 if not _readable(host) or not (info := _session(host, self._session_id)):
                     return
-                rows = {}
-                for row in host.execute(f"SELECT * FROM messages WHERE session_id=? AND message_uid IN ({','.join('?' * len(wanted))}) ORDER BY id",
-                                        (self._session_id, *wanted)):
-                    rows.setdefault(row["message_uid"], row)
-            if rows.keys() == wanted:
-                _store_rows(self, path, info, list(rows.values()))
+                rows = {row["message_uid"]: row for row in host.execute(
+                    "SELECT * FROM messages WHERE session_id=? AND message_uid IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
+                    (self._session_id, json.dumps(sorted({uid for _row, uids in joined for uid in uids}))))}
+            for message, uids in joined:
+                if any(uid not in rows for uid in uids if uid not in known) or message["role"] == "user" and not _joined_of(message, [rows.get(uid) for uid in uids]):
+                    break
+                take.update({uid: rows[uid] for uid in uids if uid not in known})
+            if take:
+                _store_rows(self, path, info, list(take.values()))
         except Exception as exc:
             _say("the parts of a joined message could not be stored one by one", exc)
 
