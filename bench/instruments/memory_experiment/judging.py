@@ -17,6 +17,7 @@ from . import chain, marks, prompt, reader
 from .run import case_snapshot
 
 PUBLIC, INPUT = "judge.json", "judge-input.jsonl"
+BEGAN = "judging-began.json"  # private, left in the folder of each run judged: a check made after it is a second look
 FINAL = "final-marks.jsonl"  # private: each marked reply's id with its run, case, set-up and mark, once all marks are there
 
 
@@ -135,8 +136,9 @@ def fates(record, held):
 def run_items(runs, cases_path, check_path=None):
     """The replies of runs that stopped after their readers, but those that code has marked; and what the public record
     says of the rest, so that every case of every set-up is accounted for: the marks code gave, with run, case and
-    set-up, and the counts; under "place", for a private file alone, where each reply with a mark belongs. ``check_path``: the record of the check between readers and judge (``before_judging``); the
-    command and the verdict ask for it."""
+    set-up, and the counts; under "own", for ``judge_folder`` alone: where each reply with a mark belongs, and with a check
+    the runs' folders and what it fixed. ``check_path``: the record of the check between readers and judge
+    (``before_judging``); the command and the verdict ask for it."""
     from .before_judging import digest, passed_check
 
     cases, cases_sha = case_snapshot(cases_path)
@@ -161,19 +163,30 @@ def run_items(runs, cases_path, check_path=None):
     if counts["set_ups_times_cases"] != sum(counts[fate] for fate in FATES):
         raise RehearsalError("the runs' replies do not add up to their set-ups and cases")
     marks.BLIND.shuffle(items)  # no run's replies stand together
-    return items, {"runs": hashes, "by_code": by_code, "counts": counts, "place": place,
+    own = {"place": place, **({"folders": list(runs), "wanted": {
+        "judge_text_sha256": check["judge_text_sha256"], "program": loaded[0][0].get("program"),
+        "checkout_source": loaded[0][0]["checkout_source"]}} if check_path else {})}
+    return items, {"runs": hashes, "by_code": by_code, "counts": counts, "own": own,
                    **({"check_sha256": digest(check_path)} if check_path else {})}
 
 
 @reader.INTERRUPTS.counted()
-def judge_folder(out, items, judge, source=None):
+def judge_folder(out, items, judge, source=None, *, judges=None):
     """Every item to the judge once, into ``out``; the same call continues a stopped judging, pays only what is left
     and tries a failed judging once more. ``source``: what ``run_items`` says of the runs. Returns the public record. When
-    every reply of runs has its mark, ``FINAL`` is written beside the private marks: what a later count joins them by."""
+    every reply of runs has its mark, ``FINAL`` is written beside the private marks: what a later count joins them by.
+    Runs that a check let through are judged by one of ``judges`` (those of the rules) alone, with the text the check fixed
+    and the readers' program; anything else is refused here, before the first item is paid."""
+    from .before_judging import JUDGES, judging_fits
+
     source = dict(source or {})
-    place = source.pop("place", None)
+    own = source.pop("own", {})
     if not chain.judging_route(judge):
         raise RehearsalError("a judging names its judge route")
+    text = getattr(judge, "text", None)
+    given = {"judge": judge.name, **chain.runs_on(judge), **({"judge_text_sha256": sha256(text.encode()).hexdigest()} if text else {})}
+    if "wanted" in own:
+        judging_fits(given, own["wanted"], JUDGES if judges is None else judges)
     ids = [item["id"] for item in items]
     if not items or len(set(ids)) != len(ids):
         raise RehearsalError("items: there is none, or two have the same id")
@@ -190,13 +203,12 @@ def judge_folder(out, items, judge, source=None):
                 marks.write_lines(stream, items)
         judged = chain.load(private / chain.JUDGED, {})
         repeated = {item_id for item_id, entry in judged.items() if "cause" in entry}
+        for run in own.get("folders", ()):
+            chain.write(Path(run) / chain.PRIVATE / BEGAN, {"check_sha256": source["check_sha256"]})
         chain.judge_all(judge, [item for item in items if item["id"] not in judged or item["id"] in repeated],
                         judged, repeated, private, {})
-        text = getattr(judge, "text", None)
-        record = {"judge": judge.name, "items_sha256": state["items_sha256"], "items": len(items),
-                  **chain.runs_on(judge), "checkout_source": state["checkout_source"],
+        record = {**given, "items_sha256": state["items_sha256"], "items": len(items), "checkout_source": state["checkout_source"],
                   **source, "failed": sum("cause" in judged[i] or not judged[i]["mark"] for i in ids),
-                  **({"judge_text_sha256": sha256(text.encode()).hexdigest()} if text else {}),
                   "marks": [{"id": i, **chain.judged_usage(judged[i]), **chain.judged_mark(judged[i], marks.JUDGING_FAILED)} for i in sorted(ids)],
                   "judgings_repeated": 0, **chain.audit_of(private)}
         if getattr(judge, "session_judge", False):
@@ -206,8 +218,8 @@ def judge_folder(out, items, judge, source=None):
         if (private / "abandoned.json").exists():
             record["abandoned"] = chain.abandoned_record(private)
         chain.publish(out, PUBLIC, record, RECORD)
-        if place is not None and not record["failed"]:
+        if "place" in own and not record["failed"]:
             with chain.whole(private / FINAL) as stream:
                 marks.write_lines(stream, [{**row, "mark": row["mark"] or judged[row["id"]]["mark"]}
-                                           for row in sorted(place, key=lambda row: row["id"])])
+                                           for row in sorted(own["place"], key=lambda row: row["id"])])
     return record

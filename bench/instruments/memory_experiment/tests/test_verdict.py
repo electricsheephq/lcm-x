@@ -6,6 +6,7 @@ import random
 import shutil
 from contextlib import ExitStack
 from fractions import Fraction
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,6 +104,15 @@ def test_the_ends_of_the_range_are_strict(low, high, line):
     assert verdict.decide({"moments": 6, "largest": Fraction(1, 5), "mean": Fraction(1, 10), "low": low, "high": high}, 0) == line
 
 
+def test_a_case_that_does_not_count_joins_no_moments():
+    """Counted cases 20 hours apart, and between them one still in the prompt, one asked before, one whose sessions failed."""
+    hour, rows = 3600, [{"A": ["right"], "S": ["wrong"]}] * 14 + [{"A": ["right"], "S": ["right"]}] * 14 + [
+        {"A": [marks.FAILED], "S": ["right"]}] * 7
+    outs = {i: [cases.IN_PROMPT if i % 2 else cases.ASKED_BEFORE] for i in range(14, 28)}
+    found = verdict.scored(*planted(rows, outs=outs, times=lambda i: (20 * (i % 7) + 10 * (i >= 14)) * hour))
+    assert (found["range"]["cases"], found["range"]["moments"], found["result"]) == (14, 7, verdict.WIN)
+
+
 def test_moments_within_twelve_hours_are_one():
     hour = 3600
     assert list(verdict.moments_of([0, 12 * hour, 24 * hour + 1, 24 * hour + 1, 60 * hour]).values()) == [0, 0, 1, 2]
@@ -157,7 +167,8 @@ def test_only_the_new_cases_that_no_rule_left_out_count():
         **{i: [cases.IN_PROMPT] for i in range(24, 40)}, **{i: [cases.ASKED_BEFORE] for i in range(40, 48)}})
     found = verdict.scored(*readings)
     assert (found["range"]["cases"], found["range"]["mean"], found["result"]) == (16, 1, verdict.WIN)
-    assert found["tables"]["old cases"]["S"]["right"] == 8 and found["left_out"] == {cases.IN_PROMPT: 16, cases.ASKED_BEFORE: 8}
+    assert found["tables"]["old cases"]["S"]["right"] == 8 and found["left_out"] == {
+        "new": {cases.IN_PROMPT: 16, cases.ASKED_BEFORE: 8, "refused": 0}, "old": {cases.IN_PROMPT: 0, cases.ASKED_BEFORE: 0, "refused": 0}}
     assert found["warning"] and found["tables"]["new cases, still in the prompt"]["A"]["right"] == 0
 
 
@@ -172,6 +183,26 @@ def test_more_false_answers_of_A_turn_a_win_and_partly_right_is_neither():
     assert verdict.scored(*planted(wins + [{"A": ["wrong"], "S": [marks.PARTLY]}] * 8))["result"] == verdict.FALSE_WIN
     assert verdict.scored(*planted(wins + [{"A": [marks.PARTLY], "S": [marks.PARTLY]}] * 8))["result"] == verdict.WIN
     assert verdict.scored(*planted(wins + [{"A": ["stale"], "S": ["wrong"]}] * 8))["result"] == verdict.WIN
+
+
+def answer(content, **fields):
+    return json.dumps({"query": "40 or K071", "total_results": 40, "hits": [{
+        "store_id": 40, "snippet": content, "timestamp": 40.0, "expand_hint": "lcm_expand(store_id=40, content_offset=0)", **fields}]})
+
+
+@pytest.mark.parametrize("value, content, held", [
+    ("K071", "The list:\nK071\nand more", True), ('the "blue" door', 'It is the "blue" door.', True), ("Zürich", "in Zürich", True),
+    ("東京", "to 東京 .", True), ("blue door", "the >>>blue<<< door", True), ("Müller", json.dumps({"to": "a\nMüller"}), True),
+    ("40", "It is 40.", True), ("40", "It is 40 or 41", True), ("40", "It is 40.5 or 1,040 or 40 000 or 12:40 or 2027-01-40", False),
+    ("40", "no number", False), ("K071", "no code", False)])
+def test_a_miss_of_A_is_read_in_the_opened_answer(value, content, held):
+    """The words stored are read as a reader sees them, in an answer cut short, too; ids, ranks, hints and the repeated
+    query are not found answers."""
+    case = {"kind": "old fact", "question": "Q?", "expected": value, "holds": 7}
+    for text in (answer(content), answer(content)[:-60] + "\n[cut at 8000 tokens: the answer goes on]"):
+        assert verdict.miss(case, {"exchange": [{"result": text}]}) == verdict.MISSES[2 if held else 1], text
+    assert verdict.miss(case, {"exchange": [{"result": answer("no word of it", store_id=7)}]}) == verdict.MISSES[2]
+    assert verdict.miss(case, {"exchange": []}) == verdict.MISSES[0]
 
 
 # The whole way, from planted readers to the text of the verdict.
@@ -233,9 +264,21 @@ def half(case):  # knows what stands there, and invents where nothing does
 
 class Marker(marks.ScriptedJudge):
     """The scripted judge, which also tells not knowing apart on a case with an answer."""
+    text = "Give one mark."
 
     def mark(self, item):
         return marks.UNKNOWING[1] if item["reply"] == IDK else super().mark(item)
+
+
+TEXT, PAGE, SEED = "Give one mark.", Path(__file__), 5  # the judge's text, the page of rules, the seed of the sheet
+
+
+def check(*files, **more):
+    return before_judging.check(*files, **{"page": PAGE, "judge_text": TEXT, "sheet_seed": SEED, "expected": SCRIPTED, **more})
+
+
+def judge_all(folder, items, judge, source, **more):
+    return judging.judge_folder(folder, items, judge, source, **{"judges": JUDGED, **more})
 
 
 def rules(story, a, s, broken=()):
@@ -258,24 +301,24 @@ def ask(story, folder, a, s, *, names=(1, 2, 3), broken=(), first=("A", "S", "G"
     return runs
 
 
-def way(story, tmp_path, a, s, *, judge=Marker, person=None, apart=None, second=None):
+def way(story, tmp_path, a, s, *, judge=Marker, person=None, apart=None, second=None, **more):
     """Three blocks, the check, the judge, the second marker's sheet and the verdict: (its text, its record)."""
     runs = ask(story, tmp_path, a, s)
     others = ask(story, tmp_path, *apart, names=(9,)) if apart else []
-    checked = before_judging.check(runs, others, story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    checked = check(runs, others, story.path, story.list, tmp_path / "check")
     assert checked["passed"], checked["conditions"]
     items, source = judging.run_items([*runs, *others], story.path, tmp_path / "check")
-    judging.judge_folder(tmp_path / "judged", items, judge(), source)
+    judge_all(tmp_path / "judged", items, judge(), source)
     files = [*runs, *others], tmp_path / "judged", story.path, story.list, tmp_path / "check"
-    assert verdict.second_sheet(*files, 5, tmp_path / "sheet") == 60
+    assert verdict.second_sheet(*files, tmp_path / "sheet") == 60
     rows = [json.loads(text) for text in (tmp_path / "sheet" / "sheet.jsonl").read_text(encoding="utf-8").splitlines()]
     for row in rows:
         row["person"] = (person or judge)().mark({key: row[key] for key in marks.JUDGE_INPUT})
     (tmp_path / "filled").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     if second:
-        judging.judge_folder(tmp_path / "second", items, second(), source)
+        judge_all(tmp_path / "second", items, second(), source)
     text = verdict.verdict(*files, tmp_path / "sheet", tmp_path / "filled", tmp_path / "out",
-                           second=tmp_path / "second" if second else None, expected=JUDGED)
+                           **{"page": PAGE, "second": tmp_path / "second" if second else None, "expected": JUDGED, **more})
     return text, json.loads((tmp_path / "out" / "verdict.json").read_text(encoding="utf-8"))
 
 
@@ -328,13 +371,23 @@ def test_only_the_judges_of_the_rules_give_a_verdict(story, tmp_path):
     runs = [tmp_path / f"block-{seed}" for seed in (1, 2, 3)]
     files = (runs, tmp_path / "judged", story.path, story.list, tmp_path / "check", tmp_path / "sheet", tmp_path / "filled")
     with pytest.raises(RehearsalError, match="the judge the rules name"):
-        verdict.verdict(*files, tmp_path / "x", second=tmp_path / "second")
+        verdict.verdict(*files, tmp_path / "x", page=PAGE, second=tmp_path / "second")
     path = tmp_path / "second" / judging.PUBLIC
     whole = json.loads(path.read_text(encoding="utf-8"))
-    for expected, change in (((JUDGED[0], verdict.JUDGES[1]), {}), (JUDGED, {"judge_text_sha256": "0" * 64})):
+    program = {"version": "2.1.999 (Claude Code)", "sha256": "0" * 64}
+    for expected, change, words in (((JUDGED[0], verdict.JUDGES[1]), {}, "the judge the rules name"),
+                                    (JUDGED, {"judge_text_sha256": "0" * 64}, "the judge's text"), (JUDGED, {"program": program}, "program"),
+                                    (JUDGED, {"items_sha256": "0" * 64}, "same replies")):
         path.write_text(json.dumps({**whole, **change}), encoding="utf-8")
-        with pytest.raises(RehearsalError, match="same text, by the second judge"):
-            verdict.verdict(*files, tmp_path / "x", second=tmp_path / "second", expected=expected)
+        with pytest.raises(RehearsalError, match=words):
+            verdict.verdict(*files, tmp_path / "x", page=PAGE, second=tmp_path / "second", expected=expected)
+    path.write_text(json.dumps(whole), encoding="utf-8")
+    path = tmp_path / "judged" / judging.PUBLIC
+    whole = json.loads(path.read_text(encoding="utf-8"))
+    for change, words in (({"judge_text_sha256": "0" * 64}, "the judge's text"), ({"program": program}, "program")):
+        path.write_text(json.dumps({**whole, **change}), encoding="utf-8")
+        with pytest.raises(RehearsalError, match=words):
+            verdict.verdict(*files, tmp_path / "x", page=PAGE, second=tmp_path / "second", expected=JUDGED)
 
 
 def test_a_later_count_can_join_every_final_mark_from_one_file(story, tmp_path):
@@ -348,12 +401,12 @@ def test_a_later_count_can_join_every_final_mark_from_one_file(story, tmp_path):
                 raise ValueError("made up")
             return super().mark(item)
     runs = ask(story, tmp_path, exact, know)
-    before_judging.check(runs, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    check(runs, [], story.path, story.list, tmp_path / "check")
     items, source = judging.run_items(runs, story.path, tmp_path / "check")
     place = tmp_path / "judged" / chain.PRIVATE / judging.FINAL
-    assert judging.judge_folder(tmp_path / "judged", items, Fails(), source)["failed"] and not place.exists()
+    assert judge_all(tmp_path / "judged", items, Fails(), source)["failed"] and not place.exists()
     Fails.broken = False
-    record = judging.judge_folder(tmp_path / "judged", items, Fails(), source)
+    record = judge_all(tmp_path / "judged", items, Fails(), source)
     rows = [json.loads(text) for text in place.read_text(encoding="utf-8").splitlines()]
     given = {row["id"]: row["mark"] for row in record["marks"]}
     held = {}
@@ -378,6 +431,143 @@ def test_the_second_judge_decides_with_the_first_when_the_second_marker_differs(
     assert record["result"] == verdict.WIN and len(record["judges"]) == 2
     with pytest.raises(RehearsalError, match="does not ask for the second judge"):
         way(story, tmp_path / "d", know, never, second=Kind)
+
+
+def test_the_page_says_no_more_than_was_decided(story, tmp_path):
+    """The next work under a win alone and from the groups of the rules; what was not run, given or decided is named."""
+    class Kind(Marker):
+        def mark(self, item):
+            return "right" if "right" in item["marks"] else marks.UNKNOWING[0]
+
+    def lost(case):  # invents where nothing stands, and says less than the answer elsewhere
+        return "It is Z000." if not case["expected"] or case["kind"] == "changed fact" else know(case)
+    text, record = way(story, tmp_path / "a", know, never, person=Kind, second=Kind)
+    assert record["result"] == verdict.DISAGREE and "By judge 1 alone: win." in text and "By judge 2 alone: tie shown." in text
+    assert "Largest group" not in text and "Judge 1: " not in text and "Next work" not in text
+    assert "The sheet was marked by: not given. The questions were written by: not given." in text
+    assert "V minus A: V was not run" in text and "V minus S: V was not run" in text and "G minus A: +" in text
+    text, record = way(story, tmp_path / "b", know, never, marked_by="a\nhelper", questions_by="another model")
+    assert "Judge 1: win." in text and "alone" not in text and "A's misses: none. Beside these groups, a case without an answer: 0" in text
+    assert "The sheet was marked by: a helper. The questions were written by: another model." in text
+    assert "Additions in right replies: counted apart, see the additions record." in text
+    assert "Left out by rule, new cases: still in the prompt 1; the question's own text is stored before T 0; refused 0" in text
+    assert "Left out by rule, old cases: still in the prompt 0;" in text
+    found = {**record, "judges": [{**record["judges"][0], "misses": {verdict.NO_ANSWER: 9, verdict.MISSES[1]: 2, verdict.MISSES[2]: 1},
+                                   "sides": {}}]}
+    text = verdict.render(found)
+    assert "Largest group among A's misses: searched and not found\n" in text and "G minus A: G was not run" in text
+    assert "A's misses: searched and not found 2; found and not used 1. Beside these groups, a case without an answer: 9" in text
+
+
+def test_a_verdict_needs_the_readers_own_code_in_every_step(story, tmp_path, monkeypatch):
+    """The code of one step after another differs from the readers'; a reason lets the verdict stand, in its first line."""
+    way(story, tmp_path, know, never)
+    runs = [tmp_path / f"block-{seed}" for seed in (1, 2, 3)]
+    files = [runs, tmp_path / "judged", story.path, story.list, tmp_path / "check", tmp_path / "sheet", tmp_path / "filled"]
+
+    def ask_(out, **more):
+        text = verdict.verdict(*files, tmp_path / f"v-{out}", **{"page": PAGE, "expected": JUDGED, **more})
+        return text.splitlines()[0], json.loads((tmp_path / f"v-{out}" / "verdict.json").read_text(encoding="utf-8"))
+    with pytest.raises(RehearsalError, match="only where the code changed"):
+        ask_("x", accept="no reason")
+    with pytest.raises(RehearsalError, match="page of rules"):
+        ask_("x", page=story.path)
+    for place, step in ((tmp_path / "judged" / judging.PUBLIC, "judging"), (tmp_path / "sheet" / "key.json", "sheet")):
+        whole = place.read_text(encoding="utf-8")
+        place.write_text(json.dumps({**json.loads(whole), "checkout_source": "0" * 64}), encoding="utf-8")
+        line, record = ask_(step)
+        assert line == f"RESULT: {verdict.CHANGED}" and record["other_code_in"] == [step] and record["judges"][0]["result"] == verdict.WIN
+        place.write_text(whole, encoding="utf-8")
+    with monkeypatch.context() as changed:
+        changed.setattr(chain, "checkout_source", lambda: "0" * 64)
+        assert ask_("verdict")[1]["other_code_in"] == ["verdict"]
+        with pytest.raises(RehearsalError, match="its reason"):
+            ask_("x", accept=" ")
+        line, record = ask_("accepted", accept="a label\nwas wrong")
+        assert line == "RESULT: win; CODE CHANGED since the readers (verdict), accepted: a label was wrong"
+        assert check(runs, [], story.path, story.list, tmp_path / "again")["other_code"]
+    (tmp_path / "judged" / judging.PUBLIC).write_text(json.dumps({
+        **json.loads((tmp_path / "judged" / judging.PUBLIC).read_text(encoding="utf-8")),
+        "check_sha256": before_judging.digest(tmp_path / "again")}), encoding="utf-8")
+    key = tmp_path / "sheet" / "key.json"
+    key.write_text(json.dumps({**json.loads(key.read_text(encoding="utf-8")),
+                               "check_sha256": before_judging.digest(tmp_path / "again")}), encoding="utf-8")
+    files[4] = tmp_path / "again"
+    line, record = ask_("check-step")  # a check after a judging began is a second look, too
+    assert line == f"SECOND LOOK; RESULT: {verdict.CHANGED}" and record["other_code_in"] == ["check"]
+
+
+def test_only_the_judge_the_check_fixed_is_paid(story, blocks, tmp_path, monkeypatch):
+    """Another judge, text or program is refused before the first item: nothing is asked and no folder is made."""
+    check(blocks, [], story.path, story.list, tmp_path / "check")
+    items, source = judging.run_items(blocks, story.path, tmp_path / "check")
+
+    class Never(Marker):
+        def mark(self, item):
+            raise AssertionError("an item was paid")
+
+    class Other(Never):
+        text = "Give one mark. An addition is wrong."
+    program = {"version": "2.1.999 (Claude Code)", "sha256": "0" * 64}
+    for judge, judges, on, words in ((Never(), None, {}, "the judge the rules name"), (Other(), JUDGED, {}, "the judge's text"),
+                                     (Never(), JUDGED, {"program": program}, "program")):
+        with monkeypatch.context() as changed:
+            changed.setattr(chain, "runs_on", lambda *routes, on=on: on)
+            with pytest.raises(RehearsalError, match=words):
+                judge_all(tmp_path / "judged", items, judge, source, judges=judges)
+    assert not (tmp_path / "judged").exists() and [pair["judge_model"] for pair in before_judging.JUDGES] == [
+        "claude-sonnet-5-6", "claude-opus-5-6"]
+    assert source["own"]["wanted"] == {"judge_text_sha256": sha256(TEXT.encode()).hexdigest(), "program": None,
+                                       "checkout_source": chain.checkout_source()}
+
+
+def test_the_sheet_is_the_one_draw_the_check_fixed(story, tmp_path):
+    """The seed stands in the check: the same draw whatever order the runs are named in, and no other sheet is taken."""
+    way(story, tmp_path, know, never)
+    runs = [tmp_path / f"block-{seed}" for seed in (1, 2, 3)]
+    files = tmp_path / "judged", story.path, story.list, tmp_path / "check"
+
+    def held(folder):
+        return json.loads((tmp_path / folder / "key.json").read_text(encoding="utf-8"))
+
+    def rows(key):
+        return sorted((row["arm"], row["item"]) for row in key["rows"].values())
+    verdict.second_sheet(runs[::-1], *files, tmp_path / "turned")
+    assert rows(held("turned")) == rows(held("sheet")) and held("sheet")["seed"] == SEED
+    record = json.loads((tmp_path / "out" / "verdict.json").read_text(encoding="utf-8"))
+    assert record["pins"]["sheet"] == {"seed": SEED, "filled_sha256": before_judging.digest(tmp_path / "filled")}
+    path, whole = tmp_path / "sheet" / "key.json", held("sheet")
+    used = {row["item"] for row in whole["rows"].values()}
+    other = next(line["id"] for line in json.loads((tmp_path / "judged" / judging.PUBLIC).read_text(encoding="utf-8"))["marks"]
+                 if line["id"] not in used)
+    first = next(iter(whole["rows"]))
+    for change in ({"seed": 6}, {"rows": {**whole["rows"], first: {**whole["rows"][first], "item": other}}}):
+        path.write_text(json.dumps({**whole, **change}), encoding="utf-8")
+        with pytest.raises(RehearsalError, match="not the one the check's seed draws"):
+            verdict.verdict(runs, *files, tmp_path / "sheet", tmp_path / "filled", tmp_path / "x", page=PAGE, expected=JUDGED)
+
+
+def test_a_block_run_again_is_named_and_a_check_after_a_judging_is_a_second_look(story, tmp_path):
+    runs = ask(story, tmp_path, know, never, names=(1, 2, 3, 4))
+    files = story.path, story.list
+    record = check([runs[0], runs[1], runs[3]], [], *files, tmp_path / "check", replaced=[runs[2]])
+    assert record["passed"] and record["replaced"] == [before_judging.digest(runs[2] / chain.READERS_PUBLIC)]
+    assert not record["second_look"] and "SECOND LOOK" not in before_judging.lines_of(record)
+    state = runs[2] / chain.PRIVATE / chain.STATE  # a block that never came to its record is named by its state
+    (runs[2] / chain.READERS_PUBLIC).unlink()
+    state.write_text(json.dumps({**json.loads(state.read_text(encoding="utf-8")), "seed": 4}), encoding="utf-8")
+    record = check([runs[0], runs[1], runs[3]], [], *files, tmp_path / "used", replaced=[runs[2]])
+    assert [i for i, entry in enumerate(record["conditions"]) if not entry["passed"]] == [1]  # its seed is used up
+    for replaced, words in (([runs[0]], "each once"), ([tmp_path], "no run")):
+        with pytest.raises(RehearsalError, match=words):
+            check([runs[0], runs[1], runs[3]], [], *files, tmp_path / "x", replaced=replaced)
+    items, source = judging.run_items([runs[0], runs[1], runs[3]], story.path, tmp_path / "check")
+    judge_all(tmp_path / "judged", items, Marker(), source)
+    record = check([runs[0], runs[1], runs[3]], [], *files, tmp_path / "after")
+    assert record["second_look"] and "SECOND LOOK: a judging" in before_judging.lines_of(record)
+    first = ask(story, tmp_path / "new", know, never)
+    assert not check(first, [], *files, tmp_path / "fifth")["second_look"]
+    assert check(first, [], *files, tmp_path / "sixth", replaced=[runs[0]])["second_look"]  # or one they replace
 
 
 @pytest.mark.parametrize("flips, needed", [([("A", 9)], True), ([("A", 5), ("S", 4)], False), ([("A", 5), ("S", 5)], True),
@@ -459,6 +649,7 @@ TOTAL = 3 * (3 * G + 1) + 1  # the sessions of A in the three blocks, and as man
 
 @pytest.mark.parametrize("change, broken", [
     (None, []), (lambda r, _: r.update(cap=9000), [0]), (lambda r, _: r.update(seed=1), [1]),
+    (lambda r, _: r.update(reader_setting="0" * 64), [0]),
     (lambda r, _: r["cases"][0].update(tail_left=99), [2]), (lambda r, _: r.update(reader_model="claude-opus-5-6"), [3]),
     (drop, [5]), (prompts("You", "We"), [6]), (prompts("Today's date is", "It is"), [6, 7]),
     (lambda r, _: r.update(arms=["A", "G", "S"]), [5, 10]),
@@ -466,7 +657,7 @@ TOTAL = 3 * (3 * G + 1) + 1  # the sessions of A in the three blocks, and as man
 def test_the_check_names_the_condition_that_does_not_hold(story, blocks, tmp_path, change, broken):
     """Two of 67 sessions are 3.0% apart at most; four of 67 are more than 5%."""
     assert TOTAL == 67
-    record = before_judging.check(copied(blocks, tmp_path, change), [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    record = check(copied(blocks, tmp_path, change), [], story.path, story.list, tmp_path / "check")
     assert [i for i, entry in enumerate(record["conditions"]) if not entry["passed"]] == broken
     assert record["passed"] is (not broken) and (tmp_path / "check").stat().st_mode & 0o777 == 0o600
     text = before_judging.lines_of(record)
@@ -494,13 +685,13 @@ def test_the_blocks_are_exactly_those_of_the_rules(blocks, apart, held):
 def test_a_verdict_over_a_fourth_block_is_refused(story, tmp_path, monkeypatch):
     """A faulty block beside its repeat: the check stops it, and so does the verdict when a check did not."""
     runs = ask(story, tmp_path, know, never, names=(1, 2, 3, 4))
-    found = before_judging.check(runs, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    found = check(runs, [], story.path, story.list, tmp_path / "check")
     assert [i for i, entry in enumerate(found["conditions"]) if not entry["passed"]] == [5, 10]
     for entry in found["conditions"]:
         entry["passed"] = True
     (tmp_path / "forced").write_text(json.dumps({**found, "passed": True}), encoding="utf-8")
     items, source = judging.run_items(runs, story.path, tmp_path / "forced")
-    judging.judge_folder(tmp_path / "judged", items, Marker(), source)
+    judge_all(tmp_path / "judged", items, Marker(), source)
     with pytest.raises(RehearsalError, match="exactly the three blocks"):
         verdict.inputs(runs, tmp_path / "judged", story.path, story.list, tmp_path / "forced")
 
@@ -535,19 +726,19 @@ def test_blocks_under_different_logins_are_named_without_the_login(story, blocks
 def test_failed_sessions_alike_on_both_sides_have_their_own_limit(story, blocks, tmp_path):
     def both(record, lines):
         fail("A", 4)(record, lines), fail("S", 4)(record, lines)
-    record = before_judging.check(copied(blocks, tmp_path, both), [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    record = check(copied(blocks, tmp_path, both), [], story.path, story.list, tmp_path / "check")
     assert not record["conditions"][8]["passed"]
 
 
 def test_the_list_must_be_of_the_same_rooms(story, blocks, tmp_path):
     cases.left_out(story.built, story.path, tmp_path / "list", answers=1500, reserve=99)
-    record = before_judging.check(blocks, [], story.path, tmp_path / "list", tmp_path / "check", expected=SCRIPTED)
+    record = check(blocks, [], story.path, tmp_path / "list", tmp_path / "check")
     assert not record["passed"] and not record["conditions"][2]["passed"]
 
 
 def test_no_judging_without_the_record_of_a_passed_check_of_these_runs(story, blocks, tmp_path):
     files = blocks, story.path
-    before_judging.check(blocks, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    check(blocks, [], story.path, story.list, tmp_path / "check")
     items, source = judging.run_items(*files, tmp_path / "check")
     assert source["check_sha256"] == before_judging.digest(tmp_path / "check")
     with pytest.raises(RehearsalError, match="other runs"):
@@ -562,21 +753,21 @@ def test_no_judging_without_the_record_of_a_passed_check_of_these_runs(story, bl
     done = command(tmp_path, *ask_)
     assert done.returncode == 2 and "arguments are not valid" in done.stderr and not (tmp_path / "judged").exists()
     done = command(tmp_path, *ask_, "--check", tmp_path / "check")
-    assert done.returncode == 0, done.stderr
+    assert done.returncode == 2 and "not one of the judge the rules name" in done.stderr and not (tmp_path / "judged").exists()
     # A judging made without the check, or under another, gives no verdict.
     items, bare = judging.run_items(*files)
-    judging.judge_folder(tmp_path / "bare", items, Marker(), bare)
+    judge_all(tmp_path / "bare", items, Marker(), bare)
     with pytest.raises(RehearsalError, match="does not belong to this check"):
         verdict.inputs(blocks, tmp_path / "bare", story.path, story.list, tmp_path / "check")
 
 
 def test_a_mark_that_is_lost_doubled_or_changed_stops_the_verdict(story, tmp_path):
     runs = ask(story, tmp_path, exact, never)
-    check = before_judging.check(runs, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    checked = check(runs, [], story.path, story.list, tmp_path / "check")
     items, source = judging.run_items(runs, story.path, tmp_path / "check")
-    judged = judging.judge_folder(tmp_path / "judged", items, Marker(), source)
+    judged = judge_all(tmp_path / "judged", items, Marker(), source)
     whole, sha = chain.case_snapshot(story.path)
-    verdict.gathered(runs, judged, whole, sha, check)
+    verdict.gathered(runs, judged, whole, sha, checked)
 
     def changed(**change):
         return {**json.loads(json.dumps(judged)), **change}
@@ -586,9 +777,9 @@ def test_a_mark_that_is_lost_doubled_or_changed_stops_the_verdict(story, tmp_pat
                    changed(by_code=[*judged["by_code"], code]), changed(by_code=[{**code, "mark": marks.LIMIT}, *judged["by_code"][1:]]),
                    changed(failed=1), changed(counts={**judged["counts"], "failed": 1})):
         with pytest.raises(RehearsalError):
-            verdict.gathered(runs, broken, whole, sha, check)
+            verdict.gathered(runs, broken, whole, sha, checked)
     with pytest.raises(RehearsalError):
-        verdict.gathered(runs[:2], judged, whole, sha, check)
+        verdict.gathered(runs[:2], judged, whole, sha, checked)
 
 
 def test_the_stream_of_every_session_names_the_model(route_built, tmp_path, places, monkeypatch):
@@ -602,6 +793,10 @@ def test_the_stream_of_every_session_names_the_model(route_built, tmp_path, plac
     path = next((tmp_path / "run" / chain.PRIVATE / "route").glob("stream-*.jsonl"))
     whole = path.read_text(encoding="utf-8")
     path.write_text("", encoding="utf-8")  # a session whose stream is gone
+    assert not before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+    record["cases"][0]["arms"]["A"]["outcome"] = "route error"  # a session that failed may have ended before its first message
+    assert before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
+    path.write_text(whole.replace(claude_route.MODEL, "claude-sonnet-5-6"), encoding="utf-8")  # another model is refused in any
     assert not before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)
     path.write_text(whole, encoding="utf-8")
     assert before_judging.streams_name(tmp_path / "run", record, claude_route.MODEL)

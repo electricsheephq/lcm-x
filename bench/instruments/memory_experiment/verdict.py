@@ -13,8 +13,8 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file
 
-from . import asof, cases, chain, claude_route, judging, marks, prompt
-from .before_judging import COMPARED, digest, passed_check, rules_blocks
+from . import asof, cases, chain, judging, marks, prompt
+from .before_judging import COMPARED, JUDGES, digest, judging_fits, passed_check, rules_blocks
 from .run import answer_ids
 
 APART_SECONDS = 12 * 3600  # two T no further apart than this are one moment, along the whole chain of them
@@ -23,13 +23,13 @@ GAIN, MORE_FALSE, WITHIN = Fraction(5, 100), Fraction(5, 100), Fraction(10, 100)
 WARN_CASES, WARN_RIGHT = 10, Fraction(80, 100)  # the cases whose answer is still in the prompt
 SHEET, SHEET_DIFFER, SHEET_MOVED = 30, 10, Fraction(10, 100)  # replies of each set-up; when the second judge is needed
 FALSE = ("wrong", "stale")
-JUDGES = tuple({"judge": "claude-p", "judge_model": model, "judge_effort": effort}  # of the rules: the judge, the second
-               for model, effort in claude_route.CHOICES["judge"])
 SIDES = (("V", "A"), ("V", "S"), ("G", "A"))
 SIDE_WORDS = "direction, one reading, not proof"
 WIN, FALSE_WIN, SMALL, LOSS, TIE, OPEN = ("win", "win with more false answers", "small gain", "loss", "tie shown", "open")
-FEW, UNEVEN, DISAGREE, SECOND = ("no verdict: too few moments", "no verdict: one moment holds too many of the cases",
-                                 "no verdict: the two judges do not agree", "no verdict yet: the second judge must mark everything")
+FEW, UNEVEN, DISAGREE, SECOND, CHANGED = (
+    "no verdict: too few moments", "no verdict: one moment holds too many of the cases",
+    "no verdict: the two judges do not agree", "no verdict yet: the second judge must mark everything",
+    "no verdict: the code changed")
 FOLLOWS = {
     WIN: "Search earns its place. Next work: the largest group among A's misses.",
     FALSE_WIN: "Next work: the false answers, before any new search feature.",
@@ -40,8 +40,10 @@ FOLLOWS = {
     OPEN: "No decision. The test ends: no further reading, no rerun with these questions. The next step would be more "
           "moments.",
     FEW: "Figures only.", UNEVEN: "Figures only.", DISAGREE: "Both results are printed.",
-    SECOND: "Run the judging again with the other judge, into its own folder."}
-MISSES = ("not searched", "searched and not found", "found and not used", "a case without an answer")
+    SECOND: "Run the judging again with the other judge, into its own folder.",
+    CHANGED: "Figures only. The steps after the readers must run on the readers' own code (--accept-code-change)."}
+MISSES = ("not searched", "searched and not found", "found and not used")  # the groups of the rules
+NO_ANSWER = "a case without an answer"  # invented there: none of the groups
 
 
 def right(kind, mark):
@@ -148,14 +150,15 @@ def miss(case, line):
     """Why a reading of A that is not right missed: whether it searched, and whether what it got held the answer (one of
     its messages by id, or its value)."""
     if case["kind"] == "no answer":
-        return MISSES[3]
+        return NO_ANSWER
     if not line["exchange"]:
         return MISSES[0]
-    texts = [cases.plain(call.get("result")) for call in line["exchange"]]
+    results = [str(call.get("result") or "") for call in line["exchange"]]
+    texts = [cases.plain(text) for result in results for text in cases.quoted(result)]
     values = [cases.plain(value) for value in marks.answers(case)]
     ids = "|".join(map(str, answer_ids(case)))
     held = any(cases.names(value, text) for value in values for text in texts) or \
-        bool(ids) and any(re.search(rf'"store_id": ?(?:{ids})\b', text) for text in texts)
+        bool(ids) and any(re.search(rf'"store_id": ?(?:{ids})\b', result) for result in results)
     return MISSES[2] if held else MISSES[1]
 
 
@@ -189,14 +192,16 @@ def gathered(runs, judged, whole, cases_sha, check):
     return blocks, apart
 
 
-def differences(kept, chosen, moments, first, second, what):
-    """(moment, first minus second) of each case with a counted reading in both set-ups: the shares that ``what``."""
+def differences(kept, chosen, times, first, second, what):
+    """(moment, first minus second) of each case with a counted reading in both set-ups: the shares that ``what``. The
+    moments are those of these cases alone: a case that does not count joins no two of them."""
     found = []
     for i in chosen:
         shares = [share(what(line["kind"], line["mark"]) for line in kept.get((i, arm), ())) for arm in (first, second)]
         if None not in shares:
-            found.append((moments[i], shares[0] - shares[1]))
-    return found
+            found.append((times[i], shares[0] - shares[1]))
+    moments = moments_of(t_time for t_time, _ in found)
+    return [(moments[t_time], value) for t_time, value in found]
 
 
 def is_false(kind, mark):
@@ -215,12 +220,11 @@ def scored(readings, apart, listed, whole):
         if entry.get("set") == "new" and "reason" not in entry and cases.ASKED_BEFORE not in entry["out"]:
             (in_prompt if cases.IN_PROMPT in entry["out"] else counted).append(entry["case"])
     entries = {entry["case"]: entry for entry in listed["cases"]}
-    numbers = moments_of(entries[i]["t_time"] for i in counted + in_prompt)
-    moments = {i: numbers[entries[i]["t_time"]] for i in counted + in_prompt}
+    times = {i: entries[i]["t_time"] for i in counted}
     arms = [arm for arm in prompt.SETUPS if any(key[1] == arm for key in readings)]
     kept = counted_readings(readings)
-    main = spread(differences(kept, counted, moments, "A", "S", right))
-    more_false = spread(differences(kept, counted, moments, "A", "S", is_false)).get("mean", Fraction(0))
+    main = spread(differences(kept, counted, times, "A", "S", right))
+    more_false = spread(differences(kept, counted, times, "A", "S", is_false)).get("mean", Fraction(0))
     old = [entry["case"] for entry in listed["cases"] if entry.get("set") == "old" and cases.ASKED_BEFORE not in entry["out"]]
     tables = {"counted new cases": counted, "old cases": old, "new cases, still in the prompt": in_prompt,
               **{f"counted new cases, kind: {kind}": [i for i in counted if whole[i]["kind"] == kind]
@@ -238,32 +242,42 @@ def scored(readings, apart, listed, whole):
     result = decide(main, more_false)
     return {"result": result, "range": shown(main), "more_false": round(float(more_false), 6),
             "tables": tables,
-            "sides": {f"{a} minus {b}": shown(spread(differences(kept, counted, moments, a, b, right)))
+            "sides": {f"{a} minus {b}": shown(spread(differences(kept, counted, times, a, b, right)))
                       for a, b in SIDES if a in arms}, "misses": dict(misses), "warning": warning,
-            "left_out": {reason: sum(reason in entry["out"] for entry in listed["cases"])
-                         for reason in (cases.IN_PROMPT, cases.ASKED_BEFORE)},
-            "refused": sum("reason" in entry for entry in listed["cases"])}
+            "left_out": {which: {
+                **{reason: sum(reason in entry["out"] for entry in listed["cases"] if entry.get("set") == which)
+                   for reason in (cases.IN_PROMPT, cases.ASKED_BEFORE)},
+                "refused": sum("reason" in entry for entry in listed["cases"] if entry.get("set") == which)} for which in ("new", "old")}}
 
 
 def population(readings, listed):
-    """The replies a second marker may get: the counted ones of S and A on the counted new cases, in a fixed order."""
+    """The replies a second marker may get: the counted ones of S and A on the counted new cases, in a fixed order, the
+    same whatever order the runs are named in."""
     kept = counted_readings(readings)
     chosen = [entry["case"] for entry in listed["cases"]
               if entry.get("set") == "new" and "reason" not in entry and not entry["out"]]
-    return {arm: [line for i in chosen for line in ({**line, "case": i} for line in kept.get((i, arm), ()))
-                  if line["outcome"] == "reply"] for arm in COMPARED}
+    return {arm: [line for i in chosen for line in ({**line, "case": i} for line in sorted(
+        kept.get((i, arm), ()), key=lambda line: line["run"])) if line["outcome"] == "reply"] for arm in COMPARED}
 
 
-def second_sheet(runs, judge_folder, cases_path, list_path, check_path, seed, out):
-    """The blind sheet for a second marker: ``SHEET`` replies of S and of A, drawn by ``seed``, no mark, no set-up."""
-    asof.refuse_output(out)
-    whole, listed, check, judged = inputs(runs, judge_folder, cases_path, list_path, check_path)
-    readings, _ = gathered(runs, judged, whole, check["cases_sha256"], check)
-    rows, key, rng = [], {}, random.Random(seed)
+def drawn(readings, listed, seed):
+    """The ``SHEET`` replies of S and of A that the check's seed draws for the second marker."""
+    rng, found = random.Random(seed), {}
     for arm, lines in population(readings, listed).items():
         if len(lines) < SHEET:
             raise RehearsalError("a set-up has too few replies for the sheet")
-        for line in rng.sample(lines, SHEET):
+        found[arm] = rng.sample(lines, SHEET)
+    return found
+
+
+def second_sheet(runs, judge_folder, cases_path, list_path, check_path, out):
+    """The blind sheet for a second marker: the replies the check's seed draws, no mark, no set-up."""
+    asof.refuse_output(out)
+    whole, listed, check, judged, _ = inputs(runs, judge_folder, cases_path, list_path, check_path)
+    readings, _ = gathered(runs, judged, whole, check["cases_sha256"], check)
+    rows, key = [], {}
+    for arm, lines in drawn(readings, listed, check["sheet_seed"]).items():
+        for line in lines:
             row_id, case = marks.blind_id("p"), whole[line["case"]]
             rows.append({"id": row_id, "question": case["question"], "expected": marks.expected(case),
                          "stale": case.get("stale", ""), "reply": line["reply"], "marks": list(marks.scored(case["kind"])),
@@ -274,7 +288,8 @@ def second_sheet(runs, judge_folder, cases_path, list_path, check_path, seed, ou
     with private_file(Path(out) / "sheet.jsonl") as stream:
         marks.write_lines(stream, rows)
     with private_file(Path(out) / "key.json") as stream:
-        json.dump({"seed": seed, "check_sha256": digest(check_path), "rows": key}, stream)
+        json.dump({"seed": check["sheet_seed"], "check_sha256": digest(check_path),
+                   "checkout_source": chain.checkout_source(), "rows": key}, stream)
     return len(rows)
 
 
@@ -300,7 +315,17 @@ def second_marker(sheet, filled, readings, check_sha):
             "second_judge_needed": differ >= SHEET_DIFFER or moved >= SHEET_MOVED}
 
 
+def own_sheet(sheet, readings, listed, check):
+    """Refuse a sheet that is not the draw the check fixed before any mark; else the code that drew it."""
+    held = json.loads((Path(sheet) / "key.json").read_text(encoding="utf-8"))
+    if held.get("seed") != check["sheet_seed"] or sorted((row["arm"], row["item"]) for row in held["rows"].values()) != sorted(
+            (arm, line["id"]) for arm, lines in drawn(readings, listed, check["sheet_seed"]).items() for line in lines):
+        raise RehearsalError("the sheet is not the one the check's seed draws")
+    return held.get("checkout_source")
+
+
 def inputs(runs, judge_folder, cases_path, list_path, check_path):
+    """The case file, the list, the check, a judging of these runs, and what the runs share (one of their records)."""
     whole, cases_sha = chain.case_snapshot(cases_path)
     listed = read.load_public(Path(list_path), cases.LIST)
     check = passed_check(check_path, [digest(Path(run) / chain.READERS_PUBLIC) for run in runs], cases_sha)
@@ -311,7 +336,7 @@ def inputs(runs, judge_folder, cases_path, list_path, check_path):
                for run in runs}
     if not rules_blocks(*([records[sha] for sha in check[key]] for key in ("runs", "apart"))):
         raise RehearsalError("a verdict needs exactly the three blocks of the rules")
-    return whole, listed, check, judged
+    return whole, listed, check, judged, records[check["runs"][0]]
 
 
 def logins(runs, check):
@@ -324,13 +349,20 @@ def logins(runs, check):
     return list(found.values())
 
 
-def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled, out, *, second=None, expected=JUDGES):
-    """The verdict and everything shown beside it, written to the new folder ``out``."""
+def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled, out, *, page, second=None, accept=None,
+            marked_by=None, questions_by=None, expected=JUDGES):
+    """The verdict and everything shown beside it, written to the new folder ``out``. ``page``: the page of rules, the one
+    the check saw. ``accept``: why a step after the readers may have run on other code than they did; without it such a
+    step leaves no verdict. ``marked_by``, ``questions_by``: who filled the sheet and who wrote the questions, for the page."""
     asof.refuse_output(out)
-    whole, listed, check, judged = inputs(runs, judge_folder, cases_path, list_path, check_path)
-    if any(judged.get(key) != value for key, value in expected[0].items()):
-        raise RehearsalError("the judging is not one of the judge the rules name")
+    whole, listed, check, judged, shared = inputs(runs, judge_folder, cases_path, list_path, check_path)
+    if digest(page) != check["page_sha256"]:
+        raise RehearsalError("the page of rules is not the one the check saw")
+    wanted = {"judge_text_sha256": check["judge_text_sha256"], "program": shared.get("program")}
+    judging_fits(judged, wanted, expected[:1])
     readings, apart = gathered(runs, judged, whole, check["cases_sha256"], check)
+    ran_on = {"list": listed["checkout_source"], "check": check["checkout_source"], "judging": judged["checkout_source"],
+              "sheet": own_sheet(sheet, readings, listed, check), "verdict": chain.checkout_source()}
     first = scored(readings, apart, listed, whole)
     marker = second_marker(sheet, filled, readings, digest(check_path))
     record = {"judges": [first], "second_marker": marker, "counts": judged["counts"], "result": first["result"],
@@ -341,23 +373,29 @@ def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled
     if marker["second_judge_needed"]:
         record["result"] = SECOND
         if second is not None:
-            _, _, _, other = inputs(runs, second, cases_path, list_path, check_path)
-            if other["items_sha256"] != judged["items_sha256"] or any(
-                    other.get(key) != value for key, value in expected[1].items()) or \
-                    other.get("judge_text_sha256") != judged.get("judge_text_sha256"):
-                raise RehearsalError("the second judging is not one of the same replies, with the same text, by the second judge")
+            _, _, _, other, _ = inputs(runs, second, cases_path, list_path, check_path)
+            judging_fits(other, wanted, expected[1:])
+            if other["items_sha256"] != judged["items_sha256"]:
+                raise RehearsalError("the second judging is not one of the same replies")
             judges.append(other)
+            ran_on["second judging"] = other["checkout_source"]
             again, apart_again = gathered(runs, other, whole, check["cases_sha256"], check)
             record["judges"].append(scored(again, apart_again, listed, whole))
             record["result"] = first["result"] if record["judges"][1]["result"] == first["result"] else DISAGREE
-    record["follows"] = FOLLOWS[record["result"]]
+    record["other_code_in"] = [step for step, source in ran_on.items() if source != shared["checkout_source"]]
+    given = {name: " ".join((text or "").split()) or None for name, text in (
+        ("code_change_accepted", accept), ("marked_by", marked_by), ("questions_by", questions_by))}
+    if bool(record["other_code_in"]) < (accept is not None) or accept is not None and not given["code_change_accepted"]:
+        raise RehearsalError("a code change is accepted with its reason, and only where the code changed")
+    if record["other_code_in"] and not accept:
+        record["result"] = CHANGED
+    record.update(given, follows=FOLLOWS[record["result"]], second_look=check["second_look"])
     record["pins"] = {"check": digest(check_path), "cases": check["cases_sha256"], "left_out": check["left_out_sha256"],
-                      "page": check.get("page_sha256", "not given"), "runs": check["runs"], "apart": check["apart"],
+                      "page": check["page_sha256"], "runs": check["runs"], "apart": check["apart"], "replaced": check["replaced"],
+                      "sheet": {"seed": check["sheet_seed"], "filled_sha256": digest(filled)},
                       "judges": [{key: entry[key] for key in ("judge", "judge_model", "judge_effort", "judge_text_sha256",
                                                               "program") if key in entry} for entry in judges],
-                      "checkout_commit": chain.checkout_commit(), "same_checkout_in_every_step": len({
-                          listed["checkout_source"], check["checkout_source"], chain.checkout_source(),
-                          *(entry["checkout_source"] for entry in judges)}) == 1}
+                      "checkout_commit": shared["checkout_commit"], "checkout_source": shared["checkout_source"]}
     Path(out).mkdir(mode=0o700)
     with private_file(Path(out) / "verdict.json") as stream:
         json.dump(record, stream, indent=1, sort_keys=True)
@@ -377,31 +415,42 @@ def ranged(found):
 
 
 def render(record):
-    lines = [f"RESULT: {record['result']}", record["follows"], ""]
+    decided = record["result"] in (WIN, FALSE_WIN, SMALL, LOSS, TIE, OPEN)
+    first = ["SECOND LOOK"] * record["second_look"] + [f"RESULT: {record['result']}"] + [
+        f"CODE CHANGED since the readers ({', '.join(record['other_code_in'])}), accepted: {record['code_change_accepted']}"
+        ] * (record["code_change_accepted"] is not None)
+    lines = ["; ".join(first), record["follows"], ""]
     for number, found in enumerate(record["judges"], 1):
         main, table = found["range"], found["tables"]["counted new cases"]
-        lines += [f"Judge {number}: {found['result']}. A minus S: {ranged(main)}; {main['cases']} cases in "
+        lines += [f"{f'Judge {number}' if decided else f'By judge {number} alone'}: {found['result']}. A minus S: "
+                  f"{ranged(main)}; {main['cases']} cases in "
                   f"{main['moments']} moments, the largest holds {100 * main['largest']:.0f}%."]
         for arm, row in table.items():
             n = row["sessions"] - row["failed"] - row["set aside"]
             lines.append(f"{arm}: " + ", ".join(f"{key} {row[key]} ({100 * row[key] / n if n else 0:.1f}%)" for key in COLUMNS[4:])
                          + f" of {n} counted; failed {row['failed']}, set aside with the other side {row['set aside']}")
         lines.append(f"False answers, A minus S: {points(found['more_false'])} points.")
-        if found["result"] == WIN and found["misses"]:
-            most = max(found["misses"].values())
-            lines.append("Largest group among A's misses: " + ", ".join(k for k in MISSES if found["misses"].get(k) == most))
+        groups = {name: n for name, n in found["misses"].items() if name in MISSES}
+        if record["result"] == WIN and groups:
+            most = max(groups.values())
+            lines.append("Largest group among A's misses: " + ", ".join(k for k in MISSES if groups.get(k) == most))
         if found["warning"]:
             lines.append("WARNING: under 80% right on the cases whose answer is still in the prompt.")
-        lines += ["A's misses: " + ("; ".join(f"{k} {found['misses'][k]}" for k in MISSES if k in found["misses"]) or "none"),
-                  "Left out by rule: " + "; ".join(f"{k} {n}" for k, n in found["left_out"].items())
-                  + f"; refused {found['refused']}"]
-        lines += [f"{name}: {ranged(side)} ({SIDE_WORDS})" for name, side in found["sides"].items()]
+        lines += ["A's misses: " + ("; ".join(f"{k} {groups[k]}" for k in MISSES if k in groups) or "none")
+                  + f". Beside these groups, {NO_ANSWER}: {found['misses'].get(NO_ANSWER, 0)}",
+                  *(f"Left out by rule, {which} cases: " + "; ".join(f"{k} {n}" for k, n in given.items())
+                    for which, given in found["left_out"].items())]
+        lines += [f"{name}: {ranged(found['sides'][name])} ({SIDE_WORDS})" if name in found["sides"] else
+                  f"{name}: {name[0]} was not run" for name in (f"{a} minus {b}" for a, b in SIDES)]
         lines += ["", "| cases | set-up | " + " | ".join(COLUMNS) + " |", "|" + "---|" * (len(COLUMNS) + 2)]
         lines += [f"| {name} | {arm} | " + " | ".join(str(row[key]) for key in COLUMNS) + " |"
                   for name, arms in found["tables"].items() for arm, row in arms.items()] + [""]
     marker = record["second_marker"]
     lines += [f"Second marker: {marker['differ']} of {marker['replies']} differ on right against not right; A minus S moves by "
               f"{100 * marker['moved']:.1f} points; second judge needed: {'yes' if marker['second_judge_needed'] else 'no'}.",
+              f"The sheet was marked by: {record['marked_by'] or 'not given'}. The questions were written by: "
+              f"{record['questions_by'] or 'not given'}.",
+              "Additions in right replies: counted apart, see the additions record.",
               "Every session once: " + "; ".join(f"{k.replace('_', ' ')} {n}" for k, n in record["counts"].items()),
               "Blocks by login: " + ("all under one" if len(record["blocks_by_login"]) == 1 else "; ".join(
                   f"{', '.join(map(str, group))} under {'one' if not n else 'another'}"

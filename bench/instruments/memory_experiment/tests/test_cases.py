@@ -151,6 +151,28 @@ def test_still_in_the_prompt_means_the_answers_message_or_its_exact_words(story,
     assert record["cases"][0]["kind"] == "old fact" and {e["t_time"] for e in record["cases"]} == {record["cases"][0]["t_time"]}
 
 
+def test_words_inside_a_tools_answer_are_read_opened(tmp_path):
+    """An answer's message quoted by a visible tool answer, with a line break, quotes and letters outside ASCII, whole or in
+    an answer cut short; the question itself found in one; and a number inside another one, which is no answer."""
+    (tmp_path / "home").mkdir()
+    texts = ['The list says:\nthe "blue" key\nlies in Zürich', 'The other one says:\nthe "red" key\nlies in 東京',
+             "The fee of the harbour is 40 crowns"]
+    filler = "Nothing of note was said about the garden, the shed or the weather. " * 6
+    with fixture.Clock() as time_, ExitStack() as stack:
+        w = fixture.Writer(tmp_path / "store", tmp_path / "home", time_, stack)
+        said = [w.say("s", "c", "user", text) for text in texts] + [w.say("s", "c", "assistant", filler)]
+        w.summarize("s", said, "Two keys and a fee.")
+        w.say("s", "c", "assistant", "", tool_calls=[{"id": f"c{i}", "type": "function", "function": {"name": "look", "arguments": "{}"}}
+                                                    for i in (1, 2)])
+        w.say("s", "c", "tool", tool_call_id="c1", text=json.dumps({"rows": [{"text": texts[0]}, {"inner": json.dumps({"fee": "1,040.40", "id": "40-1"})}]}))
+        w.say("s", "c", "tool", tool_call_id="c2", text=json.dumps({"rows": [texts[1], 'Who has "it",\nnow?', "and more"]})[:-12] + "\n[cut]")
+        turn = w.say("s", "c", "user", "And now?")
+    rows = [{"holds": said[0]}, {"holds": said[1]}, {"holds": said[2], "expected": "40"}, {"holds": said[2], "question": 'Who has "it",\nnow?'}]
+    record, _ = listed(SimpleNamespace(base=tmp_path, said=said, turn=turn), tmp_path, rows)
+    assert [e["out"] for e in record["cases"]] == [[cases.IN_PROMPT], [cases.IN_PROMPT], [], [cases.ASKED_BEFORE]]
+    assert record["cases"][2]["value_in_messages"] is False
+
+
 def test_the_free_tokens_before_the_newest_messages_count_as_seen(story, tmp_path):
     """The rooms of tool answers and of an arm's own text together, filled with the messages just before the prompt's."""
     back = [8, 7, 6, 5, 3, 1, 0]  # those under the summary, newest first, but the two whose words the prompt repeats
