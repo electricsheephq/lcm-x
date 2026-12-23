@@ -800,6 +800,13 @@ untrusted topical data into the trusted policy (only the topic label stays in th
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
 host forwards `max_tokens`.
 
+If a level 1 reply is cut off at the length limit and rejected (`fault=cut_at_limit` in the log, with the parser's own reason
+as `parser=<code>`), and that model is the last one of the chain (the only model, or the last fallback), it keeps level 1's
+ceiling at level 2 when the time left allows a call as long as the first one. A model with another one behind it keeps the
+lower ceiling, so that the next model gets its turn as before. A model never gets more room than its source, or than a
+rollup's hard maximum. The target stays half of level 1's. When a ceiling is raised, the log shows
+`output limit raised after a cut reply`.
+
 Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a
 condensed node (depth 1 and deeper), and on the tighter retry of such a merge, it adds three rules: keep each name
 with its value, keep differently named items separate and use the newer value for the same name, and omit only whole
@@ -932,6 +939,7 @@ The hint becomes the last line of the summary body. If the body already ends wit
 
 | Fault | Meaning |
 |---|---|
+| `cut_at_limit` | The reply was cut off at the length limit and rejected. `parser=<code>` beside it gives the fault from this table that the cut text showed. |
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
 | `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |

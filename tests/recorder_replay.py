@@ -316,7 +316,14 @@ class Replayer:
     def summary(self, prompt, max_tokens, model="", timeout=None, reasoning_effort="", *, budget=None):
         attempt_module = importlib.import_module(self.module.__name__ + ".summary_attempt")
         key = (hashlib.sha256(str(prompt).encode()).hexdigest(), model, max_tokens)
-        event = self.pool[key].popleft() if self.pool[key] else None
+        call = importlib.import_module(self.module.__name__ + ".escalation")._summary_call
+        recorded = self._key(self.root_attempts[0]["args"]) if self.root_attempts else (None,) * 3
+        if recorded[:2] == key[:2] and {recorded[2], max_tokens} <= set(getattr(call, "level_2_limits", None) or ()):
+            # #3752: which of the two limits follows the time left after a cut reply; a replay does not repeat that.
+            event = self.root_attempts[0]
+            self.pool[self._key(event["args"])].remove(event)
+        else:
+            event = self.pool[key].popleft() if self.pool[key] else None
         if event is not None and event in self.root_attempts:
             self.root_attempts.remove(event)
         elif event is None and self.root_attempts:
@@ -336,7 +343,8 @@ class Replayer:
         ended = None if end is None else started + end - (_start or 0)
         return attempt_module.SummaryAttempt(
             text=result["text"], error=stand_in_error(result["error"]), route=dict(result["route"] or {}),
-            contract=result["contract"] or "", timing=attempt_module.SummaryTiming(started, ended, installed))
+            contract=result["contract"] or "", fault=result.get("fault") or "",
+            timing=attempt_module.SummaryTiming(started, ended, installed))
 
     def persisted_output(self, text, *, hermes_home=None):
         persisted = importlib.import_module(self.module.__name__ + ".ingest_persisted")

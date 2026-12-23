@@ -21,12 +21,13 @@ import threading
 import time
 import traceback
 import uuid
+from collections import deque
 from pathlib import Path
 
 import pytest
 
 from tests import recorder_replay as replay_module
-from tests.recorder_replay import FakeCtx, HostModules, compare_stores, load_plugin, replay, scrub, store_rows, \
+from tests.recorder_replay import FakeCtx, HostModules, Replayer, compare_stores, load_plugin, replay, scrub, store_rows, \
     stand_in_error, unload_plugin, write_state_db
 from tests.timing_helpers import earlier_heap_frozen
 
@@ -2563,6 +2564,115 @@ def test_2263_09_summary_key_miss_is_difference(recorded, lab):
     rep = replay(recorded["proc"], plugin_root=REPO, workdir=lab.tmp / "key-miss", prepare=prepare, mutate=mutate)
     assert rep.key_misses == 1
     assert any(d[0] == "summary_key_miss" for d in rep.diffs)
+
+
+def _record_and_replay_3752(recorded, scripts, *, change=None):
+    """Summarize a text once per script (the same text, or one each with ``change``), then again from the recorded replies. A reply is ``(text, fault,
+    seconds)``. The seconds are recorded as unknown, as without a budget, so level 2's limit differs in the replay."""
+    module = recorded["module"]
+    escalation = importlib.import_module(module.__name__ + ".escalation")
+    attempt = importlib.import_module(module.__name__ + ".summary_attempt")
+    replayer, live = Replayer({"events": []}, module, recorded["ctx"], recorded["reader"], None), escalation._invoke_summary_attempt
+    replies = iter([reply for script in scripts for reply in script])
+
+    def invoke(prompt, max_tokens, model="", timeout=None, reasoning_effort="", *, budget=None):
+        reply, fault, seconds = next(replies)
+        args = {"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "model": model, "max_tokens": max_tokens}
+        event = {"kind": "summary", "args": args, "result": {"text": reply, "fault": fault, "contract": "", "route": {},
+                                                             "error": None, "timing": [0.0, None, False]}}
+        replayer.pool[replayer._key(args)].append(event)
+        roots[-1].append(event)
+        return attempt.SummaryAttempt(text=reply, error=None, route={}, contract="", fault=fault,
+                                      timing=attempt.SummaryTiming(0.0, seconds, False))
+
+    def summarize(n):
+        text = "Decisions and their details. " * 60 + ("" if change is None else f"Part {n}.")
+        return escalation.summarize_with_escalation(text, escalation.count_tokens(text), 80, model="a",
+                                                    fallback_models=["b"], timeout=60)[0]
+    roots, got = [], []
+    try:
+        escalation._invoke_summary_attempt = invoke
+        for n in range(len(scripts)):
+            roots.append([])
+            got.append(summarize(n))
+        if change is not None:
+            change(replayer, roots)
+        escalation._invoke_summary_attempt = replayer.summary
+        for n, root in enumerate(roots):
+            replayer.root_attempts = deque(root)
+            assert summarize(n) == got[n]
+            assert not replayer.root_attempts
+    finally:
+        escalation._invoke_summary_attempt = live
+    return replayer.key_misses, [[event["args"]["max_tokens"] for event in root] for root in roots]
+
+
+LONG_3752 = ("Decisions and their details. " * 70, "", 1.0)  # not shorter than the source: not accepted
+
+
+@needs312
+@pytest.mark.parametrize("scripts,limits", [
+    # two summaries of the same text: the second one's limit is the one that the first asks for in the replay
+    ([[(None, "no_hint", 1.0), (None, "cut_at_limit", 59.0), (None, "no_hint", 1.0), ("first", "", 1.0)],
+      [(None, "no_hint", 1.0), (None, "cut_at_limit", 1.0), (None, "no_hint", 1.0), ("second", "", 1.0)]],
+     [[160, 160, 80, 80], [160, 160, 80, 160]]),
+    # another model's text is not accepted: level 2 of the last model, which was cut, still follows
+    ([[LONG_3752, (None, "cut_at_limit", 59.0), (None, "no_hint", 1.0), ("done", "", 1.0)]], [[160, 160, 80, 80]]),
+    ([[(None, "no_hint", 1.0), (None, "cut_at_limit", 59.0), LONG_3752, ("done", "", 1.0)]], [[160, 160, 80, 80]]),
+], ids=["same-text-twice", "level-1-not-shorter", "level-2-not-shorter"])
+def test_3752_a_replay_accepts_another_limit_after_a_cut_reply(recorded, lab, scripts, limits):
+    assert _record_and_replay_3752(recorded, scripts) == (0, limits)
+
+
+@needs312
+@pytest.mark.parametrize("root,call", [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 2)],
+                         ids=["level-1", "level-1-cut", "other-model", "level-2-neither-limit", "next-summary", "level-2-not-cut"])
+def test_3752_a_replay_reports_every_other_limit(recorded, lab, root, call):
+    """Only level 2 of the last model, if it was cut, may differ, and only between its usual and its larger limit."""
+    def change(replayer, roots):
+        event = roots[root][call]
+        replayer.pool[replayer._key(event["args"])].remove(event)
+        event["args"]["max_tokens"] += 7
+        replayer.pool[replayer._key(event["args"])].append(event)
+    scripts = [[(None, "no_hint", 1.0), (None, "cut_at_limit", 1.0), (None, "no_hint", 1.0), ("first", "", 1.0)],
+               [(None, "no_hint", 1.0), (None, "no_hint", 1.0), ("second", "", 1.0)]]
+    assert _record_and_replay_3752(recorded, scripts, change=change)[0] == 1
+
+
+@needs312
+@pytest.mark.parametrize("requested, misses", [(80, 0), (160, 0), (167, 1)])
+def test_3752_a_replay_checks_the_requested_limit_too(lab, requested, misses):
+    module, ctx = lab.load(lab.home(), summary=lambda prompt, max_tokens, **kw: "text")
+    escalation = importlib.import_module(module.__name__ + ".escalation")
+    escalation._invoke_summary_attempt("prompt text", 160, model="m")
+    rec = _recorder()
+    rec.writer.drain(5)
+    reader = importlib.import_module(module.__name__ + ".recorder_read")
+    event = dict(next(e for e in reader.read(rec.proc)["roots"] if e["kind"] == "bg"), kind="summary")
+    replayer = Replayer({"events": [event]}, module, ctx, reader, None)
+    replayer.root_attempts.append(event)
+    escalation._summary_call.level_2_limits = (80, 160)
+    try:
+        replayer.summary("prompt text", requested, model="m")
+    finally:
+        escalation._summary_call.level_2_limits = None
+    assert (replayer.key_misses, replayer.served) == (misses, 1)
+
+
+@needs312
+def test_3752_the_fault_of_a_cut_reply_is_recorded_and_replayed(lab):
+    def summary(prompt, max_tokens, **kw):
+        escalation._summary_call.contract, escalation._summary_call.fault = "envelope", "cut_at_limit"
+    module, ctx = lab.load(lab.home(), summary=summary)
+    escalation = importlib.import_module(module.__name__ + ".escalation")
+    assert escalation._invoke_summary_attempt("prompt text", 77, model="m").fault == "cut_at_limit"
+    rec = _recorder()
+    rec.writer.drain(5)
+    reader = importlib.import_module(module.__name__ + ".recorder_read")
+    event = next(e for e in reader.read(rec.proc)["roots"] if e["kind"] == "bg")
+    assert event["result"]["fault"] == "cut_at_limit"
+    replayer = Replayer({"events": [dict(event, kind="summary")]}, module, ctx, reader, None)
+    assert replayer.summary("prompt text", 77, model="m").fault == "cut_at_limit"
 
 
 @needs312

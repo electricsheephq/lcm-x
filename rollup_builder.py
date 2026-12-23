@@ -438,6 +438,7 @@ def _summarize_capped(
             source_tokens=max(1, previous_tokens),
             token_budget=target,
             l3_truncate_tokens=hard_max,
+            max_summary_tokens=hard_max,
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
