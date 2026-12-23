@@ -2639,6 +2639,26 @@ def test_3752_a_replay_reports_every_other_limit(recorded, lab, root, call):
 
 
 @needs312
+@pytest.mark.parametrize("requested, misses", [(80, 0), (160, 0), (167, 1)])
+def test_3752_a_replay_checks_the_requested_limit_too(lab, requested, misses):
+    module, ctx = lab.load(lab.home(), summary=lambda prompt, max_tokens, **kw: "text")
+    escalation = importlib.import_module(module.__name__ + ".escalation")
+    escalation._invoke_summary_attempt("prompt text", 160, model="m")
+    rec = _recorder()
+    rec.writer.drain(5)
+    reader = importlib.import_module(module.__name__ + ".recorder_read")
+    event = dict(next(e for e in reader.read(rec.proc)["roots"] if e["kind"] == "bg"), kind="summary")
+    replayer = Replayer({"events": [event]}, module, ctx, reader, None)
+    replayer.root_attempts.append(event)
+    escalation._summary_call.level_2_limits = (80, 160)
+    try:
+        replayer.summary("prompt text", requested, model="m")
+    finally:
+        escalation._summary_call.level_2_limits = None
+    assert (replayer.key_misses, replayer.served) == (misses, 1)
+
+
+@needs312
 def test_3752_the_fault_of_a_cut_reply_is_recorded_and_replayed(lab):
     def summary(prompt, max_tokens, **kw):
         escalation._summary_call.contract, escalation._summary_call.fault = "envelope", "cut_at_limit"
