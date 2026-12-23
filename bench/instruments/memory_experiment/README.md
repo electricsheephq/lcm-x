@@ -524,7 +524,8 @@ answer quotes of a message keeps its words).
 `--readers-only` runs (`--run`, given once for each, with their `--cases`; whole runs of that case file only), or of a file of items (`--items`, one JSON object a line: `id`, `question`,
 `expected`, `reply`, and optionally `stale`; any other key is refused, so a
 list of the right marks has to stay apart, and the marks offered are those a run's reply would get). `--judge-text FILE` gives the judge's whole instruction in place of the
-built-in one. All items go in one random order, whatever their run. The public record `judge.json` names a reply by its
+built-in one. The items of runs go in one random order, whatever their run; those of a file go in its order. Each has a
+session of its own, so no judging sees another item. The public record `judge.json` names a reply by its
 random id and holds the hash of the items, of the text and of each run's `readers.json`; which case and set-up an id
 belongs to stands only in the runs' private files. The replies of runs that code marked do not go to the judge; they
 stand in the record with run, case, set-up and mark (`by_code`), and `counts` proves that for the judge + marked by code +
