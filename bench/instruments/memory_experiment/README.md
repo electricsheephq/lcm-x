@@ -237,7 +237,8 @@ cohort totals, cases touched by a difference, source compaction distances and em
 build/verify costs. No case id or private text is included.
 Until it stands, `partial.json` holds the same record of the rebuilds done so far, written whole after each one, with
 `complete: false` and `rebuilds` (done, of all). It goes when `stage0.json` is there; after a stop, a time limit or a crash it
-is all that stays in the output folder. It is no finished run: `stage0-read --record` refuses it, and the proof that the source
+is all that stays in the output folder (after SIGKILL also `partial.json.new` or `stage0.pending`, counts too, and the work folder
+with a rebuilt store). Run it again into a new output folder. It is no finished run: `stage0-read --record` refuses it, and the proof that the source
 stayed unchanged is made at the end alone (one that fails there removes it). The moments are rebuilt in a fixed order: those of the cases in the order of the case file, then the
 groups of ordinary turns in the order of the sample, then (`--ungrouped`) the turns of its first groups one by one. So what a
 partial record holds follows from the plan and not from what was found. Without `--arms`, this stage calls no model and opens no socket.
@@ -340,7 +341,8 @@ Without `--arms`, the count-only record keeps its existing format.
 into tables: `stage0-reading.json` (closed schema) and `stage0-reading.txt`. It opens no store and no model. The rules
 below were written before any data was read, and are printed with every result. `--partial S/partial.json` in place of
 `--record` reads a run that was cut short; "PARTIAL: n of m rebuilds" then stands above every table, and HALF A and HALF B are
-those of the whole sample, so a group not yet rebuilt is missing from its half.
+those of the whole sample. No floor is chosen before every group of HALF A is there, and a bar is "not decided" before all its
+cases or groups are. (A whole run with `--limit` is split over the groups it built, its partial record over all.)
 
 - **A case is** found, not found, in prompt (the prompt still held the row, or its exact words:
   `said_in_prompt`), not decided, or not measured. Only found, not

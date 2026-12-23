@@ -152,12 +152,12 @@ def new_output(out, *, completed=None, partial=None):
         yield
     except BaseException as error:
         finished = isinstance(error, KeyboardInterrupt) and completed is not None and completed.is_file()
-        if finished and partial is not None:
+        if owned and finished and partial is not None:
             partial.unlink(missing_ok=True)
         elif owned and not finished and partial is not None and partial.is_file():
             for path in out.iterdir():
                 if path != partial:
-                    path.unlink()
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
         elif owned and not finished:
             try:
                 shutil.rmtree(out)

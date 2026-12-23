@@ -440,8 +440,34 @@ def test_a_stop_while_a_record_is_written_leaves_the_last_whole_one_alone(tmp_pa
     with pytest.raises(KeyboardInterrupt), asof.new_output(out, completed=out / "stage0.json", partial=out / "partial.json"):
         for name in ("partial.json", "partial.json.new", "stage0.pending"):
             (out / name).write_text(name)
+        (out / "folder" / "inner").mkdir(parents=True)
+        (out / "folder" / "inner" / "file").write_text("x")
+        (out / "link").symlink_to(tmp_path)
         raise KeyboardInterrupt
-    assert [path.read_text() for path in out.iterdir()] == ["partial.json"]
+    assert [path.read_text() for path in out.iterdir()] == ["partial.json"] and tmp_path.exists()
+
+
+def test_a_folder_another_process_made_is_left_as_it_is(tmp_path):
+    """Both records of someone else in it: this attempt did not make the folder, so it takes nothing away."""
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("partial.json", "stage0.json"):
+        (out / name).write_text(name)
+    previous = signal.signal(signal.SIGTERM, stage0.interrupt)
+    mkdir = Path.mkdir
+
+    def stopped(path, *args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return mkdir(path, *args, **{**kwargs, "exist_ok": False})
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Path, "mkdir", stopped)
+            with pytest.raises((KeyboardInterrupt, FileExistsError)), \
+                    asof.new_output(out, completed=out / "stage0.json", partial=out / "partial.json"):
+                pytest.fail("the folder was taken")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert sorted(path.name for path in out.iterdir()) == ["partial.json", "stage0.json"]
 
 
 @pytest.mark.parametrize("window", ["mkdir", "published"])
@@ -682,11 +708,14 @@ def test_a_cut_leaves_the_counts_of_the_rebuilds_done(story, fake, tmp_path, mon
         calls = []
         monkeypatch.setattr(stage0, "totals", lambda cases: kept(cases) if calls.append(1) or len(calls) <= 5 else late())
     assert run.main(args_for(story, place, *options)) == (130 if how is signal.SIGTERM else 2)
+    said = capsys.readouterr()
+    assert MARKER not in said.out + said.err and "run the same command" not in said.err
+    assert ("name a new output folder" in said.err) is (how is signal.SIGTERM)
     monkeypatch.undo()
     left = place / "out" / "partial.json"
     assert list((place / "out").iterdir()) == [left] and left.stat().st_mode & 0o777 == 0o600 and not (place / "work").exists()
     part = read.load_public(left, {**stage0.PARTIAL, "arms": arms.PUBLIC})
-    assert part["complete"] is False and part["rebuilds"] == {"done": cut, "of": 5}
+    assert part["complete"] is False and part["rebuilds"] == {"done": cut, "of": 5, "cases": 1}
     done = min(cut, 3)
     assert untimed(part["moments"]) == untimed(whole["moments"][:done])
     assert untimed(part["cases"]) == untimed(whole["cases"]) and part["totals"] == whole["totals"]
@@ -711,6 +740,26 @@ def test_a_cut_leaves_the_counts_of_the_rebuilds_done(story, fake, tmp_path, mon
     assert not (place / "refused").exists() and MARKER not in left.read_text() + "".join(capsys.readouterr())
 
 
+def test_a_stop_taken_for_a_searchs_own_error_ends_the_run_before_its_rebuild_counts(story, fake, tmp_path, monkeypatch):
+    options, turn = planned(story, tmp_path), stage0.source_turn
+
+    def swallowed(index, i):
+        if i != story.turn:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except KeyboardInterrupt:
+                pass  # as the database does with an error raised inside its own call
+        return turn(index, i)
+    monkeypatch.setattr(stage0, "source_turn", swallowed)
+    assert run.main(args_for(story, tmp_path, *options)) == 130
+    [left] = (tmp_path / "out").iterdir()
+    assert left.name == "partial.json" and json.loads(left.read_text())["rebuilds"]["done"] == 1
+    monkeypatch.undo()
+    again = tmp_path / "again"
+    again.mkdir()
+    assert measure(story, again, *story.extra)["cases"]  # a later run does not remember the stop
+
+
 def test_the_finished_record_is_the_same_with_and_without_the_partial_one(story, fake, tmp_path, monkeypatch):
     options = planned(story, tmp_path)
     monkeypatch.setattr(asof.time, "monotonic", lambda: 1.0)
@@ -719,8 +768,8 @@ def test_the_finished_record_is_the_same_with_and_without_the_partial_one(story,
     for name in ("with", "without"):
         place = tmp_path / name
         place.mkdir()
-        monkeypatch.setattr(stage0, "save_partial", lambda path, *rest, on=name == "with": seen.append(
-            (save(path, *rest), path.exists())[1]) if on else None)
+        monkeypatch.setattr(stage0, "save_partial", lambda path, *rest, on=name == "with", **more: seen.append(
+            (save(path, *rest, **more), path.exists())[1]) if on else None)
         measure(story, place, *options)
         assert list((place / "out").iterdir()) == [place / "out" / "stage0.json"]
         found.append((place / "out" / "stage0.json").read_bytes())
@@ -739,8 +788,8 @@ def test_a_text_planted_in_the_record_is_refused_in_the_partial_one_too(story, f
 def test_a_source_that_changed_leaves_no_partial_record(story, fake, tmp_path, monkeypatch):
     options, save = planned(story, tmp_path), stage0.save_partial
 
-    def touched(path, *rest):
-        save(path, *rest)
+    def touched(path, *rest, **more):
+        save(path, *rest, **more)
         os.utime(story.db, ns=(1, 1))
     monkeypatch.setattr(stage0, "save_partial", touched)
     assert run.main(args_for(story, tmp_path, *options)) == 2 and not (tmp_path / "out").exists()
@@ -758,7 +807,7 @@ def test_a_tried_connection_ends_the_run_at_its_rebuild(story, fake, tmp_path):
     with pytest.raises(NetworkBlocked):
         stage0.run(parse(args_for(story, tmp_path, *planned(story, tmp_path))), SimpleNamespace(check=check))
     [left] = (tmp_path / "out").iterdir()
-    assert json.loads(left.read_text())["rebuilds"] == {"done": 1, "of": 5}  # the one before it
+    assert json.loads(left.read_text())["rebuilds"]["done"] == 1  # the one before it
 
 
 def test_a_partial_record_of_full_size_is_written_in_a_second(story, fake, tmp_path):
@@ -771,7 +820,7 @@ def test_a_partial_record_of_full_size_is_written_in_a_second(story, fake, tmp_p
     record["arms"]["rows"] = [{**row, "turn": n, "changed": full, "reminders": [
         {"row": n, "position": [0], "result": full} for _ in range(3)]} for n in range(20 * 10 + 44)]
     started = time.monotonic()
-    stage0.save_partial(tmp_path / "partial.json", record, {"arms": arms.PUBLIC}, 64, 64)
+    stage0.save_partial(tmp_path / "partial.json", record, {"arms": arms.PUBLIC}, done=64, of=64, cases=34)
     assert time.monotonic() - started < 1.0
 
 

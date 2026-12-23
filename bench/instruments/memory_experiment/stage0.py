@@ -49,9 +49,11 @@ PUBLIC = {"options": {"carry_vectors": bool, "limit?": int, "window": int, "answ
                                     **dict.fromkeys(SCORING, int)} for c in COHORTS},
                      "differences": int, "flagged_cases": [int]}}
 
-# The record so far, on disk after each rebuild: it never passes for a finished one, nor a finished one for it.
+# The record so far, on disk after each rebuild: it never passes for a finished one, nor a finished one for it. ``cases``: how
+# many of all rebuilds hold cases; they come first.
 PARTIAL = {**{key: rule for key, rule in PUBLIC.items() if key != "index_seconds"}, "index_seconds?": read.number,
-           "complete": lambda v: v is False, "rebuilds": {"done": int, "of": int}}
+           "complete": lambda v: v is False, "rebuilds": {"done": int, "of": int, "cases": int}}
+STOPPED = []  # a stop came: raised inside a search of the product it can be taken for the search's own error
 
 
 def unique(pairs):
@@ -349,9 +351,9 @@ def totals(cases):
             "flagged_cases": [r["case"] for r in cases if r.get("touches_case")]}
 
 
-def save_partial(path, record, schema, done, of):
+def save_partial(path, record, schema, **rebuilds):
     """The counts of the rebuilds done, checked as the finished record is, whole on disk before the next one begins."""
-    so_far = {**record, "totals": totals(record["cases"]), "complete": False, "rebuilds": {"done": done, "of": of}}
+    so_far = {**record, "totals": totals(record["cases"]), "complete": False, "rebuilds": rebuilds}
     read.validate(so_far, {**PARTIAL, **schema}, path.name)
     with prompt.whole(path) as stream:
         stream.write(json.dumps(so_far, sort_keys=True) + "\n")  # on one line: written after every rebuild
@@ -360,6 +362,7 @@ def save_partial(path, record, schema, done, of):
 
 
 def interrupt(*_):
+    STOPPED.append(True)
     raise KeyboardInterrupt
 
 
@@ -367,6 +370,7 @@ def run(args, guard=None):
     from .chain import fixed_counter, tool_lists
     from . import stage0_arms
 
+    STOPPED.clear()
     digest = sha256()
     cases = cases_from(args.cases, optional_questions=args.arms, digest=digest)
     if args.limit is not None and args.limit < 0:
@@ -463,10 +467,12 @@ def run(args, guard=None):
         def rebuilt(folder, counts):
             nonlocal done
             visit(folder, counts)
+            if STOPPED:
+                raise KeyboardInterrupt
             done += 1
             if guard is not None:
                 guard.check()
-            save_partial(partial, record, schema, done, len(turns) + len(extra))
+            save_partial(partial, record, schema, done=done, of=len(turns) + len(extra), cases=sum(t in members for t in turns))
 
         record["index_seconds"] = asof.each_moment(args.store, args.payloads, turns, work, rebuilt,
                                                    carry_vectors=args.carry_vectors, source_conn=conn, remove_work=True,
