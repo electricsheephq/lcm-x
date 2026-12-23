@@ -750,8 +750,8 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
         sheet = private / "person-sheet.jsonl"
         replies = {(i, arm): line["reply"] for i, r in results.items() for arm, line in r["arms"].items()
                    if line["entry"].get("outcome") in ("reply", "judge error")}  # III: drawn from the replies alone
-        marked = {(i, arm): {"mark": entry.get("mark"), "by": entry.get("by")}
-                  for i, row in enumerate(table) for arm, entry in row["arms"].items()}
+        marked = {(row["case"], arm): {"mark": entry.get("mark"), "by": entry.get("by")}
+                  for row in table for arm, entry in row["arms"].items()}
         sample_hash = sha256(json.dumps([[i, arm, line["id"], line["reply"]] for i, r in sorted(results.items())
                                          for arm, line in sorted(r["arms"].items())], sort_keys=True).encode()).hexdigest()
         binding = private / "person-source.json"

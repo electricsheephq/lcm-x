@@ -83,6 +83,15 @@ def test_new_cases_only_keep_their_numbers_and_leave_the_old_moment_closed(built
     assert record["cases_run"] == "new" and set(opened) == {f"moment-{built.turns['batch']}"}
 
 
+def test_new_cases_judged_in_the_chain_give_the_person_their_own_marks(built, tmp_path):
+    """A case's number is its place in the case file, also where the record holds only some of the cases."""
+    record = go(built, tmp_path / "run", marks.ScriptedJudge(), arms=["A"], only="new")
+    public = {case["case"]: case["arms"]["A"]["mark"] for case in record["cases"]}
+    key = json.loads((tmp_path / "run" / chain.PRIVATE / "person-key.json").read_text(encoding="utf-8"))
+    assert public == {1: "right", 2: "wrong"} and len(key) == 1  # one of the two replies is drawn
+    assert all(entry["mark"] == public[entry["case"]] for entry in key.values())
+
+
 @pytest.mark.parametrize("options, words", [
     ({"arms": []}, "each of its set-ups once"), ({"arms": ["A", "A"]}, "each of its set-ups once"),
     ({"arms": ["A", "V9"]}, "each of its set-ups once"), ({"only": "old"}, "all cases or the new ones"),
