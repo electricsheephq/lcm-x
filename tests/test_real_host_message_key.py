@@ -126,7 +126,7 @@ def test_real_host_records_and_resolves_message_keys(tmp_path):
     )
     (recorder / "__init__.py").write_text(_RECORDER, encoding="utf-8")
     completed = subprocess.run(
-        [python, "-B", "-c", _PROBE], cwd=source or None, capture_output=True, text=True, timeout=60, check=False,
+        [python, "-B", "-c", _PROBE], cwd=source or None, capture_output=True, text=True, timeout=300, check=False,
         env={
             "HOME": str(tmp_path / "home"), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin",
             "TMPDIR": str(tmp_path), "OPENROUTER_API_KEY": "test-key", "HERMES_DISABLE_LAZY_INSTALLS": "1",

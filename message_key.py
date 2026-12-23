@@ -58,8 +58,9 @@ def resolve_message_key(
         before, after, order = _DAY_MS, _SKEW_MS, "DESC"
     bounds = ((stamp_ms - before) / 1000, (stamp_ms + after) / 1000)
     try:
-        with closing(open_readonly_connection(db_path, timeout=0.5)) as conn:
-            check_owner(str(Path(db_path).resolve()), conn)
+        path = Path(db_path).resolve()  # SQLite keeps the -wal and -shm beside a link's target.
+        with closing(open_readonly_connection(path, timeout=0.5)) as conn:
+            check_owner(str(path), conn)
             if read_existing_schema_version(conn) < MIN_SCHEMA_VERSION:
                 logger.debug("Message key lookup unavailable")
                 return None

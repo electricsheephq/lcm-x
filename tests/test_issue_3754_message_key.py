@@ -135,9 +135,9 @@ def test_delegated_child_exact_session(host):
     child.turn(ctx, [USER, REPLY], child_engine)
     [row, _] = parent._store.get_session_messages(child.session_id)
     stamp = time.time_ns() // 1_000_000
-    assert parent.resolve_message_key(key(session=child.session_id, stamp=stamp)) == f"lcm:{row['store_id']}"
-    assert parent.resolve_message_key(key(session="parent", stamp=stamp)) is None
-    assert parent.resolve_message_key(key(session="agent:child:2", stamp=stamp)) is None
+    assert parent.resolve_message_key(key(session=child.session_id, stamp=stamp, direction="a")) == f"lcm:{row['store_id']}"
+    assert parent.resolve_message_key(key(session="parent", stamp=stamp, direction="a")) is None
+    assert parent.resolve_message_key(key(session="agent:child:2", stamp=stamp, direction="a")) is None
 
 
 def test_structured_and_null_content(make_engine):
@@ -155,7 +155,7 @@ def test_structured_and_null_content(make_engine):
         assert conn.execute("SELECT content FROM messages WHERE store_id = ?", (call_id,)).fetchone() == (None,)
     stamp = time.time_ns() // 1_000_000
     for message, store_id in [(image, image_id), (call, call_id), (result, result_id)]:
-        assert engine.resolve_message_key(key(message, stamp=stamp)) == f"lcm:{store_id}"
+        assert engine.resolve_message_key(key(message, stamp=stamp, direction="a")) == f"lcm:{store_id}"
 
 
 def test_bad_keys(make_engine, monkeypatch):
@@ -195,9 +195,20 @@ def test_open_store_contents_and_files_are_unchanged(make_engine, tmp_path):
     with closing(quiet_copy(db, copy)):
         wal = copy.with_suffix(".db-wal")
         before = copy.read_bytes(), wal.read_bytes(), set(copy.parent.iterdir())
-        assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000)) == f"lcm:{store_id}"
+        assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000, direction="a")) == f"lcm:{store_id}"
         assert (copy.read_bytes(), wal.read_bytes(), set(copy.parent.iterdir())) == before
     assert "_store" not in vars(reader)
+
+
+def test_store_reached_through_a_link(make_engine, tmp_path):
+    writer, db = make_engine()
+    [(store_id, _)] = ingest(writer, db, [USER])
+    link = tmp_path / "linked" / "lcm.db"
+    link.parent.mkdir()
+    link.symlink_to(db)
+    reader, _ = make_engine(link)
+    assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000, direction="a")) == f"lcm:{store_id}"
+    assert set(link.parent.iterdir()) == {link}
 
 
 def test_stopped_wal_creates_no_sidecars(make_engine, tmp_path):
@@ -210,7 +221,7 @@ def test_stopped_wal_creates_no_sidecars(make_engine, tmp_path):
     assert copy.read_bytes()[18:20] == b"\x02\x02"
     assert set(copy.parent.iterdir()) == {copy}
     before = copy.read_bytes()
-    assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000)) is None
+    assert reader.resolve_message_key(key(stamp=time.time_ns() // 1_000_000, direction="a")) is None
     assert set(copy.parent.iterdir()) == {copy} and copy.read_bytes() == before
 
 
@@ -218,7 +229,7 @@ def test_read_during_write_and_after_shutdown(make_engine):
     writer, db = make_engine()
     reader, _ = make_engine(db)
     [(store_id, _)] = ingest(writer, db, [USER])
-    lookup = key(stamp=time.time_ns() // 1_000_000)
+    lookup = key(stamp=time.time_ns() // 1_000_000, direction="a")
     with closing(sqlite3.connect(db)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         lock.execute("UPDATE messages SET content = 'uncommitted'")
@@ -244,7 +255,7 @@ def test_another_profiles_store_is_refused_before_the_engine_opens(tmp_path, sta
     reader = LCMEngine(
         config=LCMConfig(database_path=str(db), allow_shared_database=shared), hermes_home=str(tmp_path / "home"))
     try:
-        lookup = key(stamp=time.time_ns() // 1_000_000)
+        lookup = key(stamp=time.time_ns() // 1_000_000, direction="a")
         expected = f"lcm:{store_id}" if found else None
         assert reader.resolve_message_key(lookup) == expected
         assert "_store" not in vars(reader)

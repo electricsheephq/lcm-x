@@ -2297,17 +2297,30 @@ Use text content as-is, use `json.dumps(content, ensure_ascii=False, sort_keys=T
 for structured content, and use the empty string for null content. Use the
 observed UTC time in milliseconds for `ms`.
 
+In `pre_llm_call`, Hermes can hold two texts for the current user message: the
+clean one in `user_message`, and the one the model sees in the last user row of
+`conversation_history` (with an image description, a quoted reply or a restart
+note, for example). LCM-X stores one or the other, depending on when it first
+reads the turn. If the two differ, make a key for each and try both.
+
 Use `b` if you stamp before storage. It returns the earliest match from 5 seconds
 before the stamp to 24 hours after it. Use `a` if you stamp after storage. It
 returns the latest match from 24 hours before the stamp to 5 seconds after it.
 Both windows include their endpoints and use the exact session ID. Under `a`,
 a copy stored again at a restart can be the answer. It holds the same text.
 
-Messages with an embedded base64 image, text with lone surrogates, and messages
-containing secrets when `sensitive_patterns_enabled` is on can remain unresolved
-because storage changes the content. The lookup also leaves messages unresolved
+An answer names a stored message with the same session, role and text. If that
+text occurs more than once in the window, it can be another occurrence: a "Done."
+repeated within 5 seconds of the stamp, or an earlier or later one when the
+message itself was not stored with the same text.
+
+Some messages can remain unresolved because storage changes the content: text of
+more than about 100,000 characters or 25,000 tokens, tool results over the
+configured threshold (12,000 characters by default), embedded base64 data, runaway
+repeated assistant output, text with lone surrogates, and secrets when
+`sensitive_patterns_enabled` is on. The lookup also leaves messages unresolved
 if LCM-X stores them under another session ID, such as after the host starts a
-new session, or if LCM-X does not store them.
+new session, joins them with the next user message, or does not store them.
 
 One lookup reads at most 5,000 messages of the session, starting at the stamp's
 side of the window. A match behind more messages than that stays unresolved, so
