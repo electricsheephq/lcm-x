@@ -427,7 +427,9 @@ def _main(argv, command):
     stage0_embed.arguments(commands)
     stage0_local.arguments(commands)
     stage0_reading = commands.add_parser("stage0-read")
-    stage0_reading.add_argument("--record", required=True, type=Path)
+    which = stage0_reading.add_mutually_exclusive_group(required=True)
+    which.add_argument("--record", type=Path)
+    which.add_argument("--partial", type=Path, help="partial.json of a stage0 that was cut short")
     stage0_reading.add_argument("--voyage-record", type=Path)
     stage0_reading.add_argument("--split-seed", required=True, type=int)
     stage0_reading.add_argument("--out", required=True, type=Path)
@@ -508,8 +510,10 @@ def _main(argv, command):
 
 
 def _interrupted(command=None):
-    print("memory experiment interrupted; " + ("remove its private working copy, or name new folders, before running it again"
-          if command == "stage0-local" else "run the same command to continue the run"), file=sys.stderr)
+    print("memory experiment interrupted; " + {
+        "stage0-local": "remove its private working copy, or name new folders, before running it again",
+        "stage0": "name new output and work folders before running it again; what it has counted is in partial.json, if that is there",
+    }.get(command, "run the same command to continue the run"), file=sys.stderr)
     return 130
 
 
