@@ -27,6 +27,7 @@ from hermes_lcm.rollup_store import RollupStore
 SCOPE = "S"
 SETTING = "auxiliary.compression.max_concurrency"
 WORKER = "lcm-rollup-maintenance"
+ORDER = "by name and in this order: missing days, then `week`, then `month`, each with `apply`"
 TODAY = datetime.now(timezone.utc).date()
 MONDAY = TODAY - timedelta(days=TODAY.weekday() + 14)
 TUESDAY = MONDAY + timedelta(days=1)
@@ -366,7 +367,7 @@ def test_status_names_the_setting_on_both_surfaces_only_when_it_applies(make, ho
     assert status.pop("automatic_builds") == f"off: {SETTING} is 1"
     for part in (f"automatic_builds: off: {SETTING} is 1", "one compression call at a time", "2 or more",
                  "remove the line", "no restart is needed", "`/lcm rollups rebuild` still works",
-                 "missing days first with `/lcm rollups rebuild day <date> apply`", "not `all`"):
+                 ORDER):
         assert part in text
     _slots(home, 2)
     plain_status, plain_text = both()
@@ -407,18 +408,39 @@ def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model, ap
     assert "status: complete" in text and f"- day {MONDAY.isoformat()}: ready" in text and model.calls
 
 
-def test_rebuild_command_says_what_no_later_pass_finishes(make, home, model):
-    engine = make()
-    _leaf(engine, MONDAY, "monday fact" + PAD)
-    advice = "build missing days first with `/lcm rollups rebuild day <date> apply`, then name `week` or `month` itself"
-    deferred = handle_lcm_command(f"rollups rebuild week {MONDAY} apply", engine)
-    assert "deferred" in deferred and advice in deferred
-    assert "note:" not in handle_lcm_command(f"rollups rebuild day {MONDAY} apply", engine)
-    assert "note:" not in handle_lcm_command(f"rollups rebuild week {MONDAY} apply", engine)  # now it is built
-    bounded = handle_lcm_command(f"rollups rebuild all {MONDAY} apply", engine)
-    assert "bounded; not attempted" in bounded and advice in bounded
+@MODES
+def test_rebuild_command_says_what_no_later_pass_finishes(make, home, model, first_level):
+    engine = make(rollup_from_first_level=first_level)
+    day = (TODAY.replace(day=1) - timedelta(days=1)).replace(day=15)
+    _leaf(engine, day, "a fact" + PAD)
+    note = f"note: no background pass renews rollups here; next, {ORDER}; if nothing is missing, run the same command again"
+
+    def rebuild(kind):
+        return handle_lcm_command(f"rollups rebuild {kind} {day} apply", engine)
+
+    deferred = rebuild("week")
+    assert "deferred" in deferred and note in deferred
+    assert note in rebuild("day")  # the day is ready, its week and month are not
+    assert note in rebuild("week")
+    text = rebuild("month")
+    assert "status: complete" in text and "note:" not in text  # nothing is left outdated
+    text = rebuild("day")  # takes the ready week and month out of use
+    assert "status: complete" in text and note in text
+    bounded = rebuild("all")
+    assert "bounded; not attempted" in bounded and note in bounded
+    if first_level:  # the older builder keeps such a short source as it is
+        model.hook = lambda call: "too long " * 4000  # the model fails, no day is missing
+        text = rebuild("week")
+        assert "deferred" in text and note in text
+        model.hook = None
     _slots(home, 2)
-    assert "note:" not in handle_lcm_command(f"rollups rebuild all {MONDAY}", engine)
+    assert "note:" not in rebuild("day") and "note:" not in rebuild("all")
+
+
+@pytest.mark.parametrize(("kind", "orders"), [("day", False), ("week", True), ("month", True), ("all", True)])
+def test_the_warning_before_the_start_names_the_order(make, home, model, kind, orders):
+    text = handle_lcm_command(f"rollups rebuild {kind} {MONDAY}", make())
+    assert "status: not started" in text and (ORDER in text) is orders and model.calls == []
 
 
 @pytest.mark.parametrize("apply", ["", " apply", " --apply"])

@@ -858,7 +858,8 @@ and logs one warning that names the old and the new zone. Before that pass `lcm_
 summaries with the reason `time_zone`. After it, each section of an answer uses a rollup that is ready
 or summaries with the usual reasons, such as `rollups_unavailable` or `stale`. So a missing `time_zone`
 reason does not mean that the rebuild is done; `/lcm rollups` counts what is left for the current
-session. The rebuild costs about one model call for each period with content and follows the usual
+session. Except where Hermes allows [one compression call at a time](#rollups-one-compression-call), background passes
+do the rebuild. It costs about one model call for each period with content and follows the usual
 build limits; periods without content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
 `/lcm rollups rebuild` then takes a local date and prints the zone.
 
@@ -1142,11 +1143,12 @@ works at `1` too: it first warns that a compaction may have to wait and prints
 the same command with `apply`, which starts the rebuild. On other profiles
 `apply` is accepted and changes nothing.
 
-At `1` no later pass finishes what the command leaves open. A week or month whose
-days are not built is only deferred, and `all` builds its day and week again each
-time without reaching the month at the default build limit. So build the missing
-days first with `/lcm rollups rebuild day <date> apply`, then name `week`
-itself, then `month`. After a change of time zone all rollups on such a profile are
+At `1` no later pass finishes what the command leaves open. A rebuilt day leaves
+its week and month outdated. A week or month whose days are not built is only
+deferred, and `all` builds its day and week again each time without reaching the
+month at the default build limit. So rebuild by name and in this order: missing
+days with `/lcm rollups rebuild day <date> apply`, then `week`, then `month`. If
+nothing is missing and a build failed, run the same command again. After a change of time zone all rollups on such a profile are
 outdated until you rebuild them this way.
 
 LCM-X reads this value from the profile's own `config.yaml` as written. `true`, a
@@ -1236,7 +1238,8 @@ day rebuild makes it stale. Readers fall back to its days.
 passes finish a week or month that the rebuild deferred or did not attempt only
 if the period lies entirely inside the window. For a period outside the window,
 run the rebuild for that week or month again once its days are ready, or set the
-look-back to 0.
+look-back to 0. Where Hermes allows [one compression call at a time](#rollups-one-compression-call), no automatic pass
+finishes them.
 
 An idle week spanned only by a merged summary has no day row and gets no rollup.
 Discovery checks the day's sources and a builder checks the summary frontier.
@@ -1321,7 +1324,8 @@ attempted)`. A later maintenance pass rebuilds them with the current summary
 model and prompt once the periods are closed and eligible, except where
 [one compression call at a time](#rollups-one-compression-call) is allowed. To apply a changed
 summary model, prompt, or instructions to unchanged sources across all three
-periods, use `rollups rebuild all` for the date. `rollups rebuild day` rebuilds
+periods, use `rollups rebuild all` for the date, except where Hermes allows
+[one compression call at a time](#rollups-one-compression-call). `rollups rebuild day` rebuilds
 the day, and the containing week and month can restore their published text
 when their sources are unchanged and their token counts fit the current ceilings.
 With `LCM_ROLLUP_FROM_FIRST_LEVEL` enabled, rebuilding a day withdraws the old

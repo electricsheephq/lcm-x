@@ -469,10 +469,7 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
 _ROLLUPS_OUTPUT_CHAR_LIMIT = 20_000
 
 
-_ONE_SLOT_REBUILD_NOTE = (
-    "build missing days first with `/lcm rollups rebuild day <date> apply`, "
-    "then name `week` or `month` itself, not `all`"
-)
+_ONE_SLOT_REBUILD_ORDER = "by name and in this order: missing days, then `week`, then `month`, each with `apply`"
 
 
 class _RollupBuildOutcome(str, Enum):
@@ -2096,7 +2093,7 @@ def _rollups_status_text(engine) -> str:
             "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
             "in the profile's config.yaml, or remove the line; no restart is needed, the next background pass builds "
             "rollups again",
-            f"note: `/lcm rollups rebuild` still works: {_ONE_SLOT_REBUILD_NOTE}",
+            f"note: `/lcm rollups rebuild` still works, {_ONE_SLOT_REBUILD_ORDER}",
         ])
     lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
@@ -2199,6 +2196,9 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "may have to wait until the rebuild ends",
             f"longest_build_per_period: {longest / 60:g} minutes, more if the model keeps sending text",
             f"note: to rebuild anyway, run `/lcm rollups rebuild {kind} {target_date.isoformat()} apply`",
+            *([] if kind == "day" else [
+                f"note: no background pass renews rollups here, so rebuild {_ONE_SLOT_REBUILD_ORDER}",
+            ]),
         ])
 
     scope = engine.current_session_id
@@ -2285,6 +2285,14 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                     detail=detail,
                 )
             )
+        # A rebuilt day outdates its week and month, and at one call at a time no pass renews them.
+        left_open = one_slot and any(
+            row is not None and str(row["status"]) in {"stale", "failed"}
+            for row, _moved in (
+                readback(period_kind, period_start.isoformat())
+                for period_kind, period_start in _rollup_period_targets("all", target_date)
+            )
+        )
     except Exception as exc:  # pragma: no cover - defensive operator surface
         return "\n".join([
             "LCM temporal rollup rebuild",
@@ -2323,11 +2331,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             if outcome.detail:
                 rendered += f" ({outcome.detail})"
         lines.append(f"- {outcome.period_kind} {outcome.period_start}: {rendered}")
-    if one_slot and any(
-        outcome.period_kind != "day" and (not outcome.attempted or outcome.outcome is _RollupBuildOutcome.DEFERRED)
-        for outcome in outcomes
-    ):
-        lines.append(f"note: no background pass finishes these periods here; {_ONE_SLOT_REBUILD_NOTE}")
+    if left_open:
+        lines.append(
+            f"note: no background pass renews rollups here; next, {_ONE_SLOT_REBUILD_ORDER}; "
+            "if nothing is missing, run the same command again"
+        )
     return "\n".join(lines)
 
 
