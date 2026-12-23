@@ -39,7 +39,7 @@ def parse(argv):
 
 
 @pytest.fixture
-def story(tmp_path, model):  # noqa: F811 - pytest injects the imported cache fixture
+def story(tmp_path, model, request):  # noqa: F811 - pytest injects the imported cache fixture
     src = tmp_path / (MARKER + "source")
     src.mkdir()
     home = src / "home"
@@ -61,7 +61,7 @@ def story(tmp_path, model):  # noqa: F811 - pytest injects the imported cache fi
         new = w.say("s", "c", "user", MARKER + " replaced rule")
         ordinary = [w.say("s", "c", "user", MARKER + f" ordinary {i}") for i in range(5)]
         last_time = clock.now
-    code, copy, out, error = call(tmp_path, db, model, "arms", processes=1)
+    code, copy, out, error = call(tmp_path, db, model, "arms", processes=1, guard_only=getattr(request, "param", False))
     assert code == 0, error
     cases = [case("fact", turn, sources=[old], answer=MARKER, answer_alt=[], question=question),
              case("superseded", turn, old=[old], new=[new], answer=MARKER, stale_answer=question),
@@ -530,6 +530,24 @@ def test_local_profile_and_record_refusals(story, fake, tmp_path, capsys):
         conn.execute("UPDATE lcm_embedding_profile SET provider='voyage'")
     assert run.main(args_for(story, tmp_path, *story.extra)) == 2
     assert MARKER not in "".join(capsys.readouterr())
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("story", [True], indirect=True)
+def test_local_worker_retry_record(story, fake, tmp_path, capsys):
+    path = story.extra[story.extra.index("--local-record") + 1]
+    saved = json.loads(path.read_text())
+    saved["batches_retried"] = 1
+    saved["worker_faults"] = [dict(kind="error", error="RuntimeError", exit=1, during="encoding",
+                                  peak_mb=42, texts=2, longest=80, batch=1, seconds=0.1)]
+    path.write_text(json.dumps(saved))
+    accepted = tmp_path / "accepted"
+    accepted.mkdir()
+    assert measure(story, accepted)["arms"]["rows"]
+    del saved["batches_retried"], saved["worker_faults"]
+    path.write_text(json.dumps(saved))
+    assert run.main(args_for(story, tmp_path, *story.extra)) == 2
+    assert "local record predates worker fault reporting; run stage0-local again" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
 

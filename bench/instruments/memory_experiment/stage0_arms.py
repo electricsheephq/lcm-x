@@ -292,6 +292,8 @@ class Arms:
             stack.enter_context(patch.object(socket, "has_ipv6", False))
             model = effective_embedding_model("fastembed", "")
             saved = decoded(args.local_record.read_text())
+            if isinstance(saved, dict) and not {"worker_faults", "batches_retried"} <= saved.keys():
+                raise RehearsalError("local record predates worker fault reporting; run stage0-local again")
             read.validate(saved, stage0_local.PUBLIC, "local record")
             profiles = conn.execute("SELECT provider, model_name, dim, task, dtype FROM lcm_embedding_profile "
                                     "WHERE active=1 AND archived_at IS NULL").fetchall()
