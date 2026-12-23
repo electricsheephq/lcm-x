@@ -17,7 +17,8 @@ The model stages use Track S's Codex Sol low lane and reader. They spend model
 calls. Set `CODEX_HOME` to an existing dedicated, signed-in Codex home. Each stage
 gets a fresh `HERMES_HOME`. The card leaves sign-in material alone. The summary
 and reader commands ignore user configuration and disable environment context,
-permissions instructions, apps instructions and skill instructions. A `config.toml`
+permissions instructions, apps instructions, skill instructions and online apps
+(`features.apps=false`). A `config.toml`
 in the Codex home must be readable TOML with only `cli_auth_credentials_store`
 and `shell_environment_policy` as permitted top-level keys. Before each
 live stage an offline `codex debug prompt-input` probe checks for leaked dates,

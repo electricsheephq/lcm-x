@@ -106,7 +106,7 @@ def fake_codex(tmp_path, monkeypatch):
     script.write_text(f"#!{sys.executable}\n" + '''import hashlib, json, os, re, sys
 from pathlib import Path
 args = sys.argv[1:]
-for key in ("include_environment_context", "include_permissions_instructions", "include_apps_instructions", "skills.include_instructions"):
+for key in ("include_environment_context", "include_permissions_instructions", "include_apps_instructions", "skills.include_instructions", "features.apps"):
     assert key + "=false" in args
     assert args[args.index(key + "=false") - 1] == "-c"
 assert os.environ["CODEX_HOME"] == os.environ["FAKE_HOME"]
@@ -146,7 +146,8 @@ def test_prompt_input(fake_codex, tmp_path, monkeypatch):
     two.mkdir()
     assert run.verify_context(tmp_path, two) == one
     assert run.load(tmp_path / "prompt-input.json") == one
-    for leak in ("current_date", '"timezone": "UTC"', "AGENTS.md instructions", date.today().strftime("%Y-%m-%d")):
+    for leak in ("current_date", '"timezone": "UTC"', "AGENTS.md instructions", date.today().strftime("%Y-%m-%d"),
+                 "mcp__codex_apps__github"):
         monkeypatch.setenv("FAKE_CONTEXT", leak)
         with pytest.raises(run.StageStop, match="forbidden"):
             run.verify_context(tmp_path, two)
