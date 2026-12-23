@@ -263,6 +263,10 @@ class Route:
         """Of the fingerprint, what the runs of one test share and a public record may hold: no login."""
         return self.fingerprint()
 
+    def login(self, test):
+        """Whether two runs of one test had the same login, told without naming it; None for a route without one."""
+        return None
+
 
 class SessionRoute(Route):
     """A route that runs one whole case and arm in one session (R1): the model calls the gate's tools itself, in a

@@ -531,15 +531,19 @@ Its public record is `readers.json`, whose allowlist has no field for a mark or 
 (those stay in the private case files); there is no `run.json`, no reading, no judge's input and no person's sheet.
 Such a run cannot go on into judging in its own folder. The record also holds what the runs of one test share: the hash
 of stage 1's build, the checkout's commit and source, and the reader's setting (its fingerprint without login and spacing).
+`login` is a code for the login, the same in two runs of one case file exactly when they had the same one (organisation and
+plan), and names none. A run is bound to one login, so A and S of a run share what the command line says of the account.
 For each session, `tool_timeouts` counts the tool answers that ended at the product's own time limit (`"timeout": true`)
 and `shortfalls` the others that report less than was asked, by reason (the fixed words of `reader.SHORTFALLS`). Of S,
 `tool_words` counts tool names, calls and expand hints left in its prompt, all words of a person or the agent or quoted
-in an answer, and `tool_renamed` the tool names that its prompt tells as "tool" in earlier answers of the product's tools.
+in an answer, `tool_renamed` the tool names that its prompt tells as "tool" in earlier answers of the product's tools, and
+`tool_fields_cut` the fields of those answers that proposed a call and were cut (`bare.OWN`, the product's own names; what an
+answer quotes of a message keeps its words).
 
 `judge` is the judging as a step of its own (`judging.py`), into a new folder: of the replies of one or more
 `--readers-only` runs (`--run`, given once for each, with their `--cases`; whole runs of that case file only), or of a file of items (`--items`, one JSON object a line: `id`, `question`,
-`expected`, `reply`, and optionally `stale` and `marks` ("marks" or "action marks"); any other key is refused, so a
-list of the right marks has to stay apart). `--judge-text FILE` gives the judge's whole instruction in place of the
+`expected`, `reply`, and optionally `stale`; any other key is refused, so a
+list of the right marks has to stay apart, and the marks offered are those a run's reply would get). `--judge-text FILE` gives the judge's whole instruction in place of the
 built-in one. All items go in one random order, whatever their run. The public record `judge.json` names a reply by its
 random id and holds the hash of the items, of the text and of each run's `readers.json`; which case and set-up an id
 belongs to stands only in the runs' private files. The replies of runs that code marked do not go to the judge; they

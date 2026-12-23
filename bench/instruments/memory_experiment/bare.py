@@ -32,10 +32,15 @@ SYSTEM_CUTS = tuple((re.compile(pattern), text) for pattern, text in (
     (r"Tools: lcm_[^\n]*? recovers? details\. ", ""),
     (r'[:;] lcm_expand\(externalized_ref="R"\) returns it', ""),
 ))
-# The fields of a tool's own answer that may say how to call it again.
-FIELD = re.compile(r'"(\w*_hint|load_rest|\w*_note)"\s*:\s*')
-NESTED = re.compile(r'(?:_hint|load_rest|_note)\\+"')
-STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
+# The product's own fields that may say how to call a tool again (the tests take the names from the product). A name that
+# only ends like one of them is no field of the product: a message may be JSON itself.
+OWN = ("expand_hint", "externalized_expand_hint", "session_hint", "load_rest", "externalized_note", "scope_note",
+       "search_terms_note", "shortened_sections_note", "proactive_recall_note", "sweep_note")
+FIELD = re.compile(rf'"({"|".join(OWN)})"\s*:\s*')
+# What a harness puts around a whole answer, up to the text that is the answer. No other text inside an answer is
+# opened: it quotes a stored message, whose words stay.
+ENVELOPE = re.compile(r'\s*(?:(?:\{\s*"content"\s*:\s*)?\[?\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*|'
+                      r'\{\s*"result"\s*:\s*)?(?=")')
 DECODER = json.JSONDecoder()
 
 
@@ -83,41 +88,42 @@ def is_call(value):
 
 
 def without_calls(text):
-    """A tool's answer (JSON, perhaps with JSON inside its texts) without the fields that propose a call; a hint
-    that holds a summary's topics stays."""
-    if NESTED.search(text):
-        def inner(found):
-            if not NESTED.search(found.group()):
-                return found.group()
-            try:
-                held = json.loads(found.group())
-            except ValueError:
-                return found.group()
-            kept = without_calls(held)
-            return found.group() if kept == held else json.dumps(kept, ensure_ascii=found.group().isascii())
-        text = STRING.sub(inner, text)
-    parts, at = [], 0
+    """(a tool's answer without the product's fields that propose a call, how many fields went). A hint that holds a
+    summary's topics stays, and so does all that the answer quotes."""
+    if around := ENVELOPE.match(text):
+        try:
+            held, end = DECODER.raw_decode(text, around.end())
+        except (ValueError, RecursionError):  # cut short: what is left in it is counted (``left``)
+            held = None
+        if isinstance(held, str):
+            kept, cut = without_calls(held)
+            quoted = json.dumps(kept, ensure_ascii=text.isascii()) if cut else text[around.end():end]
+            return text[:around.end()] + quoted + text[end:], cut
+    parts, at, cut = [], 0, 0
     for found in FIELD.finditer(text):
         if found.start() < at:  # inside a value already cut
             continue
         try:
             value, end = DECODER.raw_decode(text, found.end())
-        except (ValueError, RecursionError):  # an answer cut short: what is left of it is counted (``left``)
+        except (ValueError, RecursionError):
             continue
         if not (is_call(value) or found[1].endswith("_note") and isinstance(value, str) and names().search(value)):
             continue
         before, after = text[at:found.start()], re.compile(r"\s*,\s*").match(text, end)
         shorter = re.sub(r"\s*,\s*$", "", before)
         parts.append(shorter)
-        at = after.end() if shorter == before and after else end
-    return "".join(parts) + text[at:]
+        at, cut = after.end() if shorter == before and after else end, cut + 1
+    return "".join(parts) + text[at:], cut
 
 
 def answer(text, tool):
-    """(the text of a tool's answer in the history, how many tool names in it became "tool"). One of the product's own
-    tools wrote its hints and names itself; any other answer is a message like the rest."""
+    """(the text of a tool's answer in the history, how many tool names in it became "tool", how many fields were cut).
+    One of the product's own tools wrote its hints and names itself; any other answer is a message like the rest."""
     text = message(text, "tool")
-    return names().subn("tool", without_calls(text)) if tool_name(tool) != tool else (text, 0)
+    if tool_name(tool) == tool:
+        return text, 0, 0
+    text, cut = without_calls(text)
+    return *names().subn("tool", text), cut
 
 
 def left(text):

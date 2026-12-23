@@ -220,6 +220,7 @@ class Prompt:
     sections: dict
     tools: list
     renamed: int = 0  # set-up S: tool names in earlier answers of the product's tools, told as "tool"
+    cut: int = 0      # and the fields of those answers that proposed a call, cut
 
     @property
     def system(self):
@@ -402,22 +403,22 @@ class Moment:
         return self._tail_rows
 
     def bare_tail(self, store_ids):
-        """(the tail as set-up S shows it, the tool names in answers of the product's tools that became "tool"); its
-        messages are read again: only S needs them, and only a tail's few."""
+        """(the tail as set-up S shows it, the tool names in answers of the product's tools that became "tool", the
+        fields cut from them); its messages are read again: only S needs them, and only a tail's few."""
         from hermes_lcm.message_content import normalize_content_value
 
-        lines, renamed = [], 0
+        lines, renamed, cut = [], 0, 0
         for store_id in store_ids:
             row = self.conn.execute("SELECT role, content, tool_calls, tool_name, tool_call_id FROM messages "
                                     "WHERE store_id = ?", (store_id,)).fetchone()
             text = normalize_content_value(row[1]) or ""
             if row[0] == "tool":
-                text, n = bare.answer(text, row[3] or self.called(store_id, row[4]))
-                renamed += n
+                text, n, fields = bare.answer(text, row[3] or self.called(store_id, row[4]))
+                renamed, cut = renamed + n, cut + fields
             else:
                 text = bare.message(text, row[0])
             lines.append(line(row, bared=text))
-        return "\n\n".join(lines), renamed
+        return "\n\n".join(lines), renamed, cut
 
     def called(self, store_id, call_id):
         """The tool behind an answer stored without a tool's name: that of the call with the same id."""
@@ -511,13 +512,13 @@ def render(moment, found, arm_name, case, tools):
     if arm_name in found.refused:
         raise Refused(found.refused[arm_name])
     arm = SETUPS[arm_name]
-    tail, renamed = (found.tail_text(arm), 0) if arm.tools else moment.bare_tail(found.tail)
+    tail, renamed, cut = (found.tail_text(arm), 0, 0) if arm.tools else moment.bare_tail(found.tail)
     sections = {"system": system_text(moment.t_time, arm), "note": note_for(arm),
                 "summaries": summaries(moment, found.nodes, arm),
                 "extra": extra_text(arm, case, moment.t_time),
                 "tail": tail,
                 "question": QUESTION_HEAD + found.question}
-    shown = Prompt(sections, tools, renamed)
+    shown = Prompt(sections, tools, renamed, cut)
     if shown.tokens() > found.window - found.answers:  # held, not only planned
         raise Refused(OVER)
     return shown
