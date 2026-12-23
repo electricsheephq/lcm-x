@@ -194,7 +194,7 @@ def answer(content, **fields):
     ("K071", "The list:\nK071\nand more", True), ('the "blue" door', 'It is the "blue" door.', True), ("Zürich", "in Zürich", True),
     ("東京", "to 東京 .", True), ("blue door", "the >>>blue<<< door", True), ("Müller", json.dumps({"to": "a\nMüller"}), True),
     ("40", "It is 40.", True), ("40", "It is 40 or 41", True), ("40", "It is 40.5 or 1,040 or 40 000 or 12:40 or 2027-01-40", False),
-    ("40", "no number", False), ("K071", "no code", False), ("8000", "no number", False),
+    ("40", "no number", False), ("K071", "no code", False),
     ("17:30", "from 17:30-18:30", True), ("18:30", "from 17:30-18:30", True), ("09:15", "at 09:15:00 sharp", True),
     ("2026-03-05", "2026-03-05T09:15:00", True), ("09:15", "2026-03-05T09:15:00", True), ("40", "10,40,50", True),
     ("50", "10,40,50", True), ("50", "7" * 5000 + "-8 or 50", True), ("40", "40-50", True), ("40", "40-500", True), ("50", "40/50", False), ("10,40,50", "10,40,50", True),
@@ -208,6 +208,13 @@ def test_a_miss_of_A_is_read_in_the_opened_answer(value, content, held):
         assert verdict.miss(case, {"exchange": [{"result": text}]}) == verdict.MISSES[2 if held else 1], text
     assert verdict.miss(case, {"exchange": [{"result": answer("no word of it", store_id=7)}]}) == verdict.MISSES[2]
     assert verdict.miss(case, {"exchange": []}) == verdict.MISSES[0]
+
+
+def test_the_harness_own_note_in_a_cut_answer_is_no_stored_text():
+    for value, held in (("8000", False), ("K071", True)):
+        text = '{"hits": [{"snippet": "The code K071 and so' + reader.CUT.format(cap=8000, how="")
+        case = {"kind": "old fact", "question": "Q?", "expected": value, "holds": 7}
+        assert verdict.miss(case, {"exchange": [{"result": text}]}) == verdict.MISSES[2 if held else 1]
 
 
 def test_a_saved_results_preview_and_a_calls_arguments_are_stored_words():
