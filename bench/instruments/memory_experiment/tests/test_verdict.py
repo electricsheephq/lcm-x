@@ -457,6 +457,32 @@ def test_the_page_says_no_more_than_was_decided(story, tmp_path):
     text = verdict.render(found)
     assert "Largest group among A's misses: searched and not found\n" in text and "G minus A: G was not run" in text
     assert "A's misses: searched and not found 2; found and not used 1. Beside these groups, a case without an answer: 9" in text
+    for undecided in (verdict.CHANGED, verdict.DISAGREE, verdict.SECOND):
+        text = verdict.render({**found, "result": undecided})
+        assert "By judge 1 alone: win." in text and "Largest group" not in text
+
+
+def test_the_commands_after_the_readers_take_what_the_check_fixes(story, blocks, tmp_path):
+    """Their options, on runs of the scripted reader, which no test of the rules is: the record names it, and the steps after
+    it stop. Without the page, the judge's text or the seed no check is made."""
+    text = tmp_path / "text"
+    text.write_text(f"  {TEXT}\n", encoding="utf-8")
+    files = (*[part for block in blocks for part in ("--run", block)], "--cases", story.path, "--left-out", story.list)
+    fixed = ("--page", PAGE, "--judge-text", text, "--sheet-seed", 11)
+    for i in (0, 2, 4):
+        done = command(tmp_path, "check", *files, "--out", tmp_path / "check", *fixed[:i], *fixed[i + 2:])
+        assert done.returncode == 2 and "arguments are not valid" in done.stderr and not (tmp_path / "check").exists()
+    done = command(tmp_path, "check", *files, "--out", tmp_path / "check", *fixed, "--replaced", blocks[0])
+    assert done.returncode == 2 and "each once" in done.stderr
+    done = command(tmp_path, "check", *files, "--out", tmp_path / "check", *fixed)
+    assert done.returncode == 1 and "FAILED: every run used its named model and effort" in done.stdout, done.stderr
+    record = json.loads((tmp_path / "check").read_text(encoding="utf-8"))
+    assert (record["judge_text_sha256"], record["sheet_seed"]) == (sha256(TEXT.encode()).hexdigest(), 11)
+    later = (*files, "--check", tmp_path / "check", "--judged", tmp_path, "--out", tmp_path / "out")
+    for step in (("second-sheet", *later), ("verdict", *later, "--sheet", tmp_path, "--filled", text, "--page", PAGE,
+                                            "--accept-code-change", "why", "--marked-by", "a", "--questions-by", "b")):
+        done = command(tmp_path, *step)
+        assert done.returncode == 2 and "did not pass" in done.stderr
 
 
 def test_a_verdict_needs_the_readers_own_code_in_every_step(story, tmp_path, monkeypatch):
@@ -517,8 +543,7 @@ def test_only_the_judge_the_check_fixed_is_paid(story, blocks, tmp_path, monkeyp
                 judge_all(tmp_path / "judged", items, judge, source, judges=judges)
     assert not (tmp_path / "judged").exists() and [pair["judge_model"] for pair in before_judging.JUDGES] == [
         "claude-sonnet-5-6", "claude-opus-5-6"]
-    assert source["own"]["wanted"] == {"judge_text_sha256": sha256(TEXT.encode()).hexdigest(), "program": None,
-                                       "checkout_source": chain.checkout_source()}
+    assert source["own"]["wanted"] == {"judge_text_sha256": sha256(TEXT.encode()).hexdigest(), "program": None}
 
 
 def test_the_sheet_is_the_one_draw_the_check_fixed(story, tmp_path):

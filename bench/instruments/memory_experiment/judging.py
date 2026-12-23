@@ -164,8 +164,7 @@ def run_items(runs, cases_path, check_path=None):
         raise RehearsalError("the runs' replies do not add up to their set-ups and cases")
     marks.BLIND.shuffle(items)  # no run's replies stand together
     own = {"place": place, **({"folders": list(runs), "wanted": {
-        "judge_text_sha256": check["judge_text_sha256"], "program": loaded[0][0].get("program"),
-        "checkout_source": loaded[0][0]["checkout_source"]}} if check_path else {})}
+        "judge_text_sha256": check["judge_text_sha256"], "program": loaded[0][0].get("program")}} if check_path else {})}
     return items, {"runs": hashes, "by_code": by_code, "counts": counts, "own": own,
                    **({"check_sha256": digest(check_path)} if check_path else {})}
 

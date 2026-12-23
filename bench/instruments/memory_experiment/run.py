@@ -638,8 +638,6 @@ def _run(args):
                     judging.run_items(args.run, args.cases, args.check)
                 record = judging.judge_folder(args.out, items, JUDGES[args.judge](args), source)
                 report, failed = f"{record['items']} replies judged, {record['failed']} judgings failed\n", record["failed"] > 0
-                if source and record["checkout_source"] != source["own"]["wanted"]["checkout_source"]:
-                    report += "THE CODE CHANGED since the readers ran: no verdict without --accept-code-change and its reason\n"
             elif args.command == "effort-trial":
                 from .reader import check_spacing
                 from .trial import EFFORTS, trial
