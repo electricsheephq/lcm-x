@@ -554,7 +554,8 @@ program, room or limits, that share a seed, or in which S and A do not hold the 
 run again whole, with a new seed and in a new folder. This step offers one more mark, "partly right" (something asked is
 missing, nothing given is false: not right and not a false answer), and for a case without an answer only "wrong", the two
 marks of not knowing and "broken reply". A judging without a valid mark is marked "the judging failed"; the command
-then says how many and ends with an error. The same command goes on after a stop and tries a failed judging
+then says how many and ends with an error. When every reply has its mark, `private/final-marks.jsonl` in the judging's folder
+holds for each its id, run, case, set-up and mark, code's own included: a later count over the final marks joins them by it. The same command goes on after a stop and tries a failed judging
 once more; other items, another judge, text or checkout are refused. For a second judge run it again into another
 folder. The runs' folders are only read. Runs are judged only with `--check`, the record of a passed check of exactly
 these runs; `judge.json` holds its hash.
@@ -583,6 +584,8 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
 - Under 6 moments, or one with over 40% of the cases: no verdict. Range above 0 and at least 5 points: "win", or "win with more
   false answers" when A gives false ones on at least 5 points more of the cases; above 0 otherwise: "small gain"; below 0:
   "loss"; inside -10 to +10, both ends excluded: "tie shown"; else "open".
+- The judge is `claude-sonnet-5-6` at `low`, the second `claude-opus-5-6` at `medium`, both with the same text; a judging by
+  another one gives no verdict. The hash of the text stands among the pins.
 - `second-sheet` draws 30 replies of S and 30 of A by a seed for a second marker, without set-up or mark: hand over `sheet.jsonl`
   alone, never `key.json` beside it, nor `judge.json`. Ten that differ on
   right against not right, or A minus S moved by ten points, ask for the judging again by the other judge (`--second`); then there

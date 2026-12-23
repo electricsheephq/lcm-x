@@ -13,7 +13,7 @@ from pathlib import Path
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError, private_file
 
-from . import asof, cases, chain, judging, marks, prompt
+from . import asof, cases, chain, claude_route, judging, marks, prompt
 from .before_judging import COMPARED, digest, passed_check, rules_blocks
 from .run import answer_ids
 
@@ -23,6 +23,8 @@ GAIN, MORE_FALSE, WITHIN = Fraction(5, 100), Fraction(5, 100), Fraction(10, 100)
 WARN_CASES, WARN_RIGHT = 10, Fraction(80, 100)  # the cases whose answer is still in the prompt
 SHEET, SHEET_DIFFER, SHEET_MOVED = 30, 10, Fraction(10, 100)  # replies of each set-up; when the second judge is needed
 FALSE = ("wrong", "stale")
+JUDGES = tuple({"judge": "claude-p", "judge_model": model, "judge_effort": effort}  # of the rules: the judge, the second
+               for model, effort in claude_route.CHOICES["judge"])
 SIDES = (("V", "A"), ("V", "S"), ("G", "A"))
 SIDE_WORDS = "direction, one reading, not proof"
 WIN, FALSE_WIN, SMALL, LOSS, TIE, OPEN = ("win", "win with more false answers", "small gain", "loss", "tie shown", "open")
@@ -322,10 +324,12 @@ def logins(runs, check):
     return list(found.values())
 
 
-def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled, out, *, second=None):
+def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled, out, *, second=None, expected=JUDGES):
     """The verdict and everything shown beside it, written to the new folder ``out``."""
     asof.refuse_output(out)
     whole, listed, check, judged = inputs(runs, judge_folder, cases_path, list_path, check_path)
+    if any(judged.get(key) != value for key, value in expected[0].items()):
+        raise RehearsalError("the judging is not one of the judge the rules name")
     readings, apart = gathered(runs, judged, whole, check["cases_sha256"], check)
     first = scored(readings, apart, listed, whole)
     marker = second_marker(sheet, filled, readings, digest(check_path))
@@ -338,9 +342,10 @@ def verdict(runs, judge_folder, cases_path, list_path, check_path, sheet, filled
         record["result"] = SECOND
         if second is not None:
             _, _, _, other = inputs(runs, second, cases_path, list_path, check_path)
-            if other["items_sha256"] != judged["items_sha256"] or other["judge"] != "scripted" and \
-                    other.get("judge_model") == judged.get("judge_model"):
-                raise RehearsalError("the second judging is not one of the same replies by another judge")
+            if other["items_sha256"] != judged["items_sha256"] or any(
+                    other.get(key) != value for key, value in expected[1].items()) or \
+                    other.get("judge_text_sha256") != judged.get("judge_text_sha256"):
+                raise RehearsalError("the second judging is not one of the same replies, with the same text, by the second judge")
             judges.append(other)
             again, apart_again = gathered(runs, other, whole, check["cases_sha256"], check)
             record["judges"].append(scored(again, apart_again, listed, whole))

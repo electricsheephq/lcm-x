@@ -17,6 +17,7 @@ from . import chain, marks, prompt, reader
 from .run import case_snapshot
 
 PUBLIC, INPUT = "judge.json", "judge-input.jsonl"
+FINAL = "final-marks.jsonl"  # private: each marked reply's id with its run, case, set-up and mark, once all marks are there
 
 
 def reply_id(value):
@@ -134,12 +135,12 @@ def fates(record, held):
 def run_items(runs, cases_path, check_path=None):
     """The replies of runs that stopped after their readers, but those that code has marked; and what the public record
     says of the rest, so that every case of every set-up is accounted for: the marks code gave, with run, case and
-    set-up, and the counts. ``check_path``: the record of the check between readers and judge (``before_judging``); the
+    set-up, and the counts; under "place", for a private file alone, where each reply with a mark belongs. ``check_path``: the record of the check between readers and judge (``before_judging``); the
     command and the verdict ask for it."""
     from .before_judging import digest, passed_check
 
     cases, cases_sha = case_snapshot(cases_path)
-    items, by_code, counts = [], [], {"set_ups_times_cases": 0, **dict.fromkeys(FATES, 0)}
+    items, by_code, place, counts = [], [], [], {"set_ups_times_cases": 0, **dict.fromkeys(FATES, 0)}
     loaded = [whole_run(run, cases_sha) for run in runs]
     hashes = [sha for *_, sha in loaded]
     check = passed_check(check_path, hashes, cases_sha) if check_path else {"apart": []}
@@ -149,6 +150,8 @@ def run_items(runs, cases_path, check_path=None):
         pending, ids = {}, {}
         for i, arm, line, fate in fates(record, held):
             counts[fate] += 1
+            if fate in ("for_the_judge", "marked_by_code"):
+                place.append({"id": line["id"], "run": sha, "case": i, "set_up": arm, "mark": line["entry"].get("mark")})
             if fate == "marked_by_code":
                 by_code.append({"run": sha, "case": i, "set_up": arm, "mark": line["entry"]["mark"]})
             elif fate == "for_the_judge":
@@ -158,14 +161,17 @@ def run_items(runs, cases_path, check_path=None):
     if counts["set_ups_times_cases"] != sum(counts[fate] for fate in FATES):
         raise RehearsalError("the runs' replies do not add up to their set-ups and cases")
     marks.BLIND.shuffle(items)  # no run's replies stand together
-    return items, {"runs": hashes, "by_code": by_code, "counts": counts,
+    return items, {"runs": hashes, "by_code": by_code, "counts": counts, "place": place,
                    **({"check_sha256": digest(check_path)} if check_path else {})}
 
 
 @reader.INTERRUPTS.counted()
 def judge_folder(out, items, judge, source=None):
     """Every item to the judge once, into ``out``; the same call continues a stopped judging, pays only what is left
-    and tries a failed judging once more. ``source``: what ``run_items`` says of the runs. Returns the public record."""
+    and tries a failed judging once more. ``source``: what ``run_items`` says of the runs. Returns the public record. When
+    every reply of runs has its mark, ``FINAL`` is written beside the private marks: what a later count joins them by."""
+    source = dict(source or {})
+    place = source.pop("place", None)
     if not chain.judging_route(judge):
         raise RehearsalError("a judging names its judge route")
     ids = [item["id"] for item in items]
@@ -189,7 +195,7 @@ def judge_folder(out, items, judge, source=None):
         text = getattr(judge, "text", None)
         record = {"judge": judge.name, "items_sha256": state["items_sha256"], "items": len(items),
                   **chain.runs_on(judge), "checkout_source": state["checkout_source"],
-                  **(source or {}), "failed": sum("cause" in judged[i] or not judged[i]["mark"] for i in ids),
+                  **source, "failed": sum("cause" in judged[i] or not judged[i]["mark"] for i in ids),
                   **({"judge_text_sha256": sha256(text.encode()).hexdigest()} if text else {}),
                   "marks": [{"id": i, **chain.judged_usage(judged[i]), **chain.judged_mark(judged[i], marks.JUDGING_FAILED)} for i in sorted(ids)],
                   "judgings_repeated": 0, **chain.audit_of(private)}
@@ -200,4 +206,8 @@ def judge_folder(out, items, judge, source=None):
         if (private / "abandoned.json").exists():
             record["abandoned"] = chain.abandoned_record(private)
         chain.publish(out, PUBLIC, record, RECORD)
+        if place is not None and not record["failed"]:
+            with chain.whole(private / FINAL) as stream:
+                marks.write_lines(stream, [{**row, "mark": row["mark"] or judged[row["id"]]["mark"]}
+                                           for row in sorted(place, key=lambda row: row["id"])])
     return record

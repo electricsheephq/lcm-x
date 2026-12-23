@@ -22,6 +22,7 @@ places = fixtures.places
 route_built = fixtures.built
 ONE = {"answers": 1500, "reserve": 100}  # small rooms, so that a short story reaches past them
 SCRIPTED = ({"reader": "scripted"}, {"reader": "scripted"})
+JUDGED = ({"judge": "scripted"}, {"judge": "scripted"})
 G = 7
 IDK = "I don't know."
 
@@ -274,7 +275,7 @@ def way(story, tmp_path, a, s, *, judge=Marker, person=None, apart=None, second=
     if second:
         judging.judge_folder(tmp_path / "second", items, second(), source)
     text = verdict.verdict(*files, tmp_path / "sheet", tmp_path / "filled", tmp_path / "out",
-                           second=tmp_path / "second" if second else None)
+                           second=tmp_path / "second" if second else None, expected=JUDGED)
     return text, json.loads((tmp_path / "out" / "verdict.json").read_text(encoding="utf-8"))
 
 
@@ -314,6 +315,55 @@ def test_the_text_shows_every_mark_beside_the_verdict_and_the_other_reader_apart
     apart = record["judges"][0]["tables"]["counted new cases, the other reader"]
     assert (apart["A"]["sessions"], apart["S"]["sessions"]) == (3 * G, 3 * G) and apart["S"]["right"] == 2 * G
     assert record["judges"][0]["range"]["cases"] == 3 * G and len(record["pins"]["apart"]) == 1
+
+
+def test_only_the_judges_of_the_rules_give_a_verdict(story, tmp_path):
+    """Another judge, or the second one with another text, is refused; the pairs are the ones the rules name."""
+    class Kind(Marker):
+        def mark(self, item):
+            return "right" if "right" in item["marks"] else marks.UNKNOWING[0]
+    assert [tuple(judge.values()) for judge in verdict.JUDGES] == [
+        ("claude-p", "claude-sonnet-5-6", "low"), ("claude-p", "claude-opus-5-6", "medium")]
+    way(story, tmp_path, know, never, person=Kind, second=Kind)
+    runs = [tmp_path / f"block-{seed}" for seed in (1, 2, 3)]
+    files = (runs, tmp_path / "judged", story.path, story.list, tmp_path / "check", tmp_path / "sheet", tmp_path / "filled")
+    with pytest.raises(RehearsalError, match="the judge the rules name"):
+        verdict.verdict(*files, tmp_path / "x", second=tmp_path / "second")
+    path = tmp_path / "second" / judging.PUBLIC
+    whole = json.loads(path.read_text(encoding="utf-8"))
+    for expected, change in (((JUDGED[0], verdict.JUDGES[1]), {}), (JUDGED, {"judge_text_sha256": "0" * 64})):
+        path.write_text(json.dumps({**whole, **change}), encoding="utf-8")
+        with pytest.raises(RehearsalError, match="same text, by the second judge"):
+            verdict.verdict(*files, tmp_path / "x", second=tmp_path / "second", expected=expected)
+
+
+def test_a_later_count_can_join_every_final_mark_from_one_file(story, tmp_path):
+    """Id, run, case, set-up and mark of every reply with a mark, code's own too; nothing of it in the public record,
+    and no such file while a judging is missing."""
+    class Fails(Marker):
+        broken = True
+
+        def mark(self, item):
+            if Fails.broken and "shed 0" in item["question"]:
+                raise ValueError("made up")
+            return super().mark(item)
+    runs = ask(story, tmp_path, exact, know)
+    before_judging.check(runs, [], story.path, story.list, tmp_path / "check", expected=SCRIPTED)
+    items, source = judging.run_items(runs, story.path, tmp_path / "check")
+    place = tmp_path / "judged" / chain.PRIVATE / judging.FINAL
+    assert judging.judge_folder(tmp_path / "judged", items, Fails(), source)["failed"] and not place.exists()
+    Fails.broken = False
+    record = judging.judge_folder(tmp_path / "judged", items, Fails(), source)
+    rows = [json.loads(text) for text in place.read_text(encoding="utf-8").splitlines()]
+    given = {row["id"]: row["mark"] for row in record["marks"]}
+    held = {}
+    for run_ in runs:
+        _, lines, sha = judging.whole_run(run_, chain.case_snapshot(story.path)[1])
+        held.update({line["id"]: {"run": sha, "case": i, "set_up": arm, "mark": line["entry"].get("mark") or given[line["id"]]}
+                     for i, arms in lines.items() for arm, line in arms.items()})
+    assert {row.pop("id"): row for row in rows} == held and len(rows) == len(held) == len(given) + len(record["by_code"])
+    assert record["by_code"] and given and place.stat().st_mode & 0o777 == 0o600
+    assert "place" not in record and not any(set(row) & {"case", "set_up"} for row in record["marks"])
 
 
 def test_the_second_judge_decides_with_the_first_when_the_second_marker_differs(story, tmp_path):
