@@ -870,7 +870,8 @@ def _finish_register_plugin(
     registered_home = _normalize_home_path(hermes_home)
 
     def _unloaded_hook_home() -> str:
-        return _normalize_home_path(getattr(engine, "_hermes_home", "") or registered_home)
+        raw = getattr(engine, "_hermes_home", "") or registered_home
+        return registered_home if str(raw) == registered_home else _normalize_home_path(raw)
 
     def _hook_profile_scope() -> tuple[bool, str]:
         manager_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
@@ -878,7 +879,7 @@ def _finish_register_plugin(
             if getattr(engine, "_unloaded_from_plugin", False) or unload_group.closing.is_set():
                 return True, _unloaded_hook_home()
             return True, ""
-        if _normalize_home_path(manager_home) != registered_home:
+        if str(manager_home) != registered_home and _normalize_home_path(manager_home) != registered_home:
             return False, ""
         return True, registered_home
 

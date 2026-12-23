@@ -52,13 +52,21 @@ _CURRENT_UNLOAD_GROUP: ContextVar["EngineUnloadGroup | None"] = ContextVar(
 _ENGINE_MANAGER_REGISTRIES: "weakref.WeakKeyDictionary[Any, _ManagerEngineRegistry]" = weakref.WeakKeyDictionary()
 
 
+class _HomeKey(str):
+    """A home path this module already resolved; normalizing it again is a no-op."""
+
+    __slots__ = ()
+
+
 def _normalize_home_path(value: Any) -> str:
+    if type(value) is _HomeKey:
+        return value
     raw = str(value or "").strip()
     if not raw:
         return ""
     expanded = os.path.expandvars(os.path.expanduser(raw))
     try:
-        return str(Path(expanded).resolve())
+        return _HomeKey(Path(expanded).resolve())
     except OSError:
         return os.path.abspath(expanded)
 
@@ -725,6 +733,8 @@ def _engine_matches_foreground_binding(
 def _engine_matches_home(engine: Any, home_key: str) -> bool:
     if not home_key:
         return True
+    if type(home_key) is _HomeKey and str(getattr(engine, "_hermes_home", "")) == home_key:
+        return True
     return _engine_home_key(engine) == home_key
 
 
@@ -760,8 +770,10 @@ def _remove_registry_entries_for_engine(
     *,
     keep_session_id: str = "",
     keep_conversation_id: str = "",
+    home_key: str | None = None,
 ) -> None:
-    home_key = _engine_home_key(engine)
+    if home_key is None:
+        home_key = _engine_home_key(engine)
     _remove_entries_from_maps(
         engine,
         by_session=_ACTIVE_ENGINES_BY_SESSION_ID,
@@ -803,6 +815,7 @@ def register_engine_binding(engine: Any, session_id: str, conversation_id: str) 
                 engine,
                 keep_session_id=session_id,
                 keep_conversation_id=conversation_id,
+                home_key=home_key,
             )
             _ACTIVE_ENGINES_BY_SESSION_ID[session_id] = engine
             if conversation_id:
@@ -817,6 +830,7 @@ def register_engine_binding(engine: Any, session_id: str, conversation_id: str) 
             engine,
             keep_session_id=session_id,
             keep_conversation_id=conversation_id,
+            home_key=home_key,
         )
         _ACTIVE_ENGINES_BY_SESSION_ID[session_id] = engine
         if conversation_id:
@@ -839,10 +853,10 @@ def unregister_engine_binding(engine: Any) -> None:
                 by_home_session=mgr.by_home_session,
                 by_home_conversation=mgr.by_home_conversation,
             )
-            _remove_registry_entries_for_engine(engine)
+            _remove_registry_entries_for_engine(engine, home_key="")
         return
     with _ACTIVE_ENGINE_REGISTRY_LOCK:
-        _remove_registry_entries_for_engine(engine)
+        _remove_registry_entries_for_engine(engine, home_key="")
 
 
 def _engine_matches_home_scope(
@@ -1083,12 +1097,12 @@ def _maps_have_resident(
             return engine_manager_registry(engine) is None
         return _engine_visible_to_registry(engine, registry)
 
-    candidates = (
-        list(by_home_session.values())
-        + list(by_home_conversation.values())
-        + list(by_session.values())
-        + list(by_conversation.values())
-    )
+    # One engine usually sits in all four maps; judge it once.
+    candidates = {
+        id(engine): engine
+        for bindings in (by_home_session, by_home_conversation, by_session, by_conversation)
+        for engine in list(bindings.values())
+    }.values()
     if home_key:
         return any(
             _is_active_resident(engine) and _engine_matches_home(engine, home_key)
@@ -1124,7 +1138,9 @@ def has_resident_lcm_engine(
     )
     legacy_only_patched = legacy_maps_patched and not home_maps_patched
     home_key = _normalize_home_path(hermes_home)
-    norm_same_home = _normalize_home_path(same_module_home)
+    norm_same_home = (
+        home_key if same_module_home == hermes_home else _normalize_home_path(same_module_home)
+    )
     if registry is not None:
         with registry.lock:
             if _maps_have_resident(

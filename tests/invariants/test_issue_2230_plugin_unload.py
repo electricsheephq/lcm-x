@@ -3892,3 +3892,61 @@ def test_round13_failed_register_slot_assigned_before_raise_unloads_engine(unloa
     with engine_registry._LIVE_UNLOAD_GROUPS_LOCK:
         assert set(engine_registry._LIVE_UNLOAD_GROUPS) == before
     (h / "lcm.db").unlink()
+
+
+def test_steady_state_hooks_never_resolve_home_paths_per_engine(unload_lab, monkeypatch):
+    """Registry lookups compare already-resolved homes: disk resolves stay flat however many clones are live."""
+    from hermes_lcm import engine_registry
+
+    proto, ctx = unload_lab.register()
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    clones = [proto.clone_for_agent() for _ in range(6)]
+    for i, clone in enumerate(clones):
+        clone.on_session_start(f"perf-s{i}", platform="cli", conversation_id=f"perf-c{i}")
+    clones[0].ingest(history)
+    scope = proto._hook_profile_scope
+
+    def lookup(session_id, conversation_id=""):
+        return engine_registry.resolve_active_lcm_engine(
+            session_id, conversation_id,
+            registry=proto._manager_registry, hermes_home=scope()[1],
+            unloaded_hermes_home=scope.unloaded_home(), scope_fn=scope,
+        )
+
+    turn = dict(session_id="perf-s0", conversation_id="perf-c0", conversation_history=history, platform="cli")
+    calls = {
+        "hit": lambda: lookup("perf-s0", "perf-c0"),
+        "miss": lambda: lookup("perf-absent"),
+        "pre_llm_call": lambda: ctx.hooks["pre_llm_call"](user_message="next", **turn),
+        "post_llm_call": lambda: ctx.hooks["post_llm_call"](**turn),
+    }
+    for call in calls.values():
+        call()
+    resolved: list[str] = []
+    original = Path.resolve
+
+    def resolve_spy(self, *args, **kwargs):
+        # Engines that earlier tests left uncollected have homes of their own; count only this lab's.
+        if str(self).startswith(str(unload_lab.tmp_path)):
+            resolved.append(str(self))
+        return original(self, *args, **kwargs)
+
+    counts = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", resolve_spy)
+        for name, call in calls.items():
+            resolved.clear()
+            result = call()
+            counts[name] = len(resolved)
+            if name == "hit":
+                assert result is clones[0]
+            elif name == "miss":
+                assert result is None
+    assert counts["hit"] == counts["miss"] == 0, counts
+    # What remains is ingest's own store and state.db path work, not the registry's.
+    assert counts["pre_llm_call"] <= 2 and counts["post_llm_call"] <= 3, counts
+    # The skipped resolves must not skip the live profile check.
+    ctx._manager.home_path = unload_lab.tmp_path / "profiles" / "other"
+    assert lookup("perf-s0", "perf-c0") is None
+    ctx._manager.home_path = unload_lab.home
+    assert lookup("perf-s0", "perf-c0") is clones[0]

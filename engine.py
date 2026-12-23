@@ -15917,14 +15917,16 @@ class LCMEngine(
                 if id(engine) not in seen_ids:
                     siblings.append(engine)
                     seen_ids.add(id(engine))
-        self_db_key = (
-            ":memory:"
-            if str(self._db_path) == ":memory:"
-            else _normalize_home_path(self._db_path)
-        )
+        self_db_key = None
         for engine in siblings:
             if engine is self or time.monotonic() >= deadline:
                 continue
+            if self_db_key is None:
+                self_db_key = (
+                    ":memory:"
+                    if str(self._db_path) == ":memory:"
+                    else _normalize_home_path(self._db_path)
+                )
             if not any(
                 (
                     ":memory:"
