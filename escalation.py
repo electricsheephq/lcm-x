@@ -190,6 +190,7 @@ class ForegroundBudget:
 
     catchup_open = catchup_ended = False
     summary_reply_rejected = False
+    as_shown = None  # #3774: ReconcileMixin._way_back() of this pass, when a row was not read as the host shows it
     first_leaf_owed = False  # #2955: merges ran first; the pass still has to store a leaf
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,

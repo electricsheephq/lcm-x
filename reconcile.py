@@ -50,6 +50,7 @@ from .externalize import (
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
+    is_externalized_placeholder,
     load_externalized_payload,
 )
 from .ingest_content import _EXTERNALIZED_PLACEHOLDER_PREFIX
@@ -73,7 +74,13 @@ from .lifecycle_state import (
     COMPACTION_COMMIT_PROOF_METADATA_PREFIX as _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
 )
 from .lifecycle_state import reowned_emission_prefix, reowned_session_rows_key
-from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching
+from .message_content import (
+    canonical_value,
+    host_send_time,
+    normalize_content_value,
+    shows_send_times,
+    text_content_for_pattern_matching,
+)
 from .sanitize import _clean_active_assistant_message
 from .store import _normalize_observed_at
 from .survival_codec import _PROJECTED_PREFIX
@@ -812,6 +819,53 @@ class _ReplayIdentityMemo:
             self.size += size
 
 
+# LCM's pointers to the file of a long user text, and to that of a long part of one. Both say how long it is.
+_USER_TEXT_RE = re.compile(r"\[Externalized payload: kind=(?:raw|media)_payload; role=user; chars=(\d{1,12});")
+_USER_TEXT_PART_RE = re.compile(
+    r"\[Externalized LCM ingest payload: kind=ingest_payload; field=content; chars=([1-9]\d{0,11}); bytes=\d+; ref=([^;\]\s]+)\]")
+
+
+class SessionRebound(RuntimeError):
+    """The engine was bound to another chat while the list of this one was being read."""
+
+
+def _can_be_parts(text) -> bool:
+    """This stored text can be a message of parts, such as one with a picture: that is stored as JSON or as a pointer to its file."""
+    try:
+        return text.startswith(_EXTERNALIZED_REF_HEADS) or (text.startswith(("[", "{")) and json.loads(text) is not None)
+    except (ValueError, RecursionError):
+        return False
+
+
+def _with_text(row, old, text) -> dict:
+    """The user row with this text for its old one, also in ``api_content``: there the host puts context for the model behind
+    the text, and sometimes a line in front. The place is the one that persist_sidecar_messages() finds the context by."""
+    api = row.get("api_content")
+    if type(api) is not str:
+        return {**row, "content": text}
+    at = 0 if api.startswith(old) else api.find(f"{old}\n\n")
+    for block in _OOB_MESSAGE_BLOCK_RE.finditer(api) if at > 0 else ():
+        if at < block.start():
+            break
+        if at < block.end():
+            at = api.find(f"{old}\n\n", block.end())
+    return {**row, "content": text, **({"api_content": api[:at] + text + api[at + len(old):]} if at >= 0 else {})}
+
+
+def _clock(row) -> Optional[float]:
+    """The row's own clock. None without one that can be read, whatever the host put there."""
+    try:
+        return _normalize_observed_at(row.get("timestamp"))
+    except Exception:
+        return None
+
+
+def _sent_row(row) -> Optional[tuple[float, str]]:
+    """(clock, text) of a user row. None for any other row, or without a clock."""
+    text = row.get("content") if row.get("role") == "user" else None
+    return (clock, text) if type(text) is str and (clock := _clock(row)) is not None else None
+
+
 class ReconcileMixin:
     @staticmethod
     def _canonicalize_tool_call_identity_value(value: Any) -> Any:
@@ -1219,6 +1273,142 @@ class ReconcileMixin:
             return messages, {}
         pairs = tuple((original, clean) for original, clean in zip(raw, messages) if original is not clean)
         return messages, {"host_pairs": pairs}
+
+    def _list_binding(self) -> tuple:
+        """The chat that a list from the host belongs to."""
+        return self._session_id, self._conversation_id, self._pressure_yield_reset_epoch
+
+    def _with_send_times_as_stored(self, messages, host_pairs=(), budget=None):
+        """(the bound chat's list as LCM reads it, its ``host_pairs``): a user row's send time as its stored row has it (#3774).
+
+        Hermes (``gateway.message_timestamps``) shows a send time before a user row in the turn it is sent in and in a
+        chat it loads, and takes it off when that turn ends. It is one row either way, so it is read as it is stored: a
+        stored row of this chat with its very clock and its very text, with the time or without. Each stored row is one
+        row of the list, and any other row stays as it is shown. A time before LCM's own block goes, or the block would be
+        the person's words, unless an older version stored it that way. A block alone is never read with a time.
+        The ``budget`` of a compaction gets the way back. The chat is checked last, so nothing here can go into another."""
+        bound, read = self._list_binding(), {}
+        try:
+            shown = messages if bound[0] and shows_send_times() else ()
+            of_parts = {_clock(message) for message in shown if message.get("role") == "user" and type(message.get("content")) is not str}
+            sent = {index: row for index, message in enumerate(shown) if (row := _sent_row(message)) is not None}
+            stored = self._store.find_user_texts_at(bound[1], bound[0], [clock for clock, _text in sent.values()]) if sent else {}
+            left = {clock: Counter(text for text in texts if clock not in of_parts or not _can_be_parts(text))
+                    for clock, texts in stored.items()}
+            pointers = {clock: [text for text in texts if "[Externalized " in text] for clock, texts in left.items()}
+            proof, file_text = lru_cache(maxsize=None)(self._active_emission_proof), lru_cache(maxsize=None)(self._user_text_in)
+
+            def taken(clock, text):
+                """One stored row with this text, in the row or in its file, if there is one. No other row of the list gets it."""
+                rows = left.get(clock) or Counter()
+                kept = text if rows[text] > 0 else next((kept for kept in pointers.get(clock, ()) if rows[kept] > 0
+                                                         and self._is_in_a_file(text, kept, file_text)), None)
+                if kept is not None:
+                    rows[kept] -= 1
+                return kept is not None
+
+            # The rows that are stored as they are shown come first, so that none of those is taken for another one.
+            sent = {index: (*row, prefix) for index, row in sent.items()
+                    if not taken(*row) and (prefix := host_send_time(messages[index]["timestamp"]))}
+            for index, (clock, text, prefix) in list(sent.items()):
+                other = text[len(prefix):] if text.startswith(prefix) else prefix + text
+                if taken(clock, other):
+                    del sent[index]
+                    if self._behind_own_block(text, proof) != "":
+                        read[index] = _with_text(messages[index], text, other)
+            for index, (_clock_, text, prefix) in sent.items():
+                if text.startswith(prefix) and self._behind_own_block(text[len(prefix):], proof) is not None:
+                    read[index] = _with_text(messages[index], text, text[len(prefix):])
+        except Exception as exc:  # no store or no host to ask proves nothing: the rows stay as they are shown
+            logger.debug("LCM could not look up the send times of stored rows: %s", type(exc).__name__)
+            read = {}
+        rows = [read.get(index, message) for index, message in enumerate(messages)] if read else messages
+        if read:
+            raw = {id(clean): original for original, clean in host_pairs}
+            host_pairs = tuple((raw.get(id(message), message), row) for message, row in zip(messages, rows)
+                               if row is not message or id(message) in raw)
+            if budget is not None:
+                budget.as_shown = self._way_back(messages, rows)
+        if self._list_binding() != bound:
+            raise SessionRebound("LCM was bound to another session while this list was read; try again")
+        return rows, host_pairs
+
+    @staticmethod
+    def _as_compress_read_it(messages, proof):
+        """The list that the host gave to compress(), read as it was read there. It ends the chat with that list."""
+        read = (proof or {}).get("input_read") or {}
+        return [_with_text(message, *read[index])
+                if index in read and type(message.get("content")) is str and message["content"] == read[index][0] else message
+                for index, message in enumerate(messages)] if read else messages
+
+    @staticmethod
+    def _way_back(messages, rows):
+        """How compress() hands rows back: a row with the clock and the text of one of ``rows`` gets the text that one has in
+        ``messages``, the same list as the host shows it. LCM's own rows stay as LCM wrote them. Of equal rows the last ones
+        are left, and what the host added for the model can tell them apart."""
+        def added(row):
+            return api if type(api := row.get("api_content")) is str else None
+
+        shown = {}
+        for message, row in zip(messages, rows):
+            if (read := _sent_row(row)) is not None:
+                shown.setdefault(read, []).append((added(row), message))
+
+        def as_shown(result):
+            left, out = {}, list(result)
+            for index in range(len(out) - 1, -1, -1):
+                row = out[index]
+                if (read := _sent_row(row)) not in shown:
+                    continue
+                if read not in left:
+                    left[read] = [*shown[read]]
+                if not (equal := left[read]):
+                    continue
+                at = next((at for at in range(len(equal) - 1, -1, -1) if equal[at][0] == added(row)), None)
+                alike, (_added, message) = at is not None, equal.pop(-1 if at is None else at)
+                if (text := message.get("content")) != read[1]:
+                    out[index] = ({**row, "content": text, "api_content": message["api_content"]}
+                                  if alike and added(row) is not None else _with_text(row, read[1], text))
+            return out
+
+        return as_shown
+
+    @staticmethod
+    def _is_in_a_file(text, kept, file_text) -> bool:
+        """The stored user row ``kept`` points to a file with this text, or to files with the long parts of it. No file is
+        read for a text of another length. ``file_text(ref, *kinds)``: what the file of a user row of this chat holds, or None."""
+        if whole := _USER_TEXT_RE.match(kept):
+            return (int(whole[1]) == len(text) and is_externalized_placeholder(kept)
+                    and file_text(extract_externalized_ref(kept), "raw_payload", "media_payload") == text)
+        parts = list(_USER_TEXT_PART_RE.finditer(kept))
+        if not parts or len(kept) + sum(int(part[1]) - len(part[0]) for part in parts) != len(text):
+            return False
+        return _USER_TEXT_PART_RE.sub(lambda part: file_text(part[2], "ingest_payload") or "", kept) == text
+
+    def _user_text_in(self, ref, *kinds) -> Optional[str]:
+        """What the file holds, when LCM wrote it for a user row of this chat. A person can paste a pointer to any other."""
+        payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) or {}
+        ours = (payload.get("kind") in kinds and payload.get("role") == "user"
+                and payload.get("session_id") == self._session_id)
+        return payload["content"] if ours and isinstance(payload.get("content"), str) else None
+
+    def _behind_own_block(self, text, proof) -> Optional[str]:
+        """What is behind LCM's own block at the start of this text, "" for the block alone. None when no block is there.
+        The block: summaries of this chat, checked against their nodes, alone or behind the objective; else what the last
+        compaction noted as its own (the objective alone, the overflow note)."""
+        end = self._verified_lcm_summary_prefix_end(text)
+        objective = text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
+        if end is None and objective:  # only the first summary behind it is looked up
+            at = next((part.end() for part in re.finditer("\n\n---\n\n", text)
+                       if self._LCM_SUMMARY_PART_HEADER_RE.match(text, part.end())), None)
+            if at is not None and (behind := self._verified_lcm_summary_prefix_end(text[at:])) is not None:
+                end = at + behind
+        if end is None and (objective or text.startswith("[LCM overflow recovery] ")):
+            [entry] = _project_emitted_occurrences([{"role": "user", "content": text}], proof=proof()).entries
+            end = None if entry.generated_span is None else len(entry.generated_span)
+        if end is None or end < len(text) and not text.startswith("\n\n", end):
+            return None  # nothing is ours, or it goes on where ours would end: a person's text that begins like it
+        return text[end:].strip()
 
     def _watch_stored_user_rows(self, stored, host_pairs=()) -> None:
         """Remember the user rows this process just stored: (object, store_id, identity, content)."""
