@@ -455,11 +455,12 @@ def test_the_commands_run_the_steps(built, tmp_path):
     assert (done.returncode, done.stdout) == (0, "2 cases run\n"), done.stderr
     record = read.load_public(out / chain.READERS_PUBLIC, chain.READERS_RUN)
     assert (record["arms"], record["seed"], record["cases_run"]) == (["A", "S"], 7, "new")
-    done = command(tmp_path, "judge", "--run", out, "--cases", built.path, "--judge", "scripted", "--out", tmp_path / "judged")
-    assert (done.returncode, done.stdout) == (0, "4 replies judged, 0 judgings failed\n"), done.stderr
-    assert read.load_public(tmp_path / "judged" / judging.PUBLIC, judging.RECORD)["items"] == 4
+    done = command(tmp_path, "judge", "--items", items_file(tmp_path, ITEMS), "--judge", "scripted", "--out", tmp_path / "judged")
+    assert (done.returncode, done.stdout) == (0, "3 replies judged, 0 judgings failed\n"), done.stderr
+    assert read.load_public(tmp_path / "judged" / judging.PUBLIC, judging.RECORD)["items"] == 3
     for wrong in ((*ask, "--out", out, "--readers-only", "--judge", "scripted"), (*ask, "--out", out),
                   ("judge", "--run", out, "--judge", "scripted", "--out", out),
+                  ("judge", "--run", out, "--cases", built.path, "--judge", "scripted", "--out", out),  # no check
                   ("judge", "--items", rules, "--run", out, "--cases", rules, "--judge", "scripted", "--out", out)):
         done = command(tmp_path, *wrong)
         assert done.returncode == 2 and "arguments are not valid" in done.stderr

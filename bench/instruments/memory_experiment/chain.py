@@ -417,6 +417,11 @@ def settle(moment, turn, tools, store, records, i, case, *, window, answers, res
     return result
 
 
+def own_stream(route):
+    """The name of the raw stream of the session a real route asked last, for that session's private line."""
+    return {"stream": route.stream} if getattr(route, "stream", None) else {}
+
+
 def unbuilt(alike):
     """The entry of a prompt that could not be built. In a run that asks set-up S it is a failed session, too."""
     return {"reason": prompt.BROKEN, **({"outcome": "route error", "mark": marks.FAILED, "by": "code"} if alike else {})}
@@ -444,7 +449,7 @@ def _arms(result, order, moment, found, case, tools, store, records, answers, ca
                               tool_fields_cut=shown.cut)
             line.update(reply=reply, prompt={"system": shown.system, "user": shown.user,
                                              "tools": [t["name"] for t in shown.tools]},
-                        exchange=exchange, log=log, entry={"outcome": outcome, **counts})
+                        exchange=exchange, log=log, entry={"outcome": outcome, **counts}, **own_stream(route))
             code = marks.by_code(case, outcome, reply)
             if code is not None:
                 line["entry"].update(mark=code, by="code")
@@ -556,7 +561,7 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
                 route, shown, moment, arm, tools, store, records, cap=cap, answers=answers, step_seconds=step_seconds,
                 session=base, private=private, kind="control", interval=asked_at)
             counts["prompt_tokens"] = shown.tokens()
-            controls[arm] = {"reply": reply, "exchange": exchange, "log": log, "t_time": moment.t_time,
+            controls[arm] = {"reply": reply, "exchange": exchange, "log": log, "t_time": moment.t_time, **own_stream(route),
                              "asked_at": [*asked_at, time.time()], "entry": {"arm": arm, "outcome": outcome, **counts}}
             if outcome == "reply":
                 controls[arm]["entry"]["date"] = control_date(reply, moment.t_time, controls[arm]["asked_at"])
@@ -568,10 +573,11 @@ def run_control(built, hashes, private, results, route, *, cap, answers, step_se
 @reader.INTERRUPTS.counted()  # the run's one handler when nothing installed it; the run's outcome, decided once
 def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers=prompt.ANSWERS,
           reserve=prompt.RESERVE, cap=reader.CAP, step_seconds=reader.STEP_SECONDS, max_export_bytes=None,
-          arms=None, seed=SEED, only="all", readers_only=False):
+          arms=None, seed=SEED, only="all", readers_only=False, like=None, another_reader=False):
     """Run the cases of every built moment on the run's arms (every case and ``prompt.ARMS`` when it names none),
     mark the replies and write the records. With ``readers_only`` it stops when the readers are done: no judge is
-    named, and its record holds no mark; ``judging`` marks its replies, as a step of its own."""
+    named, and its record holds no mark; ``judging`` marks its replies, as a step of its own. ``like``: the folder of a
+    test's first block, whose record this run must fit before any reader is asked (``before_judging.like``)."""
     reader.check_seconds(step_seconds)
     reader.check_tokens(window, reserve)
     if type(seed) is not int:
@@ -580,7 +586,8 @@ def chain(built, cases_path, out, route, judge, *, window=prompt.WINDOW, answers
     with owned(out, route, judge), fixed_counter() as kind:
         return _chain(built, cases_path, out, route, judge, window=window, answers=answers, reserve=reserve,
                       cap=cap, step_seconds=step_seconds, kind=kind, max_export_bytes=max_export_bytes,
-                      arms=chosen(arms), seed=seed, only=only, readers_only=readers_only)
+                      arms=chosen(arms), seed=seed, only=only, readers_only=readers_only, like=like,
+                      another_reader=another_reader)
 
 
 @contextmanager
@@ -632,7 +639,7 @@ def owned(out, *routes):
 
 
 def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, cap, step_seconds, kind,
-           max_export_bytes, arms, seed, only, readers_only):
+           max_export_bytes, arms, seed, only, readers_only, like=None, another_reader=False):
     from hermes_lcm.mcp_reader import StoreReader
 
     if getattr(route, "name", None) not in reader.NAMES or not isinstance(route, reader.Route) or \
@@ -657,6 +664,10 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
              "readers_only": readers_only, "program_path": program_path(route, judge),
              "counter": kind, "window": window, "answers": answers, "reserve": reserve, "cap": cap,
              "step_seconds": step_seconds}
+    if like is not None:
+        from . import before_judging
+
+        before_judging.like(like, {**state, **runs_on(route), "reader_setting": route.setting()}, another_reader=another_reader)
     key = open_run(out, state)
     private = out / PRIVATE
     inflight = load(private / "inflight.json", {})

@@ -77,8 +77,10 @@ def form(value, schema, line):
         raise RehearsalError(f"cases line {line} keys unexpected")
 
 
+COMMON = {"id": str, "cohort": COHORTS, "turn": int, "opening": ("person", "automated"), "derived?": DERIVED}
+
+
 def cases_from(path, *, optional_questions=False, digest=None):
-    common = {"id": str, "cohort": COHORTS, "turn": int, "opening": ("person", "automated"), "derived?": DERIVED}
     cases = []
     with path.open("rb") as stream:
         for line, raw in enumerate(stream, 1):
@@ -89,7 +91,7 @@ def cases_from(path, *, optional_questions=False, digest=None):
             except (ValueError, RecursionError):
                 raise RehearsalError(f"cases line {line} JSON invalid") from None
             cohort = case.get("cohort") if isinstance(case, dict) else None
-            schema = {**common, **(FORMS[cohort] if isinstance(cohort, str) and cohort in FORMS else {})}
+            schema = {**COMMON, **(FORMS[cohort] if isinstance(cohort, str) and cohort in FORMS else {})}
             if optional_questions and cohort == "no_answer":
                 schema["question?"] = schema.pop("question")
             form(case, schema, line)

@@ -42,6 +42,8 @@ FIELD = re.compile(rf'"({"|".join(OWN)})"\s*:\s*')
 ENVELOPE = re.compile(r'\s*(?:(?:\{\s*"content"\s*:\s*)?\[?\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*|'
                       r'\{\s*"result"\s*:\s*)?(?=")')
 DECODER = json.JSONDecoder()
+# Where a word starts: after no letter, digit or underscore, or after an escape that ends in one ("\\nlcm_grep" in JSON).
+START = r"(?:(?<![A-Za-z0-9_])|(?<=\\[bfnrt])|(?<=\\u[0-9a-fA-F]{4}))"
 
 
 @lru_cache(maxsize=1)
@@ -50,7 +52,7 @@ def names():
     from hermes_lcm.tool_registry import TOOL_REGISTRY
 
     known = sorted((spec.name for spec in TOOL_REGISTRY), key=len, reverse=True)
-    return re.compile(rf"(?<![A-Za-z0-9_])(?:mcp__\w+?__)?(?:{'|'.join(known)})(?![A-Za-z0-9_])")
+    return re.compile(rf"{START}(?:mcp__\w+?__)?(?:{'|'.join(known)})(?![A-Za-z0-9_])")
 
 
 def _cut(text, rules):
@@ -129,4 +131,4 @@ def answer(text, tool):
 def left(text):
     """How many tool names, proposed calls and expand hints a text still holds: a person's or the agent's own words, or
     what an answer quotes."""
-    return len(names().findall(text)) + len(re.findall(r"(?i)expand for details|(?<!\w)tool\(", text))
+    return len(names().findall(text)) + len(re.findall(rf"(?i)expand for details|{START}tool\(", text))
