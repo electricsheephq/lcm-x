@@ -922,12 +922,14 @@ follows a line that names the kind (`LCM summary discarded empty output`, `... r
 source. A route opens with `LCM summary route circuit opened for <route> after N failure(s)` or
 `... after N rejected result(s)`. For a contract rejection, the result line adds `contract=<check> fault=<code>`
 after `reason=no_content`. The warning includes `check`, `fault`, and `reply_tokens`, the token count of the
-reply checked against the contract. It adds `finish=length` if the host reports that it reached its length limit.
+reply checked against the contract. If the host reports that the reply reached its length limit, the warning adds
+`finish=length`, the fault is `cut_at_limit`, and `parser=<code>` beside it holds the fault found in the text.
 The INFO line remains `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
 These diagnostics omit reply text and tag names.
 
-If `cut_at_limit` returns often for one model, that model writes longer than the limit allows. The second try asks for a
+If `cut_at_limit` returns often for one model, that model needs more room than the limit allows (with some
+providers, hidden reasoning counts toward it). The second try asks for a
 shorter summary and also has a lower limit, so the same model can be cut again. Add a fallback summary model that finishes
 its replies (`LCM_SUMMARY_FALLBACK_MODELS`), or choose another summary model.
 
@@ -936,7 +938,7 @@ The hint becomes the last line of the summary body. If the body already ends wit
 
 | Fault | Meaning |
 |---|---|
-| `cut_at_limit` | The host reported that the reply reached its length limit, and the text that arrived failed the check. `parser=<code>` in the warning gives the fault from this table that the cut text showed. A cut reply without any summary text is `empty_reply` or `reasoning_only`. |
+| `cut_at_limit` | The host reported that the reply reached its length limit, and the text that arrived failed the check. `parser=<code>` in the warning gives the fault from this table that the cut text showed. |
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
 | `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |
