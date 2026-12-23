@@ -554,7 +554,9 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
         "- /lcm rollups: show temporal-rollup status for the current session",
-        "- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set",
+        "- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set; at the "
+        "default limits a day can take up to 4 minutes and a week or month up to 20, longer with fallback models or "
+        "a model that keeps sending text",
         "- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch",
         "- /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance",
         "- /lcm preset suggest: preview the best shipped preset for the current engine state",
@@ -2182,11 +2184,13 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         target_date = calendar.day(datetime.now(timezone.utc))
 
     if one_slot and not apply:
+        longest = rollup_builder.longest_build_seconds("day" if kind == "day" else "week", engine._config)
         return "\n".join([
             "LCM temporal rollup rebuild",
             "status: not started",
             "warning: auxiliary.compression.max_concurrency is 1, so a compaction that starts during this rebuild "
             "may have to wait until the rebuild ends",
+            f"longest_build_per_period: {longest / 60:g} minutes, more if the model keeps sending text",
             f"note: to rebuild anyway, run `/lcm rollups rebuild {kind} {target_date.isoformat()} apply`",
         ])
 
@@ -2209,6 +2213,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             raise RuntimeError("temporal rollup store is unavailable")
         # Seed only after the store is on this calendar.
         store.reconcile_calendar()
+        config = store.resolve_first_level(engine._config)
         # Durably seed a stale row for EVERY requested target BEFORE applying the
         # per-pass build budget, so targets beyond the budget remain durably
         # 'stale' (not absent) and are built by later maintenance (maintainer #391
@@ -2221,7 +2226,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 (period_kind, period_start.isoformat(), scope)
                 for period_kind, period_start in targets
             ],
-            reset_retry=engine._config.rollup_from_first_level,
+            reset_retry=config.rollup_from_first_level,
         )
 
         builders = {
@@ -2253,7 +2258,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             result = builders[period_kind](
                 store,
                 engine._dag,
-                engine._config,
+                config,
                 scope,
                 period_start,
                 circuit_breaker=engine._summary_circuit_breaker,

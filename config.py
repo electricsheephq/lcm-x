@@ -1815,7 +1815,7 @@ class LCMConfig:
     rollup_builds_per_turn: int = 0
     rollup_lookback_days: int = 90
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
-    rollup_from_first_level: bool = False
+    rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
     local_days: bool = False
     cover_notes_enabled: bool = False
 

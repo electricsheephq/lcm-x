@@ -15,6 +15,9 @@ from hermes_lcm.escalation import SummaryCircuitBreaker, SummarySpendGuard
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.tokens import count_tokens
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 DAY = date(2026, 11, 10)
 SCOPE = "private-rollup-scope"
 SOURCE = "Detailed source material and historical decisions. " * 24

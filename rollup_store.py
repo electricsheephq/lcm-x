@@ -6,6 +6,7 @@ only the durable schema-facing operations used by later temporal-memory work.
 
 from __future__ import annotations
 
+import copy
 import logging
 import sqlite3
 import threading
@@ -37,8 +38,12 @@ logger = logging.getLogger(__name__)
 # can be reclaimed to ``stale`` by a later maintenance pass; the generation
 # compare-and-set in :meth:`RollupStore.mark_ready` still protects correctness
 # if the original builder returns late, so a generous lease only costs a
-# possible redundant rebuild, never a wrong publish.
-_BUILD_LEASE_SECONDS = 900
+# possible redundant rebuild, never a wrong publish. Two calls of the longest
+# rollup timeout (600 s) fit into it.
+_BUILD_LEASE_SECONDS = 1500
+# Noted just before the rollup tables are first created: this store never had a
+# rollup of the older form.
+FIRST_LEVEL_STORE_KEY = "rollup_first_level_store"
 # Store the one post-compaction retry alongside the opaque source digest.
 CATCHUP_FINGERPRINT_PREFIX = "catchup:"
 CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
@@ -115,6 +120,12 @@ class RollupStore:
         # RollupStore is only constructed on the temporal_rollups_enabled path, so
         # creating them here keeps a disabled install at the base schema with no
         # rollup tables while still being idempotent under concurrent construction.
+        if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollups'").fetchone():
+            # First the note, then the table: a crash in between leaves a store that still counts as new.
+            self._conn.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, '1')", (FIRST_LEVEL_STORE_KEY,),
+            )
+            self._conn.commit()
         ensure_temporal_rollup_tables(self._conn)
         # Do NOT trust the named marker alone: it can be present on a DB whose
         # tables were dropped or left partial by a crash mid-create. Verify the
@@ -138,6 +149,16 @@ class RollupStore:
         ).fetchone():
             mark_migration_step_complete(self._conn, "temporal_rollups_v1")
         self._conn.commit()
+
+    def resolve_first_level(self, config):
+        """The settings as they apply to this store; an unset ``rollup_from_first_level`` follows the store's note."""
+        if config.rollup_from_first_level is not None:
+            return config
+        config = copy.copy(config)
+        config.rollup_from_first_level = self._conn.execute(
+            "SELECT 1 FROM metadata WHERE key=?", (FIRST_LEVEL_STORE_KEY,),
+        ).fetchone() is not None
+        return config
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:

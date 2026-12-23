@@ -720,7 +720,7 @@ Useful environment variables:
 | `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD` | `6` | Consecutive rejected summary results (no usable text, or not shorter than the source) before a route is skipped temporarily; minimum 1 |
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
-| `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
+| `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a week or month rollup gets 600 seconds a call. |
 | `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
@@ -735,7 +735,7 @@ Useful environment variables:
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
-| `LCM_ROLLUP_FROM_FIRST_LEVEL` | `false` | Build UTC day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one UTC date. |
+| `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build UTC day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one UTC date. |
 | `LCM_LOCAL_DAYS` | `false` | Use the days of `LCM_SUMMARY_TIME_ZONE` for rollups and `lcm_recent`. See [Local days](#local-days). |
 | `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
 | `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's UTC date. Zero or negative removes the limit. |
@@ -1230,9 +1230,39 @@ An idle week spanned only by a merged summary has no day row and gets no rollup.
 Discovery checks the day's sources and a builder checks the summary frontier.
 If the builder finds an additional content day, it defers and seeds the missing row as before.
 
-Catch-up builds old days from the summaries as they stand. An old day whose
-summaries have already been merged is built from that merged text. A later
-merge by itself leaves the existing rollup ready without rebuilding it.
+<a id="first-level-stores"></a>
+
+**Which stores build from first-level summaries.** While
+`LCM_ROLLUP_FROM_FIRST_LEVEL` is unset, the store decides. LCM-X notes a store as
+new just before it first creates the rollup tables there, and such a store builds
+its rollups from first-level summaries. This includes a store with a long history
+in which rollups were never on. A store that already had the tables keeps the
+older way, also if they are empty, and nothing is written to it. `true` or `false`
+wins on every store.
+
+Do not switch a new store to `false` and later back to unset. The days that were
+built the older way then hold up their week and month until you rebuild those days,
+then the week, then the month. The same can happen when you go back to an older
+release for a while. `/lcm rollups` shows the waiting period in `last_error`, and
+the older text stays readable.
+
+**Time for one call.** A day build gets the summary time limit, 120 seconds by
+default. A week or month build gets 600 seconds, on every store, unless
+`LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is set; then
+that limit applies to all of them. A build makes a second call when the first one
+fails. So with one summary model a day can take up to 4 minutes and a week or month
+up to 20, and each fallback model adds as much again. Hermes lets a streamed answer
+run longer while text keeps arriving: up to 40 minutes for a call with a 600-second
+limit (read and timed in Hermes 1.0.6). The build holds no database lock during a
+call, and chats, compactions and shutdown do not wait for it.
+
+`/lcm rollups rebuild` uses the same limits and prints its result only when it has
+finished. A rebuild of a week or month can therefore keep the command busy for that
+long, once for each period it builds.
+
+With the older way, catch-up builds old days from the summaries as they stand. An
+old day whose summaries have already been merged is then built from that merged
+text. A later merge by itself leaves the existing rollup ready without rebuilding it.
 Use `/lcm rollups rebuild` to redo a range. Rebuilds can start with an empty
 allowance.
 

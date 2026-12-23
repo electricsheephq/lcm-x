@@ -93,7 +93,7 @@ CONFIG_ROWS = (
     ('summary_coverage_line_legacy', 'LCM_SUMMARY_COVERAGE_LINE_LEGACY', 'bool', False),
     ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
     ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', True),
-    ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', False),
+    ('rollup_from_first_level', 'LCM_ROLLUP_FROM_FIRST_LEVEL', 'bool', None),
     ('local_days', 'LCM_LOCAL_DAYS', 'bool', False),
     ('cover_notes_enabled', 'LCM_COVER_NOTES_ENABLED', 'bool', False),
     ('summary_citation_dates', 'LCM_SUMMARY_CITATION_DATES', 'bool', False),
