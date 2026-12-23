@@ -35,7 +35,7 @@ RECORD = {
     "sessions_started?": {"judge": int}, "sessions_counted?": {"judge": int},
     **{key: value for key, value in chain.RUN.items() if key in (
         "judgings_repeated?", "left_by_command_line?", "provider_stops?", "last_provider_stop?", "route_stops?",
-        "last_route_stop?", "subscription_login?", "abandoned?")},
+        "last_route_stop?", "subscription_login?", "abandoned?", "judge_model?", "judge_effort?", "program?")},
 }
 
 
@@ -97,7 +97,7 @@ def judge_folder(out, items, judge, runs=None):
     ordered = sorted(items, key=lambda item: item["id"])
     state = {"items_sha256": sha256(json.dumps(ordered, sort_keys=True).encode()).hexdigest(), "judge": judge.name,
              "judge_fingerprint": judge.fingerprint(), "checkout_commit": chain.checkout_commit(),
-             "checkout_source": chain.checkout_source()}
+             "checkout_source": chain.checkout_source(), "program_path": chain.program_path(judge)}
     with chain.owned(out, judge):
         chain.open_run(out, state, BOUND)
         private = out / chain.PRIVATE
@@ -110,6 +110,7 @@ def judge_folder(out, items, judge, runs=None):
                         judged, repeated, private, {})
         text = getattr(judge, "text", None)
         record = {"judge": judge.name, "items_sha256": state["items_sha256"], "items": len(items),
+                  **chain.runs_on(judge),
                   **({"runs": runs} if runs else {}),
                   **({"judge_text_sha256": sha256(text.encode()).hexdigest()} if text else {}),
                   "marks": [{"id": i, **chain.judged_usage(judged[i]), **chain.judged_mark(judged[i])} for i in sorted(ids)],

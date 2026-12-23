@@ -8,8 +8,10 @@ build each arm's prompt, let a reader answer, mark the replies and read the resu
     run.py chain --built OUT --cases CASES --out RUN --reader ROUTE [--reader-script FILE] --judge ROUTE
                  [--window TOKENS] [--answers TOKENS] [--reserve TOKENS] [--cap TOKENS] [--step-seconds SECONDS]
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
+                 [--reader-model MODEL --reader-effort EFFORT] [--judge-model MODEL --judge-effort EFFORT]
                  [--arms ARM,ARM,...] [--seed N] [--only new] [--readers-only (then no --judge)]
     run.py judge --out FOLDER (--items FILE | --run RUN [--run RUN ...] --cases CASES) --judge ROUTE [--judge-text FILE]
+                 [--judge-model MODEL --judge-effort EFFORT]
                  [--claude PATH] [--spacing SECONDS] [--claude-home FOLDER] [--claude-temp FOLDER]
     run.py read --out RUN [--person FILLED_SHEET]
 """
@@ -68,9 +70,15 @@ SURVEY = {"messages": int, "imported": int, "turns": int, "lost_to_clock": int, 
 RULE_HASH = "ea2d214610271089c9772b3702a49e0e114369a54193ba69d428b3f9852be61f"
 
 
+def _no_model(args, kind):
+    if getattr(args, f"{kind}_model", None) is not None or getattr(args, f"{kind}_effort", None) is not None:
+        raise RehearsalError(f"the scripted {kind} runs no model")
+
+
 def _scripted_reader(path, args=None):
     from .reader import ScriptedReader
 
+    _no_model(args, "reader")
     if path is None:
         raise RehearsalError("the scripted reader needs its script")
     return ScriptedReader(json.loads(path.read_text(encoding="utf-8")))
@@ -81,6 +89,7 @@ def _scripted_judge(args=None):
 
     if getattr(args, "judge_text", None) is not None:
         raise RehearsalError("the scripted judge takes no text")
+    _no_model(args, "judge")
     return ScriptedJudge()
 
 
@@ -106,10 +115,19 @@ def _pressure(args):
     return args.memory_pressure_gate
 
 
+def _model(args, kind):
+    """The model and effort named for the ``kind`` of route, checked before the login."""
+    from .claude_route import model_choice
+
+    named = {"model": getattr(args, f"{kind}_model", None), "effort": getattr(args, f"{kind}_effort", None)}
+    model_choice(kind, **named)
+    return named
+
+
 def _claude_reader(path, args):
     from .claude_route import ClaudeReader
 
-    return ClaudeReader(pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
+    return ClaudeReader(**_model(args, "reader"), pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)  # refused first
 
 
 def _claude_judge(args):
@@ -120,7 +138,7 @@ def _claude_judge(args):
         text["text"] = args.judge_text.read_text(encoding="utf-8").strip()
         if not text["text"]:
             raise RehearsalError("the judge's text is empty")
-    return ClaudeJudge(**text, pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
+    return ClaudeJudge(**text, **_model(args, "judge"), pressure_gate=_pressure(args), account=_account(args), spacing=args.spacing)
 
 
 # The routes a run may name (reader.NAMES, marks.NAMES); a run names both, and there is no default.
@@ -428,6 +446,8 @@ def _main(argv, command):
     ask.add_argument("--arms", help="the set-ups to ask, with commas between (default: 0,A,N,G,X,A2; S only when named)")
     ask.add_argument("--seed", type=int, help="the seed of the order of the set-ups within a case")
     ask.add_argument("--only", choices=("all", "new"), default="all", help="which cases to ask")
+    ask.add_argument("--reader-model", help="the model of claude-p's reader, with --reader-effort (README)")
+    ask.add_argument("--reader-effort", help="the effort of claude-p's reader, with --reader-model")
     ask.add_argument("--readers-only", action="store_true", help="stop when the readers are done; `judge` marks later")
     ask.add_argument("--window", type=int, default=200_000)
     ask.add_argument("--answers", type=int, default=32_000, help="tokens set aside for tool answers")
@@ -443,6 +463,8 @@ def _main(argv, command):
     judging.add_argument("--judge", required=True, choices=sorted(JUDGES), help="the judge route; no default")
     judging.add_argument("--judge-text", type=Path, help="file with the judge's whole instruction (claude-p)")
     for command_ in (ask, judging):
+        command_.add_argument("--judge-model", help="the model of claude-p's judge, with --judge-effort (README)")
+        command_.add_argument("--judge-effort", help="the effort of claude-p's judge, with --judge-model")
         command_.add_argument("--claude", help="the command line claude-p runs (default: the one on PATH)")
         command_.add_argument("--spacing", type=float, default=2.0, help="seconds between two sessions of claude-p")
         command_.add_argument("--claude-home", help="the home folder claude-p's command line runs with (default: the "
@@ -464,7 +486,8 @@ def _main(argv, command):
         except (RehearsalError, OSError, ValueError):
             parser.exit(2, "memory experiment: stage0-read refused record or output\n")
         return 0
-    if args.command == "chain" and args.readers_only != (args.judge is None) or args.command == "judge" and (
+    if args.command == "chain" and (args.readers_only != (args.judge is None) or args.judge is None and (
+            args.judge_model or args.judge_effort)) or args.command == "judge" and (
             (args.items is None) == (args.run is None) or (args.run is None) != (args.cases is None)):
         parser.error("")
     args.sandbox = command  # a caller in the same process keeps its process

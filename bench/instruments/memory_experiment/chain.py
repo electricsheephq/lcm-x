@@ -25,7 +25,7 @@ from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from . import bare, clock, marks, prompt, reader
 from .check import MomentChanged
-from .claude_route import PROVIDER_ERRORS
+from .claude_route import CHOICES, MODEL, PROVIDER_ERRORS, VERSION
 from .asof import REASONS, refuse_output
 from .prompt import whole
 from .run import KINDS, RECORD, RECORD_NAME, case_snapshot, check_links, entry_hash, folder
@@ -54,10 +54,18 @@ BOUND = {"built": "stage 1 build", "cases_sha256": "case file", "reader": "reade
          "step_seconds": "time limit of a step", "moment_hashes": "moment files",
          "checkout_commit": "checkout commit", "checkout_source": "checkout source", "arms": "choice of set-ups",
          "seed": "seed", "cases_run": "choice of cases", "readers_only": "choice of steps"}
+# What a real route ran on. The model is the one every counted session proved (``claude_route.proof``: any other stops
+# the run); the effort is the one asked for; ``program`` is the command line, without its path (private: state.json).
+RUNS_ON = {**{f"{kind}_model?": tuple(dict.fromkeys((MODEL, *(model for model, _ in pairs))))
+              for kind, pairs in CHOICES.items()},
+           **{f"{kind}_effort?": tuple(effort for _, effort in pairs) for kind, pairs in CHOICES.items()},
+           "program?": {"version": lambda v: isinstance(v, str) and VERSION.fullmatch(v) is not None,
+                        "sha256": read.keyed_hash}}
 RUN = {
     "reader": reader.NAMES, "judge": marks.NAMES, "counter": ("exact", "estimate"), "window": int, "answers": int,
     "reserve": int, "cap": int, "step_seconds": read.number, "seed": int, "cases_sha256": read.keyed_hash,
     "arms?": [tuple(prompt.SETUPS)], "cases_run?": CASES_RUN,  # a record made before a run could choose has neither
+    **RUNS_ON,
     "complete": bool, "drawn_for_person": int, "judgings_repeated?": int, "left_by_command_line?": int,
     "provider_stops?": {kind: int for kind in KINDS_OF_SESSION},
     "last_provider_stop?": {"status?": read.number, "error?": (*PROVIDER_ERRORS, reader.MEMORY_PRESSURE)},
@@ -208,6 +216,25 @@ def checked_moments(built, cases_sha):
             raise MomentChanged("a moment does not match its record")
         hashes[moment["moment"]] = expected
     return record, hashes, sha256(data).hexdigest()
+
+
+def runs_on(*routes):
+    """What the run's real routes ran on, for the public record."""
+    found = {}
+    for route in routes:
+        if getattr(route, "model", None) is not None:
+            found[f"{route.kind}_model"] = route.model
+            if route.effort is not None:
+                found[f"{route.kind}_effort"] = route.effort
+            if program := getattr(route.account, "program", None):
+                found["program"] = {"version": route.account.version, "sha256": program["sha256"]}
+    return found
+
+
+def program_path(*routes):
+    """The path of the command line's program, for the private state."""
+    return next((route.account.program["path"] for route in routes
+                 if getattr(getattr(route, "account", None), "program", None)), None)
 
 
 def open_run(out, state, bounds=BOUND):
@@ -610,7 +637,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
              "cases_sha256": cases_sha, "reader": route.name,
              "reader_fingerprint": route.fingerprint(), "judge": judge and judge.name,
              "judge_fingerprint": judge and judge.fingerprint(), "arms": arms, "seed": seed, "cases_run": only,
-             "readers_only": readers_only,
+             "readers_only": readers_only, "program_path": program_path(route, judge),
              "counter": kind, "window": window, "answers": answers, "reserve": reserve, "cap": cap,
              "step_seconds": step_seconds}
     key = open_run(out, state)
@@ -695,7 +722,7 @@ def _chain(built, cases_path, out, route, judge, *, window, answers, reserve, ca
     complete = len(results) == len(asked)
     record = {"reader": route.name, "counter": kind, "window": window, "answers": answers, "reserve": reserve,
               "cap": cap, "step_seconds": step_seconds, "seed": seed, "cases_sha256": cases_sha, "arms": arms,
-              "cases_run": only, "complete": complete}
+              "cases_run": only, "complete": complete, **runs_on(route, judge)}
     if controls:
         record["control"] = [controls[arm]["entry"] for arm in arms if arm in controls]
     if readers_only:
@@ -829,8 +856,8 @@ def judge_all(judge, items, judged, repeated, private, back):
             given = judge.mark(dict(item))
         except (reader.ProviderStop, KeyboardInterrupt) as error:
             error.kind = "judge"
-            if item["id"] in repeated and (isinstance(error, reader.ProviderStop) and not isinstance(
-                    error, reader.MemoryPressure) or getattr(error, "usage", None)):  # the gate's stop launched nothing
+            if item["id"] in repeated and (isinstance(error, reader.ProviderStop) and error.launched or
+                                           getattr(error, "usage", None)):  # a stop before a launch repeats nothing
                 count_repeat(private)  # it launched (a pause the interrupt ended has no usage): a repeat
             raise
         except reader.Stuck as error:

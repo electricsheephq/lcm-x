@@ -539,7 +539,7 @@ wall clock (`time.time`, `time_ns`), the `datetime.now`/`utcnow` of every produc
   arm A, is lifted, and a case whose A summary lacks its date is left out.
 
 **The real route `claude-p`** (`claude_route.py`, `gate_server.py`; design R1 to R11). One `claude -p` session for
-each case and arm, with the model pinned as `claude-opus-5-5`, unsaved, in a new folder with a random name under the
+each case and arm, with the model pinned (`claude-opus-5-5` when none is named), unsaved, in a new folder with a random name under the
 account's own temp folder (on macOS the per-user folder, never the shared `/tmp`; elsewhere `--claude-temp` names
 one, or the route refuses); the prompt goes in on standard input. The model gets no built-in tool and no tool server of
 the user's configuration: only the gate, which the command line starts as a tool server over standard input and
@@ -658,7 +658,7 @@ up whose pause the interrupt ended, with no tokens) are kept privately and count
 sessions, tokens and retries by kind, and the discarded outcomes.
 Sessions are spaced by `--spacing` (2 s). The route's
 fingerprint
-(model, the command line's version, the flags, the switches, the login's private identity, the spacing) is bound
+(model, effort, the command line's version and checksum, the flags, the switches, the login's private identity, the spacing) is bound
 in the run's state. **The command line adds text of its own to every session that nothing switches off under a
 subscription login** (an agent-kit line, the account's address, the working folder, platform, shell, OS version,
 the real date): hence the
@@ -667,6 +667,19 @@ arm) with a control case: once for every arm of the run on its first moment, the
 and only the question of today's date; the reading shows which date each arm gave (`control`, not paired, not
 marked). The system text of every arm also asks the model to answer the question only and not to say which tools
 it used or how it searched.
+
+**Model, effort and program.** `--reader-model` with `--reader-effort` and `--judge-model` with `--judge-effort` name
+the model and the effort of each route, apart from each other and always as a pair (`claude_route.CHOICES`): reader
+`claude-opus-5-6` with `medium` or `claude-sonnet-5-6` with `low`, judge `claude-sonnet-5-6` with `low` or
+`claude-opus-5-6` with `medium`. Any other pair, or one of the two alone, is refused before the login check. With none
+named, a route runs `claude-opus-5-5` and passes no effort, as before. The first message and every answer of a
+session must name the model that its own route asked for, else the run stops (exit code 78, "model"). The effort is
+recorded as asked for: the command line's stream does not say which effort a session ran with. The login check
+also takes the checksum of the program behind the command line's path. Before each session (after its pause) the
+program must still be that one, else the run stops before the launch (exit code 78, "program"): the command line updates itself,
+and another version can put other text around the prompt. To keep a run on one version, name that version's own file
+with `--claude`. The public record holds `reader_model`, `reader_effort`, `judge_model`, `judge_effort` and
+`program` (version and SHA-256); the program's path stands in the private `state.json` alone.
 
 **The order in which a session's outcome is decided** (`ClaudeReader.outcome`; the first that applies decides):
 - before all of these: a first message that came and failed its proof stops the run with exit code 78 and the
@@ -809,6 +822,9 @@ the route's home and temp folders are injected, so no test but the live one reac
 
 `tests/test_no_tools.py` proves set-up S: its prompt, built from a conversation that holds every hint, against the
 product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
+
+`tests/test_models.py` proves the choice of model and effort, the proof of the model per route, the record of the
+program and the stop when it changes.
 
 `tests/test_run_steps.py` proves the steps: a run that names nothing asks what it asked before, each choice is bound
 and recorded, a run stopped after its readers holds no mark, and the judging of runs and of items.

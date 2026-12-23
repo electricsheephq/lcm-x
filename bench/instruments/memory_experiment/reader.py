@@ -154,6 +154,7 @@ def unwrap(text):
 
 class ProviderStop(RuntimeError):
     """A provider failure stops the invocation, never an arm's settled result."""
+    launched = True  # False where the stop came before its session was launched
     outcome = "provider stop"  # the word of its session among the abandoned ones (a route stop has its own)
 
     def __init__(self, details):
@@ -169,6 +170,7 @@ MEMORY_PRESSURE = "memory pressure"  # the audit's word for the stop of --memory
 class MemoryPressure(ProviderStop):
     """--memory-pressure-gate: the system's memory pressure was not normal for the whole wait before a session; the
     run stops as at a provider stop, with its own word, and the same command does the case in work again whole."""
+    launched = False
     code, line = 76, ("memory experiment stopped: the system's memory pressure was not normal for 600 seconds before "
                       "a session; run the same command to continue the run")
 
@@ -178,16 +180,18 @@ class MemoryPressure(ProviderStop):
 
 # The words of a route stop: the check of the first message that failed (or another model's message), never a value.
 ROUTE_WORDS = ("provider", "model", "key source", "permission", "tools", "servers", "working folder", "memory folder",
-               "settings", "fields")
+               "settings", "fields", "program")
 
 
 class RouteStop(ProviderStop):
     """Evidence that a session did not run on the approved route (this command line, this model, this provider): a
-    first message that fails its proof, or a message of another model. The run stops there and launches nothing
-    more; the same command does the case in work again whole. Counted apart from the provider stops."""
+    first message that fails its proof, a message of another model, or a program that changed since the login check
+    (then nothing was launched). The run stops there and launches nothing more; the same command does the case in
+    work again whole. Counted apart from the provider stops."""
     code, outcome = 78, "route stop"
 
     def __init__(self, word):
+        self.launched = word != "program"
         self.word, self.line = word, (f"memory experiment stopped: a session did not prove the approved route "
                                       f"({word}); run the same command to continue the run once the route is right")
         super().__init__({"error": word})

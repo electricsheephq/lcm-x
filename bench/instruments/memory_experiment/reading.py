@@ -77,6 +77,10 @@ def render(record, person=None):
     arms = record.get("arms") or list(ARMS)  # a record made before a run could choose has no list
     if arms != list(ARMS) or record.get("cases_run", "all") != "all":
         lines += [f"Set-ups asked: {', '.join(arms)}; cases asked: {record['cases_run']}.", ""]
+    named = [f"{kind}: {record[f'{kind}_model']}, asked for {record[f'{kind}_effort']} effort"
+             for kind in ("reader", "judge") if f"{kind}_effort" in record]
+    if named:
+        lines += ["; ".join(named).capitalize() + ".", ""]
     lines += ["| arm | kind | paired | right only under the arm | right only under A | no reply within the limit "
               "of calls (arm, A) | no reply within the room for tool answers (arm, A) |", "|---|---|---|---|---|---|---|"]
     lefts, ranges = {}, {}
