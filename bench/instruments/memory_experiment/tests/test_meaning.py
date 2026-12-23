@@ -115,7 +115,7 @@ def recall(server, query, **more):
     return json.loads(text)
 
 
-def session(local, tmp_path, places, steps, arm="V", *, seconds=60.0, vectors=None, **options):
+def session(local, tmp_path, places, steps, arm="V", *, seconds=60.0, vectors=None, grace=2.0):
     program = fake(tmp_path, [{"steps": steps}])
     route = claude_route.ClaudeReader(login(program, places), python=local.python)
     moment = prompt.Moment.from_folder(local.folder)
@@ -125,7 +125,7 @@ def session(local, tmp_path, places, steps, arm="V", *, seconds=60.0, vectors=No
     spec = {"root": str(REPO), "home": str(tmp_path / "home"), "counter": chain.counter(), "private": str(tmp_path / "private"),
             "folder": str(local.folder), "arm": arm, "cap": reader.CAP, "budget": prompt.ANSWERS, "definitions": tools,
             "export": None, "export_sha256": None, **({"vectors": vectors or given(local)} if arm == "V" else {})}
-    return reader.ask_session(route, fixtures.shown_for(moment, arm, tools), spec, seconds=seconds, grace=2.0)
+    return reader.ask_session(route, fixtures.shown_for(moment, arm, tools), spec, seconds=seconds, grace=grace)
 
 
 def look(query, **more):
@@ -154,6 +154,7 @@ def test_V_finds_by_meaning_and_only_what_stood_before_T(local, tmp_path):
     allowed = {"PATH", "HOME", "HERMES_HOME", "LANG", "LC_ALL", "TMPDIR", "ORT_DISABLE_TELEMETRY", "HF_HUB_OFFLINE",
                "FASTEMBED_CACHE_PATH", "STAGE0_NETWORK_DENIED"}
     assert set(log[0]["environment"]) <= allowed and {"HF_HUB_OFFLINE", "FASTEMBED_CACHE_PATH"} <= set(log[0]["environment"])
+    assert sys.platform != "darwin" or "STAGE0_NETWORK_DENIED" in log[0]["environment"]  # the system's own block is on
 
 
 def test_V_differs_from_A_in_the_search_alone(local, tmp_path, places, monkeypatch):
@@ -243,7 +244,7 @@ def test_the_time_the_model_takes_is_not_the_sessions(local, tmp_path, places):
             folder = tmp_path / name
             folder.mkdir()
             started = time.monotonic()
-            got, _, _, counts, log = session(local, folder, places, steps, seconds=5.0)
+            got, _, _, counts, log = session(local, folder, places, steps, seconds=5.0, grace=0.3)
             waited = sum(entry.get("waited", 0) for entry in log)
             assert got == outcome and waited > 3 and counts["searches_by_meaning"] == 1, name
             assert outcome == "reply" or time.monotonic() - started < 5 + waited + 8
