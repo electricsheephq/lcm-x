@@ -22,7 +22,7 @@ FILES = ("model_sha256", "tokenizer_sha256")
 ARMS = ("summary", "chunk")  # recall's two searches by meaning
 WITH = ("full", "full_approx", "bounded")  # what recall says of one that ran over vectors
 # How recall words the query's embedding at its time limit: ended by it, no free worker for as long as it lasts, or the pause
-# after two of these in a row (a fault that is no end of time stops the session at its first recall, before any pause).
+# after two of these in a row (recall's own fault stops the session before any pause; only two faults of lcm_grep could hide).
 OVER = ("operation deadline exceeded", "worker capacity exhausted", "embedding circuit is cooling down")
 
 
