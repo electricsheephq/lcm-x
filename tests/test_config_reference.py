@@ -56,6 +56,7 @@ def test_reference_diagnostic_choices():
         ),
         "preanswer_evidence_mode": ("off", "legacy_selective", "requirements_v1"),
         "embedding_storage_dtype": ("float32", "int8"),
+        "survival_fit_notice": ("chat", "log"),
     }
 
 
