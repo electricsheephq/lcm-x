@@ -633,7 +633,7 @@ def test_multi_batch_scan_releases_matrices_warmed_before_it(tmp_path, monkeypat
 
 
 def test_single_batch_scan_still_caches_its_matrix(tmp_path):
-    """The warm pooled-store path is unchanged when one batch covers the corpus."""
+    """With a time budget, one batch that covers the corpus is kept; a scan without one reads in pieces and keeps nothing."""
     db_path = tmp_path / "cache-single.db"
     dag = SummaryDAG(db_path)
     store = VectorStore(db_path, bounded_scan_rows=50)  # one batch covers all 5

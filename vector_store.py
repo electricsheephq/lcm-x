@@ -363,7 +363,7 @@ class VectorStore:
     # matrix across BOTH arms and across calls once the store is pooled, without
     # letting distinct candidate sets grow the cache without bound (sprint-opt-6).
     _MATRIX_CACHE_MAX_ENTRIES = 4
-    _piece_warning_given = False
+    _piece_warnings: tuple[type, ...] = ()
 
     def __init__(
         self,
@@ -2593,7 +2593,8 @@ class VectorStore:
                     rowids, vectors = self._read_piece(numpy, conn, "v.rowid", *piece, dim)
                     scores = vectors @ query_array
                     if not math.isfinite(scores.sum()):
-                        raise ValueError("a stored vector holds a value that is not a number")
+                        worst = rowids[int(numpy.argmax(numpy.abs(scores)))]
+                        raise ValueError(f"the vector in row {worst} holds a value that is not a number")
                     scored.append((numpy.asarray(rowids, dtype=numpy.int64).tobytes(), scores.tobytes()))
                 except BaseException as exc:
                     if _is_interrupt(exc):
@@ -2616,11 +2617,20 @@ class VectorStore:
                 piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
                 piece_rows = max(1, piece_bytes // (dim * 4))
                 if ids is None:
-                    # Newest first: a scan that is cut short has seen the newest vectors.
+                    tops: Sequence[int] = range(high or 0, (high or 0) - rows, -piece_rows)
+                    if len(tops) > 1:
+                        # Newest message or summary first: a scan that is cut short has seen the newest. A backfill
+                        # stores them newest first, so the row number does not tell, but the number in the id does.
+                        end = (f"SELECT CAST({key} AS INTEGER) FROM {table} "
+                               f"WHERE rowid BETWEEN t.value - {piece_rows - 1} AND t.value ORDER BY rowid")
+                        aged = first.execute(
+                            f"SELECT json_group_array(json_array(ifnull(max(({end} LIMIT 1), ({end} DESC LIMIT 1)), -1), "
+                            "t.value)) FROM json_each(?) t", (json.dumps(list(tops)),)).fetchone()[0]
+                        tops = [top for _age, top in sorted(json.loads(aged), reverse=True)]
                     pending.extend(
                         (f"{table} v WHERE v.rowid BETWEEN ? AND ? AND v.identity_hash = ?",
                          (top - piece_rows + 1, top, identity))
-                        for top in range(high or 0, (high or 0) - rows, -piece_rows)
+                        for top in tops
                     )
                 else:
                     pending.extend(
@@ -2636,7 +2646,12 @@ class VectorStore:
                     score_pieces(first)
                 else:
                     with ThreadPoolExecutor(len(readers), thread_name_prefix="lcm-vector-read") as pool:
-                        for reading in [pool.submit(score_pieces, conn) for conn in readers]:
+                        try:
+                            readings = [pool.submit(score_pieces, conn) for conn in readers]
+                        except RuntimeError:  # No thread: the readers that did start stop too.
+                            pending.clear()
+                            raise
+                        for reading in readings:
                             reading.result()
             stopped = bool(pending)
             scanned = sum(len(rowids) for rowids, _scores in scored) // 8
@@ -2650,9 +2665,9 @@ class VectorStore:
         except (sqlite3.Error, MemoryError, ValueError, RuntimeError, OSError) as exc:
             if _is_interrupt(exc):
                 return [], sum(len(rowids) for rowids, _scores in scored) // 8, True
-            if not self._piece_warning_given:
-                self._piece_warning_given = True
-                logger.warning("Vectors could not be read in large pieces, reading them row by row: %s", exc)
+            if type(exc) not in self._piece_warnings:  # One line for each kind of fault.
+                self._piece_warnings += (type(exc),)
+                logger.warning("%s could not be read in large pieces, reading it row by row: %r", table, exc)
             return None
         finally:
             for conn in connections:
@@ -2663,13 +2678,15 @@ class VectorStore:
         numpy: Any, conn: sqlite3.Connection, head: str, source: str, args: Sequence[Any], dim: int,
     ) -> tuple[list[Any], Any]:
         """``head`` of every vector ``v`` in ``source`` and their matrix, fetched as one row."""
+        wrong = f"typeof(v.vec) <> 'blob' OR length(v.vec) <> {dim * 4}"
         heads, joined, damaged = conn.execute(
             f"""SELECT json_group_array({head}), CAST(group_concat(v.vec, '') AS BLOB),
-                       sum(typeof(v.vec) <> 'blob' OR length(v.vec) <> {dim * 4}) FROM {source}""",
+                       sum({wrong}) FROM {source}""",
             args,
         ).fetchone()
         if damaged:
-            raise ValueError("a stored vector has a wrong length")
+            row = conn.execute(f"SELECT {head} FROM {source} AND ({wrong}) LIMIT 1", args).fetchone()[0]
+            raise ValueError(f"the vector in row {row} has a wrong length")
         heads = json.loads(heads)
         return heads, numpy.frombuffer(joined or b"", dtype=numpy.dtype("<f4")).reshape(len(heads), dim)
 
@@ -2683,25 +2700,30 @@ class VectorStore:
         deleted or suppressed. The second score does not depend on the piece a vector came in,
         so equal vectors tie and the newest comes first.
         """
+        shown = "m.archived = 0"
         if chunk:
             head = "json_array(v.rowid, v.chunk_id, 'chunk')"
             source = """json_each(?) t CROSS JOIN lcm_chunk_vectors v ON v.rowid = t.value
                 CROSS JOIN lcm_chunk_meta m ON m.chunk_id = v.chunk_id AND +m.identity_hash = v.identity_hash
                 CROSS JOIN messages s ON s.store_id = m.store_id
-                WHERE v.identity_hash = ? AND m.archived = 0"""
+                WHERE v.identity_hash = ? AND """
+            listed = """lcm_chunk_meta m JOIN messages s ON s.store_id = m.store_id
+                CROSS JOIN lcm_chunk_vectors v ON v.chunk_id = m.chunk_id AND v.identity_hash = m.identity_hash"""
         else:
             # "+": else SQLite may walk every row of the identity for each vector.
             head = "json_array(v.rowid, v.embedded_id, m.embedded_kind)"
             source = """json_each(?) t CROSS JOIN lcm_embedding_vectors v ON v.rowid = t.value
                 CROSS JOIN lcm_embedding_meta m ON m.embedded_id = v.embedded_id AND +m.identity_hash = v.identity_hash
                 CROSS JOIN summary_nodes s ON s.node_id = CAST(m.embedded_id AS INTEGER)
-                WHERE v.identity_hash = ? AND m.archived = 0"""
+                WHERE v.identity_hash = ? AND """
+            listed = """lcm_embedding_meta m JOIN summary_nodes s ON s.node_id = CAST(m.embedded_id AS INTEGER)
+                CROSS JOIN lcm_embedding_vectors v ON v.embedded_id = m.embedded_id AND v.identity_hash = m.identity_hash"""
             if "suppressed_at" in self._table_columns("summary_nodes"):
-                source += " AND s.suppressed_at IS NULL"
+                shown += " AND s.suppressed_at IS NULL"
         rowids = numpy.frombuffer(b"".join(part[0] for part in scored), dtype=numpy.int64)
         scores = numpy.frombuffer(b"".join(part[1] for part in scored), dtype=numpy.float32)
         exact_query = numpy.asarray(query, dtype=numpy.float64)
-        take = max(4 * k, 200)
+        take = first_look = max(4 * k, 200)
         while True:
             everything = take >= len(scores)
             edge = -numpy.inf if everything else numpy.partition(scores, len(scores) - take)[len(scores) - take]
@@ -2709,14 +2731,22 @@ class VectorStore:
             best: list[tuple[int, str, float, str]] = []
             for start in range(0, len(near), piece_rows):
                 heads, vectors = self._read_piece(
-                    numpy, conn, head, source, (json.dumps(near[start:start + piece_rows]), identity), dim)
+                    numpy, conn, head, source + shown, (json.dumps(near[start:start + piece_rows]), identity), dim)
                 exact = (vectors.astype(numpy.float64) * exact_query).sum(axis=1)
                 best.extend((int(row[0]), str(row[1]), float(score), str(row[2])) for row, score in zip(heads, exact))
             inside = set(rowids[scores >= edge].tolist())
             if everything or sum(row[0] in inside for row in best) >= k:
                 best.sort(key=self._rank_key)
                 return [(ident, score, kind) for _rowid, ident, score, kind in best[:k]]
-            take *= 8  # Too many of them are hidden.
+            if take == first_look:  # Many are hidden: one wider look costs less than the list below.
+                take *= 8
+                continue
+            # Nearly all are hidden: ask once which rows may be shown, and leave out the others.
+            may_show = json.loads(conn.execute(
+                f"SELECT json_group_array(v.rowid) FROM {listed} WHERE m.identity_hash = ? AND {shown}", (identity,)
+            ).fetchone()[0])
+            kept = numpy.isin(rowids, numpy.asarray(may_show, dtype=numpy.int64))
+            rowids, scores = rowids[kept], scores[kept]
 
     def _scan_limits(
         self, *, full_scan: bool, scan_max_rows: int

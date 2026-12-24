@@ -6,10 +6,11 @@ import random
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import store as store_module
+from hermes_lcm import command, store as store_module
 from hermes_lcm import vector_store as vsm
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG
@@ -271,6 +272,36 @@ def test_hidden_sources_do_not_take_the_places_of_shown_ones(tmp_path, monkeypat
     result = _search(store, search, query, 5)
     assert [int(row[0].partition(":")[0]) for row in result] == [10, 20, 1900, 1901, 1902]
     _assert_same(result, store, search, query, 5)
+    store.close()
+
+
+@pytest.mark.parametrize("search", SEARCHES)
+def test_many_hidden_vectors_are_read_only_once(tmp_path, monkeypatch, search):
+    """Three of 3,000 sources are left: after two looks the search asks which are left, not for more vectors."""
+    store = _open(tmp_path / "lcm.db")
+    rng = np.random.default_rng(8)
+    with store._write_transaction():
+        for number in range(1, 3_001):
+            _add(store.connection, number, _unit(rng), archived=int(number not in (5, 1_500, 2_500)))
+    _pieces(monkeypatch, 500, 4)
+    read, rows = VectorStore._read_piece, []
+
+    def counted(numpy, conn, head, source, args, dim):
+        heads, vectors = read(numpy, conn, head, source, args, dim)
+        rows.append(len(json.loads(args[0])) if source.startswith("json_each") else len(heads))
+        return heads, vectors
+
+    query = _unit(rng)
+    with monkeypatch.context() as patch:
+        patch.setattr(VectorStore, "_read_piece", staticmethod(counted))
+        result = _search(store, search, query, 5)
+    assert sum(rows) == 3_000 + 200 + 1_600 + 3, rows
+    assert {int(row[0].partition(":")[0]) for row in result} == {5, 1_500, 2_500}
+    _assert_same(result, store, search, query, 5)
+    with store._write_transaction():
+        for table in ("lcm_chunk_meta", "lcm_embedding_meta"):
+            store.connection.execute(f"UPDATE {table} SET archived = 1")
+    _assert_same(_search(store, search, query, 5), store, search, query, 5)
     store.close()
 
 
@@ -607,6 +638,55 @@ def test_time_over_while_reading_returns_the_best_so_far(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("search", SEARCHES)
+def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch, search):
+    """``/lcm embed backfill`` stores the newest first: the vector stored last belongs to the oldest history."""
+    path = tmp_path / "lcm.db"
+    config = LCMConfig(database_path=str(path), embeddings_enabled=True, embedding_provider="ollama", embedding_model="m")
+    engine = SimpleNamespace(_config=config, _store=SimpleNamespace(db_path=path))
+
+    def embed(texts):  # The newer, the closer to the question.
+        angles = [1 - int(text.split()[1]) / 240 for text in texts]
+        return [[float(np.cos(angle)), float(np.sin(angle))] for angle in angles]
+
+    provider = SimpleNamespace(provider_id="ollama", model_id="m", last_skipped_documents=[], embed_documents=embed)
+    monkeypatch.setattr(command, "resolve_provider", lambda *_args, **_options: provider)
+    messages, dag, store = MessageStore(path), SummaryDAG(path), VectorStore(path, config=config)
+    store.ensure_chunk_schema()
+    store.register_profile("m", "ollama", 2)
+    store.register_profile("m", "ollama", 2, task="chunk")
+    for numbers in (range(1, 201), range(201, 241)):  # History, and what was written later.
+        with store._write_transaction():
+            for number in numbers:
+                store.connection.execute(
+                    "INSERT INTO messages(store_id,session_id,role,content,timestamp) VALUES(?,'s','user',?,?)",
+                    (number, f"message {number} about boats", T0 + number))
+                store.connection.execute(
+                    "INSERT INTO summary_nodes(node_id,session_id,depth,summary,token_count,source_ids,source_type,created_at)"
+                    " VALUES(?,'s',0,?,1,?,'messages',?)", (number, f"summary {number}", json.dumps([number]), T0 + number))
+        command.handle_lcm_command(f"embed backfill{' --corpus chunks' * (search == 'knn_chunks')} --apply", engine)
+    table, key = TABLES[search]
+    stored = [int(row[0]) for row in store.connection.execute(f"SELECT CAST({key} AS INTEGER) FROM {table} ORDER BY rowid")]
+    assert stored == [*range(200, 0, -1), *range(240, 200, -1)]
+    _pieces(monkeypatch, 15, dim=2)
+    read, clock, late, count = VectorStore._read_piece, time.monotonic, [0.0], [0]
+
+    def slow(*args):
+        count[0] += 1
+        if count[0] == 2:
+            late[0] = 99.5
+        return read(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vsm, "_monotonic", lambda: clock() + late[0])
+        patch.setattr(VectorStore, "_read_piece", staticmethod(slow))
+        cut = getattr(store, search)([1.0, 0.0], k=5, model="m", provider="ollama", full_scan=True, deadline=clock() + 100)
+    assert (cut.coverage, cut.scanned) == ("bounded", 30)
+    assert [int(row[0].partition(":")[0]) for row in cut] == [240, 239, 238, 237, 236]
+    for closing in (store, dag, messages):
+        closing.close()
+
+
+@pytest.mark.parametrize("search", SEARCHES)
 @pytest.mark.parametrize("stage", ["reading", "ranking"])
 @pytest.mark.parametrize("readers", [2, 4])
 def test_the_interrupt_reaches_every_reader(corpus, monkeypatch, search, stage, readers):
@@ -744,7 +824,7 @@ FAULTS = {
     "too short": _damage(b"1234"),
     "text": _damage("a" * DIM * 4),
     "value too big": _too_big,
-    "no memory": _raising((VectorStore, "_read_piece"), MemoryError("no memory")),
+    "no memory": _raising((VectorStore, "_read_piece"), MemoryError()),
     "damaged page": _raising((VectorStore, "_read_piece"), sqlite3.DatabaseError("database disk image is malformed")),
     "no thread": _raising((threading.Thread, "start"), RuntimeError("can't start new thread")),
 }
@@ -770,6 +850,56 @@ def test_a_fault_gives_one_warning_and_the_row_by_row_answer(tmp_path, monkeypat
             assert len(actual) == 20
     warnings = [record.getMessage() for record in caplog.records if "large pieces" in record.getMessage()]
     assert len(warnings) == 1, warnings
+    assert SAID.get(fault, "row 7 ") in warnings[0] and TABLES[search][0] in warnings[0]
+    store.close()
+
+
+SAID = {"value too big": "DataError", "no memory": "MemoryError()", "damaged page": "DatabaseError", "no thread": "new thread"}
+
+
+def test_a_passing_fault_does_not_hide_a_damaged_vector(tmp_path, monkeypatch, caplog):
+    store = _open(tmp_path / "lcm.db")
+    with store._write_transaction():
+        for number in range(1, 11):
+            _add(store.connection, number, np.eye(DIM)[0])
+    with monkeypatch.context() as patch:
+        FAULTS["no memory"](store, patch)
+        _search(store, "knn", np.eye(DIM)[0])
+    FAULTS["too short"](store, monkeypatch)
+    for _ in range(2):
+        _search(store, "knn", np.eye(DIM)[0])
+    memory, damaged = [text for text in caplog.messages if "large pieces" in text]
+    assert "MemoryError()" in memory and "row 7 has a wrong length" in damaged
+    store.close()
+
+
+def test_no_reader_goes_on_when_another_cannot_start(tmp_path, monkeypatch):
+    """The first of four reads one piece of twelve, not all of them for nothing."""
+    store = _open(tmp_path / "lcm.db")
+    with store._write_transaction():
+        for number in range(1, 601):
+            _add(store.connection, number, np.eye(DIM)[0])
+    _pieces(monkeypatch, 50, 4)
+    read, start, begun, failed, pieces = VectorStore._read_piece, threading.Thread.start, [], threading.Event(), []
+
+    def slow(*args):
+        pieces.append(args)
+        failed.wait(5)
+        time.sleep(0.05)
+        return read(*args)
+
+    def only_one(thread):
+        begun.extend([thread] if thread.name.startswith("lcm-vector-read") else [])
+        if begun and thread is not begun[0]:
+            failed.set()
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(slow))
+    monkeypatch.setattr(threading.Thread, "start", only_one)
+    with _no_leftovers(monkeypatch):
+        result = _search(store, "knn_chunks", np.eye(DIM)[0])
+    assert (result.coverage, len(result), len(pieces)) == ("full", 10, 1)
     store.close()
 
 
