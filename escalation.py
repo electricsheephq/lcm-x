@@ -126,6 +126,7 @@ class ForegroundEstimates:
 
     merge_wall = 0.0  # #3450: of the last merge before a leaf on a slow route
     merges_waiting: dict[str, int] | None = None  # #3450: per conversation, the passes a merge has left to leaves
+    leaf_first = ""  # #2955: the conversation whose last pass merged and stored no leaf
 
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
@@ -215,7 +216,7 @@ class ForegroundBudget:
                 raise self.stop()
         elif estimate > usable_left:
             refusal = "time_budget_exhausted"
-        elif self.soft > 0 and not self.first_leaf_owed and now + estimate > self.t0 + self.soft:
+        elif self.soft > 0 and now + estimate > self.t0 + self.soft:
             refusal = "soft_target_reached"
         if not refusal:
             return usable_left, ""
@@ -225,6 +226,8 @@ class ForegroundBudget:
             if estimate <= catchup_timeout:
                 return catchup_timeout, refusal
         if refusal == "soft_target_reached":
+            if self.first_leaf_owed:
+                return usable_left, ""
             raise self.stop("foreground soft target reached", reason="soft_target_reached")
         raise self.stop()
 
