@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from hermes_lcm import store as store_module
 from hermes_lcm import vector_store as vsm
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG
@@ -446,12 +447,12 @@ def _history(path, old):
     with store._write_transaction():
         for number in range(1, old + 1):
             _add(store.connection, number, np.eye(DIM)[1], written=T0 - 1e7 + number, session=f"s{number % 5}")
-        for number in range(1_000_000, 1_000_040):
+        for number in range(old + 1, old + 41):
             _add(store.connection, number, np.eye(DIM)[0], session="s1")
         store.connection.execute(
             "INSERT INTO summary_nodes(node_id,session_id,depth,summary,token_count,source_ids,source_type,created_at) "
             "VALUES(2000000,'s1',0,'text',1,?,'messages',?)",
-            (json.dumps([*range(1, 21), *range(1_000_000, 1_000_020)]), T0))
+            (json.dumps([*range(1, 21), *range(old + 1, old + 21)]), T0))
     store.close()
 
 
@@ -472,7 +473,7 @@ def test_a_dated_question_does_not_read_the_older_messages(tmp_path, monkeypatch
             steps[old, "sources"] = cost["steps"]
             dag.close()
         assert len(result) == 40
-        assert sources == [1_000_000, 1_000_001, 1_000_002, 1_000_003]
+        assert sources == [old + 1, old + 2, old + 3, old + 4]
     for part in ("chunks", "sources"):
         assert steps[10_000, part] <= steps[1_000, part] + 20, steps
 
@@ -491,7 +492,7 @@ def test_the_walk_leads_the_dated_source_lookup(tmp_path, bounds, analyzed):
     conn.set_trace_callback(statements.append)
     found = dag.source_message_ids(2_000_000, limit=100, **bounds)
     conn.set_trace_callback(None)
-    everything = [*range(1, 21), *range(1_000_000, 1_000_020)]
+    everything = [*range(1, 21), *range(3_001, 3_021)]
     times = dict(conn.execute("SELECT store_id, timestamp FROM messages"))
     assert found == [i for i in everything
                      if bounds.get("since", 0) <= times[i] <= bounds.get("until", float("inf"))]
@@ -507,7 +508,8 @@ def test_the_walk_leads_the_dated_source_lookup(tmp_path, bounds, analyzed):
 
 @pytest.mark.parametrize("event_time_dates", [True, False])
 @pytest.mark.parametrize("analyzed", [False, True])
-def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, event_time_dates, analyzed):
+@pytest.mark.parametrize("sessions_bound", [9, 8])
+def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, event_time_dates, analyzed, sessions_bound):
     store = _open(tmp_path / "lcm.db", event_time_dates=event_time_dates)
     conn = store.connection
     with store._write_transaction():
@@ -518,10 +520,22 @@ def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, even
             _add(conn, number, np.eye(DIM)[0], model="other")
     if analyzed:
         conn.execute("ANALYZE")
-    led = 0
     times = [row[0] for row in conn.execute("SELECT observed_at FROM messages WHERE store_id > 1900 AND observed_at > 1e9")]
-    for since in [T0 + 18_000, T0 + 19_999.5, T0 + 30_000, T0 - 5, T0 + 10_000, *times[::5]]:
-        led += store._recent_chunk_source(since) is not None
+
+    def led(since):
+        """Whether the messages written since then lead to their chunks."""
+        statements = []
+        conn.set_trace_callback(statements.append)
+        store._bounded_chunk_candidate_ids(_identity("knn_chunks"), since=since, until=None, conversation_ids=None,
+                                           source=None, limit=-1, one_row=True)
+        conn.set_trace_callback(None)
+        return any(") recent" in statement for statement in statements)
+
+    dates = [T0 + 18_000, T0 + 19_999.5, T0 + 30_000, T0 - 5, T0 + 10_000, *times[::5]]
+    assert [led(since) for since in dates] == [True, True, True, False, False] + [True] * len(times[::5])
+    monkeypatch.setattr(store_module, "_RANK_FIRST_RANGE_SESSIONS", sessions_bound)
+    assert led(T0 + 18_000) is (sessions_bound >= 9)  # More chats than the bound: today's join.
+    for since in dates:
         for until in (None, since + 500):
             for sessions in (None, ["s1", "s2"]):
                 for limit in (-1, 3):
@@ -529,10 +543,8 @@ def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, even
                     plain, packed = (store._bounded_chunk_candidate_ids(_identity("knn_chunks"), one_row=one_row, **options)
                                      for one_row in (False, True))
                     assert packed == plain
-    assert led > 5
-    assert store._recent_chunk_source(T0 - 5) is None  # Nearly every message: today's join.
     conn.execute("DROP INDEX idx_msg_session_ts")
-    assert store._recent_chunk_source(T0 + 19_000) is None
+    assert not led(T0 + 19_000)
     store.close()
 
 
@@ -703,8 +715,8 @@ def test_a_fault_gives_one_warning_and_the_row_by_row_answer(tmp_path, monkeypat
 def _forbid_pieces(monkeypatch):
     def fail(*_args, **_kwargs):
         raise AssertionError("must take the row-by-row path")
-    for name in ("_search_in_pieces", "_recent_chunk_source"):
-        monkeypatch.setattr(VectorStore, name, fail)
+    monkeypatch.setattr(VectorStore, "_search_in_pieces", fail)
+    monkeypatch.setattr(vsm, "_written_range_sql", fail)
 
 
 @pytest.mark.parametrize("search", SEARCHES)

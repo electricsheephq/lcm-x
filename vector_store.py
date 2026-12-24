@@ -43,7 +43,7 @@ from .db_bootstrap import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error
-from .store import _EVENT_TIME_LATE_TOLERANCE_S, _hidden_copy_clause, _message_event_time_sql
+from .store import _hidden_copy_clause, _message_event_time_sql, _written_range_sql
 
 logger = logging.getLogger(__name__)
 
@@ -3024,31 +3024,6 @@ class VectorStore:
             )
         """)
 
-    def _recent_chunk_source(self, since: float) -> tuple[str, list[object]] | None:
-        """Chunks that ``since`` can pass, led by the messages written then; None when those are many.
-
-        A trusted event time is at most the tolerance later than the write, so no message
-        written before that passes. The caller's exact filter still judges every row.
-        """
-        if self._conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_ts'"
-        ).fetchone() is None:
-            return None
-        # One index seek per session: older messages are not even counted.
-        recent = """WITH RECURSIVE sessions(id) AS (
-                    SELECT min(session_id) FROM messages
-                    UNION ALL SELECT (SELECT min(session_id) FROM messages WHERE session_id > sessions.id)
-                    FROM sessions WHERE sessions.id IS NOT NULL)
-                SELECT r.store_id FROM sessions CROSS JOIN messages r INDEXED BY idx_msg_session_ts
-                WHERE r.session_id = sessions.id AND r.timestamp >= ?"""
-        written = since - _EVENT_TIME_LATE_TOLERANCE_S - 1  # A second more: the filter's sum can round up.
-        few = self._conn.execute(
-            f"SELECT (SELECT count(*) FROM ({recent})) * 4 < (SELECT max(rowid) FROM lcm_chunk_meta)", (written,)
-        ).fetchone()[0]
-        return (f"""({recent}) recent
-                CROSS JOIN lcm_chunk_meta cm ON cm.store_id = recent.store_id
-                CROSS JOIN messages m ON m.store_id = cm.store_id""", [written]) if few else None
-
     def _bounded_chunk_candidate_ids(
         self,
         identity_hash: str,
@@ -3112,9 +3087,18 @@ class VectorStore:
         args.append(int(limit))
         chunk_source = """lcm_chunk_meta cm
                 JOIN messages m ON m.store_id = cm.store_id"""
-        if one_row and since is not None:
-            chunk_source, source_args = self._recent_chunk_source(float(since)) or (chunk_source, [])
-            args = [*source_args, *args]
+        recent = None
+        # Worth it for the newest quarter only: the message three quarters down the table is older.
+        if one_row and since is not None and self._conn.execute(
+            "SELECT (SELECT timestamp FROM messages WHERE store_id >= (SELECT max(store_id) * 3 / 4 FROM messages) "
+            "ORDER BY store_id LIMIT 1) < ?", (float(since),)
+        ).fetchone()[0]:
+            recent = _written_range_sql(self._conn, None, float(since))
+        if recent is not None:  # The messages written since then lead to their chunks.
+            chunk_source = f"""({recent[0]}) recent
+                CROSS JOIN lcm_chunk_meta cm ON cm.store_id = recent.store_id
+                CROSS JOIN messages m ON m.store_id = cm.store_id"""
+            args = [*recent[1], *args]
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = m.session_id"
