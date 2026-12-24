@@ -64,6 +64,7 @@ from .search_query import (
     sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
+    widen_cyrillic_terms,
 )
 from .message_content import canonical_value, count_surrogates
 from .message_content import normalize_content_value as _normalize_content_value
@@ -3483,6 +3484,10 @@ class MessageStore:
                 **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
             )
+        widened = widen_cyrillic_terms(safe_query) if allow_operators and not agent_operators else safe_query
+        # FTS5 gathers all matches of a prefix again for every row it looks up, so a widened query walks its
+        # matches once and picks the page's rows out of them.
+        walk_matches, safe_query = widened != safe_query, widened
 
         missing_time_columns = (
             self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
@@ -3559,6 +3564,9 @@ class MessageStore:
                     if copy_clause:
                         where.append(copy_clause)
                         args.extend(copy_args)
+                sources = ["numbered_keys keys", f"{fts_table} fts"]
+                if walk_matches:
+                    sources.reverse()
                 page_sql = f"""numbered_keys AS (
                            SELECT row_number() OVER (ORDER BY {key_order}, key_id) AS ordinal,
                                   * FROM ranked_keys
@@ -3568,8 +3576,8 @@ class MessageStore:
                               {ingested_at}, {observed_at}, {observed_at_source},
                               keys.search_rank,
                               snippet({fts_table}, 0, '>>>', '<<<', '...', 40) as snippet
-                       FROM numbered_keys keys
-                       CROSS JOIN {fts_table} fts
+                       FROM {sources[0]}
+                       CROSS JOIN {sources[1]}
                        CROSS JOIN messages m
                        WHERE fts.rowid = keys.key_id AND m.store_id = keys.key_id
                          AND {fts_table} MATCH ?
