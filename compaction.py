@@ -34,7 +34,7 @@ from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
-from .config import uid_recognition_enabled
+from .config import host_message_uid_mode, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
 from .db_bootstrap import conversation_owns_stored_id
@@ -56,7 +56,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
-from .host_uid import _uid_recognition_pass
+from .host_uid import _uid_recognition_pass, _valid_uid
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .stuck_window import ResetPass
@@ -3433,6 +3433,32 @@ class CompactionMixin:
             return [], set()
         return (matched[::-1], passed) if offset < 0 else ([], set())
 
+    def _match_replay_by_host_id(self, working, stored, spare, parts, *, carrier):
+        """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
+        into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Hermes' id names
+        each message's rows; a leaf must hold every one of them, and one has to say what the message says now."""
+        uids = [message.get("message_uid") for message in working]
+        if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not all(map(_valid_uid, uids))
+                or len(set(uids)) < len(uids) or (key := self._host_uid_lineage_key()[0]) is None):
+            return [], set()
+        bound, by_id = self._store.host_uid_bindings_for(key, uids), {int(row["store_id"]): row for row in stored}
+        rows, passed = [], set()
+        for offset, (message, uid) in enumerate(zip(working, uids)):
+            in_parts = parts.get(id(message), set())
+            held = {store_id for store_id, _kind in bound.get(uid, ())} | in_parts
+            if not held or not held <= spare or not held <= by_id.keys():
+                return [], set()
+            row = by_id[min(in_parts)] if in_parts else next((
+                by_id[store_id] for store_id in sorted(held, reverse=True)
+                if self._replay_row_admits(message, by_id[store_id], carrier=carrier and not offset)
+                or self._host_uid_says_the_same(message, by_id[store_id])
+                or self._host_uid_shows_notice(message, by_id[store_id])), None)
+            if row is None:
+                return [], set()
+            rows.append(row)
+            passed |= held
+        return rows, passed
+
     def _latest_compaction_was_refused(self):
         # The existing emission mark survives a clean restart. It gates only
         # this compaction fallback and never changes cold ingest's proof.
@@ -3557,6 +3583,8 @@ class CompactionMixin:
             stored = [row for row in stored if int(row["store_id"]) not in away]
             if stored and int(stored[-1]["store_id"]) == frontier:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
+                if not rows and uid_first:
+                    rows, merged_ids = self._match_replay_by_host_id(replay, stored, lineage, parts, carrier=carrier)
             else:
                 rows = []
             if not rows:
