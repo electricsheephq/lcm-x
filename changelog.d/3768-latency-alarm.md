@@ -1,0 +1,1 @@
+- Fix: The scheduled reliability run now names failing latency tests in the nightly regression issue (#3768).

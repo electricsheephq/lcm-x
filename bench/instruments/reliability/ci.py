@@ -601,11 +601,31 @@ def alarm_state() -> set:
     raise ValueError("open nightly alarm has no tracked cells block")
 
 
-def alarm_messages(result: dict, run_url: str) -> list[str]:
+def latency_failures(report_path: Path) -> list[str]:
+    """Only publish test names. Parameters, captured output and tracebacks stay on the runner."""
+    import xml.etree.ElementTree as ET
+
+    failed = set()
+    for case in ET.parse(report_path).iter("testcase"):
+        if case.find("failure") is None and case.find("error") is None:
+            continue
+        name = case.get("name", "").partition("[")[0]
+        qualified = ".".join(filter(None, (case.get("classname"), name)))
+        if qualified:
+            failed.add(qualified)
+    return sorted(failed)
+
+
+def alarm_messages(result: dict | None, run_url: str, failures: list[str] | None = None) -> list[str]:
     intro = f"[Reliability nightly run]({run_url})"
+    if failures:
+        intro += "\n\n### Failed latency tests\n\n" + "\n".join(f"- `{name}`" for name in failures)
+    if result is None:
+        return [intro + "\n"]
     state = ALARM_MARKER + json.dumps(result["known"], separators=(",", ":")) + "\n```"
     if not result["new"]:
-        return [f"{intro}\n\nComparison clean.\n\n{state}\n"]
+        verdict = "Matrix comparison clean." if failures else "Comparison clean."
+        return [f"{intro}\n\n{verdict}\n\n{state}\n"]
     lines = table_lines(result["new"])
     messages = []
     body = f"{intro}\n\n{state}\n\n{TABLE_HEADER}\n"
@@ -617,17 +637,19 @@ def alarm_messages(result: dict, run_url: str) -> list[str]:
     return [*messages, body]
 
 
-def post_alarm(result: dict, scratch: Path) -> None:
-    if not result["new"] and result["missing"]:
+def post_alarm(result: dict | None, scratch: Path, failures: list[str] | None = None) -> None:
+    if result is not None and not result["new"] and result["missing"]:
+        result = None
+    if result is None and not failures:
         return
     repo = os.environ["GITHUB_REPOSITORY"]
     run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     issue = open_alarm()
-    if issue is None and not result["new"]:
+    if issue is None and not failures and not result["new"]:
         return
     with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         body_file = Path(tmp) / "body.md"
-        for body in alarm_messages(result, run_url):
+        for body in alarm_messages(result, run_url, failures):
             body_file.write_text(body)
             if issue is None:
                 labels = json.loads(gh("label", "list", "--search", ALARM_LABEL, "--json", "name"))
@@ -636,6 +658,10 @@ def post_alarm(result: dict, scratch: Path) -> None:
                        "--description", "Reliability nightly found a new failing cell")
                 issue = open_alarm()
                 if issue is None:
+                    # A latency-only issue needs an initial tracked block. A comment without
+                    # a comparison must leave the existing issue's tracked cells untouched.
+                    if result is None:
+                        body_file.write_text(body + "\n" + ALARM_MARKER + "[]\n```\n")
                     print(gh("issue", "create", "--title", ALARM_TITLE, "--label", ALARM_LABEL,
                              "--body-file", str(body_file)).strip())
                     issue = open_alarm()
@@ -674,9 +700,11 @@ def main(argv=None) -> int:
     validate = sub.add_parser("validate-tables", help="check that a bootstrap candidate is readable")
     validate.add_argument("candidate", type=Path)
     alarm = sub.add_parser("alarm", help="read or post the scheduled nightly alarm")
-    operations = alarm.add_mutually_exclusive_group(required=True)
+    operations = alarm.add_mutually_exclusive_group()
     operations.add_argument("--read", type=Path)
     operations.add_argument("--post", type=Path)
+    operations.add_argument("--latency-report", type=Path)
+    alarm.add_argument("--latency-failures", type=json.loads)
     alarm.add_argument("--scratch", type=Path)
     a = ap.parse_args(argv)
     if a.cmd == "prep":
@@ -708,8 +736,14 @@ def main(argv=None) -> int:
     if a.cmd == "alarm":
         if a.read:
             a.read.write_text(json.dumps(pack_known(alarm_state())) + "\n")
+        elif a.latency_report:
+            failures = latency_failures(a.latency_report)
+            if failures:
+                print(json.dumps(failures))
+        elif a.post or a.latency_failures:
+            post_alarm(json.loads(a.post.read_text()) if a.post else None, a.scratch, a.latency_failures)
         else:
-            post_alarm(json.loads(a.post.read_text()), a.scratch)
+            alarm.error("expected a report, read or post operation")
         return 0
     per_file = {f: [json.loads(line) for line in Path(f).read_text().splitlines() if line.strip()] for f in a.results}
     results = [r for rows in per_file.values() for r in rows]

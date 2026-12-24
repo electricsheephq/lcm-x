@@ -10,6 +10,7 @@ from textwrap import dedent
 
 import pytest
 
+from bench.instruments.reliability import ci
 from bench.instruments.reliability.ci import load_tables
 
 
@@ -82,12 +83,90 @@ def test_workflow_concurrency_is_separate_by_event_and_only_prs_cancel():
 def test_alarm_is_schedule_only_and_uses_the_compare_python():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     alarm = job(workflow, "alarm")
+    assert "needs: [compare, latency]" in alarm
     assert re.search(r"(?m)^    if: (.+)$", alarm).group(1) == (
-        "${{ !cancelled() && github.event_name == 'schedule' && needs.compare.outputs.alarm != '' }}"
+        "${{ !cancelled() && github.event_name == 'schedule' && "
+        "(needs.compare.outputs.alarm != '' || needs.latency.outputs.failures != '') }}"
     )
     python = re.search(r"(?m)^      - uses: actions/setup-python.*\n        with:\n          python-version: .+$",
                        job(workflow, "compare")).group()
     assert python in alarm
+
+
+def test_latency_failure_reports_only_test_names(tmp_path, capsys):
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    latency = job(workflow, "latency")
+    assert 'pytest tests/ -q -m latency --junitxml="$RUNNER_TEMP/latency.xml"' in latency
+    assert "failure() && github.event_name == 'schedule'" in latency
+    assert "failures: ${{ steps.failed.outputs.failures }}" in latency
+    assert "LATENCY_FAILURES: ${{ needs.latency.outputs.failures }}" in job(workflow, "alarm")
+    report = tmp_path / "latency.xml"
+    report.write_text("""<testsuites><testsuite>
+        <testcase classname="tests.fast" name="test_ok"/>
+        <testcase classname="tests.fast" name="test_skip"><skipped/></testcase>
+        <testcase classname="tests.slow" name="test_budget[private]"><failure>details</failure></testcase>
+        <testcase classname="tests.other" name="test_setup"><error>details</error></testcase>
+        </testsuite></testsuites>""")
+    assert ci.main(["alarm", "--latency-report", str(report)]) == 0
+    failures = capsys.readouterr().out.strip()
+    assert json.loads(failures) == ["tests.other.test_setup", "tests.slow.test_budget"]
+    report.write_text('<testsuite><testcase name="test_ok"/></testsuite>')
+    assert ci.main(["alarm", "--latency-report", str(report)]) == 0
+    assert not capsys.readouterr().out.strip()
+
+
+@pytest.mark.parametrize("matrix", ["absent", "missing", "clean", "red"])
+def test_latency_alarm_preserves_matrix_state(tmp_path, monkeypatch, matrix):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/test")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")
+    monkeypatch.setattr(ci, "open_alarm", lambda: {"number": 123})
+    bodies = []
+
+    def fake_gh(*args):
+        if "POST" in args:
+            assert "repos/example/test/issues/123/comments" in args
+            bodies.append(Path(args[args.index("-F") + 1].removeprefix("body=@")).read_text())
+            return json.dumps({"id": 789, "html_url": "https://example.test"})
+        assert "repos/example/test/issues/comments/789" in args
+        return json.dumps(bodies[-1])
+
+    monkeypatch.setattr(ci, "gh", fake_gh)
+    args = ["alarm", "--scratch", str(tmp_path), "--latency-failures", '["tests.slow.test_budget"]']
+    if matrix != "absent":
+        result = tmp_path / "alarm.json"
+        new = [["pin/r1/cell", "PASS", "FAIL", "NEW"]] if matrix == "red" else []
+        result.write_text(json.dumps({"new": new, "known": [["pin/r1", ["cell"]]], "missing": matrix == "missing"}))
+        args += ["--post", str(result)]
+    assert ci.main(args) == 0
+    assert len(bodies) == 1
+    body = bodies[0]
+    assert "tests.slow.test_budget" in body and "/actions/runs/42" in body
+    assert (ci.ALARM_MARKER in body) == (matrix in ("clean", "red"))
+    assert ("pin/r1/cell" in body) == (matrix == "red")
+
+
+def test_first_latency_failure_creates_a_readable_empty_matrix(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/test")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")
+    issues = []
+    monkeypatch.setattr(ci, "open_alarm", lambda: next(iter(issues), None))
+
+    def fake_gh(*args):
+        if args[:2] == ("label", "list"):
+            return json.dumps([{"name": ci.ALARM_LABEL}])
+        if args[:2] == ("issue", "create"):
+            body = Path(args[args.index("--body-file") + 1]).read_text()
+            issues.append({"number": 123, "body": body})
+            return "https://example.test"
+        assert "repos/example/test/issues/123/comments?per_page=100" in args
+        return ""
+
+    monkeypatch.setattr(ci, "gh", fake_gh)
+    assert ci.main(["alarm", "--scratch", str(tmp_path), "--latency-failures", '["tests.slow.test_budget"]']) == 0
+    assert len(issues) == 1 and "tests.slow.test_budget" in issues[0]["body"]
+    assert ci.alarm_state() == set()
 
 
 def test_scheduled_tables_publish_only_after_judgment_or_bootstrap():
