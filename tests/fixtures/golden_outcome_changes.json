@@ -1269,6 +1269,18 @@
     "compress-scaffold": {
       "outcome_sha": "a12c6356a5ccc7cf5cb6d27bd66f1ab4207bea1b182e7ceebcef509fc4db5ed7",
       "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "objective-trim-generated": {
+      "outcome_sha": "e00229ee50b3c7fdefc1dabf5d896eb293463df580766b8372ca899b80863c86",
+      "reason": "#2748: a full vector scan makes no temp table, so its random name no longer takes the first nonce; the stored rows and state differ only in the number of their own nonce."
+    },
+    "recall-on": {
+      "outcome_sha": "4304062043039245a0268f6152c6dc82b7d3ac0b948241c378504830665e7298",
+      "reason": "#2748: a full vector scan makes no temp table, so its random name no longer takes the first nonce; the stored rows and state differ only in the number of their own nonce."
+    },
+    "recall-retained": {
+      "outcome_sha": "2e6cb9c4d7c8409ff242577b916ccbc9bdb9d42c8da473ceecc2ea683d1a600e",
+      "reason": "#2748: a full vector scan makes no temp table, so its random name no longer takes the first nonce; the stored rows and state differ only in the number of their own nonce."
     }
   },
   "backfill": {
