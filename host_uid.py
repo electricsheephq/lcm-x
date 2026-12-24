@@ -605,11 +605,15 @@ class HostUidShadowMixin:
         return out
 
     def _host_uid_noticed_result(self, call, call_id):
-        """The stored result of the stored ``call``, or None. It can itself be such a notice."""
+        """The stored result of the stored ``call``; it can itself be such a notice. If none is stored, but another message
+        stands behind the call, the call itself: the notice says nothing new, and alone it would stand there without its call."""
         found = self._store.connection.execute(
             "SELECT store_id FROM messages WHERE session_id=? AND store_id>? AND role='tool' AND tool_call_id=? ORDER BY store_id LIMIT 1",
             (call["session_id"], call["store_id"], call_id)).fetchone()
-        return self._store.get_batch([found[0]])[found[0]] if found else None
+        if found:
+            return self._store.get_batch([found[0]])[found[0]]
+        return call if self._store.connection.execute("SELECT 1 FROM messages WHERE session_id=? AND store_id>? AND role<>'tool' LIMIT 1",
+                                                      (call["session_id"], call["store_id"])).fetchone() else None
 
     def _host_uid_calls_stored(self, calls, rows) -> bool:
         """Whether the stored ``rows`` hold every one of ``calls`` with its name and arguments, each as often as it comes."""
