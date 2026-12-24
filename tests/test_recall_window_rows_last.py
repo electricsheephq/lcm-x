@@ -80,6 +80,15 @@ def test_the_same_words_in_another_chat_keep_their_place(engine):
     assert {plain(hit) for hit in hits[-2:]} == {row["content"] for row in LIVE}
 
 
+def test_nothing_moves_while_openai_hides_a_part_of_the_list(engine):
+    # Hermes sends almost nothing from before such an item, so the list does not show what the model reads.
+    item = {"type": "compaction", "encrypted_content": "sealed"}
+    live = [*LIVE, {"role": "assistant", "content": "Noted.", "codex_reasoning_items": [item]}]
+    engine.handle_tool_call("lcm_status", {}, messages=deepcopy(live))
+    assert texts(recall(engine, live)) == texts(recall(engine, None))
+    assert texts(recall(engine, LIVE)) != texts(recall(engine, None))
+
+
 def test_other_callers_keep_their_order(engine, monkeypatch):
     engine.handle_tool_call("lcm_status", {}, messages=deepcopy(LIVE))
     seen = []
@@ -110,6 +119,16 @@ def test_window_messages_found_by_meaning_make_room_for_older_ones(recall_engine
     ids, ((before, _), (after, _)) = by_meaning(recall_engine, monkeypatch, live, [f"fact {number}" for number in range(6)])
     assert before == ids[:8]
     assert after == ids[6:] + ids[:2]
+
+
+def test_a_window_message_stored_before_a_rotation_goes_last_too(recall_engine, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(tools._recent, "_recent_conversation_scope_session_ids", lambda engine: {CURRENT, "before"})
+    kept = recall_engine._store.append("before", {"role": "user", "content": "kiln, said before the rotation"})
+    old = recall_engine._store.append("older", {"role": "user", "content": "kiln, said in an older chat"})
+    live = [{"role": "user", "content": "kiln, said before the rotation"}]
+    for messages, order in ((None, [kept, old]), (live, [old, kept])):
+        hits = json.loads(tools.lcm_recall({"query": QUERY, "include": "verbatim"}, engine=recall_engine, live_messages=messages))["hits"]
+        assert [hit["store_id"] for hit in hits] == order
 
 
 def test_the_word_anchor_does_not_bring_a_window_message_back(recall_engine, monkeypatch):  # noqa: F811

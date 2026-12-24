@@ -107,10 +107,14 @@ def _holds_item(row: Any) -> bool:
     return isinstance(items, list) and any(_is_item(item) for item in items)
 
 
+def holds_item(messages: Any) -> bool:
+    """Whether the list holds an item of OpenAI's compaction: Hermes then sends almost nothing from before it."""
+    return isinstance(messages, list) and any(_holds_item(row) for row in messages)
+
+
 def has_old_item(messages: Any) -> bool:
     """Whether the list still holds an item OpenAI made before LCM-X kept its compaction out."""
-    return (isinstance(messages, list) and any(_holds_item(row) for row in messages)
-            and _registered is True and _host_setting() in {"auto", ""})
+    return holds_item(messages) and _registered is True and _host_setting() in {"auto", ""}
 
 
 def count_the_whole_list(engine: Any, messages: Any, args: tuple, kwargs: dict[str, Any]) -> tuple[bool, tuple]:
