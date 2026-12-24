@@ -122,6 +122,7 @@ _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
 _EXTRACTION_HEADROOM_SECONDS = 2.0  # overhead between the extraction timeout and the next admit
 _MAX_COVER_NOTES_PER_PASS = 8
 _HIDDEN_LEAF_MAX_TOKENS = 80_000  # Upper target for a leaf made entirely of hidden rows.
+_MAX_TAKEN_BACK_ROWS = 2_000  # #3802: how many stored rows that left the list a replayed run is read past
 _LARGER_INPUT_PAUSE_LOCK = Lock()
 _DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE = 0.25
 # Bound host row savings between the local count and four times that count.
@@ -3408,6 +3409,30 @@ class CompactionMixin:
             matched.append(row)
         return matched[::-1], merged_ids
 
+    def _match_replay_with_gaps(self, working, stored, spare, parts, *, carrier):
+        """#3802: the run's rows when the store holds more than the list: what /undo or /retry took out of the chat stays
+        stored. Read from the end; a row that is not in the list may be passed over only if it is in ``spare``.
+        Returns the rows and every other id the run stands for, or two empties."""
+        self._load_host_rewrite_overrides(stored)
+        matched, passed, offset = [], set(), len(working) - 1
+        try:
+            for row in reversed(stored):
+                if offset < 0:
+                    break
+                message, store_id = working[offset], int(row["store_id"])
+                held = parts.get(id(message), set())
+                if store_id in held or self._replay_row_admits(message, row, carrier=carrier and not offset):
+                    matched.append(row)
+                    passed |= held
+                    offset -= 1
+                elif store_id in spare:
+                    passed.add(store_id)
+                else:
+                    return [], set()
+        except RecursionError:
+            return [], set()
+        return (matched[::-1], passed) if offset < 0 else ([], set())
+
     def _latest_compaction_was_refused(self):
         # The existing emission mark survives a clean restart. It gates only
         # this compaction fallback and never changes cold ingest's proof.
@@ -3437,12 +3462,14 @@ class CompactionMixin:
         """(#457) Positions of the replayed run at ``start`` that committed lineage accounts
         for, the store-id map of ``working[start:]`` when computed, the token cost of the
         covering leaves, and how many run rows stay. The run must be exactly this session's
-        durable rows ending at the lifecycle frontier F and followed by F+1 (or nothing); a
+        durable rows ending at the lifecycle frontier F and followed by F+1 (or nothing), or
+        every later message must have a row behind F (#3802); a
         rotation child's run behind a verified summary head is its lineage (C, F] (#526).
         A row is consumed only when a leaf's ``source_ids`` hold it, or when it is an
         assistant/tool reply the publication folded in after the first lineage row (a run
         trailing the lineage must hold only such replies). Every other row stays in place:
-        a user row outside lineage is never consumed. Any failed check consumes nothing:
+        a user row outside lineage is never consumed. Rows that /undo or /retry took out of the
+        list may stand between them if a leaf holds them (#3802). Any failed check consumes nothing:
         today's behaviour. Leaf nodes are deleted only by a session reset or purge, which
         can only shrink the lineage and so keep more rows."""
         state = self._lifecycle.get_by_conversation(self._conversation_id)
@@ -3459,16 +3486,48 @@ class CompactionMixin:
             working[start:], uid_first=False, **({"exclude_store_ids": exclude_store_ids} if exclude_store_ids else {}))
             if not uid_first else self._get_store_id_map_for_messages(working[start:]))
         # #524: LCM scaffold heading a superseded emission drops with the run it heads.
-        scaffold, (start, carrier) = start, self._replay_head(working, start, frontier)
-        end = next(
-            (i for i in range(start, len(working)) if ids.get(id(working[i]), 0) > frontier),
-            len(working),
-        )
+        head = (start, *self._replay_head(working, start, frontier))
+        mapped = [ids.get(id(row), 0) for row in working]
+        end = next((i for i in range(head[1], len(working)) if mapped[i] > frontier), len(working))
+        found = self._committed_run_drops(working, *head, end, frontier, ids)
+        if not found[0] and any(store_id <= frontier for store_id in mapped[end:]):
+            # #3802: the map can take an early "ok" for the later "ok" that /undo took out of the chat, and then it knows
+            # hardly any message. Ask row by row where the run ends.
+            own = self._rows_of_replay(working, *head[1:], frontier)
+            end = next((i for i, store_id in enumerate(own, head[1]) if store_id > frontier), len(working)) if own else end
+            if own and end > head[1]:
+                own = {id(message): store_id for message, store_id in zip(working[head[1]:], own)}
+                found = self._committed_run_drops(working, *head, end, frontier, own)
+                if found[0]:
+                    ids.update(own)
+                found = (found[0], ids, *found[2:])
+        return found
+
+    def _shown_coverage_end(self, scaffold):
+        """The last stored row under the summaries that the head of the list shows, 0 without one."""
+        shown = [node for row in scaffold
+                 for node in self._verified_lcm_summary_prefix(normalize_content_value(row.get("content")) or "")[1]]
+        return (self._dag.coverage_end(shown) or 0) if shown else 0
+
+    def _rows_of_replay(self, working, start, carrier, frontier) -> list[int]:
+        """#3802: the stored row of every message from ``start`` on, read from the end, or nothing if one has none. Rows that
+        are not in the list may be passed over: behind the frontier any, up to it only those that a leaf holds."""
+        replay, begin = working[start:], self._shown_coverage_end(working[:start + carrier])
+        if begin >= frontier:
+            return []
+        stored = self._store.get_session_messages_after(self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS)
+        spare = {store_id for _node, _tokens, store_id in self._dag.get_leaf_sources_through(self._session_id, frontier)}
+        spare.update(store_id for row in stored if (store_id := int(row["store_id"])) > frontier)
+        rows, _passed = self._match_replay_with_gaps(replay, stored, spare, self._host_uid_joined_parts(replay), carrier=carrier)
+        return [int(row["store_id"]) for row in rows]
+
+    def _committed_run_drops(self, working, scaffold, start, carrier, end, frontier, ids):
+        """``_committed_replay_drops`` for the run ``working[start:end]``."""
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
         parts = self._host_uid_joined_parts(working[start:end])
         others = {store_id for held in parts.values() for store_id in held - {min(held)}}
         merged_ids: set[int] = set()
-        refused_replay = False
+        refused_replay, replay = False, None
         for collapse in (False, True):  # #535: raw rows first, then a stored merge-append pair as one row
             raw_tail = rows = self._store.get_session_rows_through(
                 self._session_id, frontier, (1 + collapse) * (end - start) + len(others))
@@ -3502,12 +3561,12 @@ class CompactionMixin:
                 row.get("role") == "assistant" and isinstance(row.get("content"), str)
                 and "\n" in row["content"] for row in replay
             )
-            if not has_joined_reply or not self._latest_compaction_was_refused():
+            refused_replay = has_joined_reply and self._latest_compaction_was_refused()
+        # #3802: the row right behind F can be one that left the list. That every later message has its own row proves as much.
+        if end == len(working) or any(ids.get(id(message), 0) <= frontier for message in working[end:]):
+            after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
+            if [int(row["store_id"]) for row in after] != ([ids[id(working[end])]] if end < len(working) else []):
                 return [], ids, 0, 0
-            refused_replay = True
-        after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
-        if [int(row["store_id"]) for row in after] != ([ids[id(working[end])]] if end < len(working) else []):
-            return [], ids, 0, 0
         leaf_sources = self._dag.get_leaf_sources_through(self._session_id, frontier)
         lineage = {store_id for _node, _tokens, store_id in leaf_sources}
         if refused_replay:
@@ -3516,7 +3575,16 @@ class CompactionMixin:
             if limit > 2 * len(replay):
                 raw_tail = self._store.get_session_rows_through(self._session_id, frontier, limit)
             rows, merged_ids = self._match_refused_assistant_replay(replay, raw_tail, carrier=carrier)
-            if not merged_ids:
+        gaps = replay is not None and not merged_ids
+        if gaps:
+            begin = self._shown_coverage_end(working[:start + carrier])  # #3802: the run begins behind it
+            stored = [row for row in self._store.get_session_messages_after(
+                self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS) if int(row["store_id"]) <= frontier]
+            if stored and int(stored[-1]["store_id"]) == frontier:
+                rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
+            else:
+                rows = []
+            if not rows:
                 return [], ids, 0, 0
         replies = {"assistant", "tool"}
         low, high = (min(lineage), max(lineage)) if lineage else (0, 0)
@@ -3529,8 +3597,8 @@ class CompactionMixin:
             start + offset: int(row["store_id"])
             for offset, row in enumerate(rows)
             if int(row["store_id"]) in lineage
-            # After a refusal, consume only rows leaf lineage covers (#3006), never an uncovered reply.
-            or (not refused_replay and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
+            # After a refusal or with gaps, consume only rows leaf lineage covers (#3006), never an uncovered reply.
+            or (not (refused_replay or gaps) and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
         }
         dropped_ids = set(dropped.values()) | merged_ids
         covering = {node: tokens for node, tokens, store_id in leaf_sources if store_id in dropped_ids}
