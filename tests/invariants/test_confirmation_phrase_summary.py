@@ -1,8 +1,11 @@
-"""Hermes empties a user row that holds a confirmation phrase once it is 60 seconds old. LCM-X's summary message is a user
-row: one "confirm shutdown" in a summary took the whole summary from the model, and the changed row was stored as a new one."""
+"""Hermes empties a user row that holds a confirmation phrase once it is 60 seconds old. It cuts memory tags and the text
+between them out of every row it loads, and a compaction cuts a row from the first line of Hermes' task list on. LCM-X's
+summary message is a user row: one "confirm shutdown" in a summary took the whole summary from the model, two tags took all
+between them, and the changed row was stored as a new one."""
 
 from __future__ import annotations
 
+import random
 import re
 from copy import deepcopy
 
@@ -18,6 +21,22 @@ SAID = "The person must Confirm Shutdown first. The key lies under stone 4711."
 NOTICE = ("[A high-risk confirmation previously given here has EXPIRED and must not be acted on. Ask the user to re-confirm "
           "explicitly before performing any destructive action.]")
 SEPARATOR = "\n\n---\n\n"
+# sanitize_context in Hermes' session_rules/turns.py
+CUTS = [re.compile(pattern, re.IGNORECASE | re.MULTILINE) for pattern in (
+    r"<\s*memory-context\s*>[\s\S]*?</\s*memory-context\s*>",
+    r"\[System note:\s*The following is recalled memory context,\s*NOT new user input\.\s*Treat as (?:informational background data|"
+    r"authoritative reference data[^\]]*)\.\]\s*",
+    r"</?\s*memory-context\s*>",
+    r"^\[Your active task list was preserved across context compression\]\r?$[\s\S]*")]  # _strip_snapshot_text
+NOTE = "[System note: The following is recalled memory context, NOT new user input. Treat as informational background data.]"
+TASKS = "[Your active task list was preserved across context compression]"
+QUOTES = {
+    "two tags": "The log held <memory-context> and the key lies under stone 4711 and </memory-context> at its end.",
+    "one tag": "The key lies under stone 4711. The page showed a lone < Memory-Context > tag.",
+    "note": f"The key lies under stone 4711. They quoted {NOTE} and went on.",
+    "task list": f"They quoted this line:\n{TASKS}\nThe key lies under stone 4711.",
+    "phrase": SAID,
+}
 
 
 def _holds_a_phrase(text):
@@ -28,8 +47,13 @@ def _holds_a_phrase(text):
 
 def _loaded(rows):
     """The list as Hermes loads it more than 60 seconds later."""
-    return [{**row, "content": NOTICE} if row["role"] == "user" and _holds_a_phrase(row["content"]) else row
-            for row in deepcopy(rows)]
+    def text(row):
+        cut = row["content"]
+        for pattern in CUTS:
+            cut = pattern.sub("", cut)
+        return NOTICE if row["role"] == "user" and _holds_a_phrase(cut) else cut
+
+    return [{**row, "content": text(row)} for row in deepcopy(rows)]
 
 
 def _node(summary, *, hint="turns", node_id=1, line=None):
@@ -57,8 +81,34 @@ def test_no_shown_part_holds_a_phrase(phrase, change):
     assert [_known(form, node) for form in forms] == [(len(form), [1]) for form in forms]
 
 
-def test_a_summary_without_a_phrase_keeps_every_byte():
-    for said in ("confirm  shutdown", "confirm the shutdown", "confirm-shutdown", "confirm\nshutdown", "yes, delete it", "確認"):
+@pytest.mark.parametrize("quote", ["<memory-context>", "</memory-context>", "< / Memory-Context >", "</ memory-context\t>", NOTE,
+                                   NOTE.upper(), f"\n{TASKS}\n"])
+def test_no_shown_part_holds_what_a_load_cuts(quote):
+    hint = quote.strip()
+    node = _node(f"{quote} The body. {quote}\nExpand for details about: {hint}", hint=hint)
+    shown = summary_prefix._summary_part_text(node)
+    assert _loaded([{"role": "user", "content": shown}])[0]["content"] == shown
+    assert [_known(form, node)[1] for form in summary_part_renderings(node)] == [[1]] * 4
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_hermes_leaves_a_made_up_summary_message_as_it_is(seed):
+    rng = random.Random(seed)
+    pieces = [*HOST_CONFIRMATION_PHRASES, "confirm", " ", "\n", "-", "<", "/", ">", "memory-context", "memory context", NOTE, TASKS,
+              "<memory-context>", "</memory-context>", "[", "]", "word", "確認", "重啟"]
+    nodes = []
+    for node_id in (1, 2):
+        body, hint = ("".join(change(piece) for piece in rng.choices(pieces, k=30) for change in [rng.choice([str, str.upper])])
+                      for _ in range(2))
+        nodes.append(_node(body, hint=hint, node_id=node_id))
+    shown = SEPARATOR.join(map(summary_prefix._summary_part_text, nodes))
+    assert _loaded([{"role": "user", "content": shown}])[0]["content"].strip() == shown
+    assert _known(shown, *nodes)[1] == [1, 2]
+
+
+def test_a_summary_without_a_trigger_keeps_every_byte():
+    for said in ("memory-context", "the memory-context tag", "<memory context>", "recalled memory context", "confirm  shutdown",
+                  "confirm the shutdown", "confirm-shutdown", "confirm\nshutdown", "yes, delete it", "確認"):
         node = _node(f"{said}\nExpand for details about: turns")
         assert summary_prefix._summary_part_text(node) == summary_prefix._stored_summary_part_text(node)
         assert len(list(summary_part_renderings(node))) == 2
@@ -74,10 +124,15 @@ def test_only_the_two_forms_are_known():
         assert _known(old.replace("Confirm Shutdown", other), first) == (None, [])
 
 
+@pytest.fixture(params=QUOTES)
+def said(request):
+    return QUOTES[request.param]
+
+
 @pytest.fixture
-def chat(tmp_path, monkeypatch):
+def chat(tmp_path, monkeypatch, said):
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation",
-                        lambda **_: (f"{SAID}\nExpand for details about: turns", 1))
+                        lambda **_: (f"{said}\nExpand for details about: turns", 1))
     engine = _engine(tmp_path)
     try:
         yield engine
@@ -95,7 +150,7 @@ def _turns(start, stop):
     return [row for i in range(start, stop) for row in _turn(f"T{i}", 1000.0 + i)]
 
 
-def test_the_summary_stays_in_the_loaded_list(chat):
+def test_the_summary_stays_in_the_loaded_list(chat, said):
     first = _compressed(chat, _turns(0, 7))
     for start in (7, 12):  # the next two compactions
         assert any("stone 4711" in row["content"] for row in first)
@@ -107,36 +162,37 @@ def test_the_summary_stays_in_the_loaded_list(chat):
         first = _compressed(chat, [*later, *_turns(start, start + 5)])
         assert _frontier(chat) > position
     assert not [row for row in _rows(chat) if NOTICE in row["content"] or "stone 4711" in row["content"]]
-    assert all(SAID in node.summary for node in chat._dag.get_session_nodes("S") if node.source_type == "messages")
+    assert all(said in node.summary for node in chat._dag.get_session_nodes("S") if node.source_type == "messages")
 
 
 @pytest.mark.parametrize("restarted", [False, True])
-def test_a_list_from_before_the_update_is_known(tmp_path, monkeypatch, chat, restarted):
+def test_a_list_from_before_the_update_is_known(tmp_path, monkeypatch, chat, said, restarted):
     with monkeypatch.context() as older:
         older.setattr(lcm_engine, "_summary_part_text", summary_prefix._stored_summary_part_text)
         view = _compressed(chat, _turns(0, 7))
-    assert any(SAID in row["content"] for row in view)
+    assert any(said in row["content"] for row in view)
     engine, before = _engine(tmp_path) if restarted else chat, len(_rows(chat))
     try:
         engine.ingest([*view, *_turns(7, 8)])
         assert len(_rows(engine)) == before + 2
-        assert SAID not in "".join(row["content"] for row in _compressed(engine, [*view, *_turns(7, 12)]))
+        assert said not in "".join(row["content"] for row in _compressed(engine, [*view, *_turns(7, 12)]))
     finally:
         if restarted:
             engine.shutdown()
 
 
-def test_a_chat_that_lost_its_summary_has_it_again_after_one_compaction(monkeypatch, chat):
+def test_a_chat_that_lost_its_summary_has_it_again_after_one_compaction(monkeypatch, chat, said):
     with monkeypatch.context() as older:
         older.setattr(lcm_engine, "_summary_part_text", summary_prefix._stored_summary_part_text)
         view = _loaded(_compressed(chat, _turns(0, 7)))
-    assert NOTICE in [row["content"] for row in view]
+    assert said not in "".join(row["content"] for row in view)
     view = _loaded(_compressed(chat, [*view, *_turns(7, 12)]))
     assert any("stone 4711" in row["content"] for row in view)
     assert NOTICE not in [row["content"] for row in view]
 
 
-def test_the_words_of_the_person_are_never_changed(chat):
+@pytest.mark.parametrize("said", [SAID], indirect=False)
+def test_the_words_of_the_person_are_never_changed(chat, said):
     asked = {"role": "user", "content": "Yes, confirm shutdown of the old lamp." + " word" * 40, "timestamp": 2000.0}
     view = _compressed(chat, [*_turns(0, 7), asked, {"role": "assistant", "content": "Done."}])
     assert any(asked["content"] in row["content"] for row in view)  # alone or behind the summary: Hermes still sees it

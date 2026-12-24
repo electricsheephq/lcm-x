@@ -17,23 +17,41 @@ _LCM_SUMMARY_PART_HEADER_RE = re.compile(
 )
 
 
-# Hermes replaces the whole text of a user row that is over 60 seconds old and holds one of these phrases anywhere, in any
-# case (`_DANGEROUS_CONFIRMATION_PATTERNS` in agent/replay_cleanup.py). The summary message is a user row.
+# What Hermes looks for anywhere in a user row, in any case. The summary message is a user row.
+# A row over 60 seconds old with one of these phrases loses its whole text (`_DANGEROUS_CONFIRMATION_PATTERNS` in
+# agent/replay_cleanup.py):
 HOST_CONFIRMATION_PHRASES = (
     "confirm forced restart", "confirm forced reboot", "confirm shutdown", "confirm reboot", "confirm power off",
     "yes, delete everything", "confirm wipe", "confirm factory reset",
     "確認強制重開機", "確認強制重開", "確認重啟",
 )
-_HOST_CONFIRMATION_RE = re.compile("|".join(map(re.escape, HOST_CONFIRMATION_PHRASES)), re.IGNORECASE)
+_HOST_FIXED_TEXTS = (
+    *HOST_CONFIRMATION_PHRASES,
+    # A loaded row loses this note, and the tags below with all text between two of them (`sanitize_context` in
+    # session_rules/turns.py).
+    "is recalled memory context,",
+    # A compaction cuts a row from this line on (`_strip_snapshot_text` in agent/conversation_compression_scaffolding.py).
+    "active task list was preserved across context compression]",
+)
+_HOST_MEMORY_TAG = "memory-context"
+_HOST_TRIGGER_RE = re.compile(
+    "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*/?\s*{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
 
 
-def _break_confirmation_phrases(text: str) -> str:
-    """``text`` with "confirm-shutdown" for "confirm shutdown", so that Hermes leaves the summary message alone."""
+def _without_host_triggers(text: str) -> str:
+    """``text`` with "confirm-shutdown" for "confirm shutdown" and "<memory context>" for the tag, so that Hermes leaves the
+    summary message as it is."""
     lowered = text.lower()
-    if not any(phrase in lowered for phrase in HOST_CONFIRMATION_PHRASES):
+    if not any(trigger in lowered for trigger in (*_HOST_FIXED_TEXTS, _HOST_MEMORY_TAG)):
         return text
-    return _HOST_CONFIRMATION_RE.sub(
-        lambda found: "-".join(found[0].rsplit(" ", 1)) if " " in found[0] else f"{found[0][:2]} {found[0][2:]}", text)
+
+    def broken(found):
+        trigger = found[0]
+        if trigger.startswith("<"):
+            return trigger.replace("-", " ")
+        return "-".join(trigger.rsplit(" ", 1)) if " " in trigger else f"{trigger[:2]} {trigger[2:]}"
+
+    return _HOST_TRIGGER_RE.sub(broken, text)
 
 
 def is_cover_note(summary) -> bool:
@@ -78,7 +96,7 @@ def _render_coverage_line(node, include_legacy):
 
 def _summary_part_text(node, *, include_legacy=True) -> str:
     """One frontier node as context assembly renders it in the summary prefix."""
-    return _break_confirmation_phrases(_stored_summary_part_text(node, include_legacy=include_legacy))
+    return _without_host_triggers(_stored_summary_part_text(node, include_legacy=include_legacy))
 
 
 def _stored_summary_part_text(node, *, include_legacy=True) -> str:
@@ -113,8 +131,8 @@ def summary_part_renderings(node):
     for include_legacy in (True, False) if getattr(node, "legacy_coverage_line", None) else (True,):
         for render in (_stored_summary_part_text, _short_summary_part_text):
             if stored := render(node, include_legacy=include_legacy):
-                yield stored  # first: without a phrase it is also the part that is shown, and the text is not searched
-                if (part := _break_confirmation_phrases(stored)) != stored:
+                yield stored  # first: without a trigger it is also the part that is shown, and the text is not searched
+                if (part := _without_host_triggers(stored)) != stored:
                     yield part
 
 
