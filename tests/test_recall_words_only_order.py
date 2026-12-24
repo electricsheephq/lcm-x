@@ -9,6 +9,7 @@ from hermes_lcm import evidence_compiler, evidence_pack, retrieval_core, tools
 from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.retrieval_core import fuse_candidates
 from tests.test_adaptive_retrieval import _identity, _requirements
 from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
@@ -22,16 +23,18 @@ from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
 
 QUESTION = "At how many degrees does the kiln fire?"
 FACT = "The kiln has to fire at 1240 degrees."
+K = retrieval_core._LCM_RECALL_WORDS_ONLY_RRF_K
 
 
 @pytest.fixture
 def engine(tmp_path):
-    """One fact 120 days old, the best match, and twelve remarks of today, each in its own chat, that share one word."""
+    """120 days old: a fact, the best match, and twenty weaker ones. Of today: twelve remarks that share one word."""
     made = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False, adaptive_retrieval_enabled=True))
-    old = made._store.append("older", {"role": "user", "content": FACT}, conversation_id="older")
-    made._store.connection.execute(
-        "UPDATE messages SET timestamp = ? WHERE store_id = ?", (time.time() - 120 * 86400, old))
+    made._store.append("older", {"role": "user", "content": FACT}, conversation_id="older")
+    for number in range(20):
+        made._store.append(f"older-{number}", {"role": "user", "content": f"The kiln did not fire on day {number}."})
+    made._store.connection.execute("UPDATE messages SET timestamp = ?", (time.time() - 120 * 86400,))
     made._store.connection.commit()
     for number in range(12):
         made._store.append(f"today-{number}", {"role": "user", "content": f"kiln remark number {number}"})
@@ -67,20 +70,31 @@ def texts(result):
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
 def test_the_best_match_of_an_old_chat_is_on_the_page(engine, constants, detail):
     asked = json.loads(tools.lcm_recall({"query": QUESTION, "detail": detail}, engine=engine))
-    assert FACT not in texts(asked) and constants == [60]  # age alone put all twelve remarks above it
+    # With 60 age is worth 61 places: every remark of today stands above every old hit, whatever it says.
+    assert constants == [60] and len(asked["hits"]) == 8
+    assert all(hit["session_id"].startswith("today") for hit in asked["hits"])
 
     hits = own_call(engine, detail=detail)["hits"]
 
-    # weight / (constant + place), and the floor for age: only the places 2 to 7 of today come before it
-    score = round(0.5 / (6 + 1) * 0.5, 6)
-    assert constants == [60, 6]
-    assert [(hit["session_id"] == "older", hit["score"] > score) for hit in hits[:7]] == [(False, True)] * 6 + [(True, False)]
-    assert hits[6]["score"] == score
+    assert constants == [60, K] and hits[0]["session_id"] == "older"
+    assert hits[0]["score"] == round(0.5 / (K + 1) * 0.5, 6)  # weight / (constant + place), and the floor for age
+
+
+def test_a_recent_match_still_passes_an_older_one_near_it(engine):
+    engine._store.append("today", {"role": "user", "content": "The kiln did not fire today."})
+    hits = own_call(engine)["hits"]
+    assert [hit["session_id"] for hit in hits[:2]] == ["today", "older"]  # the fact matches better
 
 
 def test_the_registered_tool_counts_as_the_model_asking(engine, constants):
-    assert FACT in texts(json.loads(_make_wrapped_handler("lcm_recall", engine)({"query": QUESTION})))
-    assert constants == [6]
+    assert texts(json.loads(_make_wrapped_handler("lcm_recall", engine)({"query": QUESTION})))[0] == FACT
+    assert constants == [K]
+
+
+def test_the_read_only_mcp_server_counts_as_the_model_asking(engine, constants):
+    text, failed = StoreReader(engine._store.db_path, engine._hermes_home, config=engine._config).call(
+        "lcm_recall", {"query": QUESTION})
+    assert not failed and texts(json.loads(text))[0] == FACT and constants == [K]
 
 
 def unasked_memory(engine, monkeypatch):
@@ -160,13 +174,13 @@ def test_a_failed_search_by_meaning_leaves_the_words_alone(recall_engine, monkey
     monkeypatch.setattr(tools, "resolve_provider", fail)
     with tools._log_dispatched_recall_timing():  # as engine.handle_tool_call does for the model's own call
         result = json.loads(tools.lcm_recall({"query": QUESTION}, engine=recall_engine))
-    assert result["provenance"]["arms_run"] == ["fts"] and result["hits"] and constants == [6]
+    assert result["provenance"]["arms_run"] == ["fts"] and result["hits"] and constants == [K]
 
 
 @pytest.mark.parametrize("arm", ["summary", "chunk"])
 def test_a_lone_list_by_meaning_keeps_the_constant_of_60(constants, arm):
     hit = {"kind": "message_excerpt", "store_id": 1, "timestamp": 1}
-    fuse_candidates({"fts": [], arm: [hit]}, None, words_only_k=6)
+    fuse_candidates({"fts": [], arm: [hit]}, None, words_only_k=K)
     assert constants == [60]
 
 
@@ -180,7 +194,7 @@ def test_settings_a_person_set_still_win(engine):
     assert old() == pytest.approx(2 * quiet, abs=2e-6)
 
     engine._config.recall_recency_floor = 1.0  # no age at all: the best match stands first
-    assert texts(own_call(engine))[0] == FACT and old() == round(1 / 7, 6)
+    assert texts(own_call(engine))[0] == FACT and old() == round(1 / (K + 1), 6)
     engine._config.recall_recency_floor = 0.0  # 120 days halve four times
     assert old() is None
 

@@ -441,15 +441,15 @@ weight so the fused ranking is never dragged below its best arm:
 rrf_score = sum(weight_arm / (60 + rank))
 ```
 
-When the model calls `lcm_recall` and only the full-text search has hits (no
-search by meaning set up, or it failed or ran out of time), the constant is 6
-instead of 60. The age factor can halve a score. With 60 that is worth 61 places,
-more than the 50 hits ranked at the default limit, so any recent hit stood above
-the best match of an older chat; with 6 it is worth 7 places. The reported `score` of these
-calls is larger for the same reason (`0.5 / 7` before age and scope for the
-first hit, `0.5 / 61` elsewhere). Recall that
-LCM runs for itself (proactive recall, the evidence tools, `lcm_retrieve`) and
-the read-only MCP server keep 60.
+When the model calls `lcm_recall`, in Hermes or through the read-only MCP server,
+and only the full-text search has hits (no search by meaning set up, or it failed
+or ran out of time), the constant is 16 instead of 60. The age factor can halve a
+score. With 60 that is worth 61 places, more than the 50 hits ranked at the default
+limit, so any recent hit stood above the best match of an older chat; with 16 it is
+worth 17 places. The reported `score` of these calls is larger for the same reason
+(`0.5 / 17` before age and scope for the first hit, `0.5 / 61` elsewhere). Recall
+that LCM runs for itself (proactive recall, the evidence tools, `lcm_retrieve`)
+keeps 60.
 
 Naive equal-weight fusion measured **−21 R@5** against pure summary vectors on
 LongMemEval: the weak FTS arm got equal say and pulled strong vector matches

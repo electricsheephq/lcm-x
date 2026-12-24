@@ -947,8 +947,9 @@ _LCM_RECALL_RECENCY_FLOOR = 0.5
 _LCM_RECALL_RRF_K = 60
 # For the model's own lcm_recall when only the word search has hits. Age can halve a score: with 60 that is
 # worth 61 places, more than the 50 hits ranked at the default limit, so any recent hit stood above the best
-# match of an older chat. With 6 it is worth 7 places, and that match stays on a page of 8.
-_LCM_RECALL_WORDS_ONLY_RRF_K = 6
+# match of an older chat. With 16 it is worth 17 places. Smaller values also lift old values of changed facts
+# above their newer ones on long pages.
+_LCM_RECALL_WORDS_ONLY_RRF_K = 16
 # FTS anchor slot (#950): the FTS arm's best message, when fusion pushed it out
 # of the delivered window, takes the slot of the 10th distinct session at most.
 _LCM_RECALL_FTS_ANCHOR_SLOTS = 10
