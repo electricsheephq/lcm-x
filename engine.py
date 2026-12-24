@@ -211,6 +211,7 @@ from .survival_fit import SurvivalFitMixin, _carries_survival_notice, _host_esti
 from .db_bootstrap import (
     refresh_legacy_conversation_ids,
     rotation_predecessor_metadata_key,
+    session_route_names_key,
     walk_rotation_predecessors,
 )
 from .reset_state import ResetStateMixin
@@ -3503,6 +3504,8 @@ class LCMEngine(
         session_id = str(self._session_id or "")
         if not session_id:
             return False
+        if self._ingest_cursor == 0 and not self._thread_context_stateless():
+            self._bind_cleanup_helper_to_chat(session_id)
         if self._session_ignored or self._session_stateless or self._thread_context_stateless():
             return False
         if self._ingest_cursor > 0:
@@ -4115,6 +4118,11 @@ class LCMEngine(
         if self._conversation_id != state.conversation_id:
             self.__dict__.pop("_hidden_only_streaks", None)
         self._conversation_id = state.conversation_id
+        self._record_session_route_names(session_id, state.conversation_id)
+        try:
+            state = self._lifecycle.resume_behind_own_summary(state, session_id)
+        except sqlite3.DatabaseError:  # the row of the conversation then says where the session goes on
+            logger.warning("LCM could not read up to which message session %s is summarised", session_id, exc_info=True)
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._frontier_holder().bind_frontier(state.current_frontier_store_id)
         self._register_active_engine_binding()
@@ -7185,6 +7193,50 @@ class LCMEngine(
                 predecessor_session_id,
                 type(exc).__name__,
             )
+
+    def _record_session_route_names(self, session_id: str, conversation_id: str) -> None:
+        """#1250: ``/handoff`` moves a session to another route, so its earlier rows carry another conversation id.
+
+        A leaf may take those rows over only if both ids are proven to name this one session: a key that Hermes
+        makes from the session's own id (its Desktop window; that window after the messaging chat went on without
+        it), or the route in Hermes' row of the session. Without that proof nothing is recorded and those rows are
+        refused. While Hermes' row cannot be read, what an earlier bind proved stays."""
+        namespace = conversation_id.split(":")[:2]
+        if namespace[0] != "agent" or len(namespace) < 2 or self._bypasses_lcm_context_management():
+            return
+        try:
+            path = self._state_db_path()
+            if not path.exists():
+                return
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as host:
+                proven = {":".join([*namespace, kind, first]) for first in self._host_window_ids(host, session_id)
+                          for kind in ("local:dm", "detached")}
+                row = host.execute("SELECT session_key FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if row and row[0] and row[0].split(":")[:2] == namespace:
+                proven.add(row[0])
+            names = [] if conversation_id not in proven else [name for name, in self._store.connection.execute(
+                "SELECT value FROM json_each(?) WHERE EXISTS "
+                "(SELECT 1 FROM messages WHERE conversation_id = value AND session_id = ?)",
+                (json.dumps(sorted(proven - {conversation_id})), session_id))]
+            key = session_route_names_key(session_id)
+            if names or self._store.read_metadata_json(key):
+                self._store.write_metadata_json(
+                    [key], json.dumps({"conversation": conversation_id, "names": names}), skip_unchanged=True)
+        except Exception:
+            logger.debug("LCM could not read which routes Hermes gave session %s", session_id, exc_info=True)
+
+    @staticmethod
+    def _host_window_ids(host: sqlite3.Connection, session_id: str) -> list[str]:
+        """The ids that can stand in the key of this session's Desktop window: its own, and those before it in the same
+        window (``/new`` goes on under the key of the first one)."""
+        found, current = [], session_id
+        while current and current not in found and len(found) < 256:
+            row = host.execute("SELECT parent_session_id, model_config FROM sessions WHERE id = ?", (current,)).fetchone()
+            if row is None:
+                break
+            found.append(current)
+            current = row[0] if json.loads(row[1] or "{}").get("_reset_from") == row[0] else None
+        return found
 
     def _rotation_predecessor_session_ids(self, session_id: str, max_hops: int = 32) -> list[str]:
         """The recorded compression-boundary predecessors of ``session_id``, nearest first."""

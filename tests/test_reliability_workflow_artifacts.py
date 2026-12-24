@@ -10,6 +10,7 @@ from textwrap import dedent
 
 import pytest
 
+from bench.instruments.reliability import ci
 from bench.instruments.reliability.ci import load_tables
 
 
@@ -83,11 +84,95 @@ def test_alarm_is_schedule_only_and_uses_the_compare_python():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     alarm = job(workflow, "alarm")
     assert re.search(r"(?m)^    if: (.+)$", alarm).group(1) == (
-        "${{ !cancelled() && github.event_name == 'schedule' && needs.compare.outputs.alarm != '' }}"
+        "${{ !cancelled() && github.event_name == 'schedule' && "
+        "(needs.compare.outputs.alarm != '' || needs.latency.result != 'success') }}"
     )
     python = re.search(r"(?m)^      - uses: actions/setup-python.*\n        with:\n          python-version: .+$",
                        job(workflow, "compare")).group()
     assert python in alarm
+
+
+def test_latency_job_hands_its_failed_tests_to_the_alarm(tmp_path, capsys):
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    latency, alarm = job(workflow, "latency"), job(workflow, "alarm")
+    assert "needs: [compare, latency]" in alarm
+    assert '-m latency --junitxml="$RUNNER_TEMP/latency.xml"' in latency
+    assert "        id: failed\n        if: failure()\n" in latency
+    assert 'failed=$(python -m bench.instruments.reliability.ci failed-tests "$RUNNER_TEMP/latency.xml")\n' in latency
+    assert 'echo "failed=$failed" >> "$GITHUB_OUTPUT"' in latency
+    assert "      failed: ${{ steps.failed.outputs.failed }}\n" in latency
+    comparison, names = alarm.split("      - name: ")[1:]
+    assert "        if: needs.compare.outputs.alarm != ''\n" in comparison
+    assert re.search(r"(?m)^        if: (.+)\n        timeout-minutes: 3 .*\n        continue-on-error: true", names).group(1) == (
+        "${{ !cancelled() && needs.latency.result != 'success' }}"
+    )
+    assert "FAILED_TESTS: ${{ needs.latency.outputs.failed || '[]' }}\n" in names
+    assert 'ci alarm --post-latency "$FAILED_TESTS" --scratch "$RUNNER_TEMP"' in names
+    report = tmp_path / "latency.xml"
+    report.write_text("""<testsuites><testsuite>
+        <testcase classname="tests.test_a" name="test_ok"/>
+        <testcase classname="tests.test_a" name="test_skip"><skipped/></testcase>
+        <testcase classname="tests.test_a" name="test_slow[x]"><failure>text</failure></testcase>
+        <testcase classname="tests.test_a" name="test_slow[y]"><failure>text</failure></testcase>
+        <testcase classname="tests.test_a.TestB" name="test_setup"><error>text</error></testcase>
+        <testcase classname="" name="tests.test_broken"><error>text</error></testcase>
+        </testsuite></testsuites>""")
+    assert ci.main(["failed-tests", str(report)]) == 0
+    assert capsys.readouterr().out == (
+        '["tests.test_a.TestB.test_setup", "tests.test_a.test_slow", "tests.test_broken"]\n')
+
+
+@pytest.fixture
+def alarm_issue(monkeypatch):
+    """A stand-in for gh with one repository: the open alarm issue and its comments."""
+    for name, value in {"GITHUB_SERVER_URL": "https://github.test", "GITHUB_REPOSITORY": "example/repo",
+                        "GITHUB_RUN_ID": "42"}.items():
+        monkeypatch.setenv(name, value)
+    issue = {"body": None, "comments": []}
+
+    def gh(*args):
+        if args[:2] == ("label", "list"):
+            return json.dumps([{"name": ci.ALARM_LABEL}])
+        if args[:2] == ("issue", "create"):
+            issue["body"] = Path(args[args.index("--body-file") + 1]).read_text()
+            return "https://github.test/issue"
+        if "POST" in args:
+            issue["comments"].append(Path(args[args.index("-F") + 1].removeprefix("body=@")).read_text())
+            return json.dumps({"id": len(issue["comments"]), "html_url": "https://github.test/comment"})
+        if "repos/example/repo/issues" in args:
+            return json.dumps({"number": 7, "title": ci.ALARM_TITLE, "body": issue["body"]}) if issue["body"] else ""
+        if any(arg.startswith("repos/example/repo/issues/7/comments") for arg in args):
+            return "\n".join(map(json.dumps, issue["comments"]))
+        return json.dumps(issue["comments"][int(args[1].rsplit("/", 1)[1]) - 1])
+
+    monkeypatch.setattr(ci, "gh", gh)
+    return issue
+
+
+@pytest.mark.parametrize("opened_meanwhile", [False, True])
+def test_failed_latency_tests_leave_the_tracked_cells_as_they_are(alarm_issue, tmp_path, monkeypatch, opened_meanwhile):
+    cells = [["upstream-main/r1", ["long-80/in-place"]]]
+    alarm_issue["body"] = f"{ci.ALARM_MARKER}{json.dumps(cells)}\n```\n"
+    if opened_meanwhile:
+        reads = iter([lambda: None])  # the first read finds no open issue, the later ones do
+        monkeypatch.setattr(ci, "open_alarm", lambda find=ci.open_alarm: next(reads, find)())
+    assert ci.main(["alarm", "--post-latency", '["tests.test_a.test_slow"]', "--scratch", str(tmp_path)]) == 0
+    assert alarm_issue["comments"] == [
+        "[Reliability nightly run](https://github.test/example/repo/actions/runs/42)\n\n"
+        "### Failed latency tests\n\n- `tests.test_a.test_slow`\n"]
+    assert ci.alarm_state() == {"upstream-main/r1/long-80/in-place"}
+
+
+@pytest.mark.parametrize("failed, text", [
+    ('["tests.test_a.test_slow"]', "- `tests.test_a.test_slow`"), ("[]", "ended without naming a failed test")])
+def test_failed_latency_tests_open_an_issue_that_later_nights_can_read(alarm_issue, tmp_path, failed, text):
+    assert ci.main(["alarm", "--post-latency", failed, "--scratch", str(tmp_path)]) == 0
+    assert text in alarm_issue["body"] and not alarm_issue["comments"]
+    assert ci.alarm_state() == set()
+    result = tmp_path / "alarm.json"
+    result.write_text(json.dumps({"new": [["h/r1/c", "PASS", "FAIL", "NEW"]], "missing": False, "known": [["h/r1", ["c"]]]}))
+    assert ci.main(["alarm", "--post", str(result), "--scratch", str(tmp_path)]) == 0
+    assert ci.alarm_state() == {"h/r1/c"} and len(alarm_issue["comments"]) == 1
 
 
 def test_scheduled_tables_publish_only_after_judgment_or_bootstrap():

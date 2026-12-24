@@ -28,7 +28,7 @@ class ControlLane(Prepared):
     def call(self, system, user, max_tokens):
         reply = super().call(system, user, max_tokens)
         source = "\n".join(user[0].splitlines()[1:-1])
-        daily = any(label in system for label in ("Target ~5000 tokens.", "Maximum 2500 tokens."))
+        daily = max_tokens in (10_000, 5_000)  # the day build's output limits
         facts = [fact for fact in self.manifest["facts"] if fact["value"] in source]
         if self.arm == "on" and self.case == "B5" and system.startswith("Summarize this conversation segment"):
             return SimpleNamespace(text="", meta=dict(prompt_tokens=len(source) // 4, completion_tokens=0))
