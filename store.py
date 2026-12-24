@@ -292,7 +292,7 @@ def _written_range_sql(
     args: list[Any] = [] if session_id is None else [session_id]
     if time_from is not None:
         sql += " AND m.timestamp >= ?"
-        args.append(time_from - _EVENT_TIME_LATE_TOLERANCE_S)
+        args.append(time_from - _EVENT_TIME_LATE_TOLERANCE_S - 1)  # A second more: the filter's sum can round up.
     size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)",
                         [*args, _RANK_FIRST_RANGE_IDS + 1]).fetchone()[0]
     return (sql, args) if size <= _RANK_FIRST_RANGE_IDS else None
@@ -340,7 +340,9 @@ def _fetch_rank_first_rows(
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
             raise
-        return None  # The full statement answers, or meets the same error itself.
+        # The full statement answers, or meets the same error itself.
+        logger.warning("Rank-first word search failed, running the full statement: %s", exc)
+        return None
     return None if packed is None else _unpack_search_rows(packed)
 
 

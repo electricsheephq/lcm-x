@@ -194,7 +194,19 @@ def test_store_without_the_session_time_index(tmp_path, monkeypatch):
         store.close()
 
 
-def test_too_big_for_one_value(tmp_path, monkeypatch):
+def test_start_date_where_the_tolerance_rounds_up(tmp_path, monkeypatch):
+    """Floats are coarser from 2**30 on: this written time plus 300 is this event time, but minus 300 it is not."""
+    written, seen = 1073741524.0000004, 1073741824.0000005
+    store = _open(tmp_path / "edge.db", monkeypatch, [("s", "cli", "c", "user", "alpha beta", written, seen)])
+    try:
+        assert written < seen - 300
+        full, actual, _tries = _both(store, monkeypatch, "alpha beta", limit=5, time_from=seen)
+        assert len(full) == 1 and actual == full
+    finally:
+        store.close()
+
+
+def test_too_big_for_one_value(tmp_path, monkeypatch, caplog):
     store = _open(tmp_path / "big.db", monkeypatch, [
         ("s", "cli", "c", "user", "alpha beta " + "filler " * (1000 + i), T0 + i, None) for i in range(20)])
     try:
@@ -206,6 +218,7 @@ def test_too_big_for_one_value(tmp_path, monkeypatch):
             store.connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, old)
         assert tries == [None]
         assert len(actual) == 10 and actual == full == expected
+        assert sum("running the full statement" in r.getMessage() for r in caplog.records) == 1
     finally:
         store.close()
 
