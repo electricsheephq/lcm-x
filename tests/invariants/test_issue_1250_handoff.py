@@ -233,11 +233,13 @@ def test_a_summary_that_covers_no_message_does_not_reset_the_position(open_engin
     turn = talk("Rotated weekly.", start=3) + talk("HEARTBEAT", "Alive.", "Is the cache on?", start=4)
     host = list(engine.compress(host + turn[:2]))
     host = list(engine.compress(host + turn[2:]))
-    assert [bool(node.source_ids) for node in engine._dag.get_session_nodes(SESSION)][-1] is False
+    covered = [node.source_ids for node in engine._dag.get_session_nodes(SESSION)]
+    assert covered[-1] == [] and any(covered)
     bind(open_engine(**settings), TELEGRAM, "the-next-chat")
     engine = open_engine(**settings)
     bind(engine, TELEGRAM)
-    engine.compress(host + talk("Yes.", "And number 8?", start=7))
+    assert engine._lifecycle.get_by_conversation(TELEGRAM).current_frontier_store_id == max(map(max, filter(None, covered)))
+    engine.compress(sent + turn + talk("Yes.", "And number 8?", start=7))
     assert engine.last_compression_status == "compacted"
     sources = [sid for node in engine._dag.get_session_nodes(SESSION) for sid in node.source_ids]
     assert len(sources) == len(set(sources))
