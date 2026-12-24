@@ -1297,11 +1297,9 @@ period waits and is tried again. The extra request counts as a call for the spen
 if it was the last one allowed, the period waits for a later pass, and a long catch-up in
 which many extra requests fail takes more passes. Day texts can also get longer this way.
 If those of a week are then too long for the window of your summary model, the week waits
-until one of its days or your settings change. With a summary model whose window is only
-32,768 tokens and 12,000 or more tokens of conversation a day, some weeks are therefore not
-written. Choose a summary model with a larger window there; from 64,000 tokens on, no week
-was lost in our tests. If the texts take longer than the week's time limit, the week is
-tried again at growing intervals, at last once a day. Its month waits with it.
+until one of its days or your settings change. In our tests a window of 32,768 tokens was
+enough. If the texts take longer than the week's time limit, the week is tried again at
+growing intervals, at last once a day. Its month waits with it.
 
 Days that were built before this change stay as they are until something makes them
 stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
@@ -1320,10 +1318,11 @@ not set, because older Hermes versions often saved that default into it. To keep
 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A build makes a second
 call when the first one fails, and each fallback model adds two more. The second call
 asks for a shorter text. For a week or month built from first-level summaries that is at
-most 4,000 tokens, whatever `LCM_L2_BUDGET_RATIO` says, with 8,000 reserved for the
-answer (12,000 with prompt version 2). This leaves the days more room in a model with a
-small window, for example 32,768 tokens. A week that an earlier release parked for its
-size is not tried again by itself; rebuild it. A day built from
+most 4,000 tokens, whatever `LCM_L2_BUDGET_RATIO` says, with at most 8,000 reserved for
+the answer (12,000 with prompt version 2). This leaves the days more room in a model with
+a small window, for example 32,768 tokens. A week or month that an earlier release parked
+for its size is not tried again until one of its days or your settings change, or you
+rebuild it. A day built from
 first-level summaries can make one more before these, with its own messages.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
