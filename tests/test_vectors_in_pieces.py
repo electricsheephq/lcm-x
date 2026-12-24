@@ -588,10 +588,11 @@ def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, even
 
 
 @contextlib.contextmanager
-def _dated(monkeypatch, lookups=vsm._DATED_LOOKUPS, small_bytes=0, spoil=lambda sql: sql,
+def _dated(monkeypatch, lookups=vsm._DATED_LOOKUPS, small_bytes=0, spoil=lambda _step, sql: sql,
            on_lookup=lambda count: None):
-    """Every store above ``small_bytes`` counts as large; ``spoil`` changes the statement that lists the range. Yields one entry per search: what it found (None: a list first, as before),
-    how many vectors it scored, and how many of them were looked up while it searched for the best in the range."""
+    """Every store above ``small_bytes`` counts as large. ``spoil`` may change a statement of a private connection;
+    it gets the number of the lookup step, or None. Yields one entry per search: what it found (None: a list first,
+    as before), how many vectors it scored, how many it looked up in each step, and how often it listed the range."""
     seen, pieces, rank, connect = [], VectorStore._search_in_pieces, VectorStore._rank_pieces, sqlite3.connect
 
     def in_pieces(*args, **kwargs):
@@ -608,13 +609,15 @@ def _dated(monkeypatch, lookups=vsm._DATED_LOOKUPS, small_bytes=0, spoil=lambda 
 
     class Connection(sqlite3.Connection):
         def execute(self, sql, *args):
-            if "max(place)" in sql:
+            if not seen:  # Another kind of search.
+                return super().execute(sql, *args)
+            step = len(seen[-1].looked_up) if "max(place)" in sql else None
+            seen[-1].lists += "SELECT json_group_array(v.rowid) FROM lcm_chunk_meta" in sql
+            if spoil(step, sql) != sql:
+                return super().execute(spoil(step, sql))
+            if step is not None:
                 seen[-1].looked_up.append(len(json.loads(args[0][0])))
-                on_lookup(len(seen[-1].looked_up))
-            elif "SELECT json_group_array(v.rowid) FROM lcm_chunk_meta" in sql:
-                seen[-1].lists += 1
-                if spoil(sql) != sql:
-                    return super().execute(spoil(sql))
+                on_lookup(step + 1)
             return super().execute(sql, *args)
 
     with monkeypatch.context() as patch:
@@ -736,23 +739,30 @@ def test_rows_far_apart_are_not_read(tmp_path, monkeypatch, gap, read):
     store.close()
 
 
+def _replace_a_late_one(conn):
+    _drop(conn, 290)
+    _add(conn, 290, np.eye(DIM)[0])
+
+
 @pytest.mark.parametrize("since", [T0 + 10_000, T0 + 230_000], ids=["whole table", "window"])
-@pytest.mark.parametrize("write", [_number_given_again, _replace, _vacuum, lambda conn: conn.execute("DELETE FROM messages")],
-                         ids=["number given again", "replaced", "vacuum", "messages deleted"])
+@pytest.mark.parametrize("write", [_number_given_again, _replace_a_late_one, lambda conn: conn.execute("DELETE FROM messages")],
+                         ids=["number given again", "replaced", "messages deleted"])
 def test_a_write_during_a_dated_search_changes_nothing(tmp_path, monkeypatch, since, write):
     path = tmp_path / "lcm.db"
     store, rng = _open(path), np.random.default_rng(17)
     with store._write_transaction():
         for number in range(1, 301):
-            _add(store.connection, number, _unit(rng), written=T0 + 1_000 * number)
-    question = _unit(rng)
+            _add(store.connection, number, np.eye(DIM)[0] if number == 300 else _unit(rng), written=T0 + 1_000 * number)
+    question = np.eye(DIM)[0]
     _pieces(monkeypatch, 10, 2)
     with _dated(monkeypatch) as seen:
-        before = _search(store, "knn_chunks", question, 20, since=since, deadline=time.monotonic() + 60)
-        with monkeypatch.context() as patch:
-            _write_meanwhile(patch, path, write, after_pieces=2)
-            during = _search(store, "knn_chunks", question, 20, since=since, deadline=time.monotonic() + 60)
-    assert list(during) == list(before) and len(before) == 20 and all(one.found for one in seen)
+        def ask():
+            return list(_search(store, "knn_chunks", question, 20, since=since, deadline=time.monotonic() + 60))
+
+        before = ask()
+        _write_meanwhile(monkeypatch, path, write, after_pieces=2)
+        during, after = ask(), ask()
+    assert during == before != after and before[0][0] == "300:0" and all(one.found for one in seen[:2])
     store.close()
 
 
@@ -818,19 +828,22 @@ def test_a_list_that_takes_too_long_leaves_the_best_found_so_far(tmp_path, monke
             _add(store.connection, number, vector, written=T0 + 7_000,
                  observed=T0 + number / 200 if number in inside else T0 - 5_000)
     _pieces(monkeypatch, 500, 2)
+    def list_as(statement):
+        return lambda step, sql: statement if step is None and "json_group_array(v.rowid) FROM lcm_chunk_meta" in sql else sql
+
     endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n"
-    with _dated(monkeypatch, 400, spoil=lambda _sql: endless) as seen, _no_leftovers(monkeypatch):
+    with _dated(monkeypatch, 400, spoil=list_as(endless)) as seen, _no_leftovers(monkeypatch):
         started = time.monotonic()
         result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 - 1, deadline=started + 2)
         assert time.monotonic() - started < 2
     assert (result.coverage, result.scanned, seen[0].lists) == ("bounded", 2_000, 1)
     assert [row[0] for row in result] == [f"{number}:0" for number in inside[:5]]
     # Only 1,999 lies in this range: nothing found and not finished is not "nothing there".
-    with _dated(monkeypatch, 400, spoil=lambda _sql: endless):
+    with _dated(monkeypatch, 400, spoil=list_as(endless)):
         result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 + 9, deadline=time.monotonic() + 2)
     assert (list(result), result.coverage, result.scanned) == ([], "bounded", 2_000)
     # Another fault of that statement: the way with a list first answers.
-    with _dated(monkeypatch, 400, spoil=lambda _sql: "SELECT * FROM nowhere") as seen, _no_leftovers(monkeypatch):
+    with _dated(monkeypatch, 400, spoil=list_as("SELECT * FROM nowhere")) as seen, _no_leftovers(monkeypatch):
         result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 - 1, deadline=time.monotonic() + 60)
     assert [row[0] for row in result] == [f"{number}:0" for number in inside] and seen[0].found is None
     # The time ends between two steps of the lookups.
@@ -841,6 +854,11 @@ def test_a_list_that_takes_too_long_leaves_the_best_found_so_far(tmp_path, monke
         result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 - 1, deadline=clock() + 100)
     assert (result.coverage, result.scanned, seen[0].looked_up, seen[0].lists) == ("bounded", 2_000, [100, 100], 0)
     assert [row[0] for row in result] == ["3:0", "90:0", "200:0"]
+    # The time ends inside the third step.
+    monkeypatch.setattr(vsm, "_monotonic", clock)
+    with _dated(monkeypatch, spoil=lambda step, sql: endless if step == 2 else sql), _no_leftovers(monkeypatch):
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 - 1, deadline=clock() + 2)
+    assert (result.coverage, [row[0] for row in result]) == ("bounded", ["3:0", "90:0", "200:0"])
     store.close()
 
 

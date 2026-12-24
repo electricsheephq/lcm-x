@@ -2782,27 +2782,28 @@ class VectorStore:
             top = numpy.argpartition(scores, len(scores) - lookups)[len(scores) - lookups:]
             top = rowids[top[numpy.argsort(-scores[top])]].tolist()
             passed: list[int] = []
-            place = 0
+            place, enough, all_checked = 0, False, False
             # In steps, up to the last quarter of the reserve: those found so far are still the best ones.
             late = None if deadline is None or stop_at is None else (stop_at + 3 * deadline) / 4
-            while place < lookups and len(passed) < k and (late is None or _monotonic() < late):
-                found, last = conn.execute(
-                    f"""SELECT json_group_array(id), max(place) FROM (
-                        SELECT v.rowid AS id, t.key AS place FROM {source}{shown} LIMIT ?)""",
-                    (json.dumps(top[place:place + _LOOKUP_STEP]), identity, *bounds, k - len(passed))).fetchone()
-                passed += json.loads(found)
-                if len(passed) == k:
-                    take = place + last + 1
-                place = min(place + _LOOKUP_STEP, lookups)
-            if len(passed) < k:
-                all_checked = place == len(scores)
-                if place == lookups < len(scores) and (stop_at is None or _monotonic() < stop_at):
-                    try:
-                        with _interrupt_read_on_deadline(conn, stop_at):
-                            passed, all_checked = list_shown(), True
-                    except sqlite3.Error as exc:
-                        if not _is_interrupt(exc):
-                            raise
+            try:
+                with _interrupt_read_on_deadline(conn, late):
+                    while place < lookups and not enough and (late is None or _monotonic() < late):
+                        found, last = conn.execute(
+                            f"""SELECT json_group_array(id), max(place) FROM (
+                                SELECT v.rowid AS id, t.key AS place FROM {source}{shown} LIMIT ?)""",
+                            (json.dumps(top[place:place + _LOOKUP_STEP]), identity, *bounds, k - len(passed))).fetchone()
+                        passed += json.loads(found)
+                        if len(passed) == k:
+                            take, enough = place + last + 1, True
+                        place = min(place + _LOOKUP_STEP, lookups)
+                all_checked = enough or place == len(scores)
+                if not all_checked and place == lookups and (stop_at is None or _monotonic() < stop_at):
+                    with _interrupt_read_on_deadline(conn, stop_at):
+                        passed, all_checked = list_shown(), True
+            except sqlite3.Error as exc:
+                if not _is_interrupt(exc):
+                    raise
+            if not enough:
                 rowids, scores = keep(passed)
         while True:
             everything = take >= len(scores)
