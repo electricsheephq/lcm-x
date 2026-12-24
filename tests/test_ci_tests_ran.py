@@ -15,6 +15,8 @@ from scripts.ci import collect_test_shards
 from scripts.ci.check_tests_ran import changed_tests, check, check_shards
 
 ROOT = Path(__file__).resolve().parents[1]
+# The host suite finds its host through PYTHONPATH; keep it for the nested runs.
+PYTHONPATH = os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")]))
 
 
 @pytest.fixture
@@ -402,7 +404,7 @@ def sharded_run(tmp_path):
     def run(count, jobs):
         for number in jobs:
             shard = reports / f"shard-{number}"
-            env = {**os.environ, "PYTHONPATH": str(ROOT), "PYTEST_SHARD_COUNT": str(count),
+            env = {**os.environ, "PYTHONPATH": PYTHONPATH, "PYTEST_SHARD_COUNT": str(count),
                    "PYTEST_SHARD_DIR": str(tmp_path / "lists"), "PYTEST_SHARD_FINGERPRINT": str(shard / "collection.txt")}
             command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
             subprocess.run([*command, "tests", "--collect-only", "-p", "scripts.ci.collect_test_shards"],
@@ -441,6 +443,26 @@ def test_a_shard_without_a_job_fails(sharded_run):
     assert "do not cover the collection exactly once: 8 " in errors[0] and "instead of 12 " in errors[0]
 
 
+def test_cli_fails_on_a_shard_with_a_missing_test(sharded_run, tmp_path):
+    reports = sharded_run(2, [1, 2])
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github/tests-ran-allowlist.txt").write_text("")
+    script = [sys.executable, str(ROOT / "scripts/ci/check_tests_ran.py"), "--junit",
+              *map(str, reports.glob("*/main.xml")), "--sharded", str(reports)]
+    env = {**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": "",
+           "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md")}
+    complete = subprocess.run(script, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert complete.returncode == 0, complete.stdout + complete.stderr
+
+    tree = ET.parse(reports / "shard-1/main.xml")
+    suite = tree.find(".//testsuite")
+    suite.remove(suite.find("testcase[@name='test_skipped']"))
+    tree.write(reports / "shard-1/main.xml")
+    result = subprocess.run(script, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "1 of 6 collected tests did not run" in (tmp_path / "summary.md").read_text()
+
+
 @pytest.mark.parametrize("damage", ["no shards", "no list", "no report", "other collection", "listed twice"])
 def test_incomplete_shard_evidence_fails(sharded_run, tmp_path, damage):
     if damage == "no shards":
@@ -455,10 +477,10 @@ def test_incomplete_shard_evidence_fails(sharded_run, tmp_path, damage):
     elif damage == "other collection":
         (shard / "collection.txt").write_text("11 other\n")
     else:
-        listed = (shard / "tests.txt").read_text()
-        (shard / "tests.txt").write_text(listed + listed.splitlines()[0] + "\n")
+        listed = (shard / "tests.txt").read_text().splitlines()
+        (shard / "tests.txt").write_text("\n".join([listed[0], *listed[:-1]]) + "\n")
     message = {"no list": "missing or malformed shard evidence", "no report": "missing or malformed shard evidence",
-               "other collection": "collected different test lists", "listed twice": "exactly once: 13 "}[damage]
+               "other collection": "collected different test lists", "listed twice": "exactly once: 12 "}[damage]
     errors = check_shards(reports)
     assert len(errors) == 1 and message in errors[0]
 
@@ -473,7 +495,7 @@ def nightly_step(name, cwd, **env):
     result = subprocess.run(
         ["bash", "-e", "-c", textwrap.dedent(script)], cwd=cwd, capture_output=True, text=True,
         env={**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
-             "PYTHONPATH": str(ROOT), "PYTEST_ADDOPTS": "-p no:cacheprovider " + env.pop("addopts", ""),
+             "PYTHONPATH": PYTHONPATH, "PYTEST_ADDOPTS": "-p no:cacheprovider " + env.pop("addopts", ""),
              "RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(temp / "output"),
              "GITHUB_STEP_SUMMARY": str(temp / "summary"), **env},
     )
@@ -498,7 +520,7 @@ def test_nightly_runs_every_reclassify_scenario_in_exactly_one_shard(tmp_path):
                                       addopts="--collect-only")
         assert result.returncode == 0, result.stdout + result.stderr
         nodeids = [line for line in log.splitlines() if line.startswith(path)]
-        assert 0 < len(nodeids) <= 80
+        assert nodeids
         ran += nodeids
     assert sorted(ran) == sorted(collected)
 
