@@ -455,6 +455,12 @@ class HostUidShadowMixin:
             out.append((_tool_call_id(call), function.get("name"), json.dumps(arguments, sort_keys=True, default=repr)))
         return out
 
+    def _host_uid_pointed_text(self, text, call_id):
+        """The result of this call in the file ``text`` is nothing but a pointer to, else None."""
+        ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
+        payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
+        return payload["content"] if payload is not None and payload["tool_call_id"] == call_id else None
+
     def _host_uid_says_the_same(self, row, stored) -> bool:
         """#1674: whether ``row`` may stay out of the store for good because ``stored`` holds all that it says. The replay
         identity, which found the stored row, also passes over differences that a person can make."""
@@ -469,15 +475,17 @@ class HostUidShadowMixin:
         text = self._host_uid_restored(stored, "content") or ""
         if content == text:
             return True
-        if row.get("role") == "tool":  # a large result is stored as nothing but a pointer to a file of ours
-            ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
-            payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
-            if payload is None or payload["tool_call_id"] != row.get("tool_call_id"):
+        if row.get("role") == "tool":
+            # Nothing but a pointer to a file of ours: the stored row of a large result, and the list's row once a
+            # compaction shortened the result there (#3073). What the file holds counts.
+            pointed = [self._host_uid_pointed_text(value, row.get("tool_call_id")) for value in (content, text)]
+            if pointed == [None, None]:
                 return False
-            if _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too: what its file holds counts
+            if pointed[0] is None and _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too
                 recovered = recover_hermes_persisted_output_with_file_stat(content, hermes_home=self._hermes_home)
                 content = recovered[0] if recovered else content
-            return content == payload["content"]
+            content, text = (value if found is None else found for value, found in zip((content, text), pointed))
+            return content == text
         if row.get("role") != "user":
             return False
         texts, rewritten = [text], self._host_rewrite_override_content(stored)
