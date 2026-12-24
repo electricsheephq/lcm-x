@@ -511,6 +511,8 @@ whose alarm job succeeded. A fresh failure that passes one retry is FLAKE. The c
 fresh failures within 60 minutes. A second FLAKE for the same host, round and cell in seven comparable nights is NEW.
 The open `nightly-regression` issue records NEW cells and their run links, and a tracked cell stays NEW while it fails.
 A new host name has no earlier night: each of its failing cells, also a known one, is NEW until the alarm is closed.
+A scheduled run whose latency job does not succeed names the failed tests in the same issue; that comment leaves the
+tracked cells as they are.
 A clean comparison leaves a comment on an open alarm. Review the recorded verdicts and failed bars, link the fix or accepted
 disposition, and close the alarm after every tracked cell is dispositioned. For a release respin, dispatch
 `gh workflow run reliability-nightly.yml --ref <candidate-ref> -f baseline_run=<GA run id>`.
