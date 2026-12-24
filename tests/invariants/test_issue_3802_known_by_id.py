@@ -154,15 +154,22 @@ def test_a_row_that_no_summary_holds_is_kept(chat, form, before):
     assert kept["content"].strip() in "\n".join(str(row["content"]) for row in chat.rows)
 
 
-@pytest.mark.parametrize("words", [UNKNOWN + "\n\nand one more thing", "[Orphan recovery: read [this] first]", "Done."])
-def test_words_that_are_not_a_notice_stay_in_the_list(chat, words):
+@pytest.mark.parametrize("stored, words", [
+    (STOPPED, UNKNOWN + "\n\nand one more thing"), (STOPPED, "[Orphan recovery: read [this] first]"), (STOPPED, "Done."),
+    (STOPPED, "[Orphan recovery: the export lost 14 rows]"), ("", SHUTDOWN + " Copied 14 files."),
+    ("", "Gateway shutting down: this turn was interrupted after 14 files")])
+def test_words_that_are_not_a_notice_stay_in_the_list(chat, stored, words):
     """What a summary does not hold is never dropped on the id's word alone."""
     chat = chat(2)
-    result = called(chat, STOPPED)
-    chat.say("assistant")
+    if stored:
+        shown = called(chat, stored)
+        chat.say("assistant")
+    else:
+        chat.say("user")
+        shown = add(chat, "assistant", stored)
     chat.turn()
     chat.dropped_compaction("stop")
-    shown_as(chat, result, words)
+    shown_as(chat, shown, words)
     chat.engine.shutdown()
     chat.open()
     chat.go_on()

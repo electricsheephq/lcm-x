@@ -80,19 +80,21 @@ def test_a_pointer_that_proves_nothing_is_stored_as_before(tmp_path, summaries, 
 
 
 STOPPED = '{"output": "[Command interrupted]", "exit_code": 130, "error": null}'
-NOTICES = {  # what Hermes 1.0.8 and 1.1.0 show in place of a stopped or unanswered call's result
+NOTICES = {  # what Hermes 1.0.3 to 1.1.0 show in place of a stopped or unanswered call's result
     "side effect": ("[Orphan recovery: interrupted side-effecting tool may have executed; its effect is UNKNOWN. "
                     "Inspect state before retrying.]"),
     "read only": "[Orphan recovery: interrupted read-only tool did not complete.]",
     "dangling": ("[Orphan recovery: this tool may have executed before Hermes stopped; its effect is UNKNOWN. "
                  "Inspect current state before retrying.]"),
+    "dangling read only": "[Orphan recovery: this read-only tool did not complete and had no effect.]",
 }
 
 
 @pytest.mark.parametrize("shown,known", [*((text, True) for text in NOTICES.values()),
                                          (NOTICES["read only"] + "\n\nand one more thing", False),
-                                         ("[Orphan recovery: read [this] first]", False)],
-                         ids=[*NOTICES, "words behind it", "another text"])
+                                         ("[Orphan recovery: read [this] first]", False),
+                                         ("[Orphan recovery: the export lost 14 rows]", False)],
+                         ids=[*NOTICES, "words behind it", "another text", "other words"])
 def test_a_stopped_tool_shown_as_a_notice_is_not_stored_again(tmp_path, shown, known):
     chat, path = Chat(), tmp_path / "chat"
     lived(path, chat)

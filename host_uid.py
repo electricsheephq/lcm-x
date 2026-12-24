@@ -67,10 +67,17 @@ def _uid_recognition_pass(operation):
 
 
 HOST_UID_COUNTER_KEY = "host_uid:counters"
-# Hermes puts this in place of a stopped tool's result each time it loads the chat; the message keeps its id.
-_STOPPED_TOOL_NOTICE_RE = re.compile(r"\[Orphan recovery: [^\[\]]{1,300}\]")
-# Hermes shows this as the reply of a turn that its own stop ended; the stored reply is empty.
-_STOPPED_TURN_NOTICE_RE = re.compile(r"Gateway (?:shutting down|restarting): this turn was interrupted[^\n]{0,300}")
+# Hermes (1.0.3 to 1.1.0) puts one of these in place of a stopped tool's result each time it loads the chat; the message keeps
+# its id. Letter by letter: other words in that form are someone's words.
+_STOPPED_TOOL_NOTICES = frozenset({
+    "[Orphan recovery: interrupted side-effecting tool may have executed; its effect is UNKNOWN. Inspect state before retrying.]",
+    "[Orphan recovery: interrupted read-only tool did not complete.]",
+    "[Orphan recovery: this tool may have executed before Hermes stopped; its effect is UNKNOWN. Inspect current state before retrying.]",
+    "[Orphan recovery: this read-only tool did not complete and had no effect.]"})
+# Hermes shows one of these as the reply of a turn that its own stop ended; the stored reply is empty.
+_STOPPED_TURN_NOTICES = frozenset({
+    "Gateway restarting: this turn was interrupted and will not be run again. Send your message again once Hermes reconnects.",
+    "Gateway shutting down: this turn was interrupted and will not be run again. Send your message again once Hermes is back."})
 _MAX_UID_CHARS = 256
 _MAX_LINEAGE_HOPS = 256
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
@@ -357,7 +364,7 @@ class HostUidShadowMixin:
         """Accept the canonical output of a tool result in the bound session that Hermes shows as pruned or as stopped."""
         content = message.get("content")
         if (not source or message.get("role") != "tool" or not isinstance(content, str)
-                or content != _HERMES_PRUNED_TOOL_PLACEHOLDER and not _STOPPED_TOOL_NOTICE_RE.fullmatch(content)
+                or content != _HERMES_PRUNED_TOOL_PLACEHOLDER and content not in _STOPPED_TOOL_NOTICES
                 or source.get("session_id") != self._session_id or source.get("role") != "tool"
                 or source.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER
                 or not (call_id := message.get("tool_call_id")) or source.get("tool_call_id") != call_id):
@@ -474,8 +481,8 @@ class HostUidShadowMixin:
         if role != stored.get("role") or not isinstance(content, str) or message.get("tool_calls"):
             return False
         if role == "tool":
-            return bool(_STOPPED_TOOL_NOTICE_RE.fullmatch(content)) and message.get("tool_call_id") == stored.get("tool_call_id")
-        return (role == "assistant" and bool(_STOPPED_TURN_NOTICE_RE.fullmatch(content))
+            return content in _STOPPED_TOOL_NOTICES and message.get("tool_call_id") == stored.get("tool_call_id")
+        return (role == "assistant" and content in _STOPPED_TURN_NOTICES
                 and not stored.get("content") and not stored.get("tool_calls"))
 
     def _host_uid_says_the_same(self, row, stored) -> bool:
