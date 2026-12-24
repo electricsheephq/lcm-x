@@ -67,8 +67,10 @@ def _uid_recognition_pass(operation):
 
 
 HOST_UID_COUNTER_KEY = "host_uid:counters"
-_HOST_NOTICE_RES = {"tool": re.compile(r"\[Orphan recovery: [^\[\]]{1,300}\]"),
-                    "assistant": re.compile(r"Gateway (?:shutting down|restarting): this turn was interrupted[^\n]{0,300}")}
+# Hermes puts this in place of a stopped tool's result each time it loads the chat; the message keeps its id.
+_STOPPED_TOOL_NOTICE_RE = re.compile(r"\[Orphan recovery: [^\[\]]{1,300}\]")
+# Hermes shows this as the reply of a turn that its own stop ended; the stored reply is empty.
+_STOPPED_TURN_NOTICE_RE = re.compile(r"Gateway (?:shutting down|restarting): this turn was interrupted[^\n]{0,300}")
 _MAX_UID_CHARS = 256
 _MAX_LINEAGE_HOPS = 256
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
@@ -352,8 +354,10 @@ class HostUidShadowMixin:
                    and not self._host_uid_whole_scaffold(row) for row in messages)
 
     def _uid_placeholder_source(self, message, source):
-        """Accept the canonical output of a pruned tool result in the bound session."""
-        if (not source or message.get("role") != "tool" or message.get("content") != _HERMES_PRUNED_TOOL_PLACEHOLDER
+        """Accept the canonical output of a tool result in the bound session that Hermes shows as pruned or as stopped."""
+        content = message.get("content")
+        if (not source or message.get("role") != "tool" or not isinstance(content, str)
+                or content != _HERMES_PRUNED_TOOL_PLACEHOLDER and not _STOPPED_TOOL_NOTICE_RE.fullmatch(content)
                 or source.get("session_id") != self._session_id or source.get("role") != "tool"
                 or source.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER
                 or not (call_id := message.get("tool_call_id")) or source.get("tool_call_id") != call_id):
@@ -457,14 +461,22 @@ class HostUidShadowMixin:
             out.append((_tool_call_id(call), function.get("name"), json.dumps(arguments, sort_keys=True, default=repr)))
         return out
 
+    def _host_uid_pointed_text(self, text, call_id):
+        """The result of this call in the file ``text`` is nothing but a pointer to, else None."""
+        ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
+        payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
+        return payload["content"] if payload is not None and payload["tool_call_id"] == call_id else None
+
     @staticmethod
     def _host_uid_shows_notice(message, stored) -> bool:
         """#3802: whether Hermes shows its own notice for the stored row: a stopped tool's result, or a reply that never came."""
         role, content = message.get("role"), message.get("content")
-        return (role in _HOST_NOTICE_RES and role == stored.get("role") and isinstance(content, str)
-                and _HOST_NOTICE_RES[role].fullmatch(content) is not None and not message.get("tool_calls")
-                and (message.get("tool_call_id") or "") == (stored.get("tool_call_id") or "")
-                and (role == "tool" or not stored.get("content") and not stored.get("tool_calls")))
+        if role != stored.get("role") or not isinstance(content, str) or message.get("tool_calls"):
+            return False
+        if role == "tool":
+            return bool(_STOPPED_TOOL_NOTICE_RE.fullmatch(content)) and message.get("tool_call_id") == stored.get("tool_call_id")
+        return (role == "assistant" and bool(_STOPPED_TURN_NOTICE_RE.fullmatch(content))
+                and not stored.get("content") and not stored.get("tool_calls"))
 
     def _host_uid_says_the_same(self, row, stored) -> bool:
         """#1674: whether ``row`` may stay out of the store for good because ``stored`` holds all that it says. The replay
@@ -480,15 +492,17 @@ class HostUidShadowMixin:
         text = self._host_uid_restored(stored, "content") or ""
         if content == text:
             return True
-        if row.get("role") == "tool":  # a large result is stored as nothing but a pointer to a file of ours
-            ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
-            payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
-            if payload is None or payload["tool_call_id"] != row.get("tool_call_id"):
+        if row.get("role") == "tool":
+            # Nothing but a pointer to a file of ours: the stored row of a large result, and the list's row once a
+            # compaction shortened the result there (#3073). What the file holds counts.
+            pointed = [self._host_uid_pointed_text(value, row.get("tool_call_id")) for value in (content, text)]
+            if pointed == [None, None]:
                 return False
-            if _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too: what its file holds counts
+            if pointed[0] is None and _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too
                 recovered = recover_hermes_persisted_output_with_file_stat(content, hermes_home=self._hermes_home)
                 content = recovered[0] if recovered else content
-            return content == payload["content"]
+            content, text = (value if found is None else found for value, found in zip((content, text), pointed))
+            return content == text
         if row.get("role") != "user":
             return False
         texts, rewritten = [text], self._host_rewrite_override_content(stored)
