@@ -13,6 +13,7 @@ from .message_analysis import _tool_call_id
 from .reasoning import resolve_occurrence_time
 from .recall_delivery import _message_event_time, _timestamp_in_window, _without_event_time
 from .retrieval_context import RetrievalContext
+from .retrieval_core import incomplete_sentence, lead_with_incomplete
 from .head_copy import known_head_copies_in_rows, known_head_copy_ids
 
 TOKEN_BUDGET, CHAR_BUDGET = 16_000, 64_000
@@ -353,6 +354,11 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             reason = "deadline"
         if reason == "deadline":
             response["timeout"] = True
+            if "incomplete" not in response:
+                rest = dict(response)
+                response.clear()
+                response.update(lead_with_incomplete(rest, incomplete_sentence(
+                    ["the search"], ["the read of the messages it found"])))
             known = {i for s in delivery["sessions"] for i in s["seed_ids"]}
             known.update(h["store_id"] for g in admitted for h in g)
             summaries = resolved_summaries | {(s["session_id"], s["node_id"]) for s in delivery["summary_leads"]}
@@ -484,9 +490,11 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             delivery.update(sessions=[], summary_leads=[], truncated=True, stop_reason="budget")
             delivery.pop("seed_leads", None)
             elapsed = response["provenance"].get("elapsed_ms")
+            incomplete = response.get("incomplete")
             response.clear()
-            response.update(error="session_base_envelope_over_budget", query="",
-                            provenance={"delivery": delivery})
+            response.update(lead_with_incomplete(dict(
+                error="session_base_envelope_over_budget", query="",
+                provenance={"delivery": delivery}), incomplete))
             if elapsed is not None:
                 response["provenance"]["elapsed_ms"] = elapsed
             break
@@ -501,5 +509,6 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
                                    stop_reason="size_nonconvergence", truncated=True)}
     if "elapsed_ms" in response["provenance"]:
         provenance["elapsed_ms"] = response["provenance"]["elapsed_ms"]
-    return json.dumps(dict(error="session_size_nonconvergence", hits=[], total_results=0,
-                           provenance=provenance))
+    return json.dumps(lead_with_incomplete(dict(
+        error="session_size_nonconvergence", hits=[], total_results=0,
+        provenance=provenance), response.get("incomplete")))

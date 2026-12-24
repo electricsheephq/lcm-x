@@ -5,6 +5,11 @@ _MESSAGE_TIME_BOUNDS_DESCRIPTION = (
     "(not before 2000 and not more than 5 minutes after LCM stored it), else its stored time."
 )
 
+_INCOMPLETE_DESCRIPTION = (
+    " If the answer has `incomplete`, part of the search was cut off: ask once more. "
+    "If it is cut off again, tell the person what was not searched."
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -17,6 +22,7 @@ LCM_GREP = {
         "to drill into its full content. Set content_scope='externalized' or 'both' to opt into bounded, active-session "
         "search over recoverable payload sidecars. For Hermes-tracked session history outside the LCM database, use session_search. "
         "For open-ended cross-conversation recall ('have we ever discussed…'), prefer lcm_recall."
+        + _INCOMPLETE_DESCRIPTION
     ),
     "parameters": {
         "type": "object",
@@ -169,6 +175,7 @@ LCM_RECALL = {
         "timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. "
         "Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact "
         "refs into answer-ready evidence windows without running another search."
+        + _INCOMPLETE_DESCRIPTION
     ),
     "parameters": {
         "type": "object",
@@ -939,7 +946,9 @@ LCM_RECENT = {
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
         "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
         "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
-        "and follow next_cursor, to read the rest."
+        "and follow next_cursor, to read the rest. "
+        "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
+        "If it is cut off again, tell the person which days are missing."
     ),
     "parameters": {
         "type": "object",

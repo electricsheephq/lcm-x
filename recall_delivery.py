@@ -15,7 +15,7 @@ import logging
 from typing import Any
 
 from .reasoning import resolve_occurrence_time
-from .retrieval_core import _hit_identity
+from .retrieval_core import _hit_identity, lead_with_incomplete
 from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at
 
 # Optional time fields the response cap strips before it drops a hit. The
@@ -103,6 +103,7 @@ def deliver_recall(
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
     time_window: dict[str, float | None] | None = None,
     time_zone: str | None = None,
+    incomplete: str | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -435,7 +436,9 @@ def deliver_recall(
     )
 
     degraded = bool(degraded_reasons)
-    response: dict[str, Any] = {
+    # First key, and in the envelope from the start: the size limit counts it
+    # and only ever drops hits, leads or query text.
+    response: dict[str, Any] = lead_with_incomplete({
         "query": query,
         "limit": limit,
         "scope_bias": scope_bias,
@@ -466,7 +469,7 @@ def deliver_recall(
             "embedding_queries": embedding_query_metrics,
         },
         "degraded": degraded,
-    }
+    }, incomplete)
     if time_window is not None:
         response["time_window"] = time_window
     if time_zone is not None:

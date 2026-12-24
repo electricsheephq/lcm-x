@@ -56,6 +56,8 @@ Use for discovery across current-session raw messages and summary nodes.
   summary coverage. The response retains message hits, including through an
   any-term retry, and still reports the summary search failure.
 
+- If a `semantic` or `hybrid` answer has `incomplete`, see `lcm_recall` below: part of the search was cut off.
+
 Do not treat a short search snippet as sufficient evidence for a detail-heavy answer.
 
 ### `lcm_describe`
@@ -106,6 +108,7 @@ for byte compatibility.
 
 Use for semantic discovery across all conversations stored in the local LCM database. It fuses raw full-text, summary-vector, and verbatim-chunk arms when available and degrades honestly when embeddings are unavailable.
 
+- If an answer has `incomplete`, part of the search was cut off and the sentence says which part, so "0 results" does not mean that nothing exists: ask once more, and if it is cut off again, tell the person what was not searched. `lcm_grep` (`semantic` and `hybrid`), `lcm_recent` and the evidence tools use the same key.
 - `scope_bias` and recency are ranking boosts, never hard filters.
 - Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix
   seconds (number or numeric string) or ISO 8601 with `Z` or an offset.
