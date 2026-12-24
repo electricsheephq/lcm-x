@@ -240,26 +240,116 @@ def _matching_names_filter(names: Collection[str] | None, prefix: str) -> tuple[
     return "(" + " OR ".join(clauses) + ")" if clauses else "0", args
 
 
+# JSON1 rounds REALs; tagged round-trip decimals preserve the original bits.
+_PACKED_SEARCH_ROW_SQL = ", ".join(["ordinal"] + [
+    f"CASE WHEN typeof({name})='real' THEN json_object('_real',printf('%!.17g',{name})) ELSE {name} END"
+    for name in [name.strip() for name in _MESSAGE_SELECT_COLUMNS.split(",")] + ["search_rank", "snippet"]
+])
+
+
+def _unpack_search_rows(packed: str) -> list[list[Any]]:
+    decoded = json.loads(packed)
+    decoded.sort(key=lambda row: row[0])
+    return [[float(value['_real']) if isinstance(value, dict) else value for value in row[1:]]
+            for row in decoded]
+
+
 def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any]) -> list[list[Any]]:
     # A single SQLite result avoids reacquiring Python's GIL for every candidate.
-    # JSON1 rounds REALs; tagged round-trip decimals preserve the original bits.
-    names = [name.strip() for name in _MESSAGE_SELECT_COLUMNS.split(",")] + ["search_rank", "snippet"]
-    packed = ", ".join(["ordinal"] + [
-        f"CASE WHEN typeof({name})='real' THEN json_object('_real',printf('%!.17g',{name})) ELSE {name} END"
-        for name in names
-    ])
     aggregate = f"""WITH ranked AS NOT MATERIALIZED ({sql})
-        SELECT json_group_array(json_array({packed})) FROM ranked"""
+        SELECT json_group_array(json_array({_PACKED_SEARCH_ROW_SQL})) FROM ranked"""
     try:
-        decoded = json.loads(conn.execute(aggregate, args).fetchone()[0])
+        return _unpack_search_rows(conn.execute(aggregate, args).fetchone()[0])
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_TOOBIG, sqlite3.SQLITE_NOMEM):
             raise
         # Only the packed value failed: retain the same ranked full-text window.
         return [list(row)[1:] for row in conn.execute(sql, args).fetchall()]
-    decoded.sort(key=lambda row: row[0])
-    return [[float(value['_real']) if isinstance(value, dict) else value for value in row[1:]]
-            for row in decoded]
+
+
+_RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
+_RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+_RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
+
+
+def _written_range_sql(
+    conn: sqlite3.Connection, session_id: str | None, time_from: float | None,
+) -> tuple[str, list[Any]] | None:
+    """Select every id that ``session_id`` and ``time_from`` can pass, from idx_msg_session_ts alone.
+
+    A trusted event time is at most the tolerance later than the write, so no row written before that passes.
+    None when neither is given, the range or the number of sessions is large, or an older store lacks the index."""
+    if (session_id is None and time_from is None) or conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_ts'"
+    ).fetchone() is None:
+        return None
+    # Without a session: one index seek per session finds them all.
+    sessions = "VALUES (?)" if session_id is not None else """SELECT min(session_id) FROM messages
+        UNION ALL SELECT (SELECT min(session_id) FROM messages WHERE session_id > sessions.id)
+        FROM sessions WHERE sessions.id IS NOT NULL"""
+    if session_id is None and conn.execute(
+        f"WITH RECURSIVE sessions(id) AS ({sessions} LIMIT ?) SELECT count(id) FROM sessions",
+        (_RANK_FIRST_RANGE_SESSIONS + 1,),
+    ).fetchone()[0] > _RANK_FIRST_RANGE_SESSIONS:
+        return None
+    sql = f"""WITH RECURSIVE sessions(id) AS ({sessions})
+        SELECT m.store_id FROM sessions CROSS JOIN messages m INDEXED BY idx_msg_session_ts
+        WHERE m.session_id = sessions.id"""
+    args: list[Any] = [] if session_id is None else [session_id]
+    if time_from is not None:
+        sql += " AND m.timestamp >= ?"
+        args.append(time_from - _EVENT_TIME_LATE_TOLERANCE_S - 1)  # A second more: the filter's sum can round up.
+    size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)",
+                        [*args, _RANK_FIRST_RANGE_IDS + 1]).fetchone()[0]
+    return (sql, args) if size <= _RANK_FIRST_RANGE_IDS else None
+
+
+def _fetch_rank_first_rows(
+    conn: sqlite3.Connection, *, fts_table: str, match: str, session_id: str | None, time_from: float | None,
+    filters: list[str], filter_args: list[Any], page_sql: str, limit: int, fetch_limit: int, max_rank_bonus: float,
+) -> list[list[Any]] | None:
+    """Rank a relevance search inside the words index, and read message rows only for the best ids.
+
+    ``cut`` is the rank of the ``limit``-th best id that passes the filters, plus the largest directness bonus:
+    no row ranked behind it can reach the answer. Returns every row up to ``cut``, or None when they are not
+    proven complete: they fill ``fetch_limit``, or the kept ids end before ``cut`` (ties included).
+    One statement, so ranks, filters and texts come from one snapshot."""
+    where = " AND ".join(filters) or "1"
+    try:
+        written = _written_range_sql(conn, session_id, time_from)
+        written_sql, written_args = written or ("SELECT NULL AS store_id", [])
+        # The bounds let FTS5 seek; ``+`` keeps the exact set and the order out of its own query plan.
+        in_range = "" if written is None else """
+                  AND fts.rowid >= (SELECT min(store_id) FROM written) AND fts.rowid <= (SELECT max(store_id) FROM written)
+                  AND +fts.rowid IN (SELECT store_id FROM written)"""
+        packed = conn.execute(
+            f"""WITH written AS MATERIALIZED ({written_sql}), best AS MATERIALIZED (
+                SELECT fts.rowid AS id, fts.rank AS score FROM {fts_table} fts
+                WHERE {fts_table} MATCH ?{in_range}
+                ORDER BY +fts.rank LIMIT {_RANK_FIRST_KEYS}
+            ), kept AS MATERIALIZED (
+                SELECT count(*) < {_RANK_FIRST_KEYS} AS all_matches, max(score) AS last_score FROM best
+            ), cut AS MATERIALIZED (
+                SELECT CASE WHEN count(*) = ? THEN max(score) + ? WHEN (SELECT all_matches FROM kept) THEN 9e999 END AS score
+                FROM (SELECT best.score AS score FROM best CROSS JOIN messages m WHERE m.store_id = best.id AND {where} LIMIT ?)
+            ), ranked_keys AS MATERIALIZED (
+                SELECT best.id AS key_id, best.score AS search_rank,
+                       m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
+                FROM best CROSS JOIN messages m
+                WHERE best.score <= (SELECT score FROM cut) AND m.store_id = best.id AND {where} LIMIT ?
+            ), ranked AS NOT MATERIALIZED (WITH {page_sql})
+            SELECT CASE WHEN (SELECT count(*) FROM ranked_keys) < ?
+                         AND (SELECT all_matches OR last_score > (SELECT score FROM cut) FROM kept)
+                   THEN (SELECT json_group_array(json_array({_PACKED_SEARCH_ROW_SQL})) FROM ranked) END""",
+            [*written_args, match, limit, max_rank_bonus, *filter_args, limit, *filter_args, fetch_limit, match, fetch_limit],
+        ).fetchone()[0]
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            raise
+        # The full statement answers, or meets the same error itself.
+        logger.warning("Rank-first word search failed, running the full statement: %s", exc)
+        return None
+    return None if packed is None else _unpack_search_rows(packed)
 
 
 def _legacy_blank_source_clause(column: str) -> str:
@@ -3469,17 +3559,7 @@ class MessageStore:
                     if copy_clause:
                         where.append(copy_clause)
                         args.extend(copy_args)
-                args.extend([fetch_limit, offset])
-                rows = _fetch_ranked_search_rows(
-                    self._conn,
-                    f"""WITH ranked_keys AS MATERIALIZED (
-                           SELECT fts.rowid AS key_id, rank AS search_rank,
-                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
-                           FROM {fts_table} fts
-                           JOIN messages m ON m.store_id = fts.rowid
-                           WHERE {' AND '.join(where)}
-                           ORDER BY {order_by} LIMIT ? OFFSET ?
-                       ), numbered_keys AS (
+                page_sql = f"""numbered_keys AS (
                            SELECT row_number() OVER (ORDER BY {key_order}, key_id) AS ordinal,
                                   * FROM ranked_keys
                        )
@@ -3493,9 +3573,30 @@ class MessageStore:
                        CROSS JOIN messages m
                        WHERE fts.rowid = keys.key_id AND m.store_id = keys.key_id
                          AND {fts_table} MATCH ?
-                       ORDER BY keys.ordinal""",
-                    [*args, safe_query],
-                )
+                       ORDER BY keys.ordinal"""
+                rows = None
+                # ``_memory`` reads every matching row anyway.
+                if offset == 0 and _memory is None and normalize_search_sort(sort) == "relevance":
+                    rows = _fetch_rank_first_rows(
+                        self._conn, fts_table=fts_table, match=safe_query, session_id=session_id, time_from=time_from,
+                        filters=where[1:], filter_args=args[1:], page_sql=page_sql, limit=limit, fetch_limit=fetch_limit,
+                        # A little more than the bonus: the adjusted ranks below are rounded.
+                        max_rank_bonus=max_rank_bonus + 1e-9 if apply_directness_adjustment else 0.0,
+                    )
+                args.extend([fetch_limit, offset])
+                if rows is None:
+                    rows = _fetch_ranked_search_rows(
+                        self._conn,
+                        f"""WITH ranked_keys AS MATERIALIZED (
+                           SELECT fts.rowid AS key_id, rank AS search_rank,
+                                  m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
+                           FROM {fts_table} fts
+                           JOIN messages m ON m.store_id = fts.rowid
+                           WHERE {' AND '.join(where)}
+                           ORDER BY {order_by} LIMIT ? OFFSET ?
+                       ), {page_sql}""",
+                        [*args, safe_query],
+                    )
                 memory_rows = []
                 if _memory is not None and offset == 0:
                     memory_rows = self._conn.execute(
