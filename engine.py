@@ -10902,7 +10902,10 @@ class LCMEngine(
         self._store_joined_parts(messages, [idx for idx, _row in messages_to_store_with_index], anchor_remainders)
         known = self._host_uid_known_rows(
             messages, reconcile_messages, messages_to_store_with_index, anchor_remainders)
-        known |= self._host_uid_joined_users_known(messages, [idx for idx, _row in messages_to_store_with_index])
+        if self._host_compare_on():  # #3805: nothing of a question that Hermes joined is new when its parts are stored one by one
+            asks = {idx: messages[idx] for idx, _row in messages_to_store_with_index if messages[idx].get("role") == "user"}
+            stored = self._host_uid_joined_parts(list(asks.values()))
+            known.update(idx for idx, message in asks.items() if id(message) in stored)
         messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx not in known]
 
         if not messages_to_store_with_index:

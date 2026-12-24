@@ -584,32 +584,6 @@ class HostUidShadowMixin:
             logger.debug("LCM host UID look before the write unavailable", exc_info=True)
             return set()
 
-    def _host_uid_joined_users_known(self, messages, indexes) -> set:
-        """#3805: the user rows Hermes joined ("a\\n\\nb") from rows that are stored one by one: nothing of them is new."""
-        joined = {idx: [m.get("message_uid"), *absorbed] for idx in indexes if (m := messages[idx]).get("role") == "user"
-                  and isinstance(m.get("content"), str) and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed}
-        known = set()
-        try:
-            if not joined or not self._host_compare_on() or (lineage := self._host_uid_lineage_key()[0]) is None:
-                return known
-            bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids if _valid_uid(uid)})
-            rows: dict = {}
-            self._host_uid_fetch({sid for items in bound.values() for sid, _kind in items}, rows)
-            for idx, uids in joined.items():
-                rest = messages[idx]["content"].strip() + "\n\n"
-                for uid in uids:
-                    text = next((text for text in self._host_uid_texts([rows[sid] for sid, _kind in bound.get(uid, ()) if rows.get(sid)])
-                                 if text and rest.startswith(text + "\n\n")), None)
-                    if text is None:
-                        break
-                    rest = rest[len(text) + 2:]
-                else:
-                    if not rest:
-                        known.add(idx)
-        except Exception:
-            logger.debug("LCM host UID look at joined user rows unavailable", exc_info=True)
-        return known
-
     def _host_uid_calls_stored(self, calls, rows) -> bool:
         """Whether the stored ``rows`` hold every one of ``calls`` with its name and arguments, each as often as it comes."""
         return not Counter(self._literal_tool_calls(calls)) - Counter(
