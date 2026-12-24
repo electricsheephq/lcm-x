@@ -63,6 +63,7 @@ class ResetStateMixin:
         Proven carry-over paths must restore/advance state from the verified
         source lifecycle after rebinding.
         """
+        self._own_summary_texts = ("", ())  # #3809: a reset can delete the nodes behind them
         # Each boundary exit counts its own outcome (#2055); a reset only drops the handle.
         self._turn_start_defer_mid_turn_id = None
         self._end_turn_start_defer_episode()

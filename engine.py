@@ -386,6 +386,7 @@ _AUTO_FOCUS_MAX_CHARS = 700
 # default); lay out auto-focus so the newest turn fits inside that window (#613).
 _AUTO_FOCUS_PROMPT_MAX_CHARS = 160
 
+_SUMMARY_NODE_NAME_RE = re.compile(r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node (\d+)\)\]")
 _PRESERVED_TODO_CONTEXT_PREFIX = "[Your active task list was preserved across context compression]"
 
 # #608: after a sweep that spent its budget before the first leaf, the threshold answer is no for the hold
@@ -8217,6 +8218,7 @@ class LCMEngine(
         return len(messages) if exact or safe_trailing_skip else None
 
     _LCM_SUMMARY_PART_HEADER_RE = _LCM_SUMMARY_PART_HEADER_RE
+    _own_summary_texts: Tuple[str, Tuple[str, ...]] = ("", ())  # (session, summary blocks proven to be its own)
 
     @staticmethod
     def _lcm_generated_marker(message) -> Optional[str]:
@@ -8290,9 +8292,14 @@ class LCMEngine(
                 node = get_node(node_id)
                 loaded_nodes[node_id] = node
                 return node
-        return self._verify_summary_prefix(
+        end, node_ids = self._verify_summary_prefix(
             content, lookup_node, lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE,
         )
+        if end == len(content) and not trial_lines:  # #3809: known without another read
+            owner, texts = self._own_summary_texts
+            if owner != session_id or content not in texts:
+                self._own_summary_texts = (session_id, (*(texts[-7:] if owner == session_id else ()), content))
+        return end, node_ids
 
     def _summary_prefix_getter(self, content, trial_lines=None):
         get_node = self._dag.get_node
@@ -8357,6 +8364,38 @@ class LCMEngine(
         end = self._verified_lcm_summary_prefix_end(content)
         return end is not None and not content[end:].strip()
 
+    def _summaries_are_own(self, content: str) -> bool:
+        """#3809: whether the summaries in a summary-shaped row are this session's, so that its assembly writes them again.
+
+        Those of another chat (Hermes' ``/branch`` copies the compacted list) are written by nothing here, so the row is content.
+        An objective may quote such a summary: there the parts behind it count, or that it repeats a stored message.
+        """
+        if not self._session_id or getattr(self, "_dag", None) is None:
+            return True
+        content, objective = content.lstrip(), _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"
+        header = self._LCM_SUMMARY_PART_HEADER_RE
+        starts = [0] if not content.startswith(objective) else [
+            cut.end() for cut in re.finditer("\n\n---\n\n", content) if header.match(content, cut.end())]
+        blocks = [content[start:] for start in starts]
+        owner, texts = self._own_summary_texts
+        if owner == self._session_id and any(block in texts for block in blocks):
+            return True
+        if any(self._verified_lcm_summary_prefix_end(block) == len(block) for block in blocks):
+            return True
+        try:
+            for block in blocks or [content]:  # own summaries in other bytes: a shortened part, an older rendering
+                named = {int(part.group(2)) for part in header.finditer(block)
+                         if part.start() == 0 or block.endswith("\n\n---\n\n", 0, part.start())}
+                named = named or {int(node_id) for node_id in _SUMMARY_NODE_NAME_RE.findall(block)}
+                nodes = (self._dag.get_node(node_id) for node_id in sorted(named))
+                if all(node is not None and node.session_id == self._session_id for node in nodes):
+                    return True
+            return content.startswith(objective) and bool(self._store.find_session_rows_by_content(
+                self._session_id, "user", content[len(objective):], (1 << 63) - 1, limit=1))
+        except sqlite3.Error:
+            logger.debug("LCM summary owner lookup failed", exc_info=True)
+            return True
+
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any], *, bound: bool = True) -> bool:
         """Return true for active-context scaffolding that should not be re-ingested."""
         if bound and self._is_registered_folded_tail_message(msg):  # Unbound (#2210): no bound fold or DAG node
@@ -8378,18 +8417,11 @@ class LCMEngine(
                 "[Note: This conversation uses Lossless Context Management (LCM)." in content
                 and "Earlier turns have been compacted into hierarchical summaries below." in content
             ) or _carries_survival_notice(msg.get("content"), content)  # #582: the fit's notice in the system slot
-        if content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX):
-            return True
         if content.lstrip().startswith(_PRESERVED_TODO_CONTEXT_PREFIX):
             return True
-        if "[Expand for details:" not in content:
-            return False
-        return bool(
-            re.search(
-                r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\]",
-                content,
-            )
-        )
+        if "[Expand for details:" not in content or not _SUMMARY_NODE_NAME_RE.search(content):
+            return content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
+        return not bound or self._summaries_are_own(content)
 
     def _restore_ingest_payload_placeholders_in_value(self, value: Any, *, session_id: str, hermes_home=None) -> Any:
         if isinstance(value, dict):
