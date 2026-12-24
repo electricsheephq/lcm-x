@@ -96,6 +96,7 @@ from .retrieval_core import (
     _lcm_recall_excerpt_expand_hint,
     _lcm_recall_recency_boost as _lcm_recall_recency_boost,  # re-export for direct imports; the prior runs it in retrieval_core
     apply_prior,
+    _LCM_RECALL_WORDS_ONLY_RRF_K,
     fuse_candidates,
     rows_in_window,
     window_rows_last,
@@ -5263,6 +5264,7 @@ class _RecallTiming:
                     ",".join(self.fts_runs) or "none")
 
 
+# Not None exactly while the model's own lcm_recall runs: the timing line and the words-only RRF constant read it.
 _recall_dispatch_timing: ContextVar[list[_RecallTiming] | None] = ContextVar(
     "recall_dispatch_timing", default=None,
 )
@@ -5854,7 +5856,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     timing.fusion_started = time.monotonic()
     ordered, arm_order, arm_weights = fuse_candidates(
-        arm_hits, getattr(engine._config, "recall_arm_weights", None)
+        arm_hits, getattr(engine._config, "recall_arm_weights", None),
+        # Set only around the model's own call (engine.handle_tool_call): what LCM asks for itself keeps the 60.
+        **({"words_only_k": _LCM_RECALL_WORDS_ONLY_RRF_K} if dispatch_timings is not None else {}),
     )
     timing.arms = arm_order
     timing.timeout = timed_out
