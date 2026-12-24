@@ -4312,6 +4312,26 @@ class CompactionMixin:
                 return False
         return True
 
+    def _full_tail_ends_pass(self, state: _CompressionState, leaf: _LeafState,
+                             sweep_step_done: Callable[[str, float], float]) -> bool:
+        """Only the fresh tail is left: look for owned stored rows the view does not show (#581). True ends the pass."""
+        reset = state.window_reset
+        step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
+        leaf.hidden_backlog = self._store_complete_backlog(
+            state.working_messages, leaf.leading_anchor_count, leaf.copy_lookup,
+            **({"full_map": reset.direct_map(state.working_messages)} if reset is not None and reset.masked else {}),
+        )
+        if state.threshold_full_sweep_active and sweep_step_done("store_complete", step_started) >= state.budget.step_deadline:
+            state.sweep_stop_reason = "time_budget_exhausted"
+            return True
+        if leaf.hidden_backlog:
+            return False
+        state.noop_reason = "no eligible raw backlog outside fresh tail"
+        if state.threshold_full_sweep_active:
+            state.sweep_raw_drained = True
+            state.sweep_stop_reason = "raw_prefix_drained"
+        return True
+
     def _admit_leaf_and_adopt_replay(
         self, state: _CompressionState, leaf: _LeafState,
         leaf_passes: int, sweep_step_done: Callable[[str, float], float],
@@ -4372,20 +4392,8 @@ class CompactionMixin:
                 eligible_tokens=0,
             ):
                 return "continue", None
-            step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
-            leaf.hidden_backlog = self._store_complete_backlog(
-                state.working_messages, leaf.leading_anchor_count, leaf.copy_lookup,
-                **({"full_map": reset.direct_map(state.working_messages)} if masked else {}),
-            )
-            if state.threshold_full_sweep_active and sweep_step_done("store_complete", step_started) >= state.budget.step_deadline:
-                state.sweep_stop_reason = "time_budget_exhausted"
+            if self._full_tail_ends_pass(state, leaf, sweep_step_done):
                 return "break", None
-        if leaf.fresh_tail_start <= leaf.leading_anchor_count and not leaf.hidden_backlog and not adopt_before_stop:
-            state.noop_reason = "no eligible raw backlog outside fresh tail"
-            if state.threshold_full_sweep_active:
-                state.sweep_raw_drained = True
-                state.sweep_stop_reason = "raw_prefix_drained"
-            return "break", None
 
         leaf.candidate_start = leaf.leading_anchor_count
         replayed_head_ids = {id(row) for row in state.replayed_head_parts}
@@ -4460,9 +4468,14 @@ class CompactionMixin:
             leaf.candidate_start = leaf.leading_anchor_count
             leaf.fresh_tail_start = (reset.fresh_tail_start(state.working_messages) if masked
                                      else self._fresh_tail_start(state.working_messages))
+            if leaf.fresh_tail_start <= leaf.leading_anchor_count and not state.resumed_prefix:
+                # Only the summary head stood before the fresh tail. Stored rows that a survival fit cut before any
+                # summary covered them can wait behind it, as behind a tail that covers the whole list.
+                if self._full_tail_ends_pass(state, leaf, sweep_step_done):
+                    return "break", None
             # A kept row at or below F has no raw store lineage for a new leaf: return it
             # raw after the committed summary instead of a pass that cannot publish.
-            if leaf.fresh_tail_start <= leaf.leading_anchor_count or (state.resumed_prefix and kept):
+            elif leaf.fresh_tail_start <= leaf.leading_anchor_count or (state.resumed_prefix and kept):
                 state.noop_reason = "selected leaf chunk lacks raw store lineage"
                 self._remember_stuck_window_refusal(state)
                 return "break", None
