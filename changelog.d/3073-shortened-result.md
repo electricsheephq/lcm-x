@@ -1,4 +1,4 @@
-- Fix: an older, large tool result is no longer stored a second time after a stopped or crashed turn. A compaction replaces such a result in
-  the chat with a short pointer to a file, and Hermes keeps the message's id. A new engine that looked the message up by its id compared
-  the pointer with the full text, took it for a changed message, and stored the call and its result again at the end. The copies could
-  also keep later compactions from putting a stored summary to use (#3073).
+- Fix: a tool call and its result are no longer stored a second time when the chat shows the result in another form than the store. That
+  happened after a stopped or crashed turn, once Hermes had built the agent anew: with an older, large result that a compaction had
+  replaced by a pointer to a file, and with a stopped tool whose result Hermes shows as `[Orphan recovery: …]`. Hermes keeps the
+  message's id in both cases, and LCM-X now uses it. The copies could also keep later compactions from putting a stored summary to use (#3073).
