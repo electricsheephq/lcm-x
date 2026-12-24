@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import hermes_lcm.engine as engine_module
 import hermes_lcm.escalation as escalation
 import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
@@ -447,3 +448,45 @@ def test_every_pass_of_a_long_chat_stores_a_leaf(chat, seconds):
         assert "leaf" in _kinds(c.compact())
         areas.append(c.engine._summary_frontier_tokens())
     assert max(areas) <= 3 * TARGET, areas  # and the old summaries do not pile up
+
+
+def test_a_cover_note_is_not_the_first_leaf(chat):
+    """The note about messages that Hermes no longer shows asks no model and takes nothing out of the prompt."""
+    c = chat(31.0, cover_notes_enabled=True)
+    _grow_past_target(c)
+    c.write(30)
+    c.rows = c.rows[-14:]
+    c.write(3)
+    before = len(c.rows)
+    assert _kinds(c.compact()) == ["merge", "leaf"]
+    assert len(c.rows) < before
+
+
+def test_the_first_leaf_keeps_the_longer_time_of_the_depth_catch_up(chat):
+    """With a depth target the pass may go on past the hard bound, so a leaf of 100 s after a merge of 43 s fits."""
+    c = chat(43.0, depth_target_ratio=0.004)
+    _grow_past_target(c)
+    c.answer = lambda merge: (SUMMARY, 43.0 if merge else 100.0)
+    for _ in range(5):
+        c.write(3)
+        calls = c.compact(tokens=c.engine.threshold_tokens + 3000)
+        assert calls[-1][:2] == ("leaf", "ok"), calls
+
+
+def test_no_leaf_without_its_extraction_after_a_merge(chat, clock, monkeypatch):
+    """Extraction reads the messages before they leave the prompt. After a merge there is no time for both inside the
+    soft target, so with extraction on the pass ends there, as before."""
+    c = chat(43.0, extraction_enabled=True)
+    _grow_past_target(c)
+    read = []
+
+    def extract(**call):
+        clock.offset += 10
+        read.append(call["serialized_messages"])
+
+    monkeypatch.setattr(engine_module, "extract_before_compaction", extract)
+    for _ in range(8):
+        c.write(3)
+        already = len(read)
+        calls = _kinds(c.compact())
+        assert calls.count("leaf") == len(read) - already, calls
