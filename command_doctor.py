@@ -13,7 +13,7 @@ from .command_status import cover_note_observation
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
 from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
-from .native_compaction import SWITCH_OFF, status as native_compaction_status
+from .native_compaction import ADVICE as NATIVE_COMPACTION_ADVICE, status as native_compaction_status
 from .store import _MESSAGE_SELECT_COLUMNS
 
 
@@ -812,7 +812,7 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(SQLITE_WAL_RESET_ACTION)
     native_state, native_words = facts.native_compaction
     if native_state == "warn":
-        recommended_actions.append(SWITCH_OFF)
+        recommended_actions.append(NATIVE_COMPACTION_ADVICE)
 
     doctor_status = "issues-found" if not facts.integrity_ok or issues else (
         "action-recommended" if recommended_actions else "ok"

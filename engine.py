@@ -3698,7 +3698,7 @@ class LCMEngine(
     def compress(self, messages, *args, **kwargs):
         # All compaction routes converge here, with the original host list still available.
         outermost = not hasattr(self._rollup_compaction, "scopes")
-        old_item = native_compaction.count_the_whole_list(self, messages, kwargs)
+        old_item, args = native_compaction.count_the_whole_list(self, messages, args, kwargs)
         if outermost:
             self._rollup_compaction.scopes = set()
         try:

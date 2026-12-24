@@ -122,7 +122,9 @@ def test_doctor_and_log_use_the_same_words(lcm, caplog):
     words, text = line()
     assert words.startswith("openai_own_compaction: warn on by your own setting")
     assert words.removeprefix("openai_own_compaction: warn ") in caplog.text
-    assert "- set compression.codex_responses_native: false in Hermes' config.yaml and restart Hermes" in text
+    assert "With a Codex sign-in, or an OpenAI key with GPT-5.6, OpenAI compacts the chat" in words  # Hermes asks nobody else
+    assert ("- with a Codex sign-in, or an OpenAI key with GPT-5.6: set compression.codex_responses_native: false in Hermes' "
+            "config.yaml and restart Hermes") in text
 
 
 def test_a_host_without_the_middleware_gets_only_the_warning(host, monkeypatch, caplog):
@@ -196,6 +198,12 @@ def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at,
     assert stored == [row["content"] for row in given] + ["[q40] next", "[a40] answer"]
 
 
+def test_the_count_can_come_by_position(lcm, monkeypatch):
+    chat = compacts(lcm, monkeypatch)
+    out = chat.compress(old_chat(39), 1_200)
+    assert chat._last_compression_status == "compacted" and not items(out)
+
+
 def test_an_old_item_stays_until_summaries_hold_what_only_it_held(lcm, monkeypatch):
     chat, native = compacts(lcm, monkeypatch), lcm.module("native_compaction")
     rows = old_chat(39)
@@ -211,9 +219,13 @@ def test_an_old_item_stays_until_summaries_hold_what_only_it_held(lcm, monkeypat
     assert not native.summaries_replaced_it(chat, view)
 
 
-def test_an_old_item_stays_while_the_user_wants_it(lcm):
+def test_an_old_item_stays_while_the_user_wants_it(lcm, monkeypatch):
     native = lcm.module("native_compaction")
     assert native.has_old_item(old_chat(3)) and not native.has_old_item(old_chat(3)[:4])
     for value in (True, False):  # OpenAI compacts on purpose, or Hermes ignores the item by itself
         lcm.set(value)
         assert not native.has_old_item(old_chat(3))
+    monkeypatch.setattr(native, "_host_setting", lambda: "")  # it cannot be read: as with Hermes' default
+    assert native.has_old_item(old_chat(3))
+    monkeypatch.setattr(native, "_registered", False)  # this Hermes asks OpenAI again with every request
+    assert not native.has_old_item(old_chat(3))

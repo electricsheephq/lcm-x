@@ -24,9 +24,11 @@ logger = logging.getLogger(__name__)
 SETTING = "compression.codex_responses_native"
 SWITCH_OFF = f"set {SETTING}: false in Hermes' config.yaml and restart Hermes"
 _COST = f"OpenAI compacts the chat before LCM-X does, and LCM-X makes almost no summaries; {SWITCH_OFF}"
+_ROUTES = "a Codex sign-in, or an OpenAI key with GPT-5.6"  # where Hermes passes an explicit true on to OpenAI
+ADVICE = f"with {_ROUTES}: {SWITCH_OFF}"
 _KEPT_OUT = "kept out of the chats LCM-X runs"
 _OFF = f"off by your own setting ({SETTING}: false)"
-_ON = f"on by your own setting ({SETTING}: true). {_COST}"
+_ON = f"on by your own setting ({SETTING}: true). With {_ROUTES}, {_COST}"
 _HOST_CANNOT = f"this Hermes cannot keep it out (no llm_request middleware). On a Codex sign-in {_COST}"
 
 _registered: bool | None = None  # None: LCM-X did not become the context engine of this process
@@ -111,18 +113,21 @@ def has_old_item(messages: Any) -> bool:
             and _registered is True and _host_setting() in {"auto", ""})
 
 
-def count_the_whole_list(engine: Any, messages: Any, kwargs: dict[str, Any]) -> bool:
-    """Before ``compress()``: whether this is an LCM-X chat with an old item. While it holds one, Hermes sends almost
-    nothing from before the item and counts only what it sends, so the whole list decides here. Never raises."""
+def count_the_whole_list(engine: Any, messages: Any, args: tuple, kwargs: dict[str, Any]) -> tuple[bool, tuple]:
+    """Before ``compress()``: whether this is an LCM-X chat with an old item, and its positional arguments. While it holds
+    one, Hermes sends almost nothing from before the item and counts only what it sends, so the whole list decides here.
+    Never raises."""
     try:
         if not has_old_item(messages) or engine._bypasses_lcm_context_management():
-            return False
-        if kwargs.get("current_tokens"):
+            return False, args
+        if args and args[0]:
+            args = (max(args[0], count_messages_tokens(messages)), *args[1:])
+        elif kwargs.get("current_tokens"):
             kwargs["current_tokens"] = max(kwargs["current_tokens"], count_messages_tokens(messages))
-        return True
+        return True, args
     except Exception as exc:
         logger.debug("LCM-X could not count a chat with OpenAI's old item: %s", exc)
-        return False
+        return False, args
 
 
 def summaries_replaced_it(engine: Any, messages: list[Any]) -> bool:

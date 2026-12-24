@@ -1442,7 +1442,8 @@ start a new one.
 ### OpenAI's own compaction (`compression.codex_responses_native`)
 
 With a Codex sign-in, Hermes 1.0.3 and newer asks OpenAI by default
-(`auto`) to compact the chat 8,192 tokens before LCM-X would. If that
+(`auto`) to compact the chat before LCM-X would: 8,192 tokens earlier, or
+at `compression.codex_responses_compact_threshold` if that is lower. If that
 happens, LCM-X makes almost no summaries, and older messages leave the
 request without a summary ([#1068](https://github.com/electricsheephq/lcm-x/issues/1068)).
 LCM-X's store keeps every message either way.
@@ -1456,7 +1457,7 @@ engine keep OpenAI's compaction.
 |---|---|---|
 | not set, or `auto` | LCM-X keeps OpenAI's compaction out | `pass kept out of the chats LCM-X runs` |
 | `false` | Hermes does not ask OpenAI | `pass off by your own setting` |
-| `true` | Your choice: OpenAI compacts first, and LCM-X makes almost no summaries. LCM-X says so once in the log | `warn on by your own setting` |
+| `true` | Your choice. On a Codex sign-in, or with an OpenAI key and a GPT-5.6 model, OpenAI compacts first, and LCM-X makes almost no summaries. LCM-X says so once in the log. With any other provider nothing changes | `warn on by your own setting` |
 
 If the line says `warn this Hermes cannot keep it out`, set the option to
 `false` and restart Hermes.
@@ -1472,6 +1473,9 @@ makes LCM-X summarise at once; a long chat can need it several times.
 One request is not covered: when a turn reaches Hermes' limit of model
 calls, Hermes asks for a closing answer without calling the middleware.
 OpenAI may compact that one request. Nothing of it stays in the chat.
+
+To let a plugin change requests, Hermes copies each one first, with every
+provider. For a request with 1,500 messages that took about 0.04 seconds.
 
 ### Preset inspection and dry-run suggestions
 
