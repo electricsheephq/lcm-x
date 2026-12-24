@@ -4168,8 +4168,8 @@ class CompactionMixin:
             return "return", state.host_messages
         state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = 0, ""
         cached_passes = 0
-        leaf_prep_enabled = self._config.background_leaf_prep_enabled
-        merge_prep_enabled = self._config.background_merge_prep_enabled
+        leaf_prep_enabled = not state.explicit_focus_topic and self._config.background_leaf_prep_enabled
+        merge_prep_enabled = not state.explicit_focus_topic and self._config.background_merge_prep_enabled
         prepared_first = leaf_prep_enabled and merge_prep_enabled and state.threshold_full_sweep_active
         legacy_admitted = (
             not prepared_first and state.threshold_full_sweep_active
@@ -4222,6 +4222,7 @@ class CompactionMixin:
                             pass_budget=_THRESHOLD_FULL_SWEEP_MAX_PASSES - 1,
                             deadline=state.sweep_deadline,
                             focus_topic=focus_topic,
+                            allow_prepared=not state.explicit_focus_topic,
                             on_cached_merge=record_cached_merge,
                             **({"on_stored": record_frontier} if state.depth_target_tokens else {}),
                         )
@@ -5010,7 +5011,8 @@ class CompactionMixin:
                         0,
                         _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes + state.cover_notes_written - foreground_pre_leaf_passes,
                     )
-                    if (self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+                    if (not state.explicit_focus_topic and self._config.background_leaf_prep_enabled
+                            and self._config.background_merge_prep_enabled
                             and not state.started_oversized and cached_passes and not state.budget.progress):
                         state.budget.progress = "condensation"
                     self._update_depth_catchup(state)
@@ -5031,6 +5033,7 @@ class CompactionMixin:
                             pass_budget=remaining_passes,
                             deadline=state.budget.step_deadline,
                             focus_topic=focus_topic,
+                            allow_prepared=not state.explicit_focus_topic,
                             on_cached_merge=record_cached_merge,
                             **({"on_stored": credit_group} if state.depth_target_tokens else {}),
                         )
@@ -5045,6 +5048,7 @@ class CompactionMixin:
                 state.condensation_passes = self._maybe_condense(
                     focus_topic=focus_topic,
                     force_overflow=state.force_overflow,
+                    allow_prepared=not state.explicit_focus_topic,
                 )
         except Exception as exc:
             if self._compress_binding_changed():
@@ -6360,7 +6364,7 @@ class CompactionMixin:
         resumed_prefix, resumed_ahead = False, 0
         leaf_passes = 0
 
-        explicit_focus_topic = focus_topic is not None
+        state.explicit_focus_topic = focus_topic is not None
 
         noop_reason = "no eligible raw backlog outside fresh tail"
         sweep_stop_reason = ""
@@ -6393,14 +6397,15 @@ class CompactionMixin:
                     )
 
         # #3240: with both switches on, finish the prepared leaf chain before trying prepared merges.
-        prep_enabled = bool(getattr(self._config, "background_leaf_prep_enabled", False)) and not (
+        leaf_prep_enabled = not state.explicit_focus_topic and self._config.background_leaf_prep_enabled
+        state.prep_enabled = leaf_prep_enabled and not (
             reset is not None and reset.masked
         )
-        prepared_first = self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+        prepared_first = leaf_prep_enabled and self._config.background_merge_prep_enabled
         condensation_topic = focus_topic
         promotion_frontier = None
         prepared_key = None
-        if (prep_enabled and not self._config.extraction_enabled
+        if (state.prep_enabled and not self._config.extraction_enabled
                 and threshold_full_sweep_active and other_window_conflict is None
                 and self._session_id and self._conversation_id):
             prepared_key = (self._store.db_path, self._conversation_id)
@@ -6577,9 +6582,7 @@ class CompactionMixin:
                 # not explicitly provided.  The derived focus is summarizer-visible,
                 # so it must follow the same ignored-message filtering as the leaf
                 # chunk itself.
-                state.explicit_focus_topic = explicit_focus_topic
                 state.focus_topic = focus_topic
-                state.prep_enabled = prep_enabled
                 state.prep_low_water = prep_low_water
                 state.sweep_raw_drained = sweep_raw_drained
                 action, result = self._select_leaf_candidate(state, leaf, dependent_reply_message_ids)

@@ -183,17 +183,18 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # Response pins come from 1eee642fb (OFF) and 25eccf9aa (ON), including zeroed timers.
 # ON and default SQL equal main 450850841. OFF SQL combines 1eee642fb's date semantics with
 # main's later SQL (head-copy probes, read snapshots, adjacent-reply columns).
-# The SQL was re-pinned after main moved, and again for the word search that ranks first (#3003): with
-# _fetch_rank_first_rows returning None, all eight pins from before it still match.
+# The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
+# read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
+# pins from before still match.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "313586cdc510fa54a77a970d704ba8873e73e0e2f508831cd7657d4fb5d9fe74",
+    ("off", "replay", "sql"): "5d2eee082d639ae7b07c7ebd62647644863009de0f10068e37e725036334417a",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "1bc195eca3d933035cd009b25dc0ad51a09373274d42d41f446e7d94b837d88e",
+    ("off", "live", "sql"): "07551e46a450cdde534648e0e175577f36ed0b735a5d2261d995fd629aaa79fd",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "eb265e827fa2ea7d0d54e1ae1fd54691a73cfdfb5d7fe3be11e0eab93a7b1ac1",
+    ("on", "replay", "sql"): "6a5d9be5237c7d157db82882e1459048010bfd5047b40ca7f067a6d9739c9ed8",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "6a9cddb3074bcb2ca2c591d8407f81cd0328f33279b93392004fa48b82a44a6c",
+    ("on", "live", "sql"): "9f60c9c1d8cc52e5257daf8f87d4adb9aa1a8303d600184d9edebca400077601",
 }
 
 
