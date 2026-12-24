@@ -226,6 +226,57 @@ def test_the_joined_row_of_a_message_from_outside_is_not_stored_again(hermes):
     assert hermes.stored("one") == texts(rows)
 
 
+SHUTDOWN = "Gateway shutting down: this turn was interrupted and will not be run again. Send your message again once Hermes is back."
+FAILED = "Your request was not processed. Send it again if you still want me to carry it out."
+UNKNOWN = "[Orphan recovery: interrupted side-effecting tool may have executed; its effect is UNKNOWN. Verify before retrying.]"
+
+
+@pytest.mark.parametrize("told", [FAILED, ""], ids=["failed", "empty"])
+def test_a_message_from_outside_behind_a_notice_of_hermes_is_stored_once(hermes, told):
+    """After a stop in a turn Hermes changes the words of the reply that says so, and joins what was sent then to it."""
+    rows = [*hermes.talk(), hermes.row("user"), hermes.row("assistant", told)]
+    hermes.write(*rows[4:])
+    hermes.engine.ingest(hermes.loaded())
+    hermes.db.execute("UPDATE messages SET content=? WHERE message_uid=?", (SHUTDOWN, rows[-1]["message_uid"]))
+    rows += hermes.write(hermes.row("assistant", "[sent] the parcel is at the door"))
+    hermes.close()
+    hermes.open("one")
+    rows += [*hermes.talk(), *hermes.talk()]
+    hermes.new("two")
+    assert hermes.stored("one") == texts(rows)
+
+
+@pytest.mark.parametrize("goes_on", ["restart", "same-process"])
+@pytest.mark.parametrize("sent", [False, True], ids=["", "sent"])
+def test_a_call_with_a_notice_for_a_result_is_not_stored_again(hermes, monkeypatch, goes_on, sent):
+    """A message that arrives between two results of a call parts them: from then on Hermes shows its own notice, without
+    an id, for the second one, each time it loads the chat."""
+    rows = [*hermes.talk(), *hermes.turn()[:3]]
+    call, result = rows[5], rows[6]
+    call["tool_calls"].append({**call["tool_calls"][0], "id": "call-late"})
+    late, between, answer = hermes.row("tool", tool_call_id="call-late", tool_name="read_file"), hermes.row("user"), hermes.row("assistant")
+    hermes.write(*rows[4:], between, late, answer)
+    hermes.engine.ingest([*rows, late, answer])
+    hermes.engine.on_turn_complete([*rows, late, answer], turn_id="1")
+    rows += [late, answer, between, *(hermes.write(hermes.row("assistant", "[sent] the parcel is at the door")) if sent else ())]
+    compared()
+    load = hermes.loaded
+
+    def loaded():
+        out = [row for row in load() if row["message_uid"] != late["message_uid"]]
+        out.insert(out.index(next(row for row in out if row["message_uid"] == result["message_uid"])) + 1,
+                   {"role": "tool", "content": UNKNOWN, "tool_call_id": "call-late", "tool_name": "read_file"})
+        return out
+
+    monkeypatch.setattr(hermes, "loaded", loaded)
+    if goes_on == "restart":
+        hermes.close()
+        hermes.open("one")
+    rows += [*hermes.talk(), *hermes.talk()]
+    hermes.new("two")
+    assert sorted(hermes.stored("one")) == sorted(texts(rows))
+
+
 def test_a_running_turn_of_another_process_is_left_alone(hermes):
     hermes.db.execute("INSERT INTO sessions(id, source, session_key) VALUES ('other','cli','other')")
     hermes.db.execute("INSERT INTO session_turn_leases VALUES ('other', ?)", (time.time() + 60,))
