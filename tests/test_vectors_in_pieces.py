@@ -94,6 +94,8 @@ def corpus(tmp_path_factory):
         conn.execute("DELETE FROM messages WHERE store_id % 17 = 0")
         conn.execute("UPDATE messages SET source = 'cli' WHERE store_id % 4 = 1")
         conn.execute("DELETE FROM summary_nodes WHERE node_id % 17 = 0")
+        for table, key in TABLES.values():  # Noted as stored, but the vector is gone.
+            conn.execute(f"DELETE FROM {table} WHERE CAST({key} AS INTEGER) % 19 = 0")
     yield store
     store.close()
 
@@ -704,7 +706,8 @@ def _forbid_pieces(monkeypatch):
 
 
 @pytest.mark.parametrize("search", SEARCHES)
-@pytest.mark.parametrize("case", ["int8", "compact copy", "half a compact copy", "in memory", "UTF-16", "open write", "bounded"])
+@pytest.mark.parametrize("case", ["int8", "compact copy", "half a compact copy", "in memory", "UTF-16", "open write", "bounded",
+                                  "row limit", "time budget"])
 def test_these_searches_keep_todays_path(tmp_path, monkeypatch, search, case):
     path = tmp_path / "lcm.db"
     if case == "UTF-16":
@@ -749,6 +752,10 @@ def test_these_searches_keep_todays_path(tmp_path, monkeypatch, search, case):
     for options in ({}, {"since": T0 + 1}):
         if case == "bounded":
             options["full_scan"] = False
+        elif case == "row limit":
+            options["scan_max_rows"] = 29
+        elif case == "time budget":
+            options["scan_budget_s"] = 60
         result = _search(store, search, np.eye(DIM)[1], 5, **options)
         assert result[0][1] == pytest.approx(1.0, abs=1e-5)
         assert result.coverage == ("full_approx" if case == "compact copy" else "full")
