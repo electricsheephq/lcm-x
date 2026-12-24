@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,10 +94,51 @@ def check(root, reports, changed, allowlist):
     return errors, "\n".join(summary) + "\n"
 
 
+def check_shards(directory):
+    """The shards' lists together are the whole collection, and each shard reported every test on its list."""
+    errors, listed = [], []
+    shards = sorted(path for path in directory.glob("shard-*") if path.is_dir())
+    try:
+        collections = {(shard / "collection.txt").read_text() for shard in shards}
+        if len(collections) != 1:
+            return [f"{directory}: shard jobs collected different test lists: {sorted(collections)}"]
+        for shard in shards:
+            nodeids = (shard / "tests.txt").read_text().splitlines()
+            listed += nodeids
+            # A skipped or expectedly failed test is reported too; a test that never started is not.
+            reported = {(case.get("classname"), case.get("name"))
+                        for case in ET.parse(shard / "main.xml").getroot().iter("testcase")}
+            missing = [nodeid for nodeid in nodeids if junit_name(nodeid) not in reported]
+            if missing:
+                errors.append(f"{shard}: {len(missing)} of {len(nodeids)} collected tests did not run: "
+                              + ", ".join(missing[:5]))
+    except (OSError, ET.ParseError) as exc:
+        return [*errors, f"{directory}: missing or malformed shard evidence: {exc}"]
+    # The same line collect_test_shards.py writes for the whole collection.
+    together = f"{len(listed)} {hashlib.sha256(chr(10).join(sorted(listed)).encode()).hexdigest()}"
+    collected = collections.pop().strip()
+    if together != collected:
+        errors.append(f"{directory}: the shards that ran do not cover the collection exactly once: "
+                      f"{together} instead of {collected}")
+    if not errors:
+        print(f"{directory}: {len(shards)} shards reported all {len(listed)} collected tests")
+    return errors
+
+
+def junit_name(nodeid):
+    """The classname and name pytest writes to JUnit for a node ID."""
+    path, bracket, parameters = nodeid.partition("[")
+    module, *names = path.split("::")
+    names = [module.removesuffix(".py").replace("/", "."), *names]
+    return ".".join(names[:-1]), names[-1] + bracket + parameters
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--junit", nargs="+", type=Path, required=True)
     parser.add_argument("--changed-files", type=Path)
+    parser.add_argument("--sharded", nargs="*", type=Path, default=[],
+                        help="directories with one shard-N/ per job of a sharded run")
     args = parser.parse_args()
     try:
         root = Path.cwd()
@@ -105,6 +147,9 @@ def main():
                                  json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
                                  if os.environ.get("GITHUB_EVENT_PATH") else {}, root))
         errors, summary = check(root, args.junit, changed, root / ".github/tests-ran-allowlist.txt")
+        shard_errors = [error for directory in args.sharded for error in check_shards(directory)]
+        errors += shard_errors
+        summary += "".join(f"{error}\n" for error in shard_errors)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         errors, summary = [str(exc)], f"Tests-ran error: {exc}\n"
     if os.environ.get("GITHUB_STEP_SUMMARY"):
