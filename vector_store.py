@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator, Optional, Sequence
 
 from .config import LCMConfig
+from .cpu_capacity import effective_cpus
 from .dag import _NODE_COLUMNS
 from .db_bootstrap import (
     configure_connection,
@@ -142,16 +143,29 @@ _ID_INSERT_CHUNK = 500
 
 # A full scan lets SQLite join the vectors of one piece into ONE row: Python takes and
 # gives back its lock at every row it fetches, and 270,000 rows cost seconds.
-# Measured with 1,024 numbers per vector: larger pieces and more readers are slower.
-_PIECE_BYTES = 2 * 2**20
-_PIECE_READERS = 2
-_ONE_READER_BYTES = 16 * 2**20  # Up to this size a second reader costs more than it saves.
-# The reading stops this long before the deadline (at most a tenth of the time left), so
-# that the best vectors found so far can still be checked and returned.
-_PIECE_RESERVE_S = 0.6
+# See _reading_plan for the sizes.
+_SMALLEST_PIECE_BYTES = 2 * 2**20
+_LARGEST_PIECE_BYTES = 15 * 2**20
+_ONE_READER_BYTES = 16 * 2**20
+_TWO_READERS_BYTES = 128 * 2**20
+# The reading stops this long before the deadline (at most a quarter of the time left), so
+# that the best vectors found so far can still be checked, returned and looked up as messages.
+_PIECE_RESERVE_S = 1.2
 # The last bits of a matrix product depend on the rows that share it: by less than this.
 _SCORE_MARGIN = 1e-6
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
+
+
+def _reading_plan(total_bytes: int, cpus: float) -> tuple[int, int]:
+    """Bytes per piece and number of readers for a full scan over ``total_bytes`` of vectors.
+
+    Measured with 1,024 numbers per vector. Up to 85 MB, pieces of 2 MB and few readers were
+    fastest. With 1.1 GB, 540 such pieces beside a busy thread wait seconds for Python's lock,
+    72 larger ones do not, and four readers help when the file is not in memory.
+    """
+    piece = min(_LARGEST_PIECE_BYTES, max(_SMALLEST_PIECE_BYTES, total_bytes // 64))
+    readers = 1 if total_bytes <= _ONE_READER_BYTES else 2 if total_bytes <= _TWO_READERS_BYTES else 4
+    return piece, max(1, min(readers, int(cpus)))
 
 
 def _is_interrupt(exc: BaseException) -> bool:
@@ -2551,9 +2565,8 @@ class VectorStore:
         remaining = 5.0 if deadline is None else deadline - _monotonic()
         if remaining <= 0:
             return [], 0, True
-        stop_at = None if deadline is None else deadline - min(_PIECE_RESERVE_S, remaining * 0.1)
+        stop_at = None if deadline is None else deadline - min(_PIECE_RESERVE_S, remaining * 0.25)
         table, key = ("lcm_chunk_vectors", "chunk_id") if chunk else ("lcm_embedding_vectors", "embedded_id")
-        piece_rows = max(1, _PIECE_BYTES // (dim * 4))
         query_array = numpy.asarray(query, dtype=numpy.float32)
         connections: list[sqlite3.Connection] = []
         pending: deque[tuple[str, tuple[Any, ...]]] = deque()
@@ -2573,7 +2586,7 @@ class VectorStore:
             while pending and (stop_at is None or _monotonic() < stop_at):
                 try:
                     piece = pending.popleft()
-                except IndexError:  # The other reader took the last one.
+                except IndexError:  # Another reader took the last one.
                     return
                 try:
                     rowids, vectors = self._read_piece(numpy, conn, "v.rowid", *piece, dim)
@@ -2585,7 +2598,7 @@ class VectorStore:
                     if _is_interrupt(exc):
                         pending.appendleft(piece)
                         return
-                    pending.clear()  # The other reader stops too.
+                    pending.clear()  # The other readers stop too.
                     raise
 
         everyone = SimpleNamespace(interrupt=lambda: [conn.interrupt() for conn in tuple(connections)])
@@ -2597,6 +2610,11 @@ class VectorStore:
                     low, high = first.execute(
                         f"SELECT (SELECT min(rowid) FROM {table}), (SELECT max(rowid) FROM {table})").fetchone()
                     rows = 0 if low is None else high - low + 1
+                else:
+                    rows = len(ids)
+                piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
+                piece_rows = max(1, piece_bytes // (dim * 4))
+                if ids is None:
                     # Newest first: a scan that is cut short has seen the newest vectors.
                     pending.extend(
                         (f"{table} v WHERE v.rowid BETWEEN ? AND ? AND v.identity_hash = ?",
@@ -2604,18 +2622,15 @@ class VectorStore:
                         for top in range(high or 0, (high or 0) - rows, -piece_rows)
                     )
                 else:
-                    rows = len(ids)
                     pending.extend(
                         (f"json_each(?) t CROSS JOIN {table} v ON v.{key} = t.value AND v.identity_hash = ?",
                          (json.dumps(ids[start:start + piece_rows]), identity))
                         for start in range(0, rows, piece_rows)
                     )
-                readers = [first]
-                if rows * dim * 4 > _ONE_READER_BYTES:
-                    # All readers must see one state of the vectors, and every vector write raises
-                    # data_version. Else a row number given again could carry another vector's score.
-                    others = [connect() for _ in range(_PIECE_READERS - 1)]
-                    readers += [conn for conn, seen in others if seen == version]
+                # All readers must see one state of the vectors, and every vector write raises
+                # data_version. Else a row number given again could carry another vector's score.
+                others = [connect() for _ in range(reader_count - 1)]
+                readers = [first, *(conn for conn, seen in others if seen == version)]
                 if len(readers) == 1:
                     score_pieces(first)
                 else:

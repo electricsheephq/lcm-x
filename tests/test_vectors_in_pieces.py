@@ -104,9 +104,7 @@ def corpus(tmp_path_factory):
 
 def _pieces(monkeypatch, rows, readers=1, dim=DIM):
     """Pieces of ``rows`` rows for ``readers`` readers."""
-    monkeypatch.setattr(vsm, "_PIECE_BYTES", rows * dim * 4)
-    monkeypatch.setattr(vsm, "_PIECE_READERS", readers)
-    monkeypatch.setattr(vsm, "_ONE_READER_BYTES", 0 if readers > 1 else 2**40)
+    monkeypatch.setattr(vsm, "_reading_plan", lambda _total, _cpus: (rows * dim * 4, readers))
 
 
 def _search(store, search, query, k=10, **options):
@@ -186,7 +184,7 @@ def test_same_answers_as_row_by_row(corpus, monkeypatch, search, case):
             "SELECT vec FROM lcm_chunk_vectors WHERE chunk_id = '1:0'").fetchone()[0], dtype="<f4")):
         for k in (1, 10, 200, 5_000):
             answers = []
-            for rows, readers in ((7, 1), (100, 2), (4_096, 1), (333, 2)):
+            for rows, readers in ((7, 1), (100, 2), (4_096, 1), (333, 2), (50, 4)):
                 _pieces(monkeypatch, rows, readers)
                 answers.append(_search(corpus, search, question, k, **FILTERS[case]))
                 _assert_same(answers[-1], corpus, search, question, k, **FILTERS[case])
@@ -222,7 +220,7 @@ def test_equal_vectors_tie_and_the_newest_comes_first(tmp_path, monkeypatch, sea
     with store._write_transaction():
         for number in range(1, 1_302):
             _add(store.connection, number, vector)
-    for rows, readers in ((1, 2), (37, 1), (1_001, 2)):
+    for rows, readers in ((1, 2), (37, 1), (1_001, 2), (11, 4)):
         _pieces(monkeypatch, rows, readers)
         result = _search(store, search, _unit(np.random.default_rng(4)), 300)
         assert [int(row[0].partition(":")[0]) for row in result] == list(range(1_301, 1_001, -1))
@@ -269,7 +267,7 @@ def test_hidden_sources_do_not_take_the_places_of_shown_ones(tmp_path, monkeypat
         else:
             store.connection.execute("UPDATE lcm_chunk_meta SET archived = 1 "
                                      "WHERE store_id < 1900 AND store_id NOT IN (10, 20) AND store_id % 3 = 2")
-    _pieces(monkeypatch, 100, 2)
+    _pieces(monkeypatch, 100, 4)
     result = _search(store, search, query, 5)
     assert [int(row[0].partition(":")[0]) for row in result] == [10, 20, 1900, 1901, 1902]
     _assert_same(result, store, search, query, 5)
@@ -316,7 +314,7 @@ def _vacuum(conn):
 
 
 @pytest.mark.parametrize("search", SEARCHES)
-@pytest.mark.parametrize("readers", [1, 2])
+@pytest.mark.parametrize("readers", [1, 2, 4])
 @pytest.mark.parametrize("write", [_number_given_again, _replace, _vacuum, lambda conn: _add(conn, 901, np.eye(DIM)[0])],
                          ids=["number given again", "replaced", "vacuum", "added"])
 def test_a_write_between_two_pieces_changes_nothing(tmp_path, monkeypatch, search, readers, write):
@@ -342,19 +340,20 @@ def test_a_write_between_two_pieces_changes_nothing(tmp_path, monkeypatch, searc
 
 
 @pytest.mark.parametrize("search", SEARCHES)
-def test_a_reader_that_sees_a_later_state_is_not_used(tmp_path, monkeypatch, search):
+@pytest.mark.parametrize("readers, late", [(2, 2), (4, 2), (4, 4)])
+def test_a_reader_that_sees_a_later_state_is_not_used(tmp_path, monkeypatch, search, readers, late):
     store = _open(tmp_path / "lcm.db")
     with store._write_transaction():
         for number in range(1, 301):
             _add(store.connection, number, np.eye(DIM)[0] if number == 300 else np.eye(DIM)[1])
-    _pieces(monkeypatch, 50, 2)
+    _pieces(monkeypatch, 50, readers)
     before = _search(store, search, np.eye(DIM)[0], 20)
     connect, private = sqlite3.connect, []
 
     def write_before_the_second(*args, **kwargs):
         if str(args[0]).endswith("?mode=ro"):
             private.append(1)
-            if len(private) == 2:
+            if len(private) == late:
                 with contextlib.closing(connect(store.db_path, isolation_level=None)) as other:
                     _number_given_again(other)
         return connect(*args, **kwargs)
@@ -363,12 +362,13 @@ def test_a_reader_that_sees_a_later_state_is_not_used(tmp_path, monkeypatch, sea
 
     def recorded(numpy, conn, *args):
         used.add(conn)
+        time.sleep(0.02)  # So that each reader gets a piece.
         return read(numpy, conn, *args)
 
     monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(recorded))
     monkeypatch.setattr(sqlite3, "connect", write_before_the_second)
     assert list(_search(store, search, np.eye(DIM)[0], 20)) == list(before)
-    assert (len(private), len(used)) == (2, 1)
+    assert (len(private), len(used)) == (readers, late - 1)
     store.close()
 
 
@@ -578,7 +578,7 @@ def test_time_over_before_the_reading(corpus, monkeypatch, search, options):
 
 @pytest.mark.parametrize("search", SEARCHES)
 @pytest.mark.parametrize("options", [{}, {"since": T0}], ids=["everything", "from"])
-@pytest.mark.parametrize("readers", [1, 2])
+@pytest.mark.parametrize("readers", [1, 2, 4])
 def test_time_over_while_reading_returns_the_best_so_far(tmp_path, monkeypatch, search, options, readers):
     """The newest vectors were read, so they are what a cut-off search returns; the oldest and best is missing."""
     store = _open(tmp_path / "lcm.db")
@@ -592,7 +592,7 @@ def test_time_over_while_reading_returns_the_best_so_far(tmp_path, monkeypatch, 
     def slow(*args):
         count[0] += 1
         if count[0] == 3:
-            late[0] = 99.5  # Inside the reserve of 0.6 s, before the deadline.
+            late[0] = 99.5  # Inside the reserve of 1.2 s, before the deadline.
         return read(*args)
 
     monkeypatch.setattr(vsm, "_monotonic", lambda: clock() + late[0])
@@ -600,7 +600,7 @@ def test_time_over_while_reading_returns_the_best_so_far(tmp_path, monkeypatch, 
     with _no_leftovers(monkeypatch):
         result = _search(store, search, np.eye(DIM)[0], 5, deadline=clock() + 100, **options)
     assert result.coverage == "bounded" and result.total is None
-    assert result.scanned in (300, 400) if readers == 2 else result.scanned == 300
+    assert result.scanned in range(300, 300 + 100 * readers, 100)
     oldest = 1_000 - result.scanned + 1
     assert [int(row[0].partition(":")[0]) for row in result] == list(range(oldest, oldest + 5))
     store.close()
@@ -608,29 +608,30 @@ def test_time_over_while_reading_returns_the_best_so_far(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("search", SEARCHES)
 @pytest.mark.parametrize("stage", ["reading", "ranking"])
-def test_the_interrupt_reaches_every_reader(corpus, monkeypatch, search, stage):
+@pytest.mark.parametrize("readers", [2, 4])
+def test_the_interrupt_reaches_every_reader(corpus, monkeypatch, search, stage, readers):
     read, stopped = VectorStore._read_piece, []
-    both = threading.Barrier(2)
+    together = threading.Barrier(readers)
 
     def endless(numpy, conn, head, *args):
         if (stage == "ranking") != head.startswith("json_array"):
             return read(numpy, conn, head, *args)
         if stage == "reading":
-            both.wait(10)  # Both readers are inside a statement.
+            together.wait(10)  # All readers are inside a statement.
         try:
             conn.execute(ENDLESS).fetchone()
         except sqlite3.OperationalError as exc:
             stopped.append(exc.sqlite_errorcode)
             raise
 
-    _pieces(monkeypatch, 100, 2)
+    _pieces(monkeypatch, 100, readers)
     monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(endless))
     started = time.monotonic()
     with _no_leftovers(monkeypatch) as opened:
         result = _search(corpus, search, np.eye(DIM)[0], deadline=time.monotonic() + 0.7)
     assert time.monotonic() - started < 10
-    assert stopped == [sqlite3.SQLITE_INTERRUPT] * (2 if stage == "reading" else 1)
-    assert len(opened) == 2
+    assert stopped == [sqlite3.SQLITE_INTERRUPT] * (readers if stage == "reading" else 1)
+    assert len(opened) == readers
     assert (list(result), result.coverage) == ([], "bounded")
     assert (result.scanned > 0) is (stage == "ranking")
 
@@ -650,6 +651,63 @@ def test_an_interrupt_in_the_last_piece_is_not_a_full_scan(corpus, monkeypatch, 
     result = _search(corpus, search, np.eye(DIM)[0], deadline=time.monotonic() + 0.7)
     assert count[0] == 3  # The second piece was given up; the third read looks up the best of the first.
     assert result.coverage == "bounded" and len(result) == 10 and 0 < result.scanned < 1_500
+
+
+@pytest.mark.parametrize("search", SEARCHES)
+@pytest.mark.parametrize("readers", [1, 4])
+def test_a_cut_scan_leaves_time_to_show_what_it_found(tmp_path, monkeypatch, search, readers):
+    """Slow pieces fill the time, and the second scoring is slow too, as beside a busy thread."""
+    store = _open(tmp_path / "lcm.db")
+    with store._write_transaction():
+        for number in range(1, 6_001):
+            angle = 1 - number / 6_000
+            _add(store.connection, number, np.eye(DIM)[0] * np.cos(angle) + np.eye(DIM)[1] * np.sin(angle))
+    _pieces(monkeypatch, 50, readers)
+    read = VectorStore._read_piece
+
+    def slow(*args):
+        time.sleep(0.1)
+        return read(*args)
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(slow))
+    deadline = time.monotonic() + 3
+    result = _search(store, search, np.eye(DIM)[0], 5, deadline=deadline)
+    assert deadline - time.monotonic() > 0.1  # Time is left to look the hits up.
+    assert result.coverage == "bounded" and 0 < result.scanned < 6_000
+    assert [int(row[0].partition(":")[0]) for row in result] == [6_000, 5_999, 5_998, 5_997, 5_996]
+    store.close()
+
+
+# -- Piece size and number of readers ------------------------------------------
+
+
+MB = 2**20
+
+
+@pytest.mark.parametrize("total, piece, readers", [
+    (0, 2 * MB, 1), (MB, 2 * MB, 1), (16 * MB, 2 * MB, 1), (17 * MB, 2 * MB, 2), (128 * MB, 2 * MB, 2),
+    (129 * MB, 129 * MB // 64, 4), (307 * MB, 307 * MB // 64, 4), (1_080 * MB, 15 * MB, 4), (10_240 * MB, 15 * MB, 4),
+])
+def test_piece_size_and_readers_follow_the_total(total, piece, readers):
+    for cpus in (0.5, 1, 2, 3.9, 16):
+        assert vsm._reading_plan(total, cpus) == (piece, min(readers, max(1, int(cpus))))
+
+
+@pytest.mark.parametrize("search", SEARCHES)
+@pytest.mark.parametrize("options", [{}, {"conversation_ids": ["s1"]}], ids=["everything", "one chat"])
+def test_a_search_uses_that_rule(tmp_path, monkeypatch, search, options):
+    store = _open(tmp_path / "lcm.db")
+    with store._write_transaction():
+        for number in range(1, 201):
+            _add(store.connection, number, np.eye(DIM)[0], session=f"s{number % 2}")
+    asked = []
+    monkeypatch.setattr(vsm, "effective_cpus", lambda: 3.5)
+    monkeypatch.setattr(vsm, "_reading_plan", lambda *args: asked.append(args) or (20 * DIM * 4, 3))
+    with _no_leftovers(monkeypatch) as opened:
+        _search(store, search, np.eye(DIM)[0], **options)
+    assert asked == [((100 if options else 200) * DIM * 4, 3.5)]
+    assert len(opened) == 3
+    store.close()
 
 
 # -- What large pieces cannot read ---------------------------------------------
@@ -700,7 +758,7 @@ def test_a_fault_gives_one_warning_and_the_row_by_row_answer(tmp_path, monkeypat
     with store._write_transaction():
         for number in range(1, 301):
             _add(store.connection, number, _unit(rng))
-    _pieces(monkeypatch, 50, 2)
+    _pieces(monkeypatch, 50, 4)
     query = _unit(rng)
     with caplog.at_level(logging.WARNING, logger=vsm.logger.name), monkeypatch.context() as patch:
         FAULTS[fault](store, patch)
