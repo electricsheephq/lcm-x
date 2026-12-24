@@ -2917,6 +2917,15 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
     return json.dumps(lead_with_incomplete(payload, incomplete_sentence(finished, cut)))
 
 
+def _asks_in_plain_words(query: str) -> bool:
+    """Whether a query that found nothing may also match other forms of its words.
+
+    Not a quoted phrase, a ``term*`` prefix, or one token that is more than a word, such as a file name or an error code.
+    """
+    query = query.strip()
+    return not {'"', "*"}.intersection(query) and (" " in query or query.isalpha())
+
+
 def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     """Search LCM history using full-text, semantic, or RRF hybrid retrieval."""
     request_started = time.monotonic()
@@ -2961,16 +2970,19 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             r"\b(?:OR|NOT|AND|NEAR)\b", unquoted_query
         )
         or_query = " OR ".join(operands)
+        word_forms = _asks_in_plain_words(query)
         if (
             payload.get("total_results") == 0 and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
             and not has_operator_with_parentheses
-            and len(operands) >= 2
+            and (len(operands) >= 2 or word_forms)
         ):
             retry_args = {**parsed_args, "query": or_query, "sort": retry_sort,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
+            if word_forms:
+                retry_args["_stemmed"] = True
             if _reader_any_session(engine):
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
