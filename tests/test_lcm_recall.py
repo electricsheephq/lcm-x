@@ -4353,6 +4353,34 @@ def test_recall_scan_batches_the_whole_corpus_and_reaches_the_oldest(
     assert [hit["store_id"] for hit in payload["hits"]] == [gold]
 
 
+def test_a_cut_vector_scan_still_delivers_its_hits(recall_engine, monkeypatch):
+    """The scan is cut by the clock and looking up the messages is slow, as beside a busy thread (#2748)."""
+    recall_engine._config.recall_query_timeout_s = 3.0
+    ids = [
+        recall_engine._store.append(CURRENT, {"role": "user", "content": f"unrelated note {i}"})
+        for i in range(60)
+    ]
+    _seed_chunk_vectors(recall_engine, [(sid, 0, 0, 10, [1.0, i / 1000]) for i, sid in enumerate(reversed(ids))])
+    monkeypatch.setattr(vector_store_module, "_reading_plan", lambda *_args: (8, 1))  # One vector per piece.
+    read, hydrate = VectorStore._read_piece, lcm_tools.hydrate_chunk_hits
+
+    def slow_read(numpy, conn, head, *args):
+        time.sleep(0.1 if head == "v.rowid" else 0.0)
+        return read(numpy, conn, head, *args)
+
+    def slow_hydrate(*args, **kwargs):
+        time.sleep(0.35)
+        return hydrate(*args, **kwargs)
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(slow_read))
+    monkeypatch.setattr(lcm_tools, "hydrate_chunk_hits", slow_hydrate)
+
+    payload = _recall(recall_engine, monkeypatch, include="verbatim", limit=3, query="kanban")
+
+    assert payload["provenance"]["coverage"]["chunk"] == "bounded"
+    assert len(payload["hits"]) == 3
+
+
 def test_recall_scan_reports_no_degraded_reason_by_default(recall_engine, monkeypatch):
     """Default config has no cap and no latency budget, so nothing truncates."""
     assert recall_engine._config.recall_scan_max_rows == 0
@@ -4405,6 +4433,7 @@ def test_pooled_vector_store_survives_across_recall_calls(recall_engine, monkeyp
     import hermes_lcm.retrieval_core as rc
 
     rc._reset_vector_store_pool()
+    recall_engine._config.recall_scan_budget_s = 60.0  # The scan that keeps its matrix (#2748).
     try:
         node = _add_summary(recall_engine, "kanban pooled cache", session_id="session-a", created_at=5.0)
         _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])

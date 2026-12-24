@@ -371,6 +371,55 @@ def test_an_unknown_route_that_hangs_on_the_merge_is_closed_as_before(chat):
     assert c.engine._summary_circuit_breaker._open_until
 
 
+@pytest.mark.parametrize("leaf_seconds", [60.0, 80.0])
+@pytest.mark.parametrize("fallback", [False, True], ids=["no-fallback", "failed-fallback"])
+def test_the_field_sequence_of_a_69_and_then_a_43_second_cut(chat, clock, monkeypatch, leaf_seconds, fallback):
+    """The report of 16 December (v0.32.0): a call usually takes 45.5 s, a merge now needs more. Its cut after 69.1 s
+    may close the route. The next one, after 43.2 s, is shorter than the usual call and must not close it again, so a
+    leaf follows in that pass (60 s) or in the next one (80 s). The model's error came 2.3 s after each limit."""
+    c = chat(45.5, summary_fallback_models=["fb/second"] if fallback else [])
+    _grow_past_target(c)
+    c.answer = lambda merge: (SUMMARY, 80.0 if merge else leaf_seconds)
+    prepare, asked_fallback = c.engine._prepare_compression_sweep, []
+
+    def prepare_in_400_ms(*args, **kwargs):
+        clock.offset += 0.4
+        return prepare(*args, **kwargs)
+
+    def provide(prompt, max_tokens, model="", **kwargs):
+        if model == "fb/second":
+            asked_fallback.append(len(c.calls))
+            raise ConnectionError("Connection error.")
+        try:
+            return c.provide(prompt, max_tokens, model=model, **kwargs)
+        except TimeoutError:
+            clock.offset += 2.3
+            raise
+
+    monkeypatch.setattr(c.engine, "_prepare_compression_sweep", prepare_in_400_ms)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provide)
+    breaker, route = c.engine._summary_circuit_breaker, c.engine._primary_summary_route()
+
+    c.write(3)
+    calls = c.compact()
+    assert [(kind, end) for kind, end, _timeout in calls] == [("merge", "cut")], calls
+    assert calls[0][2] == pytest.approx(69.1, abs=0.05) and not breaker.allows(route, prune=False)
+    assert bool(asked_fallback) is fallback
+
+    clock.offset += 300  # until the route is open again
+    leaves = len(c.nodes(0))
+    c.write(3)
+    calls = c.compact()
+    assert calls[0][:2] == ("merge", "cut") and calls[0][2] == pytest.approx(43.2, abs=0.05), calls
+    assert _kinds(calls) == ["merge", "leaf"] and breaker.allows(route, prune=False), calls
+    if leaf_seconds == 80.0:
+        assert calls[1][1] == "cut" and len(c.nodes(0)) == leaves, calls
+        c.write(3)
+        calls = c.compact()
+    assert calls[-1][:2] == ("leaf", "ok") and len(c.nodes(0)) > leaves, calls
+    assert breaker.allows(route, prune=False)
+
+
 def test_a_list_over_the_window_gets_a_leaf_in_every_pass(chat, clock):
     """The provider refused the request: there every pass makes a leaf, which frees more than a merge."""
     c = chat(65.0)

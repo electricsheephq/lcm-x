@@ -1770,6 +1770,23 @@ def verbatim_source(text: str, l3_truncate_tokens: int) -> bool:
     return count_tokens(text) <= l3_truncate_tokens
 
 
+_ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"  # the breaker keys of the day, week and month builds (rollup_builder)
+_LEAST_ASKED_TOKENS = 32
+_LEAST_ASKED_TOKENS_L2 = 16  # _check_summary_contract refuses a shorter body
+
+
+def _asked_summary_tokens(token_budget: int, source_tokens: int, route_key_prefix: str, accept_tokens: int) -> int:
+    """The length a prompt names: ``token_budget``; for a rollup built the older way at most half of its source (#3778).
+
+    There a reply that is not shorter than its source is refused, and no small-source rule helps: it stays unbuilt.
+    Leaves, merges and first-level rollups (``accept_tokens``: a longer reply counts too) keep their target:
+    measured, half of the source costs them facts and hardly saves a reply.
+    """
+    if route_key_prefix != _ROLLUP_ROUTE_KEY_PREFIX or accept_tokens:
+        return token_budget
+    return min(token_budget, max(_LEAST_ASKED_TOKENS, source_tokens // 2))
+
+
 class LargeSummaryInputRejected(RuntimeError):
     """#3081: the larger first input brought no accepted summary. The caller goes on with the normal size."""
 
@@ -1801,6 +1818,7 @@ def summarize_with_escalation(
     prompt_scope: str = "",
     one_try: bool = False,
     attempt_outcomes: list | None = None,
+    accept_tokens: int = 0,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1823,6 +1841,10 @@ def summarize_with_escalation(
     is no circuit failure, and ``provenance["context_length_error"]`` is set so the caller can retry a smaller
     chunk.
     ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
+    ``accept_tokens`` (first-level rollups) also accepts a result that is not shorter than its source, up to this
+    size, unless it is the source word for word. An echo with the closing line a summary needs is accepted.
+    Without it the prompts of a rollup name at most half of ``source_tokens`` (#3778). The output limits follow
+    ``token_budget`` alone, so asking for less never cuts a reply sooner.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1838,8 +1860,14 @@ def summarize_with_escalation(
         prompt_version = 1
     context_kwargs = {"policy_context": policy_context} if policy_context else {}
     rollup_kwargs = {"prompt_scope": "rollup"} if prompt_version in (4, 5) and prompt_scope == "rollup" else {}
+    asked = _asked_summary_tokens(token_budget, source_tokens, route_key_prefix, accept_tokens)
+
+    def accepts(result):
+        size = count_tokens(result)
+        return size < source_tokens or size <= accept_tokens and result.split() != text.split()
+
     # Level 1: detailed summary
-    l1_prompt = _build_l1_prompt(prompt_text, token_budget, depth,
+    l1_prompt = _build_l1_prompt(prompt_text, asked, depth,
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, **context_kwargs, **rollup_kwargs)
@@ -1852,7 +1880,7 @@ def summarize_with_escalation(
         reasoning_effort=reasoning_effort,
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
+        accepts_result=accepts,
         source_tokens=source_tokens,
         provenance=provenance,
         deadline=deadline,
@@ -1875,7 +1903,9 @@ def summarize_with_escalation(
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)
-    l2_prompt = _build_l2_prompt(prompt_text, l2_budget,
+    # Only a rollup's shortened length can fall under the least one; everywhere else this is l2_budget itself.
+    l2_asked = min(l2_budget, max(_LEAST_ASKED_TOKENS_L2, int(asked * l2_budget_ratio)))
+    l2_prompt = _build_l2_prompt(prompt_text, l2_asked,
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, depth=depth, **context_kwargs)
@@ -1888,7 +1918,7 @@ def summarize_with_escalation(
         reasoning_effort=reasoning_effort,
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
+        accepts_result=accepts,
         source_tokens=source_tokens,
         provenance=provenance,
         deadline=deadline,

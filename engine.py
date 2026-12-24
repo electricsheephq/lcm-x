@@ -3503,6 +3503,8 @@ class LCMEngine(
         session_id = str(self._session_id or "")
         if not session_id:
             return False
+        if self._ingest_cursor == 0 and not self._thread_context_stateless():
+            self._bind_cleanup_helper_to_chat(session_id)
         if self._session_ignored or self._session_stateless or self._thread_context_stateless():
             return False
         if self._ingest_cursor > 0:
@@ -12250,6 +12252,7 @@ class LCMEngine(
         focus_topic: Optional[str] = None,
         *,
         force_overflow: bool = False,
+        allow_prepared: bool = True,
     ) -> int:
         """Check if any depth level has enough nodes for condensation."""
         self._last_condensation_suppressed_reason = ""
@@ -12298,6 +12301,7 @@ class LCMEngine(
                         fresh,
                         focus_topic=focus_topic,
                         force_overflow=force_overflow,
+                        allow_prepared=allow_prepared,
                     )
                     if condensed is None:
                         break
@@ -12367,6 +12371,7 @@ class LCMEngine(
         force_overflow: bool = False,
         admit_uncached: Callable[[], str] | None = None,
         lookup_stop_reason: str = "",
+        allow_prepared: bool = True,
     ) -> tuple[int, int, int] | None:
         """Persist one same-depth condensation and return source/output tokens and level."""
         if not nodes:
@@ -12376,7 +12381,7 @@ class LCMEngine(
             raise ValueError("condensation requires same-depth summary nodes")
         combined_text, source_tokens = _condensation_source(nodes)
         prepared = None
-        if self._config.background_merge_prep_enabled:
+        if allow_prepared and self._config.background_merge_prep_enabled:
             merge_key = (self._store.db_path, self._conversation_id)
             if leaf_prep._LEAF_PREP.has_cached_merge(*merge_key):
                 try:
@@ -12640,6 +12645,7 @@ class LCMEngine(
         on_cached_merge: Callable[[], None] | None = None,
         cached_only: bool = False,
         count_as_progress: bool = True,
+        allow_prepared: bool = True,
     ) -> tuple[int, str]:
         """Condense an oversized frontier, optionally publishing only prepared merges."""
         passes = 0
@@ -12666,7 +12672,7 @@ class LCMEngine(
 
         while self._summary_frontier_tokens() > target_tokens:
             cached = cached_only or (
-                self._config.background_merge_prep_enabled and leaf_prep._LEAF_PREP.has_cached_merge(
+                allow_prepared and self._config.background_merge_prep_enabled and leaf_prep._LEAF_PREP.has_cached_merge(
                     self._store.db_path, self._conversation_id)
             )
             stop_at_entry = "" if cached_only else foreground_stop_reason()
@@ -12699,6 +12705,7 @@ class LCMEngine(
                         fresh,
                         focus_topic=focus_topic,
                         deadline=deadline,
+                        allow_prepared=allow_prepared,
                         **({"admit_uncached": admit_uncached, "lookup_stop_reason": stop_at_entry}
                            if cached else {}),
                     )

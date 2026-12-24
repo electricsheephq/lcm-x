@@ -9,6 +9,11 @@ A pass does not close the old-store rebuild gate. It says nothing
 about real chats, local days, dated lines, the reference agent's summary model
 or normal compaction scheduling.
 
+A week or month whose input has at most 512 tokens is stored without a model call.
+The prepared controls switch that off, because their faults sit in the model's
+answers; one control sets 512 again, as in the product, and scores such a week and
+month.
+
 ## Run
 
 Use Python 3.11 or newer. Run from the root of a single committed checkout. Use a fresh output directory

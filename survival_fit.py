@@ -20,7 +20,8 @@ deadline, a no-op, a lock after commit, an exception), the list is fitted on the
 It writes no message, node or lifecycle row: only the metadata counter /lcm doctor reads. The global
 assembly cap is never set (that would force overflow and trim every good compaction). The notice goes in
 the system-prefix slot when the list has one, never as a conversation row; the one-shot user warning goes
-through the host's automatic-compaction status hook. LCM_SURVIVAL_FIT=false turns it off.
+through the host's automatic-compaction status hook. LCM_SURVIVAL_FIT_NOTICE=log
+keeps that warning out of the chat (#3432); LCM_SURVIVAL_FIT=false turns the fit off.
 """
 from __future__ import annotations
 
@@ -1065,7 +1066,8 @@ class SurvivalFitMixin:
         else:
             lost_by_store.pop(store_key, None)
         key = str(self._conversation_id or self._session_id or "")
-        if shortened and warn_user and key not in self._survival_fit_warned:
+        if (shortened and warn_user and key not in self._survival_fit_warned
+                and getattr(self._config, "survival_fit_notice", "chat") != "log"):  # #3432: the log line above is enough
             self._survival_fit_warned.add(key)
             warning = _WARNING_SUMMARY_FAILED if summary_failed else _WARNING_FITTED
             self._survival_fit_pending_warning = (key, warning.format(n=count))  # R6-4: owned by its conversation
