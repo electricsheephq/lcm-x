@@ -172,7 +172,6 @@ def test_no_hint_where_the_command_would_not_help(case, home, no_package, open_c
     elif case == "still loading":
         monkeypatch.setattr(tools, "probe_provider_availability", lambda config: {"available": True, "provider": "fastembed"})
         monkeypatch.setattr(maintenance, "probe_provider_availability", lambda config: {"available": True})
-        monkeypatch.setattr(maintenance, "start_local_model_prepare", lambda *a, **k: False)
     else:
         settings = {"embeddings_enabled": True, "embedding_provider": "voyage", "embedding_model": "voyage-3"}
     engine = open_chat(**settings)
