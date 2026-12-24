@@ -327,6 +327,9 @@ def test_weeks_and_months_ask_for_the_next_pass_like_days(
         counts = {(kind, status): count for kind, status, count in rows}
         if ready is not None:
             assert counts.get(("week", "ready"), 0) == ready, rows
+            closed_months = {(drain_clock - timedelta(weeks=week)).date().replace(day=1) for week in range(2, 2 + weeks)}
+            closed_months.discard(drain_clock.date().replace(day=1))
+            assert counts.get(("month", "ready"), 0) == (len(closed_months) if ready else 0), rows
         if calls is not None:
             assert len(made) == calls
         assert engine._rollup_spend_guard.remaining() == 24 - len(made) >= 4

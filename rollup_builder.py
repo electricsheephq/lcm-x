@@ -1656,7 +1656,7 @@ def run_rollup_maintenance(
         for kind, start, catchup, *observed_attempt in rows:
             # A post-compaction pass can be the only pass covering a new leaf, and one build can take all its time.
             # So a closed week or month that is left asks for the next pass, as a day does. An open one doesn't.
-            if not catchup and kind != "day" and _period_end(kind, start, calendar) > now:
+            if not (first or catchup) and kind != "day" and _period_end(kind, start, calendar) > now:
                 continue
             if builds_started >= limit:
                 if made_progress:
