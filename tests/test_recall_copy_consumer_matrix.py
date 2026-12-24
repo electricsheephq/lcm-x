@@ -40,6 +40,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 
+# tool-three-chunked-FTS was recorded again for #3430: a store without summaries is not degraded; nothing else changed.
 BASE = "43800ff1c6fb161167f99b1eeffe934f3ad129db"
 FIXTURE = Path(__file__).with_name("fixtures") / "recall_copy_consumer_matrix_base.json"
 CURRENT = "current"
