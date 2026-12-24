@@ -103,7 +103,9 @@ def test_latency_job_hands_its_failed_tests_to_the_alarm(tmp_path, capsys):
     assert "      failed: ${{ steps.failed.outputs.failed }}\n" in latency
     comparison, names = alarm.split("      - name: ")[1:]
     assert "        if: needs.compare.outputs.alarm != ''\n" in comparison
-    assert "        if: ${{ !cancelled() && needs.latency.result != 'success' }}\n        continue-on-error: true" in names
+    assert re.search(r"(?m)^        if: (.+)\n        timeout-minutes: 3 .*\n        continue-on-error: true", names).group(1) == (
+        "${{ !cancelled() && needs.latency.result != 'success' }}"
+    )
     assert "FAILED_TESTS: ${{ needs.latency.outputs.failed || '[]' }}\n" in names
     assert 'ci alarm --post-latency "$FAILED_TESTS" --scratch "$RUNNER_TEMP"' in names
     report = tmp_path / "latency.xml"
