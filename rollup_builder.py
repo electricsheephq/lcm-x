@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 from calendar import monthrange
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
@@ -36,6 +37,8 @@ _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
 # One summary call of a week or month built from first-level days; two of them fit into a build's claim.
 _AGGREGATE_CALL_SECONDS = 600.0
+# The second, shorter form of such a week or month: 4,000 of the 20,000 tokens, with 8,000 reserved for the answer.
+_AGGREGATE_SECOND_FORM_RATIO = 0.2
 # A period's own text up to this size is stored without a call, as a small first-level source is (#605).
 _OWN_TEXT_MAX_TOKENS = 512
 # A complete answer up to this size is stored even if it is not shorter than what the model was given.
@@ -1173,6 +1176,8 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
         store.resolve_no_source(token)
         return None
     max_tokens = config.rollup_aggregate_max_tokens
+    # Days that tell their own day in full are longer together. The second form leaves them more of a small window.
+    config = replace(config, l2_budget_ratio=min(config.l2_budget_ratio, _AGGREGATE_SECOND_FORM_RATIO))
     park_key = _rollup_park_key(fingerprint, config, target_tokens=max_tokens, max_tokens=max_tokens)
     if attempt_cutoff is not None and token.source_fingerprint == park_key:
         store.park_refused(token, _PARK_REASON, park_key)
