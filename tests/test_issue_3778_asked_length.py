@@ -85,6 +85,10 @@ def test_both_levels_ask_for_less_than_the_source_and_keep_their_output_limit(as
     assert limits == [2 * budget, budget]
 
 
+def test_level_two_keeps_its_configured_share_of_the_shorter_length(asked):
+    assert asked(3_000, KINDS["day"][0], l2_budget_ratio=0.3)[:2] == ([1_500, 450], [10_000, 3_000])
+
+
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 @pytest.mark.parametrize("kind, border", [("day", 10_000), ("week", 40_000), ("month", 40_000)])
 def test_the_length_changes_just_below_the_border_and_not_from_there_up(asked, version, kind, border):
