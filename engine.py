@@ -4117,7 +4117,10 @@ class LCMEngine(
             self.__dict__.pop("_hidden_only_streaks", None)
         self._conversation_id = state.conversation_id
         self._record_session_route_names(session_id, state.conversation_id)
-        state = self._lifecycle.resume_behind_own_summary(state, session_id)
+        try:
+            state = self._lifecycle.resume_behind_own_summary(state, session_id)
+        except sqlite3.DatabaseError:  # the row of the conversation then says where the session goes on
+            logger.warning("LCM could not read up to which message session %s is summarised", session_id, exc_info=True)
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._frontier_holder().bind_frontier(state.current_frontier_store_id)
         self._register_active_engine_binding()

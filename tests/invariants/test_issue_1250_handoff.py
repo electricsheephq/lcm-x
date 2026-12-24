@@ -206,6 +206,19 @@ def test_position_stays_below_a_message_that_is_in_no_summary(open_engine, calls
     assert again._lifecycle.get_by_conversation(DESKTOP).current_frontier_store_id == 0
 
 
+def test_an_unreadable_summary_does_not_stop_a_chat_from_starting(open_engine, calls, caplog):  # noqa: F811
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    engine.compress(list(EARLY))
+    engine._dag.connection.execute("UPDATE summary_nodes SET source_ids = '[1, 2'")
+    engine._dag.connection.commit()
+    bind(open_engine(), TELEGRAM, "the-next-chat")
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    assert engine.current_session_id == SESSION and "is summarised" in caplog.text
+    assert engine._lifecycle.get_by_conversation(TELEGRAM).current_frontier_store_id == 0
+
+
 def test_a_summary_of_another_conversation_moves_no_position(open_engine):  # noqa: F811
     """Without proof the summaries that a session has under another conversation say nothing about this one."""
     first = open_engine()
@@ -219,6 +232,9 @@ def test_a_summary_of_another_conversation_moves_no_position(open_engine):  # no
     back = open_engine()
     bind(back, OTHER)
     assert own and back._lifecycle.get_by_conversation(OTHER).current_frontier_store_id == 0
+    unknown = open_engine()
+    bind(unknown, "agent:main:discord:dm:5")  # it has no message in this session
+    assert unknown._lifecycle.get_by_conversation("agent:main:discord:dm:5").current_frontier_store_id == 0
     again = open_engine()
     bind(again, TELEGRAM)
     assert again._lifecycle.get_by_conversation(TELEGRAM).current_frontier_store_id == max(own)
@@ -227,6 +243,18 @@ def test_a_summary_of_another_conversation_moves_no_position(open_engine):  # no
 def test_moved_rows_stay_with_their_owner_without_the_identity_anchor(open_engine, calls, monkeypatch):  # noqa: F811
     monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "false")
     assert_refused(moved_chat(open_engine))
+
+
+def test_a_chat_starts_at_zero_after_new_and_back_without_the_identity_anchor(open_engine, calls, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "false")
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    engine.compress(list(EARLY))
+    assert engine._lifecycle.get_by_conversation(TELEGRAM).current_frontier_store_id > 0
+    bind(open_engine(), TELEGRAM, "the-next-chat")
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    assert engine._lifecycle.get_by_conversation(TELEGRAM).current_frontier_store_id == 0
 
 
 def test_a_summary_from_before_the_move_is_known_as_this_chats_own(open_engine, calls):  # noqa: F811
