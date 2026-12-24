@@ -97,6 +97,7 @@ from .retrieval_core import (
     _lcm_recall_recency_boost as _lcm_recall_recency_boost,  # re-export for direct imports; the prior runs it in retrieval_core
     apply_prior,
     fuse_candidates,
+    swap_in_best_summary,
     collapse_duplicate_candidates,
     collapse_duplicate_hits,
     duplicate_identity_rows,
@@ -5923,6 +5924,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, arm_hits, arm_order, limit, arm_weights=arm_weights
         )
+    # -- Best summary for the lowest other one; every message keeps its place, the anchored one too.
+    #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score. --
+    if delivery_unit == "hits" and kwargs.get("fts_anchor", True):
+        ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
                     fts_anchor_index(ordered, arm_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
     protected_entry = ordered[anchor_index] if anchor_index is not None else None
