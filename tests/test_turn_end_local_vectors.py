@@ -9,7 +9,7 @@ from threading import Event
 import pytest
 
 import hermes_lcm
-from hermes_lcm import embedding_maintenance, embedding_provider, engine, maintenance_scheduler, tools
+from hermes_lcm import command, embedding_maintenance, embedding_provider, engine, maintenance_scheduler, tools
 from tests.test_embedding_provider import CachedFastembedModel
 from tests.test_issue_622_slow_load import _Ctx, _install_host, _Manager
 
@@ -136,6 +136,23 @@ def test_after_a_failed_encode_the_passes_come_to_rest(host):
     while not any(delay >= 600 for delay in enqueued) and time.monotonic() < until:
         time.sleep(0.02)
     assert enqueued[-1] >= 600 and len(enqueued) <= 20, (len(enqueued), enqueued[-3:])
+
+
+def test_the_turn_counter_is_no_progress_and_the_older_part_of_the_store_is(host):
+    offered, turn, gate, _, _ = host
+    gate.set()
+    embedding_maintenance.note_local_model_present(offered._config)
+    turn()
+    assert offered.drain_embedding_maintenance(10)
+    path = offered._store.db_path
+    seen = embedding_maintenance._scan_frontier(path, command)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        key, = conn.execute("SELECT key FROM metadata WHERE key LIKE 'chunk_gapfill_scan:%' AND key NOT LIKE '%:low'").fetchone()
+        conn.execute("UPDATE metadata SET value=json_set(value, '$.turn', 999) WHERE key=?", (key,))
+    assert embedding_maintenance._scan_frontier(path, command) == seen
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES(?, ?)", (key + ":low", '{"high": 7, "turn": 999}'))
+    assert embedding_maintenance._scan_frontier(path, command) != seen
 
 
 @pytest.mark.parametrize("why", ["model unavailable", "model still preparing", "catch-up off", "two CPUs at defaults", "embeddings off"])
