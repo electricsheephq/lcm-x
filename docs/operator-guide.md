@@ -1259,11 +1259,12 @@ tables keeps the older way, also if they are empty, and nothing is written to it
 `/lcm rollups` shows which way a store builds and whether the store or the
 setting decided it; `lcm_inspect` has the same field.
 
-**When this helps.** A day's rollup is only as exact as the first-level summaries
-under it. By default LCM-X writes one for about 24,000 tokens of conversation
-(`LCM_LEAF_CHUNK_TOKENS`). A busy day has several, and they belong to that day. In
-a quieter chat one of them covers several days. Its facts then stand under each of
-these days, as with the older way.
+**How exact a day is.** A day's rollup is only as exact as the first-level
+summaries under it. By default LCM-X writes one for about 24,000 tokens of
+conversation (`LCM_LEAF_CHUNK_TOKENS`). A busy day has several, and most of them
+belong to that day alone. In a quieter chat one of them covers several days. Its
+facts can then stand under any of these days, mostly without their date. The older
+way has the same limit.
 
 Do not switch a new store to `false` and later back to unset. The days that were
 built the older way then hold up their week and month until you rebuild those days,

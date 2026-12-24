@@ -1,6 +1,6 @@
 - Changed: New stores build day, week and month rollups from first-level summaries (#3666) and not from merged summaries
   of several days. This puts facts under the right day where a first-level summary stays within one day. In a quiet chat,
-  below about 24,000 tokens a day, one covers several days, and the new way then sorts no better than the older one.
+  below about 24,000 tokens a day, one covers several days, and its facts can still stand under the wrong one of them.
   A store counts as new if it has no rollup tables when this release opens it with rollups on. Stores that already have
   them keep the older way. `LCM_ROLLUP_FROM_FIRST_LEVEL=true` or `false` wins on every store, and `/lcm rollups` shows
   which way a store builds. Do not set `false` on a new store and unset it later: the days built meanwhile hold up their
