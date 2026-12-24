@@ -795,9 +795,9 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
     )
 
 
-def _mark_guard_uncertain(days):
+def _mark_guard_uncertain(days, *, cut=True):
     for day in days:
-        day.cut = True
+        day.cut = cut
         day.replay_uncertain = True
         day.raw = replace(day.raw, proof="uncertain")
 
@@ -827,7 +827,8 @@ def _guard_recent_days(conn, days, family, engine, conversation_id, calendar=UTC
         code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 255
         if not missing_schema(exc) and code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
             raise
-        _mark_guard_uncertain(days[next_day:])
+        # A store without this schema never has the check: nothing was cut off.
+        _mark_guard_uncertain(days[next_day:], cut=not missing_schema(exc))
 
 
 def _rollup_interval(row, calendar):

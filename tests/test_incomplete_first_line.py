@@ -380,6 +380,24 @@ def test_recent_check_by_message_time_cut_off(reader, monkeypatch):  # noqa: F81
         "2026-07-14 was cut off." + MISSING))
 
 
+@pytest.mark.parametrize(("error", "code", "cut"), [
+    ("no such column: observed_at", sqlite3.SQLITE_ERROR, False), ("database is locked", sqlite3.SQLITE_BUSY, True),
+])
+def test_recent_check_by_message_time_not_possible_is_not_a_cut(reader, monkeypatch, error, code, cut):  # noqa: F811
+    engine, _ = reader
+    _leaf(engine, DAY)
+
+    def fail(*args):
+        exc = sqlite3.OperationalError(error)
+        exc.sqlite_errorcode = code
+        raise exc
+
+    monkeypatch.setattr(recent, "_guard_recent_day", fail)
+    _, result = _read(engine, "today")
+    assert result["incomplete_reasons"] == ["uncertain"]
+    assert (result.get("incomplete") == NOTHING) is cut and ("incomplete" in result) is cut
+
+
 def test_recent_lock_not_free_in_time(reader, monkeypatch):  # noqa: F811
     engine, _ = reader
     monkeypatch.setattr(engine._dag, "_db_lock", SimpleNamespace(acquire=lambda timeout: False))
