@@ -216,7 +216,7 @@ separate proof planes; do not describe an arbitrary `main` checkout as the
 installed stable product.
 
 The `release/v0.34.0` branch, cut from `main` at `52a6d9ea`, carries the identity
-`hermes-lcm-x v0.34.3`. The `v0.34.3-rc1` tag carries it first. Verify a release by its tag and commit.
+`hermes-lcm-x v0.34.3`. The tags `v0.34.3-rc1` and `v0.34.3-rc2` carry it first. Verify a release by its tag and commit.
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
 `LCM_ASSERTIONS_ENABLED` adds `lcm_query_state`, `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
 adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
@@ -267,6 +267,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 - Hermes Agent 1.0.3 or later (`requires_hermes` in `plugin.yaml`); on an older Hermes, stay on LCM-X v0.32.x
 - Not supported: Hermes' opt-in Codex app-server runtime (`model.openai_runtime: codex_app_server`, or `model.api_mode: codex_app_server`). Codex and GPT models work with LCM-X in Hermes' default runtime: unset `model.openai_runtime` or set it to `auto`, set `model.api_mode` to another mode or unset it, then start a new session ([#3653](https://github.com/electricsheephq/lcm-x/issues/3653))
+- On a Codex sign-in, Hermes also asks OpenAI to compact the chat, a little before LCM-X would. LCM-X takes that request out of its own chats. Leave `compression.codex_responses_native` in Hermes' `config.yaml` at `auto` or set it to `false`; with `true`, LCM-X makes almost no summaries on such a sign-in ([#1068](https://github.com/electricsheephq/lcm-x/issues/1068))
 - Python 3.11+
 - No required third-party runtime dependencies
 
@@ -549,7 +550,8 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3, Hermes 1.0.5, Hermes 1.0.7, Hermes 1.0.8 and the
+set with `LCM_TURN_START_DEFER_CEILING`), and `provides_middleware` lists
+`llm_request`. On Hermes 1.0.3, Hermes 1.0.5, Hermes 1.0.7, Hermes 1.0.8 and the
 pinned upstream main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
 plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
 `python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.

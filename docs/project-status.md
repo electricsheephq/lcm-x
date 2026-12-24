@@ -22,9 +22,11 @@ Each release since v0.27.0 has its own notes on the [releases page](https://gith
 
 v0.34.3 is a patch release on v0.34.2. It requires Hermes 1.0.3 or newer, as v0.34.2 does.
 A message sent into a chat with `hermes send` while its agent works is stored while the session goes on
-(#3803, for #2116). No setting, default, table or column changes.
+(#3803, for #2116). With a Codex sign-in, LCM-X keeps OpenAI's own compaction out of the chats it runs, so it
+makes its summaries again (#3826, for #1068). No setting, default, table or column changes.
 
-To go back, stop every Hermes process, reinstall v0.34.2 with
+To go back, first set `compression.codex_responses_native: false` in Hermes' `config.yaml` if you sign in with
+Codex. Then stop every Hermes process, reinstall v0.34.2 with
 `hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref 4b3751247251bf63a3a38417bd5739f2e46aee9d`
 and keep the database. If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.34.2`
 in that checkout in place of reinstalling. Then start the processes again.
