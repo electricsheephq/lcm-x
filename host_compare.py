@@ -428,13 +428,13 @@ class HostCompareMixin:
         except Exception as exc:
             _say("not possible at the start of a chat", exc)
 
-    def _store_joined_parts(self, messages, indexes, remainders) -> None:
+    def _store_joined_parts(self, messages, indexes, remainders) -> int:
         """Before a list is stored: a row Hermes joined ("a\\n\\nb"), as after ``hermes send`` or a cron copy into an idle chat.
         The parts LCM-X does not have are stored as the rows they are; then nothing of the joined row is new."""
         try:
             names = {idx: [messages[idx].get("message_uid"), *(messages[idx].get("_absorbed_message_uids") or ())] for idx in sorted(indexes)}
             if all(len(uids) < 2 for uids in names.values()) or not self._host_compare_on() or not self._uid_recognition_allowed():
-                return
+                return 0
             known = self._store.host_uid_bindings_for(
                 self._host_uid_lineage_key()[0], {uid for uids in names.values() for uid in uids if _valid_uid(uid)}, _KINDS)
             joined = []
@@ -446,11 +446,11 @@ class HostCompareMixin:
                     break
                 joined.append((messages[idx], uids))
             if not joined:
-                return
+                return 0
             path, take = self._state_db_path(), {}
             with closing(_open(path)) as host:
                 if not _readable(host) or not (info := _session(host, self._session_id)):
-                    return
+                    return 0
                 rows = {row["message_uid"]: row for row in host.execute(
                     "SELECT * FROM messages WHERE session_id=? AND message_uid IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
                     (self._session_id, json.dumps(sorted({uid for _row, uids in joined for uid in uids}))))}
@@ -460,8 +460,10 @@ class HostCompareMixin:
                 take.update({uid: rows[uid] for uid in uids if uid not in known})
             if take:
                 _store_rows(self, path, info, list(take.values()))
+            return len(take)
         except Exception as exc:
             _say("the parts of a joined message could not be stored one by one", exc)
+            return 0
 
     def _enqueue_host_compare(self, *, left="") -> None:
         """Compare off the turn. ``left``: a session whose turn was cut, so that no list may follow."""
