@@ -929,7 +929,7 @@ class CompactionMixin:
             head_ids = {id(head) for head in replayed_head_parts}
             while candidate_start < fresh_tail_start:
                 row = messages[candidate_start]
-                if id(row) not in head_ids and not self._is_replayed_context_scaffold_message(row):
+                if id(row) not in head_ids and not self._is_regenerated_context_message(row):
                     break
                 candidate_start += 1
         candidate_indexes = list(range(candidate_start, fresh_tail_start))
@@ -3154,7 +3154,7 @@ class CompactionMixin:
         fresh_tail_start = self._fresh_tail_start(pressure_messages)
         start = leading  # the replayed summary prefix: assembly emits it again from the DAG
         while start < fresh_tail_start and (
-            self._is_replayed_context_scaffold_message(working_messages[start])
+            self._is_regenerated_context_message(working_messages[start])
             if self._compress_occurrences is None
             else self._compress_occurrences.get(id(working_messages[start]), (None, ()))[1] is None
         ):
@@ -4144,7 +4144,7 @@ class CompactionMixin:
         for row in self._raw_backlog_messages(state.working_messages):
             if (rest := self._generated_context_carrier_remainder(row)) is not None:
                 row = {**row, "content": rest}  # the host joined a message to the old summaries
-            elif self._is_replayed_context_scaffold_message(row):
+            elif self._is_regenerated_context_message(row):
                 continue
             if (waiting := waiting + count_message_tokens(row)) >= leaf:
                 return False
@@ -4390,7 +4390,7 @@ class CompactionMixin:
         replayed_head_ids = {id(row) for row in state.replayed_head_parts}
         while leaf.candidate_start < leaf.fresh_tail_start and (
             id(row := state.working_messages[leaf.candidate_start]) in replayed_head_ids
-            or (self._is_replayed_context_scaffold_message(row)
+            or (self._is_regenerated_context_message(row)
                 if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
                 else self._compress_occurrences.get(id(row), (None, ()))[1] is None)
         ):
@@ -4679,7 +4679,7 @@ class CompactionMixin:
         if occurrences is None:
             occurrences = self._compress_occurrences
         while start < tail and (
-            self._is_replayed_context_scaffold_message(before[start])
+            self._is_regenerated_context_message(before[start])
             if occurrences is None
             else occurrences.get(id(before[start]), (None, ()))[1] is None
         ):
