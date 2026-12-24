@@ -512,7 +512,7 @@ Age and the current conversation can rank a weaker summary above the one the
 summary search found closest. When summaries are among the hits but the closest
 one is not, the two change places: it stands where the lowest of them stood, and
 every message keeps its place. Proactive recall, `detail="answer_ready"`, session
-delivery and calls with `min_sessions` do not use this.
+delivery, `min_sessions`, later statements and extra entries do not use this.
 
 `LCM_RERANK_ENABLED=true` optionally lets Voyage reorder the bounded top fused
 window after the scope/recency prior. `LCM_RERANK_MODEL` selects the Voyage

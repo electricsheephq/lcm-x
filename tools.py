@@ -5926,8 +5926,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         )
     # -- Best summary for the lowest other one; every message keeps its place, the anchored one too.
     #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
-    #    Answer mode and the session floor count hits per chat, where a summary can cost a message its place. --
-    if (detail == "snippets" and delivery_unit == "hits" and not min_sessions
+    #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
+    #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
+    extra_n = _recall_extra_entries(kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)))
+    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or later_n or extra_n)
             and kwargs.get("fts_anchor", True)):
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
@@ -6020,9 +6022,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         adjacent_reply=adjacent_pairs,
         adjacent_reply_unavailable=adjacent_unavailable,
         place_later=place_later,
-        extra_entries=_recall_extra_entries(
-            kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)),
-        ),
+        extra_entries=extra_n,
         snippet_window_hits=_recall_snippet_window_hits(
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),

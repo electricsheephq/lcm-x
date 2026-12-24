@@ -106,16 +106,6 @@ def test_the_best_summary_replaces_the_weakest_and_messages_stay(recall, anchor)
     assert payload["provenance"].get("fts_anchor") == main["provenance"].get("fts_anchor")
 
 
-@pytest.mark.parametrize("extras", [1, 2, 4])
-def test_extra_entries_lose_no_message(recall, extras):
-    recall.config.recall_extra_entries = extras
-    now, _ = recall.ask()
-    _off(recall)
-    before, _ = recall.ask()
-    assert now != before and len(now) == 8 + extras
-    assert [n if n.isdigit() else "s" for n in now] == [n if n.isdigit() else "s" for n in before]
-
-
 def test_the_protected_word_hit_and_the_best_summary_both_stay(recall):
     """The page is a x b y before the anchor puts the best word hit in the last place; the swap must come after it."""
     recall.config.embeddings_enabled = False
@@ -130,13 +120,21 @@ def test_the_protected_word_hit_and_the_best_summary_both_stay(recall):
     assert now == [first, "B", second, word]
 
 
-@pytest.mark.parametrize("strict", [True, False])
-def test_answer_mode_and_the_session_floor_stay_as_they_were(recall, strict):
-    recall.config.recall_reference_strict = strict
-    calls = ({"detail": "answer_ready"}, {"min_sessions": 3})
-    now = [recall.ask(**call)[0] for call in calls]
+@pytest.mark.parametrize("settings, args", [
+    ({}, {"detail": "answer_ready"}),
+    ({"recall_reference_strict": False}, {"detail": "answer_ready"}),
+    ({}, {"min_sessions": 3}),
+    ({"recall_min_sessions": 8}, {}),
+    ({"recall_later_statements": 1}, {}),
+    ({"recall_extra_entries": 4}, {}),
+])
+def test_modes_that_choose_messages_by_what_is_shown_stay_as_they_were(recall, settings, args):
+    assert "B" in recall.ask()[0]
+    for name, value in settings.items():
+        setattr(recall.config, name, value)
+    now = recall.ask(**args)[0]
     _off(recall)
-    assert now == [recall.ask(**call)[0] for call in calls]
+    assert now and now == recall.ask(**args)[0]
 
 
 @pytest.mark.parametrize("kwargs, args", [
