@@ -12646,8 +12646,6 @@ class LCMEngine(
         allow_prepared: bool = True,
     ) -> tuple[int, str]:
         """Condense an oversized frontier, optionally publishing only prepared merges."""
-        if cached_only and not allow_prepared:
-            return 0, "no_prepared_merge"
         passes = 0
         foreground_passes = 0
 
