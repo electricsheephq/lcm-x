@@ -538,14 +538,6 @@ class AuxiliarySessionMixin:
         log_prefix = str(getattr(caller_self, "log_prefix", "") or "").strip()
         if log_prefix.startswith("[subagent-"):
             return True
-        enabled_toolsets = getattr(caller_self, "enabled_toolsets", None)
-        if enabled_toolsets is not None:
-            try:
-                toolsets = {str(toolset) for toolset in enabled_toolsets}
-            except TypeError:
-                toolsets = set()
-            if toolsets and toolsets <= {"memory", "skills"}:
-                return True
         if getattr(caller_self, "ephemeral_system_prompt", None) and log_prefix.startswith("[subagent-"):
             return True
         return False
@@ -831,6 +823,7 @@ class AuxiliarySessionMixin:
 # cursor, frontier, lifecycle state and DAG. Classification and resume boundaries are shared by clones.
 
 _DELEGATE_SOURCE = "subagent"  # the host's platform (and state.db ``sessions.source``) for a delegate child
+_CLEANUP_HELPER_PLATFORM = "gateway_hygiene"  # what the host's gateway stamps on the helper of /compress and of its clean-up
 _ANCHOR_ROWS = 3
 _FRAME_DEPTH = 48
 _COUNTS_LOCK = threading.Lock()
@@ -997,14 +990,7 @@ def _count(key: str, amount: int = 1) -> None:
 def _is_auxiliary_agent(agent: Any) -> bool:
     origin = str(getattr(agent, "_memory_write_origin", "") or "")
     context = str(getattr(agent, "_memory_write_context", "") or "")
-    if "background_review" in (origin, context):
-        return True
-    toolsets = getattr(agent, "enabled_toolsets", None)
-    try:
-        names = {str(toolset) for toolset in toolsets} if toolsets is not None else set()
-    except TypeError:
-        names = set()
-    return bool(names) and names <= {"memory", "skills"}
+    return "background_review" in (origin, context)
 
 
 def _is_delegate_agent(agent: Any) -> bool:
@@ -1221,6 +1207,17 @@ class DelegateChildMixin:
             logger.debug("LCM delegated-child state.db probe failed: %s", exc)
             return "", ""
         return (str(row[0] or ""), str(row[1] or "")) if row else ("", "")
+
+    def _bind_cleanup_helper_to_chat_platform(self, session_id: str) -> None:
+        """#3550: the helper of Hermes' clean-up before a turn names no platform and binds the chat as "cli".
+
+        Read the chat's own platform from the host's session row, so an ignore or stateless pattern still holds."""
+        if getattr(self._delegate_child_agent(session_id), "platform", "") != _CLEANUP_HELPER_PLATFORM:
+            return
+        platform = self._host_session_parent(session_id)[1]
+        if platform and platform != self._session_platform:
+            self._session_platform = platform
+            self._refresh_session_filters()
 
     def _delegate_child_link(self, session_id: str, *, platform: str = "",
                              require_agent: bool = False) -> Optional[Dict[str, str]]:

@@ -26,11 +26,11 @@ PROBE = textwrap.dedent(r"""
     socket.socket.connect = socket.create_connection = socket.getaddrinfo = blocked
     log = io.StringIO()
     logging.basicConfig(stream=log, level=logging.INFO, force=True)
-    path, turns, home = sys.argv[1], int(sys.argv[2]), Path(os.environ["HERMES_HOME"])
+    path, turns, wait, home = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), Path(os.environ["HERMES_HOME"])
     from hermes_cli import plugins
     plugins.discover_plugins(force=True)
-    from agent import title_generator
-    from agent.model_metadata import estimate_messages_tokens_rough
+    from agent import auxiliary_client, context_compressor, title_generator
+    from gateway.run import GatewayRunner
     from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
     from gateway.slash_commands_session import GatewaySessionCommandsMixin
     from gateway.config import Platform
@@ -39,20 +39,21 @@ PROBE = textwrap.dedent(r"""
     from persistence_assembly import open_persistence, profile_scope
     from run_agent import AIAgent
 
-    title_generator.call_llm = lambda **kwargs: NS(choices=[NS(message=NS(content="Records"))])
     chat, key = "chat", "agent:main:telegram:dm:777"
     runtime = {"api_key": "synthetic-key", "base_url": "https://provider.invalid/v1", "provider": "custom"}
     summaries = []
 
-    def summary(*args, **kwargs):
-        summaries.append(1)
-        return "The user and the assistant went through the records.\nExpand for details about: the records"
+    def model(*args, **kwargs):  # the summary model, for LCM-X and for Hermes' own compressor
+        text = "The user and the assistant went through the records.\nExpand for details about: the records"
+        asked = json.dumps(kwargs.get("messages"), default=str)
+        if kwargs.get("task") == "compression":
+            summaries.append(len(asked))
+            time.sleep(wait)
+        if nonce := re.search(r'<lcm-summary nonce=\\"([0-9a-f]+)\\">', asked):
+            text = f'<lcm-summary nonce="{nonce[1]}">\n{text}\n</lcm-summary>'
+        return NS(choices=[NS(message=NS(content=text, tool_calls=None), finish_reason="stop")], model="aux", usage=None)
 
-    def played(agent):
-        root = type(agent.context_compressor).__module__.rsplit(".", 1)[0]
-        assert agent.context_compressor.name == "lcm-x"
-        sys.modules[f"{root}.escalation"]._call_llm_for_summary = summary
-        return agent
+    auxiliary_client.call_llm = context_compressor.call_llm = title_generator.call_llm = model
 
     def text(tag):
         return f"[{tag}] " + "amber birch cedar delta elm fjord granite harbor " * 20
@@ -66,6 +67,8 @@ PROBE = textwrap.dedent(r"""
 
     class Runner(GatewaySessionCommandsMixin, GatewayTurnHygieneMixin):
         persistence, async_session_store, session_store = None, Sessions(), MagicMock()
+        _HygieneSettings, _HygienePlan = GatewayRunner._HygieneSettings, GatewayRunner._HygienePlan
+        _HygieneAttempt = GatewayRunner._HygieneAttempt
 
         def _session_key_for_source(self, source):
             return key
@@ -117,7 +120,8 @@ PROBE = textwrap.dedent(r"""
                 "usage": {"prompt_tokens": 9000, "completion_tokens": 10, "total_tokens": 9010}})
 
         agent.client.chat.completions.create.side_effect = reply
-        return played(agent)
+        assert agent.context_compressor.name == "lcm-x"
+        return agent
 
     def transcript(session):
         rows = store.messages.read_conversation(session, ConversationRequest(include_lineage=False))
@@ -175,11 +179,18 @@ PROBE = textwrap.dedent(r"""
         live = live_agent(entry.session_id)
         result = live.run_conversation(user_message=text("u-new"), conversation_history=transcript(entry.session_id),
                                        task_id=entry.session_id)
+        then, list_now = stored(chat, entry.session_id), result["messages"]
+        for i in range(turns):  # the chat goes on until its own agent compacts it too
+            list_now += [{"role": role, "content": text(f"{role[0]}{turns + i}"), "timestamp": time.time()}
+                         for role in ("user", "assistant")]
+        live.context_compressor.ingest(list_now)
+        live._session_messages = list_now
+        again, _ = live._compress_context(list_now, None, approx_tokens=200_000, force=True)
         live.close()
         print(json.dumps({
             "reply": reply, "answer": result.get("final_response", "")[:7], "seconds": round(took, 2), "summaries": made,
             "messages": [len(before), len(after)], "session": entry.session_id, "wanted": wanted, "first": first,
-            "then": stored(chat, entry.session_id),
+            "then": then, "last": stored(chat, live.session_id), "again": [len(list_now), len(again)],
             "summary_in_list": "went through the records" in json.dumps(after, default=str),
             "stepped_aside": len(re.findall("reclassified session|reason=host_fallback|LCM session skipped", trace)),
         }))
@@ -187,7 +198,7 @@ PROBE = textwrap.dedent(r"""
 """)
 
 
-def play(tmp_path, path, turns, **extra):
+def play(tmp_path, path, turns, wait=0, **extra):
     home = tmp_path / "home"
     (home / "plugins").mkdir(parents=True)
     (home / "plugins" / "hermes-lcm-x").symlink_to(REPO_ROOT)
@@ -198,7 +209,7 @@ def play(tmp_path, path, turns, **extra):
     python, src = HERMES
     env = {"HOME": str(tmp_path), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path),
            "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1", **extra}
-    run = subprocess.run([python, "-c", PROBE, path, str(turns)], cwd=src or None, env=env,
+    run = subprocess.run([python, "-c", PROBE, path, str(turns), str(wait)], cwd=src or None, env=env,
                          capture_output=True, text=True, timeout=300, check=False)
     assert run.returncode == 0, run.stderr[-6000:]
     return json.loads(run.stdout.strip().splitlines()[-1])
@@ -207,7 +218,8 @@ def play(tmp_path, path, turns, **extra):
 @pytest.mark.parametrize("path", ["old-chat", "branch", "cleanup"])
 def test_the_first_compaction_of_a_chat_stores_it_and_is_lcms_own(tmp_path, path):
     report = play(tmp_path, path, 80)
-    print({k: v for k, v in report.items() if k not in ("wanted", "first", "then")})
+    print({k: v for k, v in report.items() if k != "wanted"} | {
+        when: {**report[when], "tags": len(report[when]["tags"])} for when in ("first", "then", "last")})
     assert report["stepped_aside"] == 0, report
     assert report["first"]["tags"] == report["wanted"], report
     assert report["first"]["nodes"] > 0 and report["summary_in_list"], report
@@ -215,3 +227,14 @@ def test_the_first_compaction_of_a_chat_stores_it_and_is_lcms_own(tmp_path, path
     # The chat's own agent goes on: every message is stored once, in the same chat.
     assert report["answer"] == "[a-new]", report
     assert report["then"]["tags"] == [*report["wanted"], "u-new", "a-new"], report
+    more = [f"{who}{i}" for i in range(80, 160) for who in "ua"]
+    assert report["last"]["tags"] == [*report["wanted"], "u-new", "a-new", *more], report
+    assert report["again"][1] < report["again"][0] and report["last"]["nodes"] > report["first"]["nodes"], report
+
+
+@pytest.mark.parametrize("path", ["old-chat", "cleanup"])
+def test_a_chat_that_the_person_excluded_stays_out(tmp_path, path):
+    """The clean-up's helper names no platform (Hermes says "cli" then), so the chat's own is read from Hermes."""
+    report = play(tmp_path, path, 80, LCM_IGNORE_SESSION_PATTERNS="telegram")
+    assert report["first"]["rows"] == report["then"]["rows"] == report["last"]["rows"] == 0, report
+    assert report["messages"][1] < report["messages"][0], report  # Hermes' own compressor serves it, as before

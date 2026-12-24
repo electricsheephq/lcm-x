@@ -3515,6 +3515,7 @@ class LCMEngine(
         if stored_count != 0:
             return False
         if not self._in_process_auxiliary_caller_generation(session_id):
+            self._bind_cleanup_helper_to_chat_platform(session_id)
             return False
 
         self._mark_thread_context_stateless(session_id)
