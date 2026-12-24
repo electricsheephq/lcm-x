@@ -814,7 +814,7 @@ class AuxiliarySessionMixin:
 #
 # A session the host's delegate tool started (a DELEGATE child) stays bypassed for context management, but
 # its rows are stored under the child's own session id and conversation id, with a ``session_lineage`` link
-# to its parent. AUXILIARY sessions (background review, memory/skills-only toolsets, auxiliary model calls)
+# to its parent. AUXILIARY sessions (background review, curator, auxiliary model calls)
 # are never stored; when both classes match, AUXILIARY wins. Rows reach the store only through the
 # non-current-session route (a stored-prefix match, or a unique tail anchor, plus
 # ``_append_off_current_session_end_suffix``), so an engine bound to another session keeps its binding,

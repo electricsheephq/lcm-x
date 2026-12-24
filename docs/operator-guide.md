@@ -1953,8 +1953,8 @@ rows are found from the parent by `lcm_grep` with the default
 `session_scope='current'` (the current session plus its delegated subagents), by
 `session_scope='all'`, by `session_scope='session'` with the child's id, and by
 `lcm_recall`; a hit from a child carries `lineage: "subagent of <parent id>"`.
-Auxiliary sessions (background memory review, the skill curator and auxiliary
-model calls such as compaction and titles) stay excluded and store nothing. If a child's rows cannot be stored, LCM logs one warning naming the
+Auxiliary sessions (background memory review and auxiliary model calls such as
+compaction and titles) stay excluded and store nothing. If a child's rows cannot be stored, LCM logs one warning naming the
 child and the reason.
 
 ### Large tool-output handling
