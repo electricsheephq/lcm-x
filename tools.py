@@ -37,6 +37,8 @@ from .externalize import (
     read_externalized_payload_search_prefix,
 )
 from .embedding_provider import (
+    ProviderNotWarmedUp,
+    ProviderUnavailable,
     VoyageError,
     default_chunk_model,
     probe_provider_availability,
@@ -2347,6 +2349,22 @@ def _lcm_grep_resolve_provider(
     return provider
 
 
+def _meaning_search_not_possible(exc: Exception, config: Any, provider_name: str = "") -> bool:
+    """Whether a search by meaning could not start or was refused, so that asking again cannot help."""
+    if isinstance(exc, (TimeoutError, _WorkerCapacityError)):
+        return False
+    status = getattr(exc, "status_code", None) or getattr(exc, "last_status", None) or 0
+    if (isinstance(exc, (ProviderUnavailable, ProviderNotWarmedUp)) or getattr(exc, "kind", None) == "auth"
+            or str(exc).startswith("local semantic recall ")
+            or (400 <= status < 500 and status not in {408, 429})):
+        return True
+    config = copy.copy(config)
+    config.embedding_provider = provider_name or config.embedding_provider
+    if embedding_provider_id(normalize_embedding_provider(config.embedding_provider)) == "fastembed":
+        return False  # Its own errors above say so; the recall already asked for its availability.
+    return not probe_provider_availability(config).get("available")
+
+
 def _resolve_recall_provider(
     engine: "LCMEngine",
     *,
@@ -2584,7 +2602,8 @@ def _lcm_grep_semantic(
     except Exception as exc:
         if str(exc).startswith("local semantic recall "):
             return degraded(str(exc))  # The local model is not ready: nothing started.
-        return degraded(f"embedding provider unavailable: {exc}", cut=True)
+        return degraded(f"embedding provider unavailable: {exc}",
+                        cut=not _meaning_search_not_possible(exc, engine._config))
     if provider is None:
         return degraded("embedding provider is not configured")
 
@@ -2604,11 +2623,11 @@ def _lcm_grep_semantic(
                 "error": f"Embedding provider authentication failed; {exc}",
                 "mode": mode,
             }
-        return degraded(f"query embedding failed: {exc}", cut=True)
+        return degraded(f"query embedding failed: {exc}", cut=not _meaning_search_not_possible(exc, engine._config))
     except _WorkerCapacityError as exc:
         return degraded(f"semantic capacity exhausted: {exc}", cut=True)
     except Exception as exc:
-        return degraded(f"query embedding failed: {exc}", cut=True)
+        return degraded(f"query embedding failed: {exc}", cut=not _meaning_search_not_possible(exc, engine._config))
 
     def _run_knn() -> Any:
         # VectorStore is resolved through this module's namespace so tests that
@@ -2886,7 +2905,8 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
         cut = ["fts", "summary"]
     elif "error" not in payload:
         if payload.get("mode") == "hybrid" or payload.get("degraded_to_fts"):
-            (cut if "message_search_error" in payload else finished).append("fts")
+            failed = "message_search_error" in payload or "summary_search_error" in payload
+            (cut if failed else finished).append("fts")
         if meaning_cut:
             cut.append("summary")
         elif payload.get("coverage") in {"full", "full_approx"}:
@@ -5414,8 +5434,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     embedding_query_metrics: list[dict[str, Any]] = []
     timed_out = False
     fts_capped_expiry = False
-    # Searches by meaning this store is not set up for. They could not start, so
-    # they were not cut off; ``degraded_reason`` names what is missing.
+    # Searches by meaning this store is not set up for, or that the provider
+    # refused. Asking again cannot help, so they do not count as cut off;
+    # ``degraded_reason`` names what is missing.
     not_set_up: set[str] = set()
     provider: Any = None
 
@@ -5610,6 +5631,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 raise
             except VoyageError as exc:
                 provider = None
+                if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                    not_set_up.update(("summary", "chunk"))
                 degraded_reasons.append(f"query embedding failed: {exc}")
                 summary_fts_fallback = not run_fts and run_summary
             except TimeoutError:
@@ -5618,6 +5641,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 summary_fts_fallback = not run_fts and run_summary
             except Exception as exc:  # noqa: BLE001 - degrade, never bare-error the whole tool
                 provider = None
+                if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                    not_set_up.update(("summary", "chunk"))
                 degraded_reasons.append(f"embedding provider unavailable: {exc}")
                 summary_fts_fallback = not run_fts and run_summary
             finally:
@@ -5669,10 +5694,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     # Deterministic configuration error — never degrade (#367).
                     raise
                 except VoyageError as exc:
+                    if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                        not_set_up.add("chunk")
                     degraded_reasons.append(f"chunk query embedding failed: {exc}")
                 except TimeoutError:
                     timed_out = True
                 except Exception as exc:  # noqa: BLE001
+                    if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                        not_set_up.add("chunk")
                     degraded_reasons.append(
                         f"chunk embedding provider unavailable: {exc}"
                     )

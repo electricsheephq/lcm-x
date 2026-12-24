@@ -192,7 +192,7 @@ def incomplete_sentence(finished: list[str], cut: list[str]) -> str | None:
     if not cut:
         return None
     if not finished:
-        return "nothing was searched to the end; no result here does not mean there is none. Ask again."
+        return "nothing was searched to the end; no result here does not mean there is none. Ask once more."
     done, missed = (" and ".join(_SEARCH_NAMES.get(name, name) for name in names) for names in (finished, cut))
     return (f"only {done} finished; {missed} {'were' if len(cut) > 1 else 'was'} cut off. "
             "A missing result does not mean there is none.")

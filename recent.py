@@ -1108,14 +1108,15 @@ def _recent_incomplete(window, days, newest, count, failure, *, rollups=False):
     if reached == len(days) and not (failure and len(days) < min(count, MAX_DAY_PROBES)):
         return None
     # A sampled or uncertain day was reached, but not read to the end.
-    read = next((offset for offset, day in enumerate(days[:reached]) if day.raw.proof != "exact"), reached)
+    read = [offset for offset, day in enumerate(days[:reached]) if day.raw.proof == "exact"]
 
-    def messages(first, last):
-        return "the read of the messages " + (f"of {last}" if first == last else f"from {first} to {last}")
+    def messages(first, last, some=""):
+        return f"the read of the messages {some}" + (f"of {last}" if first == last else f"from {first} to {last}")
 
     done = ["the read of the stored day, week and month summaries"] if rollups else []
     if read:
-        done.append(messages(newest - (read - 1) * _DAY, newest))
+        some = f"of {len(read)} of the days " if len(read) <= read[-1] - read[0] else ""
+        done.append(messages(newest - read[-1] * _DAY, newest - read[0] * _DAY, some))
     return incomplete_sentence(done, [messages(window.calendar.day(window.start), newest - reached * _DAY)])
 
 

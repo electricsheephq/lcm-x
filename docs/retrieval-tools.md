@@ -283,7 +283,7 @@ it returns only raw message hits and reports `summary_results_omitted`.
 
 The first key of an answer is `incomplete` when a search that should have run did
 not finish: the time limit ended it, the word search reached its share of the time,
-no worker was free, or the embedding provider failed or did not answer. It holds one
+no worker was free, or the embedding provider failed, was busy or did not answer. It holds one
 sentence that says which searches finished and which did not, for example
 `only the search by words finished; the search by meaning over summaries and the search by meaning over messages were cut off. A missing result does not mean there is none.`
 With this key, "0 results" does not mean that nothing exists. Ask once more. If the
@@ -301,17 +301,19 @@ answer never removes the key.
   written answer. A reader that also searches copies of other stores waits only
   briefly for those copies in every mode, and marks a missing one `late` in
   `other_stores`.
-- The key is absent when every search finished. It is also absent when a search is
-  switched off or could not start because the store is not set up for it: no
-  provider, a local model that is not ready, vectors that are missing or belong to
-  older settings. Then `degraded_reason` says so. A configured row limit
+- The key is absent when every search finished. It is also absent when asking again
+  cannot help: a search is switched off, the store is not set up for it (no provider,
+  key or model, a local model that is not ready, vectors that are missing or belong to
+  older settings), or the provider refused the request, for example because of a wrong
+  key. Then `degraded_reason` or `error` says so. A configured row limit
   (`LCM_RECALL_SCAN_MAX_ROWS`) and the 400-day bound of `lcm_recent` are not cuts either.
-- The key is about searches only. When the time runs out while the messages already
-  found are being read, as in session delivery, `timeout` or the field of that step
-  says so. When the by-day read of `lcm_recent` fails with a database error, the
-  stored sections come back without the key.
+- With session delivery the key is also there when the time runs out while the messages
+  that were found are being read. In other steps after the search, `timeout` or the field
+  of that step says so.
+- When the by-day read of `lcm_recent` fails with a database error, for example because
+  the store is locked, the stored sections come back without the key.
 - Through the read-only MCP reader the key follows the reader's own `store_uuid` and
-  `reader` keys.
+  `reader` keys. With copies of other stores, `other_stores` comes first too.
 
 ### Full-text, semantic, and hybrid modes
 
