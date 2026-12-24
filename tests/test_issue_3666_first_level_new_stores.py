@@ -390,6 +390,19 @@ def test_a_slow_build_after_a_compaction_asks_for_no_other_pass_past_a_gate(worl
     assert status().count("ready") == len(world.calls) == 1
 
 
+def test_passes_that_only_look_for_work_end_after_a_compaction(world, monkeypatch):
+    """On a machine so slow that looking uses up a pass's time, one more pass is asked for, not one after the other."""
+    status = _closed_days(world, monkeypatch, 1)
+
+    def slow_look(*args):  # The time runs out while the pass reads the queue, not before.
+        world.advance(6)
+        yield from ()
+
+    monkeypatch.setattr(rollup_builder, "_first_candidates", slow_look)
+    assert _chain(world) == 2
+    assert not world.calls and "ready" not in status()
+
+
 def test_the_work_after_a_compaction_ends_when_the_model_only_hangs(world, monkeypatch):
     world.plan, status = [10_000], _closed_days(world, monkeypatch, 5)
     assert _chain(world) <= 3 and len(world.calls) <= 4
