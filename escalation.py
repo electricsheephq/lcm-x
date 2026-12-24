@@ -1775,13 +1775,14 @@ _LEAST_ASKED_TOKENS = 32
 _LEAST_ASKED_TOKENS_L2 = 16  # _check_summary_contract refuses a shorter body
 
 
-def _asked_summary_tokens(token_budget: int, source_tokens: int, route_key_prefix: str) -> int:
-    """The length a prompt names: ``token_budget``; for a day, week or month at most half of its source (#3778).
+def _asked_summary_tokens(token_budget: int, source_tokens: int, route_key_prefix: str, accept_tokens: int) -> int:
+    """The length a prompt names: ``token_budget``; for a rollup built the older way at most half of its source (#3778).
 
-    A reply that is not shorter than its source is refused, and a rollup has no small-source rule: it stays unbuilt.
-    Leaves and merges keep their target: measured, half of the source costs them facts and hardly saves a reply.
+    There a reply that is not shorter than its source is refused, and no small-source rule helps: it stays unbuilt.
+    Leaves, merges and first-level rollups (``accept_tokens``: a longer reply counts too) keep their target:
+    measured, half of the source costs them facts and hardly saves a reply.
     """
-    if route_key_prefix != _ROLLUP_ROUTE_KEY_PREFIX:
+    if route_key_prefix != _ROLLUP_ROUTE_KEY_PREFIX or accept_tokens:
         return token_budget
     return min(token_budget, max(_LEAST_ASKED_TOKENS, source_tokens // 2))
 
@@ -1842,7 +1843,7 @@ def summarize_with_escalation(
     ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
     ``accept_tokens`` (first-level rollups) also accepts a result that is not shorter than its source, up to this
     size, unless it is the source word for word. An echo with the closing line a summary needs is accepted.
-    The prompts of a rollup name at most half of ``source_tokens`` (#3778). The output limits follow
+    Without it the prompts of a rollup name at most half of ``source_tokens`` (#3778). The output limits follow
     ``token_budget`` alone, so asking for less never cuts a reply sooner.
     """
     verbatim_small_source = verbatim_small_source and not one_try
@@ -1859,7 +1860,7 @@ def summarize_with_escalation(
         prompt_version = 1
     context_kwargs = {"policy_context": policy_context} if policy_context else {}
     rollup_kwargs = {"prompt_scope": "rollup"} if prompt_version in (4, 5) and prompt_scope == "rollup" else {}
-    asked = _asked_summary_tokens(token_budget, source_tokens, route_key_prefix)
+    asked = _asked_summary_tokens(token_budget, source_tokens, route_key_prefix, accept_tokens)
 
     def accepts(result):
         size = count_tokens(result)

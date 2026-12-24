@@ -1,5 +1,5 @@
-"""#3778: a day, week or month is asked for at most half of its source. Its output limits, every larger period and all
-leaves and merges stay as they were."""
+"""#3778: a day, week or month built the older way is asked for at most half of its source. Its output limits, every
+larger period, rollups built from first-level summaries and all leaves and merges stay as they were."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def build(kind, text, *, target=None, config=None):
     default, most = KINDS[kind]
     return rollup_builder._summarize_capped(
         text, kind=kind, target_tokens=target or default, max_tokens=most,
-        config=config or LCMConfig(rollup_from_first_level=True), summarizer=escalation.summarize_with_escalation,
+        config=config or LCMConfig(rollup_from_first_level=False), summarizer=escalation.summarize_with_escalation,
         circuit_breaker=None, spend_guard=None)
 
 
@@ -74,6 +74,29 @@ def test_a_quiet_period_is_asked_for_half_of_its_source_and_gets_a_summary(monke
     assert len(prompts) == 1  # the first reply is kept
     assert f"Target ~{size // 2} tokens." in prompts[0][0]
     assert prompts[0][1] == 2 * KINDS[kind][0]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_period_built_from_first_level_summaries_is_asked_for_its_target_as_before(monkeypatch, kind):
+    # A reply that is not shorter counts there: half of the source would hardly save a reply, and it costs facts.
+    text = "The valve was checked, ordered and changed. " * 100
+    size = rollup_builder.count_tokens(text)
+    prompts = []
+
+    def wordy(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
+        prompts.append((prompt, max_tokens))
+        return "The valve was checked first. " + text + "\nExpand for details about: the valve"
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", wordy)
+    summary, tokens = build(kind, text, config=LCMConfig(rollup_from_first_level=True))
+    assert tokens > size and summary.startswith("The valve was checked first.")
+    assert len(prompts) == 1
+    assert f"Target ~{KINDS[kind][0]} tokens." in prompts[0][0]
+    assert prompts[0][1] == 2 * KINDS[kind][0]
+
+
+def test_both_levels_keep_the_target_where_a_longer_reply_counts(asked):
+    assert asked(3_000, 5_000, accept_tokens=5_000)[:2] == ([5_000, 2_500], [10_000, 5_000])
 
 
 @pytest.mark.parametrize("kind", KINDS)
