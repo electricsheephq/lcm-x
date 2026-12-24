@@ -872,8 +872,9 @@ the files when no message holds all the words. A search that finds a message rea
   byte/character sizes, and `scan_truncated`. Open it with `lcm_expand(externalized_ref=..., session_id=...)`.
 - Results from files are capped at 64,000 response characters.
 - `role`, `source`, `conversation_id` and time filters skip the files, because files do not carry these values.
-- `externalized_refs` is optional, and an empty list is the same as omitting it; explicit invalid, missing, symlinked,
-  or out-of-scope refs are rejected rather than silently widened.
+- `externalized_refs` is optional, and an empty list is the same as omitting it;
+  explicit invalid, missing, symlinked, or out-of-scope refs are rejected
+  rather than silently widened
 
 | | current chat | `all` or `session` |
 |---|---|---|

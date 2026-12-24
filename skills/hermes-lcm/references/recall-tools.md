@@ -18,7 +18,7 @@ An empty optional array (`[]`) behaves like omitting the argument, with the
 following contracts and exceptions:
 
 - `externalized_refs` is optional, and an empty list is the same as omitting it;
-  explicit invalid, missing, symlinked, or foreign-session refs are rejected
+  explicit invalid, missing, symlinked, or out-of-scope refs are rejected
   rather than silently widened
 - `lcm_query_state(kinds=[])` uses the default kinds, without a kind filter.
 - `lcm_expand_query(session_ids=[])` uses the current session.
