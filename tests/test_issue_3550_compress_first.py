@@ -116,7 +116,7 @@ def in_place(engine, how):
 def test_a_turn_during_the_first_compaction_is_stored_once(engines, monkeypatch, how):
     """Hermes holds a turn for 10 seconds. A slower helper goes on beside it and commits its shorter list later."""
     rows, new, more = chat(160), chat(2, "new", 1_700_001_000), chat(2, "more", 1_700_002_000)
-    calls = []
+    calls, beside = [], []
 
     def slow(*args, **kwargs):
         calls.append(1)
@@ -125,12 +125,14 @@ def test_a_turn_during_the_first_compaction_is_stored_once(engines, monkeypatch,
                 engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal",)).turn([*rows, *new]))
             turn.start()
             turn.join(30)
+            beside.append((turn.is_alive(), sorted(stored(engine, "chat"))))
         return "The two went through the records.\nExpand for details about: the records", 1
 
     monkeypatch.setattr(engine_module, "summarize_with_escalation", slow)
     engine = engines()
     agent = helper(engine, "chat", how)
     result = agent.compress(rows)
+    assert beside == [(False, sorted([*tags(rows), *tags(new)]))]  # stored while the helper worked, not by the turn below
     in_place(engine, how)
     agent.close(result)
     HostAgent(engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal",)).turn([*result, *new, *more])
