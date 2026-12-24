@@ -638,8 +638,12 @@ def test_time_over_while_reading_returns_the_best_so_far(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("search", SEARCHES)
-def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch, search):
-    """``/lcm embed backfill`` stores the newest first: the vector stored last belongs to the oldest history."""
+@pytest.mark.parametrize("newest", [200, 240])
+def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch, search, newest):
+    """``/lcm embed backfill`` stores the newest first: the vector stored last belongs to the oldest history.
+
+    With 240, the newest 40 are stored one after the other before that history: one piece spans the seam.
+    """
     path = tmp_path / "lcm.db"
     config = LCMConfig(database_path=str(path), embeddings_enabled=True, embedding_provider="ollama", embedding_model="m")
     engine = SimpleNamespace(_config=config, _store=SimpleNamespace(db_path=path))
@@ -654,7 +658,7 @@ def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch
     store.ensure_chunk_schema()
     store.register_profile("m", "ollama", 2)
     store.register_profile("m", "ollama", 2, task="chunk")
-    for numbers in (range(1, 201), range(201, 241)):  # History, and what was written later.
+    for numbers in [*(range(number, number + 1) for number in range(201, newest + 1)), range(1, 201)]:
         with store._write_transaction():
             for number in numbers:
                 store.connection.execute(
@@ -666,7 +670,7 @@ def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch
         command.handle_lcm_command(f"embed backfill{' --corpus chunks' * (search == 'knn_chunks')} --apply", engine)
     table, key = TABLES[search]
     stored = [int(row[0]) for row in store.connection.execute(f"SELECT CAST({key} AS INTEGER) FROM {table} ORDER BY rowid")]
-    assert stored == [*range(200, 0, -1), *range(240, 200, -1)]
+    assert stored == [*range(201, newest + 1), *range(200, 0, -1)]
     _pieces(monkeypatch, 15, dim=2)
     read, clock, late, count = VectorStore._read_piece, time.monotonic, [0.0], [0]
 
@@ -680,8 +684,8 @@ def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch
         patch.setattr(vsm, "_monotonic", lambda: clock() + late[0])
         patch.setattr(VectorStore, "_read_piece", staticmethod(slow))
         cut = getattr(store, search)([1.0, 0.0], k=5, model="m", provider="ollama", full_scan=True, deadline=clock() + 100)
-    assert (cut.coverage, cut.scanned) == ("bounded", 30)
-    assert [int(row[0].partition(":")[0]) for row in cut] == [240, 239, 238, 237, 236]
+    assert cut.coverage == "bounded" and cut.scanned <= 30  # Two pieces; the one at the end of the table can be short.
+    assert [int(row[0].partition(":")[0]) for row in cut] == list(range(newest, newest - 5, -1))
     for closing in (store, dag, messages):
         closing.close()
 
