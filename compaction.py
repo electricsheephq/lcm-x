@@ -3462,7 +3462,8 @@ class CompactionMixin:
         """(#457) Positions of the replayed run at ``start`` that committed lineage accounts
         for, the store-id map of ``working[start:]`` when computed, the token cost of the
         covering leaves, and how many run rows stay. The run must be exactly this session's
-        durable rows ending at the lifecycle frontier F and followed by F+1 (or nothing); a
+        durable rows ending at the lifecycle frontier F and followed by F+1 (or nothing), or
+        every later message must have a row behind F (#3802); a
         rotation child's run behind a verified summary head is its lineage (C, F] (#526).
         A row is consumed only when a leaf's ``source_ids`` hold it, or when it is an
         assistant/tool reply the publication folded in after the first lineage row (a run
@@ -3530,11 +3531,10 @@ class CompactionMixin:
             )
             refused_replay = has_joined_reply and self._latest_compaction_was_refused()
             gaps = not refused_replay
-        later = working[end:]
-        # #3802: a row that was taken back can stand right behind F. If every later message has its own row, that proves as much.
-        if not later or any(ids.get(id(message), 0) <= frontier for message in later):
+        # #3802: the row right behind F can be one that left the list. That every later message has its own row proves as much.
+        if end == len(working) or any(ids.get(id(message), 0) <= frontier for message in working[end:]):
             after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
-            if [int(row["store_id"]) for row in after] != ([ids[id(later[0])]] if later else []):
+            if [int(row["store_id"]) for row in after] != ([ids[id(working[end])]] if end < len(working) else []):
                 return [], ids, 0, 0
         leaf_sources = self._dag.get_leaf_sources_through(self._session_id, frontier)
         lineage = {store_id for _node, _tokens, store_id in leaf_sources}
