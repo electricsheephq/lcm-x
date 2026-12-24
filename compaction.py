@@ -3437,19 +3437,26 @@ class CompactionMixin:
         """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
         into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Leaves must hold
         every row in ``stored``, listed or not. Hermes' id names each message's rows; one has to say what the message says now."""
-        uids, by_id = [message.get("message_uid") for message in working], {int(row["store_id"]): row for row in stored}
-        if (not by_id.keys() <= spare or host_message_uid_mode() == "off" or not self._uid_recognition_allowed()
-                or not all(map(_valid_uid, uids)) or len(set(uids)) < len(uids)
-                or (key := self._host_uid_lineage_key()[0]) is None):
+        uids = [message.get("message_uid") for message in working]
+        if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not all(map(_valid_uid, uids))
+                or len(set(uids)) < len(uids) or (key := self._host_uid_lineage_key()[0]) is None):
             return [], set()
-        bound, rows = self._store.host_uid_bindings_for(key, uids), []
-        for offset, (message, uid) in enumerate(zip(working, uids)):
-            in_parts = parts.get(id(message), set())
-            held = {store_id for store_id, _kind in bound.get(uid, ())} | in_parts
-            if not held <= by_id.keys():
-                return [], set()
+        carried = working[0].get("_absorbed_message_uids") if carrier else ()  # the question our summary is joined to
+        names = [{uid} for uid in uids]
+        names[0].update(filter(_valid_uid, carried or ()))
+        bound, by_id = self._store.host_uid_bindings_for(key, set().union(*names)), {int(row["store_id"]): row for row in stored}
+        held = [{store_id for uid in names[offset] for store_id, _kind in bound.get(uid, ())} | parts.get(id(message), set())
+                for offset, message in enumerate(working)]
+        early = sorted(set().union(*held) - by_id.keys())  # under the summary the list shows: a sent message joined to a reply
+        if not by_id.keys() | set(early) <= spare or len(older := self._store.get_batch_chunked(early)) < len(early):
+            return [], set()
+        self._load_host_rewrite_overrides(list(older.values()))
+        by_id.update(older)
+        rows = []
+        for offset, message in enumerate(working):
+            in_parts = parts.get(id(message))
             row = by_id[min(in_parts)] if in_parts else next((
-                by_id[store_id] for store_id in sorted(held, reverse=True)
+                by_id[store_id] for store_id in sorted(held[offset], reverse=True)
                 if self._replay_row_admits(message, by_id[store_id], carrier=carrier and not offset)
                 or self._host_uid_says_the_same(message, by_id[store_id])
                 or self._host_uid_shows_notice(message, by_id[store_id])), None)
@@ -3589,6 +3596,7 @@ class CompactionMixin:
             if not rows:
                 return [], ids, 0, 0
         replies = {"assistant", "tool"}
+        asked = any(row.get("role") == "user" for row in working[start:end] if id(row) in parts)
         low, high = (min(lineage), max(lineage)) if lineage else (0, 0)
         if not lineage or not merged_ids <= lineage or any(
             int(row["store_id"]) > high and str(row.get("role") or "") not in replies
@@ -3599,8 +3607,8 @@ class CompactionMixin:
             start + offset: int(row["store_id"])
             for offset, row in enumerate(rows)
             if int(row["store_id"]) in lineage
-            # After a refusal or with gaps, consume only rows leaf lineage covers (#3006), never an uncovered reply.
-            or (not (refused_replay or gaps) and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
+            # After a refusal, with gaps or joined questions, consume only rows leaf lineage covers (#3006), never an uncovered reply.
+            or (not (refused_replay or gaps or asked) and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
         }
         dropped_ids = set(dropped.values()) | merged_ids
         covering = {node: tokens for node, tokens, store_id in leaf_sources if store_id in dropped_ids}

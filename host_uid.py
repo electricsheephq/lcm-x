@@ -619,9 +619,27 @@ class HostUidShadowMixin:
                 out[idx] = found[0]
         return out
 
+    def _host_uid_joined_asks(self, messages, joined, bound) -> dict:
+        """#3802: ``{id(row): the ids of its stored rows}`` for each user row Hermes joined, a delivery and the question after
+        it, whose stored rows in this order, with the blank line Hermes puts between them, are its text to the letter."""
+        out = {}
+        for idx, uids in joined.items():
+            rest, rows = messages[idx].get("content"), self._store.get_batch([sid for uid in uids for sid, _kind in bound.get(uid, ())])
+            if not isinstance(rest, str) or len(rows) < 2:
+                continue
+            rest += "\n\n"
+            for held in ([rows[sid] for sid, _kind in bound[uid] if sid in rows] for uid in uids if uid in bound):
+                texts = [text for row in held for text in (self._host_rewrite_override_content(row), self._host_uid_restored(row, "content")) if text]
+                rest = next((rest[len(text) + 2:] for text in texts if rest.startswith(f"{text}\n\n")), None)
+                if rest is None:
+                    break
+            if rest == "":
+                out[id(messages[idx])] = set(rows)
+        return out
+
     def _host_uid_joined_parts(self, messages) -> dict:
-        """#2116: ``{id(row): the ids of its stored rows}`` for each assistant row Hermes joined that is stored in parts only."""
-        joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") == "assistant"
+        """#2116: ``{id(row): the ids of its stored rows}`` for each row Hermes joined that is stored in parts only."""
+        joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") in ("assistant", "user")
                   and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
                   and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
         try:
@@ -630,9 +648,11 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids})
             if not bound or not self._uid_recognition_allowed():
                 return {}
+            asks = {idx: joined.pop(idx) for idx in list(joined) if messages[idx]["role"] == "user"}
             known = self._host_uid_joined_known(messages, joined, bound, set())
-            return {id(messages[idx]): {sid for uid in joined[idx] for sid, _kind in bound[uid]} for idx, row in known.items()
-                    if not self._host_uid_says_the_same(messages[idx], row)}
+            return self._host_uid_joined_asks(messages, asks, bound) | {
+                id(messages[idx]): {sid for uid in joined[idx] for sid, _kind in bound[uid]} for idx, row in known.items()
+                if not self._host_uid_says_the_same(messages[idx], row)}
         except Exception:
             logger.debug("LCM host UID look at joined rows unavailable", exc_info=True)
             return {}
