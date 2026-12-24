@@ -288,9 +288,11 @@ def _written_range_sql(
         FROM sessions WHERE sessions.id IS NOT NULL"""
     sql = f"""WITH RECURSIVE sessions(id) AS ({sessions})
         SELECT m.store_id FROM sessions CROSS JOIN messages m INDEXED BY idx_msg_session_ts
-        WHERE m.session_id = sessions.id AND m.timestamp >= ?"""
-    args = [] if session_id is None else [session_id]
-    args.append(float("-inf") if time_from is None else time_from - _EVENT_TIME_LATE_TOLERANCE_S)
+        WHERE m.session_id = sessions.id"""
+    args: list[Any] = [] if session_id is None else [session_id]
+    if time_from is not None:
+        sql += " AND m.timestamp >= ?"
+        args.append(time_from - _EVENT_TIME_LATE_TOLERANCE_S)
     size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)",
                         [*args, _RANK_FIRST_RANGE_IDS + 1]).fetchone()[0]
     return (sql, args) if size <= _RANK_FIRST_RANGE_IDS else None
@@ -304,7 +306,8 @@ def _fetch_rank_first_rows(
 
     ``cut`` is the rank of the ``limit``-th best id that passes the filters, plus the largest directness bonus:
     no row ranked behind it can reach the answer. Returns every row up to ``cut``, or None when they are not
-    proven complete: they fill ``fetch_limit``, or the kept ids end before ``cut`` (ties included)."""
+    proven complete: they fill ``fetch_limit``, or the kept ids end before ``cut`` (ties included).
+    One statement, so ranks, filters and texts come from one snapshot."""
     where = " AND ".join(filters) or "1"
     try:
         written = _written_range_sql(conn, session_id, time_from)
