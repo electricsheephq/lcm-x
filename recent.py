@@ -1111,13 +1111,12 @@ def _recent_incomplete(window, days, newest, count, failure, *, rollups=False):
     read = next((offset for offset, day in enumerate(days[:reached]) if day.raw.proof != "exact"), reached)
 
     def messages(first, last):
-        return f"messages of {last}" if first == last else f"messages from {first} to {last}"
+        return "the read of the messages " + (f"of {last}" if first == last else f"from {first} to {last}")
 
-    done = ["stored day, week and month summaries"] if rollups else []
+    done = ["the read of the stored day, week and month summaries"] if rollups else []
     if read:
         done.append(messages(newest - (read - 1) * _DAY, newest))
-    return incomplete_sentence(
-        done, [f"the search over {messages(window.calendar.day(window.start), newest - reached * _DAY)}"])
+    return incomplete_sentence(done, [messages(window.calendar.day(window.start), newest - reached * _DAY)])
 
 
 def _lead_legacy(payload, sentence):

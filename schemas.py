@@ -6,8 +6,8 @@ _MESSAGE_TIME_BOUNDS_DESCRIPTION = (
 )
 
 _INCOMPLETE_DESCRIPTION = (
-    " If the answer has `incomplete`, part of the search was cut off: tell the person what was not searched, "
-    "then ask again or give a time range."
+    " If the answer starts with `incomplete`, part of the search was cut off: ask once more. "
+    "If it is cut off again, tell the person what was not searched."
 )
 
 LCM_GREP = {
@@ -946,8 +946,9 @@ LCM_RECENT = {
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
         "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
         "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
-        "and follow next_cursor, to read the rest."
-        + _INCOMPLETE_DESCRIPTION
+        "and follow next_cursor, to read the rest. "
+        "If the answer starts with `incomplete`, some days were not read: ask once more, or for fewer days. "
+        "If it is cut off again, tell the person which days are missing."
     ),
     "parameters": {
         "type": "object",

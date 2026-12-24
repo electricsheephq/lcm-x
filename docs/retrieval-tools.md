@@ -284,20 +284,23 @@ it returns only raw message hits and reports `summary_results_omitted`.
 The first key of an answer is `incomplete` when a search that should have run did
 not finish: the time limit ended it, the word search reached its share of the time,
 no worker was free, or the embedding provider failed or did not answer. It holds one
-sentence that says what was searched to the end and what was not, for example
-`only summaries were searched to the end; the search by words and the search over messages were cut off. A missing result does not mean there is none.`
-With this key, "0 results" does not mean that nothing exists. Tell the person what
-was not searched, then ask again or give a time range. The size limit of an answer
-never removes the key.
+sentence that says which searches finished and which did not, for example
+`only the search by words finished; the search by meaning over summaries and the search by meaning over messages were cut off. A missing result does not mean there is none.`
+With this key, "0 results" does not mean that nothing exists. Ask once more. If the
+answer is cut off again, tell the person what was not searched. The size limit of an
+answer never removes the key.
 
 - `lcm_recall`, `lcm_grep` with `mode='semantic'` or `'hybrid'`, and `lcm_recent`
   search under a time limit and can carry the key. `lcm_evidence_pack`,
   `lcm_compile_evidence` and `lcm_retrieve` pass it on from the search they ran.
-- `lcm_recent` names dates. A date counts as searched to the end only after its check
-  by message time.
+- `lcm_recent` names dates. A date counts as read only after its check by message
+  time. Ask once more, or for fewer days. If the answer is cut off again, tell the
+  person which days are missing.
 - `lcm_grep` with `mode='full_text'` and `lcm_expand_query` search without a time
   limit, so they never carry it. The time limit of `lcm_expand_query` covers only the
-  written answer.
+  written answer. A reader that also searches copies of other stores waits only
+  briefly for those copies in every mode, and marks a missing one `late` in
+  `other_stores`.
 - The key is absent when every search finished. It is also absent when a search is
   switched off or could not start because the store is not set up for it: no
   provider, a local model that is not ready, vectors that are missing or belong to

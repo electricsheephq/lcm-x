@@ -22,20 +22,17 @@ from tests.test_recent_by_day import (  # noqa: F401 - shared pytest fixtures
 )
 
 QUERY = "kanban migration"
-NOTHING = ("nothing was searched to the end; no result here does not mean there is none. "
-           "Ask again, or give a time range.")
+NOTHING = "nothing was searched to the end; no result here does not mean there is none. Ask again."
 MISSING = " A missing result does not mean there is none."
-ONLY_SUMMARIES = ("only summaries were searched to the end; the search by words and the search over messages "
-                  "were cut off." + MISSING)
-ONLY_WORDS = ("only words were searched to the end; the search over summaries by meaning and the search over "
-              "messages by meaning were cut off." + MISSING)
-NO_WORDS = ("only summaries and messages by meaning were searched to the end; the search by words was cut off."
-            + MISSING)
-NO_SUMMARIES = ("only words and messages by meaning were searched to the end; the search over summaries by meaning "
-                "was cut off." + MISSING)
-NO_MESSAGES = ("only words and summaries were searched to the end; the search over messages by meaning was cut off."
-               + MISSING)
-GREP_WORDS = ("only words were searched to the end; the search over summaries by meaning was cut off." + MISSING)
+WORDS, SUMMARIES, MESSAGES = (
+    "the search by words", "the search by meaning over summaries", "the search by meaning over messages")
+ONLY_SUMMARIES = f"only {SUMMARIES} finished; {WORDS} and {MESSAGES} were cut off.{MISSING}"
+ONLY_WORDS = ("only the search by words finished; the search by meaning over summaries and the search by meaning over "
+              "messages were cut off. A missing result does not mean there is none.")
+NO_WORDS = f"only {SUMMARIES} and {MESSAGES} finished; {WORDS} was cut off.{MISSING}"
+NO_SUMMARIES = f"only {WORDS} and {MESSAGES} finished; {SUMMARIES} was cut off.{MISSING}"
+NO_MESSAGES = f"only {WORDS} and {SUMMARIES} finished; {MESSAGES} was cut off.{MISSING}"
+GREP_WORDS = f"only {WORDS} finished; {SUMMARIES} was cut off.{MISSING}"
 RECORDED = Path(__file__).parent / "fixtures" / "complete_answers_93102b6f.json"
 
 
@@ -171,8 +168,7 @@ def test_recall_arm_that_breaks_or_finds_no_worker(case):
         raise tools._WorkerCapacityError("busy")
 
     case.patch.setattr(tools, "_lcm_recall_fts_arm", busy)
-    _first(_ask(case, include="verbatim"), (
-        "only messages by meaning were searched to the end; the search by words was cut off." + MISSING))
+    _first(_ask(case, include="verbatim"), f"only {MESSAGES} finished; {WORDS} was cut off.{MISSING}")
 
 
 def test_recall_exclusion_lookup_out_of_time(case):
@@ -341,7 +337,7 @@ def test_recent_names_the_days_that_were_cut_off(reader, monkeypatch):  # noqa: 
     _leaf(engine, DAY, "newest day")
     _stop_after_one_day(monkeypatch)
     payload = _first(_read(engine, "3d")[0], (
-        "only messages of 2026-07-15 were searched to the end; the search over messages from 2026-07-13 to "
+        "only the read of the messages of 2026-07-15 finished; the read of the messages from 2026-07-13 to "
         "2026-07-14 was cut off." + MISSING))
     assert payload["incomplete_reasons"] == ["deadline"]
 
@@ -376,7 +372,7 @@ def test_recent_check_by_message_time_cut_off(reader, monkeypatch):  # noqa: F81
     monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
     monkeypatch.setattr(recent, "_guard_recent_day", slow)
     _first(_read(engine, "3d")[0], (
-        "only messages of 2026-07-15 were searched to the end; the search over messages from 2026-07-13 to "
+        "only the read of the messages of 2026-07-15 finished; the read of the messages from 2026-07-13 to "
         "2026-07-14 was cut off." + MISSING))
 
 
@@ -423,7 +419,7 @@ def test_recent_size_limit_keeps_the_key(reader, monkeypatch):  # noqa: F811
     monkeypatch.setattr(recent, "_legacy_response", slow)
     raw, _ = _read(engine, "yesterday")  # also checks the size limit
     payload = _first(raw, (
-        "only stored day, week and month summaries were searched to the end; the search over messages of 2026-07-14 "
+        "only the read of the stored day, week and month summaries finished; the read of the messages of 2026-07-14 "
         "was cut off." + MISSING))
     assert payload["sections"][0]["content"].startswith("Tokens: 4") and payload["truncated"]
 
@@ -434,7 +430,8 @@ def test_recent_answer_that_does_not_fit_by_day_keeps_the_key(reader, monkeypatc
     _leaf(engine, DAY, "x" * 25_000)
     _stop_after_one_day(monkeypatch)
     monkeypatch.setattr(recent, "_fit_recent", lambda result, sections, now, limit, legacy, scope, raw, *a, **k: raw)
-    assert _read(engine, "3d")[0].startswith('{"incomplete": "only messages of 2026-07-15 were')
+    assert _read(engine, "3d")[0].startswith(
+        '{"incomplete": "only the read of the messages of 2026-07-15 finished')
 
 
 def test_recent_window_longer_than_the_day_limit_is_not_a_cut(reader):  # noqa: F811

@@ -42,7 +42,7 @@ def test_off_matches_unset_and_origin_golden(statements, monkeypatch, detail):
     assert unset == golden[detail]
     reader.assert_not_called()
     encoded = json.dumps(schemas.LCM_RECALL, sort_keys=True)
-    assert hashlib.sha256(encoded.encode()).hexdigest() == "5a8f8bd1e7dbf4181c5a92755f287e1de7d391a2801f01cf494864b9a51fa9a1"
+    assert hashlib.sha256(encoded.encode()).hexdigest() == "9fc97902d62924f0a10574f9b3e61ede9ec74eb020a8d47d303050effa5021a1"
     assert "later_statements" not in encoded
 
 
