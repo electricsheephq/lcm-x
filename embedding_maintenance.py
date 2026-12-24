@@ -59,6 +59,7 @@ _PREPARE_THREAD: threading.Thread | None = None
 # never displaces another engine's callback for the same database.
 _PREPARE_READY: dict[tuple[str, str, int], dict[tuple[str, object], Callable[[], None]]] = {}
 _PREPARE_RETRY: dict[tuple[str, str, int], tuple[int, float]] = {}
+_LOCAL_ACTIVE: set[tuple[str, Any]] = set()  # (database, local model) pairs that were active in this process
 # #1586: 0.82 passes the coverage/CPU bars in the 2-vCPU floor-surrogate probe.
 _LOCAL_IDLE_MULTIPLIER = 0.82
 _SUCCESS_OUTCOMES = frozenset({"complete"})
@@ -137,6 +138,12 @@ def _local_model_key(config: Any) -> tuple[str, str, int] | None:
         return None
     model = effective_embedding_model(getattr(config, "embedding_provider", ""), getattr(config, "embedding_model", ""))
     return FastembedProvider(model)._cache_key() if model else None
+
+
+def _local_model_changed(config: Any, profile: Any) -> bool:
+    """Whether the store's vectors come from another local model; those of another provider are not ours to replace."""
+    model = effective_embedding_model(config.embedding_provider, config.embedding_model)
+    return embedding_provider_id(str(profile["provider"])) == "fastembed" and profile["model_name"] != model
 
 
 def local_model_state(config: Any) -> tuple[str, str] | None:
@@ -634,13 +641,27 @@ def _run_pass(
     if state is not None and state[0] == "unavailable":
         attempts = _PREPARE_RETRY.get(_local_model_key(config), (0, 0.0))[0]
         return ("model_prepare_exhausted" if attempts >= 6 else "model_unavailable"), None
-    if profile is None or (local and chunk_profile is None):
+    active = (database_identity(db_path), _local_model_key(config))
+    changed = local and profile is not None and _local_model_changed(config, profile)
+    if changed and active in _LOCAL_ACTIVE:
+        # This process's model was the store's until another process put its own there: no back and forth.
+        return "auto_register_superseded", (
+            f"another process set the store's embedding model to {profile['model_name']}; "
+            "restart this process or fix its settings")
+    if profile is None or (local and chunk_profile is None) or changed:
         if not local:
             return "no_profile", None  # `/lcm embed warmup` has not run yet
         result = command._embedding_register_profiles(config, db_path, allow_download=False)
         if isinstance(result, str):
             return "auto_register_unavailable", result
         del result  # providers are disposable; FastEmbed shares its model
+        if changed:
+            logger.warning(
+                "LCM local embedding model changed from %s to %s; the store is indexed again in the background. "
+                "Until that is done, search finds messages by their words only",
+                profile["model_name"], effective_embedding_model(config.embedding_provider, config.embedding_model))
+    if local and (profile is None or embedding_provider_id(str(profile["provider"])) == "fastembed"):
+        _LOCAL_ACTIVE.add(active)
     if breaker is not None and breaker.is_open():
         if cloud_state and "stalled" in cloud_state and not (
             cloud_state.get("rate_limited") or cloud_state.get("retry_uncertain")
