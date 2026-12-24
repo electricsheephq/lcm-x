@@ -567,7 +567,8 @@ class HostUidShadowMixin:
             held = {idx: stored for idx, stored in resolved.items() if stored is not None
                     and (idx not in about or self._host_uid_says_the_same(about[idx], stored))}
             held.update(self._host_uid_joined_known(messages, joined, bound, ours))
-            shown = [idx for idx, row in rows if idx not in held and row.get("role") in ("assistant", "tool") and bound.get(messages[idx].get("message_uid"))]
+            shown = [idx for idx, row in rows if idx not in held and row.get("role") in ("assistant", "tool")
+                     and not messages[idx].get("_absorbed_message_uids") and bound.get(messages[idx].get("message_uid"))]
             stored = self._store.get_batch([sid for idx in shown for sid, _kind in bound[messages[idx]["message_uid"]]]) if shown else {}
             held.update({idx: row for idx in shown for sid, _kind in bound[messages[idx]["message_uid"]]
                          if (row := stored.get(sid)) and self._host_uid_shows_notice(messages[idx], row)})
