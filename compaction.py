@@ -4120,15 +4120,9 @@ class CompactionMixin:
         in a pass that asked for no leaf; after some passes it is tried beside the leaf again."""
         budget = state.budget
         estimate, left = budget.estimate(self._primary_summary_route()), budget.usable_deadline - time.monotonic()
-        estimates, conversation = budget.estimates, self._hold_conversation_key()
-        if budget.progress or state.promoted_leaves:
+        if 2 * estimate <= left or budget.progress or state.promoted_leaves:
             return estimate
-        if estimates.leaf_first == conversation:  # #2955: the last pass had time for merges only
-            estimates.leaf_first, state.merge_waits = "", True
-            return max(estimate, left)
-        if 2 * estimate <= left:
-            return estimate
-        state.slow_leaf = estimate
+        estimates, conversation, state.slow_leaf = budget.estimates, self._hold_conversation_key(), estimate
         estimates.merges_waiting = waiting = estimates.merges_waiting or {}
         waited = waiting.pop(conversation, 0)
         if state.merge_waits or (waited and self._merge_is_due(state)):
@@ -4305,10 +4299,9 @@ class CompactionMixin:
         if state.budget.progress:
             if leaf_passes == 0 and not self._config.extraction_enabled:
                 # #2955: only a leaf takes messages out of the prompt. After merges alone the next turn would compact
-                # again, so the soft target does not stop the first leaf; the hard bound does. If none is stored, the
-                # next pass starts with one. An extraction call before the leaf needs that time itself.
+                # again, so the soft target does not stop the first leaf; the hard bound does. An extraction call
+                # before the leaf needs that time itself.
                 state.budget.first_leaf_owed = True
-                state.budget.estimates.leaf_first = self._hold_conversation_key()
             try:  # #605: no pass work for a later leaf whose call could not start (sweep on or off)
                 state.budget.admit(self._primary_summary_route())
             except SweepBudgetExhausted as exc:
@@ -5640,7 +5633,7 @@ class CompactionMixin:
         state.leaf_compacted_this_turn, state.no_call_only, state.refused_input = True, False, None
         state.budget.leaves += 1
         if note is None:
-            state.budget.first_leaf_owed, state.budget.estimates.leaf_first = False, ""
+            state.budget.first_leaf_owed = False
             if state.preparing_promotion and leaf.prepared is not None:
                 # Preserve first-publication telemetry without advancing call admission.
                 if not state.budget.progress:

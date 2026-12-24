@@ -126,7 +126,6 @@ class ForegroundEstimates:
 
     merge_wall = 0.0  # #3450: of the last merge before a leaf on a slow route
     merges_waiting: dict[str, int] | None = None  # #3450: per conversation, the passes a merge has left to leaves
-    leaf_first = ""  # #2955: the conversation whose last pass merged and stored no leaf
 
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
