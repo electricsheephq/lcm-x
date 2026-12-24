@@ -468,12 +468,15 @@ class HostCompareMixin:
 
     def _store_sent_meanwhile(self, messages) -> None:
         """Before the list of a stopped turn is stored: what ``hermes send`` or a cron job wrote into the chat while the turn
-        ran is not in that list, and it stands before the rows of the turn that are new (or the comparison would put it behind)."""
+        ran is not in that list. It goes in between the rows of the turn, where Hermes has it, or the comparison would put it
+        behind them. Not between a call and its results: they stay together."""
         try:
             if not self._host_compare_on() or not self._uid_recognition_allowed():
                 return
-            path, conn, names = self._state_db_path(), self._store.connection, {
-                uid for message in messages for uid in (message.get("message_uid"), *(message.get("_absorbed_message_uids") or ()))}
+            path, conn, places = self._state_db_path(), self._store.connection, {}
+            for at, message in enumerate(messages):
+                for uid in (message.get("message_uid"), *(message.get("_absorbed_message_uids") or ())):
+                    places.setdefault(uid, at)
             state, lineage = _read_state(conn, "host_compared:" + _tag(path)), self._host_uid_lineage_key()[0]
             if state is None or not lineage:
                 return
@@ -485,11 +488,18 @@ class HostCompareMixin:
                     "AND role IN ('user','assistant','tool') AND NOT COALESCE(_compressed_summary,0) ORDER BY id DESC LIMIT ?)", self._session_id, state["begin"], _FEW), reverse=True)
                 known = _known(conn, lineage, {uid for _id, uid in rows if _valid_uid(uid)})
                 new = list(takewhile(lambda row: _valid_uid(row[1]) and row[1] not in known, rows))[::-1]
-                sent = list(takewhile(lambda row: row[1] not in names, new))
-                if not 0 < len(sent) < len(new) < len(rows):
-                    return
-                rows = host.execute("SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps([row_id for row_id, _uid in sent]),)).fetchall()
-            _store_rows(self, path, info, rows)
+                sent, before = [], []
+                for row_id, uid in new if len(new) < _FEW else ():
+                    if uid not in places:
+                        sent.append(row_id)
+                    elif sent:
+                        before += [(places[uid], sent)] if messages[places[uid]].get("role") != "tool" else []
+                        sent = []
+                taken = [(at, host.execute("SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(ids),)).fetchall())
+                         for at, ids in before]
+            for at, found in taken:
+                self.ingest(messages[:at])
+                _store_rows(self, path, info, found)
         except Exception as exc:
             _say("what was sent into a stopped turn could not be stored before it", exc)
 
