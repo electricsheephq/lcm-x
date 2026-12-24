@@ -492,6 +492,12 @@ A tail exists because the store hit SQLite busy at session end. The ledger is in
   keep the refusal above. While the host's row cannot be read, an earlier record stays.
   Only rows of the bound session itself are taken over this way. With `compression.in_place: false` the host gives each
   compaction a new session id; rows of a moved chat's earlier ids keep the refusal.
+- **Where a session starts when it comes back (#1250, #2048).** The position up to which a conversation is summarised is kept
+  per conversation, and another session may have used that conversation since: `/new` and then back to the old chat with
+  `/resume`, or a route that went on with the next chat. At each bind the position is therefore raised to the newest message
+  that the session's own newest leaf covers, if that message is stored under this conversation id or another proven one. It is
+  never lowered this way. It also never passes a message of this conversation that is in no summary, such as one that a second
+  window left behind; such a chat keeps the refusal above.
   The same names let the first turn after a move know the kept messages again: by the last compaction's proof under the
   earlier id, and for rows after it by text, order and either the host's time or the host id bound to that row.
 - **v0.30.5 known issue (#1250).** When two windows share a session, cold replays can store unstamped rows
