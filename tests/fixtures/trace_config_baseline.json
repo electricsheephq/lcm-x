@@ -179,7 +179,7 @@
     "turn_start_defer_ceiling": 0.0,
     "recall_exact_rerun_enabled": false,
     "rollup_paged_read_enabled": false,
-    "rollup_from_first_level": null,
+    "rollup_from_first_level": false,
     "local_days": false,
     "cover_notes_enabled": false
   },
