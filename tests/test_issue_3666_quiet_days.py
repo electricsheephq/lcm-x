@@ -428,6 +428,20 @@ def test_a_day_over_the_size_of_a_first_level_summary_is_read_from_its_summaries
     assert (SPAN in world.requests[-1]) == (room < 0)
 
 
+@pytest.mark.parametrize("size, room, own", [(5000, 0, True), (5000, -1, False), (0, 9000, False)], ids=["fits", "one over", "unknown"])
+def test_the_messages_behind_a_whole_summary_count_too(world, size, room, own):
+    """A busy day's request is short, because its other summaries are; the day itself is not."""
+    whole = world.leaf([world.message(at(MONDAY, 5), "Raw early words.")], "The early summary.")
+    world.quiet()
+    with world.dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET source_token_count = ? WHERE node_id = ?", (size, whole))
+    messages = "[USER]: The boiler was ordered.\n\n[ASSISTANT]: It costs 900 crowns."
+    world.config.leaf_chunk_tokens = size + count_tokens(messages) + room
+    world.build(MONDAY)
+    request, = world.requests
+    assert "The early summary." in request and (messages in request) == own and (SPAN in request) != own
+
+
 def test_only_a_build_prepares_the_messages(world, monkeypatch):
     world.quiet()
     prepared = []

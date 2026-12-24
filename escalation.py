@@ -1825,7 +1825,7 @@ def summarize_with_escalation(
     chunk.
     ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
     ``accept_tokens`` (first-level rollups) also accepts a result that is not shorter than its source, up to this
-    size, unless it is a copy of the source.
+    size, unless it is the source word for word. An echo with the closing line a summary needs is accepted.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text

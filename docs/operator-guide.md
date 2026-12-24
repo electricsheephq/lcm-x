@@ -1270,7 +1270,9 @@ summary.
 A day is still written from the whole summaries, and facts of a neighbouring day can
 then stand under it, as they can in the older way, if:
 
-- Its text with its own messages is longer than `LCM_LEAF_CHUNK_TOKENS`.
+- The day is longer than `LCM_LEAF_CHUNK_TOKENS`. The messages behind its other summaries
+  count too. So does a day whose size is not recorded, or whose messages would have to
+  be cut.
 - The request with its own messages brings no usable answer. LCM-X makes one such
   request, to the first available model only, and then asks from the summaries in the
   same build. If a fallback model has to answer, the day comes from the summaries.
@@ -1279,19 +1281,23 @@ then stand under it, as they can in the older way, if:
 A day written from its summaries stays so until something makes it stale or you rebuild
 it.
 
-A day that shares a first-level summary with another day, has at most 512 tokens with its
-own messages and misses nothing is stored in its own words, without a model call. So is a week or month if the texts of its days or weeks
-have at most 512 tokens together; what stands in them stays as it is. A lower
+A day that shares a first-level summary with another day and has at most 512 tokens with
+its own messages is stored in its own words, without a model call, unless a saved tool
+output of it is gone. So is a week or month if the texts of its days or weeks have at most
+512 tokens together. What stands in such a text stays as it is, also what a summary would
+have left out, for example a password from the chat: redaction is off by default. A lower
 `LCM_L3_TRUNCATE_TOKENS` lowers this limit, a higher one does not raise it.
 
 For all other days, weeks and months built from first-level summaries, a complete
 answer of up to 5,000 tokens is stored even if it is not shorter than what the model
-was given, unless it is a copy of it. Without a usable answer the period waits and is
-tried again. The extra request counts as a call for the spend guard: if it was the last
-one allowed, the period waits for a later pass, and a long catch-up in which many extra
-requests fail takes more passes. Day texts can also get longer this way. With a model
-window of 64,000 tokens or less, a week can then become too long for the model; it waits
-until one of its days or your settings change.
+was given. A model that repeats its input and adds the closing line every summary needs
+is stored too; nothing is lost then, and nothing is shorter. Without a usable answer the
+period waits and is tried again. The extra request counts as a call for the spend guard:
+if it was the last one allowed, the period waits for a later pass, and a long catch-up in
+which many extra requests fail takes more passes. Day texts can also get longer this way.
+If those of a week are then too long for the window or the time limit of your summary
+model, the week waits until one of its days or your settings change, and its month waits
+with it.
 
 Days that were built before this change stay as they are until something makes them
 stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
@@ -1317,7 +1323,8 @@ about 20 for a first-level week or month. It gets longer when Hermes falls back 
 another provider inside the same call, when an answer keeps streaming, or when an answer
 is too long and is summarised again. On some routes Hermes sets no upper limit of its own. With a
 fallback model, a hanging first-level week or month can outlive its claim of 25
-minutes; another process may then take the period over, and the late text is dropped.
+minutes, and so can a hanging first-level day if your limit is above 500 seconds; another
+process may then take the period over, and the late text is dropped.
 
 **Who waits for a build.** A build holds no database lock during a call, and a
 compaction does not wait for it as long as the model takes both requests at once.

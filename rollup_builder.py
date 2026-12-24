@@ -652,7 +652,7 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
 
     They read as in the input of a first-level summary. A tool call whose result came on another day is kept.
     Also returns the day's own text, oldest first: None if the input holds more than this day or a saved file is gone.
-    Returns no input for a day whose messages had to be cut: it is too long for this.
+    Returns no input for a day that is longer than one first-level summary may read, or whose messages had to be cut.
     """
     from .engine import LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
     from .leaf_prep import _ROW_COLUMNS, _decode_row, _summary_input
@@ -680,6 +680,13 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
                 break
         return not end or bool(content[end:].strip())
 
+    # The messages behind the day's whole summaries count too, although the input holds only their summary.
+    sizes = [size for size, in _read_first(dag, lambda connection: connection.execute(
+        "SELECT source_token_count FROM summary_nodes WHERE node_id IN (SELECT value FROM json_each(?))",
+        (json.dumps([node for node, *_, own in sources if not own]),)).fetchall())]
+    room = config.leaf_chunk_tokens - sum(sizes) if all(sizes) else -1  # An unknown size counts as too long.
+    if room < 0:
+        return None, None
     parts, whole = [], True
     for node, header, body, own in sources:
         if own:
@@ -707,7 +714,8 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
                     messages, config=config, hermes_home=hermes_home, session_id=owner,
                     externalize_write=False, saved_tool_payloads=saved,
                 )
-                if clipped:
+                room -= count_tokens(body)
+                if clipped or room < 0:
                     return None, None
                 header = header.partition("; whole ")[0]
             except LeafPrepUnavailable:
