@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -146,17 +147,33 @@ def test_a_compaction_inside_another_keeps_the_outer_count(_isolated):
 
 
 def test_two_compactions_at_once_count_apart(_isolated):
+    inside, leave = threading.Event(), threading.Event()
+
     def other_thread():
         with leaf_prep.compress_in_flight(_On):
-            leaf_prep.reject("db", "other", [], "host_unit_split")
+            inside.set()
+            assert leave.wait(10)
+            leaf_prep.promoted("db", "conv", object())
 
+    thread = threading.Thread(target=other_thread)
     with leaf_prep.compress_in_flight(_On):
-        thread = threading.Thread(target=other_thread)
         thread.start()
-        thread.join(10)
-        assert dict(_isolated._refused_passes) == {("db", "other"): 1}
-        leaf_prep.promoted("db", "conv", object())
-    assert dict(_isolated._refused_passes) == {("db", "other"): 1}
+        assert inside.wait(10)
+        leaf_prep.reject("db", "conv", [], "host_unit_split")
+    # The other pass still runs and has used nothing yet; this one refused.
+    assert dict(_isolated._refused_passes) == {("db", "conv"): 1}
+    leave.set()
+    thread.join(10)
+    assert not thread.is_alive() and not _isolated._refused_passes
+
+
+def test_only_a_chain_with_nothing_left_to_use_counts_as_passed_over(_isolated):
+    first, second, far = (SimpleNamespace(start_frontier=start, covered_end=end) for start, end in ((0, 5), (5, 9), (20, 30)))
+    _isolated._cache[("db", "conv")] = [first, second, far]
+    assert _isolated.ready_chain("db", "conv", 5) == [second]  # a pass used the first; the second still waits
+    assert not _isolated._refused_passes and _isolated.counters["rejected_frontier_moved"] == 2
+    assert _isolated.ready_chain("db", "conv", 9) == []
+    assert dict(_isolated._refused_passes) == {("db", "conv"): 1}
 
 
 def test_the_same_chat_name_in_another_store_is_another_chat(_isolated):
