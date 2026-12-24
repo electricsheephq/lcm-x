@@ -101,9 +101,12 @@ Codex sign-in its default `auto` asks OpenAI to compact the chat a little before
 LCM-X would. LCM-X takes that instruction out of the requests of its own chats,
 so `auto` and `false` both work. With an explicit `true` LCM-X leaves it in and
 makes almost no summaries; set it to `false` and restart Hermes to change that.
-The `openai_own_compaction` line of `/lcm doctor` shows which case applies. A
-chat OpenAI compacted before the update keeps OpenAI's sealed item until LCM-X's
-summaries cover its older messages; `/compress` speeds that up. Details:
+The `openai_own_compaction` line of `/lcm doctor` shows which case applies.
+LCM-X needs its summary model in these chats: OpenAI no longer steps in while it
+is down. In a chat OpenAI compacted before the update, LCM-X makes the missing
+summaries over its next compactions. In a long one OpenAI's sealed item can leave
+before they cover every older message; until they do, the model does not see the
+rest, which stays stored. `/compress` speeds that up. Details:
 [operator guide](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md).
 
 ### Free cloud embeddings (Voyage AI)

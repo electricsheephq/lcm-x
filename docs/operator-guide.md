@@ -1463,12 +1463,28 @@ If the line says `warn this Hermes cannot keep it out`, set the option to
 `false` and restart Hermes.
 
 A chat that OpenAI already compacted before you updated LCM-X still holds
-OpenAI's sealed item. The item stays until LCM-X's own summaries cover the
-older messages. Until then the model sees the item, the messages after it,
-and only part of the older ones. LCM-X makes summaries when the messages in
-the chat reach its limit. If most of the chat is large tool results, LCM-X
-first moves those to files, so the item can stay much longer. `/compress`
-makes LCM-X summarise at once; a long chat can need it several times.
+OpenAI's sealed item. Until LCM-X compacts that chat, the model sees the
+item, the messages after it, and only part of the older ones. LCM-X does so
+when the messages in the chat reach its limit. If most of the chat is large
+tool results, LCM-X first moves those to files, so the item can stay much
+longer.
+
+LCM-X takes the item out when its summaries cover the older messages. In a
+long chat the item can leave earlier, together with the message it sits in:
+one compaction makes only as many summaries as fit into its time limit, and
+the rest follows with the next ones. Until then the model sees neither the
+item nor those older messages. They stay stored and searchable. With summary
+calls of 12 and 25 seconds, this lasted 20 turns and longer in two test
+chats. Switching OpenAI's compaction off by hand was no better there.
+`/compress` makes LCM-X summarise at once; a long chat can need it several
+times. After `/branch` in a messaging chat, older messages that had already
+left the chat without a summary stay out of the branch's view
+([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
+
+LCM-X now needs its summary model in these chats. While that model is down,
+older messages leave the request without a summary until it works again, as
+with any other provider. OpenAI's compaction no longer steps in. The
+messages stay stored.
 
 One request is not covered: when a turn reaches Hermes' limit of model
 calls, Hermes asks for a closing answer without calling the middleware.

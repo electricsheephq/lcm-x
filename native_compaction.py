@@ -132,7 +132,9 @@ def count_the_whole_list(engine: Any, messages: Any, args: tuple, kwargs: dict[s
 
 def summaries_replaced_it(engine: Any, messages: list[Any]) -> bool:
     """Whether the session has no more stored rows without a summary than the list has rows. While OpenAI compacted,
-    rows left the list without a summary; until LCM-X has summarised them, only the old item still tells of them."""
+    rows left the list without a summary; until LCM-X has summarised them, only the old item still tells of them.
+    This holds an item only while its row is in the list: when a summary or the survival fit takes that row out, the
+    item goes with it, covered or not."""
     try:
         uncovered = engine._store._count_session_rows(
             ["session_id = ?", "store_id > ?"], [engine._session_id, int(engine._last_compacted_store_id or 0)])
