@@ -1,3 +1,3 @@
 - Fix: fewer chats stop compacting because some of their messages were stored behind later ones, for example after a restart stored them
-  again. The summary now takes the messages that are in order, and a later pass summarises the late ones. Most chats that were already stuck
+  again. The summary now takes the messages that are in order, and a later pass summarises the late ones. Many chats that were already stuck
   this way go on by themselves after the update, without `/new`. Some still stop, above all when many messages are late (#1162, #3548).
