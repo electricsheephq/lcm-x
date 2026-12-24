@@ -15,6 +15,7 @@ lifecycle) through normal attribute lookup. ``LCMEngine`` mixes this in ahead of
 
 from __future__ import annotations
 
+import bisect
 import copy
 import json
 import logging
@@ -278,7 +279,7 @@ class _CompressionState:
     pre_leaf_condensation_reason: str = ""
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
-    head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
+    head_in_order: frozenset = frozenset()  # #3548, #1162: the late rows without which the leaf loop chose again
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -4488,7 +4489,7 @@ class CompactionMixin:
                 if leaf.premapped_store_ids is not None and not state.head_in_order
                 else self._get_store_id_map_for_messages(
                     state.working_messages[leaf.leading_anchor_count:],
-                    **({"head_in_order": True} if state.head_in_order else {}))
+                    **({"exclude_store_ids": state.head_in_order} if state.head_in_order else {}))
             )
             if state.threshold_full_sweep_active and sweep_step_done("store_id_map", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
@@ -5603,7 +5604,7 @@ class CompactionMixin:
         """Advance the committed leaf and choose the next loop transfer."""
         if self._compress_binding_changed():
             return "return", state.host_messages
-        state.head_in_order = False  # #3548: the second choice was for this leaf only
+        state.head_in_order = frozenset()  # #3548: the second choice was for this leaf only
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
@@ -6113,13 +6114,41 @@ class CompactionMixin:
             leaf.hidden_summary_route = route
         return int(min(cap, 0.8 * left / pace)) if pace else cap
 
-    def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
-        """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
-        whole list waits for that row."""
-        working = state.working_messages[leaf.leading_anchor_count:]
-        late = (self._compress_run.store_ids_by_message_id or {}).get(id(working[0])) if working else None
-        return (late is not None and self._generated_context_carrier_remainder(working[0]) is not None
-                and self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) != late)
+    def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> frozenset:
+        """#3548, #1162: the stored rows that messages are tied to although they lie behind the rows of later messages (a
+        copy, or a message that was stored late). The whole list waits for such a row; without it the later messages find
+        theirs, and a later summary covers it.
+
+        A row is late when it stands outside the longest rising run of rows and before a smaller row of that run."""
+        working, late = state.working_messages[leaf.leading_anchor_count:], frozenset()
+        for _ in range(4):  # without its row a message can take the next equal one, which is late too
+            row_of, rest, taken = {}, working, late
+            for _ in range(4):  # a late row hides the rows of the messages behind it: match those again on their own
+                found = self._get_store_id_map_for_messages(rest, exclude_store_ids=taken)
+                if not found:
+                    break
+                row_of.update(found)
+                taken, rest = taken.union(found.values()), [m for m in rest if id(m) not in found]
+            rows = [row_of[id(m)] for m in working if id(m) in row_of]
+            ends, places, before = [], [], []  # the smallest end of a rising run of each length, and where it stands
+            for at, row in enumerate(rows):
+                length = bisect.bisect_left(ends, row)
+                ends[length:length + 1], places[length:length + 1] = [row], [at]
+                before.append(places[length - 1] if length else None)
+            run, at = set(), places[-1] if places else None
+            while at is not None:
+                run.add(at)
+                at = before[at]
+            smallest, behind = None, set()
+            for at in reversed(range(len(rows))):
+                if at in run:
+                    smallest = rows[at]
+                elif smallest is not None and rows[at] > smallest:
+                    behind.add(rows[at])
+            if not behind:
+                break
+            late |= behind
+        return late
 
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
@@ -6198,9 +6227,10 @@ class CompactionMixin:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
-            if leaf.prepared is None and not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
-                state.head_in_order = True
-                return "continue", None
+            if leaf.prepared is None and not state.head_in_order:
+                state.head_in_order = self._head_waits_for_a_late_row(state, leaf)
+                if state.head_in_order:
+                    return "continue", None
             blocked = self._store_complete_blocked
             state.noop_reason = (_RETAINED_NOOP_REASON + " (store_id=%d role=%s kind=%s)" % blocked[:3]
                                  if blocked else self._store_complete_empty_reason or "leaf input is empty")
