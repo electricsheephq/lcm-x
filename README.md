@@ -62,6 +62,8 @@ thing: it reads a Hermes profile's store from Claude Code.
 
 > Bounded context, unbounded memory. Nothing is ever lost.
 
+That is [the promise](VISION.md#the-promise). We are not there yet: the same page names the ways a message can still be lost today.
+
 Two opt-ins discard content by design: durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) and message ignore patterns (`LCM_IGNORE_MESSAGE_PATTERNS`); the operator's `/lcm doctor clean apply` deletes on purpose (off by default, takes a backup first). Sessions matched by `LCM_IGNORE_SESSION_PATTERNS` or `LCM_STATELESS_SESSION_PATTERNS` (both empty by default) are not stored at all.
 
 <!-- results-highlights:start -->
@@ -83,8 +85,8 @@ Configuration, evidence and disclosures: [benchmarks/RESULTS.md](benchmarks/RESU
 LCM-X replaces one-shot active-context compression with a SQLite-backed,
 DAG-based context engine. It keeps the live prompt bounded, preserves raw
 messages, and gives the agent tools to recover exact detail after compaction.
-[The promise](VISION.md#the-promise) says exactly what "nothing is ever lost" covers; known
-exceptions are bugs against it, listed in the latest release's
+[The promise](VISION.md#the-promise) says exactly what "nothing is ever lost" covers and where
+we are not there yet; known exceptions are bugs against it, listed in the latest release's
 [Known issues](https://github.com/electricsheephq/lcm-x/releases/latest).
 
 The project name is **LCM-X**. From v0.24.0 the plugin is named
@@ -147,8 +149,7 @@ LCM-X instead:
 5. **Provides recall tools** so agents can search, inspect, and expand compacted
    material without flooding the main prompt.
 
-Nothing is lost in normal operation. Raw messages stay recoverable in bounded
-pages, summaries retain source lineage, and oversized externalized payloads keep
+Raw messages stay recoverable in bounded pages, summaries retain source lineage, and oversized externalized payloads keep
 stable refs for later expansion.
 Two opt-ins discard content by design: durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) and message ignore patterns (`LCM_IGNORE_MESSAGE_PATTERNS`); the operator's `/lcm doctor clean apply` deletes on purpose (off by default, takes a backup first). Sessions matched by `LCM_IGNORE_SESSION_PATTERNS` or `LCM_STATELESS_SESSION_PATTERNS` (both empty by default) are not stored at all.
 
