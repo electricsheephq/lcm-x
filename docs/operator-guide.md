@@ -1462,10 +1462,12 @@ If the line says `warn this Hermes cannot keep it out`, set the option to
 `false` and restart Hermes.
 
 A chat that OpenAI already compacted before you updated LCM-X still holds
-OpenAI's sealed item. Until LCM-X compacts that chat again, the model sees
-the item, your newer messages, and only part of the older ones. LCM-X
-compacts when the messages in the chat reach its limit, and then puts its
-own summaries in the item's place. To do it at once, send `/compress`.
+OpenAI's sealed item. The item stays until LCM-X makes its next summaries in
+that chat. Until then the model sees the item, the messages after it, and
+only part of the older ones. LCM-X makes summaries when the messages in the
+chat reach its limit. If most of the chat is large tool results, LCM-X first
+moves those to files, so the item can stay much longer. To replace the item
+at once, send `/compress`.
 
 One request is not covered: when a turn reaches Hermes' limit of model
 calls, Hermes asks for a closing answer without calling the middleware.
