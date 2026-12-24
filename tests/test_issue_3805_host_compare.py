@@ -250,6 +250,20 @@ def test_a_message_from_outside_behind_a_notice_of_hermes_is_stored_once(hermes,
     assert hermes.stored("one") == texts(rows)
 
 
+def test_the_notice_behind_an_empty_reply_keeps_its_place(hermes):
+    """A shutdown in a turn leaves an empty reply and Hermes' notice behind it. In the list the two are one message."""
+    rows = [*hermes.talk(), *hermes.turn()[:3], hermes.row("assistant", "")]
+    hermes.write(*rows[4:])
+    hermes.engine.on_turn_complete(rows, turn_id="cut", interrupted=True)
+    compared()
+    rows += hermes.write(hermes.row("assistant", SHUTDOWN))
+    hermes.close()
+    hermes.open("one")
+    rows += [*hermes.talk(), *hermes.talk()]
+    hermes.new("two")
+    assert hermes.stored("one") == texts(rows)
+
+
 @pytest.mark.parametrize("goes_on", ["restart", "same-process"])
 @pytest.mark.parametrize("sent", [False, True], ids=["", "sent"])
 def test_a_call_with_a_notice_for_a_result_is_not_stored_again(hermes, monkeypatch, goes_on, sent):
