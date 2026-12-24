@@ -857,7 +857,9 @@ def test_a_list_that_takes_too_long_leaves_the_best_found_so_far(tmp_path, monke
     # The time ends inside the third step.
     monkeypatch.setattr(vsm, "_monotonic", clock)
     with _dated(monkeypatch, spoil=lambda step, sql: endless if step == 2 else sql), _no_leftovers(monkeypatch):
-        result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 - 1, deadline=clock() + 4)
+        end = clock() + 4
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 - 1, deadline=end)
+        assert clock() < end
     assert (result.coverage, [row[0] for row in result]) == ("bounded", ["3:0", "90:0", "200:0"])
     store.close()
 
