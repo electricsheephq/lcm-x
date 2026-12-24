@@ -169,6 +169,31 @@ def test_which_statement_answers(store, monkeypatch):
     assert tries("a small session", 200) is None
 
 
+def test_a_date_narrows_the_words_index_only_with_few_sessions(store, monkeypatch):
+    """Without a session the range asks the index once per session, so their number is bounded too (#3829)."""
+    sessions = store.connection.execute("SELECT count(DISTINCT session_id) FROM messages").fetchone()[0]
+    newest = T0 + 10_000
+    for limit, narrowed in ((sessions, True), (sessions - 1, False)):
+        monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_SESSIONS", limit)
+        assert (sm._written_range_sql(store.connection, None, newest) is not None) is narrowed
+        assert sm._written_range_sql(store.connection, "small", newest) is not None
+        full, actual, _ = _both(store, monkeypatch, "alpha", limit=25, time_from=newest)
+        assert actual == full != []
+
+
+def test_the_walk_over_the_sessions_ends_at_its_bound(tmp_path, monkeypatch):
+    store = _open(tmp_path / "many.db", monkeypatch, [(f"s{i:04d}", "cli", "c", "user", "alpha", T0 + i, None) for i in range(800)])
+    steps = []
+    monkeypatch.setattr(sm, "_RANK_FIRST_RANGE_SESSIONS", 5)
+    store.connection.set_progress_handler(lambda: steps.append(1), 1)
+    try:
+        assert sm._written_range_sql(store.connection, None, T0 + 900) is None
+        assert len(steps) < 800  # not even one step for every session
+    finally:
+        store.connection.set_progress_handler(None, 0)
+        store.close()
+
+
 @pytest.mark.parametrize("sort", ["recency", "hybrid", None])
 def test_other_orders_keep_the_full_statement(store, monkeypatch, sort):
     assert _both(store, monkeypatch, "alpha", sort=sort, limit=5)[2] == []

@@ -269,6 +269,7 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+_RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
 
 def _written_range_sql(
@@ -277,7 +278,7 @@ def _written_range_sql(
     """Select every id that ``session_id`` and ``time_from`` can pass, from idx_msg_session_ts alone.
 
     A trusted event time is at most the tolerance later than the write, so no row written before that passes.
-    None when neither is given, the range is large, or an older store lacks the index."""
+    None when neither is given, the range or the number of sessions is large, or an older store lacks the index."""
     if (session_id is None and time_from is None) or conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_ts'"
     ).fetchone() is None:
@@ -286,6 +287,11 @@ def _written_range_sql(
     sessions = "VALUES (?)" if session_id is not None else """SELECT min(session_id) FROM messages
         UNION ALL SELECT (SELECT min(session_id) FROM messages WHERE session_id > sessions.id)
         FROM sessions WHERE sessions.id IS NOT NULL"""
+    if session_id is None and conn.execute(
+        f"WITH RECURSIVE sessions(id) AS ({sessions} LIMIT ?) SELECT count(id) FROM sessions",
+        (_RANK_FIRST_RANGE_SESSIONS + 1,),
+    ).fetchone()[0] > _RANK_FIRST_RANGE_SESSIONS:
+        return None
     sql = f"""WITH RECURSIVE sessions(id) AS ({sessions})
         SELECT m.store_id FROM sessions CROSS JOIN messages m INDEXED BY idx_msg_session_ts
         WHERE m.session_id = sessions.id"""
