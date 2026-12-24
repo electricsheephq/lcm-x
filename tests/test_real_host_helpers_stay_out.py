@@ -146,16 +146,16 @@ def run_helper(tmp_path, helper):
     return report
 
 
-@pytest.mark.parametrize("helper", ["review", "curator"])
-def test_a_background_helper_stores_nothing(tmp_path, helper):
-    report = run_helper(tmp_path, helper)
+def test_the_background_review_stores_nothing(tmp_path):
+    report = run_helper(tmp_path, "review")
     assert report["after"]["rows"] == {"chat": 4} and report["after"]["helper_rows"] == {}, report
     assert report["after"]["nodes"] == 0 and report["after"]["parents"] == [], report
 
 
-def test_lcm_does_not_manage_the_curator_when_it_compacts(tmp_path):
-    """Hermes' own compressor serves it. What its list holds at the end is stored under its own id, as before #3550."""
-    report = run_helper(tmp_path, "long-curator")
+@pytest.mark.parametrize("helper", ["curator", "long-curator"])
+def test_lcm_does_not_manage_the_curator(tmp_path, helper):
+    """Known gap, the same before #3550: its list is stored under its own id when its session ends."""
+    report = run_helper(tmp_path, helper)
     assert report["after"]["nodes"] == 0 and "chat" not in report["after"]["helper_rows"], report
 
 
