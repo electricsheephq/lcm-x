@@ -1,0 +1,236 @@
+"""#1250: a chat moved with ``/handoff`` keeps its session id under a new conversation id, and compacts on (I1, I2, I5)."""
+
+import json
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from hermes_lcm import engine as engine_module
+from hermes_lcm.db_bootstrap import session_route_names
+from tests.invariants.test_issue_1250_publication_reown import (
+    EARLY, LATER, SESSION, _coverage, _digests, _owners, _rows,
+    open_engine,  # noqa: F401
+)
+
+DESKTOP = f"agent:main:local:dm:{SESSION}"
+DETACHED = f"agent:main:detached:{SESSION}"
+TELEGRAM = "agent:main:telegram:dm:777001"
+OTHER = "agent:main:telegram:dm:999002"
+
+pytestmark = pytest.mark.issue(1250)
+
+
+def hermes_rows(engine, *rows):
+    """Hermes' own session rows: (id, session_key, parent_session_id[, model_config])."""
+    with sqlite3.connect(Path(engine._db_path).parent / "state.db") as host:
+        host.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, session_key TEXT, parent_session_id TEXT, "
+                     "source TEXT, model_config TEXT, end_reason TEXT)")
+        host.executemany("INSERT OR REPLACE INTO sessions(id, session_key, parent_session_id, model_config) VALUES (?, ?, ?, ?)",
+                         [(*row, None)[:4] for row in rows])
+    host.close()
+
+
+def bind(engine, conversation, session=SESSION):
+    engine.on_session_start(session, platform="desktop", conversation_id=conversation, context_length=200_000)
+
+
+@pytest.fixture
+def calls(open_engine, monkeypatch):  # noqa: F811
+    made = []
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (made.append(1), ("Cobalt summary.", 1))[1])
+    return made
+
+
+def moved_chat(open_engine, *, before=DESKTOP, now=TELEGRAM, hermes=((SESSION, TELEGRAM, None),), session=SESSION):  # noqa: F811
+    """EARLY is stored under one conversation id, then another agent of the same store goes on under the next."""
+    first = open_engine()
+    hermes_rows(first, (session, before, None))
+    bind(first, before, session)
+    first.ingest(list(EARLY))
+    if hermes is None:
+        (Path(first._db_path).parent / "state.db").unlink()
+    else:
+        hermes_rows(first, *hermes)
+    engine = open_engine()
+    bind(engine, now, session)
+    engine.ingest(EARLY + LATER)
+    return engine
+
+
+def assert_compacts(engine, calls, now, session=SESSION):
+    before = engine._store.get_session_messages(session)
+    engine.compress(EARLY + LATER)
+    after = engine._store.get_session_messages(session)
+    assert engine.last_compression_status == "compacted"
+    assert len(calls) == len([n for n in engine._dag.get_session_nodes(session) if n.source_type == "messages"]) > 0
+    assert _digests(after) == _digests(before) == _digests(EARLY + LATER)
+    covered = {sid for node in engine._dag.get_session_nodes(session) for sid in node.source_ids}
+    assert {row["store_id"] for row in before[:len(EARLY)]} <= covered
+    assert {row["conversation_id"] for row in after} == {now}
+
+
+def assert_refused(engine):
+    before = _rows(engine)
+    engine.compress(EARLY + LATER)
+    assert engine.last_compression_status == "error"
+    assert _rows(engine) == before
+    assert not _coverage(engine)
+    assert session_route_names(engine._store.connection, engine._conversation_id, SESSION) == []
+
+
+def test_moved_chat_compacts_and_keeps_every_message(open_engine, calls):  # noqa: F811
+    assert_compacts(moved_chat(open_engine), calls, TELEGRAM)
+
+
+def test_moved_chat_goes_on_compacting(open_engine, calls):  # noqa: F811
+    engine = moved_chat(open_engine)
+    host = list(engine.compress(EARLY + LATER))
+    expected = _digests(EARLY + LATER)
+    for index in range(3):
+        turn = [{"role": "assistant", "content": f"Telegram reply {index}."}, {"role": "user", "content": f"Telegram question {index}."}]
+        host += turn
+        expected += _digests(turn)
+        host = list(engine.compress(host))
+        assert engine.last_compression_status == "compacted"
+        assert _digests(_rows(engine)) == expected
+
+
+def test_chat_that_compacted_before_the_move(open_engine, calls):  # noqa: F811
+    early = [dict(row, timestamp=100.0 + i, message_uid=f"early-{i}") for i, row in enumerate(EARLY)]
+    later = [dict(row, timestamp=200.0 + i, message_uid=f"later-{i}") for i, row in enumerate(LATER)]
+    first = open_engine()
+    hermes_rows(first, (SESSION, DESKTOP, None))
+    bind(first, DESKTOP)
+    first.ingest(list(early))
+    host = list(first.compress(list(early)))
+    assert first.last_compression_status == "compacted"
+    hermes_rows(first, (SESSION, TELEGRAM, None))
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    engine.compress(host + later)
+    assert engine.last_compression_status == "compacted"
+    assert _digests(_rows(engine)) == _digests(EARLY + LATER)
+    sources = [sid for node in engine._dag.get_session_nodes(SESSION) if node.source_type == "messages" for sid in node.source_ids]
+    assert len(sources) == len(set(sources))
+
+
+def test_a_summary_from_before_the_move_is_known_as_this_chats_own(open_engine, calls):  # noqa: F811
+    """#3248's rule for a summary head without its emission record follows the owners a leaf may take over."""
+    first = open_engine()
+    hermes_rows(first, (SESSION, DESKTOP, None))
+    bind(first, DESKTOP)
+    first.ingest(list(EARLY))
+    first.compress(list(EARLY))
+    node, = first._dag.get_session_nodes(SESSION)
+    hermes_rows(first, (SESSION, TELEGRAM, None))
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    asked = dict(conversation_id=TELEGRAM, session_id=SESSION)
+    assert _owners(engine)[node.source_ids[0]] == DESKTOP
+    assert engine._dag.coverage_end([node.node_id], **asked) == max(node.source_ids)
+    engine._store.connection.execute("UPDATE messages SET conversation_id = ? WHERE store_id = ?", (OTHER, node.source_ids[0]))
+    engine._store.connection.commit()
+    assert engine._dag.coverage_end([node.node_id], **asked) is None
+
+
+@pytest.mark.parametrize("uid, copies", [("tail-1", 1), ("typed-again", 2), (None, 2)])
+def test_answer_after_the_last_compaction_is_known_by_its_id(open_engine, calls, uid, copies):  # noqa: F811
+    """Hermes gives an answer no time of its own: text and order alone do not prove the same occurrence."""
+    early = [dict(row, timestamp=100.0 + i, message_uid=f"early-{i}") for i, row in enumerate(EARLY)]
+    turn = [{"role": "user", "content": "One more thing.", "timestamp": 200.0, "message_uid": "tail-0"},
+            {"role": "assistant", "content": "Done.", "message_uid": "tail-1"}]
+    first = open_engine()
+    hermes_rows(first, (SESSION, DESKTOP, None))
+    bind(first, DESKTOP)
+    first.ingest(list(early))
+    host = list(first.compress(list(early)))
+    assert first.last_compression_status == "compacted"
+    first.ingest(host + turn)
+    hermes_rows(first, (SESSION, TELEGRAM, None))
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    moved = [turn[0], {key: value for key, value in dict(turn[1], message_uid=uid).items() if value}]
+    engine.ingest(host + moved + [{"role": "user", "content": "Now from the phone.", "timestamp": 300.0, "message_uid": "tail-2"}])
+    texts = [row["content"] for row in _rows(engine)]
+    assert texts.count("Done.") == copies
+    assert texts.count("One more thing.") == texts.count("Now from the phone.") == 1
+
+
+@pytest.mark.parametrize("before, now", [(TELEGRAM, DETACHED), (DETACHED, TELEGRAM), (DESKTOP, DETACHED)],
+                         ids=["telegram-went-on", "resumed-in-telegram", "desktop-after-the-move"])
+def test_chat_that_its_messaging_chat_left(open_engine, calls, before, now):  # noqa: F811
+    assert_compacts(moved_chat(open_engine, before=before, now=now), calls, now)
+
+
+@pytest.mark.parametrize("mark, compacts", [("_reset_from", True), ("_branched_from", False), ("_delegate_from", False), (None, False)])
+def test_only_new_goes_on_under_the_key_of_the_first_session(open_engine, calls, mark, compacts):  # noqa: F811
+    child = "S-1250-second"
+    marks = json.dumps({mark: SESSION} if mark else {})
+    engine = moved_chat(open_engine, session=child, hermes=((SESSION, DESKTOP, None), (child, TELEGRAM, SESSION, marks)))
+    if compacts:
+        assert_compacts(engine, calls, TELEGRAM, child)
+    else:
+        engine.compress(EARLY + LATER)
+        assert engine.last_compression_status == "error"
+        assert not engine._dag.get_session_nodes(child)
+
+
+def test_rows_of_a_messenger_before_a_compression_stay_with_it(open_engine, calls):  # noqa: F811
+    """Hermes names another person's route for the predecessor: that is no name of the session bound now."""
+    engine = open_engine()
+    hermes_rows(engine, (SESSION, OTHER, None), ("child", TELEGRAM, SESSION))
+    engine._store.append(SESSION, EARLY[0], conversation_id=OTHER)
+    engine._record_rotation_predecessor("child", SESSION)
+    bind(engine, TELEGRAM, "child")
+    assert session_route_names(engine._store.connection, TELEGRAM, "child") == []
+
+
+@pytest.mark.parametrize("before, hermes", [
+    (DESKTOP, None),
+    (DESKTOP, ((SESSION, OTHER, None),)),
+    (DESKTOP, ((SESSION, None, None),)),
+    ("agent:main:local:dm:G1", ((SESSION, TELEGRAM, None),)),
+    (DESKTOP + ":77", ((SESSION, TELEGRAM, None),)),
+    ("agent:other:local:dm:" + SESSION, ((SESSION, TELEGRAM, None),)),
+    (OTHER, ((SESSION, TELEGRAM, None),)),
+    (TELEGRAM + ":18", ((SESSION, TELEGRAM, None),)),
+    (OTHER, ((SESSION, OTHER, None),)),
+], ids=["no-hermes-store", "hermes-names-another-route", "hermes-names-no-route", "window-of-another-session",
+        "topic-below-the-key", "another-profile", "another-person", "another-topic", "hermes-names-the-other-person"])
+def test_rows_without_proof_stay_with_their_owner(open_engine, calls, before, hermes):  # noqa: F811
+    assert_refused(moved_chat(open_engine, before=before, hermes=hermes))
+
+
+def test_another_persons_row_inside_a_moved_chat_is_left_alone(open_engine, calls):  # noqa: F811
+    engine = moved_chat(open_engine)
+    foreign = engine._store.append(SESSION, {"role": "user", "content": "Another person's message."}, conversation_id=OTHER)
+    engine.compress(EARLY + LATER)
+    assert engine.last_compression_status == "compacted"
+    assert _owners(engine)[foreign] == OTHER and foreign not in _coverage(engine)
+
+
+def test_the_proof_counts_for_one_conversation_only(open_engine, calls):  # noqa: F811
+    engine = moved_chat(open_engine)
+    conn = engine._store.connection
+    assert session_route_names(conn, TELEGRAM, SESSION) == [DESKTOP]
+    assert session_route_names(conn, OTHER, SESSION) == []
+    hermes_rows(engine, (SESSION, OTHER, None))
+    bind(engine, TELEGRAM)
+    assert session_route_names(conn, TELEGRAM, SESSION) == []
+
+
+def test_an_earlier_proof_stays_while_hermes_store_cannot_be_read(open_engine, calls):  # noqa: F811
+    engine = moved_chat(open_engine)
+    host = Path(engine._db_path).parent / "state.db"
+    host.write_bytes(b"not a database, " * 64)
+    bind(engine, TELEGRAM)
+    assert_compacts(engine, calls, TELEGRAM)
+
+
+@pytest.mark.parametrize("value", ["", "null", "[]", "{", json.dumps({"conversation": TELEGRAM}),
+                                   json.dumps({"conversation": TELEGRAM, "names": None})])
+def test_unreadable_proof_proves_nothing(open_engine, value):  # noqa: F811
+    engine = open_engine()
+    engine._store.connection.execute("INSERT INTO metadata(key, value) VALUES (?, ?)", (f"session_route_names:{SESSION}", value))
+    assert session_route_names(engine._store.connection, TELEGRAM, SESSION) == []
