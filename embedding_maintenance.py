@@ -17,6 +17,7 @@ chunk indexing. Remote Ollama chunk indexing stays operator-initiated.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -25,10 +26,12 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .config import effective_embedding_model, embedding_provider_id, profile_bound
+from .config import companion_command, effective_embedding_model, embedding_provider_id, profile_bound
+from .cpu_capacity import effective_cpus
 from .embedding_provider import (
     FastembedProvider,
     _automatic_chunks_allowed,
+    probe_provider_availability,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,6 +69,47 @@ _SUCCESS_OUTCOMES = frozenset({"complete"})
 
 def database_identity(db_path: str | Path) -> str:
     return str(Path(db_path).resolve())
+
+
+_COMPANION_HINT_KEY = "local_embeddings_hint_given"
+_COMPANION_HINTS: dict[str, bool] = {}  # stores whose agent got the hint in this process: is it noted in the store?
+
+
+def with_companion_hint(engine: Any, answer: str) -> str:
+    """Add to one recall answer per store how the person can turn search by meaning on.
+
+    Only while the package itself is missing. The read path writes nothing: the next turn's ingest notes it.
+    """
+    if "local semantic recall unavailable" not in answer:
+        return answer
+    try:
+        database = database_identity(engine._store.db_path)
+        if (database in _COMPANION_HINTS or "semantic recall unavailable" not in json.loads(answer).get("degraded_reason", "")
+                or engine._current_binding_is_delegate() or engine._session_platform == "cron"  # nobody to tell
+                or engine._current_binding_stores_nothing() or effective_cpus() <= 2
+                or probe_provider_availability(engine._config).get("available")
+                or engine._store.read_metadata_json(_COMPANION_HINT_KEY)):
+            return answer
+        hint = ("Search by meaning is not installed, so this answer comes from word search only. Tell the person once "
+                f"that this command turns it on: `{companion_command()}`, then restart Hermes. Do not run it yourself.")
+        _COMPANION_HINTS[database] = False
+        return f'{answer[:-1]}, "setup_hint": {json.dumps(hint)}}}'
+    except Exception:
+        logger.debug("LCM could not add the local-embeddings hint", exc_info=True)
+        return answer
+
+
+def note_companion_hint(store: Any) -> None:
+    """Called after an ingest: remember in the store that its agent got the hint."""
+    if False not in _COMPANION_HINTS.values():
+        return
+    try:
+        database = database_identity(store.db_path)
+        if _COMPANION_HINTS.get(database) is False:
+            store.write_metadata_json([_COMPANION_HINT_KEY], "true", skip_unchanged=True)
+            _COMPANION_HINTS[database] = True
+    except Exception:
+        logger.debug("LCM could not note the local-embeddings hint", exc_info=True)
 
 
 def cloud_bad_requests(db_path: str | Path, identity: str, rejected=()) -> frozenset[str]:

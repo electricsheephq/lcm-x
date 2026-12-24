@@ -149,7 +149,7 @@ from .runtime_identity import (
     _plugin_metadata,
 )
 from .embedding_maintenance import (
-    retire_local_model_prepare, run_incremental_embedding_pass,
+    note_companion_hint, retire_local_model_prepare, run_incremental_embedding_pass, with_companion_hint,
 )
 from .rollup_builder import (
     initialize_rollup_invalidation_outbox,
@@ -3776,6 +3776,7 @@ class LCMEngine(
                 )
                 self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
                 self._record_ingest_success()
+                note_companion_hint(self._store)
                 self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
                 logger.debug(
                     "Per-turn ingest OK: session=%s msgs=%d cursor=%d",
@@ -7359,6 +7360,8 @@ class LCMEngine(
                     self._ensure_storage()
                 with recall_timing:
                     result = handler(tool_args, engine=self, **tool_kwargs)
+                if name == "lcm_recall" and "summary_event_time" not in tool_kwargs:
+                    result = with_companion_hint(self, result)
             except StoreOwnerRefused as exc:
                 return json.dumps({"error": str(exc)})
             except sqlite3.DatabaseError as exc:

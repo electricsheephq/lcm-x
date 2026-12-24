@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .runtime_identity import _plugin_metadata, plugin_docs_url
-from .config import companion_enable_command, containment_base_dir
+from .config import companion_command, containment_base_dir
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
 
 
@@ -349,12 +349,10 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         elif status == "warn":
             action = DOCTOR_ACTION_INSPECT
             command = (
-                "semantic retrieval is configured but not runnable: install the local fastembed dependency "
-                "companion with `hermes plugins install electricsheephq/lcm-x/companions/"
-                "hermes-lcm-x-local-embeddings --ref <LCM-X-40-character-SHA>`; if installed, run "
-                f"`{companion_enable_command()}`. Otherwise fix "
-                "LCM_EMBEDDING_PROVIDER/LCM_EMBEDDING_MODEL and provider credentials. Restart Hermes "
-                "after enable, then run `/lcm embed warmup` and re-run `/lcm doctor`. Nothing is lost meanwhile -- the lossless "
+                "semantic retrieval is configured but not runnable: for the local fastembed model run "
+                f"`{companion_command()}`; for another provider fix "
+                "LCM_EMBEDDING_PROVIDER/LCM_EMBEDDING_MODEL and its credentials. Then restart Hermes "
+                "and call lcm_doctor again. Nothing is lost meanwhile -- the lossless "
                 "store is intact and recall falls back to full-text"
             )
             warning_only = True

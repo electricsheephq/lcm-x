@@ -344,7 +344,7 @@ After it is enabled and Hermes restarts, model warmup and index catch-up run in
 the background. While the dependency, model or index is unavailable or preparing,
 recall uses full text with `degraded=true`, a reason and actual arm coverage;
 queries never wait for a model download or a backfill (a recall that finds no
-local model starts the background preparation, which may download it). `/lcm doctor` distinguishes model
+local model starts the background preparation, which may download it). `lcm_doctor` distinguishes model
 readiness from summary/chunk coverage. Existing rows and vectors are preserved.
 Set `LCM_EMBEDDINGS_ENABLED=false` to opt out without loading or downloading a model.
 Under the product default, hosts with at most 2 effective CPUs use full-text recall

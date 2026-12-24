@@ -666,12 +666,13 @@ def test_clean_default_sha_build_records_tooling_clean(builder, source, tmp_path
     assert json.loads((tmp_path / "manifest.json").read_text())["tooling_dirty"] is False
 
 
-def test_payload_readme_companion_source_sha(builder, source, tmp_path):
-    result = build(builder, source, tmp_path)
+def test_payload_readme_names_the_fixed_companion_commit(builder, source, tmp_path):
+    from hermes_lcm.config import LOCAL_EMBEDDINGS_COMPANION_COMMIT
+
+    build(builder, source, tmp_path)
     command = ("hermes plugins install electricsheephq/lcm-x/companions/"
-               f"hermes-lcm-x-local-embeddings --ref {git(source, 'rev-parse', 'HEAD')}")
+               f"hermes-lcm-x-local-embeddings --ref {LOCAL_EMBEDDINGS_COMPANION_COMMIT} --enable")
     assert command in (tmp_path / "payload/README.md").read_text()
-    assert result["source_sha"] in command
 
 
 def test_sha_readme_omits_links_missing_at_source(builder, source, tmp_path, monkeypatch):
