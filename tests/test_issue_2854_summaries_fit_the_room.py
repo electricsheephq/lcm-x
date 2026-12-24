@@ -137,6 +137,18 @@ def test_a_chat_with_a_large_fixed_load_does_not_compact_on_almost_every_turn(ma
     assert unseen == []
 
 
+@pytest.mark.parametrize("fixed", [75_000, 82_000])
+def test_heavy_turns_with_almost_no_room_are_still_summarised(make_engine, monkeypatch, fixed):
+    """The newest messages alone fill the room here, so every turn compacts and waits. Before, the summaries pushed
+    messages out of the prompt that no summary covered, and later compactions no longer wrote any."""
+    engine = make_engine()
+
+    passes, limits, unseen = _talk(engine, monkeypatch, turns=100, fixed=fixed, turn_tokens=3_000)
+
+    assert unseen == []
+    assert len(passes) > 50 and set(limits) == {8_000}
+
+
 def test_an_ordinary_chat_keeps_its_limit(make_engine, monkeypatch):
     engine = make_engine()
 
