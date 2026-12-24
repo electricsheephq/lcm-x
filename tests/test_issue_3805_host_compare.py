@@ -377,6 +377,27 @@ def test_an_ordinary_turn_opens_no_second_engine_and_writes_nothing(hermes, monk
     assert opened == [1] and hermes.state()["through"] == 41
 
 
+def test_a_question_that_another_process_noted_meanwhile_is_not_forgotten(hermes, tmp_path):
+    """Two Hermes processes on one LCM-X database: while the first one stores what it found, the second one gets further
+    and notes the open turn of its chat. Then it is killed."""
+    hermes.db.execute("INSERT INTO sessions(id, source, session_key, ended_at) VALUES ('other','cli','other',1)")
+    rows, lost = hermes.talk(), hermes.write(*hermes.turn(), sid="other")
+    engine = hermes.engine
+    args = (engine._config, engine._hermes_home, str(engine._db_path.resolve()), str(tmp_path / "state.db"), 200_000, set())
+
+    def the_first_ones_engine(**more):
+        rows.extend(hermes.write(hermes.row("user")))
+        host_compare._compare_all(LCMEngine, *args)
+        assert hermes.state() == {"begin": 0, "through": 9, "stored": 0, "open": {"one": 9}}
+        return LCMEngine(**more)
+
+    host_compare._compare_all(the_first_ones_engine, *args)
+    hermes.close()
+    hermes.open("one")
+    hermes.new("two")
+    assert hermes.stored("one") == texts(rows) and hermes.stored("other") == texts(lost)
+
+
 def test_a_failure_is_one_warning_without_a_messages_text(hermes, monkeypatch, caplog):
     def broken(*_args):
         raise ValueError("[secret] text")
