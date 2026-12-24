@@ -29,8 +29,8 @@ ARMS = {"summary": [{"node_id": "B"}, {"node_id": "x"}, {"node_id": "y"}]}
 
 
 @pytest.mark.parametrize("before, limit, after", [
-    ("x 1 y 2 3 B", 4, "x 1 B 2 y 3"),  # the lowest other summary goes
-    ("x 1 2 3 4 5 B 6", 4, "B 1 2 3 x 4 5 6"),
+    ("x 1 y 2 3 B", 4, "x 1 B 2 3 y"),  # the lowest other summary goes
+    ("x 1 2 3 4 5 B 6", 4, "B 1 2 3 4 5 x 6"),
     ("1 2 x B 3", 3, "1 2 B x 3"),
     ("x B", 1, "B x"),
 ])
@@ -85,7 +85,7 @@ def recall(tmp_path, monkeypatch):
         payload = json.loads(raw)
         return [names["node", h["node_id"]] if h.get("node_id") else names["message", h["store_id"]] for h in payload["hits"]], payload
 
-    yield SimpleNamespace(ask=ask, config=config, patch=monkeypatch, engine=engine)
+    yield SimpleNamespace(ask=ask, config=config, patch=monkeypatch, engine=engine, messages=messages)
     dag.close()
     store.close()
 
@@ -104,6 +104,39 @@ def test_the_best_summary_replaces_the_weakest_and_messages_stay(recall, anchor)
     lowest = max(before.index(name) for name in "xyz")
     assert now == before[:lowest] + ["B"] + before[lowest + 1:]
     assert payload["provenance"].get("fts_anchor") == main["provenance"].get("fts_anchor")
+
+
+@pytest.mark.parametrize("extras", [1, 2, 4])
+def test_extra_entries_lose_no_message(recall, extras):
+    recall.config.recall_extra_entries = extras
+    now, _ = recall.ask()
+    _off(recall)
+    before, _ = recall.ask()
+    assert now != before and len(now) == 8 + extras
+    assert [n if n.isdigit() else "s" for n in now] == [n if n.isdigit() else "s" for n in before]
+
+
+def test_the_protected_word_hit_and_the_best_summary_both_stay(recall):
+    """The page is a x b y before the anchor puts the best word hit in the last place; the swap must come after it."""
+    recall.config.embeddings_enabled = False
+    word = recall.ask()[0][0]
+    recall.config.embeddings_enabled = True
+    others = [m for m in recall.messages if m["snippet"].split()[-1] != word]
+    recall.config.recall_arm_weights = {"fts": 0.0001, "summary": 1.0, "chunk": 1.97}
+    recall.patch.setattr(lcm_tools, "_lcm_recall_chunk_arm", lambda *_a, **_k: ([dict(m) for m in others], "full", 9, 9))
+    now, payload = recall.ask(limit=4)
+    assert payload["provenance"]["fts_anchor"]["fired"] is True
+    first, second = (m["snippet"].split()[-1] for m in others[:2])
+    assert now == [first, "B", second, word]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_answer_mode_and_the_session_floor_stay_as_they_were(recall, strict):
+    recall.config.recall_reference_strict = strict
+    calls = ({"detail": "answer_ready"}, {"min_sessions": 3})
+    now = [recall.ask(**call)[0] for call in calls]
+    _off(recall)
+    assert now == [recall.ask(**call)[0] for call in calls]
 
 
 @pytest.mark.parametrize("kwargs, args", [
