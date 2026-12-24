@@ -276,6 +276,7 @@ jobs:
 
       - name: Name the failed latency tests in the issue
         if: ${{ !cancelled() && needs.latency.result != 'success' }}
+        timeout-minutes: 3  # a request that hangs must not use up the job's 10 minutes
         continue-on-error: true  # publish needs this job's success for the comparison only; the run is red already
         env:
           GH_TOKEN: ${{ github.token }}
