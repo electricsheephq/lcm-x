@@ -1,6 +1,7 @@
 # LCM-X is installed
 
 1. Choose LCM-X as the context engine: `hermes config set context.engine lcm-x`
+   (for a named profile, put `-p` and its name after `hermes`)
 2. Restart Hermes.
 3. Search by meaning needs one more package. Without it, LCM-X searches by words only. Ask the agent to call
    `lcm_doctor`: it gives you the command for your profile, ready to paste into a terminal.

@@ -83,9 +83,12 @@ def with_companion_hint(engine: Any, answer: str) -> str:
     if "local semantic recall unavailable" not in answer:
         return answer
     try:
-        database, found = database_identity(engine._store.db_path), json.loads(answer)
+        database = database_identity(engine._store.db_path)
+        if database in _COMPANION_HINTS:
+            return answer
+        found = json.loads(answer)
         letters = [char for char in str(found.get("query")) if char.isalpha()]
-        if (database in _COMPANION_HINTS or "semantic recall unavailable" not in found.get("degraded_reason", "")
+        if ("semantic recall unavailable" not in found.get("degraded_reason", "")
                 or 2 * sum(char > "\u024f" for char in letters) > len(letters)  # not Latin: the model knows English only
                 or engine._current_binding_is_delegate() or engine._session_platform == "cron"  # nobody to tell
                 or engine._current_binding_stores_nothing() or effective_cpus() <= 2
