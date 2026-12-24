@@ -4405,6 +4405,7 @@ def test_pooled_vector_store_survives_across_recall_calls(recall_engine, monkeyp
     import hermes_lcm.retrieval_core as rc
 
     rc._reset_vector_store_pool()
+    recall_engine._config.recall_scan_budget_s = 60.0  # The scan that keeps its matrix (#2748).
     try:
         node = _add_summary(recall_engine, "kanban pooled cache", session_id="session-a", created_at=5.0)
         _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])

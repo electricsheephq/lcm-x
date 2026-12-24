@@ -310,9 +310,16 @@ def test_a_reader_that_sees_a_later_state_is_not_used(tmp_path, monkeypatch, sea
                     _number_given_again(other)
         return connect(*args, **kwargs)
 
+    read, used = VectorStore._read_piece, set()
+
+    def recorded(numpy, conn, *args):
+        used.add(conn)
+        return read(numpy, conn, *args)
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(recorded))
     monkeypatch.setattr(sqlite3, "connect", write_before_the_second)
     assert list(_search(store, search, np.eye(DIM)[0], 20)) == list(before)
-    assert len(private) == 2
+    assert (len(private), len(used)) == (2, 1)
     store.close()
 
 
@@ -483,6 +490,7 @@ def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, even
 
 def test_ids_that_do_not_fit_in_one_row_are_fetched_row_by_row(corpus):
     sql, args = "SELECT value || ? FROM json_each('[\"b\", \"a\", \"c\"]')", ("x" * 300,)
+    corpus._fetch_ids(sql, args, one_row=True)  # The schema is read before the limit holds.
     old = corpus.connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 500)
     try:
         assert corpus._fetch_ids(sql, args, one_row=True) == [letter + "x" * 300 for letter in "bac"]
