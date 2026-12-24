@@ -4361,7 +4361,7 @@ def test_a_cut_vector_scan_still_delivers_its_hits(recall_engine, monkeypatch):
         for i in range(60)
     ]
     _seed_chunk_vectors(recall_engine, [(sid, 0, 0, 10, [1.0, i / 1000]) for i, sid in enumerate(reversed(ids))])
-    monkeypatch.setattr(vector_store_module, "_reading_plan", lambda _total, _cpus: (8, 1))  # One vector per piece.
+    monkeypatch.setattr(vector_store_module, "_reading_plan", lambda *_args: (8, 1))  # One vector per piece.
     read, hydrate = VectorStore._read_piece, lcm_tools.hydrate_chunk_hits
 
     def slow_read(numpy, conn, head, *args):

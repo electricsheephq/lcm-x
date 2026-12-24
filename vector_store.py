@@ -148,22 +148,34 @@ _SMALLEST_PIECE_BYTES = 2 * 2**20
 _LARGEST_PIECE_BYTES = 15 * 2**20
 _ONE_READER_BYTES = 16 * 2**20
 _TWO_READERS_BYTES = 128 * 2**20
-# The reading stops this long before the deadline (at most a quarter of the time left), so
-# that the best vectors found so far can still be checked, returned and looked up as messages.
+# The reading stops this long before the deadline (at most 40% of the time left): beside a busy
+# thread, checking the best vectors found and looking up their messages takes 0.7 to 0.9 s.
 _PIECE_RESERVE_S = 1.2
 # The last bits of a matrix product depend on the rows that share it: by less than this.
 _SCORE_MARGIN = 1e-6
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
 
-def _reading_plan(total_bytes: int, cpus: float) -> tuple[int, int]:
+def _lock_wait_s() -> float:
+    """Middle one of three waits for Python's lock: far below 1 ms, or about 5 ms beside a busy thread."""
+    waits = []
+    for _ in range(3):
+        started = time.perf_counter()
+        time.sleep(0.001)  # Without a real pause this thread may have the lock back before another one takes it.
+        waits.append(time.perf_counter() - started - 0.001)
+    return sorted(waits)[1]
+
+
+def _reading_plan(total_bytes: int, cpus: float, lock_wait_s: float) -> tuple[int, int]:
     """Bytes per piece and number of readers for a full scan over ``total_bytes`` of vectors.
 
-    Measured with 1,024 numbers per vector. Up to 85 MB, pieces of 2 MB and few readers were
-    fastest. With 1.1 GB, 540 such pieces beside a busy thread wait seconds for Python's lock,
-    72 larger ones do not, and four readers help when the file is not in memory.
+    Measured with 1,024 numbers per vector. Pieces of 2 MB are fastest as long as nothing else
+    holds Python's lock. Beside a busy thread each piece waits for it several times: 540 pieces
+    (1.1 GB) took seconds longer than 72. Four readers help when the file is not in memory.
     """
-    piece = min(_LARGEST_PIECE_BYTES, max(_SMALLEST_PIECE_BYTES, total_bytes // 64))
+    piece = _SMALLEST_PIECE_BYTES
+    if lock_wait_s >= 0.002:
+        piece = min(_LARGEST_PIECE_BYTES, max(piece, total_bytes // 64))
     readers = 1 if total_bytes <= _ONE_READER_BYTES else 2 if total_bytes <= _TWO_READERS_BYTES else 4
     return piece, max(1, min(readers, int(cpus)))
 
@@ -2565,12 +2577,13 @@ class VectorStore:
         remaining = 5.0 if deadline is None else deadline - _monotonic()
         if remaining <= 0:
             return [], 0, True
-        stop_at = None if deadline is None else deadline - min(_PIECE_RESERVE_S, remaining * 0.25)
+        stop_at = None if deadline is None else deadline - min(_PIECE_RESERVE_S, remaining * 0.4)
         table, key = ("lcm_chunk_vectors", "chunk_id") if chunk else ("lcm_embedding_vectors", "embedded_id")
         query_array = numpy.asarray(query, dtype=numpy.float32)
         connections: list[sqlite3.Connection] = []
         pending: deque[tuple[str, tuple[Any, ...]]] = deque()
-        scored: list[tuple[Any, Any]] = []
+        # Row numbers and scores as bytes: numpy gives up Python's lock for each array it joins.
+        scored: list[tuple[bytes, bytes]] = []
 
         def connect() -> tuple[sqlite3.Connection, Any]:
             conn = sqlite3.connect(
@@ -2591,9 +2604,9 @@ class VectorStore:
                 try:
                     rowids, vectors = self._read_piece(numpy, conn, "v.rowid", *piece, dim)
                     scores = vectors @ query_array
-                    if not numpy.isfinite(scores).all():
+                    if not math.isfinite(scores.sum()):
                         raise ValueError("a stored vector holds a value that is not a number")
-                    scored.append((numpy.asarray(rowids, dtype=numpy.int64), scores))
+                    scored.append((numpy.asarray(rowids, dtype=numpy.int64).tobytes(), scores.tobytes()))
                 except BaseException as exc:
                     if _is_interrupt(exc):
                         pending.appendleft(piece)
@@ -2612,7 +2625,9 @@ class VectorStore:
                     rows = 0 if low is None else high - low + 1
                 else:
                     rows = len(ids)
-                piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
+                total = rows * dim * 4
+                lock_wait_s = _lock_wait_s() if total > _TWO_READERS_BYTES else 0.0
+                piece_bytes, reader_count = _reading_plan(total, effective_cpus(), lock_wait_s)
                 piece_rows = max(1, piece_bytes // (dim * 4))
                 if ids is None:
                     # Newest first: a scan that is cut short has seen the newest vectors.
@@ -2638,7 +2653,7 @@ class VectorStore:
                         for reading in [pool.submit(score_pieces, conn) for conn in readers]:
                             reading.result()
             stopped = bool(pending)
-            scanned = sum(len(rowids) for rowids, _scores in scored)
+            scanned = sum(len(rowids) for rowids, _scores in scored) // 8
             if ids is not None and not stopped:
                 scanned = len(ids)
             if not scored:
@@ -2648,7 +2663,7 @@ class VectorStore:
                     numpy, first, identity, dim, query, k, scored, piece_rows, chunk=chunk), scanned, stopped
         except (sqlite3.Error, MemoryError, ValueError, RuntimeError, OSError) as exc:
             if _is_interrupt(exc):
-                return [], sum(len(rowids) for rowids, _scores in scored), True
+                return [], sum(len(rowids) for rowids, _scores in scored) // 8, True
             if not self._piece_warning_given:
                 self._piece_warning_given = True
                 logger.warning("Vectors could not be read in large pieces, reading them row by row: %s", exc)
@@ -2674,7 +2689,7 @@ class VectorStore:
 
     def _rank_pieces(
         self, numpy: Any, conn: sqlite3.Connection, identity: str, dim: int, query: Sequence[float], k: int,
-        scored: Sequence[tuple[Any, Any]], piece_rows: int, *, chunk: bool,
+        scored: Sequence[tuple[bytes, bytes]], piece_rows: int, *, chunk: bool,
     ) -> list[tuple[str, float, str]]:
         """Best ``k`` rows that may be shown, scored again one by one.
 
@@ -2697,8 +2712,8 @@ class VectorStore:
                 WHERE v.identity_hash = ? AND m.archived = 0"""
             if "suppressed_at" in self._table_columns("summary_nodes"):
                 source += " AND s.suppressed_at IS NULL"
-        rowids = numpy.concatenate([part[0] for part in scored])
-        scores = numpy.concatenate([part[1] for part in scored])
+        rowids = numpy.frombuffer(b"".join(part[0] for part in scored), dtype=numpy.int64)
+        scores = numpy.frombuffer(b"".join(part[1] for part in scored), dtype=numpy.float32)
         exact_query = numpy.asarray(query, dtype=numpy.float64)
         take = max(4 * k, 200)
         while True:
