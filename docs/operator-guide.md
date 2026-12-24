@@ -1113,9 +1113,10 @@ positive guard budget of at most twice the builds-per-pass setting therefore
 allows no follow-up pass, and above that the number of follow-ups depends on
 the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
 anything is retried once, and a follow-up pass that makes no progress ends the
-chain. A pass that stops with only weeks and months left, other than early
-retries, requests no follow-up; they wait for a later pass, such as a session
-bind, a later compaction or a reader's request. Rows marked failed still wait for the
+chain. Where rollups are not built from first-level summaries, a pass that
+stops with only weeks and months left, other than early retries, requests no
+follow-up; they wait for a later pass, such as a session bind, a later
+compaction or a reader's request. Rows marked failed still wait for the
 cooldown, while deferred or reclaimed builds leave rows stale and may use their
 one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
@@ -1564,7 +1565,9 @@ LCM-X's store keeps every message either way.
 LCM-X takes this one instruction out of each request of the chats it runs,
 through Hermes' `llm_request` middleware. It does not change your Hermes
 config. Sub-agents, sessions LCM-X ignores and chats with another context
-engine keep OpenAI's compaction.
+engine keep OpenAI's compaction. LCM-X now sends the older messages of its
+chats to your summary model instead, and those calls count against that
+model's quota or bill.
 
 | `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor` |
 |---|---|---|
@@ -1573,7 +1576,17 @@ engine keep OpenAI's compaction.
 | `true` | Your choice. On a Codex sign-in, or with an OpenAI key and a GPT-5.6 model, OpenAI compacts first, and LCM-X makes almost no summaries. LCM-X says so once in the log. With other providers it usually changes nothing | `warn on by your own setting` |
 
 If the line says `warn this Hermes cannot keep it out`, set the option to
-`false` and restart Hermes.
+`false` and restart Hermes:
+
+```bash
+hermes config set compression.codex_responses_native false
+```
+
+With several Hermes profiles, do it for each one
+(`hermes -p <profile> config set …`). If you edit Hermes' `config.yaml` by hand
+instead, change or add the line inside the `compression:` block that is already
+there. Don't add a second `compression:` block: Hermes then can't read the file
+and goes on with its last good settings, so the change has no effect.
 
 A chat that OpenAI already compacted before you updated LCM-X still holds
 OpenAI's sealed item. Until LCM-X compacts that chat, the model sees the
@@ -1593,10 +1606,22 @@ once; it finished later in the first chat and 12 turns sooner in the second.
 `/compress` makes LCM-X summarise at once; a long chat can need it several
 times.
 
+Going on in such a chat has not been tried against OpenAI's real server: the
+sealed item stays in the request until LCM-X takes it out, but the
+instruction that came with it is gone. If its turns fail after the update,
+set the option to `false` and restart Hermes, which then leaves the item out.
+
 After `/branch` in a messaging chat, older messages that had already left the
 chat without a summary stay out of the branch's view, and a search in the
 branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
+
+With Hermes' `compression.in_place: false` (the default is `true`), every
+compaction starts a new session, and the same happens there: messages that
+OpenAI's compaction had already taken out of the chat, and that LCM-X's first
+compaction does not cover, never get a summary. If you use that option, set it
+to `true` (`hermes config set compression.in_place true`, for each profile) and
+restart Hermes before LCM-X first compacts such a chat.
 
 LCM-X now needs its summary model in these chats. While that model is down,
 older messages leave the request without a summary until it works again, as
@@ -1608,8 +1633,9 @@ calls, Hermes asks for a closing answer without calling the middleware.
 OpenAI may compact that one request. Nothing of it stays in the chat.
 
 To let a plugin change requests, Hermes copies each one first, with every
-provider. For a request with 1,500 messages that took up to 0.04 seconds in our
-tests.
+provider. In our tests with a Codex request of 1,500 messages, this step took
+0.05 to 0.07 seconds at the median and 0.33 seconds at worst. LCM-X's own look
+at the request took at most 1.4 milliseconds of that.
 
 ### Preset inspection and dry-run suggestions
 
