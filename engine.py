@@ -3698,10 +3698,7 @@ class LCMEngine(
     def compress(self, messages, *args, **kwargs):
         # All compaction routes converge here, with the original host list still available.
         outermost = not hasattr(self._rollup_compaction, "scopes")
-        old_item = native_compaction.has_old_item(messages) and not self._bypasses_lcm_context_management()
-        if old_item and kwargs.get("current_tokens"):
-            # #1068: Hermes counted only what it sends beside OpenAI's old item. The whole list decides.
-            kwargs["current_tokens"] = max(kwargs["current_tokens"], count_messages_tokens(messages))
+        old_item = native_compaction.count_the_whole_list(self, messages, kwargs)
         if outermost:
             self._rollup_compaction.scopes = set()
         try:

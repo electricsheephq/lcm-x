@@ -17,6 +17,7 @@ import logging
 from typing import Any
 
 from .engine_registry import resolve_active_lcm_engine
+from .tokens import count_messages_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -105,15 +106,28 @@ def _holds_item(row: Any) -> bool:
 
 
 def has_old_item(messages: Any) -> bool:
-    """Whether the list still holds an item OpenAI made before LCM-X kept its compaction out. As long as it does,
-    Hermes sends almost nothing from before it, and counts only what it sends."""
+    """Whether the list still holds an item OpenAI made before LCM-X kept its compaction out."""
     return (isinstance(messages, list) and any(_holds_item(row) for row in messages)
             and _registered is True and _host_setting() in {"auto", ""})
 
 
+def count_the_whole_list(engine: Any, messages: Any, kwargs: dict[str, Any]) -> bool:
+    """Before ``compress()``: whether this is an LCM-X chat with an old item. While it holds one, Hermes sends almost
+    nothing from before the item and counts only what it sends, so the whole list decides here. Never raises."""
+    try:
+        if not has_old_item(messages) or engine._bypasses_lcm_context_management():
+            return False
+        if kwargs.get("current_tokens"):
+            kwargs["current_tokens"] = max(kwargs["current_tokens"], count_messages_tokens(messages))
+        return True
+    except Exception as exc:
+        logger.debug("LCM-X could not count a chat with OpenAI's old item: %s", exc)
+        return False
+
+
 def summaries_replaced_it(engine: Any, messages: list[Any]) -> bool:
-    """Whether every stored row that no summary holds is in the list. While OpenAI compacted, rows left the list
-    without a summary; until LCM-X has summarised them too, only the old item can still tell the model about them."""
+    """Whether the session has no more stored rows without a summary than the list has rows. While OpenAI compacted,
+    rows left the list without a summary; until LCM-X has summarised them, only the old item still tells of them."""
     try:
         uncovered = engine._store._count_session_rows(
             ["session_id = ?", "store_id > ?"], [engine._session_id, int(engine._last_compacted_store_id or 0)])
@@ -125,11 +139,14 @@ def summaries_replaced_it(engine: Any, messages: list[Any]) -> bool:
 
 def without_old_items(messages: list[Any]) -> list[Any]:
     """The list without OpenAI's items; Hermes ignores them too when its setting is off. No given row is changed."""
-    return [
-        {**row, "codex_reasoning_items": [item for item in row["codex_reasoning_items"] if not _is_item(item)]}
-        if _holds_item(row) else row
-        for row in messages
-    ]
+    cleaned = []
+    for row in messages:
+        if _holds_item(row):
+            row = dict(row)
+            if others := [item for item in row.pop("codex_reasoning_items") if not _is_item(item)]:
+                row["codex_reasoning_items"] = others
+        cleaned.append(row)
+    return cleaned
 
 
 def register(ctx: Any) -> None:

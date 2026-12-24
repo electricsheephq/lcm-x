@@ -151,12 +151,12 @@ def test_another_engines_process_registers_nothing(host, monkeypatch):
 # --- a chat that got OpenAI's item before the update ---
 
 
-def old_chat(item_at, turns=40):
+def old_chat(item_at, turns=40, beside=(THOUGHT,)):
     rows = []
     for i in range(turns):
         rows += [{"role": "user", "content": f"[q{i}] " + "alpha beta gamma delta " * 40},
                  {"role": "assistant", "content": f"[a{i}] " + "epsilon zeta eta theta " * 40}]
-    rows[2 * item_at + 1]["codex_reasoning_items"] = [THOUGHT, ITEM]
+    rows[2 * item_at + 1]["codex_reasoning_items"] = [*beside, ITEM]
     return rows
 
 
@@ -174,11 +174,12 @@ def items(rows):
     return [item for row in rows for item in row.get("codex_reasoning_items", ()) if item["type"] == "compaction"]
 
 
-@pytest.mark.parametrize("item_at, by_hand", [(10, False), (39, False), (39, True)],
-                         ids=["behind the fresh tail", "in the fresh tail", "/compress"])
-def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at, by_hand):
+@pytest.mark.parametrize("item_at, by_hand, beside", [
+    (10, False, (THOUGHT,)), (39, False, (THOUGHT,)), (39, False, ()), (39, True, (THOUGHT,))],
+    ids=["behind the fresh tail", "in the fresh tail", "alone in its row", "/compress"])
+def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at, by_hand, beside):
     chat = compacts(lcm, monkeypatch)
-    rows = old_chat(item_at)
+    rows = old_chat(item_at, beside=beside)
     given = copy.deepcopy(rows)
     assert by_hand or chat.should_compress_preflight(rows)
     # Hermes counts only what it sends beside the item: far under the limit.
@@ -186,7 +187,8 @@ def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at,
     assert chat._last_compression_status == "compacted" and len(out) < len(rows)
     assert not items(out) and items(rows) == items(given) == [ITEM]
     if item_at == 39:  # only the sealed item goes, the model's own reasoning stays
-        assert out[-1] == {**given[-1], "codex_reasoning_items": [THOUGHT]}
+        plain = {key: value for key, value in given[-1].items() if key != "codex_reasoning_items"}
+        assert out[-1] == ({**plain, "codex_reasoning_items": [THOUGHT]} if beside else plain)
     # The next turn matches every row LCM-X already stored: nothing double, nothing missing.
     out += [{"role": "user", "content": "[q40] next"}, {"role": "assistant", "content": "[a40] answer"}]
     chat.ingest(out)
