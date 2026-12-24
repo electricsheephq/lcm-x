@@ -4,6 +4,7 @@ until a pass uses one. The passes, the refusals and the worker are the real ones
 from __future__ import annotations
 
 import logging
+import threading
 
 import pytest
 
@@ -24,6 +25,21 @@ def _grow_over_the_trigger(engine, view: list[dict], name: str) -> list[dict]:
         ]
         turn += 1
     return view
+
+
+def test_passes_that_never_look_at_the_leaves_count_too(tmp_path, provider, _isolated):
+    # A cap on the assembled prompt under the trigger makes every compaction a forced overflow pass.
+    engine = prep_cases._engine(tmp_path, max_assembly_tokens=44_000)
+    try:
+        view, seen = [{"role": "system", "content": "system prompt"}], []
+        for name in ("a", "b", "c", "d"):
+            view, waiting, used = _round(engine, _isolated, view, name, refuse=False)
+            seen.append((waiting, used))
+        assert all(waiting >= 4 and not used for waiting, used in seen[:2])
+        assert seen[2:] == [(1, 0), (1, 0)] and _isolated.status()["brake_trips"] == 1
+        assert _isolated.counters["rejected_host_unit_split"] == 0 < _isolated.counters["rejected_frontier_moved"]
+    finally:
+        engine.shutdown()
 
 
 def _round(engine, prep, view, name: str, *, refuse: bool) -> tuple[list[dict], int, int]:
@@ -76,6 +92,14 @@ def test_a_pass_that_uses_a_leaf_and_refuses_the_rest_is_no_refused_pass(_isolat
     assert _isolated._leaf_limit(key) == leaf_prep._PER_CONVERSATION
 
 
+def test_a_pass_that_refuses_first_and_then_uses_a_leaf_is_no_refused_pass(_isolated):
+    for _ in range(3):
+        with leaf_prep.compress_in_flight(_On):
+            leaf_prep.reject("db", "conv", [], "host_unit_split")
+            leaf_prep.promoted("db", "conv", object())
+    assert not _isolated._refused_passes
+
+
 @pytest.mark.parametrize("between", ["nothing_waiting", "another_chat"])
 def test_only_passes_with_a_waiting_leaf_count(_isolated, between):
     def refuse(conversation):
@@ -106,6 +130,41 @@ def test_the_brake_survives_a_shutdown_on_the_same_store_and_its_table_is_bounde
         with leaf_prep.compress_in_flight(_On):
             leaf_prep.reject("db", f"other{number}", [], "host_unit_split")
     assert len(_isolated._refused_passes) == leaf_prep._PER_PROCESS
+    assert ("db", f"other{number}") in _isolated._refused_passes  # the oldest entries go
+    assert ("db", "conv") not in _isolated._refused_passes
+
+
+def test_a_compaction_inside_another_keeps_the_outer_count(_isolated):
+    for _ in range(2):
+        with leaf_prep.compress_in_flight(_On):
+            leaf_prep.reject("db", "outer", [], "host_unit_split")
+            with leaf_prep.compress_in_flight(_On):
+                leaf_prep.reject("db", "inner", [], "host_unit_split")
+            leaf_prep.reject("db", "outer", [], "host_unit_split")
+    assert dict(_isolated._refused_passes) == {("db", "outer"): 2, ("db", "inner"): 2}
+    assert _isolated._pass.used is None and _isolated._compressing == 0
+
+
+def test_two_compactions_at_once_count_apart(_isolated):
+    def other_thread():
+        with leaf_prep.compress_in_flight(_On):
+            leaf_prep.reject("db", "other", [], "host_unit_split")
+
+    with leaf_prep.compress_in_flight(_On):
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join(10)
+        assert dict(_isolated._refused_passes) == {("db", "other"): 1}
+        leaf_prep.promoted("db", "conv", object())
+    assert dict(_isolated._refused_passes) == {("db", "other"): 1}
+
+
+def test_the_same_chat_name_in_another_store_is_another_chat(_isolated):
+    for _ in range(2):
+        with leaf_prep.compress_in_flight(_On):
+            leaf_prep.reject("db", "conv", [], "host_unit_split")
+    assert _isolated._leaf_limit(("db", "conv")) == 1
+    assert _isolated._leaf_limit(("other-db", "conv")) == leaf_prep._PER_CONVERSATION
 
 
 class _On:

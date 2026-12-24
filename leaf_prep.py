@@ -444,7 +444,7 @@ class _LeafPrep:
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
         self._pass = threading.local()  # .used: per conversation, did this thread's compress() use a prepared leaf
-        # passes in a row that refused every waiting leaf; kept by discard(), or any engine's shutdown would end a brake
+        # times in a row that a chat's leaves were lost unused; kept by discard(), or any engine's shutdown would end a brake
         self._refused_passes: OrderedDict[tuple, int] = OrderedDict()
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
@@ -625,6 +625,8 @@ class _LeafPrep:
             stale = [leaf for leaf in leaves if leaf not in chain]
             if stale:
                 self._remove_locked(key, stale, "frontier_moved")
+                if not chain:  # passes went over the whole chain without looking at it: as useless as a refusal
+                    self._note_refused(key)
             return chain
 
     def peek_leaf_chain(self, job: _Job) -> tuple[PreparedLeaf, ...]:
@@ -642,8 +644,14 @@ class _LeafPrep:
         key = (str(db_path), conversation_id)
         with self._condition:
             self._remove_locked(key, list(leaves), reason)
+        self._note_refused(key)
+
+    def _note_refused(self, key: tuple) -> None:
+        """For the running pass of this thread, settled at its end; the worker finds an overtaken chain after the pass."""
         if (used := getattr(self._pass, "used", None)) is not None:
             used.setdefault(key, False)
+        else:
+            self.settle_pass({key: False})
 
     def promoted(self, db_path: str, conversation_id: str, leaf: PreparedLeaf) -> None:
         key = (str(db_path), conversation_id)
@@ -654,8 +662,8 @@ class _LeafPrep:
             used[key] = True
 
     def settle_pass(self, used: dict[tuple, bool]) -> None:
-        """Count a finished pass: one that used a leaf ends the brake, the second in a row that only refused starts it.
-        A pass that found nothing waiting is in neither group and changes nothing."""
+        """Count a pass: one that used a leaf ends the brake, the second in a row that only lost leaves starts it.
+        A pass that did neither is not in ``used`` and changes nothing."""
         with self._condition:
             for key, was_used in used.items():
                 refused = self._refused_passes.pop(key, 0)
@@ -1425,7 +1433,7 @@ class compress_in_flight:
     A context manager rather than a decorator: ``compress`` keeps its own code object and frame, which the
     recorder watches and walks for ``self``."""
 
-    __slots__ = ("_on",)
+    __slots__ = ("_on", "_outer")
 
     def __init__(self, config):
         self._on = bool(getattr(config, "background_leaf_prep_enabled", False))
@@ -1434,6 +1442,7 @@ class compress_in_flight:
         if self._on:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing += 1
+            self._outer = getattr(_LEAF_PREP._pass, "used", None)  # compress() may run inside a pass on this thread
             _LEAF_PREP._pass.used = {}
         return self
 
@@ -1441,7 +1450,7 @@ class compress_in_flight:
         if self._on:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing -= 1
-            used, _LEAF_PREP._pass.used = _LEAF_PREP._pass.used, None
+            used, _LEAF_PREP._pass.used = _LEAF_PREP._pass.used, self._outer
             _LEAF_PREP.settle_pass(used)
         return False
 
