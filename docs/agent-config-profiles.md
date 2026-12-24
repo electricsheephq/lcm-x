@@ -49,14 +49,16 @@ sources) and `/lcm doctor` (flags ignored YAML keys and misconfiguration).
 
 Nothing to configure. Enable the plugin and stop:
 
-```yaml
-# ~/.hermes/config.yaml
-plugins:
-  enabled:
-    - hermes-lcm-x
-context:
-  engine: lcm-x
+```bash
+hermes plugins enable hermes-lcm-x
+hermes config set context.engine lcm-x
 ```
+
+If you edit Hermes' `config.yaml` by hand instead, add `- hermes-lcm-x` to the
+`enabled:` list inside the `plugins:` block, and set `engine: lcm-x` inside the
+`context:` block. Add a block or list only if the file has none: with the same
+name twice, Hermes can't read the file and goes on with its last good settings,
+or with its defaults if it has none.
 
 You get bounded active context, the summary DAG, lossless recovery, and the
 full `lcm_*` tool set at their tested defaults. The defaults are the
