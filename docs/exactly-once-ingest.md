@@ -483,6 +483,17 @@ A tail exists because the store hit SQLite busy at session end. The ledger is in
   each stored once with one constant orphan.
   Across six cold restarts, a returning window's own receipt-backed compacted replay added no rows. After rollback to v0.30.4,
   an unstamped replay of the returning window's compacted view can still add a copy on each restart.
+- **A chat that moves to another route (#1250).** After `/handoff` the host keeps the session id under a new conversation id.
+  At the bind, LCM-X reads the host's session row and writes `session_route_names:<session>`: the other conversation ids that
+  name this same session. Those are the keys the host makes from the session's own id (its Desktop window, `local:dm:<id>`
+  and `detached:<id>`, also with the first id of a window that went on after `/new`) and, for such a key, the route in the
+  host's row. A leaf takes their unpublished rows over like provisional rows. The record counts for the one conversation
+  that the host's row, or such a key, puts on the session now. Any other owner's rows, and a chat that never had that proof,
+  keep the refusal above. While the host's row cannot be read, an earlier record stays.
+  Only rows of the bound session itself are taken over this way. With `compression.in_place: false` the host gives each
+  compaction a new session id; rows of a moved chat's earlier ids keep the refusal.
+  The same names let the first turn after a move know the kept messages again: by the last compaction's proof under the
+  earlier id, and for rows after it by text, order and either the host's time or the host id bound to that row.
 - **v0.30.5 known issue (#1250).** When two windows share a session, cold replays can store unstamped rows
   again, one copy per unstamped retained or later row. The first two restarts can also store up to two
   copies of tool rows with their original stamps. The short-tail probes measured 1 to 6 extra rows
