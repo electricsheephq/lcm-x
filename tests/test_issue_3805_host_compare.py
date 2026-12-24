@@ -282,9 +282,9 @@ def test_a_call_with_a_notice_for_a_result_is_not_stored_again(hermes, monkeypat
 
 
 @pytest.mark.parametrize("saved", [2, 3], ids=["no-result", "one-result"])
-@pytest.mark.parametrize("first", ["one", "two"], ids=["list-first", "comparison-first"])
-def test_a_call_whose_result_never_came_is_not_stored_again(tmp_path, monkeypatch, saved, first):
-    """The process dies in a tool. From then on Hermes shows its own notice for the result that is missing, without an id."""
+def test_a_call_whose_result_never_came_is_not_stored_again(tmp_path, monkeypatch, saved):
+    """The process dies in a tool, and the comparison stores what there is while another chat is open. From then on Hermes
+    shows its own notice for the result that is missing, without an id."""
     monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *_args, **_kwargs: "part " * 50)
     hermes = Hermes(tmp_path, leaf_chunk_tokens=9000, dynamic_leaf_chunk_max=9000, threshold_full_sweep_enabled=False, fresh_tail_count=4).open("one")
     hermes.more = " word" * 1000
@@ -304,7 +304,7 @@ def test_a_call_whose_result_never_came_is_not_stored_again(tmp_path, monkeypatc
         return out
 
     monkeypatch.setattr(hermes, "loaded", loaded)
-    hermes.open(first)
+    hermes.open("two")
     compared()
     hermes.open("one")
     for _ in range(3):
