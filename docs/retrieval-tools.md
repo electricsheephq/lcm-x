@@ -304,8 +304,9 @@ answer never removes the key.
 - The key is absent when every search finished. It is also absent when asking again
   cannot help: a search is switched off, the store is not set up for it (no provider,
   key or model, a local model that is not ready, vectors that are missing or belong to
-  older settings), or the provider refused the request, for example because of a wrong
-  key. Then `degraded_reason` or `error` says so. A configured row limit
+  older settings), or the provider refused the key or the address (401, 403, 404).
+  Then `degraded_reason` or `error` says so. Any other refusal is about one question,
+  such as a text that is too long, and keeps the key. A configured row limit
   (`LCM_RECALL_SCAN_MAX_ROWS`) and the 400-day bound of `lcm_recent` are not cuts either.
 - With session delivery the key is also there when the time runs out while the messages
   that were found are being read. In other steps after the search, `timeout` or the field
