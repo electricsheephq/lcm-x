@@ -15,6 +15,7 @@ import time
 from copy import deepcopy
 
 import pytest
+from agent.context_engine import ContextEngine
 
 from hermes_lcm import escalation, host_compare, host_uid_emit
 from hermes_lcm.config import LCMConfig
@@ -37,6 +38,8 @@ CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, expires_at RE
 def default_mode(monkeypatch):
     monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    # The stub of Hermes for tests is older than this callback; without it LCM-X stores nothing when a turn is stopped.
+    monkeypatch.setattr(ContextEngine, "on_turn_complete", lambda *_args, **_kwargs: None, raising=False)
     monkeypatch.setattr(host_compare, "_SAID", set())
     monkeypatch.setattr(host_compare, "_STORED", set())
     monkeypatch.setattr(host_compare, "_LEFT", {})
@@ -275,6 +278,27 @@ def test_a_call_with_a_notice_for_a_result_is_not_stored_again(hermes, monkeypat
     rows += [*hermes.talk(), *hermes.talk()]
     hermes.new("two")
     assert sorted(hermes.stored("one")) == sorted(texts(rows))
+
+
+@pytest.mark.parametrize("sent", ["assistant", "user"], ids=["send", "cron"])
+@pytest.mark.parametrize("then", ["talk", "new", "crash"])
+def test_a_message_from_outside_into_a_turn_that_is_stopped_keeps_its_place(hermes, sent, then):
+    rows, before = [*hermes.talk(), *hermes.turn()[:3]], hermes.loaded()
+    question, call, result = rows[4:]
+    hermes.write(question)
+    hermes.engine.ingest([*before, question])
+    outside = hermes.row(sent, "[sent] the parcel is at the door")
+    hermes.write(outside, call, result)
+    hermes.engine.on_turn_complete([*before, question, call, result], turn_id="cut", interrupted=True)
+    compared()
+    rows = [*rows[:5], outside, call, result]
+    if then == "crash":
+        hermes.close()
+        hermes.open("one")
+    if then != "new":
+        rows += [*hermes.talk(), *hermes.talk()]
+    hermes.new("two")
+    assert hermes.stored("one") == texts(rows)
 
 
 def test_a_running_turn_of_another_process_is_left_alone(hermes):
@@ -602,7 +626,7 @@ def test_a_joined_message_goes_into_a_summary_with_all_its_rows_or_not_at_all(tm
         if joined == "sent-stored-late":  # the list of the turn came first, without the message that was sent into it
             hermes.engine.ingest([*before, question, parts[-1], result])
         hermes.write(question, *parts, result)
-        hermes.engine.on_turn_complete(hermes.loaded(), turn_id="cut", interrupted=True)
+        hermes.engine.on_turn_complete([*before, question, parts[-1], result], turn_id="cut", interrupted=True)
     compared()
     for _ in range(4):
         hermes.talk()
