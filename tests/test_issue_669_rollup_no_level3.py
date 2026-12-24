@@ -348,3 +348,31 @@ def test_r7_a_pause_costs_two_requests_and_no_more(parts, monkeypatch, bad_answe
         assert len(provider.calls) == 2 * build
         assert breaker.allows("<rollup>:" + config.summary_model) is (build < builds)
         now[0] += breaker.cooldown_seconds + 1 if build >= builds else 1
+
+
+@pytest.mark.parametrize("limit, room", [(1, 1), (2, 2), (3, 2), (6, 2)])
+@pytest.mark.parametrize("record", [SummaryCircuitBreaker.record_failure, SummaryCircuitBreaker.record_rejection])
+def test_r7_two_more_fit_after_a_pause_and_live_routes_keep_their_count(record, limit, room):
+    breaker = SummaryCircuitBreaker(failure_threshold=limit, rejection_threshold=limit)
+    after = breaker.cooldown_seconds + 1.0
+    for key, more in (("<rollup>:model", room), ("model", 1), ("prep:model", 1), ("repair:model", 1)):
+        for _ in range(limit):
+            assert breaker.allows(key, now=0.0)
+            record(breaker, key, now=0.0)
+        assert not breaker.allows(key, now=1.0)
+        for _ in range(more):
+            assert breaker.allows(key, now=after)
+            record(breaker, key, now=after)
+        assert not breaker.allows(key, now=after)
+
+
+def test_r7_a_pause_raises_no_count():
+    """After a pause for failures a refused answer still counts from zero."""
+    breaker, key = SummaryCircuitBreaker(), "<rollup>:model"
+    after = breaker.cooldown_seconds + 1.0
+    for _ in range(breaker.failure_threshold):
+        breaker.record_failure(key, now=0.0)
+    for _ in range(breaker.rejection_threshold):
+        assert breaker.allows(key, now=after)
+        breaker.record_rejection(key, now=after)
+    assert not breaker.allows(key, now=after)

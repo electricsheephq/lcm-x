@@ -285,8 +285,8 @@ class SummaryCircuitBreaker:
                 if prune and key in self._open_until:
                     self._open_until.pop(key, None)
                     if key.startswith(ROLLUP_ROUTE_KEY_PREFIX):
-                        # Some models write a day only with the second, shorter request. So a build has both after a
-                        # pause; if both go wrong, the next pause begins.
+                        # Some models write a day only with the second, shorter request. So two more failures, or two
+                        # more refused answers, fit before the next pause.
                         for counts, limit in ((self._failures, self.failure_threshold),
                                               (self._rejections, self.rejection_threshold)):
                             counts[key] = min(counts.get(key, 0), max(0, int(limit or 1) - 2))
