@@ -3486,16 +3486,48 @@ class CompactionMixin:
             working[start:], uid_first=False, **({"exclude_store_ids": exclude_store_ids} if exclude_store_ids else {}))
             if not uid_first else self._get_store_id_map_for_messages(working[start:]))
         # #524: LCM scaffold heading a superseded emission drops with the run it heads.
-        scaffold, (start, carrier) = start, self._replay_head(working, start, frontier)
-        end = next(
-            (i for i in range(start, len(working)) if ids.get(id(working[i]), 0) > frontier),
-            len(working),
-        )
+        head = (start, *self._replay_head(working, start, frontier))
+        mapped = [ids.get(id(row), 0) for row in working]
+        end = next((i for i in range(head[1], len(working)) if mapped[i] > frontier), len(working))
+        found = self._committed_run_drops(working, *head, end, frontier, ids)
+        if not found[0] and any(store_id <= frontier for store_id in mapped[end:]):
+            # #3802: the map can take an early "ok" for the later "ok" that /undo took out of the chat, and then it knows
+            # hardly any message. Ask row by row where the run ends.
+            own = self._rows_of_replay(working, *head[1:], frontier)
+            end = next((i for i, store_id in enumerate(own, head[1]) if store_id > frontier), len(working)) if own else end
+            if own and end > head[1]:
+                own = {id(message): store_id for message, store_id in zip(working[head[1]:], own)}
+                found = self._committed_run_drops(working, *head, end, frontier, own)
+                if found[0]:
+                    ids.update(own)
+                found = (found[0], ids, *found[2:])
+        return found
+
+    def _shown_coverage_end(self, scaffold):
+        """The last stored row under the summaries that the head of the list shows, 0 without one."""
+        shown = [node for row in scaffold
+                 for node in self._verified_lcm_summary_prefix(normalize_content_value(row.get("content")) or "")[1]]
+        return (self._dag.coverage_end(shown) or 0) if shown else 0
+
+    def _rows_of_replay(self, working, start, carrier, frontier) -> list[int]:
+        """#3802: the stored row of every message from ``start`` on, read from the end, or nothing if one has none. Rows that
+        are not in the list may be passed over: behind the frontier any, up to it only those that a leaf holds."""
+        replay, begin = working[start:], self._shown_coverage_end(working[:start + carrier])
+        if begin >= frontier:
+            return []
+        stored = self._store.get_session_messages_after(self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS)
+        spare = {store_id for _node, _tokens, store_id in self._dag.get_leaf_sources_through(self._session_id, frontier)}
+        spare.update(store_id for row in stored if (store_id := int(row["store_id"])) > frontier)
+        rows, _passed = self._match_replay_with_gaps(replay, stored, spare, self._host_uid_joined_parts(replay), carrier=carrier)
+        return [int(row["store_id"]) for row in rows]
+
+    def _committed_run_drops(self, working, scaffold, start, carrier, end, frontier, ids):
+        """``_committed_replay_drops`` for the run ``working[start:end]``."""
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
         parts = self._host_uid_joined_parts(working[start:end])
         others = {store_id for held in parts.values() for store_id in held - {min(held)}}
         merged_ids: set[int] = set()
-        refused_replay = gaps = False
+        refused_replay, replay = False, None
         for collapse in (False, True):  # #535: raw rows first, then a stored merge-append pair as one row
             raw_tail = rows = self._store.get_session_rows_through(
                 self._session_id, frontier, (1 + collapse) * (end - start) + len(others))
@@ -3530,7 +3562,6 @@ class CompactionMixin:
                 and "\n" in row["content"] for row in replay
             )
             refused_replay = has_joined_reply and self._latest_compaction_was_refused()
-            gaps = not refused_replay
         # #3802: the row right behind F can be one that left the list. That every later message has its own row proves as much.
         if end == len(working) or any(ids.get(id(message), 0) <= frontier for message in working[end:]):
             after = self._store.get_session_messages_after(self._session_id, frontier, limit=1)
@@ -3544,13 +3575,9 @@ class CompactionMixin:
             if limit > 2 * len(replay):
                 raw_tail = self._store.get_session_rows_through(self._session_id, frontier, limit)
             rows, merged_ids = self._match_refused_assistant_replay(replay, raw_tail, carrier=carrier)
-            if not merged_ids:
-                return [], ids, 0, 0
-        elif gaps:
-            # #3802: the run begins behind what the list's own summary covers.
-            shown = [node for row in working[:start + carrier]
-                     for node in self._verified_lcm_summary_prefix(normalize_content_value(row.get("content")) or "")[1]]
-            begin = (self._dag.coverage_end(shown) or 0) if shown else 0
+        gaps = replay is not None and not merged_ids
+        if gaps:
+            begin = self._shown_coverage_end(working[:start + carrier])  # #3802: the run begins behind it
             stored = [row for row in self._store.get_session_messages_after(
                 self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS) if int(row["store_id"]) <= frontier]
             if stored and int(stored[-1]["store_id"]) == frontier:
