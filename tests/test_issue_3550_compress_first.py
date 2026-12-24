@@ -5,6 +5,7 @@ review, stepped aside and stored nothing. ``tests/test_real_host_compress_first.
 """
 
 import sqlite3
+import threading
 
 import pytest
 
@@ -54,8 +55,9 @@ def host_rows(home, *rows):
     home.mkdir(exist_ok=True)
     with sqlite3.connect(home / "state.db") as db:
         db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, parent_session_id TEXT, "
-                   "started_at REAL, ended_at REAL, model_config TEXT)")
-        db.executemany("INSERT INTO sessions VALUES (?, ?, ?, 1, NULL, '{}')", rows)
+                   "started_at REAL, ended_at REAL, model_config TEXT, created_source TEXT, "
+                   "session_key TEXT)")
+        db.executemany("INSERT INTO sessions VALUES (?, ?, ?, 1, NULL, '{}', ?, ?)", rows)
 
 
 @pytest.fixture
@@ -69,7 +71,9 @@ def engines(tmp_path, monkeypatch):
                               hermes_home=str(tmp_path / "home")))
         return made[-1]
 
-    host_rows(tmp_path / "home", ("chat", "telegram", None), ("branch", "telegram", "chat"))
+    host_rows(tmp_path / "home", ("chat", "telegram", None, "telegram", KEY), ("branch", "telegram", "chat", "telegram", KEY),
+              ("app", "local", None, "desktop", None), ("new-app", "gui", None, None, None),
+              ("old-app", "local", None, None, None))
     yield make
     for engine in made:
         engine.shutdown()
@@ -101,6 +105,77 @@ def test_a_chat_older_than_the_installation_is_stored_then_compacted(engines, ho
     assert stored(engine, "chat") == [*tags(rows), "new-0", "new-1"]  # each once, in order
 
 
+def in_place(engine, how):
+    """What Hermes tells the helper's engine after it has committed the shorter list."""
+    engine.on_session_start("chat", boundary_reason="compression", old_session_id="chat", platform="gateway_hygiene",
+                            conversation_id=KEY if how == "manual" else None)
+
+
+@pytest.mark.parametrize("how", ["manual", "clean-up"])
+def test_a_turn_during_the_first_compaction_is_stored_once(engines, monkeypatch, how):
+    """Hermes holds a turn for 10 seconds. A slower helper goes on beside it and commits its shorter list later."""
+    rows, new, more = chat(160), chat(2, "new", 1_700_001_000), chat(2, "more", 1_700_002_000)
+    calls = []
+
+    def slow(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            turn = threading.Thread(target=lambda: HostAgent(
+                engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal",)).turn([*rows, *new]))
+            turn.start()
+            turn.join(30)
+        return "The two went through the records.\nExpand for details about: the records", 1
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", slow)
+    engine = engines()
+    agent = helper(engine, "chat", how)
+    result = agent.compress(rows)
+    in_place(engine, how)
+    agent.close(result)
+    HostAgent(engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal",)).turn([*result, *new, *more])
+    assert sorted(stored(engine, "chat")) == sorted([*tags(rows), *tags(new), *tags(more)])
+
+
+def test_a_later_clean_up_finds_the_chat_again(engines):
+    rows = chat(160)
+    first = engines()
+    agent = helper(first, "chat", "clean-up")
+    view = agent.compress(rows)
+    in_place(first, "clean-up")
+    agent.close(view)
+    view = [*view, *chat(160, "new", 1_700_001_000)]
+    live = HostAgent(engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal", "file"))
+    live.turn(view)
+    live.close(view)
+    second = engines()
+    result = helper(second, "chat", "clean-up").compress(view)
+    assert second._conversation_id == KEY and second._session_platform == "telegram"
+    assert stored(second, "chat") == [*tags(rows), *(f"new-{i}" for i in range(160))]
+    assert len(result) < len(view)
+    used = [i for node in second._dag.get_session_nodes("chat") if node.source_type == "messages" for i in node.source_ids]
+    assert len(used) == len(set(used))  # no message is summarised twice
+
+
+def test_a_helper_of_a_stored_chat_follows_an_exclusion_added_later(engines):
+    HostAgent(engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal",)).turn(chat(160))
+    engine = engines(ignore_session_patterns=["telegram"])
+    helper(engine, "chat", "clean-up").compress([*chat(160), *chat(20, "new", 1_700_001_000)])
+    assert len(stored(engine, "chat")) == 160
+
+
+def test_excluding_the_terminal_does_not_exclude_the_clean_up_of_another_chat(engines):
+    engine = engines(ignore_session_patterns=["cli"])
+    helper(engine, "chat", "clean-up").compress(chat(160))
+    assert len(stored(engine, "chat")) == 160
+
+
+def test_only_the_clean_ups_helper_takes_the_platform_from_hermes(engines):
+    """A chat from another surface that goes on in the terminal is a terminal chat, also with few tools."""
+    engine = engines(ignore_session_patterns=["telegram"])
+    HostAgent(engine, "chat", toolsets=("skills",)).turn(chat(4))
+    assert engine._session_platform == "cli" and len(stored(engine, "chat")) == 4
+
+
 def test_a_branch_is_stored_then_compacted(engines):
     parent = engines()
     HostAgent(parent, "chat", platform="telegram", key=KEY, toolsets=("terminal", "file")).turn(chat(160))
@@ -117,6 +192,17 @@ def test_a_chat_that_the_person_excluded_stays_out(engines, how, pattern):
     engine = engines(**{pattern: ["telegram"]})
     helper(engine, "chat", how).compress(chat(160))
     assert stored(engine, "chat") == [] and engine._dag.get_session_node_count("chat") == 0
+
+
+@pytest.mark.parametrize("session_id", ["app", "new-app", "old-app"])
+def test_an_excluded_desktop_chat_stays_out_of_the_clean_up(engines, session_id):
+    """Hermes keeps the person's own chats as "local" and their surface in ``created_source``, which old rows lack."""
+    engine = engines(ignore_session_patterns=["desktop"])
+    helper(engine, session_id, "clean-up").compress(chat(160))
+    assert stored(engine, session_id) == []
+    other = engines(ignore_session_patterns=["telegram"])
+    helper(other, session_id, "clean-up").compress(chat(160))
+    assert len(stored(other, session_id)) == 160
 
 
 @pytest.mark.parametrize("toolsets", [("skills",), ("memory",), ("terminal", "memory")])

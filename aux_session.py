@@ -1189,15 +1189,15 @@ class DelegateChildMixin:
             del frame
         return None
 
-    def _host_session_parent(self, session_id: str) -> tuple[str, str]:
-        """``(parent_session_id, source)`` of the host state.db row, read-only; ``("", "")`` when unknown."""
+    def _host_session_parent(self, session_id: str, column: str = "source") -> tuple[str, str]:
+        """``(parent_session_id, column)`` of the host state.db row, read-only; ``("", "")`` when unknown."""
         try:
             path = self._state_db_path({})
             if not path.exists():
                 return "", ""
             conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
             try:
-                row = conn.execute("SELECT parent_session_id, source FROM sessions WHERE id = ? LIMIT 1",
+                row = conn.execute(f"SELECT parent_session_id, {column} FROM sessions WHERE id = ? LIMIT 1",
                                    (session_id,)).fetchone()
             finally:
                 conn.close()
@@ -1206,16 +1206,28 @@ class DelegateChildMixin:
             return "", ""
         return (str(row[0] or ""), str(row[1] or "")) if row else ("", "")
 
-    def _bind_cleanup_helper_to_chat_platform(self, session_id: str) -> None:
-        """#3550: the helper of Hermes' clean-up before a turn names no platform and binds the chat as "cli".
+    def _bind_cleanup_helper_to_chat(self, session_id: str) -> None:
+        """#3550: the helper of Hermes' clean-up before a turn names neither the chat's platform nor its key.
 
-        Read the chat's own platform from the host's session row, so an ignore or stateless pattern still holds."""
-        if getattr(self._delegate_child_agent(session_id), "platform", "") != _CLEANUP_HELPER_PLATFORM:
+        It binds as "cli" under the session id. Read both from the host's session row before the first store, so an
+        ignore or stateless pattern still holds, and the chat's own agent finds the rows in its own conversation."""
+        if self._session_platform != "cli" or \
+                getattr(self._delegate_child_agent(session_id), "platform", "") != _CLEANUP_HELPER_PLATFORM:
             return
-        platform = self._host_session_parent(session_id)[1]
+        platforms = [self._host_session_parent(session_id)[1]]
+        if platforms[0] in ("local", "gui"):  # a chat of the person's own surfaces, named in created_source
+            created = self._host_session_parent(session_id, "created_source")[1]
+            # An old row lacks it: then any of them may be the excluded one.
+            platforms = [created] if created not in ("", "local", "unknown") else ["cli", "desktop", "tui", "acp"]
+        platform = next((name for name in platforms if self._session_id_matches_lcm_bypass_filters(
+            session_id, platform=name)), platforms[0])
         if platform and platform != self._session_platform:
             self._session_platform = platform
             self._refresh_session_filters()
+        key = self._host_session_parent(session_id, "session_key")[1]
+        if key and key != self._conversation_id:
+            self._bind_lifecycle_state(session_id, conversation_id=key)
+            self._schedule_ingest_cursor_reconciliation()
 
     def _delegate_child_link(self, session_id: str, *, platform: str = "",
                              require_agent: bool = False) -> Optional[Dict[str, str]]:
