@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from contextlib import ExitStack, closing
 from threading import Event
 
@@ -19,7 +20,7 @@ HISTORY = [{"role": "user", "content": "The hallway is going to be sage green."}
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     """The registered plugin with a chat open; its worker, a gate in front of the encoder, and the enqueued passes."""
-    gate, entered, enqueued = Event(), Event(), []
+    gate, entered, enqueued, broken = Event(), Event(), [], Event()
 
     class GatedModel(CachedFastembedModel):
         constructions = []
@@ -27,6 +28,9 @@ def host(tmp_path, monkeypatch):
         def embed(self, texts):
             entered.set()
             assert gate.wait(20), "the test never opened the encoder"
+            if broken.is_set():
+                broken.clear()
+                raise RuntimeError("one failed encode")
             return super().embed(texts)
 
     _install_host(monkeypatch, tmp_path / "home")
@@ -61,6 +65,7 @@ def host(tmp_path, monkeypatch):
             ctx.hooks["post_llm_call"][0](session_id="now", platform="cli", conversation_history=list(history),
                                           context_compressor=offered)
 
+        turn.broken = broken
         yield offered, turn, gate, entered, enqueued
 
 
@@ -114,13 +119,33 @@ def test_a_turn_without_new_messages_starts_nothing(host):
     assert len(enqueued) == before
 
 
-@pytest.mark.parametrize("why", ["model unavailable", "catch-up off", "two CPUs at defaults", "embeddings off"])
+def test_after_a_failed_encode_the_passes_come_to_rest(host):
+    """The unsure rows wait 600 s for their second try. Until then a turn must not start passes without end."""
+    offered, turn, gate, _, enqueued = host
+    gate.set()
+    embedding_maintenance.note_local_model_present(offered._config)
+    turn()
+    assert offered.drain_embedding_maintenance(10)
+    turn.broken.set()
+    longer = [*HISTORY, {"role": "user", "content": "And the kitchen?"}, {"role": "assistant", "content": "Still white."}]
+    turn(longer)
+    assert offered.drain_embedding_maintenance(10)
+    enqueued.clear()
+    turn([*longer, {"role": "user", "content": "Good."}, {"role": "assistant", "content": "Fine."}])
+    until = time.monotonic() + 10
+    while not any(delay >= 600 for delay in enqueued) and time.monotonic() < until:
+        time.sleep(0.02)
+    assert enqueued[-1] >= 600 and len(enqueued) <= 20, (len(enqueued), enqueued[-3:])
+
+
+@pytest.mark.parametrize("why", ["model unavailable", "model still preparing", "catch-up off", "two CPUs at defaults", "embeddings off"])
 def test_no_pass_where_it_would_not_help(host, monkeypatch, why):
     offered, turn, _, _, enqueued = host
     config = offered._config
     embedding_maintenance.note_local_model_present(config)
-    if why == "model unavailable":
-        embedding_maintenance._PREPARE[embedding_maintenance._local_model_key(config)] = ("unavailable", "synthetic")
+    if why.startswith("model"):
+        state = why.split()[-1]
+        embedding_maintenance._PREPARE[embedding_maintenance._local_model_key(config)] = (state, "synthetic")
     if why == "catch-up off":
         config.embedding_auto_catchup_enabled = False
     elif why == "two CPUs at defaults":
