@@ -279,6 +279,37 @@ Current-scope full-text search also returns summaries whose covered span overlap
 the time window, inclusive at both ends. With a `role` or `conversation_id` filter,
 it returns only raw message hits and reports `summary_results_omitted`.
 
+### When a search was cut off (`incomplete`)
+
+The first key of an answer is `incomplete` when a search that should have run did
+not finish: the time limit ended it, the word search reached its share of the time,
+no worker was free, or the embedding provider failed or did not answer. It holds one
+sentence that says what was searched to the end and what was not, for example
+`only summaries were searched to the end; the search by words and the search over messages were cut off. A missing result does not mean there is none.`
+With this key, "0 results" does not mean that nothing exists. Tell the person what
+was not searched, then ask again or give a time range. The size limit of an answer
+never removes the key.
+
+- `lcm_recall`, `lcm_grep` with `mode='semantic'` or `'hybrid'`, and `lcm_recent`
+  search under a time limit and can carry the key. `lcm_evidence_pack`,
+  `lcm_compile_evidence` and `lcm_retrieve` pass it on from the search they ran.
+- `lcm_recent` names dates. A date counts as searched to the end only after its check
+  by message time.
+- `lcm_grep` with `mode='full_text'` and `lcm_expand_query` search without a time
+  limit, so they never carry it. The time limit of `lcm_expand_query` covers only the
+  written answer.
+- The key is absent when every search finished. It is also absent when a search is
+  switched off or could not start because the store is not set up for it: no
+  provider, a local model that is not ready, vectors that are missing or belong to
+  older settings. Then `degraded_reason` says so. A configured row limit
+  (`LCM_RECALL_SCAN_MAX_ROWS`) and the 400-day bound of `lcm_recent` are not cuts either.
+- The key is about searches only. When the time runs out while the messages already
+  found are being read, as in session delivery, `timeout` or the field of that step
+  says so. When the by-day read of `lcm_recent` fails with a database error, the
+  stored sections come back without the key.
+- Through the read-only MCP reader the key follows the reader's own `store_uuid` and
+  `reader` keys.
+
 ### Full-text, semantic, and hybrid modes
 
 `lcm_grep` defaults to `mode='full_text'`. Omitting `mode` or setting it to

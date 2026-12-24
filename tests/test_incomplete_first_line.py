@@ -41,7 +41,7 @@ RECORDED = Path(__file__).parent / "fixtures" / "complete_answers_93102b6f.json"
 
 def _first(raw, sentence):
     """The key leads the text the agent reads, and the answer still parses."""
-    assert raw.startswith('{"incomplete": "')
+    assert raw.startswith(('{"incomplete": "', '{"incomplete":"'))
     payload = json.loads(raw)
     assert next(iter(payload)) == "incomplete"
     assert payload["incomplete"] == sentence
@@ -228,7 +228,7 @@ def test_size_limit_keeps_the_key(case, detail, order):
     _cut(case, "chunk")
     case.engine._config.recall_delivery_order = order
     whole = _ask(case, detail=detail)
-    cap = len(whole) - 100
+    cap = len(whole) - 300
     case.patch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
     case.clock[0] = 100.0
     raw = _ask(case, detail=detail)
@@ -346,6 +346,22 @@ def test_recent_names_the_days_that_were_cut_off(reader, monkeypatch):  # noqa: 
     assert payload["incomplete_reasons"] == ["deadline"]
 
 
+def test_recent_day_that_was_only_sampled_is_not_called_searched(reader, monkeypatch):  # noqa: F811
+    engine, _ = reader
+    engine._config.event_time_dates = False
+    _raw(engine, DAY)
+    _stop_after_one_day(monkeypatch)
+    probe = recent._probe_recent_day
+
+    def sampled(*args, **kwargs):
+        day = probe(*args, **kwargs)
+        day.raw = recent.replace(day.raw, proof="sampled")
+        return day
+
+    monkeypatch.setattr(recent, "_probe_recent_day", sampled)
+    _first(_read(engine, "3d")[0], NOTHING)
+
+
 def test_recent_check_by_message_time_cut_off(reader, monkeypatch):  # noqa: F811
     # The answer says only "uncertain" here today, also for causes that are no cut.
     engine, _ = reader
@@ -417,10 +433,10 @@ def test_tools_that_ask_recall_pass_it_on(tmp_path, monkeypatch):
     try:
         store_id = engine._store.append("session-a", {"role": "user", "content": "I visited Rome and Oslo"})
         ref = f"lcm:{store_id}:0-23"
-        question = "How many cities did I visit in total?"
+        question = "How many cities did I visit?"
         calls = {
             "lcm_evidence_pack": {"question": question, "baseline_refs": [
-                {"exact_ref": ref, "quote": "I visited Rome and Oslo"}]},
+                {"exact_ref": ref, "quote": "I visited Rome and Oslo"}], "budgets": {"max_retrieval_calls": 1}},
             "lcm_compile_evidence": {"question": question, "mode": "auto", "baseline_refs": []},
         }
         for name, args in calls.items():

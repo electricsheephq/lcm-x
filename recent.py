@@ -41,6 +41,7 @@ from .rollup_periods import (
     parse_recent_period,
     stored_rollup_zone,
 )
+from .retrieval_core import incomplete_sentence, lead_with_incomplete
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
 from .store import _message_event_time_sql
@@ -561,6 +562,7 @@ class _DayRead:
     miss: str | None = None
     lead: int | None = None
     replay_uncertain: bool = False
+    cut: bool = False  # The check by message time did not finish for this day.
 
     @property
     def has_content(self) -> bool:
@@ -795,6 +797,7 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
 
 def _mark_guard_uncertain(days):
     for day in days:
+        day.cut = True
         day.replay_uncertain = True
         day.raw = replace(day.raw, proof="uncertain")
 
@@ -1038,7 +1041,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             _recent_load_rest(queries, sections[:limit], event_time_dates)
                 except _RecentQueryDeadline:
                     if not days and rollups:
-                        return legacy_bytes
+                        return _lead_legacy(legacy_bytes, _recent_incomplete(
+                            window, days, newest, count, "deadline", rollups=True))
                     if event_time_dates and not write_probes_complete:
                         _mark_guard_uncertain(
                             day for day in days if day.has_content or day.raw.proof == "exact"
@@ -1065,6 +1069,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                       legacy_bytes, calendar, hint_divisor=hint_divisor)
                 if payload != legacy_bytes or not any(section.load_rest for section in sections):
                     break
+            if payload == legacy_bytes and "incomplete" in result:
+                payload = _lead_legacy(legacy_bytes, result["incomplete"])
     except Exception as exc:
         logger.debug("LCM recent snapshot or composition failed", exc_info=True)
         if legacy_bytes is not None:
@@ -1093,6 +1099,36 @@ def _range(start, end, reason=None):
     if reason:
         value["reason"] = reason
     return value
+
+
+def _recent_incomplete(window, days, newest, count, failure, *, rollups=False):
+    """Name the dates read to the end and the ones the time limit cut off."""
+    reached = next((offset for offset, day in enumerate(days) if day.cut), len(days))
+    if reached == len(days) and not (failure and len(days) < min(count, MAX_DAY_PROBES)):
+        return None
+    # A sampled or uncertain day was reached, but not read to the end.
+    read = next((offset for offset, day in enumerate(days[:reached]) if day.raw.proof != "exact"), reached)
+
+    def messages(first, last):
+        return f"messages of {last}" if first == last else f"messages from {first} to {last}"
+
+    done = ["stored day, week and month summaries"] if rollups else []
+    if read:
+        done.append(messages(newest - (read - 1) * _DAY, newest))
+    return incomplete_sentence(
+        done, [f"the search over {messages(window.calendar.day(window.start), newest - reached * _DAY)}"])
+
+
+def _lead_legacy(payload, sentence):
+    """Put the sentence before a stored-section answer and shorten its text to fit."""
+    result = lead_with_incomplete(json.loads(payload), sentence)
+    for section in reversed(result["sections"]):
+        excess = len(_encode_recent(result)) - result["char_limit"]
+        if excess <= 0:
+            break
+        section.update(content=section["content"][:-excess], content_truncated=True)
+        result["truncated"] = True
+    return _encode_recent(result)
 
 
 def _composed_response(window, now, days, newest, count, requested_limit, limit, failure):
@@ -1135,13 +1171,13 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
                 unknown_ranges[-1]["days"] += 1
             else:
                 unknown_ranges.append(_range(when, when, proof))
-    result = {
+    result = lead_with_incomplete({
         "period": window.period, "scope": "conversation",
         "window": {"start": _recent_iso(window.start), "end": _recent_iso(window.end)},
         "limit": limit, "char_limit": _tools._LCM_RECENT_MAX_RESPONSE_CHARS,
         "coverage": "incomplete" if reasons else "complete", "incomplete_reasons": reasons,
         "empty_ranges": empty_ranges, "unknown_ranges": unknown_ranges,
-    }
+    }, _recent_incomplete(window, days, newest, count, failure))
     if window.calendar.enabled:
         result["time_zone"] = window.calendar.name
     if requested_limit != limit:
