@@ -1474,10 +1474,10 @@ def run_rollup_maintenance(
             if not one_slot():
                 on_catchup_remaining()
 
-        def time_budget_reached(*, follow_up_needed: bool = True) -> bool:
+        def time_budget_reached() -> bool:
             if within_budget():
                 return False
-            if follow_up_needed and (made_progress or not continuation):
+            if made_progress or not continuation:
                 request_follow_up()
             return True
 
@@ -1654,21 +1654,23 @@ def run_rollup_maintenance(
                     pass
 
         for kind, start, catchup, *observed_attempt in rows:
-            # A post-compaction pass can be the only pass covering a new leaf.
-            follow_up_needed = first or kind == "day" or bool(catchup_remaining) or rebuilding
+            # A post-compaction pass can be the only pass covering a new leaf, and one build can take all its time.
+            # So a closed week or month that is left asks for the next pass, as a day does. An open one doesn't.
+            if not catchup and kind != "day" and _period_end(kind, start, calendar) > now:
+                continue
             if builds_started >= limit:
-                if made_progress and follow_up_needed:
+                if made_progress:
                     request_follow_up()
                 return builds_started
             if turn_key is not None and not _remaining_turn_allowance(turn_key):
                 break
-            if time_budget_reached(follow_up_needed=follow_up_needed):
+            if time_budget_reached():
                 return builds_started
             if not catchup:
                 end = _period_end(kind, start, calendar)
                 if end > now or (kind == "day" and not _day_due(connection, scope, start, end, now, calendar)):
                     continue
-            if time_budget_reached(follow_up_needed=follow_up_needed):
+            if time_budget_reached():
                 return builds_started
             build_guard: SummarySpendGuard | _ContinuationSpendGuard | None = spend_guard
             if continuation and spend_guard is not None and remaining_at_start != float("inf"):
