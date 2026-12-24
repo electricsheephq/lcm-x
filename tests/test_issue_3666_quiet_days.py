@@ -705,6 +705,19 @@ def week_of(world, count):
     return "\n\n".join(f"[Day {day} (UTC)]\n{world.row(day)['summary']}" for day in (MONDAY, TUESDAY, WEDNESDAY))
 
 
+def test_after_a_pause_a_days_own_request_leaves_room_for_the_other_two(world, monkeypatch):
+    """It counts nothing when it fails, so a model that only manages the shorter form still writes the day."""
+    world.long_days()
+    world.host_model(monkeypatch, "timeout")
+    assert world.build(MONDAY, circuit_breaker=world.breaker) is None
+    assert world.levels == [1, 1, 2] and world.circuit() == [{"stub": 2}, {}]
+    world.later(0.1)  # The pause of 300 seconds is over.
+    world.answer_as = ("timeout", "usable")
+    row = world.build(MONDAY, circuit_breaker=world.breaker)
+    assert world.levels[3:] == [1, 1, 2] and row["status"] == "ready"
+    assert [SPAN in prompt for prompt in world.prompts[3:5]] == [False, True] and world.circuit() == [{}, {}]
+
+
 @pytest.mark.parametrize("target", [5000, 300])
 def test_a_week_whose_answer_is_not_shorter_gets_it(world, monkeypatch, target):
     world.config.rollup_daily_target_tokens = target
