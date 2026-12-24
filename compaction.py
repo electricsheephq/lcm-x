@@ -34,7 +34,7 @@ from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
-from .config import uid_recognition_enabled
+from .config import host_message_uid_mode, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
 from .db_bootstrap import conversation_owns_stored_id
@@ -56,7 +56,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
-from .host_uid import _uid_recognition_pass
+from .host_uid import _uid_recognition_pass, _valid_uid
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .stuck_window import ResetPass
@@ -3433,6 +3433,38 @@ class CompactionMixin:
             return [], set()
         return (matched[::-1], passed) if offset < 0 else ([], set())
 
+    def _match_replay_by_host_id(self, working, stored, spare, parts, *, carrier):
+        """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
+        into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Leaves must hold
+        every row in ``stored``, listed or not. Hermes' id names each message's rows; one has to say what the message says now."""
+        uids = [message.get("message_uid") for message in working]
+        if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not all(map(_valid_uid, uids))
+                or len(set(uids)) < len(uids) or (key := self._host_uid_lineage_key()[0]) is None):
+            return [], set()
+        carried = working[0].get("_absorbed_message_uids") if carrier else ()  # the question our summary is joined to
+        names = [{uid} for uid in uids]
+        names[0].update(filter(_valid_uid, carried or ()))
+        bound, by_id = self._store.host_uid_bindings_for(key, set().union(*names)), {int(row["store_id"]): row for row in stored}
+        held = [{store_id for uid in names[offset] for store_id, _kind in bound.get(uid, ())} | parts.get(id(message), set())
+                for offset, message in enumerate(working)]
+        early = sorted(set().union(*held) - by_id.keys())  # under the summary the list shows: a sent message joined to a reply
+        if not by_id.keys() | set(early) <= spare or len(older := self._store.get_batch_chunked(early)) < len(early):
+            return [], set()
+        self._load_host_rewrite_overrides(list(older.values()))
+        by_id.update(older)
+        rows = []
+        for offset, message in enumerate(working):
+            in_parts = parts.get(id(message))
+            row = by_id[min(in_parts)] if in_parts else next((
+                by_id[store_id] for store_id in sorted(held[offset], reverse=True)
+                if self._replay_row_admits(message, by_id[store_id], carrier=carrier and not offset)
+                or self._host_uid_says_the_same(message, by_id[store_id])
+                or self._host_uid_shows_notice(message, by_id[store_id])), None)
+            if row is None:
+                return [], set()
+            rows.append(row)
+        return rows, set(by_id)
+
     def _latest_compaction_was_refused(self):
         # The existing emission mark survives a clean restart. It gates only
         # this compaction fallback and never changes cold ingest's proof.
@@ -3489,7 +3521,7 @@ class CompactionMixin:
         head = (start, *self._replay_head(working, start, frontier))
         mapped = [ids.get(id(row), 0) for row in working]
         end = next((i for i in range(head[1], len(working)) if mapped[i] > frontier), len(working))
-        found = self._committed_run_drops(working, *head, end, frontier, ids)
+        found = self._committed_run_drops(working, *head, end, frontier, ids, by_id=uid_first)
         if not found[0] and any(store_id <= frontier for store_id in mapped[end:]):
             # #3802: the map can take an early "ok" for the later "ok" that /undo took out of the chat, and then it knows
             # hardly any message. Ask row by row where the run ends.
@@ -3521,7 +3553,7 @@ class CompactionMixin:
         rows, _passed = self._match_replay_with_gaps(replay, stored, spare, self._host_uid_joined_parts(replay), carrier=carrier)
         return [int(row["store_id"]) for row in rows]
 
-    def _committed_run_drops(self, working, scaffold, start, carrier, end, frontier, ids):
+    def _committed_run_drops(self, working, scaffold, start, carrier, end, frontier, ids, *, by_id=False):
         """``_committed_replay_drops`` for the run ``working[start:end]``."""
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
         parts = self._host_uid_joined_parts(working[start:end])
@@ -3555,7 +3587,7 @@ class CompactionMixin:
                 return [], ids, 0, 0
         else:
             replay = working[start:end]
-            if len(raw_tail) <= len(replay) or int(raw_tail[-1]["store_id"]) != frontier:
+            if not replay or len(raw_tail) < len(replay) or int(raw_tail[-1]["store_id"]) != frontier:
                 return [], ids, 0, 0
             has_joined_reply = any(
                 row.get("role") == "assistant" and isinstance(row.get("content"), str)
@@ -3582,11 +3614,14 @@ class CompactionMixin:
                 self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS) if int(row["store_id"]) <= frontier]
             if stored and int(stored[-1]["store_id"]) == frontier:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
+                if by_id := by_id and not rows:
+                    rows, merged_ids = self._match_replay_by_host_id(replay, stored, lineage, parts, carrier=carrier)
             else:
                 rows = []
             if not rows:
                 return [], ids, 0, 0
         replies = {"assistant", "tool"}
+        asked = any(row.get("role") == "user" for row in working[start:end] if id(row) in parts)
         low, high = (min(lineage), max(lineage)) if lineage else (0, 0)
         if not lineage or not merged_ids <= lineage or any(
             int(row["store_id"]) > high and str(row.get("role") or "") not in replies
@@ -3597,9 +3632,11 @@ class CompactionMixin:
             start + offset: int(row["store_id"])
             for offset, row in enumerate(rows)
             if int(row["store_id"]) in lineage
-            # After a refusal or with gaps, consume only rows leaf lineage covers (#3006), never an uncovered reply.
-            or (not (refused_replay or gaps) and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
+            # After a refusal, with gaps or joined questions, consume only rows leaf lineage covers (#3006), never an uncovered reply.
+            or (not (refused_replay or gaps or asked) and int(row["store_id"]) > low and str(row.get("role") or "") in replies)
         }
+        if gaps and by_id:  # with LCM_HOST_MESSAGE_UID=on every dropped message is checked by its row once more
+            ids.update((id(message), int(row["store_id"])) for message, row in zip(replay, rows))
         dropped_ids = set(dropped.values()) | merged_ids
         covering = {node: tokens for node, tokens, store_id in leaf_sources if store_id in dropped_ids}
         return [*range(scaffold, start), *sorted(dropped)], ids, sum(covering.values()), len(rows) - len(dropped)
