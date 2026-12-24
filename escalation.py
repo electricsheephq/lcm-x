@@ -65,6 +65,7 @@ _REASONING_START_RE = re.compile(
 )
 
 _DEFAULT_ROUTE_KEY = "<task-default>"
+ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"  # the keys of the day, week and month summaries (#669)
 
 # #608: a threshold sweep does not start a summariser call with less time than this left.
 _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS = 15.0
@@ -283,6 +284,11 @@ class SummaryCircuitBreaker:
             if opened_until <= current_time:
                 if prune and key in self._open_until:
                     self._open_until.pop(key, None)
+                    if key.startswith(ROLLUP_ROUTE_KEY_PREFIX):
+                        # Some models write a day only with the second, shorter request. A count that outlived the
+                        # pause would close the route after the first one, in every build until the process ends.
+                        self._failures.pop(key, None)
+                        self._rejections.pop(key, None)
                 return True
             return False
 

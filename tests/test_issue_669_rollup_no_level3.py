@@ -306,3 +306,44 @@ def test_r6_rollup_success_does_not_reset_live_failures_and_the_reverse(parts, m
     assert build_day(store, dag, config, SCOPE, DAY, circuit_breaker=other) is None
     assert len(provider.calls) == calls + 1  # the third rollup failure opened the rollup keys; L2 was skipped
     assert other.allows(config.summary_model)
+
+
+# -- R7: a rollup starts over after a pause: it has both of its requests again -------------------------------
+
+@pytest.mark.parametrize("bad_answer, builds", [(None, 1), ("", 3)], ids=["failures", "refused answers"])
+def test_r7_after_a_pause_a_rollup_has_both_requests_again(parts, monkeypatch, bad_answer, builds):
+    """Some models write a day only with the second, shorter request. One bad moment must not take it from them."""
+    store, dag, config = parts
+    _add_node(dag, LONG_SOURCE)
+    breaker, now = SummaryCircuitBreaker(), [1000.0]
+    monkeypatch.setattr(escalation.time, "monotonic", lambda: now[0])
+
+    def build():
+        store.mark_stale_for_day(DAY, SCOPE)
+        return build_day(store, dag, config, SCOPE, DAY, circuit_breaker=breaker)
+
+    _provider(monkeypatch, bad_answer)
+    for _ in range(builds):
+        assert breaker.allows("<rollup>:" + config.summary_model)
+        assert build() is None
+    assert not breaker.allows("<rollup>:" + config.summary_model)
+
+    now[0] += breaker.cooldown_seconds + 1
+    provider = _provider(monkeypatch, bad_answer, ACCEPTED)
+    assert build()["status"] == "ready"
+    assert len(provider.calls) == 2
+
+
+def test_r7_a_pause_still_follows_every_build_that_fails(parts, monkeypatch):
+    """While the model is away, each pause costs two requests and no more."""
+    store, dag, config = parts
+    _add_node(dag, LONG_SOURCE)
+    breaker, now = SummaryCircuitBreaker(), [1000.0]
+    monkeypatch.setattr(escalation.time, "monotonic", lambda: now[0])
+    provider = _provider(monkeypatch, None)
+    for pause in range(1, 4):
+        store.mark_stale_for_day(DAY, SCOPE)
+        assert build_day(store, dag, config, SCOPE, DAY, circuit_breaker=breaker) is None
+        assert len(provider.calls) == 2 * pause
+        assert not breaker.allows("<rollup>:" + config.summary_model)
+        now[0] += breaker.cooldown_seconds + 1

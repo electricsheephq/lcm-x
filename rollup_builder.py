@@ -40,7 +40,7 @@ _FRONTIER_WORK_LIMIT = 4_096
 _FRONTIER_TOTAL_LIMIT = 65_536
 _MAINTENANCE_CANDIDATE_WINDOW = 64
 # #669: rollups record circuit results under their own keys, never the live route's.
-_ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"
+_ROLLUP_ROUTE_KEY_PREFIX = escalation.ROLLUP_ROUTE_KEY_PREFIX
 _PARK_REASON = (
     "incomplete: input does not fit the summary model's context window; parked until its sources change"
 )

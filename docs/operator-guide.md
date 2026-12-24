@@ -929,6 +929,10 @@ The INFO line remains `LCM summary contract shape: check=<check> last_line=<list
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
 These diagnostics omit reply text and tag names.
 
+The count stays when the pause is over, so one more failure closes the route again, until a summary succeeds. Day, week
+and month summaries have a count of their own, and theirs starts over after a pause: some models write a day only with
+the second, shorter request, and one bad moment must not take that request away.
+
 If `cut_at_limit` returns often for one model, that model needs more room than the limit allows (with some
 providers, hidden reasoning counts toward it). The second try asks for a
 shorter summary and also has a lower limit, so the same model can be cut again. Add a fallback summary model that finishes
