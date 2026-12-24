@@ -224,16 +224,18 @@ def test_a_summary_joined_to_a_question_with_two_tags_stays(chat, said):
     assert _loaded(joined)[0]["content"] == joined[0]["content"].replace("<memory-context> and </memory-context>", "")
 
 
-def test_every_way_to_show_a_summary_breaks_the_phrase(chat, said):
+def test_every_way_to_show_a_summary_breaks_the_phrase(monkeypatch, chat, said):
     """With the older coverage line, without it, and for a summary that is shown again."""
     _compressed(chat, _turns(0, 7))
-    node = chat._dag.get_session_nodes("S")[0]
+    node, line = chat._dag.get_session_nodes("S")[0], "Covers: a day"
+    monkeypatch.setattr(chat, "_legacy_summary_coverage", lambda node, **_: line)
+    monkeypatch.setattr(chat, "_load_legacy_coverage_line", lambda node: setattr(node, "legacy_coverage_line", line))
     chat._config.summary_coverage_line_legacy = True
-    lined = chat._render_summary_part(node, persist=True)
+    lined = chat._render_summary_part(node)
     again = chat._render_existing_summary_part(node.node_id)
     chat._config.summary_coverage_line_legacy = False
-    node.legacy_coverage_line = "Covers: a day"
+    node.legacy_coverage_line = line
     plain = chat._render_summary_part(node)
-    assert "\nCovers: " in lined and lined == again and "\nCovers: " not in plain
+    assert f"\n{line}\n" in lined and lined == again and line not in plain
     for shown in (lined, plain):
         assert "stone 4711" in shown and _loaded([{"role": "user", "content": shown}])[0]["content"] == shown

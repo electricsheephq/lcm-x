@@ -11,7 +11,6 @@ import pytest
 import hermes_lcm.compaction as compaction
 import hermes_lcm.engine as engine_module
 import hermes_lcm.host_uid_emit as host_uid_emit
-import hermes_lcm.summary_prefix as summary_prefix
 from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.config import LCMConfig, host_message_uid_mode
 from hermes_lcm.dag import SummaryNode
@@ -730,6 +729,8 @@ def test_uid_mode_keeps_the_base_replay_decision(open_engine, monkeypatch, mode)
         monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     else:
         monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    from hermes_lcm import summary_prefix  # not at the top: tests/compat load this file with releases that lack it
+
     summary = f"Earlier turns.\n{TODO_HEADER}\nExpand for details about: turns"
     monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (summary, 1))
     engine = open_engine(survival_fit=False)
