@@ -12398,6 +12398,7 @@ class LCMEngine(
             timeout_seconds = self._config.summary_timeout_ms / 1000
             budget = self._foreground_call_budget()
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
+                budget.first_leaf_owed = False
                 budget.admit(self._primary_summary_route())
             elif deadline is not None:
                 remaining_seconds = deadline - time.monotonic()

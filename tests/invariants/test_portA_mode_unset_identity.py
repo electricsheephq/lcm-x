@@ -30,7 +30,7 @@ SEED = 2815005
 ORIGINAL_CASE_COUNT = 208
 NO_LEAF_SEED = 2815020
 NO_LEAF_EXITS = (
-    "hard-budget", "soft-after-condensation", "stub-first", "below-threshold-cleanup",
+    "hard-budget", "budget-after-condensation", "stub-first", "below-threshold-cleanup",
     "route-unavailable", "anchor_ids", "replay_drops", "adopted-replay",
 )
 CASE_COUNT = ORIGINAL_CASE_COUNT + 2 * len(NO_LEAF_EXITS)
@@ -156,8 +156,8 @@ def _no_leaf_case(home, rng, exit_name, carrier, mode, patch):
     from tests.test_issue_671_stub_first_exit import STUB, payload_of, tool_pair
 
     stub_first = exit_name == "stub-first"
-    condense = exit_name == "soft-after-condensation"
-    sweep = exit_name in {"hard-budget", "soft-after-condensation", "route-unavailable", "anchor_ids", "replay_drops"}
+    condense = exit_name == "budget-after-condensation"
+    sweep = exit_name in {"hard-budget", "budget-after-condensation", "route-unavailable", "anchor_ids", "replay_drops"}
     settings = LCMConfig(
         database_path=str(home / "lcm.db"), fresh_tail_count=2, leaf_chunk_tokens=1000 if stub_first else 50_000,
         threshold_full_sweep_enabled=sweep, foreground_soft_seconds=60, foreground_hard_seconds=120,
@@ -221,7 +221,7 @@ def _no_leaf_case(home, rng, exit_name, carrier, mode, patch):
             nonlocal offset
             summary_calls.append(kwargs["depth"])
             if condense:
-                offset += 61
+                offset += 95
             return "Earlier synthetic turns.\nExpand for details about: turns", 1
 
         patch.setattr(engine_module, "summarize_with_escalation", summarize)
@@ -290,7 +290,7 @@ def _no_leaf_case(home, rng, exit_name, carrier, mode, patch):
         stop = (engine._last_threshold_full_sweep or {}).get("stop_reason")
         expected_stop = {
             "hard-budget": "time_budget_exhausted", "anchor_ids": "time_budget_exhausted",
-            "replay_drops": "time_budget_exhausted", "soft-after-condensation": "soft_target_reached",
+            "replay_drops": "time_budget_exhausted", "budget-after-condensation": "time_budget_exhausted",
             "route-unavailable": "summary_route_unavailable",
         }.get(exit_name)
         if expected_stop:
