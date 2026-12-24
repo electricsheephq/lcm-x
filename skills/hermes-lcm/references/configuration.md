@@ -3,14 +3,16 @@
 LCM-X is a general Hermes plugin and a context engine. Both identifiers must be
 active:
 
-```yaml
-plugins:
-  enabled:
-    - hermes-lcm-x
-
-context:
-  engine: lcm-x
+```bash
+hermes plugins enable hermes-lcm-x
+hermes config set context.engine lcm-x
 ```
+
+If you edit Hermes' `config.yaml` by hand instead, add `- hermes-lcm-x` to the
+`enabled:` list inside the `plugins:` block, and set `engine: lcm-x` inside the
+`context:` block. Add a block or list only if the file has none: with the same
+name twice, Hermes can't read the file and goes on with its last good settings,
+or with its defaults if it has none.
 
 Migrating from v0.23.x (`hermes-lcm` / `lcm`, BREAKING in v0.24.0): stop Hermes,
 update the code, replace `hermes-lcm` with `hermes-lcm-x` in `plugins.enabled`,

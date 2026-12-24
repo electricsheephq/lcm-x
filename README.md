@@ -28,16 +28,18 @@ The plugin has two names:
 - plugin manifest name: `hermes-lcm-x`
 - runtime context engine name: `lcm-x`
 
-Both must be configured. The two commands above write this; you can also edit the config by hand:
+Both must be configured. The two commands above do this. If the plugin is installed but not active, run:
 
-```yaml
-plugins:
-  enabled:
-    - hermes-lcm-x
-
-context:
-  engine: lcm-x
+```bash
+hermes plugins enable hermes-lcm-x
+hermes config set context.engine lcm-x
 ```
+
+If you edit Hermes' `config.yaml` by hand instead, add `- hermes-lcm-x` to the
+`enabled:` list inside the `plugins:` block, and set `engine: lcm-x` inside the
+`context:` block. Add a block or list only if the file has none: with the same
+name twice, Hermes can't read the file and goes on with its last good settings,
+or with its defaults if it has none.
 
 Restart Hermes after changing plugin or context-engine config.
 
@@ -501,14 +503,19 @@ change the config while Hermes is stopped:
 3. **Config:** in `plugins.enabled`, replace `hermes-lcm` with `hermes-lcm-x`,
    and set `context.engine: lcm-x`:
 
-   ```yaml
-   plugins:
-     enabled:
-       - hermes-lcm-x
-   context:
-     engine: lcm-x
+   ```bash
+   # only if a separate older copy is still installed:
+   hermes plugins disable hermes-lcm
+   # always:
+   hermes plugins enable hermes-lcm-x
+   hermes config set context.engine lcm-x
    ```
 
+   - The first command also puts `hermes-lcm` on Hermes' list of disabled
+     plugins. For a rollback, `hermes plugins enable hermes-lcm` takes it off.
+   - If you edit `config.yaml` by hand instead, change the lines inside the
+     `plugins:` and `context:` blocks you have. With the same block twice,
+     Hermes can't read the file.
    - If a separate older copy is still installed (for example v0.23.x left at
      `plugins/hermes-lcm` next to a new `plugins/hermes-lcm-x`), do **not** keep
      both names enabled: both copies would load. LCM-X detects that state, logs
@@ -745,7 +752,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, prepare merges after the leaf step on turn ends that already enqueue a job, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. A last-resort merge result is retried only after the sources or summary route change. Compaction can publish matching merges from memory without a model call |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `60` | Sweep soft target, counted from `compress()` entry: after the first stored leaf or condensed node, no summariser call starts unless its recent duration says it ends by then. A pass's first leaf is exempt, unless extraction is on (`0` = none; at most the hard bound) |
 | `LCM_FOREGROUND_HARD_SECONDS` | `120` | Sweep hard bound, counted from `compress()` entry: no summariser call starts unless it is expected to end, with a finalize reserve, by then, and none gets a timeout past it (`0` or invalid = `120`) |
-| `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
+| `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none); no Hermes from 1.0.3 on triggers this, so after `/new` all summaries stay |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
@@ -768,11 +775,15 @@ profiles, and set `LCM_ALLOW_SHARED_DATABASE=true` only for deliberate sharing.
 Recall experiments can opt into a different recency floor or stemmed full-text
 grep through `config.yaml` (the corresponding environment variables take precedence):
 
-```yaml
-lcm:
-  recall_recency_floor: 0.5  # LCM_RECALL_RECENCY_FLOOR; 0..1, 1 disables decay
-  recall_grep_stemmed: false  # LCM_RECALL_GREP_STEMMED; ready Porter index, OR relevance
+```bash
+# LCM_RECALL_RECENCY_FLOOR; 0..1, 1 disables decay
+hermes config set lcm.recall_recency_floor 0.5
+# LCM_RECALL_GREP_STEMMED; ready Porter index, OR relevance
+hermes config set lcm.recall_grep_stemmed false
 ```
+
+Hermes says that it doesn't know an `lcm.` key, but saves it, and LCM-X reads it. If you edit the
+file by hand, keep all these keys in one `lcm:` block.
 
 These values preserve existing recall and grep answers. Invalid recency floors
 warn and use `0.5`. Enabling stemmed grep also sorts a top-level uppercase `OR`
