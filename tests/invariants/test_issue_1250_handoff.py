@@ -121,29 +121,33 @@ def talk(*texts, start=0):
     return [dict(row, timestamp=100.0 + i) if row["role"] == "user" else row for i, row in enumerate(rows, start)]
 
 
+@pytest.mark.parametrize("cut", [False, True], ids=["ended", "never-ended"])
 @pytest.mark.parametrize("whole_list", [False, True], ids=["kept-list", "whole-list"])
-def test_position_of_the_last_compaction_moves_with_the_chat(open_engine, calls, whole_list):  # noqa: F811
+@pytest.mark.parametrize("start", [[DESKTOP], [None, DESKTOP]], ids=["desktop", "terminal"])
+def test_position_of_the_last_compaction_moves_with_the_chat(open_engine, calls, start, whole_list, cut):  # noqa: F811
     """The first kept message says the same as a summarised one, or Hermes sends the summarised messages again.
 
-    Without the position a leaf takes the old row for the kept message, and the paid summary is refused."""
-    first = open_engine()
-    sent = talk("Is the backup on?", "Done.", "And the logs?", "Rotated weekly.", "Is the cache on?", "Done.")
-    bind(first, DESKTOP)
-    host = list(first.compress(list(sent)))
-    assert [row["content"] for row in host[1:]] == ["Done."]
-    for route in (TELEGRAM, DETACHED, TELEGRAM):  # Desktop opens the chat again; Hermes' own row stays with Telegram
-        hermes_rows(first, (SESSION, TELEGRAM, None))
+    Without the position a leaf takes the old row for the kept message, and the paid summary is refused. A terminal
+    chat has no key; Desktop goes on under its own. After a crash the old route names the next chat, not this one."""
+    sent, host = talk("Is the backup on?", "Done.", "And the logs?", "Rotated weekly.", "Is the cache on?"), []
+    routes = [*start, TELEGRAM, DETACHED, TELEGRAM]  # Desktop opens the chat again; Hermes' own row stays with Telegram
+    for number, route in enumerate(routes):
         engine = open_engine()
+        hermes_rows(engine, (SESSION, None if route is None else TELEGRAM if TELEGRAM in routes[:number + 1] else DESKTOP, None))
         bind(engine, route)
-        turn = talk(f"And number {len(sent)}?", "Done.", "Is that all?", "Done.", start=len(sent))
-        host = (list(sent) if whole_list else host) + turn
+        turn = talk(*(("Done.",) if number == 0 else (f"And number {number}?", "Done.", "Is that all?", "Done.")),
+                    start=len(sent))
+        host = (list(sent) if whole_list or number == 0 else host) + turn
         sent += turn
         host = list(engine.compress(host))
         assert engine.last_compression_status == "compacted"
+        assert [row["content"] for row in host[1:]] == ["Done."]
         assert _digests(_rows(engine)) == _digests(sent)
+        if cut:
+            bind(open_engine(), route, "the-next-chat")
     sources = [sid for node in engine._dag.get_session_nodes(SESSION) if node.source_type == "messages" for sid in node.source_ids]
     assert sorted(sources) == list(range(1, len(sent)))  # every message but the kept one, each once
-    assert len(calls) == 4
+    assert len(calls) == len(routes)
 
 
 def test_moved_rows_stay_with_their_owner_without_the_identity_anchor(open_engine, calls, monkeypatch):  # noqa: F811
@@ -236,6 +240,11 @@ def test_rows_of_a_messenger_before_a_compression_stay_with_it(open_engine, call
         "topic-below-the-key", "another-profile", "another-person", "another-topic", "hermes-names-the-other-person"])
 def test_rows_without_proof_stay_with_their_owner(open_engine, calls, before, hermes):  # noqa: F811
     assert_refused(moved_chat(open_engine, before=before, hermes=hermes))
+
+
+def test_a_route_of_another_profile_is_no_name_of_the_session(open_engine, calls):  # noqa: F811
+    route = "agent:two:telegram:dm:777001"
+    assert_refused(moved_chat(open_engine, before=route, now=DETACHED, hermes=((SESSION, route, None),)))
 
 
 def test_another_persons_row_inside_a_moved_chat_is_left_alone(open_engine, calls):  # noqa: F811

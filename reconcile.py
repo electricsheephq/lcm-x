@@ -4317,7 +4317,7 @@ class ReconcileMixin:
 
         return self._reconcile_unmatched_store_history(run)
 
-    def _provisional_rebind_proof(self, provisional_owners):
+    def _provisional_rebind_proof(self, provisional_owners, names=()):
         session_id = self._session_id
         current_binding = self._emission_binding()
         for owner in provisional_owners:
@@ -4325,6 +4325,7 @@ class ReconcileMixin:
             if previous is None or not (
                 previous.current_session_id == session_id
                 or previous.current_session_id is None and previous.last_finalized_session_id == session_id
+                or owner in names  # #1250: after a crash the old route names the next chat; the proof is this session's
             ):
                 continue
             proof = self._durable_commit_proof_payload(binding={
@@ -4360,7 +4361,7 @@ class ReconcileMixin:
             ]
             if not predecessors and not any(row["conversation_id"] in owners for row in stored_rows):
                 return None
-            proof = self._provisional_rebind_proof([session_id, *predecessors, *names])
+            proof = self._provisional_rebind_proof([session_id, *predecessors, *names], names)
             if not proof:
                 return None
             cursor = self._cursor_from_durable_commit_proof(messages, payload=proof, provisional_owners=owners)

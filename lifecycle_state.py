@@ -452,16 +452,32 @@ class LifecycleStateStore:
 
     @_synchronized
     def adopt_moved_frontier(self, state: LifecycleState, session_id: str) -> LifecycleState:
-        """#1250: after ``/handoff`` the session goes on where its compaction stopped under its other proven names."""
-        names = session_route_names(self._conn, state.conversation_id, session_id)
-        reached = max((
-            other.current_frontier_store_id if other.current_session_id == session_id
-            else other.last_finalized_frontier_store_id if other.last_finalized_session_id == session_id
-            and (other.last_reset_at is None or (other.last_finalized_at or 0) >= other.last_reset_at) else 0
-            for other in map(self.get_by_conversation, names) if other is not None), default=0)
-        if reached <= state.current_frontier_store_id:
+        """#1250: a session that goes on under another name starts behind the newest message its summaries cover.
+
+        Rows under one of its other names (``/handoff``, or a terminal chat opened in Desktop) show the move. The
+        summaries tell the position, not the row of the other conversation: that may name the next session by now."""
+        owners = provisional_publication_owners(self._conn, state.conversation_id, session_id, []).get(session_id)
+        row = self._conn.execute(
+            """
+            WITH other AS MATERIALIZED (
+                SELECT value FROM json_each(:owners) WHERE EXISTS (
+                    SELECT 1 FROM messages WHERE conversation_id = value AND session_id = :session)
+            )
+            SELECT (
+                SELECT MAX(m.store_id) FROM json_each(node.source_ids) AS source
+                CROSS JOIN messages AS m ON m.store_id = source.value
+                WHERE m.session_id = :session AND (m.conversation_id = :conversation OR m.conversation_id IN other)
+            ) AS reached
+            FROM summary_nodes AS node
+            WHERE node.session_id = :session AND node.source_type = 'messages'
+              AND EXISTS (SELECT 1 FROM other) AND reached IS NOT NULL
+            ORDER BY node.node_id DESC LIMIT 1
+            """,
+            {"owners": json.dumps(owners or []), "session": session_id, "conversation": state.conversation_id},
+        ).fetchone()
+        if row is None or row[0] <= state.current_frontier_store_id:
             return state
-        return self.advance_frontier(state.conversation_id, session_id, reached) or state
+        return self.advance_frontier(state.conversation_id, session_id, row[0]) or state
 
     @_synchronized
     def finalize_session(

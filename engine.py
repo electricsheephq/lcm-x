@@ -7207,7 +7207,7 @@ class LCMEngine(
                 proven = {":".join([*namespace, kind, first]) for first in self._host_window_ids(host, session_id)
                           for kind in ("local:dm", "detached")}
                 row = host.execute("SELECT session_key FROM sessions WHERE id = ?", (session_id,)).fetchone()
-            if row and row[0]:
+            if row and row[0] and row[0].split(":")[:2] == namespace:
                 proven.add(row[0])
             names = [] if conversation_id not in proven else [name for name, in self._store.connection.execute(
                 "SELECT value FROM json_each(?) WHERE EXISTS "
