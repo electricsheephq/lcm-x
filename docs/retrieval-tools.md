@@ -363,8 +363,9 @@ The same deadline covers provider resolution, query embedding, optional NumPy
 import, bounded KNN, result hydration, FTS fallback, both hybrid arms, and
 fusion. A disabled/missing provider or transient semantic failure degrades to
 the existing full-text result when one is available, adding
-`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. A scope without any
-summary yet is no failure: the full-text result then carries a `note` that says so. Fallback
+`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. A session without any
+summary yet is no failure: the answer holds the same full-text hits, with `degraded_to_fts: false`,
+`coverage: 'full'` and a `note` that says so. Fallback
 uses independent read-only SQLite connections with progress interruption. If
 the absolute deadline is exhausted before a usable result exists, the tool
 returns an explicit `timeout` error and does not start another fallback or

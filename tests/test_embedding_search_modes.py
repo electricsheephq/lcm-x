@@ -368,6 +368,20 @@ def test_empty_vector_search_gives_the_same_fts_hits(
     assert "note" not in payload
 
 
+def test_a_failed_word_search_in_a_session_without_summaries_is_incomplete(semantic_engine, monkeypatch):
+    """The hits come from the word search, so its failure must still lead the answer (#3430)."""
+    semantic_engine._store.append("session-a", {"role": "user", "content": "coverage fallback marker"})
+    full_text = lcm_tools._lcm_grep_full_text_with_deadline
+    monkeypatch.setattr(lcm_tools, "_lcm_grep_full_text_with_deadline",
+                        lambda *a, **k: {**full_text(*a, **k), "message_search_error": "synthetic"})
+    monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
+
+    payload = json.loads(lcm_tools.lcm_grep({"query": "coverage", "mode": "semantic"}, engine=semantic_engine))
+
+    assert "no summaries yet" in payload["note"]
+    assert next(iter(payload)) == "incomplete" and "by words" in payload["incomplete"]
+
+
 def test_provider_is_cached_until_provider_or_model_changes(
     semantic_engine,
     monkeypatch,
