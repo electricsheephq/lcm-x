@@ -34,6 +34,8 @@ Summarizer = Callable[..., tuple[str, int]]
 _FAILED_ROLLUP_BACKOFF = timedelta(seconds=30)
 _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
+# One summary call of a week or month built from first-level days; two of them fit into a build's claim.
+_AGGREGATE_CALL_SECONDS = 600.0
 _FRONTIER_WORK_LIMIT = 4_096
 _FRONTIER_TOTAL_LIMIT = 65_536
 _MAINTENANCE_CANDIDATE_WINDOW = 64
@@ -432,9 +434,32 @@ def _summary_controls(config: LCMConfig) -> dict[str, object]:
     }
 
 
+def _call_seconds(kind: str, config: LCMConfig) -> float:
+    """The limit of one summary call: first-level weeks and months get more time, unless a limit was set.
+
+    Exactly 120 s in the profile is not a choice: older Hermes versions saved that default into it. ``config`` is the
+    one resolved for the store. The limit stays out of ``_summary_controls``, whose values decide whether a parked or
+    waiting row is tried again.
+    """
+    default = (config.summary_timeout_ms == LCMConfig.summary_timeout_ms and config.config_sources.get(
+        "summary_timeout_ms", "default") in ("default", "config_yaml:auxiliary.compression.timeout"))
+    longer = kind != "day" and config.rollup_from_first_level and default
+    return _AGGREGATE_CALL_SECONDS if longer else config.summary_timeout_ms / 1000.0
+
+
+def longest_build_seconds(kind: str, config: LCMConfig) -> float:
+    """About the time of a build whose calls (level 1, then level 2) all run into their limit, on every route.
+
+    Not a ceiling: Hermes' own fallback, a streamed answer or an answer over the cap makes a build longer.
+    """
+    routes = len(escalation._summary_model_chain(config.summary_model, config.summary_fallback_models))
+    return 2 * routes * _call_seconds(kind, config)
+
+
 def _summarize_capped(
     text: str,
     *,
+    kind: str = "day",
     target_tokens: int,
     max_tokens: int,
     config: LCMConfig,
@@ -463,7 +488,7 @@ def _summarize_capped(
             context_length_rescue=attempt_outcomes is not None,
             attempt_outcomes=attempt_outcomes,
             **({"policy_context": _FIRST_DATE_POLICY} if dated else {}),
-            **_summary_controls(config),
+            **{**_summary_controls(config), "timeout": _call_seconds(kind, config)},
         )
         if isinstance(spend_guard, _ContinuationSpendGuard) and spend_guard.refused:
             raise RollupLevel3NotStored(max(1, previous_tokens), reason="continuation spend reserve reached")
@@ -686,6 +711,7 @@ def build_day(
             token.retry.fingerprint = fingerprint
         summary, token_count = _summarize_capped(
             text,
+            kind="day",
             target_tokens=target_tokens,
             max_tokens=max_tokens,
             config=config,
@@ -1037,7 +1063,7 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
         try:
             token.retry.fingerprint = fingerprint
             summary, count = _summarize_capped(
-                text, target_tokens=max_tokens, max_tokens=max_tokens, config=config,
+                text, kind=kind, target_tokens=max_tokens, max_tokens=max_tokens, config=config,
                 summarizer=summarizer, circuit_breaker=circuit_breaker, spend_guard=spend_guard,
             )
         except RollupContextLengthRefused:
@@ -1149,6 +1175,7 @@ def _build_aggregate(
             text = f"[Target {period_kind} {start} ({store.calendar.name})]\n{text}"
         summary, token_count = _summarize_capped(
             text,
+            kind=period_kind,
             target_tokens=max_tokens,
             max_tokens=max_tokens,
             config=config,
@@ -1457,6 +1484,7 @@ def run_rollup_maintenance(
         # The one place a pass turns the configuration into its calendar.
         calendar = RollupCalendar.from_config(config)
         store = RollupStore(dag.db_path, calendar, moves_zone=not continuation or bool(seed))
+        config = store.resolve_first_level(config)
         noted = store.reconcile_calendar()
         if store.zone_lost:
             return 0

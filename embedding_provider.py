@@ -268,6 +268,8 @@ class ProviderNotWarmedUp(EmbeddingProviderError):
 class ProviderCircuitOpen(EmbeddingProviderError):
     """Calls are temporarily blocked after repeated provider failures."""
 
+    last_status: int | None = None  # HTTP status of the failure before the block, if it had one.
+
 
 class ProviderRateLimited(EmbeddingProviderError):
     """The local embedding call-rate guard is temporarily open."""
@@ -545,11 +547,15 @@ class _ResilientProvider:
         self.breaker = breaker or EmbeddingCircuitBreaker()
         self.spend_guard = spend_guard or EmbeddingSpendGuard()
 
+    _last_failure_status: int | None = None
+
     def _guarded(self, call: Callable[[], Any]) -> Any:
         if not self.breaker.allows():
-            raise ProviderCircuitOpen(
+            blocked = ProviderCircuitOpen(
                 f"{self.provider_id} embedding circuit is cooling down"
             )
+            blocked.last_status = self._last_failure_status
+            raise blocked
         if not self.spend_guard.allows():
             raise ProviderRateLimited(
                 f"{self.provider_id} embedding call-rate guard is cooling down"
@@ -564,6 +570,7 @@ class _ResilientProvider:
             # actionable VoyageError on every attempt instead of eventually
             # replacing it with a misleading cooling-down error.
             if not (isinstance(exc, VoyageError) and exc.kind == "auth"):
+                self._last_failure_status = getattr(exc, "status_code", None)
                 self.breaker.record_failure()
             raise
         # A caller handling a definitive rejection can return the error as

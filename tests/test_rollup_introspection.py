@@ -44,7 +44,7 @@ def _ready(store, kind, period_start, scope):
     return token.rollup_id
 
 
-def _assert_zero_shape(block, *, enabled):
+def _assert_zero_shape(block, *, enabled, **more):
     assert block == {
         "enabled": enabled,
         "scope": "rollup-session",
@@ -54,13 +54,15 @@ def _assert_zero_shape(block, *, enabled):
         },
         "oldest_stale_age_seconds": None,
         "last_error": None,
+        **more,
     }
 
 
 def test_lcm_inspect_rollup_block_is_well_formed_when_enabled_and_empty(engine):
     block = json.loads(lcm_tools.lcm_inspect({}, engine=engine))["temporal_rollups"]
 
-    _assert_zero_shape(block, enabled=True)
+    _assert_zero_shape(block, enabled=True, days_built_from=(
+        "all summaries that touch the day (older way); decided by LCM_ROLLUP_FROM_FIRST_LEVEL"))
 
 
 def test_lcm_inspect_rollup_block_is_zeroed_when_feature_is_off(engine):

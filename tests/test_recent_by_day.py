@@ -1027,7 +1027,11 @@ def test_main_rollup_survives_deadline_after_legacy_read(reader, monkeypatch):
 
     monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
     monkeypatch.setattr(recent, "_legacy_response", expire_after_legacy)
-    assert _read(engine, "yesterday")[0] == expected
+    _, result = _read(engine, "yesterday")
+    # The rollup is kept as it is; the day's messages were not checked, and the answer says so first.
+    assert next(iter(result)) == "incomplete"
+    assert "messages of 2026-07-14 was cut off" in result.pop("incomplete")
+    assert result == json.loads(expected)
 
 
 def test_limit_counts_returned_days_and_lists_older_periods(reader):

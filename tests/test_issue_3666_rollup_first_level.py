@@ -220,6 +220,7 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
         "fts_integrity_checked_at:messages_fts": "1796644800.0",
         "fts_integrity_checked_at:nodes_fts": "1796644800.0",
         "fts_stem_state": "ready",
+        "rollup_first_level_store": "1",
         "schema_version": "5",
     }
     rollups = {(row["scope"], row["period_kind"], row["period_start"]): row for row in data["lcm_rollups"]}
