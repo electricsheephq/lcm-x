@@ -1,12 +1,12 @@
 {
-  "source_sha": "4b3751247251bf63a3a38417bd5739f2e46aee9d",
-  "tooling_sha": "4b3751247251bf63a3a38417bd5739f2e46aee9d",
+  "source_sha": "e595a09a5c14e646c5b598b136fea9bdce0fd591",
+  "tooling_sha": "e595a09a5c14e646c5b598b136fea9bdce0fd591",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
   "file_count": 135,
-  "total_bytes": 6137940,
+  "total_bytes": 6151240,
   "files": [
     {
       "path": "LICENSE",
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "5a359298dde1a239445b0759040e4ae8a7443c37464808f559c34af9cad5bda9"
+      "sha256": "325a06bd31ecd736796d1d4724ea55f8985bd29b5fd8a0c0805a294611080ba3"
     },
     {
       "path": "__init__.py",
@@ -110,8 +110,8 @@
     },
     {
       "path": "compaction.py",
-      "bytes": 387424,
-      "sha256": "30f75fe3671baa880edb5f8d41d38c99476587881fc48d839274390999601d64"
+      "bytes": 388162,
+      "sha256": "725c7a3c25a3047c14bc0092a9045bb090dfba1b2bfd49e5cec93abf751f0423"
     },
     {
       "path": "compaction_policy.py",
@@ -180,8 +180,8 @@
     },
     {
       "path": "engine.py",
-      "bytes": 859346,
-      "sha256": "218b59913b3387b8d976b6b65112593f4583ec638b03e33d39d128337821131b"
+      "bytes": 859939,
+      "sha256": "f17ff05531ff010a450f08f102ae982941897160c66b3ef9a29f359de96926f7"
     },
     {
       "path": "engine_registry.py",
@@ -270,8 +270,8 @@
     },
     {
       "path": "host_uid.py",
-      "bytes": 57554,
-      "sha256": "050e816b31a1cb24c050fdce39eb886b861247f36506178095e4d24c3f15ff2c"
+      "bytes": 64016,
+      "sha256": "4cedd2af6305d365b30ab98fc80b4b22a87c6a152101bbfb478f64f07d9b741c"
     },
     {
       "path": "host_uid_emit.py",
@@ -280,8 +280,8 @@
     },
     {
       "path": "identity_anchor.py",
-      "bytes": 147159,
-      "sha256": "34e7ba02f9eba1fcdf7f54bc659dc7592d35e10cee9ed0149f0077e56a02f2e0"
+      "bytes": 152666,
+      "sha256": "456aa4e650005f1449e356257d5c5279b2193aa2adf0bb8476f5dea715d7345e"
     },
     {
       "path": "inactive_record.py",
@@ -401,7 +401,7 @@
     {
       "path": "plugin.yaml",
       "bytes": 921,
-      "sha256": "1a8021e641470029aab267463e80388d8a816a54ada81b384cdc4fac30a03e61"
+      "sha256": "2753642db37def31e28236ac064cf7adce25ddb3d289209c678e51485be21276"
     },
     {
       "path": "plugin_identity.py",
