@@ -195,7 +195,7 @@ from .compaction import (
     CompactionMixin, _LARGER_INPUT_PAUSE_LOCK, _strict_reset_attribution, select_leaf_by_cost, select_oldest_leaf_chunk,
 )
 from .stuck_window import load_keys as load_stuck_window_keys
-from . import leaf_prep
+from . import leaf_prep, native_compaction
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
 from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
@@ -3698,6 +3698,10 @@ class LCMEngine(
     def compress(self, messages, *args, **kwargs):
         # All compaction routes converge here, with the original host list still available.
         outermost = not hasattr(self._rollup_compaction, "scopes")
+        old_item = native_compaction.has_old_item(messages) and not self._bypasses_lcm_context_management()
+        if old_item and kwargs.get("current_tokens"):
+            # #1068: Hermes counted only what it sends beside OpenAI's old item. The whole list decides.
+            kwargs["current_tokens"] = max(kwargs["current_tokens"], count_messages_tokens(messages))
         if outermost:
             self._rollup_compaction.scopes = set()
         try:
@@ -3725,6 +3729,8 @@ class LCMEngine(
                     del self._rollup_compaction.finishing
         if result is messages or not isinstance(result, list):
             return result
+        if old_item:
+            result = native_compaction.without_old_items(result)
         with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
         if not with_api:
             return result

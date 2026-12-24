@@ -74,13 +74,17 @@ def _run_by_lcm(session_id: str) -> bool:
     )
 
 
+def _is_item(entry: Any) -> bool:
+    return isinstance(entry, dict) and entry.get("type") == "compaction"
+
+
 def keep_native_compaction_out(request: Any = None, session_id: str = "", **_: Any) -> dict[str, Any] | None:
     """``llm_request`` middleware: the request without OpenAI's compaction, or None for no change. Never raises."""
     try:
         entries = request.get("context_management") if isinstance(request, dict) else None
         if not isinstance(entries, list):
             return None
-        kept = [entry for entry in entries if not (isinstance(entry, dict) and entry.get("type") == "compaction")]
+        kept = [entry for entry in entries if not _is_item(entry)]
         if len(kept) == len(entries) or not _run_by_lcm(str(session_id or "")):
             return None
         if _host_setting() == "on":
@@ -93,6 +97,27 @@ def keep_native_compaction_out(request: Any = None, session_id: str = "", **_: A
     except Exception as exc:
         logger.debug("LCM-X left the request unchanged: %s", exc)
         return None
+
+
+def _holds_item(row: Any) -> bool:
+    items = row.get("codex_reasoning_items") if isinstance(row, dict) else None
+    return isinstance(items, list) and any(_is_item(item) for item in items)
+
+
+def has_old_item(messages: Any) -> bool:
+    """Whether the list still holds an item OpenAI made before LCM-X kept its compaction out. As long as it does,
+    Hermes sends almost nothing from before it, and counts only what it sends."""
+    return (isinstance(messages, list) and any(_holds_item(row) for row in messages)
+            and _registered is True and _host_setting() in {"auto", ""})
+
+
+def without_old_items(messages: list[Any]) -> list[Any]:
+    """The list without OpenAI's items; Hermes ignores them too when its setting is off. No given row is changed."""
+    return [
+        {**row, "codex_reasoning_items": [item for item in row["codex_reasoning_items"] if not _is_item(item)]}
+        if _holds_item(row) else row
+        for row in messages
+    ]
 
 
 def register(ctx: Any) -> None:
