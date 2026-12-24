@@ -285,8 +285,9 @@ def _environment(monkeypatch, tmp_path, *, env=None, yaml=None):
 @pytest.mark.parametrize("first", [None, False, True], ids=["old store", "merged", "first-level"])
 @pytest.mark.parametrize(("source", "day", "longer"), [
     ("nothing set", 120, 600), ("env 120000", 120, 120), ("env 90000", 90, 90),
-    # older Hermes versions saved their default of 120 into the profile, so that one value there is not a choice
-    ("yaml 120", 120, 600), ("yaml 121", 121, 121), ("yaml 900", 900, 900), ("yaml 120 env 120000", 120, 120),
+    # older Hermes versions often saved their default of 120 into the profile, so that one value there is not a choice
+    ("yaml 120", 120, 600), ("yaml 90", 90, 90), ("yaml 121", 121, 121), ("yaml 900", 900, 900),
+    ("yaml 120 env 120000", 120, 120),
     ("by hand, default", 120, 600), ("by hand, 45000", 45, 45),
 ])
 def test_limit_of_each_call(world, monkeypatch, tmp_path, source, day, longer, first):

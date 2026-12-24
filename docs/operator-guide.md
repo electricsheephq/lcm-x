@@ -1279,10 +1279,9 @@ the older text stays readable.
 default. A week or month that is built from first-level summaries gets 600 seconds,
 unless `LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is set;
 then that limit applies to all of them. Exactly 120 in the Hermes profile counts as
-not set, because older Hermes versions saved that default into every profile they
-wrote. To keep 120 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A
-build makes a second call when the first one fails, and each fallback model adds two
-more.
+not set, because older Hermes versions often saved that default into it. To keep 120
+seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A build makes a second
+call when the first one fails, and each fallback model adds two more.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
 call running into its limit, it is about 4 minutes, and about 20 for a first-level
