@@ -262,7 +262,7 @@ def test_change_to_one_during_the_last_call_of_a_failing_build_gives_the_claim_b
 @pytest.mark.parametrize(("first_level", "kind"), [(False, "week"), (True, "week"), (False, "month")])
 def test_a_week_or_month_gives_its_claim_back_too(make, home, model, first_level, kind):
     _slots(home, 2)
-    engine = make(rollup_from_first_level=first_level)
+    engine = make(rollup_from_first_level=first_level, l3_truncate_tokens=1)
     day = (TODAY.replace(day=1) - timedelta(days=1)).replace(day=15)
     start = day - timedelta(days=day.weekday()) if kind == "week" else day.replace(day=1)
     _leaf(engine, day, "a fact" + PAD)
@@ -434,7 +434,7 @@ def test_rebuild_command_warns_first_and_builds_with_apply(make, home, model, ap
 
 @MODES
 def test_rebuild_command_says_what_no_later_pass_finishes(make, home, model, first_level):
-    engine = make(rollup_from_first_level=first_level)
+    engine = make(rollup_from_first_level=first_level, l3_truncate_tokens=1)
     day = (TODAY.replace(day=1) - timedelta(days=1)).replace(day=15)
     _leaf(engine, day, "a fact" + PAD)
     note = (f"note: no background pass renews rollups here; next, {ORDER}; "
