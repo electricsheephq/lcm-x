@@ -156,6 +156,7 @@ _SCORE_MARGIN = 1e-6
 # With a start or end date the best vectors are looked up in order of rank until enough lie in the
 # range, but no more than this many: then the range is so narrow that a list of it costs less.
 _DATED_LOOKUPS = 12_000
+_LOOKUP_STEP = 1_000
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
 
@@ -2554,7 +2555,7 @@ class VectorStore:
         ranked, scanned, stopped = found
         if stopped:
             return KNNResult(ranked, coverage="bounded", scanned=scanned)
-        return KNNResult(ranked, coverage="full") if ranked else None
+        return KNNResult(ranked, coverage="full") if ranked or dates is not None else None
 
     def _search_in_pieces(
         self, numpy: Any, identity: str, dim: int, query: Sequence[float], k: int,
@@ -2688,7 +2689,7 @@ class VectorStore:
             with _interrupt_read_on_deadline(first, deadline):
                 ranked, all_checked = self._rank_pieces(
                     numpy, first, identity, dim, query, k, scored, piece_rows, chunk=chunk, dates=dates,
-                    written=written, stop_at=stop_at)
+                    written=written, stop_at=stop_at, deadline=deadline)
                 return ranked, scanned, stopped or not all_checked
         except (sqlite3.Error, MemoryError, ValueError, RuntimeError, OSError) as exc:
             if _is_interrupt(exc):
@@ -2722,7 +2723,7 @@ class VectorStore:
         self, numpy: Any, conn: sqlite3.Connection, identity: str, dim: int, query: Sequence[float], k: int,
         scored: Sequence[tuple[bytes, bytes]], piece_rows: int, *, chunk: bool,
         dates: tuple[float | None, float | None] | None = None,
-        written: list[int] | None = None, stop_at: float | None = None,
+        written: list[int] | None = None, stop_at: float | None = None, deadline: float | None = None,
     ) -> tuple[list[tuple[str, float, str]], bool]:
         """Best ``k`` rows that may be shown, scored again one by one; False: the time ended before all were checked.
 
@@ -2780,24 +2781,28 @@ class VectorStore:
             lookups = len(scores) if written is not None else min(_DATED_LOOKUPS, len(scores))
             top = numpy.argpartition(scores, len(scores) - lookups)[len(scores) - lookups:]
             top = rowids[top[numpy.argsort(-scores[top])]].tolist()
-            passed, last = conn.execute(
-                f"""SELECT json_group_array(id), max(place) FROM (
-                    SELECT v.rowid AS id, t.key AS place FROM {source}{shown} LIMIT ?)""",
-                (json.dumps(top), identity, *bounds, k)).fetchone()
-            passed = json.loads(passed)
-            if len(passed) == k:
-                take = last + 1
-            else:
-                if lookups < len(scores):
-                    # When there is no time for the list: those found so far are still the best ones.
-                    all_checked = False
-                    if stop_at is None or _monotonic() < stop_at:
-                        try:
-                            with _interrupt_read_on_deadline(conn, stop_at):
-                                passed, all_checked = list_shown(), True
-                        except sqlite3.Error as exc:
-                            if not _is_interrupt(exc):
-                                raise
+            passed: list[int] = []
+            place = 0
+            # In steps, up to the last quarter of the reserve: those found so far are still the best ones.
+            late = None if deadline is None or stop_at is None else (stop_at + 3 * deadline) / 4
+            while place < lookups and len(passed) < k and (late is None or _monotonic() < late):
+                found, last = conn.execute(
+                    f"""SELECT json_group_array(id), max(place) FROM (
+                        SELECT v.rowid AS id, t.key AS place FROM {source}{shown} LIMIT ?)""",
+                    (json.dumps(top[place:place + _LOOKUP_STEP]), identity, *bounds, k - len(passed))).fetchone()
+                passed += json.loads(found)
+                if len(passed) == k:
+                    take = place + last + 1
+                place = min(place + _LOOKUP_STEP, lookups)
+            if len(passed) < k:
+                all_checked = place == len(scores)
+                if place == lookups < len(scores) and (stop_at is None or _monotonic() < stop_at):
+                    try:
+                        with _interrupt_read_on_deadline(conn, stop_at):
+                            passed, all_checked = list_shown(), True
+                    except sqlite3.Error as exc:
+                        if not _is_interrupt(exc):
+                            raise
                 rowids, scores = keep(passed)
         while True:
             everything = take >= len(scores)
@@ -3468,11 +3473,13 @@ class VectorStore:
             and not self._scan_bounds_requested(scan_max_rows, scan_budget_s)
             and self._reads_pieces(numpy, dtype)
         )
+        nothing_in_range = False
         by_date = time_filtered and conversation_ids is None and source is None and not hide_copies
         if in_pieces and message_columns and (unfiltered or by_date):
             whole = self._search_whole_corpus(
                 numpy, identity, dim, query, k, chunk=True, deadline=deadline, dates=(since, until) if by_date else None)
-            if whole is not None:
+            nothing_in_range = by_date and whole is not None and not whole and whole.coverage == "full"
+            if whole is not None and not nothing_in_range:
                 return whole
             in_pieces = by_date
 
@@ -3550,7 +3557,7 @@ class VectorStore:
             )
         try:
             probed_ids, empty_result = self._read_candidate_window(
-                lambda reader: find_candidates(
+                lambda reader: [] if nothing_in_range else find_candidates(
                     reader, since, until, limit=probe_limit, **({"one_row": True} if in_pieces else {})),
                 scan_deadline,
                 probe=probe,
