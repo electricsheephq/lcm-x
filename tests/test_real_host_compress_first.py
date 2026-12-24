@@ -198,7 +198,7 @@ PROBE = textwrap.dedent(r"""
 """)
 
 
-def play(tmp_path, path, turns, wait=0, **extra):
+def make_home(tmp_path):
     home = tmp_path / "home"
     (home / "plugins").mkdir(parents=True)
     (home / "plugins" / "hermes-lcm-x").symlink_to(REPO_ROOT)
@@ -206,6 +206,11 @@ def play(tmp_path, path, turns, wait=0, **extra):
         "plugins:\n  enabled: [hermes-lcm-x]\ncontext:\n  engine: lcm-x\n"
         "model:\n  default: test/model\n  context_length: 256000\n"
         "memory:\n  memory_enabled: false\n  user_profile_enabled: false\nmodel_catalog:\n  enabled: false\n")
+    return home
+
+
+def play(tmp_path, path, turns, wait=0, **extra):
+    home = make_home(tmp_path)
     python, src = HERMES
     env = {"HOME": str(tmp_path), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path),
            "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1", **extra}

@@ -98,9 +98,7 @@ class AuxiliarySessionMixin:
             auxiliary = agent is not None and _is_auxiliary_agent(agent)
             record = explicit_subagent_lineage(session_id)
             decision = "delegate_child" if not auxiliary and agent is not None and _is_delegate_agent(agent) else "auxiliary"
-            reason = ("background_review" if "background_review" in (
-                getattr(agent, "_memory_write_origin", ""), getattr(agent, "_memory_write_context", "")
-            ) else "toolsets_memory_only") if auxiliary else "subagent_start" if record else (
+            reason = "background_review" if auxiliary else "subagent_start" if record else (
                 "frame_marker" if agent is not None else reason
             )
             parent = parent or record.get("parent_session_id", "") or str(getattr(agent, "_parent_session_id", "") or "")
