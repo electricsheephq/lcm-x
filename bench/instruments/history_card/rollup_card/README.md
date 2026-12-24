@@ -11,7 +11,8 @@ or normal compaction scheduling.
 
 A week or month whose input has at most 512 tokens is stored without a model call.
 The prepared controls switch that off, because their faults sit in the model's
-answers; one control keeps the product's default and scores such a week and month.
+answers; one control sets 512 again, as in the product, and scores such a week and
+month.
 
 ## Run
 

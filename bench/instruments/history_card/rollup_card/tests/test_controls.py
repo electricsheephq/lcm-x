@@ -15,7 +15,7 @@ B2_COUNTS = {
     "mute line 19": (19, 80, 0, 20),
     "relative line 20": (20, 79, 20, 21),
 }
-STORED = "PASS, short periods stored without a call"  # The product's default; the other cases ask for every period.
+STORED = "PASS, short periods stored without a call"  # As in the product (512 tokens); the other cases ask for every period.
 CASES = ("PASS", STORED, "B1", "B2 answer", "B2 none", "B3 week", "B3 month", "B4", "B5", "INCONCLUSIVE",
          "B3 week values", "B3 month values", *B2_COUNTS)
 
