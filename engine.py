@@ -4117,6 +4117,7 @@ class LCMEngine(
             self.__dict__.pop("_hidden_only_streaks", None)
         self._conversation_id = state.conversation_id
         self._record_session_route_names(session_id, state.conversation_id)
+        state = self._lifecycle.adopt_moved_frontier(state, session_id)
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._frontier_holder().bind_frontier(state.current_frontier_store_id)
         self._register_active_engine_binding()

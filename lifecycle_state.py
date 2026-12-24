@@ -451,6 +451,19 @@ class LifecycleStateStore:
         return self.get_by_conversation(conversation_id) if cursor.rowcount == 1 else None
 
     @_synchronized
+    def adopt_moved_frontier(self, state: LifecycleState, session_id: str) -> LifecycleState:
+        """#1250: after ``/handoff`` the session goes on where its compaction stopped under its other proven names."""
+        names = session_route_names(self._conn, state.conversation_id, session_id)
+        reached = max((
+            other.current_frontier_store_id if other.current_session_id == session_id
+            else other.last_finalized_frontier_store_id if other.last_finalized_session_id == session_id
+            and (other.last_reset_at is None or (other.last_finalized_at or 0) >= other.last_reset_at) else 0
+            for other in map(self.get_by_conversation, names) if other is not None), default=0)
+        if reached <= state.current_frontier_store_id:
+            return state
+        return self.advance_frontier(state.conversation_id, session_id, reached) or state
+
+    @_synchronized
     def finalize_session(
         self,
         conversation_id: str | None,
