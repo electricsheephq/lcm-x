@@ -1292,7 +1292,8 @@ It does wait when:
   [no rollup is built by itself](#rollups-one-compression-call), and only a rebuild by
   hand can hold up a compaction), or
   `LCM_SUMMARY_TIMEOUT_MS=120000`, which makes the wait for a first-level week or
-  month shorter but does not end it.
+  month shorter but does not end it. A week or month that needs longer then fails,
+  and LCM-X tries it again after an hour, later after up to a day.
 
 One worker builds the rollups of all chats of a process, so a hanging week holds up
 the other chats' rollups for as long.
@@ -1374,8 +1375,10 @@ ready/stale/building/failed counts for each period kind, oldest stale age,
 and the last error. `/lcm rollups` renders the same data as a
 table. Both paths are read-only and make no LLM calls. When the feature is off
 or its tables are empty, the block remains present with zero counts and null
-age/error values so monitoring consumers do not need a second schema. The one
-extra field, `automatic_builds`, appears only while
+age/error values so monitoring consumers do not need a second schema. A few
+fields are not always there. `days_built_from` is missing while rollups are off, no
+session is bound or the store cannot be read. `time_zone` is there only with local
+days. `automatic_builds` appears only while
 [one compression call at a time](#rollups-one-compression-call) keeps rollups
 from being built by themselves.
 

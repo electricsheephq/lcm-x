@@ -2191,16 +2191,23 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         target_date = calendar.day(datetime.now(timezone.utc))
 
     if one_slot and not apply:
-        longest = rollup_builder.longest_build_seconds(
-            "day" if kind == "day" else "week", resolve_first_level(engine._dag.connection, engine._config))
+        conn, timing = engine._dag.connection, []
+        try:
+            if conn is not None:  # a closed or unreadable store: the warning comes without a time
+                longest = rollup_builder.longest_build_seconds(
+                    "day" if kind == "day" else "week", resolve_first_level(conn, engine._config))
+                timing = [
+                    f"time_per_period: about {longest / 60:g} minutes if every call runs into its limit, sometimes "
+                    "much longer: when Hermes falls back to another provider, an answer keeps streaming, or it is too "
+                    "long and is summarised again"]
+        except sqlite3.Error:
+            pass
         return "\n".join([
             "LCM temporal rollup rebuild",
             "status: not started",
             "warning: auxiliary.compression.max_concurrency is 1, so a compaction that starts during this rebuild "
             "may have to wait until the rebuild ends",
-            f"time_per_period: about {longest / 60:g} minutes if every call runs into its limit, sometimes much longer: "
-            "when Hermes falls back to another provider, an answer keeps streaming, or it is too long and is summarised "
-            "again",
+            *timing,
             f"note: to rebuild anyway, run `/lcm rollups rebuild {kind} {target_date.isoformat()} apply`",
             *([] if kind == "day" else [
                 f"note: no background pass renews rollups here, so rebuild {_ONE_SLOT_REBUILD_ORDER}",

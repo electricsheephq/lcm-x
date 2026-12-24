@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import db_bootstrap, escalation, rollup_builder, rollup_store, tools
+from hermes_lcm import command, db_bootstrap, escalation, rollup_builder, rollup_store, tools
 from hermes_lcm.command import _rollups_rebuild_text, handle_lcm_command
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
@@ -403,6 +403,21 @@ def test_the_one_slot_warning_names_the_time_for_this_store(world, monkeypatch, 
     assert "status: not started" in text
     assert f"time_per_period: about {minutes} minutes if every call runs into its limit, sometimes much longer" in text
     assert world.calls == [] and list(world.dag.connection.iterdump()) == before
+
+
+@pytest.mark.parametrize("state", ["closed", "unreadable"])
+def test_the_one_slot_warning_comes_without_a_time_when_the_store_cannot_be_read(world, monkeypatch, tmp_path, state):
+    (tmp_path / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    if state == "closed":
+        world.dag.close()
+    else:
+        def refuse(connection, config):
+            raise sqlite3.OperationalError("disk I/O error")
+        monkeypatch.setattr(command, "resolve_first_level", refuse)
+    text = world.rebuild("week", MONDAY.isoformat())
+    assert "status: not started" in text and "warning: auxiliary.compression.max_concurrency is 1" in text
+    assert "time_per_period" not in text and "note: to rebuild anyway" in text
 
 
 # -- what a long build shares with the live chat ---------------------------------------------------------------------
