@@ -6,6 +6,7 @@ through Hermes' ``llm_request`` middleware, but only for its own chats and never
 """
 import copy
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -99,6 +100,12 @@ def test_an_error_leaves_the_request_alone(lcm, monkeypatch):
 
     monkeypatch.setattr(lcm.module("native_compaction"), "resolve_active_lcm_engine", broken)
     assert lcm.send(request(ENTRY)) == request(ENTRY)
+
+
+def test_the_manifest_declares_the_middleware(lcm):
+    manifest = (Path(lcm.module("native_compaction").__file__).parent / "plugin.yaml").read_text(encoding="utf-8")
+    assert [kind for kind, _ in lcm.middleware] == ["llm_request"]
+    assert "\nprovides_middleware:\n  - llm_request\n" in manifest  # the catalog asks for every kind it registers
 
 
 def test_doctor_and_log_use_the_same_words(lcm, caplog):
