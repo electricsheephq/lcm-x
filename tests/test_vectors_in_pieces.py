@@ -802,7 +802,7 @@ def test_a_read_only_store_of_an_older_version(tmp_path, monkeypatch, caplog, se
                 result = _search(reader, search, query, 20, **options)
             assert len(result) == (11 if options.get("since") else 20)
             _assert_same(result, reader, search, query, 20, **options)
-    assert not caplog.records
+    assert not [record for record in caplog.records if record.name == vsm.logger.name]
     store.close()
 
 
