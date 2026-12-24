@@ -1113,9 +1113,10 @@ positive guard budget of at most twice the builds-per-pass setting therefore
 allows no follow-up pass, and above that the number of follow-ups depends on
 the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
 anything is retried once, and a follow-up pass that makes no progress ends the
-chain. A pass that stops with only weeks and months left, other than early
-retries, requests no follow-up; they wait for a later pass, such as a session
-bind, a later compaction or a reader's request. Rows marked failed still wait for the
+chain. Where rollups are not built from first-level summaries, a pass that
+stops with only weeks and months left, other than early retries, requests no
+follow-up; they wait for a later pass, such as a session bind, a later
+compaction or a reader's request. Rows marked failed still wait for the
 cooldown, while deferred or reclaimed builds leave rows stale and may use their
 one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard

@@ -1,3 +1,4 @@
-- Fix: Where rollups are built from first-level summaries (#3666), the work after a compaction goes on after a slow build
-  until all closed days, weeks and months have been tried, as on stores that build the older way. Before, it stopped after
-  one build that took longer than 5 seconds, and a chat that compacts rarely fell further and further behind.
+- Fix: Where rollups are built from first-level summaries (#3666), a build that takes longer than 5 seconds no longer
+  ends the work after a compaction while other closed days, weeks or months wait. Before, it could end there, and a chat
+  that compacts rarely fell further and further behind. The limit on summary calls and a failing model still end it; the
+  rest waits for a later pass.
