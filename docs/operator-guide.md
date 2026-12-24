@@ -1439,6 +1439,38 @@ all. Codex and GPT models work with LCM-X in Hermes' default runtime: unset
 another mode or unset it. The change takes effect in the next session, so
 start a new one.
 
+### OpenAI's own compaction (`compression.codex_responses_native`)
+
+With a Codex sign-in, Hermes 1.0.3 and newer asks OpenAI by default
+(`auto`) to compact the chat 8,192 tokens before LCM-X would. If that
+happens, LCM-X makes almost no summaries, and older messages leave the
+request without a summary ([#1068](https://github.com/electricsheephq/lcm-x/issues/1068)).
+LCM-X's store keeps every message either way.
+
+LCM-X takes this one instruction out of each request of the chats it runs,
+through Hermes' `llm_request` middleware. It does not change your Hermes
+config. Sub-agents, sessions LCM-X ignores and chats with another context
+engine keep OpenAI's compaction.
+
+| `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor` |
+|---|---|---|
+| not set, or `auto` | LCM-X keeps OpenAI's compaction out | `pass kept out of the chats LCM-X runs` |
+| `false` | Hermes does not ask OpenAI | `pass off by your own setting` |
+| `true` | Your choice: OpenAI compacts first, and LCM-X makes almost no summaries. LCM-X says so once in the log | `warn on by your own setting` |
+
+If the line says `warn this Hermes cannot keep it out`, set the option to
+`false` and restart Hermes.
+
+A chat that OpenAI already compacted before you updated LCM-X still holds
+OpenAI's sealed item. Until LCM-X compacts that chat again, the model sees
+the item, your newer messages, and only part of the older ones. LCM-X
+compacts when the messages in the chat reach its limit, and then puts its
+own summaries in the item's place. To do it at once, send `/compress`.
+
+One request is not covered: when a turn reaches Hermes' limit of model
+calls, Hermes asks for a closing answer without calling the middleware.
+OpenAI may compact that one request. Nothing of it stays in the chat.
+
 ### Preset inspection and dry-run suggestions
 
 Model-aware presets are inspectable, but they are not automatic live config

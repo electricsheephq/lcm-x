@@ -94,6 +94,18 @@ information. For an explicit opt-in on a small host:
 export LCM_EMBEDDINGS_ENABLED=true
 ```
 
+### OpenAI's own compaction (a Hermes setting)
+
+`compression.codex_responses_native` belongs to Hermes, not to LCM-X. With a
+Codex sign-in its default `auto` asks OpenAI to compact the chat a little before
+LCM-X would. LCM-X takes that instruction out of the requests of its own chats,
+so `auto` and `false` both work. With an explicit `true` LCM-X leaves it in and
+makes almost no summaries; set it to `false` and restart Hermes to change that.
+The `openai_own_compaction` line of `/lcm doctor` shows which case applies. A
+chat OpenAI compacted before the update gets LCM-X's summaries back at its next
+compaction; `/compress` does it at once. Details:
+[operator guide](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md).
+
 ### Free cloud embeddings (Voyage AI)
 
 Local FastEmbed stays the default and needs no account. Voyage AI offers every
