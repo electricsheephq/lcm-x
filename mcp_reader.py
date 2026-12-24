@@ -36,6 +36,7 @@ from . import embedding_provider, retrieval_core, schemas, tokens, tools
 from .command import _resolve_storage_dtype, _resolve_store_dim
 from .config import LCMConfig
 from .ingest_protection import embedding_provider_requires_privacy
+from .message_content import own_letters
 from .readonly_store import (
     ReadOnlyLifecycleStateStore,
     ReadOnlyMessageStore,
@@ -480,7 +481,7 @@ class StoreReader:
                 with self._open_call() as (engine, context):
                     args = unqualify_inputs(arguments or {}, context["store_uuid"])
                     args = self._apply_defaults(name, args, engine)
-                    raw = getattr(tools, name)(args, engine=engine)
+                    raw = own_letters(getattr(tools, name)(args, engine=engine))
             except StoreOfflineError as exc:
                 self._evict_pooled_vector_store()
                 raw = json.dumps({"error": str(exc)})

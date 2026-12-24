@@ -512,18 +512,12 @@ def _select_expand_query_evidence_budget(
     return evidence
 
 def _serialized_context_token_count(blocks: list[dict[str, Any]]) -> int:
+    from .message_content import own_letters
     from .tokens import count_tokens
 
-    # Budget against the encoding the caller actually receives. Every
-    # ``lcm_expand_query`` return goes out as ``json.dumps(payload)`` with the
-    # default ``ensure_ascii=True``, which escapes non-ASCII to ``\uXXXX`` (a
-    # surrogate pair, 12 characters, per astral emoji). Counting an
-    # ``ensure_ascii=False`` serialization here under-counts CJK/emoji evidence
-    # by a multiple, so the emitted payload can overrun ``context_max_tokens``
-    # while ``context_tokens`` reports it inside budget. ASCII evidence is
-    # byte-identical under both encodings, so this only tightens the
-    # non-ASCII case.
-    return count_tokens(json.dumps(blocks))
+    # Budget against the encoding the caller actually receives: dispatch sends
+    # each printable character as itself (#2376).
+    return count_tokens(own_letters(json.dumps(blocks)))
 
 
 def continuations(

@@ -222,6 +222,7 @@ from .message_content import (
     canonical_value,
     decode_canonical_content,
     normalize_content_value,
+    own_letters,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
 )
@@ -7366,7 +7367,7 @@ class LCMEngine(
                 if answer is None:
                     raise
                 return json.dumps({"error": answer})
-            return canonical_text(result)
+            return own_letters(canonical_text(result))
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def resolve_message_key(self, key: str) -> str | None:
