@@ -227,23 +227,25 @@ def test_a_group_of_equal_vectors_at_the_edge_is_complete(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("search", SEARCHES)
 def test_hidden_sources_do_not_take_the_places_of_shown_ones(tmp_path, monkeypatch, search):
-    """Nearly all of the best 200 are archived, deleted or suppressed."""
+    """All but two of the best 200 are archived, deleted or suppressed: the search goes on behind them."""
     store = _open(tmp_path / "lcm.db")
     query = np.eye(DIM)[0]
     with store._write_transaction():
         for number in range(1, 2_001):
             angle = number / 2_000
             _add(store.connection, number, [np.cos(angle), np.sin(angle)] + [0.0] * (DIM - 2),
-                 archived=int(number < 1_900 and number % 3 == 0))
+                 archived=int(number < 1_900 and number not in (10, 20) and number % 3 == 0))
         table, key = ("messages", "store_id") if search == "knn_chunks" else ("summary_nodes", "node_id")
-        store.connection.execute(f"DELETE FROM {table} WHERE {key} < 1900 AND {key} % 3 = 1")
+        store.connection.execute(f"DELETE FROM {table} WHERE {key} < 1900 AND {key} NOT IN (10, 20) AND {key} % 3 = 1")
         if search == "knn":
-            store.connection.execute("UPDATE summary_nodes SET suppressed_at = 1 WHERE node_id < 1900 AND node_id % 3 = 2")
+            store.connection.execute("UPDATE summary_nodes SET suppressed_at = 1 "
+                                     "WHERE node_id < 1900 AND node_id NOT IN (10, 20) AND node_id % 3 = 2")
         else:
-            store.connection.execute("UPDATE lcm_chunk_meta SET archived = 1 WHERE store_id < 1900 AND store_id % 3 = 2")
+            store.connection.execute("UPDATE lcm_chunk_meta SET archived = 1 "
+                                     "WHERE store_id < 1900 AND store_id NOT IN (10, 20) AND store_id % 3 = 2")
     _pieces(monkeypatch, 100, 2)
     result = _search(store, search, query, 5)
-    assert [int(row[0].partition(":")[0]) for row in result] == [1900, 1901, 1902, 1903, 1904]
+    assert [int(row[0].partition(":")[0]) for row in result] == [10, 20, 1900, 1901, 1902]
     _assert_same(result, store, search, query, 5)
     store.close()
 
