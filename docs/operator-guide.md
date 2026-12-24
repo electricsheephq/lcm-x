@@ -1261,10 +1261,13 @@ setting decided it; `lcm_inspect` has the same field.
 
 **How exact a day is.** A day's rollup is only as exact as the first-level
 summaries under it. By default LCM-X writes one for about 24,000 tokens of
-conversation (`LCM_LEAF_CHUNK_TOKENS`). A busy day has several, and most of them
-belong to that day alone. In a quieter chat one of them covers several days. Its
-facts can then stand under any of these days, mostly without their date. The older
-way has the same limit.
+conversation (`LCM_LEAF_CHUNK_TOKENS`). Below about 24,000 tokens a day, one
+summary covers two or more days, and up to about twice that, many still cross
+midnight. Their facts can then stand under any of these days, mostly without their
+date, and the text can name the rollup's own day above them. The older way has the
+same limit. A smaller value makes each later summary cover less, for more model
+calls; it was not tested on a quiet chat. A day gets no rollup before a compaction
+has summarised it.
 
 Do not switch a new store to `false` and later back to unset. The days that were
 built the older way then hold up their week and month until you rebuild those days,
