@@ -3564,6 +3564,7 @@ class LCMEngine(
                     logger.debug("LCM stopped user tail still mutable; defer to completed-turn catch-up")
                     return
                 try:
+                    active_engine._store_sent_meanwhile(messages)
                     active_engine.ingest(messages, **host_view)
                 finally:
                     active_engine.note_turn_complete()

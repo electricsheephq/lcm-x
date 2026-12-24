@@ -18,6 +18,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from itertools import takewhile
 from pathlib import Path
 
 from .engine_registry import live_bound_session_ids
@@ -464,6 +465,33 @@ class HostCompareMixin:
         except Exception as exc:
             _say("the parts of a joined message could not be stored one by one", exc)
             return 0
+
+    def _store_sent_meanwhile(self, messages) -> None:
+        """Before the list of a stopped turn is stored: what ``hermes send`` or a cron job wrote into the chat while the turn
+        ran is not in that list, and it stands before the rows of the turn that are new (or the comparison would put it behind)."""
+        try:
+            if not self._host_compare_on() or not self._uid_recognition_allowed():
+                return
+            path, conn, names = self._state_db_path(), self._store.connection, {
+                uid for message in messages for uid in (message.get("message_uid"), *(message.get("_absorbed_message_uids") or ()))}
+            state, lineage = _read_state(conn, "host_compared:" + _tag(path)), self._host_uid_lineage_key()[0]
+            if state is None or not lineage:
+                return
+            with closing(_open(path)) as host:
+                if not _readable(host) or not (info := _session(host, self._session_id)):
+                    return
+                rows = sorted(_one_row(
+                    host, "SELECT json_group_array(json_array(id, message_uid)) FROM (SELECT id, message_uid FROM messages WHERE session_id=? AND id>? "
+                    "AND role IN ('user','assistant','tool') AND NOT COALESCE(_compressed_summary,0) ORDER BY id DESC LIMIT ?)", self._session_id, state["begin"], _FEW), reverse=True)
+                known = _known(conn, lineage, {uid for _id, uid in rows if _valid_uid(uid)})
+                new = list(takewhile(lambda row: _valid_uid(row[1]) and row[1] not in known, rows))[::-1]
+                sent = list(takewhile(lambda row: row[1] not in names, new))
+                if not 0 < len(sent) < len(new) < len(rows):
+                    return
+                rows = host.execute("SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps([row_id for row_id, _uid in sent]),)).fetchall()
+            _store_rows(self, path, info, rows)
+        except Exception as exc:
+            _say("what was sent into a stopped turn could not be stored before it", exc)
 
     def _enqueue_host_compare(self, *, left="") -> None:
         """Compare off the turn. ``left``: a session whose turn was cut, so that no list may follow."""
