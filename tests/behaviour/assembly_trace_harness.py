@@ -514,6 +514,9 @@ def observe(case: Scenario, root: Path) -> Trace:
             host_db.execute("INSERT INTO sessions VALUES ('S', NULL, NULL)")
         with context(root, window=case.window, conversation_id='trace-conversation', **settings) as engine:
             system, tail, retained = setup(engine, case, patch)
+            # The comparison with Hermes' rows (#3805) runs beside the turn. Let it end, or one of its reads falls into some recordings.
+            jobs = importlib.import_module('hermes_lcm.maintenance_scheduler')._HOST_ROW_RECOVERY_SCHEDULER
+            jobs.drain({*jobs._queued_keys, *jobs._active_keys, *jobs._deferred_jobs}, 60)
             inputs = [system, tail, retained, getattr(engine, '_pending_context_anchor_messages', None)]
             events.append('input aliases ' + encoded(canonical.graph(inputs)))
             events.append('input before ' + canonical.compact(inputs))
