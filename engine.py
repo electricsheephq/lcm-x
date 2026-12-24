@@ -3729,7 +3729,7 @@ class LCMEngine(
                     del self._rollup_compaction.finishing
         if result is messages or not isinstance(result, list):
             return result
-        if old_item:
+        if old_item and self._last_compression_status == "compacted":  # the summaries now hold what the item held
             result = native_compaction.without_old_items(result)
         with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
         if not with_api:
