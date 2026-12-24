@@ -2283,6 +2283,7 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                 period_start,
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
+                **({"hermes_home": str(getattr(engine, "_hermes_home", "") or "")} if period_kind == "day" else {}),
             )
             row, moved = readback(period_kind, period_key)
             outcome, detail = _classify_rollup_build_outcome(result, row)
