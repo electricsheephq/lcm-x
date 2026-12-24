@@ -451,33 +451,29 @@ class LifecycleStateStore:
         return self.get_by_conversation(conversation_id) if cursor.rowcount == 1 else None
 
     @_synchronized
-    def adopt_moved_frontier(self, state: LifecycleState, session_id: str) -> LifecycleState:
-        """#1250: a session that goes on under another name starts behind the newest message its summaries cover.
+    def resume_behind_own_summary(self, state: LifecycleState, session_id: str) -> LifecycleState:
+        """#1250: a session that comes back starts behind the newest message that its newest summary covers.
 
-        Rows under one of its other names (``/handoff``, or a terminal chat opened in Desktop) show the move. The
-        summaries tell the position, not the row of the other conversation: that may name the next session by now."""
-        owners = provisional_publication_owners(self._conn, state.conversation_id, session_id, []).get(session_id)
-        row = self._conn.execute(
-            """
-            WITH other AS MATERIALIZED (
-                SELECT value FROM json_each(:owners) WHERE EXISTS (
-                    SELECT 1 FROM messages WHERE conversation_id = value AND session_id = :session)
-            )
-            SELECT (
-                SELECT MAX(m.store_id) FROM json_each(node.source_ids) AS source
-                CROSS JOIN messages AS m ON m.store_id = source.value
-                WHERE m.session_id = :session AND (m.conversation_id = :conversation OR m.conversation_id IN other)
-            ) AS reached
-            FROM summary_nodes AS node
-            WHERE node.session_id = :session AND node.source_type = 'messages'
-              AND EXISTS (SELECT 1 FROM other) AND reached IS NOT NULL
-            ORDER BY node.node_id DESC LIMIT 1
-            """,
-            {"owners": json.dumps(owners or []), "session": session_id, "conversation": state.conversation_id},
-        ).fetchone()
-        if row is None or row[0] <= state.current_frontier_store_id:
+        The row of the conversation cannot tell where that is after another session used the conversation (``/new``,
+        then back to the old chat) or when this session goes on under another of its names (``/handoff``). Started
+        too low, a leaf covers those messages a second time, and the publication refuses the paid summary."""
+        if not identity_anchor_enabled():
             return state
-        return self.advance_frontier(state.conversation_id, session_id, row[0]) or state
+        names = provisional_publication_owners(self._conn, state.conversation_id, session_id, []).get(session_id, [])
+        reached, = self._conn.execute(
+            """
+            SELECT MAX(m.store_id) FROM json_each((
+                SELECT source_ids FROM summary_nodes WHERE session_id = :session AND source_type = 'messages'
+                ORDER BY node_id DESC LIMIT 1
+            )) AS source CROSS JOIN messages AS m ON m.store_id = source.value
+            WHERE m.session_id = :session AND (TRIM(COALESCE(m.conversation_id, '')) IN ('', :conversation)
+                OR m.conversation_id IN (SELECT value FROM json_each(:names)))
+            """,
+            {"session": session_id, "conversation": state.conversation_id, "names": json.dumps(names)},
+        ).fetchone()
+        if (reached or 0) <= state.current_frontier_store_id:
+            return state
+        return self.advance_frontier(state.conversation_id, session_id, reached) or state
 
     @_synchronized
     def finalize_session(

@@ -7,6 +7,7 @@ import sqlite3
 import pytest
 
 from hermes_lcm import engine as engine_module
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import session_route_names
 from tests.invariants.test_issue_1250_publication_reown import (
     EARLY, LATER, SESSION, _coverage, _digests, _owners, _rows,
@@ -148,6 +149,66 @@ def test_position_of_the_last_compaction_moves_with_the_chat(open_engine, calls,
     sources = [sid for node in engine._dag.get_session_nodes(SESSION) if node.source_type == "messages" for sid in node.source_ids]
     assert sorted(sources) == list(range(1, len(sent)))  # every message but the kept one, each once
     assert len(calls) == len(routes)
+
+
+@pytest.mark.parametrize("ended", [True, False], ids=["ended", "never-ended"])
+@pytest.mark.parametrize("whole_list", [False, True], ids=["kept-list", "whole-list"])
+def test_a_chat_goes_on_after_new_and_back(open_engine, calls, whole_list, ended):  # noqa: F811
+    """``/new`` and then ``/resume`` in one messaging chat: a gateway ends the old session, without a reset."""
+    sent = talk("Is the backup on?", "Done.", "And the logs?", "Rotated weekly.", "Is the cache on?", "Done.")
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    host = list(engine.compress(list(sent)))
+    if ended:
+        engine.on_session_end(SESSION, [dict(row) for row in host])
+    between = open_engine()
+    bind(between, TELEGRAM, "the-next-chat")
+    between.ingest(talk("Is the backup on?", "Done."))
+    between.on_session_end("the-next-chat", talk("Is the backup on?", "Done."))
+    engine = open_engine()
+    bind(engine, TELEGRAM)
+    turn = talk("And number 6?", "Done.", "Is that all?", "Done.", start=len(sent))
+    engine.compress((list(sent) if whole_list else host) + turn)
+    assert engine.last_compression_status == "compacted"
+    assert _digests(_rows(engine)) == _digests(sent + turn)
+    sources = [sid for node in engine._dag.get_session_nodes(SESSION) for sid in node.source_ids]
+    texts = {row["store_id"]: row["content"] for row in engine._store.get_session_messages(SESSION)}
+    assert len(sources) == len(set(sources)) and [texts[sid] for sid in sorted(sources)] == [
+        row["content"] for row in (sent + turn)[:-1]]
+    assert len(calls) == 2
+
+
+def test_a_reset_that_keeps_the_summaries_keeps_the_position(open_engine, calls):  # noqa: F811
+    """#2048: with retention -1 a reset deletes no summary, and the session comes back behind them."""
+    sent = talk("Is the backup on?", "Done.", "And the logs?", "Rotated weekly.", "Is the cache on?", "Done.")
+    engine = open_engine(new_session_retain_depth=-1)
+    bind(engine, TELEGRAM)
+    host = list(engine.compress(list(sent)))
+    engine.on_session_end(SESSION, [dict(row) for row in host])
+    engine.on_session_reset()
+    engine = open_engine(new_session_retain_depth=-1)
+    bind(engine, TELEGRAM)
+    engine.compress(sent + talk("And number 6?", "Done.", start=len(sent)))
+    assert engine.last_compression_status == "compacted"
+    assert [node.source_ids for node in engine._dag.get_session_nodes(SESSION)] == [[1, 2, 3, 4, 5], [6, 7]]
+
+
+def test_a_summary_of_another_conversation_moves_no_position(open_engine):  # noqa: F811
+    """Without proof the summaries that a session has under another conversation say nothing about this one."""
+    first = open_engine()
+    bind(first, OTHER)
+    first.ingest(list(EARLY))
+    second = open_engine()
+    bind(second, TELEGRAM)
+    second.ingest(EARLY + LATER)
+    own = [sid for sid, owner in _owners(second).items() if owner == TELEGRAM]
+    second._dag.add_node(SummaryNode(session_id=SESSION, depth=0, summary="Cobalt summary.", source_ids=own, source_type="messages"))
+    back = open_engine()
+    bind(back, OTHER)
+    assert own and back._lifecycle.get_by_conversation(OTHER).current_frontier_store_id == 0
+    again = open_engine()
+    bind(again, TELEGRAM)
+    assert again._lifecycle.get_by_conversation(TELEGRAM).current_frontier_store_id == max(own)
 
 
 def test_moved_rows_stay_with_their_owner_without_the_identity_anchor(open_engine, calls, monkeypatch):  # noqa: F811
