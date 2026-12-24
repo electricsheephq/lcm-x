@@ -1190,15 +1190,15 @@ class DelegateChildMixin:
             del frame
         return None
 
-    def _host_session_parent(self, session_id: str, column: str = "source") -> tuple[str, str]:
-        """``(parent_session_id, column)`` of the host state.db row, read-only; ``("", "")`` when unknown."""
+    def _host_session_parent(self, session_id: str) -> tuple[str, str]:
+        """``(parent_session_id, source)`` of the host state.db row, read-only; ``("", "")`` when unknown."""
         try:
             path = self._state_db_path({})
             if not path.exists():
                 return "", ""
             conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
             try:
-                row = conn.execute(f"SELECT parent_session_id, {column} FROM sessions WHERE id = ? LIMIT 1",
+                row = conn.execute("SELECT parent_session_id, source FROM sessions WHERE id = ? LIMIT 1",
                                    (session_id,)).fetchone()
             finally:
                 conn.close()
@@ -1211,28 +1211,43 @@ class DelegateChildMixin:
         """#3550: the helper of Hermes' clean-up before a turn names neither the chat's platform nor its key.
 
         It binds as "cli" under the session id. Read both from the host's session row before the first store, so an
-        ignore or stateless pattern still holds, and the chat's own agent finds the rows in its own conversation."""
+        ignore or stateless pattern still holds, and the chat's own agent finds the rows in its own conversation.
+        While they are not known, LCM-X stores nothing: Hermes' own compressor takes the call, and the next one tries
+        again. A missing row counts as not known, since the host has just read the chat's messages through it."""
         if self._session_platform != "cli" or \
                 getattr(self._delegate_child_agent(session_id), "platform", "") != _CLEANUP_HELPER_PLATFORM:
             return
-        platforms = [self._host_session_parent(session_id)[1]]
-        if platforms[0] in ("local", "gui"):  # a chat of the person's own surfaces, named in created_source
-            created = self._host_session_parent(session_id, "created_source")[1]
-            # An old row lacks it: then any of them may be the excluded one.
-            platforms = [created] if created not in ("", "local", "unknown") else ["cli", "desktop", "tui", "acp"]
-        platforms = [_HOST_SURFACES.get(name, name) for name in platforms]
-        platform = next((name for name in platforms if self._session_id_matches_lcm_bypass_filters(
-            session_id, platform=name)), platforms[0])
-        if platform and platform != self._session_platform:
-            self._session_platform = platform
+        conversation_id = self._conversation_id
+        try:
+            conn = sqlite3.connect(self._state_db_path({}).resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            finally:
+                conn.close()
+            if row is None:
+                raise LookupError("the host has no row of this session")
+            source, created, key = (str(row[name] or "") if name in row.keys() else ""  # an older host lacks a column
+                                    for name in ("source", "created_source", "session_key"))
+            platforms = [source or "cli"]
+            if source in ("local", "gui"):  # a chat of the person's own surfaces, named in created_source
+                # An old row lacks it: then any of them may be the excluded one.
+                platforms = [created] if created not in ("", "local", "unknown") else ["cli", "desktop", "tui", "acp"]
+            platforms = [_HOST_SURFACES.get(name, name) for name in platforms]
+            self._session_platform = next((name for name in platforms if self._session_id_matches_lcm_bypass_filters(
+                session_id, platform=name)), platforms[0])
             self._refresh_session_filters()
-        key = self._host_session_parent(session_id, "session_key")[1]
-        if key and key != self._conversation_id:
-            if self._conversation_id == session_id:  # the helper's own bind; left open, it hides the chat's position
-                state = self._lifecycle.get_by_conversation(session_id)
-                self._lifecycle.finalize_session(session_id, session_id, state.current_frontier_store_id if state else 0)
-            self._bind_lifecycle_state(session_id, conversation_id=key)
-            self._schedule_ingest_cursor_reconciliation()
+            if key and key != conversation_id:
+                if conversation_id == session_id:  # the helper's own bind; left open, it hides the chat's position
+                    state = self._lifecycle.get_by_conversation(session_id)
+                    self._lifecycle.finalize_session(
+                        session_id, session_id, state.current_frontier_store_id if state else 0)
+                self._bind_lifecycle_state(session_id, conversation_id=key)
+                self._schedule_ingest_cursor_reconciliation()
+        except Exception:
+            self._session_platform, self._conversation_id, self._session_stateless = "cli", conversation_id, True
+            logger.warning("LCM could not tell which chat Hermes' clean-up works on, so it stores nothing in this call",
+                           exc_info=True)
 
     def _delegate_child_link(self, session_id: str, *, platform: str = "",
                              require_agent: bool = False) -> Optional[Dict[str, str]]:

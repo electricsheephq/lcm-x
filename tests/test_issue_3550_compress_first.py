@@ -195,6 +195,61 @@ def test_what_runs_as_a_terminal_chat_is_excluded_as_one(engines, session_id):
     assert stored(engine, session_id) == []
 
 
+def fail_once(engine, monkeypatch, home, failure):
+    """Hermes' database is away, or lacks the row, or the bind fails; the returned call ends it."""
+    if failure == "no file":
+        (home / "state.db").rename(home / "away.db")
+        return lambda: (home / "away.db").rename(home / "state.db")
+    if failure == "no row":
+        def rename(old, new):
+            with sqlite3.connect(home / "state.db") as db:
+                db.execute("UPDATE sessions SET id = ? WHERE id = ?", (new, old))
+        rename("chat", "other")
+        return lambda: rename("other", "chat")
+
+    def bind(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(engine._lifecycle, "bind_session", bind)
+    return lambda: monkeypatch.delattr(engine._lifecycle, "bind_session")
+
+
+@pytest.mark.parametrize("failure", ["no file", "no row", "bind"])
+@pytest.mark.parametrize("first", ["compress", "turn"])
+@pytest.mark.parametrize("excluded", [True, False])
+def test_a_chat_that_could_not_be_read_is_left_alone_until_the_next_call(
+        engines, tmp_path, monkeypatch, failure, first, excluded):
+    rows = chat(160)
+    engine = engines(ignore_session_patterns=["telegram"] if excluded else [])
+    agent = helper(engine, "chat", "clean-up")
+    end = fail_once(engine, monkeypatch, tmp_path / "home", failure)
+    getattr(agent, first)(rows)
+    assert stored(engine, "chat") == [] and engine._dag.get_session_node_count("chat") == 0
+    end()
+    agent.compress(rows)
+    assert stored(engine, "chat") == ([] if excluded else tags(rows))
+    assert {row["conversation_id"] for row in engine._store.get_session_messages("chat")} == (set() if excluded else {KEY})
+    assert engine._session_platform == "telegram" and engine._conversation_id == KEY
+
+
+def test_a_helper_that_never_learns_its_chat_stores_nothing_when_it_ends(engines, tmp_path, monkeypatch):
+    engine = engines()
+    agent = helper(engine, "chat", "clean-up")
+    fail_once(engine, monkeypatch, tmp_path / "home", "no file")
+    agent.close(agent.compress(chat(160)))
+    assert stored(engine, "chat") == []
+
+
+def test_an_older_hermes_without_the_created_source_column(engines, tmp_path):
+    with sqlite3.connect(tmp_path / "home" / "state.db") as db:
+        db.execute("ALTER TABLE sessions DROP COLUMN created_source")
+    engine = engines()
+    helper(engine, "chat", "clean-up").compress(chat(160))
+    assert len(stored(engine, "chat")) == 160 and engine._conversation_id == KEY
+    out = engines(ignore_session_patterns=["desktop"])
+    helper(out, "app", "clean-up").compress(chat(160))
+    assert stored(out, "app") == []
+
+
 def test_only_the_clean_ups_helper_takes_the_platform_from_hermes(engines):
     """A chat from another surface that goes on in the terminal is a terminal chat, also with few tools."""
     engine = engines(ignore_session_patterns=["telegram"])
