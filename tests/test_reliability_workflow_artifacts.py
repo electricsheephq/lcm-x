@@ -98,9 +98,14 @@ def test_latency_job_hands_its_failed_tests_to_the_alarm(tmp_path, capsys):
     assert "needs: [compare, latency]" in alarm
     assert '-m latency --junitxml="$RUNNER_TEMP/latency.xml"' in latency
     assert "        id: failed\n        if: failure()\n" in latency
+    assert 'failed=$(python -m bench.instruments.reliability.ci failed-tests "$RUNNER_TEMP/latency.xml")\n' in latency
+    assert 'echo "failed=$failed" >> "$GITHUB_OUTPUT"' in latency
     assert "      failed: ${{ steps.failed.outputs.failed }}\n" in latency
-    assert "FAILED_TESTS: ${{ needs.latency.outputs.failed || '[]' }}" in alarm
-    assert "if: ${{ !cancelled() && needs.latency.result != 'success' }}" in alarm
+    comparison, names = alarm.split("      - name: ")[1:]
+    assert "        if: needs.compare.outputs.alarm != ''\n" in comparison
+    assert "        if: ${{ !cancelled() && needs.latency.result != 'success' }}\n        continue-on-error: true" in names
+    assert "FAILED_TESTS: ${{ needs.latency.outputs.failed || '[]' }}\n" in names
+    assert 'ci alarm --post-latency "$FAILED_TESTS" --scratch "$RUNNER_TEMP"' in names
     report = tmp_path / "latency.xml"
     report.write_text("""<testsuites><testsuite>
         <testcase classname="tests.test_a" name="test_ok"/>
@@ -108,9 +113,11 @@ def test_latency_job_hands_its_failed_tests_to_the_alarm(tmp_path, capsys):
         <testcase classname="tests.test_a" name="test_slow[x]"><failure>text</failure></testcase>
         <testcase classname="tests.test_a" name="test_slow[y]"><failure>text</failure></testcase>
         <testcase classname="tests.test_a.TestB" name="test_setup"><error>text</error></testcase>
+        <testcase classname="" name="tests.test_broken"><error>text</error></testcase>
         </testsuite></testsuites>""")
     assert ci.main(["failed-tests", str(report)]) == 0
-    assert capsys.readouterr().out == '["tests.test_a.TestB.test_setup", "tests.test_a.test_slow"]\n'
+    assert capsys.readouterr().out == (
+        '["tests.test_a.TestB.test_setup", "tests.test_a.test_slow", "tests.test_broken"]\n')
 
 
 @pytest.fixture

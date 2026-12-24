@@ -620,7 +620,8 @@ def alarm_messages(result: dict, run_url: str) -> list[str]:
 
 def failed_tests(junit: Path) -> list[str]:
     """Names of the failed tests, without their parameters, error text and output."""
-    failed = {f"{case.get('classname')}.{case.get('name', '').partition('[')[0]}"
+    # A file that cannot be imported is reported with an empty classname.
+    failed = {f"{case.get('classname')}.{case.get('name', '').partition('[')[0]}".lstrip(".")
               for case in ET.parse(junit).iter("testcase")
               if case.find("failure") is not None or case.find("error") is not None}
     return sorted(failed)
