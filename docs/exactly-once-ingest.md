@@ -494,6 +494,8 @@ A tail exists because the store hit SQLite busy at session end. The ledger is in
   compaction a new session id; rows of a moved chat's earlier ids keep the refusal.
   The same names let the first turn after a move know the kept messages again: by the last compaction's proof under the
   earlier id, and for rows after it by text, order and either the host's time or the host id bound to that row.
+  An ignored message has no row, so this comparison passes over it. Where a moved chat does hold messages twice, a leaf of rows
+  that the host's list does not show frees nothing in that list; the same pass then takes the next leaf, up to twelve.
 - **Where a session starts when it comes back (#1250, #2048).** The position up to which a conversation is summarised is kept
   per conversation, and another session may have used that conversation since: `/new` and then back to the old chat with
   `/resume`, or a route that went on with the next chat. At each bind the position is therefore raised to the newest message

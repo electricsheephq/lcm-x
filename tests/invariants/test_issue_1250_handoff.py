@@ -340,23 +340,24 @@ def long_talk(start, count, ignored=(), ids=True, size=1):
     return rows if ids else [{key: value for key, value in row.items() if key != "message_uid"} for row in rows]
 
 
-def chat_moved_after_a_compaction(open_engine, monkeypatch, *, leaf, later=0, ignored=(), ids=True):  # noqa: F811
+def chat_moved_after_a_compaction(open_engine, monkeypatch, *, leaf, later=0, ignored=(), ids=True, **patterns):  # noqa: F811
     """80 messages compacted in Desktop, ``later`` more behind that, then ``/handoff``. Gives the settings and the lists."""
     if message_patterns._regex_engine is None:
         monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
-    settings = dict(fresh_tail_count=16, leaf_chunk_tokens=leaf, ignore_message_patterns=["^HEARTBEAT"])
+    settings = dict(fresh_tail_count=16, leaf_chunk_tokens=leaf)
     made = dict(ignored=ignored, ids=ids, size=1 if leaf == 1 else 300)
-    first = open_engine(**settings)
+    first = open_engine(**settings, ignore_message_patterns=patterns.get("before", ["^HEARTBEAT"]))
     hermes_rows(first, (SESSION, DESKTOP, None))
     bind(first, DESKTOP)
     sent = long_talk(0, 80, **made)
     host = list(first.compress(list(sent)))
     assert first.last_compression_status == "compacted" and len(host) <= 18
     if later:
-        sent, host = sent + long_talk(80, later, **made), host + long_talk(80, later, **made)
+        more = long_talk(len(sent), later, **made)
+        sent, host = sent + more, host + more
         first.ingest(list(host))
     hermes_rows(first, (SESSION, TELEGRAM, None))
-    engine = open_engine(**settings)
+    engine = open_engine(**settings, ignore_message_patterns=patterns.get("now", ["^HEARTBEAT"]))
     bind(engine, TELEGRAM)
     return engine, sent, host, made
 
@@ -384,8 +385,8 @@ def goes_on(engine, sent, host, made, turns=30):
 
 
 @pytest.mark.parametrize("leaf", [1, 4000])
-@pytest.mark.parametrize("ignored, later", [((70,), 0), ((71,), 0), ((82,), 6), ((70, 72, 82, 83), 6)],
-                         ids=["kept-question", "kept-answer", "after-the-last-compaction", "both"])
+@pytest.mark.parametrize("ignored, later", [((70,), 0), ((71,), 0), ((82,), 6), ((64,), 0), ((64, 70, 82, 83), 6)],
+                         ids=["kept-question", "kept-answer", "after-the-last-compaction", "behind-the-summary", "all"])
 def test_an_ignored_message_does_not_hide_the_kept_ones_after_a_move(open_engine, calls, monkeypatch, ignored, later, leaf):  # noqa: F811
     """An ignored message has no stored row. The kept messages next to it are the ones stored before the move."""
     engine, sent, host, made = chat_moved_after_a_compaction(open_engine, monkeypatch, leaf=leaf, later=later, ignored=ignored)
@@ -395,6 +396,19 @@ def test_an_ignored_message_does_not_hide_the_kept_ones_after_a_move(open_engine
     sizes, texts = goes_on(engine, sent, host, made)
     assert len(texts) == len(set(texts)) == len(sent) + 60 - len(ignored)
     assert max(sizes) <= (18 if leaf == 1 else 32)
+
+
+@pytest.mark.parametrize("before, now, ignored", [
+    ([], ["^HEARTBEAT"], (82,)), ([], ["^HEARTBEAT"], (70,)), (["^HEARTBEAT"], ["^HEARTBEAT", "Cobalt"], ()),
+], ids=["ignored-since-the-move", "kept-and-ignored-since-the-move", "the-summary-says-the-ignored-word"])
+def test_only_a_message_without_a_row_is_passed_over(open_engine, calls, monkeypatch, before, now, ignored):  # noqa: F811
+    """A message stored before its pattern was set has a row, and so has the message that stands behind our summary."""
+    engine, sent, host, made = chat_moved_after_a_compaction(
+        open_engine, monkeypatch, leaf=1, later=6, ignored=ignored, before=before, now=now)
+    rows = [row["store_id"] for row in _rows(engine)]
+    assert len(rows) == len(sent) and sent[64]["content"] in host[0]["content"] != sent[64]["content"]
+    engine.ingest(list(host))
+    assert [row["store_id"] for row in _rows(engine)] == rows
 
 
 @pytest.mark.parametrize("leaf", [1, 4000])

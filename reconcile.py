@@ -3493,8 +3493,7 @@ class ReconcileMixin:
                     # regular proof walk continues to account for all stored rows.
                     if row["conversation_id"] in provisional_owners and row["source"] == _DELEGATE_SOURCE:
                         continue
-                    while (provisional_owners and index < n and index + 1 != composite
-                           and self._is_ignored_without_row(messages[index], row)):
+                    while provisional_owners and index < n and self._is_ignored_without_row(messages[index], row):
                         index += 1
                     if index >= n:
                         return None
@@ -4384,11 +4383,15 @@ class ReconcileMixin:
             # Every projected raw occurrence must still match its row in the ordered tail.
             projection, identities = self._occurrence_replay_identities(messages, proof)
             matched = [(index, identity) for index, identity in enumerate(identities[:cursor]) if identity is not None]
+            # What stands in the list without our own text: behind a carrier's summary only the host's message.
+            own = [message if entry.generated_span is None else {**message, "content": entry.effective_identity[1].strip()}
+                   for message, entry in zip(messages, projection.entries[:cursor])]
             if not matched or not any(
                 entry.generated_span is not None and (
-                    identity is None or entry.kind == "carrier" and (entry.retained_source or {}).get("store_id")
+                    identity is None or entry.kind == "carrier" and (
+                        (entry.retained_source or {}).get("store_id") or self._is_ignored_without_row(message, None))
                 )
-                for entry, identity in zip(projection.entries[:cursor], identities[:cursor])
+                for message, entry, identity in zip(own, projection.entries, identities)
             ):
                 return None
             if proof["conversation_id"] in predecessors:
@@ -4406,8 +4409,7 @@ class ReconcileMixin:
                 stored_rows = sorted([*stored_rows, *carried.values()], key=lambda row: row["store_id"])
             shown, left = [], list(stored_rows)
             for index, identity in reversed(matched):
-                if projection.entries[index].generated_span is None and self._is_ignored_without_row(
-                        messages[index], left[-1] if left else None):
+                if self._is_ignored_without_row(own[index], left[-1] if left else None):
                     continue
                 if not left:
                     return None
