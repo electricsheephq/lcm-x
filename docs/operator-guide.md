@@ -1297,9 +1297,10 @@ period waits and is tried again. The extra request counts as a call for the spen
 if it was the last one allowed, the period waits for a later pass, and a long catch-up in
 which many extra requests fail takes more passes. Day texts can also get longer this way.
 If those of a week are then too long for the window of your summary model, the week waits
-until one of its days or your settings change. In our tests a window of 32,768 tokens was
-enough. If the texts take longer than the week's time limit, the week is tried again at
-growing intervals, at last once a day. Its month waits with it.
+until one of its days or your settings change. In our tests with made-up chats a window of
+32,768 tokens was enough; if the day texts of a week come to more than about 24,000 tokens
+together, it is not. If the texts take longer than the week's time limit, the week is tried
+again at growing intervals, at last once a day. Its month waits with it.
 
 Days that were built before this change stay as they are until something makes them
 stale or you rebuild them. A day gets no rollup before a compaction has summarised it.

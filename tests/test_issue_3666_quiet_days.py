@@ -11,13 +11,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from hermes_lcm import engine as lcm_engine, escalation, recent, rollup_builder, rollup_store
+from hermes_lcm import engine as lcm_engine, escalation, rollup_builder, rollup_store
 from hermes_lcm.command import _rollups_rebuild_text
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.escalation import SummaryCircuitBreaker, SummarySpendGuard
 from hermes_lcm.externalize import maybe_externalize_payload, maybe_externalize_tool_output
-from hermes_lcm.rollup_builder import build_day, build_month, build_week, run_rollup_maintenance
+from hermes_lcm.rollup_builder import build_day, build_week, run_rollup_maintenance
 from hermes_lcm.rollup_periods import RollupCalendar
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
