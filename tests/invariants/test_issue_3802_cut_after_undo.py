@@ -32,6 +32,7 @@ class Chat:
 
     def __init__(self, home, monkeypatch, ids=True):
         self.home, self.ids, self.rows, self.sent, self.paid, self.cut, self.clock = home, ids, [], [], [], None, 1_790_000_000.0
+        self.space = " "
         home.mkdir()
         with sqlite3.connect(home / "state.db") as db:
             db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, source TEXT, model_config TEXT)")
@@ -62,7 +63,7 @@ class Chat:
 
     def say(self, role, text=None):
         n = len(self.sent) + 1 if text is None else 0
-        row = {"role": role, "timestamp": self.now(), "content": text or f"[m{n}] " + f"line {n} of the file names a port. " * (150 if role == "user" else 400)}
+        row = {"role": role, "timestamp": self.now(), "content": text or f"[m{n}] " + f"line {n} of the file names a port.{self.space}" * (150 if role == "user" else 400)}
         if self.ids:
             row["message_uid"] = uuid.uuid4().hex
         self.rows.append(row)
@@ -164,6 +165,42 @@ def test_an_undo_at_any_place(chat, turns):
     chat = chat(turns)
     chat.take_back("undo")
     chat.dropped_compaction("stop")
+    _goes_on(chat)
+
+
+@pytest.mark.parametrize("ids", [True, False], ids=["ids", "no-ids"])
+@pytest.mark.parametrize("end", ["stop", "killed", "refused"])
+@pytest.mark.parametrize("how", ["undo", "retry"])
+def test_the_same_words_said_before(chat, how, end, ids):
+    """"ok" was said early and stays. "ok" is said again and taken back: that one is gone, not the early one."""
+    chat = chat(2, ids=ids)
+    chat.say("user", "ok")
+    chat.say("assistant")
+    while not chat.engine.should_compress(chat.size + 9_000):
+        chat.turn()
+    chat.say("user", "ok")
+    chat.say("assistant")
+    chat.take_back(how)
+    chat.dropped_compaction(end)
+    _goes_on(chat)
+
+
+@pytest.mark.parametrize("ids", [True, False], ids=["ids", "no-ids"])
+@pytest.mark.parametrize("restart", [False, True], ids=["", "restart"])
+@pytest.mark.parametrize("how", ["undo", "retry"])
+def test_a_refusal_that_hermes_reports(chat, how, restart, ids):
+    """Hermes tells LCM-X that it kept its longer list. The replies have more than one line."""
+    chat = chat(0, ids=ids)
+    chat.space = "\n"
+    for _ in range(4):
+        chat.turn()
+    chat.take_back(how)
+    chat.dropped_compaction("refused")
+    chat.engine.record_rejected_compaction()
+    if restart:
+        chat.engine.shutdown()
+        chat.open()
+    chat.engine.note_turn_complete()  # until then LCM-X holds the next compaction back
     _goes_on(chat)
 
 
