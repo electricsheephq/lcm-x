@@ -2686,9 +2686,10 @@ class VectorStore:
             if not scored:
                 return [], scanned, stopped
             with _interrupt_read_on_deadline(first, deadline):
-                return self._rank_pieces(
+                ranked, all_checked = self._rank_pieces(
                     numpy, first, identity, dim, query, k, scored, piece_rows, chunk=chunk, dates=dates,
-                    written=written, stopped=stopped), scanned, stopped
+                    written=written, stop_at=stop_at)
+                return ranked, scanned, stopped or not all_checked
         except (sqlite3.Error, MemoryError, ValueError, RuntimeError, OSError) as exc:
             if _is_interrupt(exc):
                 return [], sum(len(rowids) for rowids, _scores in scored) // 8, True
@@ -2721,9 +2722,9 @@ class VectorStore:
         self, numpy: Any, conn: sqlite3.Connection, identity: str, dim: int, query: Sequence[float], k: int,
         scored: Sequence[tuple[bytes, bytes]], piece_rows: int, *, chunk: bool,
         dates: tuple[float | None, float | None] | None = None,
-        written: list[int] | None = None, stopped: bool = False,
-    ) -> list[tuple[str, float, str]]:
-        """Best ``k`` rows that may be shown, scored again one by one.
+        written: list[int] | None = None, stop_at: float | None = None,
+    ) -> tuple[list[tuple[str, float, str]], bool]:
+        """Best ``k`` rows that may be shown, scored again one by one; False: the time ended before all were checked.
 
         Only the best rows are looked up in the tables that say whether a source is archived,
         deleted or suppressed. The second score does not depend on the piece a vector came in,
@@ -2761,12 +2762,12 @@ class VectorStore:
         scores = numpy.frombuffer(b"".join(part[1] for part in scored), dtype=numpy.float32)
         exact_query = numpy.asarray(query, dtype=numpy.float64)
         take = first_look = max(4 * k, 200)
+        all_checked = True
 
-        def only_shown() -> tuple[Any, Any]:
-            may_show = json.loads(conn.execute(
+        def list_shown() -> list[int]:
+            return json.loads(conn.execute(
                 f"SELECT json_group_array(v.rowid) FROM {listed} WHERE m.identity_hash = ? AND {shown}",
                 (identity, *bounds)).fetchone()[0])
-            return keep(may_show)
 
         def keep(may_show: list[int]) -> tuple[Any, Any]:
             kept = numpy.isin(rowids, numpy.asarray(may_show, dtype=numpy.int64))
@@ -2787,8 +2788,17 @@ class VectorStore:
             if len(passed) == k:
                 take = last + 1
             else:
-                # After a scan that was cut short there is no time for the list.
-                rowids, scores = keep(passed) if stopped or lookups == len(scores) else only_shown()
+                if lookups < len(scores):
+                    # When there is no time for the list: those found so far are still the best ones.
+                    all_checked = False
+                    if stop_at is None or _monotonic() < stop_at:
+                        try:
+                            with _interrupt_read_on_deadline(conn, stop_at):
+                                passed, all_checked = list_shown(), True
+                        except sqlite3.Error as exc:
+                            if not _is_interrupt(exc):
+                                raise
+                rowids, scores = keep(passed)
         while True:
             everything = take >= len(scores)
             edge = -numpy.inf if everything else numpy.partition(scores, len(scores) - take)[len(scores) - take]
@@ -2802,12 +2812,12 @@ class VectorStore:
             inside = set(rowids[scores >= edge].tolist())
             if everything or sum(row[0] in inside for row in best) >= k:
                 best.sort(key=self._rank_key)
-                return [(ident, score, kind) for _rowid, ident, score, kind in best[:k]]
+                return [(ident, score, kind) for _rowid, ident, score, kind in best[:k]], all_checked
             if take == first_look:  # Many are hidden: one wider look costs less than the list below.
                 take *= 8
                 continue
             # Nearly all are hidden: ask once which rows may be shown, and leave out the others.
-            rowids, scores = only_shown()
+            rowids, scores = keep(list_shown())
 
     def _scan_limits(
         self, *, full_scan: bool, scan_max_rows: int

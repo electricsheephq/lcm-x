@@ -588,7 +588,7 @@ def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, even
 
 
 @contextlib.contextmanager
-def _dated(monkeypatch, lookups=12_000, small_bytes=0):
+def _dated(monkeypatch, lookups=12_000, small_bytes=0, endless_list=False):
     """Every store above ``small_bytes`` counts as large. Yields one entry per search: what it found (None: a list first, as before),
     how many vectors it scored, and how many of them were looked up while it searched for the best in the range."""
     seen, pieces, rank, connect = [], VectorStore._search_in_pieces, VectorStore._rank_pieces, sqlite3.connect
@@ -611,6 +611,8 @@ def _dated(monkeypatch, lookups=12_000, small_bytes=0):
                 seen[-1].looked_up.append(len(json.loads(args[0][0])))
             elif "SELECT json_group_array(v.rowid) FROM lcm_chunk_meta" in sql:
                 seen[-1].lists += 1
+                if endless_list:
+                    return super().execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n")
             return super().execute(sql, *args)
 
     with monkeypatch.context() as patch:
@@ -722,6 +724,23 @@ def test_a_cut_dated_search_shows_what_it_found_without_a_list(tmp_path, monkeyp
         result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 + 5_000, deadline=clock() + 100)
     assert (result.coverage, result.scanned, seen[0].lists) == ("bounded", 500, 0)
     assert [row[0] for row in result] == ["2000:0", "1999:0", "1998:0"]
+    store.close()
+
+
+def test_a_list_that_takes_too_long_leaves_the_best_found_so_far(tmp_path, monkeypatch):
+    """Eight of 2,000 lie in the range, and five of them among the 400 rows that were looked up."""
+    store, inside = _open(tmp_path / "lcm.db"), (3, 90, 200, 201, 399, 700, 1_500, 1_999)
+    with store._write_transaction():
+        for number in range(1, 2_001):
+            vector = np.eye(DIM)[0] * np.cos(number / 2_000) + np.eye(DIM)[1] * np.sin(number / 2_000)
+            _add(store.connection, number, vector, observed=T0 if number in inside else T0 - 5_000, written=T0 + 7_000)
+    _pieces(monkeypatch, 500, 2)
+    with _dated(monkeypatch, 400, endless_list=True) as seen, _no_leftovers(monkeypatch):
+        started = time.monotonic()
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 - 1, deadline=started + 2)
+        assert time.monotonic() - started < 2
+    assert (result.coverage, result.scanned, seen[0].lists) == ("bounded", 2_000, 1)
+    assert [row[0] for row in result] == [f"{number}:0" for number in inside[:5]]
     store.close()
 
 
