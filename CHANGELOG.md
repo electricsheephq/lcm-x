@@ -6,10 +6,18 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-## v0.34.3 (`hermes send` into a working chat is stored)
+## v0.34.3 (summaries work again with a Codex sign-in; `hermes send` into a working chat is stored)
 
-A patch release on `release/v0.34.0`. One fix; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is v0.34.2.
+A patch release on `release/v0.34.0`. Two fixes; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is v0.34.2.
 
+- Fix: On a Codex sign-in, OpenAI no longer compacts the chats LCM-X runs, apart from the one closing request when a turn reaches its limit
+  of model calls (#1068). Hermes 1.0.3 and newer asks OpenAI to do so by default, a little before LCM-X would, so LCM-X made almost no
+  summaries and older messages left the request without one. LCM-X now takes that one instruction out of its own chats' requests and sends
+  the older messages to your summary model, whose quota or bill these calls count against. In a chat
+  OpenAI already compacted, LCM-X makes the missing summaries over its next compactions. In a long chat OpenAI's sealed item can leave
+  before they cover every older message; until they do, the model does not see the rest, which stays stored. `/compress` speeds that up.
+  While your summary model is down, OpenAI no longer steps in, so older messages leave the request without a summary until it works again.
+  If you set `compression.codex_responses_native: true` yourself, it stays on, and the log and `/lcm doctor` say what it costs.
 - Fix: a message sent into the chat with `hermes send` while a turn runs is stored while the session goes on. Hermes joins it with the
   neighbouring reply or tool call when it loads the chat for the next turn, and LCM-X took the joined row for one it had stored; a compaction
   before the next restart made the loss permanent. The message ids now show that a part is new, and only that part is stored. With

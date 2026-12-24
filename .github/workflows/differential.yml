@@ -69,6 +69,7 @@ jobs:
             message_content.py
             message_patterns.py
             model_routing.py
+            native_compaction.py
             placeholder_ledger.py
             plugin_identity.py
             prefix_matching.py

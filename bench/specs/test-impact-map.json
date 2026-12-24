@@ -96,6 +96,7 @@
    "message_content.py",
    "message_patterns.py",
    "model_routing.py",
+   "native_compaction.py",
    "placeholder_ledger.py",
    "plugin_identity.py",
    "prefix_matching.py",
@@ -727,7 +728,7 @@
   {
    "id": "M18",
    "name": "Hermes host integration",
-   "behaviour": "Plugs into Hermes hosts from the supported floor (Hermes 1.0.3) through upstream main: hook registration, capability probes, the host-fallback compressor and Hermes config reads.",
+   "behaviour": "Plugs into Hermes hosts from the supported floor (Hermes 1.0.3) through upstream main: hook registration, capability probes, the host-fallback compressor, Hermes config reads and keeping OpenAI's own compaction out.",
    "paths": [
     "plugin.yaml",
     "__init__.py",
@@ -735,6 +736,7 @@
     "engine.py",
     "bypass.py",
     "plugin_identity.py",
+    "native_compaction.py",
     "config.py"
    ],
    "symbols": [
@@ -748,6 +750,7 @@
     "_host_has_post_tool_reanchor",
     "BypassMixin",
     "load_hermes_config",
+    "keep_native_compaction_out",
     "_hermes_compression_threshold_with_source"
    ]
   },

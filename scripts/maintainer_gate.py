@@ -69,6 +69,7 @@ TURN_PATH_FILES = {
     "maintenance_scheduler.py",  # Runs default-on maintenance and the exit drain that stores pending session-end tails.
     "message_patterns.py",  # Pattern matches omit rows from ingest, replay and compaction.
     "model_routing.py",  # Sets provider, model and effort on the summary request.
+    "native_compaction.py",  # Takes OpenAI's own compaction out of the main model's request.
     "plugin_identity.py",  # Engine-name matching gates post-turn ingest and clone resolution.
     "rollup_builder.py",  # Default-on maintenance builds and sends rollup summary requests.
     "rollup_periods.py",  # Default-on rollups select period boundaries and summary source rows.
