@@ -83,15 +83,18 @@ def with_companion_hint(engine: Any, answer: str) -> str:
     if "local semantic recall unavailable" not in answer:
         return answer
     try:
-        database = database_identity(engine._store.db_path)
-        if (database in _COMPANION_HINTS or "semantic recall unavailable" not in json.loads(answer).get("degraded_reason", "")
+        database, found = database_identity(engine._store.db_path), json.loads(answer)
+        letters = [char for char in str(found.get("query")) if char.isalpha()]
+        if (database in _COMPANION_HINTS or "semantic recall unavailable" not in found.get("degraded_reason", "")
+                or 2 * sum(char > "\u024f" for char in letters) > len(letters)  # not Latin: the model knows English only
                 or engine._current_binding_is_delegate() or engine._session_platform == "cron"  # nobody to tell
                 or engine._current_binding_stores_nothing() or effective_cpus() <= 2
                 or probe_provider_availability(engine._config).get("available")
                 or engine._store.read_metadata_json(_COMPANION_HINT_KEY)):
             return answer
         hint = ("Search by meaning is not installed, so this answer comes from word search only. Tell the person once "
-                f"that this command turns it on: `{companion_command()}`, then restart Hermes. Do not run it yourself.")
+                f"that this command turns it on: `{companion_command()}`, then restart Hermes. Say also: it downloads about "
+                "120 MB in all, runs on this computer, and its model understands English only. Do not run it yourself.")
         _COMPANION_HINTS[database] = False
         return f'{answer[:-1]}, "setup_hint": {json.dumps(hint)}}}'
     except Exception:

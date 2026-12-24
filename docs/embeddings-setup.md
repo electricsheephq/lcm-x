@@ -105,7 +105,15 @@ check, have the agent call `lcm_doctor`, or run `/lcm doctor` where you have swi
 
 The commit is fixed: this folder rarely changes, so the same command fits every LCM-X release that names it. While
 the package is missing, `lcm_doctor` prints the command for your profile. The agent's first `lcm_recall` answer
-in a store carries it too, so that the agent can tell you once.
+in a store carries it too, so that the agent can tell you once; not after a question written mostly in non-Latin letters.
+
+The model understands English only. In our test with 30 questions in other words than the message, search by meaning
+found 18 in English, 7 in Thai, and 0 to 2 in German, French, Spanish, Portuguese, Russian, Arabic, Chinese, Japanese
+and Korean.
+
+An existing history is worked through in the background after the first restart. On a small machine (2 virtual
+processors) that ran at 1 to 2.3 messages a second and used about half of one processor, so 100,000 messages would take
+roughly 12 to 27 hours. Word search keeps working meanwhile.
 
 Model preparation runs the warmup path automatically in the background; it may
 download an uncached model there, never during a query or on the turn path.

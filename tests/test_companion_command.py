@@ -130,8 +130,8 @@ def open_chat(tmp_path):
         engine.shutdown()
 
 
-def _recall(engine, **kwargs):
-    return json.loads(engine.handle_tool_call("lcm_recall", {"query": "harbour"}, **kwargs))
+def _recall(engine, query="harbour", **kwargs):
+    return json.loads(engine.handle_tool_call("lcm_recall", {"query": query}, **kwargs))
 
 
 def _turn(engine, words="We moved the boat to the harbour."):
@@ -147,6 +147,7 @@ def test_the_agent_gets_the_command_once_per_store(home, no_package, open_chat):
     assert first["degraded"] and first["hits"]
     assert f"`hermes {INSTALL}`" in first["setup_hint"]
     assert "Do not run it yourself" in first["setup_hint"] and "restart Hermes" in first["setup_hint"]
+    assert "120 MB" in first["setup_hint"] and "English only" in first["setup_hint"]
     assert "setup_hint" not in _recall(engine)
     _turn(engine, "And then we had lunch.")
 
@@ -181,6 +182,17 @@ def test_no_hint_where_the_command_would_not_help(case, home, no_package, open_c
     assert answer["degraded"], "the state this case needs"
     if case == "still loading":
         assert "preparing" in answer["degraded_reason"]
+
+
+@pytest.mark.parametrize("query, hint", [
+    ("Где стоит лодка?", False), ("船在哪里？", False), ("เรืออยู่ที่ไหน", False), ("where is 船", True),
+    ("Où est le château près de la forêt ?", True), ("2026-12-25", True),
+])
+def test_no_hint_for_a_question_the_english_model_cannot_read(query, hint, home, no_package, open_chat):
+    engine = open_chat()
+    _turn(engine)
+    assert ("setup_hint" in _recall(engine, query)) is hint
+    assert ("setup_hint" in _recall(engine)) is not hint, "a question left out must not use the hint up"
 
 
 @pytest.mark.parametrize("platform", ["cron", "subagent"])
