@@ -18,6 +18,9 @@ from hermes_lcm.rollup_builder import build_day, build_week, run_rollup_maintena
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.tokens import count_messages_tokens, count_tokens
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 DAY = date(2026, 11, 10)
 MONDAY = DAY - timedelta(days=1)
 SCOPE = "parked-rollup"
@@ -314,7 +317,7 @@ def test_02_other_endings_keep_retry(
         expected_reason = "incomplete: continuation spend reserve reached; not stored"
     elif ending == "expired-lease":
         token = store.upsert_building("day", DAY.isoformat(), SCOPE, attempt_cutoff=cutoff)
-        clock.current += timedelta(seconds=899)
+        clock.current += timedelta(seconds=rollup_store._BUILD_LEASE_SECONDS - 1)
         assert run() == 0
         assert _raw_row(store)["status"] == "building"
         clock.current += timedelta(seconds=2)

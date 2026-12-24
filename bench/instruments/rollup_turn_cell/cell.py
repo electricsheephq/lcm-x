@@ -231,6 +231,8 @@ class Probe(logging.Handler):
                     stack.enter_context(patch.object(builder, name, observe_frontier(getattr(builder, name))))
             if limited:
                 stack.enter_context(patch.object(builder, "_summary_controls", limit_timeout))
+                if hasattr(builder, "_call_seconds"):  # a newer builder takes each call's limit from here
+                    stack.enter_context(patch.object(builder, "_call_seconds", lambda kind, config: self.latency / 2))
             stack.callback(builder.logger.setLevel, builder.logger.level)
             builder.logger.setLevel(logging.INFO)
             builder.logger.addHandler(self)
@@ -314,13 +316,15 @@ def prepare_idle(engine, builder, store_class, days):
 
     now = datetime.now(timezone.utc)
     with closing(store_class(engine._dag.db_path)) as store:
+        # The passes build the way the store decides; an older plugin has no such choice.
+        config = store.resolve_first_level(engine._config) if hasattr(store, "resolve_first_level") else engine._config
         for kind in ("day", "week", "month"):
             build = getattr(builder, f"build_{kind}")
             periods = {builder._period_window(kind, day)[0] for day in days}
             for period in sorted(periods):
                 if builder._period_end(kind, period) > now:
                     continue
-                row = build(store, engine._dag, engine._config, SESSION, period, summarizer=summarize)
+                row = build(store, engine._dag, config, SESSION, period, summarizer=summarize)
                 if not row or row["status"] != "ready":
                     raise RuntimeError(f"idle preparation could not build a ready {kind} rollup for {period}")
 

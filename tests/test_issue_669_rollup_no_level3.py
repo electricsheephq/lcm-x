@@ -21,6 +21,9 @@ from hermes_lcm.rollup_builder import build_day, run_rollup_maintenance
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.tokens import count_tokens
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 DAY = date(2026, 7, 15)
 SCOPE = "S"
 LONG_SOURCE = "source material with durable decisions " * 40

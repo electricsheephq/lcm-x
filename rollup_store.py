@@ -26,7 +26,8 @@ from .db_bootstrap import (
     verify_temporal_rollup_schema,
 )
 from .message_content import canonical_text
-from .rollup_periods import ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, stored_rollup_zone
+from .rollup_periods import FIRST_LEVEL_STORE_KEY, ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, \
+    resolve_first_level, stored_rollup_zone
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
 from .store import register_session_purge
@@ -37,8 +38,9 @@ logger = logging.getLogger(__name__)
 # can be reclaimed to ``stale`` by a later maintenance pass; the generation
 # compare-and-set in :meth:`RollupStore.mark_ready` still protects correctness
 # if the original builder returns late, so a generous lease only costs a
-# possible redundant rebuild, never a wrong publish.
-_BUILD_LEASE_SECONDS = 900
+# possible redundant rebuild, never a wrong publish. Two calls of a first-level
+# week or month (600 s each) fit into it; with fallback models a build can outlive it.
+_BUILD_LEASE_SECONDS = 1500
 # Store the one post-compaction retry alongside the opaque source digest.
 CATCHUP_FINGERPRINT_PREFIX = "catchup:"
 CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
@@ -115,6 +117,12 @@ class RollupStore:
         # RollupStore is only constructed on the temporal_rollups_enabled path, so
         # creating them here keeps a disabled install at the base schema with no
         # rollup tables while still being idempotent under concurrent construction.
+        if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollups'").fetchone():
+            # First the note, then the table: a crash in between leaves a store that still counts as new.
+            self._conn.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, '1')", (FIRST_LEVEL_STORE_KEY,),
+            )
+            self._conn.commit()
         ensure_temporal_rollup_tables(self._conn)
         # Do NOT trust the named marker alone: it can be present on a DB whose
         # tables were dropped or left partial by a crash mid-create. Verify the
@@ -138,6 +146,10 @@ class RollupStore:
         ).fetchone():
             mark_migration_step_complete(self._conn, "temporal_rollups_v1")
         self._conn.commit()
+
+    def resolve_first_level(self, config):
+        """The settings as they apply to this store; an unset ``rollup_from_first_level`` follows the store's note."""
+        return resolve_first_level(self._conn, config)
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:

@@ -36,6 +36,7 @@ Working rules:
 - Start with the narrowest useful scope and expand only when exact detail is needed.
 - Do not infer exact commands, paths, timestamps, values, counts, or causal chains from summaries alone.
 - Keep current-session, cross-conversation, and Hermes history outside `lcm.db` distinct.
+- If a search answer has `incomplete`, part of the search was cut off: ask once more (`lcm_recent`: or for fewer days). If it is cut off again, tell the person what was not searched. Never report it as "nothing found".
 - Do not treat open-cardinality results as complete without product-verifiable enumeration or coverage.
 - Use `lcm_compile_evidence` when a historical answer needs several named facets, exact operands, conflict handling, or latest-state selection; treat its semantic proposal as untrusted until the product returns validated evidence.
 - Keep default-off entity, assertion, query-view, adaptive-retrieval, and destructive operator paths default-off unless the user explicitly asks to enable them.

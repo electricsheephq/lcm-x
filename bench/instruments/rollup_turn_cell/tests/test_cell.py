@@ -123,6 +123,9 @@ with patch.object(tokens, "_get_encoder", lambda: None):
             prepare_idle(engine, rollup_builder, RollupStore, days)
             with closing(RollupStore(engine._dag.db_path)) as store:
                 assert all(store.get_rollup("day", day.isoformat(), SESSION)["status"] == "ready" for day in days)
+                if hasattr(store, "resolve_first_level"):  # prepared the way this new store's passes build
+                    assert all(store.get_rollup("day", day.isoformat(), SESSION)["source_fingerprint"]
+                               .removeprefix("catchup:").startswith("first:") for day in days)
     finally:
         engine.shutdown()
 """

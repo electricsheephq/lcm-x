@@ -40,6 +40,9 @@ from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
 from hermes_lcm.tokens import count_tokens
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 # Bound for waits that end as soon as the work finishes; a loaded CI host can need more than 2 s (#2787's first merge run).
 WAIT_SECONDS = 30
 # Session start's budget while a rollup provider is slow: 150 ms, checked in the nightly latency cell. Shared runners and

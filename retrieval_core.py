@@ -174,6 +174,35 @@ def _lcm_grep_deadline_error(mode: str, stage: str) -> dict[str, Any]:
     }
 
 
+# How the ``incomplete`` sentence names each search.
+_SEARCH_NAMES = {
+    "fts": "the search by words",
+    "summary": "the search by meaning over summaries",
+    "chunk": "the search by meaning over messages",
+}
+
+
+def incomplete_sentence(finished: list[str], cut: list[str]) -> str | None:
+    """Say in words which searches finished and which were cut off.
+
+    Every tool whose search can be cut puts this under ``incomplete``, the
+    first key of its answer. ``None`` when nothing was cut. Both lists take the
+    keys of ``_SEARCH_NAMES``; any other text is used as it is.
+    """
+    if not cut:
+        return None
+    if not finished:
+        return "nothing was searched to the end; no result here does not mean there is none. Ask once more."
+    done, missed = (" and ".join(_SEARCH_NAMES.get(name, name) for name in names) for names in (finished, cut))
+    return (f"only {done} finished; {missed} {'were' if len(cut) > 1 else 'was'} cut off. "
+            "A missing result does not mean there is none.")
+
+
+def lead_with_incomplete(payload: dict[str, Any], sentence: str | None) -> dict[str, Any]:
+    """Put ``incomplete`` first; an answer without a cut search stays as it is."""
+    return {"incomplete": sentence, **payload} if sentence else payload
+
+
 def _shape_message_hit(
     hit: Dict[str, Any],
     *,
