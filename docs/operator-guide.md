@@ -1377,8 +1377,8 @@ table. Both paths are read-only and make no LLM calls. When the feature is off
 or its tables are empty, the block remains present with zero counts and null
 age/error values so monitoring consumers do not need a second schema. A few
 fields are not always there. `days_built_from` is missing while rollups are off, no
-session is bound or the store cannot be read. `time_zone` is there only with local
-days. `automatic_builds` appears only while
+session is bound or the store cannot be read. `time_zone` is there only if local
+days are or were on. `automatic_builds` appears only while
 [one compression call at a time](#rollups-one-compression-call) keeps rollups
 from being built by themselves.
 

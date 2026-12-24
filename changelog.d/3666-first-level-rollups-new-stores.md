@@ -6,7 +6,7 @@
   rebuild them.
 - Changed: A summary call for a week or month built from first-level summaries may take 600 seconds, unless you have set a
   summary time limit; all other rollup calls keep 120. A build or `/lcm rollups rebuild` can take minutes, sometimes much
-  longer. After a crash in the middle of a build, any store tries that period again after 25 minutes, not 15. If your
+  longer. After a crash in the middle of a build, the period stays blocked for 25 minutes, not 15, in every store. If your
   model server takes one request at a time, a compaction can wait for a build and then store cut text: set
   `auxiliary.compression.max_concurrency: 1` (no rollup is then built by itself). `LCM_SUMMARY_TIMEOUT_MS=120000` only
   shortens the wait, and weeks and months that need longer then fail and are tried again later.
