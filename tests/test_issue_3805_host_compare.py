@@ -231,6 +231,7 @@ def test_the_joined_row_of_a_message_from_outside_is_not_stored_again(hermes):
 
 SHUTDOWN = "Gateway shutting down: this turn was interrupted and will not be run again. Send your message again once Hermes is back."
 FAILED = "Your request was not processed. Send it again if you still want me to carry it out."
+LOST = "Hermes restarted before it finished your last message, so that request was stopped and will not be run again."
 UNKNOWN = "[Orphan recovery: interrupted side-effecting tool may have executed; its effect is UNKNOWN. Verify before retrying.]"
 
 
@@ -278,6 +279,40 @@ def test_a_call_with_a_notice_for_a_result_is_not_stored_again(hermes, monkeypat
     rows += [*hermes.talk(), *hermes.talk()]
     hermes.new("two")
     assert sorted(hermes.stored("one")) == sorted(texts(rows))
+
+
+@pytest.mark.parametrize("saved", [2, 3], ids=["no-result", "one-result"])
+def test_a_call_whose_result_never_came_is_not_stored_again(tmp_path, monkeypatch, saved):
+    """The process dies in a tool. From then on Hermes shows its own notice for the result that is missing, without an id."""
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *_args, **_kwargs: "part " * 50)
+    hermes = Hermes(tmp_path, leaf_chunk_tokens=9000, dynamic_leaf_chunk_max=9000, threshold_full_sweep_enabled=False, fresh_tail_count=4).open("one")
+    hermes.more = " word" * 1000
+    rows = [*hermes.talk(), *hermes.turn()[:saved]]
+    call = rows[5]
+    call["tool_calls"].append({**call["tool_calls"][0], "id": "call-lost"})
+    hermes.write(*rows[4:], hermes.row("assistant", LOST))
+    rows += [{"content": LOST}]
+    hermes.close()
+    load = hermes.loaded
+
+    def loaded():
+        out = load()
+        at = max(i for i, row in enumerate(out) if row["message_uid"] in (call["message_uid"], rows[4 + saved - 1]["message_uid"])) + 1
+        answered = {row.get("tool_call_id") for row in out}
+        out[at:at] = [{"role": "tool", "content": UNKNOWN, "tool_call_id": lost["id"], "tool_name": "read_file"} for lost in call["tool_calls"] if lost["id"] not in answered]
+        return out
+
+    monkeypatch.setattr(hermes, "loaded", loaded)
+    hermes.open("one")
+    for _ in range(3):
+        rows += [*hermes.talk(), *hermes.talk()]
+    assert hermes.stored("one") == texts(rows)
+    before = hermes.loaded()
+    after = hermes.engine.compress(deepcopy(before), current_tokens=count_messages_tokens(before), force=True)
+    read = {store_id for _node, _tokens, store_id in hermes.engine._dag.get_leaf_sources_through("one", 10**9)}
+    left = [text for store_id, text in enumerate(hermes.stored("one"), 1) if store_id not in read]
+    assert len(after) < len(before) and read and all(any((text or "") in str(message["content"]) for message in after) for text in left)
+    hermes.close()
 
 
 @pytest.mark.parametrize("sent", ["assistant", "user"], ids=["send", "cron"])
