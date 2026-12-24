@@ -67,6 +67,8 @@ def _uid_recognition_pass(operation):
 
 
 HOST_UID_COUNTER_KEY = "host_uid:counters"
+_HOST_NOTICE_RES = {"tool": re.compile(r"\[Orphan recovery: [^\[\]]{1,300}\]"),
+                    "assistant": re.compile(r"Gateway (?:shutting down|restarting): this turn was interrupted[^\n]{0,300}")}
 _MAX_UID_CHARS = 256
 _MAX_LINEAGE_HOPS = 256
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
@@ -454,6 +456,15 @@ class HostUidShadowMixin:
                     arguments = [arguments]
             out.append((_tool_call_id(call), function.get("name"), json.dumps(arguments, sort_keys=True, default=repr)))
         return out
+
+    @staticmethod
+    def _host_uid_shows_notice(message, stored) -> bool:
+        """#3802: whether Hermes shows its own notice for the stored row: a stopped tool's result, or a reply that never came."""
+        role, content = message.get("role"), message.get("content")
+        return (role in _HOST_NOTICE_RES and role == stored.get("role") and isinstance(content, str)
+                and _HOST_NOTICE_RES[role].fullmatch(content) is not None and not message.get("tool_calls")
+                and (message.get("tool_call_id") or "") == (stored.get("tool_call_id") or "")
+                and (role == "tool" or not stored.get("content") and not stored.get("tool_calls")))
 
     def _host_uid_says_the_same(self, row, stored) -> bool:
         """#1674: whether ``row`` may stay out of the store for good because ``stored`` holds all that it says. The replay
