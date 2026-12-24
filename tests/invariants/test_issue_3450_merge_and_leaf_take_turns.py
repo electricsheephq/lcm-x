@@ -429,6 +429,20 @@ def test_a_merge_after_the_first_leaf_keeps_to_the_soft_target(chat, seconds, me
     assert (status["leaf_passes"], status["condensation_passes"], len(c.calls)) == (1, merges, 1 + merges), status
 
 
+@pytest.mark.parametrize("note", [False, True])
+def test_merges_without_a_leaf_keep_to_the_soft_target(chat, note):
+    """No message is left to summarise. The merges that follow are not the first leaf, also not after a cover note."""
+    c = chat(43.0, cover_notes_enabled=note)
+    _grow_past_target(c)
+    if note:
+        c.write(30)
+        c.rows = c.rows[-14:]
+        c.write(3)
+    c.engine._config.fresh_tail_count = 10_000
+    c.engine._config.summary_prefix_target_tokens = 1
+    assert _kinds(c.compact()) == ["merge"]
+
+
 def test_a_leaf_that_the_hard_bound_refuses_still_waits(chat):
     c = chat(43.0)
     _grow_past_target(c)
