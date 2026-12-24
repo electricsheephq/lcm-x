@@ -287,7 +287,8 @@ def test_rollup_summary_forwards_v3_at_depth_zero(engine, monkeypatch):
     )
     assert result == "Compact inventory."
     assert summarize.call_args.kwargs["prompt_version"] == 3
-    assert chain.call_args.args == (_l1(1, 0), 146)
+    # #3778: the prompt of this tiny source names the least length, the output limit still follows the target.
+    assert chain.call_args.args == (escalation._build_l1_prompt(_TEXT, 32, 0, prompt_version=1), 146)
 
 
 def test_lcm_status_reports_v3(engine, monkeypatch):

@@ -51,6 +51,11 @@ with attribution improving retrieval binding generally, not just abstention.
   pins verified against disk; env pins verify the reconstruction, not the original process.
 - Left-only correct 38 / right-only correct 44 (paired failclose record) — the discordance is
   two-sided, not drift in one direction.
+- Caveats added 2026-12-25, for anyone citing this result:
+  - The comparison with F48 is not same-day. F48's baseline ran about 18 days earlier, and C2 inherits C1's environment changes (frozen codex transport, `HF_HUB_OFFLINE=1`, a 1,200 s initialize timeout; run sheet lines 12-14). The single delta is single for the code, not for the environment.
+  - No paired test against F48 is reported; the pairing reported is A against A′.
+  - §5's slices sum to 490 rows (256 + 44 + 190) against 446 adversarial rows, because the 44 E− rows are also inside the 190-row slice: 446 − 256 = 190, and F48's 146 correct rows (FINDING-B3-PC §2) + 44 = 190. Do not add the three slices up.
+  - The aggregate gain (+12.8 points) is about 17 times F48's A/A′ spread (0.76pt) and about 43 times this run's own (0.30pt). Both spreads were measured inside one run; neither measures the change between the two runs, so how much of the gain comes from the later date and environment is not known. The control a paper needs is a same-day prefix 0 vs prefix 1 pair in one environment.
 
 ## 4. What this does NOT prove
 

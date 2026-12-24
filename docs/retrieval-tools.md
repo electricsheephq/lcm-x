@@ -128,12 +128,15 @@ so the hint still works after a compression rollover moves summary ownership.
 A missing source row or failed hint read omits only that hint. The two settings are independent; environment
 values override their `lcm.*` YAML keys. For example:
 
-```yaml
-lcm:
-  recall_guidance: v2
-  recall_session_hints: true
-  recall_min_sessions: 3
+```bash
+hermes config set lcm.recall_guidance v2
+hermes config set lcm.recall_session_hints true
+hermes config set lcm.recall_min_sessions 3
 ```
+
+Hermes says that it doesn't know an `lcm.` key, but saves it, and LCM-X reads it.
+If you edit Hermes' `config.yaml` by hand, keep all `lcm` keys in one `lcm:`
+block: with a second one, Hermes can't read the file.
 
 Both settings leave internal recall consumers unchanged, including proactive
 recall, pre-answer retrieval and evidence wrappers. Defaults preserve existing
@@ -144,9 +147,8 @@ Set `recall_summary_event_time: true` (or `LCM_RECALL_SUMMARY_EVENT_TIME=true`,
 which wins over the YAML key) to give model-called `lcm_recall` summary hits, and
 session-delivery summary leads, the span of their events:
 
-```yaml
-lcm:
-  recall_summary_event_time: true
+```bash
+hermes config set lcm.recall_summary_event_time true
 ```
 
 `event_time_start` and `event_time_end` are the earliest and latest host
@@ -199,11 +201,10 @@ All `detail="snippets"` responses enforce the 64,000-character `response_char_ca
 
 - `recall_extra_entries` (env `LCM_RECALL_EXTRA_ENTRIES`, YAML `lcm.recall_extra_entries`; environment overrides YAML) is off by default (`0`). The value is a cap (clamped to 25); a call appends at most min(cap, floor(L/2)) extras from ranks L+1.. in snippets-only hits delivery, where L is the call's delivered limit (`limit` clamped to 25): at cap 25, L=20 → 10 extras and L=25 → 12. Extras are not counted in `total_results`; the candidate pool and rerank window are still sized from L. Each extra has exactly `kind`, `store_id`, `session_id`, `event_time`, `window` (up to 300 characters centred like snippet windows), and `extra=true`; `event_time` is the row's own host time, or null for summaries, missing rows and rows whose time was carried from a neighbour; summaries and missing rows use their own snippet. Duplicates of full hits (including `duplicate_store_ids`) or earlier extras are skipped without refill. Full hits and existing envelope fields stay unchanged; extras are dropped from the end to fit the response cap. A skipped read reports `extra_entries_skipped` (`deadline` or `read_error`). Response-cap truncation of full hits or exhausted ranking gives no extras or reason flag. Internal recall, `answer_ready` and session delivery ignore it. Invalid values warn and use `0`.
 
-Example opt-in in `config.yaml`:
+Example opt-in:
 
-```yaml
-lcm:
-  recall_snippet_window_hits: 5
+```bash
+hermes config set lcm.recall_snippet_window_hits 5
 ```
 
 ### Retrieval contract
