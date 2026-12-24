@@ -16,10 +16,11 @@ from copy import deepcopy
 
 import pytest
 
-from hermes_lcm import host_compare, host_uid_emit
+from hermes_lcm import escalation, host_compare, host_uid_emit
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.maintenance_scheduler import _HOST_ROW_RECOVERY_SCHEDULER as SCHEDULER
+from hermes_lcm.tokens import count_messages_tokens
 
 pytestmark = pytest.mark.issue(3805)
 SCHEMA = """
@@ -50,7 +51,7 @@ class Hermes:
     """One home: Hermes' database, and an LCM-X engine for the chat that is open."""
 
     def __init__(self, home, absorbed=True, journal="WAL", **config):
-        self.home, self.config, self.number, self.engine, self.sid, self.handed = home, config, 0, None, None, []
+        self.home, self.config, self.number, self.engine, self.sid, self.handed, self.more = home, config, 0, None, None, [], ""
         self.db = sqlite3.connect(home / "state.db")
         self.db.execute(f"PRAGMA journal_mode={journal}")
         self.db.executescript(SCHEMA.format(absorbed=", absorbed_message_uids TEXT" if absorbed else ""))
@@ -85,7 +86,7 @@ class Hermes:
 
     def row(self, role, text=None, **more):
         self.number += 1
-        return {"role": role, "content": f"[m{self.number}] text" if text is None else text, "timestamp": 1_800_000_000.0 + self.number,
+        return {"role": role, "content": f"[m{self.number}] text{self.more}" if text is None else text, "timestamp": 1_800_000_000.0 + self.number,
                 "message_uid": f"{self.number:032x}", **more}
 
     def turn(self, calls=1):
@@ -437,6 +438,44 @@ def test_which_rows_were_taken_back(tmp_path, absorbed):
     back = hermes.engine._host_taken_back(ids)
     assert {number: store_id in back for store_id, (number, *_rest) in zip(ids, cases)} == {number: gone for number, *_rest, gone in cases}
     hermes.close()
+
+
+@pytest.mark.parametrize("then", ["stop", "crash"])
+@pytest.mark.parametrize("gone", ["undo", "refused"])
+def test_a_compaction_goes_on_after_one_that_was_cut(hermes, monkeypatch, gone, then):
+    """#3802: what Hermes took back or refused stays stored between the messages of the chat, and no summary holds it."""
+    class Cut(BaseException):
+        pass
+
+    prompts, calls = [], [2]
+
+    def summary(prompt, *_args, **_kwargs):
+        if not calls[0]:
+            raise Cut
+        calls[0] -= 1
+        prompts.append(prompt)
+        return "part " * 900
+
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", summary)
+    hermes.more = " word" * 3000
+    hermes.talk()
+    away = [row["content"].split()[0] for row in (hermes.talk() if gone == "undo" else hermes.refused()) if row["role"] != "tool"]
+    if gone == "undo":
+        hermes.undo()
+    while not hermes.engine.should_compress(size := count_messages_tokens(hermes.loaded())):
+        hermes.talk()
+        compared()
+    with pytest.raises(Cut):
+        hermes.engine.compress(hermes.loaded(), current_tokens=size)
+    if then == "crash":
+        hermes.close()
+        hermes.open("one")
+        compared()
+    calls[0] = 99
+    after = hermes.engine.compress(hermes.loaded(), current_tokens=size)
+    assert count_messages_tokens(after) < size * 0.7, hermes.engine._last_compression_noop_reason
+    assert not [text for text in away if any(text in prompt for prompt in prompts)]
+    assert all(text in "".join(hermes.stored("one")) for text in away)
 
 
 @pytest.mark.parametrize("seed", range(40))

@@ -3553,6 +3553,8 @@ class CompactionMixin:
             begin = (self._dag.coverage_end(shown) or 0) if shown else 0
             stored = [row for row in self._store.get_session_messages_after(
                 self._session_id, begin, limit=len(replay) + _MAX_TAKEN_BACK_ROWS) if int(row["store_id"]) <= frontier]
+            away = self._host_taken_back({int(row["store_id"]) for row in stored} - lineage)  # #3805: these are in no leaf
+            stored = [row for row in stored if int(row["store_id"]) not in away]
             if stored and int(stored[-1]["store_id"]) == frontier:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
             else:
