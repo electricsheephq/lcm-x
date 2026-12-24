@@ -174,8 +174,10 @@ def test_same_answers_as_row_by_row(corpus, monkeypatch, search, case):
     used, in_pieces = [], VectorStore._search_in_pieces
 
     def recorded(*args, **kwargs):
-        used.append(in_pieces(*args, **kwargs))
-        return used[-1]
+        found = in_pieces(*args, **kwargs)
+        if kwargs.get("dates") is None:  # With dates, a small store makes a list first.
+            used.append(found)
+        return found
 
     monkeypatch.setattr(VectorStore, "_search_in_pieces", recorded)
     rng = np.random.default_rng(2)
@@ -579,6 +581,174 @@ def test_recent_messages_lead_to_the_same_candidates(tmp_path, monkeypatch, even
                     assert packed == plain
     conn.execute("DROP INDEX idx_msg_session_ts")
     assert not led(T0 + 19_000)
+    store.close()
+
+
+# -- Large stores: score the vectors first, then look up the messages of the best ----------
+
+
+@contextlib.contextmanager
+def _dated(monkeypatch, lookups=12_000, small_bytes=0):
+    """Every store above ``small_bytes`` counts as large. Yields one entry per search: what it found (None: a list first, as before),
+    how many vectors it scored, and how many of them were looked up while it searched for the best in the range."""
+    seen, pieces, rank, connect = [], VectorStore._search_in_pieces, VectorStore._rank_pieces, sqlite3.connect
+
+    def in_pieces(*args, **kwargs):
+        if kwargs.get("dates") is None:
+            return pieces(*args, **kwargs)
+        seen.append(SimpleNamespace(found=None, scored=0, looked_up=[], lists=0))
+        seen[-1].found = pieces(*args, **kwargs)
+        return seen[-1].found
+
+    def ranked(self, numpy, conn, identity, dim, query, k, scored, *args, **kwargs):
+        if kwargs["dates"] is not None:
+            seen[-1].scored = sum(len(rowids) for rowids, _scores in scored) // 8
+        return rank(self, numpy, conn, identity, dim, query, k, scored, *args, **kwargs)
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "max(place)" in sql:
+                seen[-1].looked_up.append(len(json.loads(args[0][0])))
+            elif "SELECT json_group_array(v.rowid) FROM lcm_chunk_meta" in sql:
+                seen[-1].lists += 1
+            return super().execute(sql, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vsm, "_TWO_READERS_BYTES", small_bytes)
+        patch.setattr(vsm, "_DATED_LOOKUPS", lookups)
+        patch.setattr(VectorStore, "_search_in_pieces", in_pieces)
+        patch.setattr(VectorStore, "_rank_pieces", ranked)
+        patch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **{"factory": Connection, **kwargs}))
+        yield seen
+
+
+DATES = {
+    "from": {"since": T0 + 1_400}, "from the middle": {"since": T0 + 700}, "from long ago": {"since": T0 - 1e6},
+    "from in the future": {"since": T0 + 1e6}, "until": {"until": T0 + 90}, "until the last": {"until": T0 + 1e6},
+    "from and until": {"since": T0 + 1_200, "until": T0 + 1_300}, "nothing between": {"since": T0 + 1_300, "until": T0 + 1_200},
+}
+
+
+@pytest.mark.parametrize("case", DATES)
+@pytest.mark.parametrize("lookups", [12_000, 201])
+def test_a_large_store_answers_dates_as_row_by_row(corpus, monkeypatch, case, lookups):
+    rng = np.random.default_rng(12)
+    with _dated(monkeypatch, lookups) as seen:
+        for question in (_unit(rng), _unit(rng)):
+            for k in (1, 10, 200, 5_000):
+                for rows, readers in ((100, 2), (4_096, 1)):
+                    _pieces(monkeypatch, rows, readers)
+                    result = _search(corpus, "knn_chunks", question, k, deadline=time.monotonic() + 60, **DATES[case])
+                    _assert_same(result, corpus, "knn_chunks", question, k, **DATES[case])
+    assert len(seen) == 16
+    assert all(one.found for one in seen) == (case != "from in the future")  # No message was written since then.
+
+
+@pytest.mark.parametrize("event_time_dates", [True, False])
+@pytest.mark.parametrize("order", ["as written", "newest first", "mixed"])
+def test_the_rows_read_hold_every_message_in_the_range(tmp_path, monkeypatch, event_time_dates, order):
+    """Vectors stored in any order, messages stored long after they were sent, and an import of old chats."""
+    store, rng = _open(tmp_path / "lcm.db", event_time_dates=event_time_dates), np.random.default_rng(13)
+    count = 1_200
+    times = T0 + 1_000.0 * np.arange(count)
+    numbers = {"as written": np.arange(count), "newest first": np.arange(count)[::-1], "mixed": rng.permutation(count)}[order]
+    with store._write_transaction():
+        for number in numbers.tolist():
+            written = times[number]
+            observed = (written - 5, written + 300, written + 301, written - 400_000, None, T0 - 1e7)[number % 6]
+            _add(store.connection, number + 1, _unit(rng), written=float(written), observed=observed, session=f"s{number % 5}")
+    everything = store.connection.execute(
+        "SELECT v.rowid, m.timestamp, m.observed_at FROM lcm_chunk_vectors v JOIN messages m ON m.store_id = v.chunk_id + 0")
+    rows = [(row[0], row[2] if event_time_dates and row[2] and row[2] <= row[1] + 300 else row[1]) for row in everything]
+    windows = {}
+    with _dated(monkeypatch) as seen:
+        _pieces(monkeypatch, 64, 2)
+        for newest in (1, 3, 40, 200, 290, 600):
+            for shift in (-301.5, -300, 0, 0.5):
+                since = float(times[-newest] + shift)
+                # Every message in the range is an answer.
+                result = _search(store, "knn_chunks", _unit(rng), count, since=since, deadline=time.monotonic() + 60)
+                assert len(result) == sum(time_ >= since for _rowid, time_ in rows)
+                if seen[-1].found:
+                    windows[newest] = seen[-1].scored
+    if order == "mixed":  # The newest lie everywhere: all rows are read, or the list comes first.
+        assert set(windows) == {1, 200, 290, 600} and windows[200] > count * 0.95, windows
+    else:  # Whole pieces of 64 rows.
+        assert windows[1] <= 64 and windows[40] <= 64 and windows[200] <= 256 and windows[600] == count, windows
+    store.close()
+
+
+@pytest.mark.parametrize("inside", [0, 3, 10, 400])
+@pytest.mark.parametrize("one_day", [True, False])
+def test_the_lookups_end_when_few_lie_in_the_range(tmp_path, monkeypatch, inside, one_day):
+    """At most so many rows as the limit says and one list; with the time index, at most the messages written since."""
+    store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(14)
+    count, limit = 3_000, 500
+    with store._write_transaction():
+        for number in range(1, count + 1):
+            late = number > count - 400
+            written = T0 + (1e6 if one_day or late else 0) + number
+            sent = T0 + 1e6 if number > count - inside else T0 - 1e6
+            _add(store.connection, number, _unit(rng), written=written, observed=sent)
+    question = _unit(rng)
+    _pieces(monkeypatch, 256, 2)
+    with _dated(monkeypatch, limit) as seen:
+        result = _search(store, "knn_chunks", question, 20, since=T0 + 1e6, deadline=time.monotonic() + 60)
+        _assert_same(result, store, "knn_chunks", question, 20, since=T0 + 1e6)
+    assert len(result) == min(inside, 20)
+    one, = seen
+    if one_day:
+        assert (one.scored, one.looked_up, one.lists) == (count, [limit], int(inside < 400))
+    else:
+        assert (one.scored, one.looked_up, one.lists) == (512, [400], 0)  # Two whole pieces.
+    store.close()
+
+
+def test_a_cut_dated_search_shows_what_it_found_without_a_list(tmp_path, monkeypatch):
+    store = _open(tmp_path / "lcm.db")
+    with store._write_transaction():
+        for number in range(1, 2_001):  # The newest three lie in the range.
+            _add(store.connection, number, np.eye(DIM)[0], observed=T0 + 5_000 + number if number > 1_997 else T0, written=T0 + 7_000)
+    _pieces(monkeypatch, 500, 1)
+    late, clock, read = [0.0], time.monotonic, VectorStore._read_piece
+
+    def slow(*args):
+        late[0] = 99.5
+        return read(*args)
+
+    with _dated(monkeypatch, 400) as seen:
+        monkeypatch.setattr(vsm, "_monotonic", lambda: clock() + late[0])
+        monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(slow))
+        result = _search(store, "knn_chunks", np.eye(DIM)[0], 10, since=T0 + 5_000, deadline=clock() + 100)
+    assert (result.coverage, result.scanned, seen[0].lists) == ("bounded", 500, 0)
+    assert [row[0] for row in result] == ["2000:0", "1999:0", "1998:0"]
+    store.close()
+
+
+def test_a_list_comes_first_for_other_filters_and_in_a_small_store(corpus, monkeypatch):
+    with _dated(monkeypatch) as seen:
+        for options in ({"conversation_ids": ["s3"]}, {"source": "cli"}, {"hide_copies": True}):
+            _assert_same(_search(corpus, "knn_chunks", np.eye(DIM)[0], since=T0 + 700, **options),
+                         corpus, "knn_chunks", np.eye(DIM)[0], 10, since=T0 + 700, **options)
+        assert not seen
+    for small_bytes, opened in ((5_000 * DIM * 4, 1), (10**9, 0)):  # The vectors, or the whole file, are small.
+        with _dated(monkeypatch, small_bytes=small_bytes) as seen, _no_leftovers(monkeypatch) as connections:
+            corpus._search_whole_corpus(np, _identity("knn_chunks"), DIM, np.eye(DIM)[0], 10, chunk=True,
+                                        deadline=None, dates=(T0 + 700, None))
+        assert [one.found for one in seen] == [None] and len(connections) == opened
+
+
+def test_a_damaged_vector_outside_the_range_does_not_change_a_dated_answer(tmp_path, monkeypatch, caplog):
+    store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(15)
+    with store._write_transaction():
+        for number in range(1, 601):
+            _add(store.connection, number, _unit(rng))
+    _damage(b"1234")(store, monkeypatch)
+    question = _unit(rng)
+    with _dated(monkeypatch) as seen, caplog.at_level(logging.WARNING, logger=vsm.logger.name):
+        result = _search(store, "knn_chunks", question, since=T0 + 100, deadline=time.monotonic() + 60)
+        _assert_same(result, store, "knn_chunks", question, 10, since=T0 + 100)
+    assert len(result) == 10 and seen[0].found is None and "row 7 " in caplog.text
     store.close()
 
 
