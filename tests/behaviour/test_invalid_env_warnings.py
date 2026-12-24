@@ -112,7 +112,9 @@ def test_every_uniform_typed_field_warns(monkeypatch, spec):
     c = config.LCMConfig.from_env()
     default = False if spec.name == "embeddings_enabled" else getattr(config.LCMConfig(), spec.name)
     assert getattr(c, spec.name) == default
-    assert c.config_source_warnings == [f"invalid env {spec.env_key}='invalid' ignored; using {default!r}"]
+    # Without a value the store decides which way its rollups are built (#3666).
+    then = "the store then decides" if spec.name == "rollup_from_first_level" else f"using {default!r}"
+    assert c.config_source_warnings == [f"invalid env {spec.env_key}='invalid' ignored; {then}"]
 
 
 @pytest.mark.usefixtures("isolated_env")

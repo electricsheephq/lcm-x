@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import sqlite3
 from calendar import monthrange
@@ -335,19 +336,39 @@ class RollupCalendar:
 
 UTC_CALENDAR = RollupCalendar()
 ROLLUP_ZONE_KEY = "rollup_time_zone"
+# Noted just before the rollup tables are first created: this store never had a
+# rollup of the older form.
+FIRST_LEVEL_STORE_KEY = "rollup_first_level_store"
 
 
-def stored_rollup_zone(connection) -> str | None:
-    """The zone the store's rollups were built for; ``None`` means UTC days."""
+def _stored_note(connection, key: str) -> str | None:
     try:
         row = connection.execute(
-            "SELECT value FROM metadata WHERE key=?", (ROLLUP_ZONE_KEY,),
+            "SELECT value FROM metadata WHERE key=?", (key,),
         ).fetchone()
     except sqlite3.OperationalError as exc:
         if str(exc) != "no such table: metadata":
             raise
         return None
     return row[0] if row else None
+
+
+def stored_rollup_zone(connection) -> str | None:
+    """The zone the store's rollups were built for; ``None`` means UTC days."""
+    return _stored_note(connection, ROLLUP_ZONE_KEY)
+
+
+def resolve_first_level(connection, config):
+    """The settings as they apply to this store; an unset ``rollup_from_first_level`` follows the store's note.
+
+    A store without the rollup tables gets the note together with them, so it already counts as new.
+    """
+    if config.rollup_from_first_level is not None:
+        return config
+    config = copy.copy(config)
+    config.rollup_from_first_level = _stored_note(connection, FIRST_LEVEL_STORE_KEY) is not None or not (
+        connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_rollups'").fetchone())
+    return config
 
 
 @dataclass(frozen=True)

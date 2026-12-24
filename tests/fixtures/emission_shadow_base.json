@@ -208,6 +208,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -625,6 +629,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -868,6 +876,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -1103,6 +1115,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -1463,6 +1479,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -1733,6 +1753,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -2143,6 +2167,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -2402,6 +2430,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -2635,6 +2667,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3008,6 +3044,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3398,6 +3438,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3791,6 +3835,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -4182,6 +4230,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -4415,6 +4467,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -4773,6 +4829,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -5015,6 +5075,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -5374,6 +5438,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -5817,6 +5885,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -6135,6 +6207,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -6540,6 +6616,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -6898,6 +6978,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -7138,6 +7222,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -7557,6 +7645,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -7800,6 +7892,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -8035,6 +8131,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -8395,6 +8495,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -8665,6 +8769,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -9075,6 +9183,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -9334,6 +9446,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -9567,6 +9683,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -9940,6 +10060,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -10330,6 +10454,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -10723,6 +10851,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11114,6 +11246,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11347,6 +11483,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -11705,6 +11845,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11947,6 +12091,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -12334,6 +12482,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -12777,6 +12929,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -13095,6 +13251,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -13500,6 +13660,10 @@
           "1700001000.0"
         ],
         [
+          "rollup_first_level_store",
+          "1"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -13856,6 +14020,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "rollup_first_level_store",
+          "1"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",

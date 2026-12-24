@@ -17,6 +17,9 @@ from hermes_lcm.rollup_store import RollupStore
 from tests.harness import engine_context, pin_char_counter
 from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_plugin
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 
 _SESSION = "rollup-turns"
 _WINDOW = 32_768

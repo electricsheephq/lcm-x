@@ -1,0 +1,507 @@
+"""#3666: new stores build rollups from first-level summaries; their weeks and months get 600 seconds a call.
+
+The model is a stand-in at ``escalation._invoke_summary_llm``, the clock is moved by hand.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_lcm import command, db_bootstrap, escalation, rollup_builder, rollup_store, tools
+from hermes_lcm.command import _rollups_rebuild_text, handle_lcm_command
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.engine import LCMEngine
+from hermes_lcm.escalation import SummaryCircuitBreaker, SummarySpendGuard
+from hermes_lcm.rollup_builder import build_day, build_month, build_week, run_rollup_maintenance
+from hermes_lcm.rollup_store import RollupStore
+from hermes_lcm.store import MessageStore
+
+SCOPE = "generated-scope"
+MONDAY = date(2026, 11, 2)
+TUESDAY = date(2026, 11, 3)
+NOTE = "rollup_first_level_store"
+WORKER = "lcm-rollup-maintenance"
+
+
+class _World:
+    """One store on a hand-moved clock; ``plan`` holds the seconds each model call needs."""
+
+    def __init__(self, path, monkeypatch):
+        world = self
+        self.path, self.now = path, datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+        self.calls, self.plan, self.between = [], [1], None
+        self.prompts = []
+        offset, monotonic = [0.0], time.monotonic
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return world.now.astimezone(tz)
+
+        def advance(seconds):
+            offset[0] += seconds
+            world.now += timedelta(seconds=seconds)
+
+        def model(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
+            took = world.plan.pop(0) if len(world.plan) > 1 else world.plan[0]
+            world.calls.append(timeout)
+            world.prompts.append(prompt)
+            advance(min(took, timeout))
+            if world.between:
+                world.between()
+            if took > timeout:
+                raise TimeoutError("Request timed out.")
+            return "Account 2026-11-02."
+
+        self.advance = advance
+        monkeypatch.setattr(time, "monotonic", lambda: monotonic() + offset[0])
+        monkeypatch.setattr(rollup_builder, "datetime", Clock)
+        monkeypatch.setattr(rollup_store, "datetime", Clock)
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", model)
+        self.messages, self.dag = MessageStore(path), SummaryDAG(path)
+        self.config = LCMConfig(database_path=str(path), summary_prompt_version=1)
+        self.tables = set(self.names())
+
+    def names(self):
+        return [row[0] for row in self.dag.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+
+    def note(self):
+        return self.dag.connection.execute("SELECT value FROM metadata WHERE key=?", (NOTE,)).fetchone()
+
+    def old_release(self, build=False):
+        """What an older release does when it opens the store with rollups on."""
+        db_bootstrap.ensure_temporal_rollup_tables(self.dag.connection)
+        db_bootstrap.mark_migration_step_complete(self.dag.connection, "temporal_rollups_v1")
+        self.dag.connection.commit()
+        if build:
+            store = RollupStore(self.path)
+            config = LCMConfig(database_path=str(self.path), rollup_from_first_level=False, summary_prompt_version=1)
+            assert build_day(store, self.dag, config, SCOPE, MONDAY)["status"] == "ready"
+            store.close()
+
+    def node(self, day, text="Dated fact. " * 40, hour=12):
+        stamp = datetime(day.year, day.month, day.day, hour, tzinfo=timezone.utc).timestamp()
+        with self.dag.connection as conn:
+            row = conn.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                               (SCOPE, text, stamp)).lastrowid
+        return self.dag.add_node(SummaryNode(
+            session_id=SCOPE, summary=text, source_ids=[row], source_type="messages", depth=0, token_count=120,
+            source_token_count=240, created_at=stamp, earliest_at=stamp, latest_at=stamp))
+
+    def run(self):
+        return run_rollup_maintenance(self.dag, self.config, SCOPE, circuit_breaker=SummaryCircuitBreaker(),
+                                      spend_guard=SummarySpendGuard())
+
+    def rebuild(self, *tokens):
+        engine = SimpleNamespace(
+            _config=self.config, _dag=self.dag, _hermes_home="", current_session_id=SCOPE,
+            _summary_circuit_breaker=None, _rollup_spend_guard=None,
+            try_acquire_rollup_operator_lease=lambda scope: scope, release_rollup_operator_lease=lambda key: None)
+        return _rollups_rebuild_text(list(tokens), engine)
+
+    def row(self, kind, day):
+        cursor = self.dag.connection.execute(
+            "SELECT * FROM lcm_rollups WHERE period_kind=? AND period_start=?", (kind, day.isoformat()))
+        row = cursor.fetchone()
+        return dict(zip([column[0] for column in cursor.description], row)) if row else None
+
+    def first_level(self, day):
+        """The form of a day; a row that was built after a compaction carries one more prefix."""
+        return self.row("day", day)["source_fingerprint"].removeprefix("catchup:").startswith("first:")
+
+    def ready_day(self, day=MONDAY):
+        """A first-level day that is ready, so its week is the next work."""
+        self.config.rollup_from_first_level = True
+        self.config.rollup_builds_per_pass = 1
+        self.node(day)
+        store = RollupStore(self.path)
+        answer = ("Day account. " * 60, 1)
+        assert build_day(store, self.dag, self.config, SCOPE, day, summarizer=lambda *a, **k: answer)
+        store.close()
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    made = _World(tmp_path / "lcm.db", monkeypatch)
+    yield made
+    made.dag.close()
+    made.messages.close()
+
+
+# -- which stores ---------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("way", ["pass", "rebuild"])
+@pytest.mark.parametrize(("kind", "setting", "first"), [
+    ("new", None, True), ("new", False, False), ("new", True, True),
+    ("history, rollups never on", None, True), ("history, rollups never on", False, False),
+    ("empty tables", None, False), ("empty tables", False, False), ("empty tables", True, True),
+    ("old rollups", None, False), ("old rollups", False, False), ("old rollups", True, True),
+])
+def test_which_stores_build_from_first_level_summaries(world, way, kind, setting, first):
+    if kind.startswith("history"):
+        world.node(MONDAY)
+    elif kind == "empty tables":
+        world.old_release()
+    elif kind == "old rollups":
+        world.node(MONDAY)
+        world.old_release(build=True)
+    world.config.rollup_from_first_level = setting
+    RollupStore(world.path).close()  # a bind opens the store before any summary exists
+    world.node(TUESDAY)
+    if way == "pass":
+        world.run()
+    else:
+        assert "status: complete" in world.rebuild("day", TUESDAY.isoformat())
+    assert world.row("day", TUESDAY)["status"] == "ready" and world.first_level(TUESDAY) is first
+    assert ("Interpret 'today'" in world.prompts[-1]) is first  # the dated request goes with it
+    assert (world.note() is not None) is (kind in ("new", "history, rollups never on"))
+    assert world.config.rollup_from_first_level is setting  # the engine's settings are not changed
+
+
+def test_an_old_store_gets_no_write_when_it_is_opened(world):
+    world.old_release()
+    before = list(world.dag.connection.iterdump())
+    version = world.dag.connection.execute("PRAGMA data_version").fetchone()
+    RollupStore(world.path).close()
+    assert world.dag.connection.execute("PRAGMA data_version").fetchone() == version
+    assert list(world.dag.connection.iterdump()) == before
+
+
+def test_a_crash_between_the_note_and_the_tables_leaves_a_new_store(world, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(rollup_store, "ensure_temporal_rollup_tables", lambda conn: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            RollupStore(world.path)
+    assert "lcm_rollups" not in world.names()
+    store = RollupStore(world.path)
+    assert store.resolve_first_level(world.config).rollup_from_first_level is True
+    store.close()
+
+
+def test_the_note_is_there_before_the_tables(world, monkeypatch):
+    seen, ensure = [], rollup_store.ensure_temporal_rollup_tables
+    monkeypatch.setattr(rollup_store, "ensure_temporal_rollup_tables",
+                        lambda conn: seen.append((world.note(), "lcm_rollups" in world.names())) or ensure(conn))
+    RollupStore(world.path).close()
+    assert seen[0] == (("1",), False)
+
+
+def test_back_to_an_old_release_and_forward_again(world):
+    """The old release keeps the note, so the store is first-level again; a week over an old-form day waits."""
+    RollupStore(world.path).close()
+    world.node(MONDAY)
+    world.old_release(build=True)
+    assert not world.first_level(MONDAY)
+    world.node(TUESDAY)
+    for _ in range(3):
+        world.run()
+        world.advance(3601)
+    assert world.first_level(TUESDAY)
+    week = world.row("week", MONDAY)
+    assert week["status"] == "stale" and "old-form day 2026-11-02" in week["error"]
+    assert world.row("day", MONDAY)["status"] == "ready"  # still readable
+    assert "status: complete" in world.rebuild("day", MONDAY.isoformat())
+    assert "status: complete" in world.rebuild("week", MONDAY.isoformat())
+
+
+def test_an_old_release_that_made_the_tables_first_keeps_the_old_form(world):
+    """This release opened the store with rollups off, an older one turned them on, this one came back."""
+    assert world.note() is None and "lcm_rollups" not in world.names()
+    world.old_release()
+    RollupStore(world.path).close()
+    world.node(MONDAY)
+    world.run()
+    assert not world.first_level(MONDAY)
+
+
+@pytest.mark.parametrize(("kind", "setting", "expected"), [
+    ("new", None, "the day's own summaries (new way); decided by this store"),
+    ("old", None, "all summaries that touch the day (older way); decided by this store"),
+    ("new", False, "all summaries that touch the day (older way); decided by LCM_ROLLUP_FROM_FIRST_LEVEL"),
+    ("old", True, "the day's own summaries (new way); decided by LCM_ROLLUP_FROM_FIRST_LEVEL"),
+])
+def test_the_status_says_which_way_a_store_builds_and_what_decided_it(tmp_path, kind, setting, expected):
+    path = tmp_path / "lcm.db"
+    dag = SummaryDAG(path)
+    if kind == "old":
+        db_bootstrap.ensure_temporal_rollup_tables(dag.connection)
+        dag.connection.commit()
+    dag.close()
+    engine = LCMEngine(config=LCMConfig(database_path=str(path), embeddings_enabled=False,
+                                        rollup_from_first_level=setting), hermes_home=str(tmp_path))
+    try:
+        engine.on_session_start(SCOPE, platform="telegram", context_length=200_000, conversation_id="conv")
+        assert engine.drain_rollup_maintenance(timeout=20)
+        assert json.loads(tools.lcm_inspect({}, engine=engine))["temporal_rollups"]["days_built_from"] == expected
+        assert f"days_built_from: {expected}" in handle_lcm_command("rollups", engine).splitlines()
+        engine._config.temporal_rollups_enabled = False
+        assert "days_built_from" not in handle_lcm_command("rollups", engine)
+    finally:
+        engine.shutdown()
+
+
+def test_rebuild_all_on_a_new_store_ends_the_wait_of_a_queued_month(world):
+    """Two builds a command: the month is only queued, and the next pass may build it at once."""
+    monday, month = date(2026, 10, 12), date(2026, 10, 1)
+    world.node(monday)
+    world.plan = [1, 1, 10**6]  # day, week, then the month hangs
+    for kind in ("day", "week", "month"):
+        world.rebuild(kind, monday.isoformat())
+    world.advance(3601)
+    world.run()  # the second hang doubles the wait
+    world.advance(3601)
+    assert "next attempt" in world.row("month", month)["error"]
+    world.plan, made = [1], len(world.calls)
+    world.run()
+    assert len(world.calls) == made  # the wait is longer than the hour that every attempt waits
+    assert "- month 2026-10-01: stale (bounded; not attempted)" in world.rebuild("all", monday.isoformat())
+    world.run()
+    assert world.row("month", month)["status"] == "ready"
+
+
+# -- 600 seconds for first-level weeks and months -----------------------------------------------------------------------------
+
+def _environment(monkeypatch, tmp_path, *, env=None, yaml=None):
+    home = tmp_path / "limit-home"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        f"auxiliary:\n  compression:\n    timeout: {yaml}\n" if yaml else "model:\n  default: stand-in\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("LCM_SUMMARY_TIMEOUT_MS", raising=False)
+    if env:
+        monkeypatch.setenv("LCM_SUMMARY_TIMEOUT_MS", env)
+    loaded = LCMConfig.from_env()
+    return {"summary_timeout_ms": loaded.summary_timeout_ms, "config_sources": loaded.config_sources}
+
+
+@pytest.mark.parametrize("first", [None, False, True], ids=["old store", "merged", "first-level"])
+@pytest.mark.parametrize(("source", "day", "longer"), [
+    ("nothing set", 120, 600), ("env 120000", 120, 120), ("env 90000", 90, 90),
+    # older Hermes versions often saved their default of 120 into the profile, so that one value there is not a choice
+    ("yaml 120", 120, 600), ("yaml 90", 90, 90), ("yaml 121", 121, 121), ("yaml 900", 900, 900),
+    ("yaml 120 env 120000", 120, 120),
+    ("by hand, default", 120, 600), ("by hand, 45000", 45, 45),
+])
+def test_limit_of_each_call(world, monkeypatch, tmp_path, source, day, longer, first):
+    words = source.split()
+    if words[0] != "by":
+        given = {} if words[0] == "nothing" else dict(zip(words[::2], words[1::2]))
+        for name, loaded in _environment(monkeypatch, tmp_path, **given).items():
+            setattr(world.config, name, loaded)
+    elif words[-1] == "45000":
+        world.config.summary_timeout_ms = 45_000
+    if first is None:
+        world.old_release()
+    world.config.rollup_from_first_level = first
+    world.now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+    store = RollupStore(world.path)
+    config = store.resolve_first_level(world.config)
+    seen = []
+    for number in range(28):  # every whole week and edge day of November
+        world.node(date(2026, 11, 2) + timedelta(days=number))
+
+    def model(text, **kwargs):
+        seen.append(kwargs["timeout"])
+        return f"Account {len(seen)}.", 1
+
+    for number in range(28):
+        assert build_day(store, world.dag, config, SCOPE, MONDAY + timedelta(days=number), summarizer=model)
+    assert set(seen) == {day}
+    seen.clear()
+    for number in range(4):
+        assert build_week(store, world.dag, config, SCOPE, MONDAY + timedelta(weeks=number), summarizer=model)
+    assert build_month(store, world.dag, config, SCOPE, date(2026, 11, 1), summarizer=model)
+    assert seen == [longer if first else day] * 5  # the older way keeps the limit it had
+    store.close()
+
+
+def test_the_longer_limit_stays_out_of_the_retry_and_parking_keys():
+    """A parked or waiting week of an old store must not be tried again because of this release."""
+    config = LCMConfig(rollup_from_first_level=True, summary_prompt_version=1)
+    assert rollup_builder._call_seconds("week", config) == 600
+    # Both values were taken from the release before the longer limit.
+    assert rollup_builder._rollup_park_key("f", config, target_tokens=5, max_tokens=6) == (
+        "parked:d48ef4eca186c4a537aa49a9ee01f03f188ec3faf4fdd96713eeeceaea09c7b2")
+    assert rollup_builder._rollup_retry_policy(config) == (
+        "bb145959955d88483672c07eb75ecee59a5267155a8a500e330d5ce05f699197")
+
+
+def test_two_of_the_longest_calls_fit_into_the_claim():
+    assert rollup_store._BUILD_LEASE_SECONDS >= 2 * rollup_builder._AGGREGATE_CALL_SECONDS
+
+
+def test_a_week_of_300_seconds_is_stored(world):
+    world.ready_day()
+    world.plan = [300]
+    assert world.run() == 1
+    assert world.calls == [600] and world.row("week", MONDAY)["status"] == "ready"
+
+
+def test_a_hang_ends_is_marked_and_is_tried_again_after_the_cooldown(world):
+    world.ready_day()
+    world.plan = [10**6]
+    world.run()
+    row = world.row("week", MONDAY)
+    assert world.calls == [600, 600] and row["status"] == "stale" and "not stored" in row["error"]
+    world.plan = [5]
+    world.run()
+    assert len(world.calls) == 2  # not at once
+    world.advance(3600)
+    world.run()
+    assert len(world.calls) == 3 and world.row("week", MONDAY)["status"] == "ready"
+
+
+def test_a_claim_outlasts_a_hang_and_a_slow_second_call(world):
+    """Another process looks for expired claims while the second call runs: 600 s and 350 s are inside the claim."""
+    world.ready_day()
+    world.plan, reclaimed = [10**6, 350], []
+
+    def other_process():
+        other = RollupStore(world.path)
+        reclaimed.append(other.reclaim_stale_building())
+        other.close()
+
+    world.between = other_process
+    world.run()
+    assert world.calls == [600, 600] and reclaimed == [0, 0]
+    row = world.row("week", MONDAY)
+    assert row["status"] == "ready" and row["summary"] == "Account 2026-11-02."
+
+
+def test_the_rebuild_command_uses_the_same_limits_and_help_names_them(world):
+    world.ready_day()
+    assert "status: complete" in world.rebuild("week", MONDAY.isoformat())
+    assert world.calls == [600]
+    engine = SimpleNamespace(_config=world.config)
+    line = next(li for li in handle_lcm_command("help", engine).splitlines() if "/lcm rollups rebuild" in li)
+    assert "a period can take minutes, sometimes much longer" in line
+    first = LCMConfig(rollup_from_first_level=True)
+    assert rollup_builder.longest_build_seconds("day", first) == 4 * 60
+    assert rollup_builder.longest_build_seconds("week", first) == 20 * 60
+    first.summary_fallback_models = ["second"]
+    assert rollup_builder.longest_build_seconds("month", first) == 40 * 60
+    assert rollup_builder.longest_build_seconds("week", LCMConfig()) == 4 * 60  # not resolved for a store: off
+
+
+@pytest.mark.parametrize("opened", [True, False], ids=["opened", "no tables yet"])
+@pytest.mark.parametrize(("store", "kind", "minutes"), [
+    ("new", "day", 4), ("new", "week", 20), ("new", "month", 20), ("new", "all", 20), ("old", "week", 4), ("old", "all", 4),
+])
+def test_the_one_slot_warning_names_the_time_for_this_store(world, monkeypatch, tmp_path, store, kind, minutes, opened):
+    if store == "old":
+        world.old_release()
+    if opened:
+        RollupStore(world.path).close()
+    before = list(world.dag.connection.iterdump())
+    (tmp_path / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    text = world.rebuild(kind, MONDAY.isoformat())
+    assert "status: not started" in text
+    assert f"time_per_period: about {minutes} minutes if every call runs into its limit, sometimes much longer" in text
+    assert world.calls == [] and list(world.dag.connection.iterdump()) == before
+
+
+@pytest.mark.parametrize("state", ["closed", "unreadable"])
+def test_the_one_slot_warning_comes_without_a_time_when_the_store_cannot_be_read(world, monkeypatch, tmp_path, state):
+    (tmp_path / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    if state == "closed":
+        world.dag.close()
+    else:
+        def refuse(connection, config):
+            raise sqlite3.OperationalError("disk I/O error")
+        monkeypatch.setattr(command, "resolve_first_level", refuse)
+    text = world.rebuild("week", MONDAY.isoformat())
+    assert "status: not started" in text and "warning: auxiliary.compression.max_concurrency is 1" in text
+    assert "time_per_period" not in text and "note: to rebuild anyway" in text
+
+
+# -- what a long build shares with the live chat ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("slots", [1, 2, None])
+def test_a_long_week_build_holds_up_no_compaction(tmp_path, monkeypatch, slots):
+    """While the week's call runs: the database takes writes, a compaction finishes, and shutdown returns.
+    After two timeouts only the rollup's own route is closed and only its own guard is charged."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        f"auxiliary:\n  compression:\n    max_concurrency: {slots}\n" if slots else "model:\n  default: stand-in\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    host = threading.BoundedSemaphore(slots or 100)
+    building, release, calls = threading.Event(), threading.Event(), []
+
+    def model(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
+        name = threading.current_thread().name
+        with host:
+            calls.append((name, timeout))
+            if name != WORKER:
+                return "Account of the chat."
+            building.set()
+            assert release.wait(60)
+            raise TimeoutError("Request timed out.")
+
+    engine = LCMEngine(config=LCMConfig(
+        database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False, large_output_externalization_enabled=False,
+        large_output_active_replay_stubbing_enabled=False, fresh_tail_count=2, leaf_chunk_tokens=400,
+        context_threshold=0.001), hermes_home=str(home))
+    engine.on_session_start(SCOPE, platform="telegram", context_length=200_000, conversation_id="conv")
+    assert engine.drain_rollup_maintenance(timeout=20)
+    monday = datetime.now(timezone.utc).date()
+    monday -= timedelta(days=monday.weekday() + 14)
+    stamp = datetime.combine(monday, datetime.min.time(), timezone.utc).timestamp() + 43_200
+    with engine._dag.connection as conn:
+        row = conn.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', 'x', ?)",
+                           (SCOPE, stamp)).lastrowid
+    engine._dag.add_node(SummaryNode(
+        session_id=SCOPE, summary="old fact " * 60, source_ids=[row], source_type="messages", depth=0, token_count=120,
+        source_token_count=240, created_at=stamp, earliest_at=stamp, latest_at=stamp))
+    store = RollupStore(engine._dag.db_path)
+    config = store.resolve_first_level(engine._config)
+    assert config.rollup_from_first_level is True  # the engine's own new store
+    assert build_day(store, engine._dag, config, SCOPE, monday, summarizer=lambda *a, **k: ("Day account. " * 60, 1))
+    store.seed_missing([("week", monday.isoformat(), SCOPE)])
+    store.close()
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", model)
+
+    view = [{"role": "system", "content": "system prompt"}]
+    for turn in range(12):
+        view += [{"role": "user", "content": f"[T{turn}] question" + " alpha beta" * 60, "timestamp": 10.0 * (turn + 1)},
+                 {"role": "assistant", "content": f"reply to T{turn}" + " alpha beta" * 60}]
+    engine.ingest(view)
+    live, own = engine._summary_spend_guard, engine._rollup_spend_guard
+    spent = own.remaining()
+    compacted = []
+    try:
+        engine._schedule_rollup_maintenance(SCOPE)
+        assert building.wait(20 if slots != 1 else 2) is (slots != 1)  # one slot: the build steps aside (#3811)
+        with sqlite3.connect(engine._dag.db_path, timeout=0) as other:
+            other.execute("INSERT INTO metadata(key, value) VALUES ('probe', '1')")
+        other.close()
+        turn = threading.Thread(daemon=True, target=lambda: compacted.append(
+            engine.compress(view, current_tokens=engine.threshold_tokens + 1)))
+        turn.start()
+        turn.join(20)
+        waited = turn.is_alive()
+    finally:
+        release.set()
+    turn.join(20)
+    assert not waited and len(compacted[0]) < len(view)
+    engine.drain_rollup_maintenance(timeout=20)
+    builds = [timeout for name, timeout in calls if name == WORKER]
+    breaker, route = engine._summary_circuit_breaker, engine._config.summary_model
+    assert breaker.allows(route) and breaker.allows("prep:" + route)
+    if slots == 1:
+        assert builds == []
+    else:
+        assert builds[:2] == [600, 600] and not breaker.allows("<rollup>:" + route)
+        assert own.remaining() == spent - len(builds)
+        assert live.max_calls - live.remaining() == len(calls) - len(builds)
+    engine.shutdown()
