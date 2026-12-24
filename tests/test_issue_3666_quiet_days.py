@@ -765,22 +765,21 @@ def test_a_week_of_long_days_fits_into_a_small_window(world, monkeypatch):
     assert 32_768 - 20_000 < count_tokens(text) < 32_768 - 8_000 - 2_000  # Too long before; now with room to spare.
     world.host_model(monkeypatch, lambda level, prompt, model: "too long input" if (
         count_tokens(prompt) + world.reserved[-1] > 32_768) else "usable")
-    with monkeypatch.context() as before:
-        before.setattr(rollup_builder, "_AGGREGATE_SECOND_FORM_RATIO", 1.0)
-        assert world.attempt(MONDAY, build=build_week) is None and world.reserved == [40_000, 20_000]
-    assert world.row(MONDAY, "week")["source_fingerprint"].startswith("parked:")
-    world.later(2)
-    assert world.attempt(MONDAY, build=build_week)["status"] == "ready"  # Parked before this change: asked once more.
-    assert world.reserved[2:] == [40_000, 8_000]
+    row = world.attempt(MONDAY, build=build_week)
+    assert world.reserved == [40_000, 8_000] and row["status"] == "ready"
 
 
-@pytest.mark.parametrize("first_level, ratio, second", [(True, 0.5, 8_000), (True, 0.1, 4_000), (False, 0.5, 20_000)])
-def test_what_the_second_form_of_a_week_reserves(world, monkeypatch, first_level, ratio, second):
+@pytest.mark.parametrize("first_level, maximum, ratio, reserved", [
+    (True, 20_000, 0.5, [40_000, 8_000]), (True, 20_000, 0.1, [40_000, 4_000]),
+    (True, 5_000, 0.5, [10_000, 5_000]),  # A small maximum of its own is not made smaller still.
+    (False, 20_000, 0.5, [40_000, 20_000])])
+def test_what_the_two_forms_of_a_week_reserve(world, monkeypatch, first_level, maximum, ratio, reserved):
     world.config.rollup_from_first_level, world.config.l2_budget_ratio = first_level, ratio
+    world.config.rollup_aggregate_max_tokens = maximum
     week_of(world, 400)
     world.host_model(monkeypatch, "too long input")
     world.attempt(MONDAY, build=build_week)
-    assert world.reserved == [40_000, second]
+    assert world.reserved == reserved
 
 
 def test_the_second_form_of_a_day_stays_as_it_was(world, monkeypatch):

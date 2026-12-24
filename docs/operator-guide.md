@@ -1316,9 +1316,11 @@ then that limit applies to all of them. Exactly 120 in the Hermes profile counts
 not set, because older Hermes versions often saved that default into it. To keep 120
 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A build makes a second
 call when the first one fails, and each fallback model adds two more. The second call
-asks for a shorter text. For a week or month built from first-level summaries it
-reserves about 8,000 tokens for the answer, which leaves the days more room in a model
-with a small window, for example 32,768 tokens. A day built from
+asks for a shorter text. For a week or month built from first-level summaries that is at
+most 4,000 tokens, whatever `LCM_L2_BUDGET_RATIO` says, with 8,000 reserved for the
+answer (12,000 with prompt version 2). This leaves the days more room in a model with a
+small window, for example 32,768 tokens. A week that an earlier release parked for its
+size is not tried again by itself; rebuild it. A day built from
 first-level summaries can make one more before these, with its own messages.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
