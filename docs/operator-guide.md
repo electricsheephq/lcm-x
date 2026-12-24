@@ -1275,7 +1275,8 @@ then stand under it, as they can in the older way, if:
   whose size is not recorded, or whose messages would have to be cut, counts as longer.
 - The request with its own messages brings no usable answer. LCM-X makes one such
   request, to the first available model only, and then asks from the summaries in the
-  same build. If a fallback model has to answer, the day comes from the summaries.
+  same build. So a fallback model normally gets the summaries. While the first model is
+  paused after repeated failures, the next one gets that one request with the messages.
 - A long tool result has lost its saved file. Then only that summary keeps its text.
 
 A day written from its summaries stays so until something makes it stale or you rebuild
