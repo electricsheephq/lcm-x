@@ -160,23 +160,31 @@ def old_chat(item_at, turns=40):
     return rows
 
 
-@pytest.mark.parametrize("item_at, by_hand", [(10, False), (39, False), (39, True)],
-                         ids=["behind the fresh tail", "in the fresh tail", "/compress"])
-def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at, by_hand):
-    chat = lcm.chat
-    summaries = iter(range(1, 1000))
+def compacts(lcm, monkeypatch):
+    """The chat compacts for real, in small steps, with a stand-in summary."""
+    chat, summaries = lcm.chat, iter(range(1, 1000))
     monkeypatch.setattr(sys.modules[type(chat).__module__], "summarize_with_escalation",
                         lambda *a, **k: (f"Summary {next(summaries)}.\nExpand for details about: turns", 1))
     chat._config.fresh_tail_count, chat._config.leaf_chunk_tokens = 4, 400
     chat.threshold_tokens = 5_000
+    return chat
+
+
+def items(rows):
+    return [item for row in rows for item in row.get("codex_reasoning_items", ()) if item["type"] == "compaction"]
+
+
+@pytest.mark.parametrize("item_at, by_hand", [(10, False), (39, False), (39, True)],
+                         ids=["behind the fresh tail", "in the fresh tail", "/compress"])
+def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at, by_hand):
+    chat = compacts(lcm, monkeypatch)
     rows = old_chat(item_at)
     given = copy.deepcopy(rows)
     assert by_hand or chat.should_compress_preflight(rows)
     # Hermes counts only what it sends beside the item: far under the limit.
     out = chat.compress(rows, current_tokens=1_200, force=by_hand)
     assert chat._last_compression_status == "compacted" and len(out) < len(rows)
-    assert not any(item.get("type") == "compaction" for row in out for item in row.get("codex_reasoning_items", ()))
-    assert [row.get("codex_reasoning_items") for row in rows] == [row.get("codex_reasoning_items") for row in given]
+    assert not items(out) and items(rows) == items(given) == [ITEM]
     if item_at == 39:  # only the sealed item goes, the model's own reasoning stays
         assert out[-1] == {**given[-1], "codex_reasoning_items": [THOUGHT]}
     # The next turn matches every row LCM-X already stored: nothing double, nothing missing.
@@ -184,6 +192,21 @@ def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at,
     chat.ingest(out)
     stored = [row["content"] for row in chat._store.get_session_messages("chat")]
     assert stored == [row["content"] for row in given] + ["[q40] next", "[a40] answer"]
+
+
+def test_an_old_item_stays_until_summaries_hold_what_only_it_held(lcm, monkeypatch):
+    chat, native = compacts(lcm, monkeypatch), lcm.module("native_compaction")
+    rows = old_chat(39)
+    chat.ingest(rows)
+    view = rows[20:]  # while OpenAI compacted, these 20 rows left the list without a summary
+    assert native.summaries_replaced_it(chat, rows) and not native.summaries_replaced_it(chat, view)
+    with monkeypatch.context() as partly:  # a pass that covers only a part of them
+        partly.setattr(native, "summaries_replaced_it", lambda engine, messages: False)
+        view = chat.compress(view, current_tokens=1_200, force=True)
+        assert chat._last_compression_status == "compacted" and items(view) == [ITEM]
+    assert native.summaries_replaced_it(chat, view)
+    monkeypatch.setattr(chat, "_store", None)  # unknown: the item stays
+    assert not native.summaries_replaced_it(chat, view)
 
 
 def test_an_old_item_stays_while_the_user_wants_it(lcm):

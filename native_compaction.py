@@ -111,6 +111,18 @@ def has_old_item(messages: Any) -> bool:
             and _registered is True and _host_setting() in {"auto", ""})
 
 
+def summaries_replaced_it(engine: Any, messages: list[Any]) -> bool:
+    """Whether every stored row that no summary holds is in the list. While OpenAI compacted, rows left the list
+    without a summary; until LCM-X has summarised them too, only the old item can still tell the model about them."""
+    try:
+        uncovered = engine._store._count_session_rows(
+            ["session_id = ?", "store_id > ?"], [engine._session_id, int(engine._last_compacted_store_id or 0)])
+    except Exception as exc:
+        logger.debug("LCM-X keeps OpenAI's old item: %s", exc)
+        return False
+    return uncovered <= len(messages)
+
+
 def without_old_items(messages: list[Any]) -> list[Any]:
     """The list without OpenAI's items; Hermes ignores them too when its setting is off. No given row is changed."""
     return [
