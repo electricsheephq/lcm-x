@@ -498,8 +498,10 @@ A tail exists because the store hit SQLite busy at session end. The ledger is in
   per conversation, and another session may have used that conversation since: `/new` and then back to the old chat with
   `/resume`, or a route that went on with the next chat. At each bind the position is therefore raised to the newest message
   that the session's own newest leaf covers, if that message is stored under this conversation id or another proven one. It is
-  never lowered this way. It also never passes a message of this conversation that is in no summary, such as one that a second
-  window left behind; such a chat keeps the refusal above.
+  never lowered this way. It stays where it was when this conversation has messages above its own newest summarised one, which a
+  second window went past; such a chat keeps the refusal above. A message that a leaf left out on purpose (the answer to an
+  ignored message, a second copy, the system message) does not hold it. A message that another window wrote under another name of
+  this chat, after this one was bound, can stay without a summary, as before.
   If the summary cannot be read, the log says so and the position stays as the conversation's row has it.
 - **v0.30.5 known issue (#1250).** When two windows share a session, cold replays can store unstamped rows
   again, one copy per unstamped retained or later row. The first two restarts can also store up to two
