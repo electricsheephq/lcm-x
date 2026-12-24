@@ -119,6 +119,13 @@ remain operator tools, rather than prerequisites for the default local path.
 An existing cloud profile stays held when returning to the local default. Doctor
 names its provider: restore that provider's settings with `LCM_EMBEDDINGS_ENABLED=true`,
 or switch to the local model with `/lcm embed warmup`. Existing vectors stay intact.
+
+To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBEDDING_MODEL`, then restart. The worker
+prepares the model, registers it and indexes the store again in the background. Until that is complete, search finds
+messages by their words only, and `/lcm status` shows how many are done (`embedding_local_index`). The former model's
+vectors are kept: going back computes only what is new. A model that cannot be loaded changes nothing in the store. If
+two processes on one store name different models, the one that started later wins, and the other stands down until its
+restart.
 Queries use the model's query-specific encoding (distinct from document encoding) so query/passage asymmetry is
 preserved. When `LCM_EMBEDDINGS_ENABLED=false`, `warmup` is inert: it does not resolve a provider,
 download a model, create embedding tables, or create the configured database.

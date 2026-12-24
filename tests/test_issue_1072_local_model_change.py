@@ -71,8 +71,15 @@ def recall(engine):
     return json.loads(engine.handle_tool_call("lcm_recall", {"query": "harbour", "session_scope": "all"}))
 
 
-def new_process(monkeypatch):
-    monkeypatch.setattr(maintenance, "_LOCAL_ACTIVE", set())
+def process(monkeypatch, state=None):
+    """What a process remembers here is only which of its models were active."""
+    state = set() if state is None else state
+    monkeypatch.setattr(maintenance, "_LOCAL_ACTIVE", state)
+    return state
+
+
+def index_line(engine):
+    return [line for line in command.handle_lcm_command("status", engine).splitlines() if "embedding_local_index" in line]
 
 
 def test_a_wrong_model_name_leaves_the_vectors_and_correcting_it_computes_nothing(store, monkeypatch):
@@ -80,14 +87,69 @@ def test_a_wrong_model_name_leaves_the_vectors_and_correcting_it_computes_nothin
     run(store)
     assert active(store) == {FIRST} and recall(store)["provenance"]["coverage"]["chunk"] == "full"
     before = list(store.embedded)
-    new_process(monkeypatch)
+    process(monkeypatch)
     use(store, TYPO)
     assert run(store) == "model_unavailable"
     assert active(store) == {FIRST}
     wrong = recall(store)
-    print("WRONG NAME", wrong["provenance"]["arms_run"], wrong["degraded_reason"], len(wrong["hits"]))
-    assert wrong["hits"] and "unavailable" in wrong["degraded_reason"]
+    assert wrong["hits"] and "unavailable" in wrong["degraded_reason"]  # words only while the name is wrong
+    assert TYPO in index_line(store)[0] and "stored vectors are kept" in index_line(store)[0]
     use(store, FIRST)
     run(store)
     assert store.embedded == before
     assert recall(store)["provenance"]["coverage"]["chunk"] == "full"
+
+
+def test_another_model_takes_effect_by_itself_and_going_back_computes_nothing(store, monkeypatch, caplog):
+    use(store, FIRST)
+    run(store)
+    assert index_line(store) == []
+    process(monkeypatch)
+    use(store, SECOND)
+    assert index_line(store) and FIRST in index_line(store)[0]
+    run(store)
+    assert active(store) == {SECOND}
+    assert recall(store)["provenance"]["coverage"]["chunk"] == "full"
+    assert len([r for r in caplog.records if "local embedding model changed" in r.getMessage()]) == 1
+    before = list(store.embedded)
+    assert {name for name, _ in before} == {FIRST, SECOND}
+    process(monkeypatch)
+    use(store, FIRST)
+    run(store)
+    assert active(store) == {FIRST} and store.embedded == before
+    assert recall(store)["provenance"]["coverage"]["chunk"] == "full"
+
+
+def test_two_processes_with_different_models_do_not_take_turns(store, monkeypatch):
+    gateway, desktop, seen = set(), set(), []
+    for _ in range(5):
+        for state, model in ((gateway, FIRST), (desktop, SECOND)):
+            process(monkeypatch, state)
+            use(store, model)
+            outcome = run(store)
+            seen.append(active(store))
+    assert seen == [{FIRST}] + [{SECOND}] * 9  # the later start wins once
+    process(monkeypatch, gateway)
+    use(store, FIRST)
+    outcome = maintenance.run_incremental_embedding_pass(store._store.db_path, store._config)
+    assert outcome == "auto_register_superseded"
+    assert SECOND in index_line(store)[0] and FIRST in index_line(store)[0]
+
+
+def test_the_status_line_counts_until_the_index_answers(store, monkeypatch):
+    use(store, FIRST)
+    run(store)
+    monkeypatch.setattr(tools, "_recall_catchup_reason", lambda *_args: "chunk semantic index catching up (1 rows not yet embedded)")
+    store._store.append("s", {"role": "user", "content": "one more"})
+    assert index_line(store) == [f"embedding_local_index: 3 of 4 messages indexed with {FIRST}; until this is done, "
+                                 "search finds messages by their words only"]
+
+
+def test_vectors_of_another_provider_are_not_replaced(store):
+    use(store, FIRST)
+    run(store)
+    with sqlite3.connect(store._store.db_path) as conn:
+        conn.execute("UPDATE lcm_embedding_profile SET provider='voyage', model_name='voyage-4'")
+    use(store, SECOND)
+    run(store)
+    assert active(store) == {"voyage-4"}

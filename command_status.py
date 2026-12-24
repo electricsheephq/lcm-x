@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
@@ -288,13 +289,42 @@ def _embedding_backlog_label(
     return f"{pending} ({', '.join(parts)})" if parts else str(pending)
 
 
+def _local_index_line(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) -> list[str]:
+    """What a person waits for while the local model's index is incomplete or cannot be used; nothing once it answers."""
+    from . import tools
+    from .embedding_maintenance import local_model_state
+    from .embedding_provider import effective_embedding_model, embedding_provider_id
+
+    config = engine._config
+    if not getattr(config, "embeddings_enabled", False) or embedding_provider_id(str(config.embedding_provider)) != "fastembed":
+        return []
+    model = effective_embedding_model(config.embedding_provider, config.embedding_model)
+    state = local_model_state(config)
+    if state is not None and state[0] == "unavailable":
+        what = f"model {model} cannot be used ({state[1]}); stored vectors are kept"
+    elif chunk_profile is None or embedding_provider_id(str(chunk_profile["provider"])) != "fastembed":
+        return []
+    elif chunk_profile["model_name"] != model:
+        what = f"the store's vectors are from {chunk_profile['model_name']}, this process is set to {model}"
+    elif tools._recall_catchup_reason(
+        engine, SimpleNamespace(provider_id="fastembed", model_id=model, identity_revision_suffix=""), "chunk") is None:
+        return []
+    else:
+        done = conn.execute("SELECT COUNT(DISTINCT store_id) FROM lcm_chunk_meta WHERE identity_hash = ?",
+                            (chunk_profile["identity_hash"],)).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM messages WHERE lower(trim(role)) IN ('user', 'assistant') "
+                             "AND COALESCE(content, '') != ''").fetchone()[0]
+        what = f"{done} of {max(done, total)} messages indexed with {model}"
+    return [f"embedding_local_index: {what}; until this is done, search finds messages by their words only"]
+
+
 def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
     """Unembedded backlog per corpus and the last incremental pass (#1014)."""
     from . import command
 
     db_path = engine._store.db_path
     backlog = {"summaries": "(no profile)", "chunks": "(no profile)"}
-    cloud_lines = []
+    setup_lines = []
 
     try:
         conn = command._embedding_read_connection(db_path)
@@ -313,11 +343,15 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
                 identity = str(chunk_profile["identity_hash"])
                 backlog["chunks"] = _embedding_backlog_label(conn, identity, command._chunk_backlog_estimate(conn, identity, policy))
             try:
+                setup_lines += _local_index_line(engine, conn, chunk_profile)
+            except Exception:
+                logger.debug("Local embedding index check failed", exc_info=True)
+            try:
                 from .embedding_maintenance import cloud_embedding_status
 
                 cloud_status = cloud_embedding_status(engine._config, db_path, conn, (profile, chunk_profile))
                 if cloud_status:
-                    cloud_lines.append(f"embedding_cloud_setup: {cloud_status}")
+                    setup_lines.append(f"embedding_cloud_setup: {cloud_status}")
             except Exception:
                 logger.debug("Cloud embedding status check failed", exc_info=True)
         finally:
@@ -334,5 +368,5 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
         f"embedding_backlog_chunks: {backlog['chunks']}",
         f"embedding_incremental_last_pass: {last_text}",
         f"embedding_incremental_failures: {failures}",
-        *cloud_lines,
+        *setup_lines,
     ]
