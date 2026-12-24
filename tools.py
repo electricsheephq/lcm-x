@@ -20,6 +20,7 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from datetime import date, datetime, timezone
 from functools import cache, partial
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -2920,10 +2921,26 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
 def _asks_in_plain_words(query: str) -> bool:
     """Whether a query that found nothing may also match other forms of its words ("invoices" and "invoice").
 
-    Not with a quoted phrase or a ``term*`` prefix, and not one token that is more than a word: a file name, an error code.
+    Not with a quoted phrase or a ``term*`` prefix, and not one token that is no plain word: a file name, ``ERR_4471``, ``iOS``.
     """
     query = query.strip()
-    return not {'"', "*"}.intersection(query) and (" " in query or query.isalpha())
+    return not {'"', "*"}.intersection(query) and (" " in query or (query.isalpha() and query[1:] == query[1:].lower()))
+
+
+def _add_word_forms(payload: dict[str, Any], forms: dict[str, Any]) -> bool:
+    """Put hits on other forms of the words between the hits as typed, so that the best of those keep their place on the page."""
+    if forms.get("fts_index") != "stem" or "message_search_error" in forms or "results" not in payload:
+        return False
+    merged: dict[tuple, dict[str, Any]] = {}
+    for pair in zip_longest(payload["results"], forms.get("results") or []):
+        for hit in filter(None, pair):
+            merged.setdefault(tuple(hit.get(key) for key in ("type", "store_id", "node_id", "externalized_ref")), hit)
+    if len(merged) == len(payload["results"]):
+        return False
+    payload["results"] = list(merged.values())[:payload["limit"]]
+    payload["total_results"] = max(payload["total_results"], len(merged))
+    payload["fts_index"] = "stem"
+    return True
 
 
 def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
@@ -2970,26 +2987,21 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             r"\b(?:OR|NOT|AND|NEAR)\b", unquoted_query
         )
         or_query = " OR ".join(operands)
-        word_forms = _asks_in_plain_words(query)
-        if (
+        nothing_as_typed = (
             payload.get("total_results") == 0 and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
             and not has_operator_with_parentheses
-            and (len(operands) >= 2 or word_forms)
-        ):
+        )
+        if nothing_as_typed and len(operands) >= 2:
             retry_args = {**parsed_args, "query": or_query, "sort": retry_sort,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
-            if word_forms:
-                retry_args["_stemmed"] = True
             if _reader_any_session(engine):
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
             retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
-            if len(operands) < 2 and retried_payload.get("total_results") == 0 and "message_search_error" not in retried_payload:
-                return json.dumps(payload)  # one word without any other form: the empty answer stays as it was
             if "summary_search_error" in payload:
                 retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
             if payload.get("search_terms_skipped", 0) > retried_payload.get("search_terms_skipped", 0):
@@ -3013,6 +3025,13 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"
+        if (nothing_as_typed and _asks_in_plain_words(query) and "_stemmed" not in parsed_args
+                and (len(operands) == 1 or (operands and retry_sort == "relevance"))):
+            forms_args = {**parsed_args, "query": or_query, "sort": retry_sort, "content_scope": "history", "_stemmed": True,
+                          "_allow_operators": True, "_grep_any_term": True, "_reader_default_payloads": False}
+            forms_args.pop("externalized_refs", None)
+            if _add_word_forms(payload, json.loads(_lcm_grep_full_text(forms_args, **kwargs))):
+                payload["sort"], payload["retried"] = normalize_search_sort(retry_sort), "any_term"
         return json.dumps(payload)
 
     timeout_s = max(

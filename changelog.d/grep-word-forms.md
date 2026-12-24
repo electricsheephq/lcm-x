@@ -1,3 +1,4 @@
-- Changed: when no message holds the exact words of an `lcm_grep` query, its second try now also finds other forms of the
-  words, for example `invoice` for `invoices`, and it runs for a single word too. Queries that find their exact words,
-  quoted phrases, prefixes, file names and error codes answer as before (Refs #1021).
+- Changed: when `lcm_grep` finds nothing with all words of a query as typed, its page now also holds messages with other
+  forms of the words, for example `invoice` for `invoices`, between the hits it showed before. This also works for a
+  single word. A query that finds all its words, a quoted phrase, a prefix, a lone file name or a lone error code
+  answers as before (Refs #1021).

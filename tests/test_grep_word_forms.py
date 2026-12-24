@@ -46,13 +46,26 @@ def test_the_reader_finds_them_too(engine, tmp_path):
 @pytest.mark.parametrize("query", [
     "invoice", "invoice March", '"exact phrase"', "organized", "organiz*",  # hits as typed
     '"invoices"', '"exact phrases"', "invoices*", '"exact phrases" zzqx', "zzqx",  # nothing as typed, and no second meaning
-    "config_loaders.py", "notes.txt", "ERR_4471", "Errors:", "/var/logs/errors",
-    "invoices OR phrases", "phrases NOT exact",
+    "config_loaders.py", "notes.txt", "ERR_4471", "Errors:", "/var/logs/errors", "INVOICES", "fooInvoices",
+    "invoices OR phrases", "phrases NOT exact", "near", "not", "OR NOT", "zzqx yyqx", "exact zzqx",
 ])
 def test_exact_queries_answer_byte_for_byte_as_before(engine, monkeypatch, query):
     now = engine.handle_tool_call("lcm_grep", {"query": query})
-    monkeypatch.setattr(tools, "_asks_in_plain_words", lambda _query: False)
+    assert "error" not in json.loads(now) and "fts_index" not in json.loads(now)
+    monkeypatch.setattr(tools, "_add_word_forms", lambda _payload, _forms: False)
     assert now == engine.handle_tool_call("lcm_grep", {"query": query})
+
+
+def test_the_best_hits_as_typed_keep_their_place(engine, monkeypatch):
+    """A rare word as typed is not drowned by a frequent word with the same stem ("important" and "import")."""
+    engine.ingest([dict(role="user", content=f"import number {i}", timestamp=30.0 + i) for i in range(40)]
+                  + [dict(role="user", content="this one is important because of the long and winding story behind it", timestamp=99.0)])
+    page = grep(engine, "important Lisbon")
+    assert "important" in page["results"][0]["snippet"] and len(page["results"]) == page["limit"] == 10
+    now = [hit["store_id"] for hit in grep(engine, "Which invoices are important here?")["results"]]
+    monkeypatch.setattr(tools, "_add_word_forms", lambda _payload, _forms: False)
+    typed = [hit["store_id"] for hit in grep(engine, "Which invoices are important here?")["results"]]
+    assert set(typed[:5]) <= set(now) and now[0] == typed[0] and 1 in now and 1 not in typed
 
 
 def test_a_hit_as_typed_keeps_other_forms_off_the_page(engine):
@@ -66,9 +79,20 @@ def test_an_index_that_is_not_ready_leaves_the_plain_answer(engine, monkeypatch)
     monkeypatch.setattr(type(engine._store), "_stem_state", lambda _self: "backfilling")
     assert grep(engine, "invoices")["results"] == []
     page = grep(engine, "Which invoices did we lose in March?")
-    assert (page["retried"], page["fts_index"], contents(engine, page)[0]) == ("any_term", "plain", TEXTS[0])
+    assert (page["retried"], "fts_index" in page, contents(engine, page)[0]) == ("any_term", False, TEXTS[0])
     assert engine.handle_tool_call("lcm_grep", {"query": "zzqx"}) == before
 
 
-def test_an_explicit_order_is_kept(engine):
-    assert grep(engine, "Which invoices did we pay?", sort="recency")["sort"] == "recency"
+def test_an_order_by_date_stays_with_the_words_as_typed(engine):
+    page = grep(engine, "Which invoices did we pay in March?", sort="recency")
+    assert (page["sort"], "fts_index" in page) == ("recency", False)
+    assert grep(engine, "invoices", sort="recency")["sort"] == "recency"
+
+
+def test_the_switch_that_stems_everything_adds_no_second_search(engine, monkeypatch):
+    engine._config.recall_grep_stemmed = True
+    calls = []
+    search = tools._lcm_grep_full_text
+    monkeypatch.setattr(tools, "_lcm_grep_full_text", lambda args, **kwargs: calls.append(1) or search(args, **kwargs))
+    grep(engine, "zzqx")
+    assert len(calls) == 1

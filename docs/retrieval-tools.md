@@ -320,14 +320,15 @@ answer never removes the key.
 ### Full-text, semantic, and hybrid modes
 
 `lcm_grep` defaults to `mode='full_text'`. Omitting `mode` or setting it to
-`full_text` uses the historical FTS path without changing its serialized result.
+`full_text` uses full-text search.
 The existing `sort` argument still controls ordering inside that full-text arm;
 it is separate from the retrieval `mode`.
 
-A full-text query first looks for messages that hold all its words as typed. Only when there is none does it try again
-with any of the words (`retried: "any_term"`), and this second try also finds other forms of them: `invoices` finds
-`invoice`. It then reads the stemmed index `lcm_recall` uses, named in `fts_index`. Quoted phrases, `term*` prefixes and
-a single token that is more than a word (`config_loader.py`, `ERR_4471`) keep their exact meaning.
+A full-text query first looks for messages that hold all its words as typed. Only when it finds nothing does it try
+again with any of the words (`retried: "any_term"`). Unless `sort` asks for an order by date, hits on other forms of the
+words then follow between the hits as typed: `invoices` finds `invoice`. They come from the stemmed index `lcm_recall`
+uses, and `fts_index: "stem"` says that the page holds some. A query with a quoted phrase or a `term*` prefix, and one
+token that is no plain word (`config_loader.py`, `ERR_4471`, `iOS`), keep their exact meaning.
 
 When `lcm_grep` or `lcm_recall` falls back to substring search, it keeps up to 256 of the longest terms and reports how many it skipped.
 
