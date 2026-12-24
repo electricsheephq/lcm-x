@@ -20,7 +20,9 @@ import uuid
 
 from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
-from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
+from .config import (
+    effective_embedding_model, embedding_provider_id, hermes_auxiliary_compression_max_concurrency, lcm_env_get,
+)
 from .command_auth import CommandInvocation, Decision, authorize
 from .store_owner import StoreOwnerRefused
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
@@ -467,6 +469,11 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
 _ROLLUPS_OUTPUT_CHAR_LIMIT = 20_000
 
 
+_ONE_SLOT_REBUILD_ORDER = (
+    "by name and in this order: missing days, then `week`, then `month`, each once it is over and with `apply`"
+)
+
+
 class _RollupBuildOutcome(str, Enum):
     READY = "ready"
     DEFERRED = "deferred"
@@ -552,7 +559,7 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
         "- /lcm rollups: show temporal-rollup status for the current session",
-        "- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set",
+        "- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set",
         "- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch",
         "- /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance",
         "- /lcm preset suggest: preview the best shipped preset for the current engine state",
@@ -2075,8 +2082,19 @@ def _rollups_status_text(engine) -> str:
     if "time_zone_configured" in status:
         lines.append(
             f"note: these rollups are days of {status['time_zone']}; the configured zone is "
-            f"{status['time_zone_configured']}; the next maintenance pass rebuilds them"
+            f"{status['time_zone_configured']}"
+            + ("" if "automatic_builds" in status else "; the next maintenance pass rebuilds them")
         )
+    if "automatic_builds" in status:
+        lines.extend([
+            f"automatic_builds: {status['automatic_builds']}",
+            "note: Hermes allows one compression call at a time here, so a background rollup build would make a "
+            "compaction wait; no rollup is built by itself",
+            "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
+            "in the profile's config.yaml, or remove the line; no restart is needed, the next background pass builds "
+            "rollups again",
+            f"note: `/lcm rollups rebuild` still works, {_ONE_SLOT_REBUILD_ORDER}",
+        ])
     lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
         counts = status["counts"][kind]
@@ -2149,8 +2167,13 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "status: refused",
             "error: no active session",
         ])
+    # Only a profile that allows one compression call at a time asks for `apply`; the others accept it.
+    one_slot = hermes_auxiliary_compression_max_concurrency(str(getattr(engine, "_hermes_home", "") or "")) == 1
+    apply = bool(tokens) and tokens[-1].lower() in {"apply", "--apply"}
+    if apply:
+        tokens = tokens[:-1]
     if not tokens or len(tokens) > 2:
-        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date.")
+        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date and `apply`.")
 
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
@@ -2163,6 +2186,18 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             return _help_text(f"`/lcm rollups rebuild` date must be a valid YYYY-MM-DD {calendar.name} date.")
     else:
         target_date = calendar.day(datetime.now(timezone.utc))
+
+    if one_slot and not apply:
+        return "\n".join([
+            "LCM temporal rollup rebuild",
+            "status: not started",
+            "warning: auxiliary.compression.max_concurrency is 1, so a compaction that starts during this rebuild "
+            "may have to wait until the rebuild ends",
+            f"note: to rebuild anyway, run `/lcm rollups rebuild {kind} {target_date.isoformat()} apply`",
+            *([] if kind == "day" else [
+                f"note: no background pass renews rollups here, so rebuild {_ONE_SLOT_REBUILD_ORDER}",
+            ]),
+        ])
 
     scope = engine.current_session_id
     targets = _rollup_period_targets(kind, target_date)
@@ -2247,6 +2282,14 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                     detail=detail,
                 )
             )
+        # A rebuilt day outdates its week and month, and at one call at a time no pass renews them.
+        left_open = one_slot and any(
+            row is not None and str(row["status"]) in {"stale", "failed"}
+            for row, _moved in (
+                readback(period_kind, period_start.isoformat())
+                for period_kind, period_start in _rollup_period_targets("all", target_date)
+            )
+        )
     except Exception as exc:  # pragma: no cover - defensive operator surface
         return "\n".join([
             "LCM temporal rollup rebuild",
@@ -2285,6 +2328,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             if outcome.detail:
                 rendered += f" ({outcome.detail})"
         lines.append(f"- {outcome.period_kind} {outcome.period_start}: {rendered}")
+    if left_open:
+        lines.append(
+            f"note: no background pass renews rollups here; next, {_ONE_SLOT_REBUILD_ORDER}; "
+            "if a build failed and no day is missing, run the same command again"
+        )
     return "\n".join(lines)
 
 
@@ -2294,7 +2342,7 @@ def _rollups_text(tokens: list[str], engine) -> str:
     elif tokens[0].lower() == "rebuild":
         result = _rollups_rebuild_text(tokens[1:], engine)
     else:
-        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date]`.")
+        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date] [apply]`.")
     return _bounded_rollups_text(result)
 
 

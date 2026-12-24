@@ -858,7 +858,8 @@ and logs one warning that names the old and the new zone. Before that pass `lcm_
 summaries with the reason `time_zone`. After it, each section of an answer uses a rollup that is ready
 or summaries with the usual reasons, such as `rollups_unavailable` or `stale`. So a missing `time_zone`
 reason does not mean that the rebuild is done; `/lcm rollups` counts what is left for the current
-session. The rebuild costs about one model call for each period with content and follows the usual
+session. Except where Hermes allows [one compression call at a time](#rollups-one-compression-call), background passes
+do the rebuild. It costs about one model call for each period with content and follows the usual
 build limits; periods without content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
 `/lcm rollups rebuild` then takes a local date and prints the zone.
 
@@ -1120,6 +1121,42 @@ one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
 ceiling for that period.
 
+<a id="rollups-one-compression-call"></a>
+
+**Profiles that allow one compression call at a time.** Hermes gives every
+compression call of a profile one of `auxiliary.compression.max_concurrency`
+slots. At `1`, a rollup build and a compaction would share that one slot, and
+the compaction would wait until the build ends. So LCM-X builds no rollups by
+itself on such a profile, also on a store that already has some. A pass still
+marks outdated rollups stale and logs one INFO line that names the setting. A
+build that is under way when the value becomes `1` makes no further call. If the
+running call still brings a usable summary, it is stored; otherwise the row is
+left as it was. Ready rollups stay readable, and `lcm_recent` answers
+for the other days from their summaries. `/lcm rollups` and `lcm_inspect` show
+`automatic_builds: off`.
+
+To get automatic rollups back, set the value to `2` or more in the profile's
+`config.yaml` if the model can serve two requests at once, or remove the line.
+Both Hermes and LCM-X read the file again when it changes, so no restart is
+needed; the next background pass builds rollups again. `/lcm rollups rebuild`
+works at `1` too: it first warns that a compaction may have to wait and prints
+the same command with `apply`, which starts the rebuild. On other profiles
+`apply` is accepted and changes nothing.
+
+At `1` no later pass finishes what the command leaves open. A rebuilt day leaves
+its week and month outdated. A week or month whose days are not built is only
+deferred, and `all` builds its day and week again each time without reaching the
+month at the default build limit. So rebuild by name and in this order: missing
+days with `/lcm rollups rebuild day <date> apply`, then `week`, then `month`, each
+once it is over. If a build failed and no day is missing, run the same command
+again. After a change of time zone all rollups on such a profile are
+outdated until you rebuild them this way.
+
+LCM-X reads this value from the profile's own `config.yaml` as written. `true`, a
+`${VAR}` reference, a value from Hermes' managed configuration, or a file that is
+broken while Hermes runs can mean `1` to Hermes and nothing to LCM-X. Rollups are
+then still built in the background. Write the number itself.
+
 Set `LCM_ROLLUP_BUILDS_PER_TURN` above zero to give each completed turn's
 session a fresh allowance of that many build starts and request a background
 pass. Each turn end replaces any unused allowance. A build spends one slot
@@ -1202,7 +1239,8 @@ day rebuild makes it stale. Readers fall back to its days.
 passes finish a week or month that the rebuild deferred or did not attempt only
 if the period lies entirely inside the window. For a period outside the window,
 run the rebuild for that week or month again once its days are ready, or set the
-look-back to 0.
+look-back to 0. Where Hermes allows [one compression call at a time](#rollups-one-compression-call), no automatic pass
+finishes them.
 
 An idle week spanned only by a merged summary has no day row and gets no rollup.
 Discovery checks the day's sources and a builder checks the summary frontier.
@@ -1254,9 +1292,11 @@ for every requested target** (creating one if it does not yet exist), then
 attempts no more than the configured per-pass limit and prints an outcome for
 every target. Targets beyond the bound are reported as `stale (bounded; not
 attempted)`. A later maintenance pass rebuilds them with the current summary
-model and prompt once the periods are closed and eligible. To apply a changed
+model and prompt once the periods are closed and eligible, except where
+[one compression call at a time](#rollups-one-compression-call) is allowed. To apply a changed
 summary model, prompt, or instructions to unchanged sources across all three
-periods, use `rollups rebuild all` for the date. `rollups rebuild day` rebuilds
+periods, use `rollups rebuild all` for the date, except where Hermes allows
+[one compression call at a time](#rollups-one-compression-call). `rollups rebuild day` rebuilds
 the day, and the containing week and month can restore their published text
 when their sources are unchanged and their token counts fit the current ceilings.
 With `LCM_ROLLUP_FROM_FIRST_LEVEL` enabled, rebuilding a day withdraws the old
@@ -1279,7 +1319,10 @@ ready/stale/building/failed counts for each period kind, oldest stale age,
 and the last error. `/lcm rollups` renders the same data as a
 table. Both paths are read-only and make no LLM calls. When the feature is off
 or its tables are empty, the block remains present with zero counts and null
-age/error values so monitoring consumers do not need a second schema.
+age/error values so monitoring consumers do not need a second schema. The one
+extra field, `automatic_builds`, appears only while
+[one compression call at a time](#rollups-one-compression-call) keeps rollups
+from being built by themselves.
 
 <a id="sensitive-pattern-redaction"></a>
 

@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Callable, Sequence
 
 from . import escalation
-from .config import LCMConfig
+from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
 from .dag import SummaryDAG
 from .day_sources import day_coverage, day_sources, first_level_day_sources
 from .escalation import (
@@ -155,6 +155,25 @@ class _ContinuationSpendGuard:
                 return False
             guard._record_call_locked(current_time)
             return True
+
+
+class _OneSlotSpendGuard:
+    """The build's guard, which also refuses a call once Hermes allows one compression call at a time."""
+
+    def __init__(self, guard: SummarySpendGuard | _ContinuationSpendGuard | None, one_slot: Callable[[], bool]):
+        self._guard = guard
+        self._one_slot = one_slot
+        self.refused = False
+
+    def try_record_call(self, *, now: float | None = None) -> bool:
+        if self._one_slot():
+            self.refused = True
+            return False
+        return self._guard is None or self._guard.try_record_call(now=now)
+
+
+class _OneSlot(Exception):
+    """Hermes now allows one compression call at a time: the build gives its claim back."""
 
 
 class RollupLevel3NotStored(RuntimeError):
@@ -689,6 +708,9 @@ def build_day(
         return None
     except _ClaimLost:
         return None
+    except _OneSlot:
+        store.release_claim(token)
+        return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, "day", exc)
         return None
@@ -1148,6 +1170,9 @@ def _build_aggregate(
         return None
     except _ClaimLost:
         return None
+    except _OneSlot:
+        store.release_claim(token)
+        return None
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, period_kind, exc)
         return None
@@ -1364,10 +1389,13 @@ def run_rollup_maintenance(
     spend_guard: SummarySpendGuard | None = None,
     on_catchup_remaining: Callable[[], None] | None = None,
     usage: list | None = None,
+    hermes_home: str = "",
 ) -> int:
     """Run one bounded pass and return the number of builds that began summarizing.
 
     If supplied, usage receives the same fields as the per-build INFO records.
+    While the profile at ``hermes_home`` allows one compression call at a time, a
+    pass only keeps the rows up to date: a build would make a compaction wait.
     """
     store: RollupStore | None = None
     started_at = monotonic()
@@ -1386,6 +1414,15 @@ def run_rollup_maintenance(
 
         def within_budget() -> bool:
             return (monotonic() - started_at) * 1000 < budget_ms
+
+        def one_slot() -> bool:
+            return hermes_auxiliary_compression_max_concurrency(hermes_home) == 1
+
+        def log_one_slot() -> None:
+            logger.info(
+                "LCM rollup maintenance builds nothing: auxiliary.compression.max_concurrency is 1, "
+                "and a build would make a compaction wait"
+            )
 
         def rebuild_left() -> bool:
             # After a change of zone, closed rows never built since ask for
@@ -1407,7 +1444,8 @@ def run_rollup_maintenance(
                     # per build) and leave the final call that trips the guard.
                     if remaining <= 2 * max(spent, limit):
                         return
-            on_catchup_remaining()
+            if not one_slot():
+                on_catchup_remaining()
 
         def time_budget_reached(*, follow_up_needed: bool = True) -> bool:
             if within_budget():
@@ -1458,6 +1496,9 @@ def run_rollup_maintenance(
                 )
             except Exception:
                 logger.debug("LCM rollup discovery failed", exc_info=True)
+        if one_slot():
+            log_one_slot()
+            return 0
         today = calendar.day(now).isoformat()
         rebuilding = rebuild_left()
         retry_before = (now - _FAILED_ROLLUP_BACKOFF).isoformat()
@@ -1527,11 +1568,14 @@ def run_rollup_maintenance(
             "week": build_week,
             "month": build_month,
         }
-        summarization_started = False
+        summarization_started = stepped_aside = False
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
-            nonlocal summarization_started
+            nonlocal summarization_started, stepped_aside
             nonlocal level, passes, requests, input_tokens_est, output_tokens_est
+            if one_slot():
+                stepped_aside = True
+                raise _OneSlot
             if turn_key is not None and not summarization_started and not _charge_turn_allowance(turn_key):
                 source_tokens = kwargs.get("source_tokens")
                 raise RollupLevel3NotStored(
@@ -1554,8 +1598,13 @@ def run_rollup_maintenance(
                 pass
 
             response = None
+            # One request can make several model calls: each level and each fallback route.
+            guard = kwargs["spend_guard"] = _OneSlotSpendGuard(kwargs.get("spend_guard"), one_slot)
             try:
                 response = summarize_with_escalation(text, **kwargs)
+                if response[1] == 3 and (guard.refused or one_slot()):
+                    stepped_aside = True
+                    raise _OneSlot
                 return response
             finally:
                 # Count the attempts already recorded even if escalation raised.
@@ -1650,6 +1699,9 @@ def run_rollup_maintenance(
                         usage.append(fields)
                 except Exception:
                     pass
+            if stepped_aside:
+                log_one_slot()
+                return builds_started
         if made_progress and (
             any(not first or _period_end(kind, start, calendar) <= now for kind, start in catchup_remaining)
             or (rebuilding and rebuild_left())

@@ -8,6 +8,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, TYPE_CHECKING
 
+from .config import hermes_auxiliary_compression_max_concurrency
 from .externalize import extract_externalized_refs
 from .rollup_periods import RollupCalendar, stored_rollup_zone
 from .session_patterns import build_session_match_keys, compile_session_pattern
@@ -297,6 +298,8 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
         "oldest_stale_age_seconds": None,
         "last_error": None,
     }
+    if enabled and hermes_auxiliary_compression_max_concurrency(str(getattr(engine, "_hermes_home", "") or "")) == 1:
+        payload["automatic_builds"] = "off: auxiliary.compression.max_concurrency is 1"
     # Disabled deployments deliberately avoid even the metadata reads. This
     # keeps the optional feature inert while preserving a stable status shape.
     if not enabled or not scope:

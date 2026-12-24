@@ -82,6 +82,8 @@ class RollupBuildToken(NamedTuple):
     token_count: int | None = None
     source_fingerprint: str | None = None
     retry: _RetryState | None = None
+    # An automatic claim keeps the row as it found it, for release_claim.
+    previous: tuple | None = None
 
 
 class RollupStore:
@@ -358,9 +360,10 @@ class RollupStore:
             if not matches:
                 return None
             previous = self._conn.execute(
-                "SELECT error FROM lcm_rollups WHERE period_kind=? AND period_start=? AND scope=?",
+                "SELECT status, built_at, failed_at, error, source_fingerprint FROM lcm_rollups "
+                "WHERE period_kind=? AND period_start=? AND scope=?",
                 (period_kind, period_start, scope),
-            ).fetchone() if retry_policy and attempt_cutoff is not None else None
+            ).fetchone() if attempt_cutoff is not None else None
             claim = self._conn.execute(
                 """
                 INSERT INTO lcm_rollups(
@@ -416,9 +419,28 @@ class RollupStore:
         return RollupBuildToken(
             rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
             row["summary"], row["token_count"], digest or None,
-            _RetryState(retry_policy, previous[0] if previous else None, automatic=attempt_cutoff is not None)
+            _RetryState(retry_policy, previous["error"] if previous else None, automatic=attempt_cutoff is not None)
             if retry_policy else None,
+            tuple(previous) if previous else None,
         )
+
+    def release_claim(self, token: RollupBuildToken) -> bool:
+        """Give an owned automatic claim back as it was found: no attempt, cooldown, retry count or parking."""
+        with self._write_transaction():
+            cur = self._conn.execute(
+                """
+                UPDATE lcm_rollups
+                SET status = ?, built_at = ?, failed_at = ?, error = ?, source_fingerprint = ?,
+                    lease_expires_at = NULL, lease_nonce = ''
+                WHERE rollup_id = ? AND generation = ? AND lease_nonce = ?
+                  AND status = 'building'
+                """,
+                (
+                    *(token.previous or ("stale", None, None, None, None)),
+                    int(token.rollup_id), int(token.generation), str(token.nonce),
+                ),
+            )
+        return int(cur.rowcount or 0) > 0
 
     def mark_ready(
         self,

@@ -3907,6 +3907,7 @@ class LCMEngine(
             config = copy.deepcopy(self._config)
             circuit_breaker = self._summary_circuit_breaker
             spend_guard = self._rollup_spend_guard
+            hermes_home = str(self._hermes_home or "")
             after_compaction |= getattr(self._rollup_compaction, "finishing", False)
             scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
 
@@ -3940,6 +3941,7 @@ class LCMEngine(
                         circuit_breaker=circuit_breaker,
                         spend_guard=spend_guard,
                         on_catchup_remaining=request_catchup,
+                        hermes_home=hermes_home,
                     )
                 finally:
                     private_dag.close()
