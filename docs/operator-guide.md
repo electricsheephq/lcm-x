@@ -1778,15 +1778,16 @@ What the main knobs do:
   streamed call runs under that deadline too. A condensation before the first
   leaf leaves that leaf the usual time of one call, and the soft target does not
   stop that leaf, its retries or its fallback models: only a leaf takes messages
-  out of the prompt (#2955). Such a pass can take twice as long as one that ends
-  after the condensation, up to the hard bound. With `LCM_EXTRACTION_ENABLED` the
+  out of the prompt (#2955). Such a pass takes one summary longer, retries
+  included, up to the hard bound. With `LCM_EXTRACTION_ENABLED` the
   soft target still stops that leaf, because its extraction call would have no
   time left. Where the last condensation
   did not fit into the rest, the two take turns: the leaf goes first, and the
   condensation gets a whole pass when less than a full leaf is waiting or half a
   leaf would be enough. After five passes without it, it is tried beside the leaf
   again (#3450). If single calls regularly need more than a minute, set the hard
-  bound a little above twice the slowest one: then both run in one pass. The
+  bound a little above twice the slowest one: then both run in one pass. With
+  `LCM_EXTRACTION_ENABLED`, raise the soft target as well. The
   plugin cannot interrupt a step that is already running (a store step, the
   host's stream read between two chunks, assembly, the fit), so a compaction can
   still end past the hard bound; the INFO line `LCM compaction stop:` gives the
