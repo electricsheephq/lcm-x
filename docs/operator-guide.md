@@ -1260,15 +1260,52 @@ tables keeps the older way, also if they are empty, and nothing is written to it
 `/lcm rollups` shows which way a store builds and whether the store or the
 setting decided it; `lcm_inspect` has the same field.
 
-**How exact a day is.** A day's rollup is only as exact as the first-level
-summaries under it. By default LCM-X writes one for about 24,000 tokens of
-conversation (`LCM_LEAF_CHUNK_TOKENS`). Below about 24,000 tokens a day, one
-summary covers two or more days, and up to about twice that, many still cross
-midnight. Their facts can then stand under any of these days, mostly without their
-date, and the text can name the rollup's own day above them. The older way has the
-same limit. A smaller value makes each later summary cover less, for more model
-calls; it was not tested on a quiet chat. A day gets no rollup before a compaction
-has summarised it.
+**How exact a day is.** By default LCM-X writes one first-level summary for about
+24,000 tokens of conversation (`LCM_LEAF_CHUNK_TOKENS`). In a chat with less than that
+a day, one summary covers two or more days, and up to about twice that, many still cross
+midnight. In place of such a summary, a day built from first-level summaries reads its
+own messages. They are prepared as for a first-level summary: long tool results are
+shortened, and secrets are redacted if you switched that on.
+
+A day is still written from the whole summaries, and facts of a neighbouring day can
+then stand under it, as they can in the older way, if:
+
+- The day is longer than `LCM_LEAF_CHUNK_TOKENS`, with the messages behind all its
+  summaries. Long tool results behind a summary of this day alone count in full. A day
+  whose size is not recorded, or whose messages would have to be cut, counts as longer.
+- The request with its own messages brings no usable answer. LCM-X makes one such
+  request, to the first available model only, and then asks from the summaries in the
+  same build. If a fallback model has to answer, the day comes from the summaries.
+- A long tool result has lost its saved file. Then only that summary keeps its text.
+
+A day written from its summaries stays so until something makes it stale or you rebuild
+it.
+
+A day that shares a first-level summary with another day and has at most 512 tokens with
+its own messages is stored in its own words, without a model call, unless a tool result,
+picture or long text of it was saved as a file and that file is gone. So is a week or
+month if the texts of its days or weeks have at most 512 tokens together. What stands in
+such a text stays as it is, also what a summary would have left out, for example a
+password from the chat: redaction is off by default. A lower `LCM_L3_TRUNCATE_TOKENS`
+lowers this limit, a higher one does not raise it.
+
+For all other days, weeks and months built from first-level summaries, a complete
+answer of up to 5,000 tokens is stored even if it is not shorter than what the model
+was given. A model that repeats its input and adds the closing line every summary needs
+is stored too; nothing is lost then, and nothing is shorter. Without a usable answer the
+period waits and is tried again. The extra request counts as a call for the spend guard:
+if it was the last one allowed, the period waits for a later pass, and a long catch-up in
+which many extra requests fail takes more passes. Day texts can also get longer this way.
+If those of a week are then too long for the window of your summary model, the week waits
+until one of its days or your settings change. With a summary model whose window is only
+32,768 tokens and about 12,000 to 24,000 tokens of conversation a day, some weeks are
+therefore not written. Choose a summary model with a larger window there; in our tests with
+made-up chats, 64,000 tokens were enough. If the texts take longer than the week's time
+limit, the week is tried again at growing intervals, at last once a day. Its month waits
+with it.
+
+Days that were built before this change stay as they are until something makes them
+stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
 
 Do not switch a new store to `false` and later back to unset. The days that were
 built the older way then hold up their week and month until you rebuild those days,
@@ -1282,15 +1319,18 @@ unless `LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is se
 then that limit applies to all of them. Exactly 120 in the Hermes profile counts as
 not set, because older Hermes versions often saved that default into it. To keep 120
 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A build makes a second
-call when the first one fails, and each fallback model adds two more.
+call when the first one fails, and each fallback model adds two more. A day built from
+first-level summaries can make one more before these, with its own messages.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
-call running into its limit, it is about 4 minutes, and about 20 for a first-level
-week or month. It gets longer when Hermes falls back to another provider inside the
-same call, when an answer keeps streaming, or when an answer is too long and is
-summarised again. On some routes Hermes sets no upper limit of its own. With a
+call running into its limit, it is about 4 minutes, about 6 for a first-level day, and
+about 20 for a first-level week or month. It gets longer when Hermes falls back to
+another provider inside the same call, when an answer keeps streaming, or when an answer
+is too long and is summarised again. On some routes Hermes sets no upper limit of its own. With a
 fallback model, a hanging first-level week or month can outlive its claim of 25
-minutes; another process may then take the period over, and the late text is dropped.
+minutes. So can a hanging first-level day if your limit is above 500 seconds with one
+model, or above 300 seconds with one fallback model. Another process may then take the
+period over, and the late text is dropped.
 
 **Who waits for a build.** A build holds no database lock during a call, and a
 compaction does not wait for it as long as the model takes both requests at once.

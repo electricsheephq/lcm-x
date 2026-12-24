@@ -23,8 +23,10 @@ def product():
             monkeypatch.setattr(socket.socket, name, forbidden)
         # Prepared tests may run with local edits to the bench.
         run.seam.load_engine(dict(worktree=str(run.ROOT), sha=run.git("rev-parse", "HEAD")), allow_bench_edits=True)
-        from hermes_lcm import tokens
+        from hermes_lcm import rollup_builder, tokens
         monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+        # The prepared faults sit in the model's answers, so every period has to be asked for.
+        monkeypatch.setattr(rollup_builder, "_OWN_TEXT_MAX_TOKENS", 0)
         yield
 
 

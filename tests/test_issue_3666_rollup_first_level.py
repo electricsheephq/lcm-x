@@ -48,6 +48,7 @@ def parts(tmp_path, monkeypatch):
     dag = SummaryDAG(path)
     store = RollupStore(path)
     config = LCMConfig(database_path=str(path), summary_prompt_version=1)
+    config.l3_truncate_tokens = 1  # Short weeks and months are asked for here, not stored as they are.
     # Also runs against the pinned base, where setting this attribute has no effect.
     config.rollup_from_first_level = True
     try:
@@ -294,6 +295,7 @@ def test_undated_relative_words_do_not_defer_rollups(parts):
 def test_02_midnight_headers_and_date_policy(parts, monkeypatch):
     _, dag, config, _ = parts
     config.summary_model = "stub"
+    config.leaf_chunk_tokens = 1  # Both days are too long to be read from their own messages.
     stamps = [_ts(FRIDAY, 23), _ts(SATURDAY, 0), _ts(SATURDAY, 1)]
     leaf = _node(dag, "2026-11-06: Earlier decision. Today we shipped.", stamps)
     prompts = []
