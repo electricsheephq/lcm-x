@@ -195,7 +195,8 @@ def _warn_dropped_env_items(
 
 def _warn_invalid_env(warnings: list[str] | None, key: str, raw: str, value: Any) -> None:
     if warnings is not None and raw.strip():
-        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; using {value!r}")
+        using = "the store then decides" if key == "LCM_ROLLUP_FROM_FIRST_LEVEL" else f"using {value!r}"
+        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; {using}")
 
 
 def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None) -> int:
@@ -1815,7 +1816,7 @@ class LCMConfig:
     rollup_builds_per_turn: int = 0
     rollup_lookback_days: int = 90
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
-    rollup_from_first_level: bool = False
+    rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
     local_days: bool = False
     cover_notes_enabled: bool = False
 

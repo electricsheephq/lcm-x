@@ -13,6 +13,9 @@ from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.rollup_store import RollupStore
 from tests.harness import pin_char_counter
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 DAY = timedelta(days=1)
 SCOPE = "lookback"
 

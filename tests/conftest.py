@@ -129,6 +129,14 @@ def rollup_clock(monkeypatch):
     return clock
 
 
+@pytest.fixture
+def older_rollup_store(monkeypatch):
+    """Treat every store as one that had rollup tables before new stores began to build from first-level summaries."""
+    from hermes_lcm.rollup_store import RollupStore
+
+    monkeypatch.setattr(RollupStore, "resolve_first_level", lambda store, config: config)
+
+
 @pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.latency, id="latency")], ids=["correctness", "latency"])
 def latency_check(request):
     """Keep correctness in PR CI; enable elapsed bounds only in the nightly cell."""

@@ -10,6 +10,9 @@ from hermes_lcm import engine as engine_module
 from hermes_lcm.dag import SummaryNode
 from tests.harness import engine_context, pin_char_counter
 
+# These tests cover the older builder, which stores that already had rollups keep.
+pytestmark = pytest.mark.usefixtures("older_rollup_store")
+
 
 def test_continuation_spend_guard_with_zero_reserve_matches_real_guard():
     real = escalation.SummarySpendGuard(max_calls=5, window_seconds=10, backoff_seconds=20)

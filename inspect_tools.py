@@ -10,7 +10,7 @@ from typing import Any, Dict, TYPE_CHECKING
 
 from .config import hermes_auxiliary_compression_max_concurrency
 from .externalize import extract_externalized_refs
-from .rollup_periods import RollupCalendar, stored_rollup_zone
+from .rollup_periods import RollupCalendar, resolve_first_level, stored_rollup_zone
 from .session_patterns import build_session_match_keys, compile_session_pattern
 
 if TYPE_CHECKING:
@@ -309,6 +309,11 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
     if conn is None:
         return payload
     try:
+        payload["days_built_from"] = (
+            "the day's own summaries (new way)" if resolve_first_level(conn, engine._config).rollup_from_first_level
+            else "all summaries that touch the day (older way)"
+        ) + "; decided by " + (
+            "this store" if engine._config.rollup_from_first_level is None else "LCM_ROLLUP_FROM_FIRST_LEVEL")
         # A store whose local days were never on has no note and keeps its status shape.
         noted = stored_rollup_zone(conn)
         calendar = RollupCalendar.from_config(engine._config)
