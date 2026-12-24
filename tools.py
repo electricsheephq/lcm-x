@@ -4099,7 +4099,8 @@ def _lcm_recall_scan_bounds(engine: "LCMEngine") -> dict[str, Any]:
     """Full-corpus scan settings shared by both vector arms.
 
     lcm_recall promises "all conversations, all time", so both arms scan the
-    WHOLE corpus in ``recall_scan_rows``-sized batches. The optional cap and
+    WHOLE corpus, row by row in ``recall_scan_rows``-sized batches where it
+    cannot be read in larger pieces. The optional cap and
     latency budget default to 0 (no early stop); either one firing degrades the
     arm to ``coverage='bounded'``, which the caller already discloses.
     """

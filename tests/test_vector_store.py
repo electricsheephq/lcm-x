@@ -552,7 +552,8 @@ def test_multi_batch_scan_does_not_populate_or_thrash_the_matrix_cache(tmp_path)
     """Review finding 2: a sweep needing more batches than the 4-entry LRU
     evicts each entry before the next sweep reaches it — zero hits, while
     retaining 4 float32 matrices and breaking the one-batch memory bound.
-    Multi-batch sweeps therefore stream past the cache entirely."""
+    Multi-batch sweeps therefore stream past the cache entirely.
+    (A scan with a time budget goes batch by batch; without one it reads in pieces, #2748.)"""
     db_path = tmp_path / "cache-thrash.db"
     dag = SummaryDAG(db_path)
     store = VectorStore(db_path, bounded_scan_rows=2)  # 2-row batches, 12 vectors
@@ -563,6 +564,7 @@ def test_multi_batch_scan_does_not_populate_or_thrash_the_matrix_cache(tmp_path)
         assert len(store._matrix_cache) == 0
 
         for _ in range(3):  # repeat: the old code re-loaded all 6 batches each time
+            store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True, scan_budget_s=60)
             store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True)
 
         assert len(store._matrix_cache) == 0
@@ -613,7 +615,8 @@ def test_multi_batch_scan_releases_matrices_warmed_before_it(tmp_path, monkeypat
             return original(np, identity_hash, dim, embedded_ids, dtype)
 
         monkeypatch.setattr(store, "_load_matrix", probe)
-        result = store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True)
+        # A time budget: the scan that goes batch by batch (#2748).
+        result = store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True, scan_budget_s=60)
 
         assert result.coverage == "full"
         assert len(observed) == 4  # 8 vectors, 2 per batch
@@ -630,7 +633,7 @@ def test_multi_batch_scan_releases_matrices_warmed_before_it(tmp_path, monkeypat
 
 
 def test_single_batch_scan_still_caches_its_matrix(tmp_path):
-    """The warm pooled-store path is unchanged when one batch covers the corpus."""
+    """With a time budget, one batch that covers the corpus is kept; a scan without one reads in pieces and keeps nothing."""
     db_path = tmp_path / "cache-single.db"
     dag = SummaryDAG(db_path)
     store = VectorStore(db_path, bounded_scan_rows=50)  # one batch covers all 5
@@ -640,8 +643,11 @@ def test_single_batch_scan_still_caches_its_matrix(tmp_path):
         )
 
         store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True)
+        assert len(store._matrix_cache) == 0  # Read in pieces (#2748): nothing is kept.
 
-        assert len(store._matrix_cache) == 1
+        for _ in range(2):
+            store.knn([1.0, 0.0, 0.0], k=1, model="scan", full_scan=True, scan_budget_s=60)
+            assert len(store._matrix_cache) == 1
     finally:
         store.close()
         dag.close()
@@ -783,6 +789,9 @@ def test_full_scan_absolute_deadline_stops_between_batches(tmp_path, monkeypatch
 
             def count_after_deadline(*args, **kwargs):
                 raise AssertionError("deadline expiry must not start COUNT(*)")
+
+            # The scan that goes batch by batch; test_vectors_in_pieces.py has the other one (#2748).
+            clock_patch.setattr(store, "_reads_pieces", lambda *_args: False)
 
             def timed_load(self, *args, **kwargs):
                 loaded = original_load(self, *args, **kwargs)
@@ -1978,6 +1987,8 @@ def test_full_scan_exception_releases_owned_read_transaction(tmp_path, monkeypat
         def fail_decode(*_args, **_kwargs):
             raise RuntimeError("simulated decode failure")
 
+        # Both ways of reading fail: in pieces (#2748), then row by row.
+        monkeypatch.setattr(store, "_read_piece", fail_decode)
         monkeypatch.setattr(store, "_decode_stored_vec", fail_decode)
         with pytest.raises(RuntimeError, match="simulated decode failure"):
             store.knn(
