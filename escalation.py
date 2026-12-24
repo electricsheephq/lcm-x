@@ -1808,6 +1808,7 @@ def summarize_with_escalation(
     prompt_scope: str = "",
     one_try: bool = False,
     attempt_outcomes: list | None = None,
+    accept_tokens: int = 0,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1830,6 +1831,8 @@ def summarize_with_escalation(
     is no circuit failure, and ``provenance["context_length_error"]`` is set so the caller can retry a smaller
     chunk.
     ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
+    ``accept_tokens`` (first-level rollups) also accepts a result that is not shorter than its source, up to this
+    size, unless it is the source word for word. An echo with the closing line a summary needs is accepted.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1845,6 +1848,11 @@ def summarize_with_escalation(
         prompt_version = 1
     context_kwargs = {"policy_context": policy_context} if policy_context else {}
     rollup_kwargs = {"prompt_scope": "rollup"} if prompt_version in (4, 5) and prompt_scope == "rollup" else {}
+
+    def accepts(result):
+        size = count_tokens(result)
+        return size < source_tokens or size <= accept_tokens and result.split() != text.split()
+
     # Level 1: detailed summary
     l1_prompt = _build_l1_prompt(prompt_text, token_budget, depth,
                                  focus_topic=focus_topic,
@@ -1859,7 +1867,7 @@ def summarize_with_escalation(
         reasoning_effort=reasoning_effort,
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
+        accepts_result=accepts,
         source_tokens=source_tokens,
         provenance=provenance,
         deadline=deadline,
@@ -1895,7 +1903,7 @@ def summarize_with_escalation(
         reasoning_effort=reasoning_effort,
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
-        accepts_result=lambda result: count_tokens(result) < source_tokens,
+        accepts_result=accepts,
         source_tokens=source_tokens,
         provenance=provenance,
         deadline=deadline,
