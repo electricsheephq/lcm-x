@@ -1663,6 +1663,11 @@ chat without a summary stay out of the branch's view, and a search in the
 branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
 
+The summary a branch starts with stays in view and goes into the branch's own
+next summary, unless one of your `ignore_message_patterns` matches its text. It
+still belongs to the first chat: `lcm_expand` cannot open its number from the
+branch.
+
 With Hermes' `compression.in_place: false` (the default is `true`), every
 compaction starts a new session, and the same happens there: messages that
 OpenAI's compaction had already taken out of the chat, and that LCM-X's first
