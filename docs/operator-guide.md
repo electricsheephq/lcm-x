@@ -1457,7 +1457,7 @@ engine keep OpenAI's compaction.
 |---|---|---|
 | not set, or `auto` | LCM-X keeps OpenAI's compaction out | `pass kept out of the chats LCM-X runs` |
 | `false` | Hermes does not ask OpenAI | `pass off by your own setting` |
-| `true` | Your choice. On a Codex sign-in, or with an OpenAI key and a GPT-5.6 model, OpenAI compacts first, and LCM-X makes almost no summaries. LCM-X says so once in the log. With any other provider nothing changes | `warn on by your own setting` |
+| `true` | Your choice. On a Codex sign-in, or with an OpenAI key and a GPT-5.6 model, OpenAI compacts first, and LCM-X makes almost no summaries. LCM-X says so once in the log. With other providers it usually changes nothing | `warn on by your own setting` |
 
 If the line says `warn this Hermes cannot keep it out`, set the option to
 `false` and restart Hermes.
@@ -1473,12 +1473,16 @@ LCM-X takes the item out when its summaries cover the older messages. In a
 long chat the item can leave earlier, together with the message it sits in:
 one compaction makes only as many summaries as fit into its time limit, and
 the rest follows with the next ones. Until then the model sees neither the
-item nor those older messages. They stay stored and searchable. With summary
-calls of 12 and 25 seconds, this lasted 20 turns and longer in two test
-chats. Switching OpenAI's compaction off by hand was no better there.
+item nor those older messages. They stay stored and searchable. In two test
+chats this lasted 21 turns (12 seconds per summary call) and 41 turns (25
+seconds). Switching OpenAI's compaction off by hand takes the item out at
+once; it finished later in the first chat and 12 turns sooner in the second.
 `/compress` makes LCM-X summarise at once; a long chat can need it several
-times. After `/branch` in a messaging chat, older messages that had already
-left the chat without a summary stay out of the branch's view
+times.
+
+After `/branch` in a messaging chat, older messages that had already left the
+chat without a summary stay out of the branch's view, and a search in the
+branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
 
 LCM-X now needs its summary model in these chats. While that model is down,
@@ -1491,7 +1495,8 @@ calls, Hermes asks for a closing answer without calling the middleware.
 OpenAI may compact that one request. Nothing of it stays in the chat.
 
 To let a plugin change requests, Hermes copies each one first, with every
-provider. For a request with 1,500 messages that took about 0.04 seconds.
+provider. For a request with 1,500 messages that took up to 0.04 seconds in our
+tests.
 
 ### Preset inspection and dry-run suggestions
 

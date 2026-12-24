@@ -200,7 +200,9 @@ def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at,
 
 def test_the_count_can_come_by_position(lcm, monkeypatch):
     chat = compacts(lcm, monkeypatch)
-    out = chat.compress(old_chat(39), 1_200)
+    rows = old_chat(39)
+    assert chat.should_compress_preflight(rows)
+    out = chat.compress(rows, 1_200)
     assert chat._last_compression_status == "compacted" and not items(out)
 
 
