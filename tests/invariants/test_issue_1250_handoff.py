@@ -221,6 +221,28 @@ def test_a_message_left_out_on_purpose_does_not_hold_the_position(open_engine, c
     assert len(calls) == 3
 
 
+def test_a_summary_that_covers_no_message_does_not_reset_the_position(open_engine, calls, monkeypatch):  # noqa: F811
+    """A leaf whose messages were all left out on purpose has no sources. The one before it says where the chat goes on."""
+    if message_patterns._regex_engine is None:
+        monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
+    settings = {"ignore_message_patterns": ["^HEARTBEAT"]}
+    sent = talk("Is the backup on?", "Done.", "And the logs?")
+    engine = open_engine(**settings)
+    bind(engine, TELEGRAM)
+    host = list(engine.compress(list(sent)))
+    turn = talk("Rotated weekly.", start=3) + talk("HEARTBEAT", "Alive.", "Is the cache on?", start=4)
+    host = list(engine.compress(host + turn[:2]))
+    host = list(engine.compress(host + turn[2:]))
+    assert [bool(node.source_ids) for node in engine._dag.get_session_nodes(SESSION)][-1] is False
+    bind(open_engine(**settings), TELEGRAM, "the-next-chat")
+    engine = open_engine(**settings)
+    bind(engine, TELEGRAM)
+    engine.compress(host + talk("Yes.", "And number 8?", start=7))
+    assert engine.last_compression_status == "compacted"
+    sources = [sid for node in engine._dag.get_session_nodes(SESSION) for sid in node.source_ids]
+    assert len(sources) == len(set(sources))
+
+
 @pytest.mark.parametrize("waiting", ["person", "sub-agent", None])
 @pytest.mark.parametrize("compacted", [False, True], ids=["never-compacted", "compacted-before"])
 def test_position_stays_below_a_message_that_is_in_no_summary(open_engine, calls, compacted, waiting):  # noqa: F811
@@ -409,6 +431,53 @@ def test_only_a_message_without_a_row_is_passed_over(open_engine, calls, monkeyp
     assert len(rows) == len(sent) and sent[64]["content"] in host[0]["content"] != sent[64]["content"]
     engine.ingest(list(host))
     assert [row["store_id"] for row in _rows(engine)] == rows
+
+
+def test_a_message_that_was_never_stored_is_not_passed_over(open_engine, calls, monkeypatch):  # noqa: F811
+    """Only an ignored message may stand in the list without a row. Every other one is new, wherever it stands."""
+    engine, sent, host, made = chat_moved_after_a_compaction(open_engine, monkeypatch, leaf=1, later=6, ignored=(70, 82))
+    engine.ingest([*host[:-2], {"role": "user", "content": "Never seen before.", "timestamp": 184.5}, *host[-2:]])
+    assert "Never seen before." in {row["content"] for row in _rows(engine)}
+
+
+def test_a_summary_with_a_message_of_unknown_row_proves_nothing(open_engine, calls, monkeypatch):  # noqa: F811
+    """The message behind the summary counts without a row only if it is ignored."""
+    engine, sent, host, made = chat_moved_after_a_compaction(open_engine, monkeypatch, leaf=1)
+    (key, value), = engine._store.connection.execute(
+        "SELECT key, value FROM metadata WHERE key LIKE '%compaction_commit_proof%'").fetchall()
+    proof = json.loads(value)
+    assert [item["retained_source"].pop("store_id") for item in proof["emissions"]] == [65]
+    engine._store.connection.execute("UPDATE metadata SET value = ? WHERE key = ?", (json.dumps(proof), key))
+    engine._store.connection.commit()
+    before = len(_rows(engine))
+    engine.ingest(list(host))
+    assert len(_rows(engine)) > before
+
+
+def test_a_chat_that_never_moved_asks_nothing_about_ignored_messages(open_engine, calls, monkeypatch):  # noqa: F811
+    asked = []
+    monkeypatch.setattr(engine_module.LCMEngine, "_is_ignored_without_row", lambda *_: asked.append(1))
+    engine, sent, host, made = chat_moved_after_a_compaction(open_engine, monkeypatch, leaf=1, later=6, ignored=(70, 82))
+    engine.shutdown()
+    engine = open_engine(fresh_tail_count=16, leaf_chunk_tokens=1, ignore_message_patterns=["^HEARTBEAT"])
+    hermes_rows(engine, (SESSION, DESKTOP, None))
+    bind(engine, DESKTOP)
+    engine.ingest(list(host))
+    assert not asked
+
+
+@pytest.mark.parametrize("now", [TELEGRAM, DESKTOP], ids=["moved", "stayed"])
+def test_a_moved_chat_pays_for_no_more_summaries_than_one_that_stayed(open_engine, calls, now):  # noqa: F811
+    """The pass goes on after a leaf of copies only. A leaf that shortens the view ends it, as before."""
+    engine = open_engine(fresh_tail_count=16, leaf_chunk_tokens=4000, dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000)
+    hermes_rows(engine, (SESSION, DESKTOP, None))
+    bind(engine, DESKTOP)
+    host = long_talk(0, 80, size=300)
+    engine.ingest(list(host))
+    hermes_rows(engine, (SESSION, now, None))
+    bind(engine, now)
+    host = engine.compress([*host, *long_talk(80, 2, size=300)])
+    assert engine.last_compression_status == "compacted" and len(calls) == 1 and len(host) > 40
 
 
 @pytest.mark.parametrize("leaf", [1, 4000])

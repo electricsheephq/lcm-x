@@ -452,7 +452,8 @@ class LifecycleStateStore:
 
     @_synchronized
     def resume_behind_own_summary(self, state: LifecycleState, session_id: str) -> LifecycleState:
-        """#1250: a session that comes back starts behind the newest message that its newest summary covers.
+        """#1250: a session that comes back starts behind the newest message that its newest summary covers. A summary of
+        messages that were all left out on purpose covers none, and says nothing.
 
         The row of the conversation cannot tell where that is after another session used the conversation (``/new``,
         then back to the old chat) or when this session goes on under another of its names (``/handoff``). Started
@@ -464,7 +465,7 @@ class LifecycleStateStore:
             """
             SELECT MAX(m.store_id) FROM json_each((
                 SELECT source_ids FROM summary_nodes WHERE session_id = :session AND source_type = 'messages'
-                ORDER BY node_id DESC LIMIT 1
+                AND source_ids != '[]' ORDER BY node_id DESC LIMIT 1
             )) AS source CROSS JOIN messages AS m ON m.store_id = source.value
             WHERE m.session_id = :session AND (TRIM(COALESCE(m.conversation_id, '')) IN ('', :conversation)
                 OR m.conversation_id IN (SELECT value FROM json_each(:names)))
