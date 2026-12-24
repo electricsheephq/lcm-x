@@ -3435,18 +3435,18 @@ class CompactionMixin:
 
     def _match_replay_by_host_id(self, working, stored, spare, parts, *, carrier):
         """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
-        into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Hermes' id names
-        each message's rows; one has to say what the message says now. Leaves must hold every stored row of the run, listed or not."""
-        uids = [message.get("message_uid") for message in working]
-        if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not all(map(_valid_uid, uids))
-                or len(set(uids)) < len(uids) or (key := self._host_uid_lineage_key()[0]) is None):
+        into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Leaves must hold
+        every row in ``stored``, listed or not. Hermes' id names each message's rows; one has to say what the message says now."""
+        uids, by_id = [message.get("message_uid") for message in working], {int(row["store_id"]): row for row in stored}
+        if (not by_id.keys() <= spare or host_message_uid_mode() == "off" or not self._uid_recognition_allowed()
+                or not all(map(_valid_uid, uids)) or len(set(uids)) < len(uids)
+                or (key := self._host_uid_lineage_key()[0]) is None):
             return [], set()
-        bound, by_id = self._store.host_uid_bindings_for(key, uids), {int(row["store_id"]): row for row in stored}
-        rows, passed = [], set()
+        bound, rows = self._store.host_uid_bindings_for(key, uids), []
         for offset, (message, uid) in enumerate(zip(working, uids)):
             in_parts = parts.get(id(message), set())
             held = {store_id for store_id, _kind in bound.get(uid, ())} | in_parts
-            if not held or not held <= spare or not held <= by_id.keys():
+            if not held <= by_id.keys():
                 return [], set()
             row = by_id[min(in_parts)] if in_parts else next((
                 by_id[store_id] for store_id in sorted(held, reverse=True)
@@ -3456,8 +3456,7 @@ class CompactionMixin:
             if row is None:
                 return [], set()
             rows.append(row)
-            passed |= held
-        return (rows, passed) if by_id.keys() <= spare else ([], set())
+        return rows, set(by_id)
 
     def _latest_compaction_was_refused(self):
         # The existing emission mark survives a clean restart. It gates only
