@@ -1770,6 +1770,21 @@ def verbatim_source(text: str, l3_truncate_tokens: int) -> bool:
     return count_tokens(text) <= l3_truncate_tokens
 
 
+_ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"  # the breaker keys of the day, week and month builds (rollup_builder)
+_LEAST_ASKED_TOKENS = 32  # level 2 asks for half of it, and a reply under 16 tokens is refused
+
+
+def _asked_summary_tokens(token_budget: int, source_tokens: int, route_key_prefix: str) -> int:
+    """The length a prompt names: ``token_budget``; for a day, week or month at most half of its source (#3778).
+
+    A reply that is not shorter than its source is refused, and a rollup has no small-source rule: it stays unbuilt.
+    Leaves and merges keep their target: measured, half of the source costs them facts and hardly saves a reply.
+    """
+    if route_key_prefix != _ROLLUP_ROUTE_KEY_PREFIX:
+        return token_budget
+    return min(token_budget, max(_LEAST_ASKED_TOKENS, source_tokens // 2))
+
+
 class LargeSummaryInputRejected(RuntimeError):
     """#3081: the larger first input brought no accepted summary. The caller goes on with the normal size."""
 
@@ -1823,6 +1838,8 @@ def summarize_with_escalation(
     is no circuit failure, and ``provenance["context_length_error"]`` is set so the caller can retry a smaller
     chunk.
     ``attempt_outcomes``, when supplied, collects failed attempts as (level, route key, outcome name).
+    The prompts of a rollup name at most half of ``source_tokens`` (#3778). The output limits follow
+    ``token_budget`` alone, so asking for less never cuts a reply sooner.
     """
     verbatim_small_source = verbatim_small_source and not one_try
     prompt_text = text
@@ -1838,8 +1855,9 @@ def summarize_with_escalation(
         prompt_version = 1
     context_kwargs = {"policy_context": policy_context} if policy_context else {}
     rollup_kwargs = {"prompt_scope": "rollup"} if prompt_version in (4, 5) and prompt_scope == "rollup" else {}
+    asked = _asked_summary_tokens(token_budget, source_tokens, route_key_prefix)
     # Level 1: detailed summary
-    l1_prompt = _build_l1_prompt(prompt_text, token_budget, depth,
+    l1_prompt = _build_l1_prompt(prompt_text, asked, depth,
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, **context_kwargs, **rollup_kwargs)
@@ -1875,7 +1893,7 @@ def summarize_with_escalation(
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)
-    l2_prompt = _build_l2_prompt(prompt_text, l2_budget,
+    l2_prompt = _build_l2_prompt(prompt_text, int(asked * l2_budget_ratio),
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, depth=depth, **context_kwargs)
