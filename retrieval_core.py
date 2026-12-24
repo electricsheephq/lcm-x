@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, TYPE_CHECKING
 
 from .head_copy import _could_be_head_copy, known_head_copy_ids
+from .message_content import normalize_content_value
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -1084,6 +1085,24 @@ def apply_prior(
     )
 
     return ordered
+
+
+def rows_in_window(
+    rows: dict[int, dict[str, Any]], scope_ids: set[str], live_messages: list[dict[str, Any]] | None,
+) -> set[int]:
+    """This chat's stored messages that the model still reads, by ``store_id``.
+
+    A message counts as read only when its stored text stands word for word in the list the host sent
+    with the tool call. A row the host dropped or shortened does not count.
+    """
+    live = {normalize_content_value(message.get("content")) for message in live_messages or () if isinstance(message, dict)}
+    return {store_id for store_id, row in rows.items()
+            if row.get("content") and row.get("session_id") in scope_ids and row["content"] in live}
+
+
+def window_rows_last(ordered: list[dict[str, Any]], window: set[int]) -> list[dict[str, Any]]:
+    """Put the messages of ``window`` behind every other hit; both groups keep their order, every hit its score."""
+    return sorted(ordered, key=lambda entry: entry["hit"].get("node_id") is None and entry["hit"].get("store_id") in window)
 
 
 def swap_in_best_summary(ordered, arm_hits, limit):

@@ -6,10 +6,6 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-- Changed: when `lcm_recall` shows summaries, the one its search found closest to the question now takes the place of
-  the lowest one if it is missing. Before, age and the current conversation could leave it out. Messages keep their
-  places (Refs #950).
-
 ## v0.34.1 (ONNX Runtime's usage reports are switched off)
 
 A patch release on `release/v0.34.0`. One change for users; no setting, default, table or column changes otherwise. It needs Hermes 1.0.3 or newer, as v0.34.0 does; the rollback target is v0.34.0.

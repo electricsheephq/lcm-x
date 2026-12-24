@@ -80,12 +80,13 @@ def recall(tmp_path, monkeypatch):
     monkeypatch.setattr(lcm_tools.time, "time", lambda: NOW)
     engine = SimpleNamespace(_config=config, _store=store, _dag=dag, _hermes_home=str(tmp_path), current_session_id="chat-now")
 
-    def ask(**args):
-        raw = lcm_tools.lcm_recall({"query": "kanban dashboard sprint", "scope_bias": 0.0, "limit": 8, **args}, engine=engine)
+    def ask(live=None, **args):
+        raw = lcm_tools.lcm_recall({"query": "kanban dashboard sprint", "scope_bias": 0.0, "limit": 8, **args}, engine=engine,
+                                   **({"live_messages": live} if live else {}))
         payload = json.loads(raw)
         return [names["node", h["node_id"]] if h.get("node_id") else names["message", h["store_id"]] for h in payload["hits"]], payload
 
-    yield SimpleNamespace(ask=ask, config=config, patch=monkeypatch, engine=engine, messages=messages)
+    yield SimpleNamespace(ask=ask, config=config, patch=monkeypatch, engine=engine, messages=messages, names=names)
     dag.close()
     store.close()
 
@@ -118,6 +119,24 @@ def test_the_protected_word_hit_and_the_best_summary_both_stay(recall):
     assert payload["provenance"]["fts_anchor"]["fired"] is True
     first, second = (m["snippet"].split()[-1] for m in others[:2])
     assert now == [first, "B", second, word]
+
+
+def test_messages_the_model_still_reads_stay_last(recall):
+    live = [{"role": "user", "content": f"kanban dashboard sprint live {index}"} for index in range(2)]
+    found = []
+    for index, message in enumerate(live):
+        store_id = recall.engine._store.append("chat-now", message)
+        recall.names["message", store_id] = f"live{index}"
+        found.append({**recall.messages[0], "store_id": store_id, "session_id": "chat-now", "timestamp": NOW, "snippet": message["content"]})
+    recall.patch.setattr(lcm_tools, "_lcm_recall_chunk_arm", lambda *_a, **_k: ([dict(m) for m in found + recall.messages], "full", 12, 12))
+    assert {"live0", "live1"} <= set(recall.ask()[0])  # they come first when the host does not say what the model reads
+    page, everything = recall.ask(live)[0], recall.ask(live, limit=25)[0]
+    _off(recall)
+    before = recall.ask(live)[0]
+    assert "B" in page and "B" not in before and not {"live0", "live1"} & set(page)
+    assert [name for name in page if name.isdigit()] == [name for name in before if name.isdigit()]
+    assert [name.isdigit() for name in page] == [name.isdigit() for name in before]
+    assert len(everything) == 16 and set(everything[-2:]) == {"live0", "live1"}
 
 
 @pytest.mark.parametrize("settings, args", [

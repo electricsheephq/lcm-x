@@ -97,6 +97,8 @@ from .retrieval_core import (
     _lcm_recall_recency_boost as _lcm_recall_recency_boost,  # re-export for direct imports; the prior runs it in retrieval_core
     apply_prior,
     fuse_candidates,
+    rows_in_window,
+    window_rows_last,
     swap_in_best_summary,
     collapse_duplicate_candidates,
     collapse_duplicate_hits,
@@ -5298,6 +5300,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     dispatch_timings = _recall_dispatch_timing.get()
     if dispatch_timings is not None and not dispatch_timings:
         dispatch_timings.append(timing)
+    live_messages = kwargs.pop("live_messages", None)  # the list the model reads now, only from its own call
     engine = _require_engine(kwargs)
     if engine is None:
         return json.dumps({"error": "LCM engine not initialized"})
@@ -5896,6 +5899,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ordered, scope_session_ids, now, scope_bias,
         recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
     )
+    window = rows_in_window(identity_rows, scope_session_ids, live_messages)
+    ordered = window_rows_last(ordered, window)
+    # The #950 anchor is for a message the model does not have: it must not bring one of the window back.
+    anchor_hits = {
+        **arm_hits, "fts": [hit for hit in arm_hits.get("fts", ()) if hit.get("store_id") not in window],
+    } if window else arm_hits
 
     # -- Optional rerank stage (default OFF): a pure rank-REORDER within the top
     #    window of the post-prior order (no score splicing onto the RRF scale). --
@@ -5922,9 +5931,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         getattr(engine._config, "recall_fts_anchor", True)
     ):
         ordered, fts_anchor_info = place_fts_anchor(
-            ordered, arm_hits, arm_order, limit, arm_weights=arm_weights
+            ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
-    # -- Best summary for the lowest other one; every message keeps its place, the anchored one too.
+    # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
     #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
     #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
     #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
@@ -5933,7 +5942,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             and kwargs.get("fts_anchor", True)):
         ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
-                    fts_anchor_index(ordered, arm_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
+                    fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
     protected_entry = ordered[anchor_index] if anchor_index is not None else None
     session_floor_info = None
     if min_sessions:
@@ -5984,7 +5993,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         fts_arm_index=fts_arm_index,
         arm_order=arm_order,
         arm_weights=arm_weights,
-        arm_hits=arm_hits,
+        arm_hits=anchor_hits,  # read only to see whether the anchored hit was delivered
         coverage=coverage,
         served_fts_index=served_fts_index,
         rerank_status=rerank_status,
