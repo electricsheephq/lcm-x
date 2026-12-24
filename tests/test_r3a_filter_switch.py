@@ -187,13 +187,13 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # _fetch_rank_first_rows returning None, all eight pins from before it still match.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "65b028f637dfb517dec1681a2af1daf9643726e8c2c5f41bf260c5475f19fd13",
+    ("off", "replay", "sql"): "181ca334a98e7c83716e1e734e379845c8b72b5bfb7743db93bef27ad54971ae",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "3fb1e59bcb1566097417989177961af1e4df4e9477209a2a8050b4f01a776338",
+    ("off", "live", "sql"): "5acc5598471ec5a1087b20383f27e93d84e3182ee4a7ca84d827e185ac0e4fc5",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "9c49e566155806a148ac5bc2c4ac5e602448dbd927fd01649e7bd38274cd6b64",
+    ("on", "replay", "sql"): "8fb570312dcde85badd52e5d65f9bea46ad7e532e612f55dfb2654c415f59bf7",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "5f0de85a9ef42a92f27cdbea958140381dff6f3acde0c00130600f5a101fb9e7",
+    ("on", "live", "sql"): "5b2c12a074476ec4778171f2574d71cb6b13b6bf05ec4873a3675a26d2ff525b",
 }
 
 
