@@ -277,6 +277,20 @@ def _cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
     return _registered_cloud_embedding_catchup_active(config, get_connection)
 
 
+def turn_catchup_ready(config: Any, get_connection) -> bool:
+    """Whether a turn that stored messages starts a pass: with cloud catch-up, or once the local model is loaded.
+
+    Until then nothing is missed: the preparation that loads the model starts a pass over all rows itself. On a
+    machine where recall leaves out the search by meaning (#1186: two CPUs or fewer at defaults) no turn pays for it.
+    """
+    state = local_model_state(config)
+    if state is None:
+        return _cloud_embedding_catchup_active(config, get_connection)
+    from .tools import default_semantic_cpu_limited
+    return (state[0] == "present" and bool(getattr(config, "embeddings_enabled", False))
+            and bool(getattr(config, "embedding_auto_catchup_enabled", True)) and not default_semantic_cpu_limited(config))
+
+
 def _registered_cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
     """Use the registered profiles when automatic setup is unavailable."""
     provider = embedding_provider_id(str(getattr(config, "embedding_provider", "") or "").strip().lower())
