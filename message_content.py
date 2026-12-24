@@ -32,8 +32,8 @@ def canonical_text(text: str) -> str:
 def own_letters(encoded: str) -> str:
     """JSON text with each ``\\uXXXX`` of a printable character replaced by the character itself (#2376).
 
-    Decodes to the same value. Every other byte stays, so a text without such escapes comes back unchanged; control
-    and invisible characters and half surrogate pairs keep their escape.
+    Decodes to the same value. Every other byte stays, so a text without such escapes comes back unchanged. What
+    ``str.isprintable`` refuses (control and format characters, half surrogate pairs) keeps its escape.
     """
     return _JSON_ESCAPE.sub(_own_letters_of_run, encoded) if "\\u" in encoded else encoded
 

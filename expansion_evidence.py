@@ -16,7 +16,7 @@ _EXPAND_QUERY_EVIDENCE_SOURCE_PATH_MAX_PATHS = 8
 
 
 def _expand_query_evidence_serialized_chars(evidence: dict[str, Any]) -> int:
-    """Measure the exact JSON representation used by the tool response."""
+    """Measure the JSON with an escape per non-ASCII character; the sent answer is never longer."""
 
     return len(json.dumps(evidence))
 

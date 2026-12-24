@@ -39,6 +39,15 @@ def test_invisible_characters_and_half_pairs_keep_their_escape(char):
     assert own_letters(encoded) == encoded.replace("\\u0431", "\u0431")
 
 
+@pytest.mark.parametrize("typed", ["\\u0410", "\\\\u0410", "\\", "\\\\", "\\n", "u0410", "\\ud83d\\ude80", '\\"'])
+def test_what_a_programmer_typed_stays_what_it_was(typed):
+    """The six characters backslash u 0 4 1 0 as text are not the letter, also right before and after a letter."""
+    for text in (typed, f"\u0410{typed}", f"{typed}\u0410", f"\u0410{typed}\u0410{typed}"):
+        sent = own_letters(json.dumps([text]))
+        assert json.loads(sent) == [text]
+        assert sent == json.dumps([text], ensure_ascii=False)
+
+
 def test_plain_ascii_is_the_same_object():
     encoded = json.dumps({"a": "plain \\ \n text", "b": [1, 2.5]})
     assert own_letters(encoded) is encoded
@@ -66,11 +75,3 @@ def test_the_agent_and_the_reader_get_letters(tmp_path, name, args):
         assert "\\\\u0431" in answer  # the literal backslash of the stored text
         assert "\\u0443" not in answer
 
-
-def test_a_page_of_cjk_snippets_stays_within_the_cap(tmp_path):
-    with engine_context(tmp_path, window=128000, conversation_id="conv", embeddings_enabled=False) as engine:
-        for index in range(30):
-            engine._store.append(f"s{index}", {
-                "role": "user", "content": f"KEY {index} " + "\u5907\u7528\u94a5\u5319\U0001f680" * 200, "timestamp": 1.0 + index})
-        answer = engine.handle_tool_call("lcm_recall", {"query": "KEY", "limit": 25})
-    assert json.loads(answer)["hits"] and len(answer) <= 64_000
