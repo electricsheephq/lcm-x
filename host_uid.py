@@ -67,6 +67,8 @@ def _uid_recognition_pass(operation):
 
 
 HOST_UID_COUNTER_KEY = "host_uid:counters"
+# Hermes puts this in place of a stopped tool's result each time it loads the chat; the message keeps its id.
+_STOPPED_TOOL_NOTICE_RE = re.compile(r"\[Orphan recovery: [^\[\]]{1,300}\]")
 _MAX_UID_CHARS = 256
 _MAX_LINEAGE_HOPS = 256
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
@@ -350,8 +352,10 @@ class HostUidShadowMixin:
                    and not self._host_uid_whole_scaffold(row) for row in messages)
 
     def _uid_placeholder_source(self, message, source):
-        """Accept the canonical output of a pruned tool result in the bound session."""
-        if (not source or message.get("role") != "tool" or message.get("content") != _HERMES_PRUNED_TOOL_PLACEHOLDER
+        """Accept the canonical output of a tool result in the bound session that Hermes shows as pruned or as stopped."""
+        content = message.get("content")
+        if (not source or message.get("role") != "tool" or not isinstance(content, str)
+                or content != _HERMES_PRUNED_TOOL_PLACEHOLDER and not _STOPPED_TOOL_NOTICE_RE.fullmatch(content)
                 or source.get("session_id") != self._session_id or source.get("role") != "tool"
                 or source.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER
                 or not (call_id := message.get("tool_call_id")) or source.get("tool_call_id") != call_id):

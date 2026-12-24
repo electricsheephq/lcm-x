@@ -14,6 +14,7 @@ from tests.harness import pin_char_counter
 from tests.invariants.test_hotfix_host_shaped_passes import _stored_rows
 from tests.invariants.test_issue_3006_post_refusal import _host_flush
 from tests.test_compression_boundary import _host_merge_consecutive_users
+from tests.test_host_uid_hygiene import _state_db
 from tests.test_issue_671_stub_first_exit import (
     STUB,
     exit_engine,
@@ -33,19 +34,21 @@ class KnownStubPairCopy(AssertionError):
 
 
 @pytest.fixture(params=[False, True], ids=["no-system", "leading-system"])
-def split_head_stub_exit(request, uid_mode, make_engine, summaries, monkeypatch, caplog):  # noqa: F811
+def split_head_stub_exit(request, uid_mode, make_engine, summaries, monkeypatch, caplog, tmp_path):  # noqa: F811
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", uid_mode)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
     pin_char_counter(monkeypatch)
+    if uid_mode == "shadow":  # the shipped default: Hermes' own database says which chat an id belongs to
+        _state_db(tmp_path / "hermes", [("issue-671-0", None, None)])
     model_only = request.param == "model-only"
     engine = exit_engine(make_engine, threshold_full_sweep_enabled=False, l3_truncate_tokens=1,
                          fresh_tail_count=4 if model_only else 2)
-    assert host_uid_emit.identity_emit_enabled() == (uid_mode == "on")
+    assert host_uid_emit.identity_emit_enabled() == (uid_mode != "off")
     flush = _host_flush()
 
     def stamp(rows):
         stamped = flush(rows)
-        if uid_mode == "on":
+        if uid_mode != "off":
             stamped = [{**row, "message_uid": row.get("message_uid", f"{row['_row_id']:032x}")}
                        for row in stamped]
         return stamped
@@ -197,6 +200,13 @@ def test_cold_stub_exit_copies_only_known_stub_pairs(bind, uid_mode, replayed_st
     if observed != expected:
         pytest.fail(f"unexpected cold replay stub pairs: {observed}")
     raise KnownStubPairCopy("cold replay stored five assistant calls and their five tool stubs")
+
+
+@pytest.mark.parametrize("uid_mode", ["shadow"])
+@pytest.mark.parametrize("bind", ["warm", "cold"])
+def test_stub_exit_copies_nothing_with_host_ids_as_shipped(bind, uid_mode, replayed_stub_exit):
+    """#3073: the host's id says which stored row a stub stands for, and the file behind the stub proves it."""
+    assert not replayed_stub_exit[2]
 
 
 @pytest.mark.parametrize("uid_mode", ["off", "on"])

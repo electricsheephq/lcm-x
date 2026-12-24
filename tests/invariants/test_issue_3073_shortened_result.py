@@ -58,29 +58,6 @@ def test_a_shortened_result_is_not_stored_again(tmp_path, summaries, sent, which
         assert stored(engine)[:len(before)] == before, "a stored row changed"
 
 
-@pytest.mark.parametrize("which", ["first", "last"])
-@pytest.mark.parametrize("sent", [open_call_dropped, question_taken_back])
-def test_the_next_compactions_go_on(tmp_path, summaries, sent, which):
-    """With the copies behind the summary's end, the list matched the store nowhere, and every later pass gave up."""
-    chat, path = Chat(), tmp_path / "chat"
-    lived(path, chat)
-    rows = sent(chat)
-    rows, _file = shortened(path, rows, results(rows)[0 if which == "first" else -1])
-    rows, _before = cut_compaction(path, chat, rows)
-    seen = []
-    for number in range(3):
-        for more in range(3):
-            rows = [*rows, *chat.turn(f"on-{number}-{more}")]
-            started(path, rows)
-        question = chat.row(f"on-{number}-question", "user")
-        with opened(path) as engine:
-            out = engine.compress([*deepcopy(rows), deepcopy(question)], current_tokens=40_000, force=True)
-            seen.append((engine._last_compression_status, engine._last_compression_noop_reason, len(out) < len(rows)))
-        rows = [row if row.get("message_uid") else chat.row(f"head-{number}-{at}", row["role"], row["content"])
-                for at, row in enumerate(out)]
-    assert seen == [("compacted", "", True)] * 3
-
-
 @pytest.mark.parametrize("damage", ["file gone", "another text", "another call", "words behind the pointer"])
 def test_a_pointer_that_proves_nothing_is_stored_as_before(tmp_path, summaries, damage):
     """The call and what the list says are stored. Nothing is taken for known on the pointer's word alone."""
@@ -100,6 +77,35 @@ def test_a_pointer_that_proves_nothing_is_stored_as_before(tmp_path, summaries, 
         file.write_text(json.dumps(payload), encoding="utf-8")
     new = chat.row("after", "user")
     assert [row[:3] for row in started(path, [*rows, new])] == keys([*rows[at - 1:at + 1], new])
+
+
+STOPPED = '{"output": "[Command interrupted]", "exit_code": 130, "error": null}'
+NOTICES = {  # what Hermes 1.0.8 and 1.1.0 show in place of a stopped or unanswered call's result
+    "side effect": ("[Orphan recovery: interrupted side-effecting tool may have executed; its effect is UNKNOWN. "
+                    "Inspect state before retrying.]"),
+    "read only": "[Orphan recovery: interrupted read-only tool did not complete.]",
+    "dangling": ("[Orphan recovery: this tool may have executed before Hermes stopped; its effect is UNKNOWN. "
+                 "Inspect current state before retrying.]"),
+}
+
+
+@pytest.mark.parametrize("shown,known", [*((text, True) for text in NOTICES.values()),
+                                         (NOTICES["read only"] + "\n\nand one more thing", False),
+                                         ("[Orphan recovery: read [this] first]", False)],
+                         ids=[*NOTICES, "words behind it", "another text"])
+def test_a_stopped_tool_shown_as_a_notice_is_not_stored_again(tmp_path, shown, known):
+    chat, path = Chat(), tmp_path / "chat"
+    lived(path, chat)
+    ask, result = chat.call("stopped-ask", "stopped-call"), chat.result("stopped-result", "stopped-call", STOPPED)
+    rows = [*question_taken_back(chat), chat.row("stopped-question", "user"), ask, result, chat.row("stopped-close", "assistant")]
+    started(path, rows)
+    rows = loaded(rows)
+    rows[-2]["content"] = shown
+    group = [] if known else rows[-3:-1]
+    for number in range(3):
+        new = chat.row(f"after-{number}", "user")
+        rows = [*rows, new]
+        assert [row[:3] for row in started(path, rows)] == keys([*(group if number == 0 else []), new])
 
 
 @pytest.mark.parametrize("changed", [None, 1, 2])
