@@ -684,7 +684,7 @@ Useful environment variables:
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `true` | At threshold, run one synchronous bounded sweep that drains chunked raw history before publishing one new active context; `false` compacts only until pressure falls below the trigger |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `0` | Summary-frontier budget as a share of the model window, used when the tokens setting is not positive. Env only, valid from `0` up to but excluding `1` |
-| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. Prepared leaves are in memory only. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
+| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress <topic>` asks the model itself; prepared summaries that still fit afterwards wait for the next compaction without a topic. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. Prepared leaves are in memory only. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job returns, and once the oldest call has left the window the next job can prepare again (the other admission checks still apply), so an idle session prepares nothing until its next turn. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `600` | The window of that guard, in seconds |
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, the worker prepares merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. With both switches on, a threshold sweep promotes prepared leaves and publishes matching prepared merges without a call. If the prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget. The merge counters appear in `/lcm status` when background leaf preparation is enabled |
@@ -1610,7 +1610,9 @@ LCM-X's store keeps every message either way.
 LCM-X takes this one instruction out of each request of the chats it runs,
 through Hermes' `llm_request` middleware. It does not change your Hermes
 config. Sub-agents, sessions LCM-X ignores and chats with another context
-engine keep OpenAI's compaction.
+engine keep OpenAI's compaction. LCM-X now sends the older messages of its
+chats to your summary model instead, and those calls count against that
+model's quota or bill.
 
 | `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor` |
 |---|---|---|
@@ -1619,7 +1621,17 @@ engine keep OpenAI's compaction.
 | `true` | Your choice. On a Codex sign-in, or with an OpenAI key and a GPT-5.6 model, OpenAI compacts first, and LCM-X makes almost no summaries. LCM-X says so once in the log. With other providers it usually changes nothing | `warn on by your own setting` |
 
 If the line says `warn this Hermes cannot keep it out`, set the option to
-`false` and restart Hermes.
+`false` and restart Hermes:
+
+```bash
+hermes config set compression.codex_responses_native false
+```
+
+With several Hermes profiles, do it for each one
+(`hermes -p <profile> config set …`). If you edit Hermes' `config.yaml` by hand
+instead, change or add the line inside the `compression:` block that is already
+there. Don't add a second `compression:` block: Hermes then can't read the file
+and goes on with its last good settings, so the change has no effect.
 
 A chat that OpenAI already compacted before you updated LCM-X still holds
 OpenAI's sealed item. Until LCM-X compacts that chat, the model sees the
@@ -1639,10 +1651,22 @@ once; it finished later in the first chat and 12 turns sooner in the second.
 `/compress` makes LCM-X summarise at once; a long chat can need it several
 times.
 
+Going on in such a chat has not been tried against OpenAI's real server: the
+sealed item stays in the request until LCM-X takes it out, but the
+instruction that came with it is gone. If its turns fail after the update,
+set the option to `false` and restart Hermes, which then leaves the item out.
+
 After `/branch` in a messaging chat, older messages that had already left the
 chat without a summary stay out of the branch's view, and a search in the
 branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
+
+With Hermes' `compression.in_place: false` (the default is `true`), every
+compaction starts a new session, and the same happens there: messages that
+OpenAI's compaction had already taken out of the chat, and that LCM-X's first
+compaction does not cover, never get a summary. If you use that option, set it
+to `true` (`hermes config set compression.in_place true`, for each profile) and
+restart Hermes before LCM-X first compacts such a chat.
 
 LCM-X now needs its summary model in these chats. While that model is down,
 older messages leave the request without a summary until it works again, as
@@ -1654,8 +1678,9 @@ calls, Hermes asks for a closing answer without calling the middleware.
 OpenAI may compact that one request. Nothing of it stays in the chat.
 
 To let a plugin change requests, Hermes copies each one first, with every
-provider. For a request with 1,500 messages that took up to 0.04 seconds in our
-tests.
+provider. In our tests with a Codex request of 1,500 messages, this step took
+0.05 to 0.07 seconds at the median and 0.33 seconds at worst. LCM-X's own look
+at the request took at most 1.4 milliseconds of that.
 
 ### Preset inspection and dry-run suggestions
 
