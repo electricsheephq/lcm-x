@@ -2918,9 +2918,9 @@ def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
 
 
 def _asks_in_plain_words(query: str) -> bool:
-    """Whether a query that found nothing may also match other forms of its words.
+    """Whether a query that found nothing may also match other forms of its words ("invoices" and "invoice").
 
-    Not a quoted phrase, a ``term*`` prefix, or one token that is more than a word, such as a file name or an error code.
+    Not with a quoted phrase or a ``term*`` prefix, and not one token that is more than a word: a file name, an error code.
     """
     query = query.strip()
     return not {'"', "*"}.intersection(query) and (" " in query or query.isalpha())
@@ -2988,6 +2988,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
             retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+            if len(operands) < 2 and retried_payload.get("total_results") == 0 and "message_search_error" not in retried_payload:
+                return json.dumps(payload)  # one word without any other form: the empty answer stays as it was
             if "summary_search_error" in payload:
                 retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
             if payload.get("search_terms_skipped", 0) > retried_payload.get("search_terms_skipped", 0):
