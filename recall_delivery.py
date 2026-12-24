@@ -47,6 +47,18 @@ def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None
     )
 
 
+def shown_snippet(hit: dict[str, Any], snippet_chars: int) -> str:
+    """Text shown for a hit: the word search's own piece appears filled up (#2224).
+
+    Fusion and strict selection may have put another text of the row in its
+    place; that text stays, and ranking, reranking and citations never see the filled one.
+    """
+    snippet = (hit.get("snippet") or "")[:snippet_chars]
+    if hit.get("_filled_snippet") and snippet == (hit.get("_fts_snippet") or "")[:snippet_chars]:
+        return hit["_filled_snippet"][:snippet_chars]
+    return snippet
+
+
 def deliver_recall(
     ordered: list[dict[str, Any]],
     *,
@@ -292,7 +304,7 @@ def deliver_recall(
             "kind": hit.get("kind"),
             "session_id": hit.get("session_id"),
             "timestamp": hit.get("timestamp") or 0,
-            "snippet": (hit.get("snippet") or "")[:snippet_chars],
+            "snippet": shown_snippet(hit, snippet_chars),
             "score": round(float(entry["_final_score"]), 6),
             "expand_hint": hit.get("expand_hint"),
             "from_current_session": bool(hit.get("from_current_session")),
