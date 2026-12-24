@@ -638,11 +638,12 @@ def test_time_over_while_reading_returns_the_best_so_far(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("search", SEARCHES)
-@pytest.mark.parametrize("newest", [200, 240])
-def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch, search, newest):
+@pytest.mark.parametrize("before, after", [(0, 0), (40, 0), (0, 7)])
+def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch, search, before, after):
     """``/lcm embed backfill`` stores the newest first: the vector stored last belongs to the oldest history.
 
-    With 240, the newest 40 are stored one after the other before that history: one piece spans the seam.
+    Newer messages are stored one after the other, before or after that history: then one piece spans the seam,
+    and only its first or only its last vector is a new one.
     """
     path = tmp_path / "lcm.db"
     config = LCMConfig(database_path=str(path), embeddings_enabled=True, embedding_provider="ollama", embedding_model="m")
@@ -658,7 +659,9 @@ def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch
     store.ensure_chunk_schema()
     store.register_profile("m", "ollama", 2)
     store.register_profile("m", "ollama", 2, task="chunk")
-    for numbers in [*(range(number, number + 1) for number in range(201, newest + 1)), range(1, 201)]:
+    newest = 200 + before + after
+    live = [range(number, number + 1) for number in range(201, newest + 1)]
+    for numbers in [*live[:before], range(1, 201), *live[before:]]:
         with store._write_transaction():
             for number in numbers:
                 store.connection.execute(
@@ -670,7 +673,7 @@ def test_a_cut_search_has_seen_the_newest_after_a_backfill(tmp_path, monkeypatch
         command.handle_lcm_command(f"embed backfill{' --corpus chunks' * (search == 'knn_chunks')} --apply", engine)
     table, key = TABLES[search]
     stored = [int(row[0]) for row in store.connection.execute(f"SELECT CAST({key} AS INTEGER) FROM {table} ORDER BY rowid")]
-    assert stored == [*range(201, newest + 1), *range(200, 0, -1)]
+    assert stored == [*range(201, 201 + before), *range(200, 0, -1), *range(201 + before, newest + 1)]
     _pieces(monkeypatch, 15, dim=2)
     read, clock, late, count = VectorStore._read_piece, time.monotonic, [0.0], [0]
 
