@@ -1,7 +1,5 @@
 """A stub-only commit preserves the canonical head through replay (I1, I2)."""
 
-import json
-from collections import Counter
 from contextlib import ExitStack
 from copy import deepcopy
 
@@ -29,17 +27,14 @@ from tests.test_issue_671_stub_first_exit import (
 from tests.test_refused_compaction_rollback import _drain_session_end_maintenance
 
 
-class KnownStubPairCopy(AssertionError):
-    """Cold bind stored exactly the five known stub pairs again."""
-
-
 @pytest.fixture(params=[False, True], ids=["no-system", "leading-system"])
 def split_head_stub_exit(request, uid_mode, make_engine, summaries, monkeypatch, caplog, tmp_path):  # noqa: F811
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", uid_mode)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
     pin_char_counter(monkeypatch)
-    if uid_mode == "shadow":  # the shipped default: Hermes' own database says which chat an id belongs to
-        _state_db(tmp_path / "hermes", [("issue-671-0", None, None)])
+    # As a gateway runs: one home with Hermes' database, before and after the restart. The files behind the stubs live there.
+    _state_db(tmp_path / "home", [("issue-671-0", None, None)])
+    (tmp_path / "hermes").symlink_to(tmp_path / "home")
     model_only = request.param == "model-only"
     engine = exit_engine(make_engine, threshold_full_sweep_enabled=False, l3_truncate_tokens=1,
                          fresh_tail_count=4 if model_only else 2)
@@ -172,40 +167,10 @@ def test_canonical_stub_exit_preserves_head_on_replay(bind, uid_mode, replayed_s
     assert returned == expected
 
 
-@pytest.mark.parametrize("uid_mode", ["off", "on"])
-@pytest.mark.parametrize("bind", ["cold"])
-@pytest.mark.xfail(
-    strict=True,
-    raises=KnownStubPairCopy,
-    reason="pre-existing cold-bind stub-pair copy (stub tier vs stored originals), tracked separately by the release manager",
-)
-def test_cold_stub_exit_copies_only_known_stub_pairs(bind, uid_mode, replayed_stub_exit):
-    _, _, extras = replayed_stub_exit
-    if not extras:
-        return  # A repair must remove the strict xfail.
-
-    observed = Counter()
-    for _, _, role, content, tool_call_id, tool_calls in extras:
-        if role == "assistant":
-            call_ids = tuple(call["id"] for call in json.loads(tool_calls or "[]"))
-        elif role == "tool" and content.startswith(STUB):
-            call_ids = (tool_call_id,)
-        else:
-            pytest.fail(f"unexpected cold replay extra row with role {role} and tool call {tool_call_id}")
-        observed[role, call_ids] += 1
-
-    expected = Counter(
-        (role, (f"call-{index}",)) for index in range(5) for role in ("assistant", "tool")
-    )
-    if observed != expected:
-        pytest.fail(f"unexpected cold replay stub pairs: {observed}")
-    raise KnownStubPairCopy("cold replay stored five assistant calls and their five tool stubs")
-
-
-@pytest.mark.parametrize("uid_mode", ["shadow"])
+@pytest.mark.parametrize("uid_mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("bind", ["warm", "cold"])
-def test_stub_exit_copies_nothing_with_host_ids_as_shipped(bind, uid_mode, replayed_stub_exit):
-    """#3073: the host's id says which stored row a stub stands for, and the file behind the stub proves it."""
+def test_stub_exit_copies_no_stub_pair(bind, uid_mode, replayed_stub_exit):
+    """#3073: a stub names the file that holds the stored output, and a restarted gateway finds it."""
     assert not replayed_stub_exit[2]
 
 
@@ -221,10 +186,4 @@ def test_model_only_stub_exit_preserves_head_on_replay(bind, uid_mode, replayed_
     record_property("extra_rows", len(extras))
     record_property("extra_roles", ",".join(row[2] for row in extras))
     assert returned[1] == head, "stub-only exit regenerated the model-only summary head"
-    # The base already restores these four aged stub pairs on a cold bind.
-    expected_calls = [f"call-{index}" for index in range(4)] if bind == "cold" else []
-    assert [row[2] for row in extras] == ["assistant", "tool"] * len(expected_calls)
-    assert [row[4] for row in extras[1::2]] == expected_calls
-    assert [[call["id"] for call in json.loads(row[5])] for row in extras[::2]] == [
-        [call_id] for call_id in expected_calls
-    ]
+    assert not extras
