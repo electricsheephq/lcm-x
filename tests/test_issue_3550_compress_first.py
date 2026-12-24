@@ -73,7 +73,8 @@ def engines(tmp_path, monkeypatch):
 
     host_rows(tmp_path / "home", ("chat", "telegram", None, "telegram", KEY), ("branch", "telegram", "chat", "telegram", KEY),
               ("app", "local", None, "desktop", None), ("new-app", "gui", None, None, None),
-              ("old-app", "local", None, None, None))
+              ("old-app", "local", None, None, None), ("tool", "tool", None, "tool", None),
+              ("card", "local", None, "kanban", None))
     yield make
     for engine in made:
         engine.shutdown()
@@ -156,6 +157,24 @@ def test_a_later_clean_up_finds_the_chat_again(engines):
     assert len(used) == len(set(used))  # no message is summarised twice
 
 
+def test_a_compress_without_a_loaded_agent_works_after_the_clean_up(engines):
+    """That route (#3506) names only the session, so the helper may not leave a second position open."""
+    first = engines()
+    agent = helper(first, "chat", "clean-up")
+    view = agent.compress(chat(160))
+    in_place(first, "clean-up")
+    agent.close(view)
+    view = [*view, *chat(160, "new", 1_700_001_000)]
+    live = HostAgent(engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal", "file"))
+    live.turn(view)
+    live.close(view)
+    cold = engines()
+    cold.bind_session_state(session_id="chat")
+    result = cold.compress(view, current_tokens=100_000, force=True)
+    assert cold._conversation_id == KEY and len(result) < len(view), cold._last_compression_noop_reason
+    assert len(stored(cold, "chat")) == 320
+
+
 def test_a_helper_of_a_stored_chat_follows_an_exclusion_added_later(engines):
     HostAgent(engines(), "chat", platform="telegram", key=KEY, toolsets=("terminal",)).turn(chat(160))
     engine = engines(ignore_session_patterns=["telegram"])
@@ -167,6 +186,13 @@ def test_excluding_the_terminal_does_not_exclude_the_clean_up_of_another_chat(en
     engine = engines(ignore_session_patterns=["cli"])
     helper(engine, "chat", "clean-up").compress(chat(160))
     assert len(stored(engine, "chat")) == 160
+
+
+@pytest.mark.parametrize("session_id", ["tool", "card"])
+def test_what_runs_as_a_terminal_chat_is_excluded_as_one(engines, session_id):
+    engine = engines(ignore_session_patterns=["cli"])
+    helper(engine, session_id, "clean-up").compress(chat(160))
+    assert stored(engine, session_id) == []
 
 
 def test_only_the_clean_ups_helper_takes_the_platform_from_hermes(engines):

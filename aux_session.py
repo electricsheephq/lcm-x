@@ -821,6 +821,7 @@ class AuxiliarySessionMixin:
 # cursor, frontier, lifecycle state and DAG. Classification and resume boundaries are shared by clones.
 
 _DELEGATE_SOURCE = "subagent"  # the host's platform (and state.db ``sessions.source``) for a delegate child
+_HOST_SURFACES = {"gui": "desktop", "tool": "cli", "oneshot": "cli", "kanban": "cli"}  # stored label -> an agent's platform
 _CLEANUP_HELPER_PLATFORM = "gateway_hygiene"  # what the host's gateway stamps on the helper of /compress and of its clean-up
 _ANCHOR_ROWS = 3
 _FRAME_DEPTH = 48
@@ -1219,6 +1220,7 @@ class DelegateChildMixin:
             created = self._host_session_parent(session_id, "created_source")[1]
             # An old row lacks it: then any of them may be the excluded one.
             platforms = [created] if created not in ("", "local", "unknown") else ["cli", "desktop", "tui", "acp"]
+        platforms = [_HOST_SURFACES.get(name, name) for name in platforms]
         platform = next((name for name in platforms if self._session_id_matches_lcm_bypass_filters(
             session_id, platform=name)), platforms[0])
         if platform and platform != self._session_platform:
@@ -1226,6 +1228,9 @@ class DelegateChildMixin:
             self._refresh_session_filters()
         key = self._host_session_parent(session_id, "session_key")[1]
         if key and key != self._conversation_id:
+            if self._conversation_id == session_id:  # the helper's own bind; left open, it hides the chat's position
+                state = self._lifecycle.get_by_conversation(session_id)
+                self._lifecycle.finalize_session(session_id, session_id, state.current_frontier_store_id if state else 0)
             self._bind_lifecycle_state(session_id, conversation_id=key)
             self._schedule_ingest_cursor_reconciliation()
 
