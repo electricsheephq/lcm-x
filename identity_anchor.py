@@ -1819,6 +1819,7 @@ class IdentityAnchorMixin:
         shown: Optional[Counter] = None  # the view's unmapped occurrences, built once on first need
         in_view: set[int] = set()  # id() of the view objects, built with ``shown``
         self._identity_anchor_text_memo = {}
+        joined = self._identity_anchor_joined_parts(chunk)
         scope = [str(self._session_id), *self._identity_anchor_chain()]
 
         def outstanding_witness(message, group):
@@ -1851,6 +1852,12 @@ class IdentityAnchorMixin:
                                 outstanding_witness(message, groups[0])
                             elif groups:
                                 prepared_witnesses[id(message)] = None
+                continue
+            if parts := joined.get(id(message)):  # #3805: Hermes joined them, their text is in it
+                if prepared_witnesses is not None:
+                    prepared_witnesses[id(message)] = parts
+                claims[id(message)] = [sid for sid in parts if sid not in mapped and sid not in claimed]
+                claimed.update(parts)
                 continue
             if stamp is None:  # D-D plan (ii): LCM's carrier merged with stored rows claims them (text in it)
                 group = self._identity_anchor_carrier_group(message, set()) or ()
@@ -2078,6 +2085,17 @@ class IdentityAnchorMixin:
                 return True
         return False
 
+    def _identity_anchor_joined_parts(self, messages) -> dict:
+        """#3805: ``{id(message): [store_id, ...]}`` for each message that Hermes joined and that is stored in parts: its
+        rows above the frontier, in order. A leaf that takes the message covers all of them."""
+        if not (joined := self._host_uid_joined_parts(messages)):
+            return {}
+        frontier, carry = self._store_complete_frontier(), self._load_compression_carry_ranges()
+        rows = self._store.get_batch(sorted(set().union(*joined.values())))
+        owned = {key: [sid for sid in sorted(ids) if sid > frontier and sid in rows and self._identity_anchor_owned(rows[sid], carry)]
+                 for key, ids in joined.items()}
+        return {key: ids for key, ids in owned.items() if ids}
+
     def _identity_anchor_extend_chunk(self, chunk, candidates) -> list:
         """#563: two leaf-chunk ends that can never publish, on H2's merge-turn views and re-flushes.
         - Only live views of covered history (a witnessed composite or its survivor, constituents at
@@ -2089,7 +2107,7 @@ class IdentityAnchorMixin:
         if not chunk or len(chunk) >= len(candidates) or not identity_anchor_enabled():
             return chunk
         full_map, self._identity_anchor_text_memo = self._compress_run.store_ids_by_message_id or {}, {}
-        frontier = self._store_complete_frontier()
+        frontier, joined = self._store_complete_frontier(), self._identity_anchor_joined_parts(candidates)
         end = len(chunk)
         if all(self._identity_anchor_covered_view(message, full_map, frontier) for message in chunk):
             while end < len(candidates) and self._identity_anchor_covered_view(candidates[end], full_map, frontier):
@@ -2098,9 +2116,10 @@ class IdentityAnchorMixin:
                 return chunk
             end += len(self._select_oldest_leaf_chunk(list(candidates[end:]), 1))
         taken, carry = set(full_map.values()), self._load_compression_carry_ranges()
-        top = max((full_map[id(message)] for message in candidates[:end] if id(message) in full_map), default=0)
+        top = max((store_id for message in candidates[:end] for store_id in (
+            [full_map[id(message)]] if id(message) in full_map else joined.get(id(message), ()))), default=0)
         while end < len(candidates):
-            store_id = full_map.get(id(candidates[end]))
+            store_id = full_map.get(id(candidates[end]), joined.get(id(candidates[end]), (None,))[0])
             if store_id is None:
                 store_id = self._identity_anchor_key_occurrence(candidates[end], taken, carry)
                 taken.add(store_id or 0)

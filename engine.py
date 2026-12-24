@@ -202,6 +202,7 @@ from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, 
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
 from .unended_catchup import UnendedCatchupMixin
+from .host_compare import HostCompareMixin
 from .host_uid_emit import (
     ADDRESS_KEYS, IDENTITY_KEYS, carry_identity, identity_emit_enabled, record_absorbed_message,
     sync_cached_host_metadata,
@@ -1090,6 +1091,7 @@ class LCMEngine(
     HostUidShadowMixin,
     HostRowRecoveryMixin,
     UnendedCatchupMixin,
+    HostCompareMixin,
     StoreCompleteMixin,
     SurvivalFitMixin,
     AuxiliarySessionMixin,
@@ -3562,6 +3564,7 @@ class LCMEngine(
                     logger.debug("LCM stopped user tail still mutable; defer to completed-turn catch-up")
                     return
                 try:
+                    active_engine._store_sent_meanwhile(messages)
                     active_engine.ingest(messages, **host_view)
                 finally:
                     active_engine.note_turn_complete()
@@ -3571,6 +3574,7 @@ class LCMEngine(
             logger.debug("LCM on_turn_complete error: %s", type(exc).__name__)
         finally:
             sender_capture.retire(self, meta.get("turn_id"))
+            self._enqueue_host_compare(left=self._session_id if meta.get("interrupted") else "")
 
     def _compress_placeholder(self, host, row):
         """Keep protection rewrites and repair invalid Unicode before restoring host text."""
@@ -5766,6 +5770,9 @@ class LCMEngine(
             if not self._cold_compress_binding:
                 self._enqueue_host_row_recovery(session_id, kwargs)
                 self._enqueue_unended_catchup(session_id, kwargs)
+                if self._session_id == session_id:
+                    self._compare_host_session()
+                    self._enqueue_host_compare()
             binding = self._emission_binding()
             for name in ("_compress_commit_proof", "_last_emission_descriptors"):
                 if not self._emission_proof_matches_binding(getattr(self, name), binding):
@@ -10324,6 +10331,9 @@ class LCMEngine(
             except Exception as exc:
                 logger.debug("LCM ingest cursor reconciliation probe failed: %s", exc)
                 self._ingest_cursor_needs_reconcile = True
+        # The comparison with Hermes' rows may have stored this session's first rows since the bind (#3805).
+        if self._ingest_cursor == 0 and not self._ingest_cursor_needs_reconcile and self._host_compare_stored():
+            self._ingest_cursor_needs_reconcile = True
         holder = self._frontier_holder()
         refused_input, holder.refused_input = holder.refused_input, None
         if refused_input is not None and not self._ingest_cursor_needs_reconcile:
@@ -10892,6 +10902,13 @@ class LCMEngine(
 
         known = self._host_uid_known_rows(
             messages, reconcile_messages, messages_to_store_with_index, anchor_remainders)
+        if self._store_joined_parts(messages, [idx for idx, _row in messages_to_store_with_index if idx not in known], anchor_remainders):
+            known = self._host_uid_known_rows(
+                messages, reconcile_messages, messages_to_store_with_index, anchor_remainders)
+        if self._host_compare_on():  # #3805: nothing of a question that Hermes joined is new when its parts are stored one by one
+            asks = {idx: messages[idx] for idx, _row in messages_to_store_with_index if messages[idx].get("role") == "user"}
+            stored = self._host_uid_joined_parts(list(asks.values()))
+            known.update(idx for idx, message in asks.items() if id(message) in stored)
         messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx not in known]
 
         if not messages_to_store_with_index:

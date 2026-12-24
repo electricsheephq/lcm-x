@@ -48,6 +48,7 @@ jobs:
             frontier_state.py
             fresh_tail.py
             head_copy.py
+            host_compare.py
             host_rewrite.py
             host_row_recovery.py
             host_uid.py

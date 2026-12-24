@@ -271,6 +271,9 @@ class _Probe(StoreCompleteMixin, ReconcileMixin):
     def _store_complete_node_covered(self, store_ids):
         return set(store_ids) & self.covered
 
+    def _host_taken_back(self, _store_ids):
+        return set()  # Hermes' own rows are not at hand.
+
     def _identity_anchor_owned(self, row, _carry):
         return row["session_id"] == self._session_id  # Carry is refused before probing.
 

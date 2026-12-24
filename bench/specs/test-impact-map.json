@@ -76,6 +76,7 @@
    "frontier_state.py",
    "fresh_tail.py",
    "head_copy.py",
+   "host_compare.py",
    "host_rewrite.py",
    "host_row_recovery.py",
    "host_uid.py",
@@ -245,6 +246,7 @@
    "behaviour": "Session start, end, reset, rotation and rollover keep lineage and store every tail; cold or off-current tails are retried; an interrupted turn's rows are recovered from an abandoned compaction child.",
    "paths": [
     "engine.py",
+    "host_compare.py",
     "host_row_recovery.py",
     "unended_catchup.py",
     "reset_state.py",
@@ -269,6 +271,7 @@
     "_shutdown_unlocked",
     "HostRowRecoveryMixin",
     "UnendedCatchupMixin",
+    "HostCompareMixin",
     "ResetStateMixin",
     "bind_session",
     "finalize_session",

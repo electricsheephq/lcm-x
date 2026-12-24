@@ -67,6 +67,13 @@ def _uid_recognition_pass(operation):
 
 
 HOST_UID_COUNTER_KEY = "host_uid:counters"
+# Hermes puts this in place of a stopped tool's result each time it loads the chat; the message keeps its id.
+_STOPPED_TOOL_NOTICE_RE = re.compile(r"\[Orphan recovery: [^\[\]]{1,300}\]")
+# Hermes shows this as the reply of a turn that its own stop ended; the stored reply is empty.
+_STOPPED_TURN_NOTICE_RE = re.compile(r"Gateway (?:shutting down|restarting): this turn was interrupted[^\n]{0,300}")
+# What Hermes itself writes as the reply of a turn that brought none. It can change one of these texts for another later.
+_LOST_TURN_NOTICE_RE = re.compile(_STOPPED_TURN_NOTICE_RE.pattern + r"|Your request was not processed\.[^\n]{0,300}"
+                                  r"|Hermes restarted before it finished your last message,[^\n]{0,300}")
 _MAX_UID_CHARS = 256
 _MAX_LINEAGE_HOPS = 256
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
@@ -350,8 +357,10 @@ class HostUidShadowMixin:
                    and not self._host_uid_whole_scaffold(row) for row in messages)
 
     def _uid_placeholder_source(self, message, source):
-        """Accept the canonical output of a pruned tool result in the bound session."""
-        if (not source or message.get("role") != "tool" or message.get("content") != _HERMES_PRUNED_TOOL_PLACEHOLDER
+        """Accept the canonical output of a tool result in the bound session that Hermes shows as pruned or as stopped."""
+        content = message.get("content")
+        if (not source or message.get("role") != "tool" or not isinstance(content, str)
+                or content != _HERMES_PRUNED_TOOL_PLACEHOLDER and not _STOPPED_TOOL_NOTICE_RE.fullmatch(content)
                 or source.get("session_id") != self._session_id or source.get("role") != "tool"
                 or source.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER
                 or not (call_id := message.get("tool_call_id")) or source.get("tool_call_id") != call_id):
@@ -455,6 +464,23 @@ class HostUidShadowMixin:
             out.append((_tool_call_id(call), function.get("name"), json.dumps(arguments, sort_keys=True, default=repr)))
         return out
 
+    def _host_uid_pointed_text(self, text, call_id):
+        """The result of this call in the file ``text`` is nothing but a pointer to, else None."""
+        ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
+        payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
+        return payload["content"] if payload is not None and payload["tool_call_id"] == call_id else None
+
+    @staticmethod
+    def _host_uid_shows_notice(message, stored) -> bool:
+        """#3802: whether Hermes shows its own notice for the stored row: a stopped tool's result, or a reply that never came."""
+        role, content = message.get("role"), message.get("content")
+        if role != stored.get("role") or not isinstance(content, str) or message.get("tool_calls"):
+            return False
+        if role == "tool":
+            return bool(_STOPPED_TOOL_NOTICE_RE.fullmatch(content)) and message.get("tool_call_id") == stored.get("tool_call_id")
+        return (role == "assistant" and bool(_STOPPED_TURN_NOTICE_RE.fullmatch(content))
+                and not stored.get("tool_calls") and (not (text := stored.get("content")) or bool(_LOST_TURN_NOTICE_RE.fullmatch(text))))
+
     def _host_uid_says_the_same(self, row, stored) -> bool:
         """#1674: whether ``row`` may stay out of the store for good because ``stored`` holds all that it says. The replay
         identity, which found the stored row, also passes over differences that a person can make."""
@@ -469,15 +495,17 @@ class HostUidShadowMixin:
         text = self._host_uid_restored(stored, "content") or ""
         if content == text:
             return True
-        if row.get("role") == "tool":  # a large result is stored as nothing but a pointer to a file of ours
-            ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
-            payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
-            if payload is None or payload["tool_call_id"] != row.get("tool_call_id"):
+        if row.get("role") == "tool":
+            # Nothing but a pointer to a file of ours: the stored row of a large result, and the list's row once a
+            # compaction shortened the result there (#3073). What the file holds counts.
+            pointed = [self._host_uid_pointed_text(value, row.get("tool_call_id")) for value in (content, text)]
+            if pointed == [None, None]:
                 return False
-            if _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too: what its file holds counts
+            if pointed[0] is None and _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too
                 recovered = recover_hermes_persisted_output_with_file_stat(content, hermes_home=self._hermes_home)
                 content = recovered[0] if recovered else content
-            return content == payload["content"]
+            content, text = (value if found is None else found for value, found in zip((content, text), pointed))
+            return content == text
         if row.get("role") != "user":
             return False
         texts, rewritten = [text], self._host_rewrite_override_content(stored)
@@ -514,6 +542,8 @@ class HostUidShadowMixin:
             if mode == "on" and not joined:
                 return set()
             wanted.update(uid for uids in joined.values() for uid in uids)
+            noticed = self._host_uid_notices(messages, coming) if mode == "shadow" else {}
+            wanted.update(uid for call in noticed.values() if _valid_uid(uid := messages[call].get("message_uid")))
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
             pending = self.__dict__.get("_engine_uids_pending", {})
@@ -528,15 +558,22 @@ class HostUidShadowMixin:
                 return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
             try:
-                # A joined call row is proven below: only then is its tool segment whole or not.
+                # A joined call row and a notice are proven below: only then is their tool segment whole or not.
                 resolved = self._host_uid_resolve(messages, identities, reowned=self._reowned_receipt_store_ids(),
-                                                  defer_tool_segments=bool(joined))
+                                                  defer_tool_segments=bool(joined or noticed))
             finally:
                 _UID_RECOGNITION.reset(token)
             about = dict(rows)
             held = {idx: stored for idx, stored in resolved.items() if stored is not None
                     and (idx not in about or self._host_uid_says_the_same(about[idx], stored))}
             held.update(self._host_uid_joined_known(messages, joined, bound, ours))
+            shown = [idx for idx, row in rows if idx not in held and row.get("role") in ("assistant", "tool")
+                     and not messages[idx].get("_absorbed_message_uids") and bound.get(messages[idx].get("message_uid"))]
+            stored = self._store.get_batch([sid for idx in shown for sid, _kind in bound[messages[idx]["message_uid"]]]) if shown else {}
+            held.update({idx: row for idx in shown for sid, _kind in bound[messages[idx]["message_uid"]]
+                         if (row := stored.get(sid)) and self._host_uid_shows_notice(messages[idx], row)})
+            held.update({idx: result for idx, call in noticed.items() if call in held
+                         and (result := self._host_uid_noticed_result(held[call], messages[idx].get("tool_call_id")))})
             hits = set(held)
             self._identity_anchor_tool_segments(messages, 0, hits, {idx: [held[idx]] for idx in hits})
             if mode == "on":
@@ -559,6 +596,30 @@ class HostUidShadowMixin:
             logger.debug("LCM host UID look before the write unavailable", exc_info=True)
             return set()
 
+    @staticmethod
+    def _host_uid_notices(messages, coming) -> dict:
+        """#3805: ``{index: the index of its call}`` for each notice without an id in ``coming``. Hermes shows it in place of a
+        result when another message stands between the call and that result, each time it loads the chat."""
+        out, call = {}, None
+        for idx, message in enumerate(messages):
+            if message.get("role") != "tool":
+                call = idx if message.get("tool_calls") else None
+            elif (call is not None and idx in coming and not message.get("message_uid")
+                    and _STOPPED_TOOL_NOTICE_RE.fullmatch(normalize_content_value(message.get("content")) or "")):
+                out[idx] = call
+        return out
+
+    def _host_uid_noticed_result(self, call, call_id):
+        """The stored result of the stored ``call``; it can itself be such a notice. If none is stored, but another message
+        stands behind the call, the call itself: the notice says nothing new, and alone it would stand there without its call."""
+        found = self._store.connection.execute(
+            "SELECT store_id FROM messages WHERE session_id=? AND store_id>? AND role='tool' AND tool_call_id=? ORDER BY store_id LIMIT 1",
+            (call["session_id"], call["store_id"], call_id)).fetchone()
+        if found:
+            return self._store.get_batch([found[0]])[found[0]]
+        return call if self._store.connection.execute("SELECT 1 FROM messages WHERE session_id=? AND store_id>? AND role<>'tool' LIMIT 1",
+                                                      (call["session_id"], call["store_id"])).fetchone() else None
+
     def _host_uid_calls_stored(self, calls, rows) -> bool:
         """Whether the stored ``rows`` hold every one of ``calls`` with its name and arguments, each as often as it comes."""
         return not Counter(self._literal_tool_calls(calls)) - Counter(
@@ -568,11 +629,17 @@ class HostUidShadowMixin:
         """What the stored ``rows`` say, stripped as Hermes strips what it joins, the longest text first."""
         return sorted({(self._host_uid_restored(row, "content") or "").strip() for row in rows}, key=len, reverse=True)
 
-    def _host_uid_part_texts(self, parts) -> list:
+    def _host_uid_part_texts(self, parts, notices=()) -> list:
         """``_host_uid_texts`` per part of a joined row, None for a part without a stored row. Several ids can name the same
-        stored rows (messages that were stored together): the first says their text, the others nothing."""
-        ids = [{row["store_id"] for row in part} for part in parts]
-        return [None if not part else [""] if ids[at] in ids[:at] else self._host_uid_texts(part) for at, part in enumerate(parts)]
+        stored rows (messages that were stored together): the first says their text, the others nothing. ``notices``: what
+        Hermes can show now for a reply that never came (#3805)."""
+        ids, out = [{row["store_id"] for row in part} for part in parts], []
+        for at, part in enumerate(parts):
+            texts = None if not part else [""] if ids[at] in ids[:at] else self._host_uid_texts(part)
+            if notices and texts and any(not text or _LOST_TURN_NOTICE_RE.fullmatch(text) for text in texts):
+                texts = [*notices, *texts]
+            out.append(texts)
+        return out
 
     def _host_uid_joined_known(self, messages, joined, bound, ours) -> dict:
         """#2116: ``{index: a stored row}`` for the assistant rows Hermes joined from other rows of its own that are stored
@@ -588,15 +655,39 @@ class HostUidShadowMixin:
             rows = list({row["store_id"]: row for part in parts for row in part}.values())
             found = [row for row in rows if self._host_uid_says_the_same(message, row)]
             if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
+                notices = [line for line in content.split("\n") if _STOPPED_TURN_NOTICE_RE.fullmatch(line)]
                 found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
-                    content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))]
+                    content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts], notices))]
             if found:
                 out[idx] = found[0]
         return out
 
+    def _host_uid_joined_asks(self, messages, joined, bound) -> dict:
+        """#3802: ``{id(row): the ids of its stored rows}`` for each user row Hermes joined, a delivery and the question after
+        it, whose stored rows in this order, with the blank line Hermes puts between them, are its text to the letter. LCM-X's
+        own summary can stand before them (#3805)."""
+        out = {}
+        for idx, uids in joined.items():
+            rest, rows = messages[idx].get("content"), self._store.get_batch([sid for uid in uids for sid, _kind in bound.get(uid, ())])
+            if not isinstance(rest, str) or not rows:
+                continue
+            if uids[0] not in bound and (end := self._verified_lcm_summary_prefix_end(rest)) and rest.startswith("\n\n", end):
+                rest = rest[end + 2:]  # LCM-X's own summary is a row of Hermes too, and never one of ours
+            elif len(rows) < 2:
+                continue
+            rest += "\n\n"
+            for held in ([rows[sid] for sid, _kind in bound[uid] if sid in rows] for uid in uids if uid in bound):
+                texts = [text for row in held for text in (self._host_rewrite_override_content(row), self._host_uid_restored(row, "content")) if text]
+                rest = next((rest[len(text) + 2:] for text in texts if rest.startswith(f"{text}\n\n")), None)
+                if rest is None:
+                    break
+            if rest == "":
+                out[id(messages[idx])] = set(rows)
+        return out
+
     def _host_uid_joined_parts(self, messages) -> dict:
-        """#2116: ``{id(row): the ids of its stored rows}`` for each assistant row Hermes joined that is stored in parts only."""
-        joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") == "assistant"
+        """#2116: ``{id(row): the ids of its stored rows}`` for each row Hermes joined that is stored in parts only."""
+        joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") in ("assistant", "user")
                   and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
                   and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
         try:
@@ -605,9 +696,11 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids})
             if not bound or not self._uid_recognition_allowed():
                 return {}
+            asks = {idx: joined.pop(idx) for idx in list(joined) if messages[idx]["role"] == "user"}
             known = self._host_uid_joined_known(messages, joined, bound, set())
-            return {id(messages[idx]): {sid for uid in joined[idx] for sid, _kind in bound[uid]} for idx, row in known.items()
-                    if not self._host_uid_says_the_same(messages[idx], row)}
+            return self._host_uid_joined_asks(messages, asks, bound) | {
+                id(messages[idx]): {sid for uid in joined[idx] for sid, _kind in bound[uid]} for idx, row in known.items()
+                if not self._host_uid_says_the_same(messages[idx], row)}
         except Exception:
             logger.debug("LCM host UID look at joined rows unavailable", exc_info=True)
             return {}
@@ -762,6 +855,9 @@ class HostUidShadowMixin:
                     bind(target, uid, "canonical", "anchor_replay")
             else:
                 delta["replay.skipped.unmapped_replay" if unmapped else "skipped.not_stored"] += 1
+        # A joined row brings the text of its other rows too: the comparison with Hermes' rows must not store them again.
+        writes.extend((stored, part, "part", "joined") for idx, stored in stored_at.items() if idx in valid and idx not in remainders
+                      for part in absorbed(messages[idx]) if part not in bindings and part not in engine)
         store.add_host_uid_bindings(lineage, writes)
         store.record_host_uid_checks(lineage, checks)
         if aliases:
