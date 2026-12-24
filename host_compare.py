@@ -324,8 +324,11 @@ def _compare_all(engine_cls, config, home, db_path, path, window, left) -> None:
 
         with store.atomic(immediate=True):
             was = _read_state(store.connection, key) or state
+            further = newest >= reached and was["through"] > newest
             was = _put_back(was, newest) if newest < reached else {**was, "through": max(was["through"], newest)}
-            was["open"] = {**{s: f for s, f in was["open"].items() if s not in seen}, **still_open}
+            # Another Hermes process that got further meanwhile can have noted a turn this one did not see: that note stays.
+            kept = {s: f for s, f in was["open"].items() if s not in seen or further}
+            was["open"] = {s: min(kept.get(s, f), f) for s, f in {**kept, **still_open}.items()}
             store.connection.execute("UPDATE metadata SET value=? WHERE key=?", (json.dumps(was, sort_keys=True), key))
     finally:
         det._close_storage()
