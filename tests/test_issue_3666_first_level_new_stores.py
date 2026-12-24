@@ -284,15 +284,18 @@ def _environment(monkeypatch, tmp_path, *, env=None, yaml=None):
 
 @pytest.mark.parametrize("first", [None, False, True], ids=["old store", "merged", "first-level"])
 @pytest.mark.parametrize(("source", "day", "longer"), [
-    ("nothing set", 120, 600), ("env 120000", 120, 120), ("env 90000", 90, 90), ("yaml 120", 120, 120),
-    ("yaml 900", 900, 900), ("by hand, default", 120, 600), ("by hand, 45000", 45, 45),
+    ("nothing set", 120, 600), ("env 120000", 120, 120), ("env 90000", 90, 90),
+    # older Hermes versions saved their default of 120 into the profile, so that one value there is not a choice
+    ("yaml 120", 120, 600), ("yaml 121", 121, 121), ("yaml 900", 900, 900), ("yaml 120 env 120000", 120, 120),
+    ("by hand, default", 120, 600), ("by hand, 45000", 45, 45),
 ])
 def test_limit_of_each_call(world, monkeypatch, tmp_path, source, day, longer, first):
-    where, _, value = source.partition(" ")
-    if where in ("nothing", "env", "yaml"):
-        for name, loaded in _environment(monkeypatch, tmp_path, **({where: value} if where != "nothing" else {})).items():
+    words = source.split()
+    if words[0] != "by":
+        given = {} if words[0] == "nothing" else dict(zip(words[::2], words[1::2]))
+        for name, loaded in _environment(monkeypatch, tmp_path, **given).items():
             setattr(world.config, name, loaded)
-    elif value.endswith("45000"):
+    elif words[-1] == "45000":
         world.config.summary_timeout_ms = 45_000
     if first is None:
         world.old_release()

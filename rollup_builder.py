@@ -437,11 +437,12 @@ def _summary_controls(config: LCMConfig) -> dict[str, object]:
 def _call_seconds(kind: str, config: LCMConfig) -> float:
     """The limit of one summary call: first-level weeks and months get more time, unless a limit was set.
 
-    ``config`` is the one resolved for the store. The limit stays out of ``_summary_controls``, whose values decide
-    whether a parked or waiting row is tried again.
+    Exactly 120 s in the profile is not a choice: older Hermes versions saved that default into it. ``config`` is the
+    one resolved for the store. The limit stays out of ``_summary_controls``, whose values decide whether a parked or
+    waiting row is tried again.
     """
-    default = (config.summary_timeout_ms == LCMConfig.summary_timeout_ms
-               and config.config_sources.get("summary_timeout_ms", "default") == "default")
+    default = (config.summary_timeout_ms == LCMConfig.summary_timeout_ms and config.config_sources.get(
+        "summary_timeout_ms", "default") in ("default", "config_yaml:auxiliary.compression.timeout"))
     longer = kind != "day" and config.rollup_from_first_level and default
     return _AGGREGATE_CALL_SECONDS if longer else config.summary_timeout_ms / 1000.0
 

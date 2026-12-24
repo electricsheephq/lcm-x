@@ -720,7 +720,7 @@ Useful environment variables:
 | `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD` | `6` | Consecutive rejected summary results (no usable text, or not shorter than the source) before a route is skipped temporarily; minimum 1 |
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
-| `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a week or month rollup built from first-level summaries gets 600 seconds a call. |
+| `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a week or month rollup built from first-level summaries gets 600 seconds a call. For this, exactly 120 in the Hermes profile counts as not set, because older Hermes versions saved their default there. |
 | `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
@@ -1278,8 +1278,11 @@ the older text stays readable.
 **Time for one call.** A rollup call gets the summary time limit, 120 seconds by
 default. A week or month that is built from first-level summaries gets 600 seconds,
 unless `LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is set;
-then that limit applies to all of them. A build makes a second call when the first
-one fails, and each fallback model adds two more.
+then that limit applies to all of them. Exactly 120 in the Hermes profile counts as
+not set, because older Hermes versions saved that default into every profile they
+wrote. To keep 120 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A
+build makes a second call when the first one fails, and each fallback model adds two
+more.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
 call running into its limit, it is about 4 minutes, and about 20 for a first-level
