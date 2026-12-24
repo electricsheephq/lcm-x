@@ -114,6 +114,38 @@ def test_a_very_small_period_is_never_asked_for_less_than_a_reply_must_have(aske
     assert asked(20, KINDS["day"][0])[0] == [32, 16]
 
 
+@pytest.mark.parametrize("ratio", [0.3, 0.1])
+@pytest.mark.parametrize("source_tokens", [20, 64, 100])
+def test_a_second_reply_that_obeys_the_maximum_is_accepted(monkeypatch, ratio, source_tokens):
+    asked_for = []
+
+    def obedient(prompt, max_tokens, model="", timeout=None, reasoning_effort=""):
+        messages, nonce = escalation._summary_contract_messages(prompt)
+        level_two = re.search(r"Maximum (\d+) tokens", messages[0]["content"])
+        if not level_two:
+            return None  # the first reply is refused
+        asked_for.append(int(level_two[1]))
+        body = "a\nExpand for details about: it"
+        while escalation.count_tokens(body) < asked_for[-1]:
+            body = "a " + body
+        assert escalation.count_tokens(body) == asked_for[-1]
+        reply = f'<lcm-summary nonce="{nonce}">\n{body}\n</lcm-summary>'
+        return escalation._check_summary_contract(reply, nonce, max_tokens)[0]
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", obedient)
+    for budget in (KINDS["day"][0], KINDS["week"][0]):
+        _, level = escalation.summarize_with_escalation(
+            "TRANSCRIPT", source_tokens=source_tokens, token_budget=budget, l2_budget_ratio=ratio,
+            route_key_prefix=rollup_builder._ROLLUP_ROUTE_KEY_PREFIX)
+        assert level == 2
+    assert asked_for == [16, 16]
+
+
+def test_the_least_second_length_never_raises_a_users_own_shorter_one(asked):
+    assert asked(3_000, 40, l2_budget_ratio=0.3)[:2] == ([40, 12], [80, 24])
+    assert asked(3_000, 40, l2_budget_ratio=0.3, prefix="")[:2] == ([40, 12], [80, 24])
+
+
 @pytest.mark.parametrize("target, source_tokens, expected", [(300, 3_000, 300), (15_000, 3_000, 1_500)])
 def test_a_users_shorter_length_stays_and_a_longer_one_stops_at_half(asked, target, source_tokens, expected):
     assert asked(source_tokens, target)[0] == [expected, expected // 2]

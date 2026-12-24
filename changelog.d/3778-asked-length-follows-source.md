@@ -5,4 +5,5 @@
   changes or is rebuilt. Days from 10,000 tokens and weeks
   and months from 40,000 are asked for the same length as before. A shorter length that you set yourself
   (`LCM_ROLLUP_DAILY_TARGET_TOKENS`, `LCM_ROLLUP_AGGREGATE_MAX_TOKENS`) stays, a longer one stops at half of the source.
-  A period that failed before the update is tried again at its next attempt, at most 24 hours later (#3778).
+  A period that failed before the update may be tried again after its wait of at most 24 hours, by the next pass that
+  builds summaries (#3778).

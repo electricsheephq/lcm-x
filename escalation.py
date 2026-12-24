@@ -1771,7 +1771,8 @@ def verbatim_source(text: str, l3_truncate_tokens: int) -> bool:
 
 
 _ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"  # the breaker keys of the day, week and month builds (rollup_builder)
-_LEAST_ASKED_TOKENS = 32  # level 2 asks for half of it, and a reply under 16 tokens is refused
+_LEAST_ASKED_TOKENS = 32
+_LEAST_ASKED_TOKENS_L2 = 16  # _check_summary_contract refuses a shorter body
 
 
 def _asked_summary_tokens(token_budget: int, source_tokens: int, route_key_prefix: str) -> int:
@@ -1893,7 +1894,9 @@ def summarize_with_escalation(
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)
-    l2_prompt = _build_l2_prompt(prompt_text, int(asked * l2_budget_ratio),
+    # Only a rollup's shortened length can fall under the least one; everywhere else this is l2_budget itself.
+    l2_asked = min(l2_budget, max(_LEAST_ASKED_TOKENS_L2, int(asked * l2_budget_ratio)))
+    l2_prompt = _build_l2_prompt(prompt_text, l2_asked,
                                  focus_topic=focus_topic,
                                  custom_instructions=custom_instructions,
                                  prompt_version=prompt_version, depth=depth, **context_kwargs)
