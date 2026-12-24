@@ -1264,15 +1264,15 @@ setting decided it; `lcm_inspect` has the same field.
 24,000 tokens of conversation (`LCM_LEAF_CHUNK_TOKENS`). In a chat with less than that
 a day, one summary covers two or more days, and up to about twice that, many still cross
 midnight. In place of such a summary, a day built from first-level summaries reads its
-own messages: redacted, and with long tool results shortened, as for a first-level
-summary.
+own messages. They are prepared as for a first-level summary: long tool results are
+shortened, and secrets are redacted if you switched that on.
 
 A day is still written from the whole summaries, and facts of a neighbouring day can
 then stand under it, as they can in the older way, if:
 
-- The day is longer than `LCM_LEAF_CHUNK_TOKENS`. The messages behind its other summaries
-  count too. So does a day whose size is not recorded, or whose messages would have to
-  be cut.
+- The day is longer than `LCM_LEAF_CHUNK_TOKENS`, with the messages behind all its
+  summaries. A day whose size is not recorded, or whose messages would have to be cut,
+  counts as longer.
 - The request with its own messages brings no usable answer. LCM-X makes one such
   request, to the first available model only, and then asks from the summaries in the
   same build. If a fallback model has to answer, the day comes from the summaries.
