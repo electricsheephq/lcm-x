@@ -12,7 +12,8 @@ A patch release on `release/v0.34.0`. Two fixes; no setting, default, table or c
 
 - Fix: On a Codex sign-in, OpenAI no longer compacts the chats LCM-X runs, apart from the one closing request when a turn reaches its limit
   of model calls (#1068). Hermes 1.0.3 and newer asks OpenAI to do so by default, a little before LCM-X would, so LCM-X made almost no
-  summaries and older messages left the request without one. LCM-X now takes that one instruction out of its own chats' requests. In a chat
+  summaries and older messages left the request without one. LCM-X now takes that one instruction out of its own chats' requests and sends
+  the older messages to your summary model, whose quota or bill these calls count against. In a chat
   OpenAI already compacted, LCM-X makes the missing summaries over its next compactions. In a long chat OpenAI's sealed item can leave
   before they cover every older message; until they do, the model does not see the rest, which stays stored. `/compress` speeds that up.
   While your summary model is down, OpenAI no longer steps in, so older messages leave the request without a summary until it works again.

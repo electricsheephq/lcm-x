@@ -1460,7 +1460,9 @@ LCM-X's store keeps every message either way.
 LCM-X takes this one instruction out of each request of the chats it runs,
 through Hermes' `llm_request` middleware. It does not change your Hermes
 config. Sub-agents, sessions LCM-X ignores and chats with another context
-engine keep OpenAI's compaction.
+engine keep OpenAI's compaction. LCM-X now sends the older messages of its
+chats to your summary model instead, and those calls count against that
+model's quota or bill.
 
 | `compression.codex_responses_native` | What happens | `openai_own_compaction` in `/lcm doctor` |
 |---|---|---|
@@ -1488,6 +1490,11 @@ seconds). Switching OpenAI's compaction off by hand takes the item out at
 once; it finished later in the first chat and 12 turns sooner in the second.
 `/compress` makes LCM-X summarise at once; a long chat can need it several
 times.
+
+Going on in such a chat has not been tried against OpenAI's real server: the
+sealed item stays in the request until LCM-X takes it out, but the
+instruction that came with it is gone. If its turns fail after the update,
+set the option to `false` and restart Hermes, which then leaves the item out.
 
 After `/branch` in a messaging chat, older messages that had already left the
 chat without a summary stay out of the branch's view, and a search in the
