@@ -362,6 +362,7 @@
     "rollup_paged_read_enabled": true,
     "rollup_from_first_level": null,
     "local_days": false,
-    "cover_notes_enabled": false
+    "cover_notes_enabled": false,
+    "survival_fit_notice": "chat"
   }
 }
