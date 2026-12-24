@@ -78,7 +78,8 @@ summarises chunks of stored rows between turns, so that a later pass can
 publish them without a model call. A prepared leaf is used only when the pass
 would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
-preparation off.
+preparation off. A pass with an explicit topic uses no prepared leaf or merge and
+leaves them in the cache, because they were written without that topic.
 Before choosing a chunk, the worker restores saved lists and objects when
 the file marks their form. It reads unmarked media files as text unless the
 text has the form of a saved list or object. Then it stops before the row
