@@ -68,6 +68,7 @@ class _World:
         monkeypatch.setattr(escalation, "_invoke_summary_llm", model)
         self.messages, self.dag = MessageStore(path), SummaryDAG(path)
         self.config = LCMConfig(database_path=str(path), summary_prompt_version=1)
+        self.config.l3_truncate_tokens = 1  # Short weeks and months are asked for here, not stored as they are.
         self.tables = set(self.names())
 
     def names(self):
@@ -384,7 +385,7 @@ def test_the_rebuild_command_uses_the_same_limits_and_help_names_them(world):
     line = next(li for li in handle_lcm_command("help", engine).splitlines() if "/lcm rollups rebuild" in li)
     assert "a period can take minutes, sometimes much longer" in line
     first = LCMConfig(rollup_from_first_level=True)
-    assert rollup_builder.longest_build_seconds("day", first) == 4 * 60
+    assert rollup_builder.longest_build_seconds("day", first) == 6 * 60
     assert rollup_builder.longest_build_seconds("week", first) == 20 * 60
     first.summary_fallback_models = ["second"]
     assert rollup_builder.longest_build_seconds("month", first) == 40 * 60
@@ -393,7 +394,7 @@ def test_the_rebuild_command_uses_the_same_limits_and_help_names_them(world):
 
 @pytest.mark.parametrize("opened", [True, False], ids=["opened", "no tables yet"])
 @pytest.mark.parametrize(("store", "kind", "minutes"), [
-    ("new", "day", 4), ("new", "week", 20), ("new", "month", 20), ("new", "all", 20), ("old", "week", 4), ("old", "all", 4),
+    ("new", "day", 6), ("new", "week", 20), ("new", "month", 20), ("new", "all", 20), ("old", "week", 4), ("old", "all", 4),
 ])
 def test_the_one_slot_warning_names_the_time_for_this_store(world, monkeypatch, tmp_path, store, kind, minutes, opened):
     if store == "old":
@@ -466,7 +467,7 @@ def test_a_long_week_build_holds_up_no_compaction(tmp_path, monkeypatch, slots):
     store = RollupStore(engine._dag.db_path)
     config = store.resolve_first_level(engine._config)
     assert config.rollup_from_first_level is True  # the engine's own new store
-    assert build_day(store, engine._dag, config, SCOPE, monday, summarizer=lambda *a, **k: ("Day account. " * 60, 1))
+    assert build_day(store, engine._dag, config, SCOPE, monday, summarizer=lambda *a, **k: ("Day account. " * 300, 1))
     store.seed_missing([("week", monday.isoformat(), SCOPE)])
     store.close()
     monkeypatch.setattr(escalation, "_invoke_summary_llm", model)

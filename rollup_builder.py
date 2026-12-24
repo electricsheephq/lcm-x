@@ -24,7 +24,7 @@ from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
 from .sqlite_util import _sqlite_savepoint
-from .summary_prefix import is_cover_note
+from .summary_prefix import is_cover_note, load_legacy_coverage_line, verify_summary_prefix
 from .summary_stamps import strip_leading_coverage_lines
 from .tokens import count_tokens
 
@@ -36,6 +36,10 @@ _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
 # One summary call of a week or month built from first-level days; two of them fit into a build's claim.
 _AGGREGATE_CALL_SECONDS = 600.0
+# A period's own text up to this size is stored without a call, as a small first-level source is (#605).
+_OWN_TEXT_MAX_TOKENS = 512
+# A complete answer up to this size is stored even if it is not shorter than what the model was given.
+_ACCEPTED_ANSWER_TOKENS = 5_000
 _FRONTIER_WORK_LIMIT = 4_096
 _FRONTIER_TOTAL_LIMIT = 65_536
 _MAINTENANCE_CANDIDATE_WINDOW = 64
@@ -450,10 +454,11 @@ def _call_seconds(kind: str, config: LCMConfig) -> float:
 def longest_build_seconds(kind: str, config: LCMConfig) -> float:
     """About the time of a build whose calls (level 1, then level 2) all run into their limit, on every route.
 
+    A first-level day can make one more call first, with its own messages.
     Not a ceiling: Hermes' own fallback, a streamed answer or an answer over the cap makes a build longer.
     """
     routes = len(escalation._summary_model_chain(config.summary_model, config.summary_fallback_models))
-    return 2 * routes * _call_seconds(kind, config)
+    return (2 * routes + (kind == "day" and config.rollup_from_first_level)) * _call_seconds(kind, config)
 
 
 def _summarize_capped(
@@ -467,14 +472,26 @@ def _summarize_capped(
     circuit_breaker: object | None,
     spend_guard: object | None,
     local_days: bool = False,
+    own_text: str | None = None,
+    one_try: bool = False,
 ) -> tuple[str, int]:
-    """Use escalation until the result is within the configured hard cap."""
+    """Use escalation until the result is within the configured hard cap.
+
+    ``own_text`` is what the period consists of; a very short one is returned without a request.
+    ``one_try`` makes one request only and raises if it brings no text within the cap.
+    """
     target = max(1, min(int(target_tokens), int(max_tokens)))
     hard_max = max(1, int(max_tokens))
     candidate = text
     previous_tokens = count_tokens(candidate)
     attempt_outcomes: list | None = []
     dated = config.rollup_from_first_level or local_days
+    own_max = min(_OWN_TEXT_MAX_TOKENS, config.l3_truncate_tokens, hard_max)
+    if own_text is not None and count_tokens(own_text) <= own_max:
+        return own_text, count_tokens(own_text)
+    options = {"one_try": True} if one_try else {}
+    if config.rollup_from_first_level:
+        options["accept_tokens"] = min(_ACCEPTED_ANSWER_TOKENS, hard_max)
 
     while True:
         summary, level = summarizer(
@@ -489,6 +506,7 @@ def _summarize_capped(
             attempt_outcomes=attempt_outcomes,
             **({"policy_context": _FIRST_DATE_POLICY} if dated else {}),
             **{**_summary_controls(config), "timeout": _call_seconds(kind, config)},
+            **options,
         )
         if isinstance(spend_guard, _ContinuationSpendGuard) and spend_guard.refused:
             raise RollupLevel3NotStored(max(1, previous_tokens), reason="continuation spend reserve reached")
@@ -508,10 +526,12 @@ def _summarize_capped(
         if getattr(config, "summary_coverage_line", False):
             summary = strip_leading_coverage_lines(summary)
             if not summary.strip():
-                raise ValueError("empty rollup summary")
+                raise (escalation.LargeSummaryInputRejected if one_try else ValueError)("empty rollup summary")
         summary_tokens = count_tokens(summary)
         if summary_tokens <= hard_max:
             break
+        if one_try:
+            raise escalation.LargeSummaryInputRejected("summary over the cap")
         if summary_tokens >= previous_tokens:
             summary = _deterministic_truncate(summary, hard_max)
             summary_tokens = count_tokens(summary)
@@ -520,6 +540,8 @@ def _summarize_capped(
         previous_tokens = summary_tokens
         attempt_outcomes = None
     if dated and summary == text:
+        if one_try:
+            raise escalation.LargeSummaryInputRejected("copied rollup input")
         raise RollupLevel3NotStored(previous_tokens, reason="copied rollup input")
     return summary, summary_tokens
 
@@ -611,12 +633,87 @@ def _first_day_input(connection, scope, day, cap, calendar):
     if sources is None:
         return None
     if not sources:
-        return [], "", ""
-    text = "\n\n".join(f"[Summary node {node}]\n{header}\n{body}" for node, header, body in sources)
+        return [], "", "", []
+    text = "\n\n".join(f"[Summary node {node}]\n{header}\n{body}" for node, header, body, _ in sources)
+    # The key of a summary that crosses midnight holds the size of the day's own messages: reading and
+    # preparing their text is left to the build.
     fingerprint = "first:" + _stable_hash([
-        [node, header, hashlib.sha256(body.encode("utf-8")).hexdigest()] for node, header, body in sources
+        [node, header, hashlib.sha256(body.encode("utf-8")).hexdigest(), *([[list(row) for row in connection.execute(
+            "SELECT store_id, length(content), length(tool_calls) FROM messages "
+            "WHERE store_id IN (SELECT value FROM json_each(?)) ORDER BY store_id", (json.dumps(own),),
+        )]] if own else [])]
+        for node, header, body, own in sources
     ])
-    return sorted(node for node, _, _ in sources), fingerprint, text
+    return sorted(source[0] for source in sources), fingerprint, text, sources
+
+
+def _own_day_text(dag, config, scope, sources, hermes_home):
+    """The day's input with its own messages in place of each summary that crosses midnight.
+
+    They read as in the input of a first-level summary. A tool call whose result came on another day is kept.
+    Also returns the day's own text, oldest first: None if the input holds more than this day or a saved file is gone.
+    Returns no input for a day whose messages had to be cut: it is too long for this.
+    """
+    from .engine import LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
+    from .leaf_prep import _ROW_COLUMNS, _decode_row, _summary_input
+    from .message_analysis import _tool_call_id
+
+    chosen = "FROM messages WHERE store_id IN (SELECT value FROM json_each({})) "
+
+    def read(connection, node, own):
+        rows = connection.execute(
+            f"SELECT {_ROW_COLUMNS} {chosen.format('?')}ORDER BY store_id", (json.dumps(own),)).fetchall()
+        whole = chosen.format("(SELECT source_ids FROM summary_nodes WHERE node_id = ?)")
+        answered = {str(row[0]).strip() for row in connection.execute(
+            f"SELECT tool_call_id {whole}AND role = 'tool' AND tool_call_id IS NOT NULL", (node,))}
+        return [row for row in map(_decode_row, rows) if has_own_words(row)], answered
+
+    def has_own_words(row):
+        """Cut an LCM summary that the host merged in front of a user message, as compaction does."""
+        if row["role"] != "user" or not isinstance(content := row["content"], str):
+            return True
+        end, _ = verify_summary_prefix(content, lambda node: load_legacy_coverage_line(
+            dag.connection, dag.get_node(node)), lambda session: session in (scope, row["session_id"]))
+        for separator in ("\n\n---\n\n", "\n\n"):
+            if end and content.startswith(separator, end):
+                row["content"] = content[end + len(separator):]
+                break
+        return not end or bool(content[end:].strip())
+
+    parts, whole = [], True
+    for node, header, body, own in sources:
+        if own:
+            rows, answered = _read_first(dag, lambda connection: read(connection, node, own))
+            owner = rows[0]["session_id"] if rows else scope  # After a rotation the messages stay with the old session.
+            messages = _summary_input(rows, config, hermes_home, owner)
+            answered -= {str(message.get("tool_call_id") or "").strip() for message in messages}
+            saved = {}
+            for index, message in enumerate(messages):
+                if isinstance(message.get("tool_calls"), list):
+                    # The serializer drops a call without a result here, unless the call has no id.
+                    message["tool_calls"] = [
+                        {**call, "id": "", "tool_call_id": ""} if _tool_call_id(call) in answered else call
+                        for call in message["tool_calls"]
+                    ]
+                try:
+                    messages[index] = restore_saved_media(
+                        message, config=config, hermes_home=hermes_home, session_id=owner, saved_tool_payloads=saved)
+                except LeafPrepUnavailable:
+                    saved[id(message)] = None  # The saved file is gone: its placeholder stays.
+            whole = whole and None not in saved.values() and not any(
+                str(message.get("content")).startswith("[Externalized payload: kind=") for message in messages)
+            try:
+                body, clipped = _serialize_leaf_input(
+                    messages, config=config, hermes_home=hermes_home, session_id=owner,
+                    externalize_write=False, saved_tool_payloads=saved,
+                )
+                if clipped:
+                    return None, None
+                header = header.partition("; whole ")[0]
+            except LeafPrepUnavailable:
+                whole = False  # A long tool result without its saved file: this summary keeps its text.
+        parts.append(f"[Summary node {node}]\n{header}\n{body}")
+    return "\n\n".join(parts), "\n\n".join(reversed(parts)) if whole else None
 
 
 def _rollup_retry_policy(config):
@@ -637,6 +734,7 @@ def build_day(
     spend_guard: object | None = None,
     attempt_cutoff: str | None = None,
     catchup: bool = False,
+    hermes_home: str = "",
 ) -> dict[str, object] | None:
     """Build one UTC daily rollup without allowing failures into the caller."""
     token: RollupBuildToken | None = None
@@ -659,7 +757,7 @@ def build_day(
         summarizer = _while_claimed(store, token, summarizer)
         page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
         read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
-        publication = {}
+        publication, first_sources = {}, []
         if config.rollup_from_first_level:
             cap = read_options.get("total_limit", _FRONTIER_WORK_LIMIT)
             def read(connection):
@@ -668,7 +766,7 @@ def build_day(
             if inputs is None:
                 store.defer_incomplete(token, f"incomplete: unresolved day {day}")
                 return None
-            source_ids, fingerprint, text = inputs
+            source_ids, fingerprint, text, first_sources = inputs
             publication = {"validate": lambda connection: read(connection) == inputs}
             _, week, month = store._period_starts_for_day(day)
             publication["parents"] = [("week", week), ("month", month)]
@@ -692,9 +790,8 @@ def build_day(
             store.resolve_no_source(token)
             return None
 
-        if store.calendar.enabled:
-            # Name the date and zone so a summary over midnight is not written twice.
-            text = f"[Target day {day} ({store.calendar.name})]\n{text}"
+        # Name the date and zone so a summary over midnight is not written twice.
+        heading = f"[Target day {day} ({store.calendar.name})]\n" if store.calendar.enabled else ""
         target_tokens = config.rollup_daily_target_tokens
         max_tokens = config.rollup_daily_max_tokens
         park_key = _rollup_park_key(
@@ -709,17 +806,35 @@ def build_day(
             return store.get_rollup("day", day.isoformat(), scope, **page) if restored else None
         if token.retry:
             token.retry.fingerprint = fingerprint
-        summary, token_count = _summarize_capped(
-            text,
-            kind="day",
-            target_tokens=target_tokens,
-            max_tokens=max_tokens,
-            config=config,
-            summarizer=summarizer,
-            circuit_breaker=circuit_breaker,
-            spend_guard=spend_guard,
-            local_days=store.calendar.enabled,
-        )
+
+        def summarize_day(text, **options):
+            return _summarize_capped(
+                heading + text,
+                kind="day",
+                target_tokens=target_tokens,
+                max_tokens=max_tokens,
+                config=config,
+                summarizer=summarizer,
+                circuit_breaker=circuit_breaker,
+                spend_guard=spend_guard,
+                local_days=store.calendar.enabled,
+                **options,
+            )
+
+        summary = day_input = None
+        if any(own for *_, own in first_sources):
+            try:
+                day_input, own_text = _own_day_text(
+                    dag, config, scope, first_sources, hermes_home or str(Path(dag.db_path).parent))
+            except Exception:
+                logger.warning("LCM rollup day %s: own messages not readable, using its summaries", day, exc_info=True)
+        if day_input not in (None, text) and count_tokens(day_input) <= config.leaf_chunk_tokens:
+            try:
+                summary, token_count = summarize_day(day_input, own_text=own_text, one_try=True)
+            except escalation.LargeSummaryInputRejected as exc:  # Whatever else is raised ends the build.
+                logger.info("LCM rollup day %s: no text from its own messages (%s), using its summaries", day, exc)
+        if summary is None:
+            summary, token_count = summarize_day(text)
         published = store.mark_ready(token, summary, token_count, source_ids, fingerprint, **publication)
         if not published and (publication or store.calendar.enabled or store.noted):
             return None
@@ -1064,7 +1179,7 @@ def _build_first_aggregate(store, dag, config, token, kind, start, end, scope,
             token.retry.fingerprint = fingerprint
             summary, count = _summarize_capped(
                 text, kind=kind, target_tokens=max_tokens, max_tokens=max_tokens, config=config,
-                summarizer=summarizer, circuit_breaker=circuit_breaker, spend_guard=spend_guard,
+                summarizer=summarizer, circuit_breaker=circuit_breaker, spend_guard=spend_guard, own_text=text,
             )
         except RollupContextLengthRefused:
             _park_context_length_refusal(store, token, kind, start, park_key)
@@ -1615,12 +1730,11 @@ def run_rollup_maintenance(
             outcomes = None
             before = None
             try:
+                outcomes = kwargs.get("attempt_outcomes")
                 # With one_try, the absence of the list changes where escalation stops.
-                if not kwargs.get("one_try"):
-                    outcomes = kwargs.get("attempt_outcomes")
-                    if outcomes is None:
-                        outcomes = []
-                        kwargs["attempt_outcomes"] = outcomes
+                if outcomes is None and not kwargs.get("one_try"):
+                    outcomes = kwargs["attempt_outcomes"] = []
+                if outcomes is not None:
                     before = len(outcomes)
             except Exception:
                 pass
@@ -1700,6 +1814,7 @@ def run_rollup_maintenance(
                 spend_guard=build_guard,
                 attempt_cutoff=observed_attempt[0] if observed_attempt else attempt_cutoff,
                 catchup=catchup,
+                **({"hermes_home": hermes_home} if kind == "day" else {}),
             )
             # Restores advance catch-up without using a summarization slot.
             made_progress |= result is not None or summarization_started
