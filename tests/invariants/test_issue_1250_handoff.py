@@ -6,9 +6,11 @@ import sqlite3
 
 import pytest
 
-from hermes_lcm import engine as engine_module
+from hermes_lcm import engine as engine_module, message_patterns
+from hermes_lcm.aux_session import _DELEGATE_SOURCE
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import session_route_names
+from tests.engine_helpers import _FakeTimeoutRegexEngine
 from tests.invariants.test_issue_1250_publication_reown import (
     EARLY, LATER, SESSION, _coverage, _digests, _owners, _rows,
     open_engine,  # noqa: F401
@@ -193,17 +195,49 @@ def test_a_reset_that_keeps_the_summaries_keeps_the_position(open_engine, calls)
     assert [node.source_ids for node in engine._dag.get_session_nodes(SESSION)] == [[1, 2, 3, 4, 5], [6, 7]]
 
 
-def test_position_stays_below_a_message_that_is_in_no_summary(open_engine, calls):  # noqa: F811
+@pytest.mark.parametrize("left_out", ["ignored", "system"])
+def test_a_message_left_out_on_purpose_does_not_hold_the_position(open_engine, calls, monkeypatch, left_out):  # noqa: F811
+    """The answer to an ignored message and the system message are in no summary, and wait for none after ``/new`` and back."""
+    if message_patterns._regex_engine is None:
+        monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
+    settings = {"ignore_message_patterns": ["^HEARTBEAT"]} if left_out == "ignored" else {}
+    sent = talk("Is the backup on?", "Done.", "HEARTBEAT", "Alive.", "And the logs?", "Rotated weekly.")
+    if left_out == "system":
+        sent = [{"role": "system", "content": "You are Hermes."}, *sent[:2], *sent[4:]]
+    engine = open_engine(**settings)
+    bind(engine, TELEGRAM)
+    engine.compress(list(sent))
+    bind(open_engine(**settings), TELEGRAM, "the-next-chat")
+    for number in (6, 8):
+        engine = open_engine(**settings)
+        bind(engine, TELEGRAM)
+        sent += talk(f"And number {number}?", "Done.", start=number)
+        engine.compress(list(sent))
+        assert engine.last_compression_status == "compacted"
+    texts = {row["store_id"]: row["content"] for row in engine._store.get_session_messages(SESSION)}
+    sources = [sid for node in engine._dag.get_session_nodes(SESSION) for sid in node.source_ids]
+    assert [texts[sid] for sid in sources] == [
+        "Is the backup on?", "Done.", "And the logs?", "Rotated weekly.", "And number 6?", "Done.", "And number 8?"]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("waiting", ["person", "sub-agent", None])
+@pytest.mark.parametrize("compacted", [False, True], ids=["never-compacted", "compacted-before"])
+def test_position_stays_below_a_message_that_is_in_no_summary(open_engine, calls, compacted, waiting):  # noqa: F811
     """Two windows wrote into one session: the gateway keeps its own last message, not yet summarised, in reach."""
     gateway, window = open_engine(), open_engine()
     bind(gateway, DESKTOP)
-    gateway.ingest(list(EARLY))
+    own = [gateway._store.append(SESSION, dict(row), conversation_id=DESKTOP) for row in EARLY] if compacted else []
+    if own:
+        gateway._dag.add_node(SummaryNode(session_id=SESSION, depth=0, summary="Cobalt summary.", source_ids=own, source_type="messages"))
+    if waiting:
+        gateway._store.append(SESSION, dict(EARLY[0]), conversation_id=DESKTOP, source=_DELEGATE_SOURCE if waiting == "sub-agent" else "")
     window.on_session_start(SESSION, conversation_id=SESSION, platform="gui", context_length=200_000)
     late = [window._store.append(SESSION, dict(row), conversation_id=SESSION) for row in LATER]
     window._dag.add_node(SummaryNode(session_id=SESSION, depth=0, summary="Cobalt summary.", source_ids=late, source_type="messages"))
     again = open_engine()
     bind(again, DESKTOP)
-    assert again._lifecycle.get_by_conversation(DESKTOP).current_frontier_store_id == 0
+    assert again._lifecycle.get_by_conversation(DESKTOP).current_frontier_store_id == (0 if waiting == "person" else max(late))
 
 
 def test_an_unreadable_summary_does_not_stop_a_chat_from_starting(open_engine, calls, caplog):  # noqa: F811
