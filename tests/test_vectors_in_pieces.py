@@ -594,6 +594,23 @@ def test_the_interrupt_reaches_every_reader(corpus, monkeypatch, search, stage):
     assert (result.scanned > 0) is (stage == "ranking")
 
 
+@pytest.mark.parametrize("search", SEARCHES)
+def test_an_interrupt_in_the_last_piece_is_not_a_full_scan(corpus, monkeypatch, search):
+    read, count = VectorStore._read_piece, [0]
+
+    def endless_at_the_end(numpy, conn, *args):
+        count[0] += 1
+        if count[0] == 2:
+            conn.execute(ENDLESS).fetchone()
+        return read(numpy, conn, *args)
+
+    _pieces(monkeypatch, 1_600)  # Two models: 1,600 row numbers a piece are two pieces.
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(endless_at_the_end))
+    result = _search(corpus, search, np.eye(DIM)[0], deadline=time.monotonic() + 0.7)
+    assert count[0] == 3  # The second piece was given up; the third read looks up the best of the first.
+    assert result.coverage == "bounded" and len(result) == 10 and 0 < result.scanned < 1_500
+
+
 # -- What large pieces cannot read ---------------------------------------------
 
 
