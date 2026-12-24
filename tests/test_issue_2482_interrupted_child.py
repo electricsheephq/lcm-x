@@ -445,43 +445,54 @@ def test_a_queued_store_after_the_childs_end_store_adds_nothing(host, monkeypatc
 def test_a_store_cut_off_mid_write_leaves_no_partial_prefix_and_a_resume_appends_once(host, tmp_path):
     # The process dies inside the store's transaction, after its first row INSERT (as a kill, or interpreter exit
     # ending a daemon worker): nothing of that batch is stored, and the next store appends the list once.
+    import faulthandler
     import os
     import signal
+    import warnings
 
     load, clone = host
-    pid = os.fork()
-    if pid == 0:  # the dying process: its own plugin load, engines and connections
+    stack = tmp_path / "hung-stack.txt"
+
+    def die():  # the dying process: its own plugin load, engines and connections
         try:
-            ctx, _ = load()
-            parent = clone(ctx)
-            parent.on_session_start("parent", platform="cli", context_length=200_000)
-            child = HostChild("child", **DELEGATE)
-            child.spawn(ctx)
-            engine = clone(ctx)
-            child.start(engine)
-            inserts = []
+            with stack.open("w") as dump:
+                faulthandler.dump_traceback_later(15, file=dump)
+                ctx, _ = load()
+                parent = clone(ctx)
+                parent.on_session_start("parent", platform="cli", context_length=200_000)
+                child = HostChild("child", **DELEGATE)
+                child.spawn(ctx)
+                engine = clone(ctx)
+                child.start(engine)
+                inserts = []
 
-            def trace(sql):
-                if sql.lstrip().upper().startswith("INSERT INTO MESSAGES"):
-                    inserts.append(sql)
-                    if len(inserts) == 2:
-                        os._exit(17)
+                def trace(sql):
+                    if sql.lstrip().upper().startswith("INSERT INTO MESSAGES"):
+                        inserts.append(sql)
+                        if len(inserts) == 2:
+                            os._exit(17)
 
-            for candidate in (engine, parent, ctx.offered):
-                candidate._store.connection.set_trace_callback(trace)
-            child.api_call(ctx, view(2), 1)
+                for candidate in (engine, parent, ctx.offered):
+                    candidate._store.connection.set_trace_callback(trace)
+                child.api_call(ctx, view(2), 1)
         finally:
             os._exit(3)  # never reached when the store died mid-write
-    deadline = time.monotonic() + 30
-    status = None
-    while time.monotonic() < deadline:
-        done, status = os.waitpid(pid, os.WNOHANG)
+
+    for _ in range(3):  # pytest has other threads: a fork can inherit a lock one of them holds and hang before it stores
+        pid = os.fork()
+        if pid == 0:
+            die()
+        deadline = time.monotonic() + 20
+        done = status = 0
+        while not done and time.monotonic() < deadline:
+            time.sleep(0.05)
+            done, status = os.waitpid(pid, os.WNOHANG)
         if done:
             break
-        time.sleep(0.05)
-    else:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
+        warnings.warn(f"the dying process hung:\n{stack.read_text()}", stacklevel=1)
+    else:
         pytest.fail("the dying process did not exit")
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 17
     ctx, _ = load()  # the resumed process
