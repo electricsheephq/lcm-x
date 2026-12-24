@@ -11,10 +11,11 @@ from copy import deepcopy
 
 import pytest
 
-from hermes_lcm import escalation, host_uid_emit
+from hermes_lcm import escalation, host_uid_emit, maintenance_scheduler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens
+from tests.conftest import _MAINTENANCE_SCHEDULERS, _wait_scheduler_idle
 
 SID, STALL = "S", "selected leaf chunk lacks raw store lineage"
 
@@ -107,6 +108,8 @@ class Chat:
         self.cut = None
         assert len(self.leaves) >= 2
         if end == "killed":  # the files as they are, a new process on them
+            for name in _MAINTENANCE_SCHEDULERS:  # a rollup pass outlives shutdown() and would write into both folders
+                assert _wait_scheduler_idle(getattr(maintenance_scheduler, name), 30.0), name
             shutil.copytree(self.home, self.home.with_name("copy"))
             self.engine.shutdown()
             self.home.rename(self.home.with_name("old"))
