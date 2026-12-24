@@ -330,7 +330,7 @@ def test_an_auxiliary_child_with_a_subagent_start_record_stores_nothing(host):
     ctx, _ = load()
     parent = clone(ctx)
     parent.on_session_start("parent", platform="cli", context_length=200_000)
-    child = HostChild("child", **dict(DELEGATE, enabled_toolsets=["memory", "skills"]))
+    child = HostChild("child", **dict(DELEGATE, _memory_write_origin="background_review"))
     child.spawn(ctx)
     engine = clone(ctx)
     child.start(engine)

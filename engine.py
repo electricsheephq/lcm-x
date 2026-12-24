@@ -3503,6 +3503,8 @@ class LCMEngine(
         session_id = str(self._session_id or "")
         if not session_id:
             return False
+        if self._ingest_cursor == 0 and not self._thread_context_stateless():
+            self._bind_cleanup_helper_to_chat(session_id)
         if self._session_ignored or self._session_stateless or self._thread_context_stateless():
             return False
         if self._ingest_cursor > 0:
