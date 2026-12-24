@@ -252,6 +252,39 @@ def test_nothing_from_before_the_first_start_comes_in(tmp_path):
     hermes.close()
 
 
+@pytest.mark.parametrize("then", ["stop", "refused", "two-stops"])
+@pytest.mark.parametrize("before", ["cut", "installed", "same-words", "joined"])
+def test_the_first_turn_after_the_first_start_stands_behind_the_turn_before(tmp_path, before, then):
+    """The version before did not store a turn that was cut; it waited for the next list. LCM-X can also be new to the chat."""
+    hermes = Hermes(tmp_path).open("one")
+    rows = [*hermes.talk()] if before != "installed" else [*hermes.write(*hermes.turn())]
+    compared()
+    if before == "joined":  # stored as one row, and only its first message by name
+        rows += hermes.write(hermes.row("user"), hermes.row("user"))
+        hermes.engine.ingest(hermes.loaded())
+    rows += hermes.write(*([hermes.row("user", "ok")] if before == "same-words" else hermes.turn()[:3 if before != "joined" else 1]))
+    if before == "same-words":
+        rows += hermes.write(hermes.row("assistant"), hermes.row("user", "ok"), hermes.row("assistant"))
+    hermes.engine._store.connection.execute("DELETE FROM metadata WHERE key LIKE 'host_compared:%'")
+    if before == "joined":
+        hermes.engine._store.connection.execute("DELETE FROM host_uid_bindings WHERE kind='part'")
+    hermes.engine._store.connection.commit()
+    hermes.close()
+    hermes.open("one")
+    compared()
+    for _ in range(1 + (then == "two-stops")):
+        rows += hermes.refused() if then == "refused" else hermes.stopped(2)
+        compared()
+    rows += [*hermes.talk(), *hermes.talk()]
+    hermes.new("two")
+    stored = hermes.stored("one")
+    if before == "joined":  # the version before stored them as one
+        assert len([text for text in stored if rows[4]["content"] in text]) == len([text for text in stored if rows[5]["content"] in text]) == 1
+    else:
+        assert stored == texts(rows)
+    hermes.close()
+
+
 def nameless(rows):
     return [{key: value for key, value in row.items() if key != "message_uid"} for row in deepcopy(rows)]
 
