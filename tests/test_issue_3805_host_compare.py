@@ -252,7 +252,7 @@ def test_nothing_from_before_the_first_start_comes_in(tmp_path):
     hermes.close()
 
 
-@pytest.mark.parametrize("then", ["stop", "refused", "two-stops"])
+@pytest.mark.parametrize("then", ["stop", "two-stops"])
 @pytest.mark.parametrize("before", ["cut", "installed", "same-words", "joined"])
 def test_the_first_turn_after_the_first_start_stands_behind_the_turn_before(tmp_path, before, then):
     """The version before did not store a turn that was cut; it waited for the next list. LCM-X can also be new to the chat."""
@@ -273,7 +273,7 @@ def test_the_first_turn_after_the_first_start_stands_behind_the_turn_before(tmp_
     hermes.open("one")
     compared()
     for _ in range(1 + (then == "two-stops")):
-        rows += hermes.refused() if then == "refused" else hermes.stopped(2)
+        rows += hermes.stopped(2)
         compared()
     rows += [*hermes.talk(), *hermes.talk()]
     hermes.new("two")

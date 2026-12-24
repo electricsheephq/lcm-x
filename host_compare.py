@@ -106,6 +106,29 @@ def _message(row) -> dict:
     return out
 
 
+def _not_stored_before(host, conn, lineage, info, begin) -> list:
+    """The rows at the end of a chat that were there before the first start and that no list had brought yet: the version
+    before kept a cut turn waiting for the next list. They go in with the first new row, or they would stand behind it. Only
+    behind a row that is known by its id and the last one stored, or if nothing of the chat is stored. Else the list decides."""
+    sid = info["id"]
+    rows = sorted(_one_row(
+        host, "SELECT json_group_array(json_array(id, message_uid, role)) FROM (SELECT id, message_uid, role FROM messages WHERE id<=? AND session_id=? AND active=1 "
+        "AND role IN ('user','assistant','tool') AND NOT COALESCE(_compressed_summary,0) ORDER BY id DESC LIMIT ?)", begin, sid, _MAX_ROWS), reverse=True)
+    known = _known(conn, lineage, {uid for _id, uid, _role in rows if _valid_uid(uid)})
+    at = next((i for i, (_id, uid, _role) in enumerate(rows) if uid in known), len(rows))
+    if not all(_valid_uid(uid) for _id, uid, _role in rows[:at]):
+        return []
+    if at == len(rows):
+        behind = 0 if len(rows) < _MAX_ROWS and not info["parent_session_id"] else None
+    elif at and rows[at][2] == rows[at - 1][2] != "tool":
+        behind = None  # it can be in the stored row before it, which Hermes joined
+    else:
+        behind = conn.execute("SELECT MAX(store_id) FROM host_uid_bindings WHERE lineage_key=? AND uid=?", (lineage, rows[at][1])).fetchone()[0]
+    if behind is None or conn.execute("SELECT 1 FROM messages WHERE session_id=? AND store_id>? LIMIT 1", (sid, behind)).fetchone():
+        return []
+    return [row_id for row_id, _uid, _role in rows[:at]]
+
+
 def _missing(host, conn, path, info, after, begin, whole) -> tuple[list, int | None]:
     """Hermes' rows of one session that LCM-X never got, and the first row id to look at again (None: nothing open).
     ``whole`` answers whether the session was left, so that no list will follow; it is asked only when a row is missing."""
@@ -137,7 +160,8 @@ def _missing(host, conn, path, info, after, begin, whole) -> tuple[list, int | N
             "AND (EXISTS (SELECT 1 FROM messages AS p WHERE (p.session_id=:sid AND p.id<=:begin OR p.session_id=:parent) AND p.message_uid=m.message_uid) "
             f"OR EXISTS ({old} p.timestamp=m.timestamp) OR m.role='tool' AND EXISTS ({old} p.tool_call_id=m.tool_call_id AND p.tool_call_id<>''))",
             {"sid": sid, "begin": begin, "parent": "" if root == sid else info["parent_session_id"], "asked": json.dumps(sorted(missing.keys() - coming))}).fetchone()[0]))
-    ids = [group[0][0] for uid, group in missing.items() if uid not in coming]
+    if ids := [group[0][0] for uid, group in missing.items() if uid not in coming]:
+        ids += _not_stored_before(host, conn, lineage, info, begin)
     return host.execute("SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(ids),)).fetchall() if ids else [], again
 
 
