@@ -156,26 +156,14 @@ _SCORE_MARGIN = 1e-6
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
 
-def _lock_wait_s() -> float:
-    """Middle one of three waits for Python's lock: far below 1 ms, or about 5 ms beside a busy thread."""
-    waits = []
-    for _ in range(3):
-        started = time.perf_counter()
-        time.sleep(0.001)  # Without a real pause this thread may have the lock back before another one takes it.
-        waits.append(time.perf_counter() - started - 0.001)
-    return sorted(waits)[1]
-
-
-def _reading_plan(total_bytes: int, cpus: float, lock_wait_s: float) -> tuple[int, int]:
+def _reading_plan(total_bytes: int, cpus: float) -> tuple[int, int]:
     """Bytes per piece and number of readers for a full scan over ``total_bytes`` of vectors.
 
-    Measured with 1,024 numbers per vector. Pieces of 2 MB are fastest as long as nothing else
-    holds Python's lock. Beside a busy thread each piece waits for it several times: 540 pieces
-    (1.1 GB) took seconds longer than 72. Four readers help when the file is not in memory.
+    Measured with 1,024 numbers per vector. Up to 85 MB, pieces of 2 MB and few readers were
+    fastest. With 1.1 GB, 540 such pieces beside a busy thread wait seconds for Python's lock,
+    72 larger ones do not, and four readers help when the file is not in memory.
     """
-    piece = _SMALLEST_PIECE_BYTES
-    if lock_wait_s >= 0.002:
-        piece = min(_LARGEST_PIECE_BYTES, max(piece, total_bytes // 64))
+    piece = min(_LARGEST_PIECE_BYTES, max(_SMALLEST_PIECE_BYTES, total_bytes // 64))
     readers = 1 if total_bytes <= _ONE_READER_BYTES else 2 if total_bytes <= _TWO_READERS_BYTES else 4
     return piece, max(1, min(readers, int(cpus)))
 
@@ -2625,9 +2613,7 @@ class VectorStore:
                     rows = 0 if low is None else high - low + 1
                 else:
                     rows = len(ids)
-                total = rows * dim * 4
-                lock_wait_s = _lock_wait_s() if total > _TWO_READERS_BYTES else 0.0
-                piece_bytes, reader_count = _reading_plan(total, effective_cpus(), lock_wait_s)
+                piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
                 piece_rows = max(1, piece_bytes // (dim * 4))
                 if ids is None:
                     # Newest first: a scan that is cut short has seen the newest vectors.

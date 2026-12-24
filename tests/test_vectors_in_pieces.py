@@ -689,27 +689,8 @@ MB = 2**20
     (129 * MB, 129 * MB // 64, 4), (307 * MB, 307 * MB // 64, 4), (1_080 * MB, 15 * MB, 4), (10_240 * MB, 15 * MB, 4),
 ])
 def test_piece_size_and_readers_follow_the_total(total, piece, readers):
-    """Large pieces only beside a busy thread: there a piece waits about 5 ms for Python's lock."""
     for cpus in (0.5, 1, 2, 3.9, 16):
-        for wait, size in ((0.0, 2 * MB), (0.0019, 2 * MB), (0.002, piece), (0.005, piece)):
-            assert vsm._reading_plan(total, cpus, wait) == (size, min(readers, max(1, int(cpus))))
-
-
-def test_the_wait_for_the_lock_shows_a_busy_thread():
-    assert min(vsm._lock_wait_s() for _ in range(5)) < 0.002
-    stop = threading.Event()
-
-    def busy():
-        while not stop.is_set():
-            sum(range(1_000))
-
-    thread = threading.Thread(target=busy)
-    thread.start()
-    try:
-        assert max(vsm._lock_wait_s() for _ in range(5)) >= 0.002
-    finally:
-        stop.set()
-        thread.join()
+        assert vsm._reading_plan(total, cpus) == (piece, min(readers, max(1, int(cpus))))
 
 
 @pytest.mark.parametrize("search", SEARCHES)
@@ -721,13 +702,10 @@ def test_a_search_uses_that_rule(tmp_path, monkeypatch, search, options):
             _add(store.connection, number, np.eye(DIM)[0], session=f"s{number % 2}")
     asked = []
     monkeypatch.setattr(vsm, "effective_cpus", lambda: 3.5)
-    monkeypatch.setattr(vsm, "_lock_wait_s", lambda: 0.004)
-    monkeypatch.setattr(vsm, "_TWO_READERS_BYTES", 150 * DIM * 4)
     monkeypatch.setattr(vsm, "_reading_plan", lambda *args: asked.append(args) or (20 * DIM * 4, 3))
     with _no_leftovers(monkeypatch) as opened:
         _search(store, search, np.eye(DIM)[0], **options)
-    # The wait is measured for a large total only.
-    assert asked == [(100 * DIM * 4, 3.5, 0.0) if options else (200 * DIM * 4, 3.5, 0.004)]
+    assert asked == [((100 if options else 200) * DIM * 4, 3.5)]
     assert len(opened) == 3
     store.close()
 
