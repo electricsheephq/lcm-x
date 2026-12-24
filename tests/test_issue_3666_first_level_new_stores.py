@@ -345,14 +345,14 @@ def _closed_days(world, monkeypatch, count):
     return lambda: [world.row("day", day)["status"] for day in days]
 
 
-def _chain(world, after_compaction=True):
+def _chain(world, after_compaction=True, guard=None, hermes_home=""):
     """One pass and the follow-up passes it asks for; returns how many passes ran."""
-    breaker, guard, asked, passes = SummaryCircuitBreaker(), SummarySpendGuard(), [True], 0
+    breaker, guard, asked, passes = SummaryCircuitBreaker(), guard or SummarySpendGuard(), [True], 0
     while asked:
         asked.clear()
         run_rollup_maintenance(world.dag, world.config, SCOPE, circuit_breaker=breaker, spend_guard=guard,
                                after_compaction=after_compaction, continuation=passes > 0,
-                               on_catchup_remaining=lambda: asked.append(True))
+                               on_catchup_remaining=lambda: asked.append(True), hermes_home=hermes_home)
         passes += 1
         assert passes < 20, "the chain does not end"
     return passes
@@ -370,6 +370,23 @@ def test_a_slow_build_does_not_end_the_work_after_a_compaction(world, monkeypatc
 def test_a_slow_build_outside_a_compaction_asks_for_no_other_pass(world, monkeypatch):
     world.plan, status = [20], _closed_days(world, monkeypatch, 3)
     assert _chain(world, after_compaction=False) == 1
+    assert status().count("ready") == len(world.calls) == 1
+
+
+@pytest.mark.parametrize("gate", ["a number of builds per turn", "one compression call at a time", "the reserve of the spend guard"])
+def test_a_slow_build_after_a_compaction_asks_for_no_other_pass_past_a_gate(world, monkeypatch, tmp_path, gate):
+    world.plan, status, options = [20], _closed_days(world, monkeypatch, 3), {}
+    if gate == "a number of builds per turn":
+        world.config.rollup_builds_per_turn = 1
+        rollup_builder._set_turn_allowance((str(world.path.resolve()), SCOPE), 3)
+    elif gate == "one compression call at a time":  # The setting changes while the first call runs.
+        home = tmp_path / "home"
+        home.mkdir()
+        options["hermes_home"] = str(home)
+        world.between = lambda: (home / "config.yaml").write_text("auxiliary:\n  compression:\n    max_concurrency: 1\n")
+    else:
+        options["guard"] = SummarySpendGuard(max_calls=4)
+    assert _chain(world, **options) == 1
     assert status().count("ready") == len(world.calls) == 1
 
 
