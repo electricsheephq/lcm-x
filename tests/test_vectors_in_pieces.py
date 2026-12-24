@@ -205,6 +205,27 @@ def test_equal_vectors_tie_and_the_newest_comes_first(tmp_path, monkeypatch, sea
 
 
 @pytest.mark.parametrize("search", SEARCHES)
+def test_a_group_of_equal_vectors_at_the_edge_is_complete(tmp_path, monkeypatch, search):
+    """The first scores of equal vectors can differ in their last bits: here the older ones look better."""
+    store = _open(tmp_path / "lcm.db")
+    with store._write_transaction():
+        for number in range(1, 1_001):
+            _add(store.connection, number, np.eye(DIM)[0])
+    read = VectorStore._read_piece
+
+    def rounded(numpy, conn, head, *args):
+        heads, vectors = read(numpy, conn, head, *args)
+        if head == "v.rowid":
+            vectors = vectors * (1 - np.asarray(heads, dtype=np.float32)[:, None] * np.float32(9e-10))
+        return heads, vectors
+
+    monkeypatch.setattr(VectorStore, "_read_piece", staticmethod(rounded))
+    result = _search(store, search, np.eye(DIM)[0], 5)
+    assert [int(row[0].partition(":")[0]) for row in result] == [1_000, 999, 998, 997, 996]
+    store.close()
+
+
+@pytest.mark.parametrize("search", SEARCHES)
 def test_hidden_sources_do_not_take_the_places_of_shown_ones(tmp_path, monkeypatch, search):
     """Nearly all of the best 200 are archived, deleted or suppressed."""
     store = _open(tmp_path / "lcm.db")
