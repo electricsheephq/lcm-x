@@ -2711,7 +2711,7 @@ class VectorStore:
         ``bounded_scan_rows`` candidates, probed one deeper so a larger corpus
         reports ``coverage='bounded'``. ``full_scan=True`` (the lcm_recall
         contract) enumerates the WHOLE corpus and uses ``bounded_scan_rows``
-        only as the scan's batch size; ``scan_max_rows`` (0 = unlimited) is the
+        only as the row-by-row scan's batch size; ``scan_max_rows`` (0 = unlimited) is the
         escape hatch for a pathological corpus and is disclosed as bounded
         exactly like the recency window was.
         """
