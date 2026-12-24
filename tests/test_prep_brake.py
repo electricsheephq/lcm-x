@@ -9,14 +9,10 @@ import pytest
 
 import hermes_lcm.leaf_prep as leaf_prep
 import hermes_lcm.tokens as tokens
-from tests.test_787_slice1_background_leaf_prep import (  # noqa: F401 - pytest fixtures
-    PAD,
-    _engine,
-    _isolated,
-    _turn_end,
-    engine,
-    provider,
-)
+from tests import test_787_slice1_background_leaf_prep as prep_cases
+from tests.test_787_slice1_background_leaf_prep import PAD, _turn_end
+
+_isolated, engine, provider = prep_cases._isolated, prep_cases.engine, prep_cases.provider
 
 
 def _grow_over_the_trigger(engine, view: list[dict], name: str) -> list[dict]:
@@ -43,7 +39,6 @@ def _round(engine, prep, view, name: str, *, refuse: bool) -> tuple[list[dict], 
 
 def test_two_refused_passes_leave_one_leaf_a_pass_until_one_is_used(engine, provider, _isolated, caplog):
     caplog.set_level(logging.INFO, logger="hermes_lcm.leaf_prep")
-    brake_lines = lambda: [r.message for r in caplog.records if "preparation brake" in r.message]
     view = [{"role": "system", "content": "system prompt"}]
     seen = []
     for name, refuse in (("a", True), ("b", True), ("c", True), ("d", False), ("e", False)):
@@ -56,7 +51,7 @@ def test_two_refused_passes_leave_one_leaf_a_pass_until_one_is_used(engine, prov
     assert seen[2][0] == 1  # refused twice: one leaf waits
     assert seen[3] == (1, 1)  # still one, and this pass uses it
     assert seen[4][0] >= 4 and seen[4][1] >= 4  # full preparation again
-    lines = brake_lines()
+    lines = [r.message for r in caplog.records if "preparation brake" in r.message]
     assert len(lines) == 2 and "brake on" in lines[0] and "brake released" in lines[1]
 
 
