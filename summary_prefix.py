@@ -33,14 +33,17 @@ _HOST_FIXED_TEXTS = (
     # A compaction cuts a row from this line on (`_strip_snapshot_text` in agent/conversation_compression_scaffolding.py).
     "active task list was preserved across context compression]",
 )
+# Hermes puts "has EXPIRED and must not be acted on. Ask the user to re-confirm" in the place of such a row. A summary
+# stays readable, so each phrase in it carries the same rule. No bracket: "]" ends a summary part.
+_EXPIRED_MARK = " (expired: ask again)"
 _HOST_MEMORY_TAG = "memory-context"
 _HOST_TRIGGER_RE = re.compile(
     "|".join([*map(re.escape, _HOST_FIXED_TEXTS), rf"<\s*/?\s*{_HOST_MEMORY_TAG}\s*>"]), re.IGNORECASE)
 
 
 def _without_host_triggers(text: str) -> str:
-    """``text`` with "confirm-shutdown" for "confirm shutdown" and "<memory context>" for the tag, so that Hermes leaves the
-    summary message as it is."""
+    """``text`` with "confirm-shutdown (expired: ask again)" for "confirm shutdown" and "<memory context>" for the tag, so that
+    Hermes leaves the summary message as it is."""
     lowered = text.lower()
     if not any(trigger in lowered for trigger in (*_HOST_FIXED_TEXTS, _HOST_MEMORY_TAG)):
         return text
@@ -49,7 +52,8 @@ def _without_host_triggers(text: str) -> str:
         trigger = found[0]
         if trigger.startswith("<"):
             return trigger.replace("-", " ")
-        return "-".join(trigger.rsplit(" ", 1)) if " " in trigger else f"{trigger[:2]} {trigger[2:]}"
+        shown = "-".join(trigger.rsplit(" ", 1)) if " " in trigger else f"{trigger[:2]} {trigger[2:]}"
+        return shown + _EXPIRED_MARK if trigger.lower() in HOST_CONFIRMATION_PHRASES else shown
 
     return _HOST_TRIGGER_RE.sub(broken, text)
 

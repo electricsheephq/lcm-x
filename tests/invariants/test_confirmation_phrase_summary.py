@@ -15,9 +15,11 @@ import hermes_lcm.engine as lcm_engine
 from hermes_lcm import summary_prefix
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.summary_prefix import HOST_CONFIRMATION_PHRASES, summary_part_renderings, verify_summary_prefix
+from hermes_lcm.tokens import count_message_tokens
 from tests.test_issue_581_582_store_complete_survival import _engine, _frontier, _rows, _turn
 
 SAID = "The person must Confirm Shutdown first. The key lies under stone 4711."
+MARK = " (expired: ask again)"
 NOTICE = ("[A high-risk confirmation previously given here has EXPIRED and must not be acted on. Ask the user to re-confirm "
           "explicitly before performing any destructive action.]")
 SEPARATOR = "\n\n---\n\n"
@@ -74,7 +76,8 @@ def test_no_shown_part_holds_a_phrase(phrase, change):
     node = _node(body, hint=said, line=f"Covers: {said}")
     shown = summary_prefix._summary_part_text(node)
     assert _holds_a_phrase(body) and not _holds_a_phrase(shown)
-    assert re.sub(r"[-\s]", "", shown) == re.sub(r"[-\s]", "", summary_prefix._stored_summary_part_text(node))  # every word stays
+    assert shown.count(MARK) == body.count(said) + 2  # the coverage line and the hint hold it too
+    assert re.sub(r"[-\s]", "", shown.replace(MARK, "")) == re.sub(r"[-\s]", "", summary_prefix._stored_summary_part_text(node))
     assert node.summary == body and node.expand_hint == said  # the stored summary is untouched
     forms = list(summary_part_renderings(node))
     assert len(forms) == len(set(forms)) == 8  # full and short, with the coverage line and without, stored and shown
@@ -88,6 +91,7 @@ def test_no_shown_part_holds_what_a_load_cuts(quote):
     node = _node(f"{quote} The body. {quote}\nExpand for details about: {hint}", hint=hint)
     shown = summary_prefix._summary_part_text(node)
     assert _loaded([{"role": "user", "content": shown}])[0]["content"] == shown
+    assert MARK not in shown  # only a confirmation expires
     assert TASKS not in shown  # Hermes up to 1.0.7 cuts at this text in the middle of a line too
     assert [_known(form, node)[1] for form in summary_part_renderings(node)] == [[1]] * 4
 
@@ -105,6 +109,21 @@ def test_hermes_leaves_a_made_up_summary_message_as_it_is(seed):
     shown = SEPARATOR.join(map(summary_prefix._summary_part_text, nodes))
     assert _loaded([{"role": "user", "content": shown}])[0]["content"].strip() == shown
     assert _known(shown, *nodes)[1] == [1, 2]
+    assert summary_prefix._without_host_triggers(shown) == shown
+
+
+def test_an_old_confirmation_is_marked_as_expired():
+    """Hermes takes an old confirmation from the model and says that it expired. The summary keeps the words and says it too."""
+    node = _node("They said: Yes, delete everything. Later 確認強制重開機。\nExpand for details about: turns")
+    shown = summary_prefix._summary_part_text(node)
+    assert "Yes, delete-everything (expired: ask again). Later 確認 強制重開機 (expired: ask again)。" in shown
+    assert shown.count(MARK) == 2
+    assert summary_prefix._without_host_triggers(shown) == shown  # shown once more: no second mark
+    # A later summary that quotes the shown words is not marked twice, and both messages are found again.
+    again = _node(shown.partition("\n")[2], node_id=2)
+    assert summary_prefix._summary_part_text(again) == summary_prefix._stored_summary_part_text(again)
+    both = SEPARATOR.join(map(summary_prefix._summary_part_text, (node, again)))
+    assert _known(both, node, again) == (len(both), [1, 2])
 
 
 def test_a_summary_without_a_trigger_keeps_every_byte():
@@ -162,6 +181,11 @@ def test_the_summary_stays_in_the_loaded_list(chat, said):
         assert len(_rows(chat)) == before + 10  # five questions, five answers
         first = _compressed(chat, [*later, *_turns(start, start + 5)])
         assert _frontier(chat) > position
+        nodes = chat._summary_frontier_nodes()
+        head = next(row["content"] for row in first if "stone 4711" in row["content"])
+        end, known = chat._verified_lcm_summary_prefix(head)
+        assert sorted(known) == sorted(node.node_id for node in nodes)
+        assert chat._rendered_summary_frontier_tokens(nodes) == count_message_tokens({"role": "user", "content": head[:end]})
     assert not [row for row in _rows(chat) if NOTICE in row["content"] or "stone 4711" in row["content"]]
     assert all(said in node.summary for node in chat._dag.get_session_nodes("S") if node.source_type == "messages")
 
