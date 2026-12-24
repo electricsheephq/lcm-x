@@ -13,6 +13,7 @@ from hermes_lcm import vector_store as vsm
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG
 from hermes_lcm.message_copy import mark_copies
+from hermes_lcm.readonly_store import ReadOnlyVectorStore
 from hermes_lcm.store import MessageStore
 from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 
@@ -548,7 +549,8 @@ def test_ids_that_do_not_fit_in_one_row_are_fetched_row_by_row(corpus):
 
 # -- The time limit ------------------------------------------------------------
 
-ENDLESS = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
+# Far longer than any time limit here, but it ends: a reader that is not interrupted fails its test.
+ENDLESS = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1e8) SELECT count(*) FROM c"
 
 
 @pytest.mark.parametrize("search", SEARCHES)
@@ -759,6 +761,33 @@ def test_these_searches_keep_todays_path(tmp_path, monkeypatch, search, case):
         result = _search(store, search, np.eye(DIM)[1], 5, **options)
         assert result[0][1] == pytest.approx(1.0, abs=1e-5)
         assert result.coverage == ("full_approx" if case == "compact copy" else "full")
+    store.close()
+
+
+@pytest.mark.parametrize("search", SEARCHES)
+def test_a_read_only_store_of_an_older_version(tmp_path, monkeypatch, caplog, search):
+    """Without the columns, the tables and the index that came later: same answers, and no warning."""
+    store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(9)
+    with store._write_transaction():
+        for number in range(1, 401):
+            _add(store.connection, number, _unit(rng), session=f"s{number % 5}")
+    store.connection.executescript("""
+        DROP INDEX idx_msg_session_ts;
+        ALTER TABLE messages DROP COLUMN observed_at;
+        ALTER TABLE summary_nodes DROP COLUMN suppressed_at;
+        DROP TABLE lcm_embedding_binary;
+        DROP TABLE lcm_chunk_binary;
+    """)
+    _pieces(monkeypatch, 50, 2)
+    with contextlib.closing(ReadOnlyVectorStore(tmp_path / "lcm.db", config=LCMConfig())) as reader, \
+            caplog.at_level(logging.WARNING, logger=vsm.logger.name):
+        query = _unit(rng)
+        for options in ({}, {"since": T0 + 390}, {"until": T0 + 90}, {"conversation_ids": ["s3"]}):
+            with _no_leftovers(monkeypatch):
+                result = _search(reader, search, query, 20, **options)
+            assert len(result) == (11 if options.get("since") else 20)
+            _assert_same(result, reader, search, query, 20, **options)
+    assert not caplog.records
     store.close()
 
 
