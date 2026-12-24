@@ -221,6 +221,22 @@ def test_an_old_item_stays_until_summaries_hold_what_only_it_held(lcm, monkeypat
     assert not native.summaries_replaced_it(chat, view)
 
 
+def test_what_lcmx_wrote_itself_stands_for_no_stored_row(lcm, monkeypatch):
+    chat, native = compacts(lcm, monkeypatch), lcm.module("native_compaction")
+    view = chat.compress([{"role": "system", "content": "You are an agent."}, *old_chat(39)], current_tokens=1_200)
+    assert chat._last_compression_status == "compacted" and not items(view)
+    assert [row["role"] for row in view[:2]] == ["system", "user"] and view[1]["content"].startswith("[Recent Summary")
+    view += [{"role": "user", "content": "[q40] next"}, {"role": "assistant", "content": "[a40] answer"},
+             {"role": "assistant", "content": "[sent] parcel"}]
+    chat.ingest(view)
+    assert native.summaries_replaced_it(chat, view)
+    # One or two stored rows are neither in the list nor in a summary: only the old item tells of them.
+    assert not native.summaries_replaced_it(chat, view[:-1]) and not native.summaries_replaced_it(chat, view[:-2])
+    # Hermes shows two neighbouring answers as one row, with the id of the row it joined.
+    joined = {**view[-2], "content": "[a40] answer\n[sent] parcel", "_absorbed_message_uids": ["sent"]}
+    assert native.summaries_replaced_it(chat, [*view[:-2], joined])
+
+
 def test_an_old_item_stays_while_the_user_wants_it(lcm, monkeypatch):
     native = lcm.module("native_compaction")
     assert native.has_old_item(old_chat(3)) and not native.has_old_item(old_chat(3)[:4])
