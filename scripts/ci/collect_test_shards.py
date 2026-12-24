@@ -1,4 +1,4 @@
-"""Emit four deterministic pytest argument files from the selected collection."""
+"""Emit one deterministic pytest argument file per shard from the selected collection."""
 
 import hashlib
 import os
@@ -10,12 +10,14 @@ def pytest_collection_finish(session):
     if not nodeids or len(set(nodeids)) != len(nodeids):
         raise ValueError("expected a nonempty collection of unique test node IDs")
 
-    shards = [nodeids[index::4] for index in range(4)]
+    # ci.yml sets the count to the number of jobs in its matrix; the host suite uses four.
+    shard_count = int(os.environ.get("PYTEST_SHARD_COUNT", "4"))
+    shards = [nodeids[index::shard_count] for index in range(shard_count)]
     counts = [len(shard) for shard in shards]
     total = sum(counts)
     print(f"Collected total: {len(nodeids)}")
     for index, count in enumerate(counts, 1):
-        print(f"Shard {index}/4: {count} tests")
+        print(f"Shard {index}/{shard_count}: {count} tests")
     print(f"Shard sum: {total}")
     if total != len(nodeids) or set().union(*map(set, shards)) != set(nodeids):
         raise ValueError("shards do not cover the collected tests exactly once")
