@@ -197,7 +197,7 @@ def test_the_scripted_loop_refuses_each_call_of_S_and_waits_for_a_reply(built):
 
 
 def test_S_changes_no_other_set_up():
-    assert list(prompt.ARMS) == ["0", "A", "N", "G", "X", "A2"] and list(prompt.SETUPS) == [*prompt.ARMS, "S"]
+    assert list(prompt.ARMS) == ["0", "A", "N", "G", "X", "A2"] and list(prompt.SETUPS) == [*prompt.ARMS, "S", "V"]
     assert prompt.changed(prompt.SETUPS["S"]) == {"tools"} and all(arm.tools for arm in prompt.ARMS.values())
     assert prompt.system_text(1.8e9) == prompt.system_text(1.8e9, prompt.ARMS["G"]) == \
         prompt.SYSTEM + " " + prompt.TODAY.format(date="2027-01-15")

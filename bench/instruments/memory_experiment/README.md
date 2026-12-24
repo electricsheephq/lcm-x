@@ -551,6 +551,30 @@ in an answer, `tool_renamed` the tool names that its prompt tells as "tool" in e
 `tool_fields_cut` the fields of those answers that proposed a call and were cut (`bare.OWN`, the product's own names; what an
 answer quotes of a message keeps its words).
 
+**Set-up V, search by meaning** (`meaning.py`), is A whose recall also searches the vectors of the local model
+`BAAI/bge-small-en-v1.5`: the same prompt, tools, cap, room and limits, byte by byte. It runs only when named and only on `claude-p`.
+One store serves every block of a test, embedded before the first: `stage0-local` on the closed copy, `asof --carry-vectors` on
+the copy that made, then `chain` with `--model-cache` and `--local-record` (commands below). The other set-ups never look at the
+vectors. Before the first session the run is refused when a moment does not hold this model's vectors for all it keeps, or none of a
+message or none of a summary, when stage0-local's record is of another model, or when one start of the tool process cannot load the
+very files that embedded the store.
+- The model is loaded in the gate's own process, from that folder, without a download; on macOS the system denies that process
+  every connection, as for `stage0-local`. It loads beside the first answers, so the command line waits for nothing. A first call that
+  comes before it is there waits (120 seconds at most), and so does the end of a session that made none: the gate says how the load
+  ended before it ends itself, and the route lets it. The session's time limit moves by exactly that wait, which its reported
+  `seconds` leave out. The command line kills the process it started for its tools soon after the session's end, so for V that process
+  only starts the gate and stands for it; the gate stays in the session's process group.
+- A moment holds the vectors of its kept rows alone, so nothing written after T is found.
+- Of each session `searches_by_meaning` counts the recalls that searched by meaning. `without_vectors` is 1 when the process had no
+  vectors or a recall ran without them, 0 only when the gate said that it had them, and "unknown" when it said neither (a load that
+  did not end, a session without a result). With 1 or "unknown" the session has failed, whatever it replied, and the run stops
+  at once with exit code 79 and one fixed line, counted as a provider stop with the word "no vectors": check the model's folder, and the same
+  command does the case again whole. A recall that the product's time limit cut, however its answer says so, is counted as that
+  (`tool_timeouts`, once) and fails nothing; it has searched by meaning, too, if both searches ran and scored something. One refused
+  for its arguments searched nothing. The check wants `without_vectors` 0 in all of V's sessions, the failed ones
+  too, and a search by meaning in some, and prints in how many.
+- `lcm_grep` searches by meaning in V, too, when its reader asks for that mode; in A the product answers it with word search.
+
 `judge` is the judging as a step of its own (`judging.py`), into a new folder: of the replies of one or more
 `--readers-only` runs (`--run`, given once for each, with their `--cases`; whole runs of that case file only), or of a file of items (`--items`, one JSON object a line: `id`, `question`,
 `expected`, `reply`, and optionally `stale`; any other key is refused, so a
@@ -610,7 +634,8 @@ any session, and refuses it by name of what differs (`--another-reader` for the 
   another one, with another text than the check's or on another program than the readers' gives no verdict.
 - The list, the check, the judgings, the sheet and the verdict must run on the readers' own code (`checkout_source`): else
   "no verdict: the code changed". `--accept-code-change REASON` lets a verdict stand, for a fault in a later step that is
-  repaired without paying the readers again; the steps and the reason then stand in the first line. A repair that changes
+  repaired without paying the readers again; the steps and the reason then stand in the first line. The list is no such step:
+  it is made before the first reader, and the check refuses one made on another program. A repair that changes
   which replies count changes the draw of the blind sheet, too: the filled one is refused, and the 60 are marked again.
 - The moments are made of the cases that count in a comparison alone.
 - `second-sheet` draws 30 replies of S and 30 of A by the check's seed for a second marker, without set-up or mark: hand over a copy of `sheet.jsonl`
@@ -799,7 +824,7 @@ with `--claude`. The public record holds `reader_model`, `reader_effort`, `judge
    model's message), stops it with exit code 78 and the word `model`;
 0. a provider's failure, only when the first message's proof holds, the stream is sound, no session files were
    kept and the gate did not fail: "provider stop", before the time limit and end checks;
-1. the session went over its time limit, or was cancelled: "timeout"; a launch failure or route error arriving
+1. the session went over its time limit (in V moved by the wait for the model), or was cancelled: "timeout"; a launch failure or route error arriving
    after the deadline is a timeout too;
 2. the stream is not sound (a prompt not written whole, a line that cannot be read or is not UTF-8, a crash of the
    thread that reads it, a
@@ -872,15 +897,23 @@ HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.
   --out "$RUN"
 ```
 
-In steps, the readers first and the judging later; `chain`, with another `--seed` and `--out`, once for each block:
+In steps, the readers first and the judging later; `chain`, with another `--seed` and `--out`, once for each block. The first two
+commands and the options `--carry-vectors`, `--model-cache` and `--local-record` are for set-up V; without V leave them out, V from
+`--arms`, and give `asof` the snapshot itself:
 
 ```bash
 run() { HOME="$SCRATCH/home" HERMES_HOME="$SCRATCH/home" python -B -m bench.instruments.memory_experiment.run "$@"; }
+run stage0-local --store "$STORE" --work "$SCRATCH/local-store" --out "$SCRATCH/local-record" --model-cache "$MODEL_CACHE"
+run asof --store "$SCRATCH/local-store/lcm.db" --payloads "$PAYLOADS" --cases "$CASES" --out "$OUT" \
+  --rule bench/instruments/memory_experiment/RULE.md --carry-vectors
 run left-out --built "$OUT" --cases "$CASES" --out "$LIST"
 run chain --built "$OUT" --cases "$CASES" --out "$RUN" --reader claude-p --reader-model claude-opus-5-6 \
-  --reader-effort medium --arms S,A,G --seed 1 --readers-only
+  --reader-effort medium --arms S,A,V,G --seed 1 --readers-only --model-cache "$MODEL_CACHE" \
+  --local-record "$SCRATCH/local-record/stage0-local.json"
 run chain --like "$RUN" --built "$OUT" --cases "$CASES" --out "$RUN2" --reader claude-p --reader-model claude-opus-5-6 \
   --reader-effort medium --arms S,A --seed 2 --only new --readers-only
+run chain --like "$RUN" --built "$OUT" --cases "$CASES" --out "$RUN3" --reader claude-p --reader-model claude-opus-5-6 \
+  --reader-effort medium --arms S,A --seed 3 --only new --readers-only
 run check --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --left-out "$LIST" --page "$PAGE" \
   --judge-text "$TEXT" --sheet-seed 7 --out "$CHECK"
 run judge --run "$RUN" --run "$RUN2" --run "$RUN3" --cases "$CASES" --check "$CHECK" --out "$JUDGED" --judge claude-p \
@@ -935,7 +968,8 @@ other arm, control or judging); as at a provider stop, no public record is writt
 whole by the same command once the route is right, and the session is kept with the abandoned ones under the
 outcome "route stop". A stream that ends without any first message stays that session's failure.
 If an interrupt is counted while a provider stop leaves the run, the command ends with exit code 130 instead
-of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77.
+of 75. The two guards of a large store (below, "A large store") end the command with exit codes 76 and 77, a
+session of set-up V without vectors (above) with 79.
 
 `tests/test_route.py` proves the route without a model (a fake `claude` program that starts the real gate server):
 the server against the gate in this process for every tool and rule, clocks at T, the environment, the flags, the
@@ -945,6 +979,8 @@ the route's home and temp folders are injected, so no test but the live one reac
 
 `tests/test_no_tools.py` proves set-up S: its prompt, built from a conversation that holds every hint, against the
 product's list of tools and the product's own templates; that it only cuts from A; and each end of its sessions.
+
+`tests/test_meaning.py` proves set-up V on a store embedded, built and asked in the README's order, with a stand-in for the model.
 
 `tests/test_cases.py` proves the joined case file and the list of cases left out by rule.
 

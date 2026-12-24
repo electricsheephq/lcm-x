@@ -27,8 +27,10 @@ CONDITIONS = ("the same pins in every run", "every run has its own seed", "the l
               "every case has its readings", "a case and set-up has the same prompt in every run",
               "every prompt gives the date of T", "few sessions failed in A and S, and alike",
               "few sessions of A and V hold a search that ended at its time limit",
-              "one run of all cases and two of A and S on the new ones, nothing else")
-SESSIONS = {f"{arm}?": {"ran": int, "failed": int, "with_a_search_out_of_time": int, "shortfalls": chain.SHORT}
+              "one run of all cases and two of A and S on the new ones, nothing else",
+              "every session of V had its vectors, and its recalls searched by meaning")
+SESSIONS = {f"{arm}?": {"ran": int, "failed": int, "with_a_search_out_of_time": int, "shortfalls": chain.SHORT,
+                          "searched_by_meaning?": int, "without_vectors?": int}  # the last two: of V alone
             for arm in prompt.SETUPS}
 RECORD = {"passed": bool, "conditions": [{"condition": CONDITIONS, "passed": bool}],
           "differing_pins": [PINNED], "sessions": SESSIONS, "sessions_apart": SESSIONS,
@@ -85,6 +87,10 @@ def sessions_of(loaded):
                     count["ran"] += 1
                     count["failed"] += failed(entry)
                     count["with_a_search_out_of_time"] += entry.get("tool_timeouts", 0) > 0
+                    if prompt.SETUPS[arm].vectors:  # silence is no proof, also of a failed session; a prompt not built had none
+                        for key, true in (("searched_by_meaning", entry.get("searches_by_meaning", 0) > 0), (
+                                "without_vectors", entry.get("without_vectors") != 0 and entry.get("reason") != prompt.BROKEN)):
+                            count[key] = count.get(key, 0) + true
                     for reason, n in entry.get("shortfalls", {}).items():
                         count["shortfalls"][reason] = count["shortfalls"].get(reason, 0) + n
     return found, readings
@@ -122,6 +128,12 @@ def few(sessions):
     shares = [part(arm, "failed") for arm in COMPARED]
     return max(shares) <= MOST_FAILED and abs(shares[0] - shares[1]) <= MOST_APART, all(
         part(arm, "with_a_search_out_of_time") <= MOST_LATE for arm in SEARCHING if arm in sessions)
+
+
+def by_meaning(sessions):
+    """V, where it ran, had its vectors in every session, and some of them searched. A session whose reader asked recall
+    nothing is no fault of V; how many did stands in the record."""
+    return "V" not in sessions or sessions["V"]["without_vectors"] == 0 < sessions["V"]["searched_by_meaning"]
 
 
 def judging_fits(given, wanted, judges):
@@ -193,7 +205,8 @@ def check(runs, apart, cases_path, list_path, out, *, page, judge_text, sheet_se
     held_ = (not differing, len({record["seed"] for record, *_ in loaded}) == len(loaded) and not {
         record["seed"] for record, *_ in loaded} & {seed for _, seed in before}, fits, named, streamed,
              complete, all(len(found) == 1 for found in same_prompt.values()), dated, alike, in_time,
-             rules_blocks([record for record, *_ in blocks], [record for record, *_ in loaded[len(runs):]]))
+             rules_blocks([record for record, *_ in blocks], [record for record, *_ in loaded[len(runs):]]),
+             by_meaning(sessions))
     record = {"passed": all(held_), "conditions": [{"condition": name, "passed": passed}
                                                    for name, passed in zip(CONDITIONS, held_, strict=True)],
               "differing_pins": differing, "sessions": sessions, "sessions_apart": sessions_of(loaded[len(runs):])[0],
@@ -234,7 +247,9 @@ def lines_of(record):
             lines.append(f"{arm}{name}: {n['failed']} of {n['ran']} sessions failed; {n['with_a_search_out_of_time']} hold a "
                          f"search out of time; other shortfalls: "
                          + ("; ".join(f"{reason} {n['shortfalls'][reason]}" for reason in reader.SHORTFALLS
-                                      if reason in n["shortfalls"]) or "none"))
+                                      if reason in n["shortfalls"]) or "none")
+                         + (f"; {n['searched_by_meaning']} searched by meaning, {n['without_vectors']} had no vectors or did not show them"
+                            if "without_vectors" in n else ""))
     if record["second_look"]:
         lines.append("SECOND LOOK: a judging of one of these blocks, or of one they replace, had begun")
     if record["other_code"]:

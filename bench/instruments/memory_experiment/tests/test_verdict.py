@@ -1001,7 +1001,7 @@ def test_the_effort_trial_command_passes_the_pressure_gate_and_says_how_to_go_on
 
 
 @pytest.mark.parametrize("stop, code", [(reader.ProviderStop({"error": "rate_limit"}), 75), (reader.RouteStop("model"), 78),
-                                        (reader.MemoryPressure(), 76), (reader.Stuck("made up"), 3)])
+                                        (reader.MemoryPressure(), 76), (reader.VectorStop({}), 79), (reader.Stuck("made up"), 3)])
 def test_an_effort_trial_that_is_stopped_asks_for_a_new_folder(tmp_path, monkeypatch, capsys, stop, code):
     def stopped(*args, **options):
         raise stop

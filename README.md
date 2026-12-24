@@ -62,6 +62,8 @@ thing: it reads a Hermes profile's store from Claude Code.
 
 > Bounded context, unbounded memory. Nothing is ever lost.
 
+That is [the promise](VISION.md#the-promise). We are not there yet: the same page names the ways a message can still be lost today.
+
 Two opt-ins discard content by design: durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) and message ignore patterns (`LCM_IGNORE_MESSAGE_PATTERNS`); the operator's `/lcm doctor clean apply` deletes on purpose (off by default, takes a backup first). Sessions matched by `LCM_IGNORE_SESSION_PATTERNS` or `LCM_STATELESS_SESSION_PATTERNS` (both empty by default) are not stored at all.
 
 <!-- results-highlights:start -->
@@ -83,8 +85,8 @@ Configuration, evidence and disclosures: [benchmarks/RESULTS.md](benchmarks/RESU
 LCM-X replaces one-shot active-context compression with a SQLite-backed,
 DAG-based context engine. It keeps the live prompt bounded, preserves raw
 messages, and gives the agent tools to recover exact detail after compaction.
-[The promise](VISION.md#the-promise) says exactly what "nothing is ever lost" covers; known
-exceptions are bugs against it, listed in the latest release's
+[The promise](VISION.md#the-promise) says exactly what "nothing is ever lost" covers and where
+we are not there yet; known exceptions are bugs against it, listed in the latest release's
 [Known issues](https://github.com/electricsheephq/lcm-x/releases/latest).
 
 The project name is **LCM-X**. From v0.24.0 the plugin is named
@@ -147,8 +149,7 @@ LCM-X instead:
 5. **Provides recall tools** so agents can search, inspect, and expand compacted
    material without flooding the main prompt.
 
-Nothing is lost in normal operation. Raw messages stay recoverable in bounded
-pages, summaries retain source lineage, and oversized externalized payloads keep
+Raw messages stay recoverable in bounded pages, summaries retain source lineage, and oversized externalized payloads keep
 stable refs for later expansion.
 Two opt-ins discard content by design: durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) and message ignore patterns (`LCM_IGNORE_MESSAGE_PATTERNS`); the operator's `/lcm doctor clean apply` deletes on purpose (off by default, takes a backup first). Sessions matched by `LCM_IGNORE_SESSION_PATTERNS` or `LCM_STATELESS_SESSION_PATTERNS` (both empty by default) are not stored at all.
 
@@ -267,6 +268,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 - Hermes Agent 1.0.3 or later (`requires_hermes` in `plugin.yaml`); on an older Hermes, stay on LCM-X v0.32.x
 - Not supported: Hermes' opt-in Codex app-server runtime (`model.openai_runtime: codex_app_server`, or `model.api_mode: codex_app_server`). Codex and GPT models work with LCM-X in Hermes' default runtime: unset `model.openai_runtime` or set it to `auto`, set `model.api_mode` to another mode or unset it, then start a new session ([#3653](https://github.com/electricsheephq/lcm-x/issues/3653))
+- On a Codex sign-in, Hermes also asks OpenAI to compact the chat, a little before LCM-X would. LCM-X takes that request out of its own chats. Leave `compression.codex_responses_native` in Hermes' `config.yaml` at `auto` or set it to `false`; with `true`, LCM-X makes almost no summaries on such a sign-in ([#1068](https://github.com/electricsheephq/lcm-x/issues/1068))
 - Python 3.11+
 - No required third-party runtime dependencies
 
@@ -549,7 +551,8 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3, Hermes 1.0.5, Hermes 1.0.7, Hermes 1.0.8 and the
+set with `LCM_TURN_START_DEFER_CEILING`), and `provides_middleware` lists
+`llm_request`. On Hermes 1.0.3, Hermes 1.0.5, Hermes 1.0.7, Hermes 1.0.8 and the
 pinned upstream main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
 plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
 `python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.
