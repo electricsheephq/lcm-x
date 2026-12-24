@@ -1,12 +1,12 @@
 {
-  "source_sha": "e595a09a5c14e646c5b598b136fea9bdce0fd591",
-  "tooling_sha": "e595a09a5c14e646c5b598b136fea9bdce0fd591",
+  "source_sha": "8407fa155c26b75904b79e0f5fc432dcc1142e59",
+  "tooling_sha": "8407fa155c26b75904b79e0f5fc432dcc1142e59",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
-  "file_count": 135,
-  "total_bytes": 6151240,
+  "file_count": 136,
+  "total_bytes": 6160992,
   "files": [
     {
       "path": "LICENSE",
@@ -16,12 +16,12 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "325a06bd31ecd736796d1d4724ea55f8985bd29b5fd8a0c0805a294611080ba3"
+      "sha256": "738d27d9d88a205cf86845d58efeebe2e49dbea7d7b088428c0deb8747dccf75"
     },
     {
       "path": "__init__.py",
-      "bytes": 47511,
-      "sha256": "68e5e45ac870df0a05bfdea8f40c286c9ce200850681735b96580bd81fc35d19"
+      "bytes": 47652,
+      "sha256": "77801c0d2a46e3c491dbb574b71b387b0c6115538fafb86c503e74f9bd4676e8"
     },
     {
       "path": "adaptive_retrieval.py",
@@ -90,8 +90,8 @@
     },
     {
       "path": "command_doctor.py",
-      "bytes": 49591,
-      "sha256": "485159388ad3a6c66df689ed988549c37113969f2bdccbaba2c98e4b67fcba2f"
+      "bytes": 50049,
+      "sha256": "067d65c30d62037812100945901a34dff3eace2d0e0d4cffcc9564222368209e"
     },
     {
       "path": "command_map.py",
@@ -180,8 +180,8 @@
     },
     {
       "path": "engine.py",
-      "bytes": 859939,
-      "sha256": "f17ff05531ff010a450f08f102ae982941897160c66b3ef9a29f359de96926f7"
+      "bytes": 860263,
+      "sha256": "37e0bd96edc5d44e9570f9d27908eb17450218d05417670975ba7627187e129a"
     },
     {
       "path": "engine_registry.py",
@@ -389,6 +389,11 @@
       "sha256": "166957f2fd102f944cb528a757c23105af4b9db27a3ecfac8f54e7502d5534c4"
     },
     {
+      "path": "native_compaction.py",
+      "bytes": 7790,
+      "sha256": "c4a75b4f70371fd33fdb18ba9a76c16548c9f26f78f249f2bba1cd91303b15fc"
+    },
+    {
       "path": "occurrence_time.py",
       "bytes": 11094,
       "sha256": "cfdd16d0953e3b52ec30ba4795276faa01f337d383436ae7524ba5061f8ebe9c"
@@ -400,8 +405,8 @@
     },
     {
       "path": "plugin.yaml",
-      "bytes": 921,
-      "sha256": "2753642db37def31e28236ac064cf7adce25ddb3d289209c678e51485be21276"
+      "bytes": 958,
+      "sha256": "b1e59df9690d5b6cec3a8671a715d70c1555ed37fe99ebcdd9387be283d21384"
     },
     {
       "path": "plugin_identity.py",
@@ -560,8 +565,8 @@
     },
     {
       "path": "skills/hermes-lcm/references/configuration.md",
-      "bytes": 78787,
-      "sha256": "e92e6cf4b4302a28cec4a13cf444e3b0ecefc1cfb66ea892f5c398b27b2baa01"
+      "bytes": 79789,
+      "sha256": "de3b577a635788c3d537205663092b6610d4564bdd296dc252223b1b8b8a9d6b"
     },
     {
       "path": "skills/hermes-lcm/references/diagnostics.md",
