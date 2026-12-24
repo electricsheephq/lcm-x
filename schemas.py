@@ -167,6 +167,7 @@ LCM_RECALL = {
         "recency, and relatedness to the current conversation, each with an expand_hint handle to the "
         "original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get "
         "lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). "
+        "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
         "Not for retrieving exact/verbatim text within a known time range — "
         "use lcm_grep(mode='full_text') for that. Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft "

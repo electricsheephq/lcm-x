@@ -214,7 +214,8 @@ def test_kwarg_clamps_and_override_config(recall_engine, monkeypatch, limit):
     on = json.loads(tools.lcm_recall(args, engine=e, extra_entries=40))
     assert len(on["hits"]) == limit + limit // 2
     e._disabled_tool_names = lambda: set()
-    assert json.loads(LCMEngine.handle_tool_call(e, "lcm_recall", args, extra_entries=0)) == off
+    own = json.loads(LCMEngine.handle_tool_call(e, "lcm_recall", args, extra_entries=0))
+    assert {hit.pop("stored") for hit in own["hits"]} == {"1970-01-01"} and own == off
 
 
 def test_cap_drops_only_extras_and_no_read_after_full_hit_truncation():
@@ -431,7 +432,7 @@ def test_effective_cap_math(limit, cap, count):
 def test_recall_schema_matches_pinned_bytes():
     encoded = json.dumps(schemas.LCM_RECALL, sort_keys=True)
     # Pin the public schema with the explicit time bounds from #3279 and their event-time descriptions.
-    assert hashlib.sha256(encoded.encode()).hexdigest() == "fb3ede591f4c7dde0783bb32b59b3d563fcd3b453f841238302dc05f73706b24"
+    assert hashlib.sha256(encoded.encode()).hexdigest() == "1de3d0af6d722c705eb4abdb0309e4dc22322b90ab3122406c90d0db1ed54d67"
     assert '"extra_entries"' not in encoded
     assert '"recall_extra_entries"' not in encoded
 

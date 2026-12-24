@@ -95,6 +95,58 @@ def test_the_read_only_mcp_server_counts_as_the_model_asking(engine, constants):
     text, failed = StoreReader(engine._store.db_path, engine._hermes_home, config=engine._config).call(
         "lcm_recall", {"query": QUESTION})
     assert not failed and texts(json.loads(text))[0] == FACT and constants == [K]
+    assert dates(json.loads(text)["hits"][0]) == DAY
+
+
+DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(time.time() - 120 * 86400))}
+
+
+def dates(hit):
+    return {key: hit[key] for key in ("stored", "event_time") if key in hit}
+
+
+@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
+def test_a_hit_without_an_event_date_says_when_it_was_stored(engine, detail):
+    plain = json.loads(tools.lcm_recall({"query": QUESTION, "detail": detail}, engine=engine))
+    assert not any(map(dates, plain["hits"]))  # what LCM asks for itself stays as it was
+    assert dates(own_call(engine, detail=detail)["hits"][0]) == DAY
+
+    engine._store.connection.execute("UPDATE messages SET observed_at = 1782000000 WHERE session_id = 'older'")
+    engine._store.connection.commit()
+    assert dates(own_call(engine, detail=detail)["hits"][0]) == {"event_time": "2026-06-21T00:00:00Z"}
+
+
+def test_a_session_delivered_whole_says_when_its_rows_were_stored(engine):
+    engine._config.recall_delivery_unit = "session"
+    assert next(dates(hit) for hit in own_call(engine)["hits"] if hit["session_id"] == "older") == DAY
+
+
+def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored(recall_engine, monkeypatch):  # noqa: F811
+    node = _add_summary(recall_engine, FACT, session_id="older", created_at=time.time() - 120 * 86400)
+    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
+    recall_engine._store.append("older", {"role": "user", "content": "The kiln did not fire."})
+    monkeypatch.setattr(tools, "resolve_provider", lambda *a, **k: MockProvider())
+    monkeypatch.setattr(tools, "_lcm_recall_event_time_rows", lambda *a, **k: ({}, "read_error"))
+    with tools._log_dispatched_recall_timing():
+        result = json.loads(tools.lcm_recall({"query": QUESTION}, engine=recall_engine))
+    found = {hit["kind"]: dates(hit) for hit in result["hits"]}
+    assert found == {"summary": DAY, "message_excerpt": {"stored": time.strftime("%Y-%m-%d", time.gmtime())}}
+    assert result["event_time_unavailable_reason"] == "read_error"
+
+
+@pytest.mark.parametrize("timestamp", [None, 0, "soon", float("inf"), 1.8e12])
+def test_a_stored_time_that_is_no_date_gives_no_field(timestamp):
+    assert tools._lcm_recall_stored_date({"timestamp": timestamp}) == {}
+
+
+@pytest.mark.parametrize("room, dated", [(0, 0), (23, 0), (24, 1), (49, 2), (999, 3)])
+def test_the_stored_dates_take_only_the_room_that_is_left(monkeypatch, room, dated):
+    encoded = json.dumps({"hits": [{"timestamp": 1.0e9, "snippet": "öfen"}] * 3}, ensure_ascii=False)
+    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(encoded) + room)
+    longer = tools._lcm_recall_with_stored_dates(encoded, ensure_ascii=False)
+    assert len(longer) <= len(encoded) + room
+    assert [dates(hit) for hit in json.loads(longer)["hits"]] == [{"stored": "2001-09-09"}] * dated + [{}] * (3 - dated)
+    assert longer.replace(', "stored": "2001-09-09"', "") == encoded
 
 
 def unasked_memory(engine, monkeypatch):

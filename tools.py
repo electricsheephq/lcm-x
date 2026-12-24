@@ -3637,6 +3637,23 @@ def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
     return fields
 
 
+def _lcm_recall_stored_date(row: dict[str, Any]) -> dict[str, str]:
+    """The day LCM stored a hit without an event date, named as that: an old value without any date reads as today's."""
+    stored = _normalize_observed_at(row.get("timestamp"))
+    if stored is None or any(key in row for key in recall_delivery._EVENT_TIME_KEYS):
+        return {}
+    return {"stored": datetime.fromtimestamp(stored, tz=timezone.utc).strftime("%Y-%m-%d")}
+
+
+def _lcm_recall_with_stored_dates(encoded: str, *, ensure_ascii: bool) -> str:
+    """Add the stored dates to a finished answer, best hit first, while it has room; no hit ever leaves for them."""
+    response = json.loads(encoded)
+    room = (_LCM_RECALL_RESPONSE_CHAR_CAP - len(encoded)) // len(', "stored": "2026-07-03"')
+    for hit in response["hits"][:max(0, room)]:
+        hit.update(_lcm_recall_stored_date(hit))
+    return json.dumps(response, ensure_ascii=ensure_ascii)
+
+
 def _lcm_recall_event_time_rows(
     engine: "LCMEngine", store_ids: list[int], *, deadline: float
 ) -> tuple[dict[int, dict[str, Any]], str | None]:
@@ -5264,7 +5281,8 @@ class _RecallTiming:
                     ",".join(self.fts_runs) or "none")
 
 
-# Not None exactly while the model's own lcm_recall runs: the timing line and the words-only RRF constant read it.
+# Not None exactly while the model's own lcm_recall runs: read by the timing line, the words-only RRF constant
+# and the stored dates.
 _recall_dispatch_timing: ContextVar[list[_RecallTiming] | None] = ContextVar(
     "recall_dispatch_timing", default=None,
 )
@@ -5967,7 +5985,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_delivery = partial(
             deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
             allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
-            event_time_fields=_lcm_recall_event_time,
+            event_time_fields=(
+                (lambda row: _lcm_recall_event_time(row) or _lcm_recall_stored_date(row))
+                if dispatch_timings is not None else _lcm_recall_event_time
+            ),
             occurrence=include_occurrence_time,
             summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
@@ -6038,6 +6059,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         **({"incomplete": incomplete} if incomplete else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
+    if dispatch_timings is not None and delivery_unit != "session":  # the session unit measures its own size
+        result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
     if copy_filter is None or delivery_unit == "session":
         return result
     # A receipt alone must not change which hits or event fields fit the cap.
