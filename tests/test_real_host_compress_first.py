@@ -301,6 +301,8 @@ def test_the_chat_goes_on_beside_or_without_the_helper(tmp_path, path, mid, wait
         when: {**report[when], "tags": len(report[when]["tags"])} for when in ("first", "then", "last")})
     assert report["stepped_aside"] == 0, report
     assert report["busy"] == [True] if mid == "turn" else True in report["refused"], report
+    if mid == "turn":  # the turn does not cost the helper its result
+        assert report["messages"][1] < report["messages"][0] and report["first"]["nodes"] > 0, report
     more = [f"{who}{i}" for i in range(80, 160) for who in "ua"]
     for when, wanted in (("first", []), ("then", ["u-new", "a-new"]), ("last", ["u-new", "a-new", *more])):
         assert sorted(report[when]["tags"]) == sorted([*report["wanted"], *wanted]), (when, report)
