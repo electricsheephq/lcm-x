@@ -53,6 +53,7 @@ def test_a_refused_summary_names_the_route(monkeypatch, caplog, kind, model, fal
     refused = [line for line in lines if "discarded" in line]
     rejected = [line for line in lines if "LCM summary result rejected" in line]
     assert len(rejected) == len(calls) and rejected[-1].endswith(f"model={last})")
+    assert all(("route=" in line) is reports for line in refused + rejected)
     assert len(refused) == (len(calls) if kind.startswith("discarded") else 0)
     if refused:
         assert kind in refused[-1] and re.search(rf"\(model={re.escape(first)}[,)]", refused[-1])
