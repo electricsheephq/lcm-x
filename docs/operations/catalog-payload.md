@@ -80,7 +80,7 @@ does not expose this source SHA.
 The scanner remains enabled. The committed medium-or-higher baseline in
 `tests/fixtures/catalog-scanner-findings.json` is `python_subprocess` (medium) in
 `inactive_record.py` and `runtime_identity.py`, one occurrence each. The real-host
-cell checks this baseline with plugin-guard-v17 on Hermes 1.0.3, 1.0.5, 1.0.7, 1.0.8 and
+cell checks this baseline with plugin-guard-v17 on Hermes 1.0.3, 1.0.5, 1.0.7, 1.0.8, 1.1.0 and
 the pinned upstream main. Added or removed medium-or-higher occurrences fail the real-host cell;
 critical findings fail. Hermes 1.0.3 and later treat a read-only `/proc/self/cgroup`
 or `/proc/self/mountinfo` read as benign (`hermes_cli/plugins_install_scan_context.py`
