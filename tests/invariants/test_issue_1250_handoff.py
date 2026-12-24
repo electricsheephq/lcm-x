@@ -333,6 +333,91 @@ def test_answer_after_the_last_compaction_is_known_by_its_id(open_engine, calls,
     assert texts.count("One more thing.") == texts.count("Now from the phone.") == 1
 
 
+def long_talk(start, count, ignored=(), ids=True, size=1):
+    """The even messages are the person's and carry a time. Hermes before 1.0.3 gives no message ids."""
+    rows = talk(*("HEARTBEAT" if i in ignored else f"Message {i} about cobalt." + " More." * size for i in range(start, start + count)),
+                start=start)
+    return rows if ids else [{key: value for key, value in row.items() if key != "message_uid"} for row in rows]
+
+
+def chat_moved_after_a_compaction(open_engine, monkeypatch, *, leaf, later=0, ignored=(), ids=True):  # noqa: F811
+    """80 messages compacted in Desktop, ``later`` more behind that, then ``/handoff``. Gives the settings and the lists."""
+    if message_patterns._regex_engine is None:
+        monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
+    settings = dict(fresh_tail_count=16, leaf_chunk_tokens=leaf, ignore_message_patterns=["^HEARTBEAT"])
+    made = dict(ignored=ignored, ids=ids, size=1 if leaf == 1 else 300)
+    first = open_engine(**settings)
+    hermes_rows(first, (SESSION, DESKTOP, None))
+    bind(first, DESKTOP)
+    sent = long_talk(0, 80, **made)
+    host = list(first.compress(list(sent)))
+    assert first.last_compression_status == "compacted" and len(host) <= 18
+    if later:
+        sent, host = sent + long_talk(80, later, **made), host + long_talk(80, later, **made)
+        first.ingest(list(host))
+    hermes_rows(first, (SESSION, TELEGRAM, None))
+    engine = open_engine(**settings)
+    bind(engine, TELEGRAM)
+    return engine, sent, host, made
+
+
+def goes_on(engine, sent, host, made, turns=30):
+    """Every turn asks for a compaction, and nobody tells the end of a turn, as after an interrupted one. Gives the view sizes."""
+    sizes = []
+    for _ in range(turns):
+        turn = long_talk(len(sent), 2, **made)
+        sent, host = sent + turn, host + turn
+        engine.ingest(list(host))
+        host = list(engine.compress(list(host)))
+        assert engine._no_progress_hold is None
+        sizes.append(len(host))
+    texts = [row["content"] for row in _rows(engine)]
+    assert {row["content"] for row in sent} - {"HEARTBEAT"} <= set(texts)
+    # A leaf holds the oldest messages: what the view does not show is in a summary, and nothing is covered twice.
+    sources = [sid for node in engine._dag.get_session_nodes(SESSION) for sid in node.source_ids]
+    covered = {row["content"] for row in _rows(engine) if row["store_id"] in sources}
+    shown = "\n".join(row["content"] for row in host)  # a kept message can stand behind the summary, in one row
+    left_out = {sent[i + 1]["content"] for i, row in enumerate(sent[:-1]) if row["content"] == "HEARTBEAT" and i % 2 == 0}
+    assert not [text for row in sent if (text := row["content"]) not in covered | left_out | {"HEARTBEAT"} and text not in shown]
+    assert len(sources) == len(set(sources))
+    return sizes, texts
+
+
+@pytest.mark.parametrize("leaf", [1, 4000])
+@pytest.mark.parametrize("ignored, later", [((70,), 0), ((71,), 0), ((82,), 6), ((70, 72, 82, 83), 6)],
+                         ids=["kept-question", "kept-answer", "after-the-last-compaction", "both"])
+def test_an_ignored_message_does_not_hide_the_kept_ones_after_a_move(open_engine, calls, monkeypatch, ignored, later, leaf):  # noqa: F811
+    """An ignored message has no stored row. The kept messages next to it are the ones stored before the move."""
+    engine, sent, host, made = chat_moved_after_a_compaction(open_engine, monkeypatch, leaf=leaf, later=later, ignored=ignored)
+    before = [row["store_id"] for row in _rows(engine)]
+    engine.ingest(list(host))
+    assert [row["store_id"] for row in _rows(engine)] == before
+    sizes, texts = goes_on(engine, sent, host, made)
+    assert len(texts) == len(set(texts)) == len(sent) + 60 - len(ignored)
+    assert max(sizes) <= (18 if leaf == 1 else 32)
+
+
+@pytest.mark.parametrize("leaf", [1, 4000])
+def test_answers_without_an_id_do_not_stop_a_moved_chat(open_engine, calls, monkeypatch, leaf):  # noqa: F811
+    """Without ids an answer behind the last compaction is stored again. The copies wait between the messages of the view."""
+    engine, sent, host, made = chat_moved_after_a_compaction(open_engine, monkeypatch, leaf=leaf, later=4, ids=False)
+    sizes, texts = goes_on(engine, sent, host, made)
+    assert len(texts) == len(set(texts)) + 3
+    assert max(sizes) <= (18 if leaf == 1 else 32)
+
+
+@pytest.mark.parametrize("leaf", [1, 4000])
+def test_a_moved_chat_that_holds_its_kept_messages_twice_goes_on(open_engine, calls, monkeypatch, leaf):  # noqa: F811
+    """An earlier version stored them again. A leaf of the older rows alone makes no room, so the pass takes the next one."""
+    engine, sent, host, made = chat_moved_after_a_compaction(open_engine, monkeypatch, leaf=leaf)
+    with monkeypatch.context() as earlier:
+        earlier.setattr(type(engine), "_cursor_from_provisional_rebind", lambda *_, **__: None)
+        engine.ingest(list(host))
+    assert len(_rows(engine)) >= len(sent) + 15
+    sizes, _ = goes_on(engine, sent, host, made)
+    assert max(sizes) <= (18 if leaf == 1 else 32)
+
+
 @pytest.mark.parametrize("before, now", [(TELEGRAM, DETACHED), (DETACHED, TELEGRAM), (DESKTOP, DETACHED)],
                          ids=["telegram-went-on", "resumed-in-telegram", "desktop-after-the-move"])
 def test_chat_that_its_messaging_chat_left(open_engine, calls, before, now):  # noqa: F811

@@ -3493,6 +3493,9 @@ class ReconcileMixin:
                     # regular proof walk continues to account for all stored rows.
                     if row["conversation_id"] in provisional_owners and row["source"] == _DELEGATE_SOURCE:
                         continue
+                    while (provisional_owners and index < n and index + 1 != composite
+                           and self._is_ignored_without_row(messages[index], row)):
+                        index += 1
                     if index >= n:
                         return None
                     identity = proof_identity(
@@ -4338,6 +4341,15 @@ class ReconcileMixin:
                 return proof
         return None
 
+    def _is_ignored_without_row(self, message, row) -> bool:
+        """#1250: whether ``message`` is ignored, or our placeholder for an ignored one, and ``row`` is not a copy of it.
+        The ordered walks pass over it, because an ignored message is never stored."""
+        text = text_content_for_pattern_matching(message.get("content")) or ""
+        return bool(_IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip())
+                    or self._matches_ignore_message_patterns(message)) and (
+            not row or self._message_replay_identity(message, strip_carrier=False)
+            != self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False))
+
     def _cursor_from_provisional_rebind(
         self, messages, stored_rows, *, original_messages=None, tool_rewind=None,
     ) -> Optional[int]:
@@ -4392,9 +4404,15 @@ class ReconcileMixin:
                         if row["conversation_id"] in owners and row["source"] != _DELEGATE_SOURCE
                     )
                 stored_rows = sorted([*stored_rows, *carried.values()], key=lambda row: row["store_id"])
-            if len(matched) > len(stored_rows):
-                return None
-            suffix = stored_rows[-len(matched):]
+            shown, left = [], list(stored_rows)
+            for index, identity in reversed(matched):
+                if projection.entries[index].generated_span is None and self._is_ignored_without_row(
+                        messages[index], left[-1] if left else None):
+                    continue
+                if not left:
+                    return None
+                shown.append((index, identity, left.pop()))
+            matched, suffix = [(index, identity) for index, identity, _ in shown[::-1]], [row for *_, row in shown[::-1]]
             if not any(row["conversation_id"] in owners for row in suffix):
                 return None
             metadata = self._remapped_output_metadata(messages, proof, cursor)
