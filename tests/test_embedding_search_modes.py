@@ -319,7 +319,7 @@ def test_semantic_capacity_degrades_using_independent_full_text_workers(
 @pytest.mark.parametrize(
     ("sessions", "has_summary", "reason"),
     [
-        (None, False, "semantic vectors are unavailable (coverage=none)"),
+        (None, True, "semantic vectors are unavailable (coverage=none)"),
         ([""], False, "semantic retrieval returned no vector candidates"),  # no active session
         (["session-a"], False, "this session has no summaries yet, so search by meaning "
          "has nothing to look at here; these are full-text matches"),
@@ -331,7 +331,7 @@ def test_semantic_capacity_degrades_using_independent_full_text_workers(
          "(run /lcm embed backfill --apply); these are full-text matches"),
     ],
 )
-def test_empty_vector_search_degrades_to_same_fts_hits(
+def test_empty_vector_search_gives_the_same_fts_hits(
     semantic_engine,
     monkeypatch,
     mode,
@@ -356,11 +356,16 @@ def test_empty_vector_search_degrades_to_same_fts_hits(
     )
 
     assert payload["mode"] == mode
-    assert payload["coverage"] == "none"
-    assert payload["degraded_to_fts"] is True
     assert len(full_text["results"]) == 2
     assert payload["results"] == full_text["results"]
+    if "no summaries yet" in reason:  # nothing there yet: no fault (#3430)
+        assert (payload["coverage"], payload["degraded_to_fts"], payload["note"]) == ("full", False, reason)
+        assert "degraded_reason" not in payload and "incomplete" not in payload
+        return
+    assert payload["coverage"] == "none"
+    assert payload["degraded_to_fts"] is True
     assert payload["degraded_reason"] == reason
+    assert "note" not in payload
 
 
 def test_provider_is_cached_until_provider_or_model_changes(

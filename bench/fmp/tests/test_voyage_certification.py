@@ -222,11 +222,11 @@ def test_voyage_without_summaries_and_empty_scope(voyage_store, question):
         def recall(**kwargs):
             return json.loads(delivery.dispatch("lcm_recall", {"query": question.question, **kwargs}, engine))
 
-        assert recall()["provenance"]["coverage"] == {"fts": "ok", "chunk": "full", "summary": "none"}
+        assert recall()["provenance"]["coverage"] == {"fts": "ok", "chunk": "full", "summary": "full"}
         assert recall(include="verbatim")["provenance"]["coverage"] == {"fts": "ok", "chunk": "full"}
         summary_reply = recall(include="summaries")
-        assert summary_reply["provenance"]["coverage"] == {"fts": "ok", "summary": "none"}
-        assert summary_reply["degraded_reason"] == "summary vectors are unavailable"
+        assert summary_reply["provenance"]["coverage"] == {"fts": "ok", "summary": "full"}
+        assert not summary_reply["degraded"]  # nothing summarized yet is no fault (#3430)
         reply = recall(exclude_session_ids=[session["session_id"] for session in question.sessions])
         assert reply["hits"] == [] and reply["provenance"]["coverage"]["chunk"] == "full"
 

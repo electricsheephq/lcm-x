@@ -2030,7 +2030,9 @@ class VectorStore:
         self, load, deadline, *, probe, conversation_ids, identity, chunk=False, is_empty=not_,
     ):
         if probe is None and conversation_ids is None:
-            return self._read_with_deadline(load, deadline), None
+            candidates = self._read_with_deadline(load, deadline)
+            return candidates, (
+                self._unbackfilled_knn_result(None, deadline, chunk=chunk) if is_empty(candidates) else None)
 
         def read(reader):
             # Keep the empty-result probes on the snapshot that produced the
@@ -2072,25 +2074,26 @@ class VectorStore:
             cache, identity, lambda: self._load_binary_with_deadline(load, deadline),
             cacheable=cacheable, deadline=deadline,
         )
+        if loaded[1].shape[0] == 0:
+            return loaded, self._unbackfilled_knn_result(None, deadline, chunk=chunk)
         return loaded, None
 
     def _empty_knn_result(
         self, conversation_ids, *, chunk=False, probe_window=None, identity=None,
     ) -> KNNResult:
-        if conversation_ids is not None:
-            table = "messages" if chunk else "summary_nodes"
-            predicate = ""
-            args = [json.dumps([str(value) for value in conversation_ids])]
+        table = "messages" if chunk else "summary_nodes"
+        predicate, scope, args = "", "1", []  # no session filter: the whole store
+        if self._table_columns(table):
+            if conversation_ids is not None:
+                scope = "session_id IN (SELECT value FROM json_each(?))"
+                args = [json.dumps([str(value) for value in conversation_ids])]
             if chunk and "content" in self._table_columns(table):
                 # Match the chunker's check. Any role can be chunked in full mode.
                 predicate = "AND trim(content, ?) <> ''"
                 args.append(_BLANK)
             elif not chunk and "suppressed_at" in self._table_columns(table):
                 predicate = "AND suppressed_at IS NULL"
-            row = self._conn.execute(
-                f"SELECT 1 FROM {table} WHERE session_id IN (SELECT value FROM json_each(?)) "
-                f"{predicate} LIMIT 1", args,
-            ).fetchone()
+            row = self._conn.execute(f"SELECT 1 FROM {table} WHERE {scope} {predicate} LIMIT 1", args).fetchone()
             if row is None:
                 reason = "no_messages_in_scope" if chunk else "no_summaries_in_scope"
                 return KNNResult(coverage="full", reason=reason)
@@ -2113,8 +2116,6 @@ class VectorStore:
         return KNNResult(coverage="none", reason="vectors_missing_in_scope")
 
     def _unbackfilled_knn_result(self, conversation_ids, deadline, *, chunk=False) -> KNNResult:
-        if conversation_ids is None:
-            return KNNResult(coverage="none")
         try:
             return self._read_with_deadline(
                 lambda reader: reader._empty_knn_result(conversation_ids, chunk=chunk), deadline,
@@ -3040,7 +3041,7 @@ class VectorStore:
         if k <= 0:
             return KNNResult(coverage="none")
         if not self._chunk_tables_exist():
-            if conversation_ids is not None and "session_id" in self._table_columns("messages"):
+            if conversation_ids is None or "session_id" in self._table_columns("messages"):
                 return self._unbackfilled_knn_result(conversation_ids, deadline, chunk=True)
             return KNNResult(coverage="none")
         message_columns = self._table_columns("messages")
