@@ -344,11 +344,13 @@ def test_a_question_that_hermes_joined_with_our_summary_is_not_stored_again(tmp_
 
 @pytest.mark.parametrize("sent", ["assistant", "user"], ids=["send", "cron"])
 @pytest.mark.parametrize("then", ["talk", "new", "crash"])
-def test_a_message_from_outside_into_a_turn_that_is_stopped_keeps_its_place(hermes, sent, then):
+@pytest.mark.parametrize("seen", [True, False], ids=["", "question-not-seen"])
+def test_a_message_from_outside_into_a_turn_that_is_stopped_keeps_its_place(hermes, sent, then, seen):
     rows, before = [*hermes.talk(), *hermes.turn()[:3]], hermes.loaded()
     question, call, result = rows[4:]
     hermes.write(question)
-    hermes.engine.ingest([*before, question])
+    if seen:
+        hermes.engine.ingest([*before, question])
     outside = hermes.row(sent, "[sent] the parcel is at the door")
     hermes.write(outside, call, result)
     hermes.engine.on_turn_complete([*before, question, call, result], turn_id="cut", interrupted=True)
