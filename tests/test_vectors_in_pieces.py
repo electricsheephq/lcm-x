@@ -12,6 +12,7 @@ import pytest
 from hermes_lcm import vector_store as vsm
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG
+from hermes_lcm.message_copy import mark_copies
 from hermes_lcm.store import MessageStore
 from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 
@@ -91,6 +92,7 @@ def corpus(tmp_path_factory):
                 _add(conn, number, _unit(rng), model="other")
         conn.execute("UPDATE summary_nodes SET suppressed_at = 1 WHERE node_id % 13 = 0")
         conn.execute("DELETE FROM messages WHERE store_id % 17 = 0")
+        conn.execute("UPDATE messages SET source = 'cli' WHERE store_id % 4 = 1")
         conn.execute("DELETE FROM summary_nodes WHERE node_id % 17 = 0")
     yield store
     store.close()
@@ -159,7 +161,7 @@ FILTERS = {
     "one chat": {"conversation_ids": ["s3"]},
     "one chat from": {"conversation_ids": ["s3"], "since": T0 + 1_400},
     "no such chat": {"conversation_ids": ["nowhere"]},
-    "source": {"source": "unknown"},
+    "source": {"source": "cli"},
 }
 
 
@@ -186,7 +188,27 @@ def test_same_answers_as_row_by_row(corpus, monkeypatch, search, case):
                 _assert_same(answers[-1], corpus, search, question, k, **FILTERS[case])
             # Not only close: the same bits and order, whatever the pieces were.
             assert all(list(answer) == list(answers[0]) for answer in answers)
-    assert used and None not in used or case in ("no such chat", "source", "from in the future")
+    assert used and None not in used or case in ("no such chat", "from in the future")
+
+
+@pytest.mark.parametrize("filters, shown", [
+    ({}, 40), ({"conversation_ids": ["s3", "s4"]}, 2),
+    ({"since": T0 + 351}, 50),  # The kept messages are older: all are shown.
+], ids=str)
+def test_hidden_copies_stay_hidden(tmp_path, monkeypatch, filters, shown):
+    store, rng = _open(tmp_path / "lcm.db"), np.random.default_rng(5)
+    with store._write_transaction():
+        for number in range(1, 401):  # All messages of a chat have one text: the first is kept.
+            _add(store.connection, number, _unit(rng), session=f"s{number % 40}")
+    with contextlib.closing(MessageStore(tmp_path / "lcm.db")) as messages:
+        assert mark_copies(messages)["copies_marked"] == 360
+    _pieces(monkeypatch, 7, 2)
+    query = _unit(rng)
+    for hide in (False, True):
+        result = _search(store, "knn_chunks", query, 400, hide_copies=hide, **filters)
+        _assert_same(result, store, "knn_chunks", query, 400, hide_copies=hide, **filters)
+    assert len(result) == shown
+    store.close()
 
 
 @pytest.mark.parametrize("search", SEARCHES)
