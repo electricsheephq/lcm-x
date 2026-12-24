@@ -929,7 +929,8 @@ The INFO line remains `LCM summary contract shape: check=<check> last_line=<list
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
 These diagnostics omit reply text and tag names.
 
-The count stays when the pause is over, so one more failure opens the route's circuit again, until a summary succeeds.
+The count stays when a pause after counted failures is over, so one more failure opens the route's circuit again, until a
+summary succeeds.
 Day, week and month summaries have a count of their own. After a pause theirs is cut back, so that two more failures fit
 before the next pause: some models write a day only with the second, shorter request, and one bad moment must not take it
 away. With a threshold of 1 the first failure still opens the circuit.
