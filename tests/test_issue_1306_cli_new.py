@@ -142,9 +142,11 @@ def test_finalized_foreground_rejects_unregistered_child_frame(engine):
 
 
 def reset_helpers():
-    """What newer Hermes (v0.23.6, v1.0.2) imports inside its reset. The test Python has none of Hermes' packages, and
+    """What newer Hermes (v0.23.6, v1.0.2, v1.1.0) imports inside its reset. The test Python has none of Hermes' packages, and
     Hermes only logs a failed import there: without these the engine would silently keep its old session."""
     return patch.dict(sys.modules, {
+        # v1.1.0: books advisor usage of a mixture-of-agents client; the test's agent has no client.
+        "agent.turn_usage": SimpleNamespace(flush_pending_moa_usage=lambda agent, *, session_id=None: False),
         "agent.prompt_cache_lifecycle": SimpleNamespace(
             session_totals_lock=lambda agent: contextlib.nullcontext(), reset_prompt_cache_session=lambda agent: None),
         "agent.conversation_compression": SimpleNamespace(
