@@ -108,7 +108,7 @@ class Hermes:
             row |= {"tool_calls": json.loads(saved["tool_calls"])} if saved["tool_calls"] else {}
             if out and out[-1]["role"] == row["role"] in ("user", "assistant"):
                 into = out[-1]
-                into["content"] = ("\n\n" if row["role"] == "user" else "\n").join((into["content"], row["content"]))
+                into["content"] = ("\n\n" if row["role"] == "user" else "\n").join(filter(None, (into["content"], row["content"])))
                 into["_absorbed_message_uids"] = [*into.get("_absorbed_message_uids", ()), row["message_uid"]]
                 if calls := [*into.get("tool_calls", ()), *row.get("tool_calls", ())]:
                     into["tool_calls"] = calls
@@ -476,6 +476,42 @@ def test_a_compaction_goes_on_after_one_that_was_cut(hermes, monkeypatch, gone, 
     assert count_messages_tokens(after) < size * 0.7, hermes.engine._last_compression_noop_reason
     assert not [text for text in away if any(text in prompt for prompt in prompts)]
     assert all(text in "".join(hermes.stored("one")) for text in away)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("budget", [8500, 9500, 10500, 11500, 12500, 13500])
+@pytest.mark.parametrize("joined", ["sent", "sent-twice", "questions"])
+def test_a_joined_message_goes_into_a_summary_with_all_its_rows_or_not_at_all(tmp_path, monkeypatch, joined, budget, mode):
+    """Hermes shows sent messages and the call after them, or questions without an answer, as one message; its rows are stored
+    one by one. What a compaction takes out of the list is in a summary, also when the summary ends beside such a message."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *_args, **_kwargs: "part " * 50)
+    hermes = Hermes(tmp_path, leaf_chunk_tokens=budget, dynamic_leaf_chunk_max=budget, threshold_full_sweep_enabled=False, fresh_tail_count=4).open("one")
+    hermes.more = " word" * 1000
+    hermes.talk()
+    if joined == "questions":
+        parts = [*hermes.stopped(1), *hermes.stopped(1), *hermes.talk()[:1]]
+    else:
+        question, call, result, _answer = hermes.turn()
+        parts = [*(hermes.row("assistant", "[sent] the parcel is at the door" + hermes.more) for _ in range(1 + (joined == "sent-twice"))), {**call, "content": ""}]
+        hermes.write(question, *parts, result)
+        hermes.engine.on_turn_complete(hermes.loaded(), turn_id="cut", interrupted=True)
+    compared()
+    for _ in range(4):
+        hermes.talk()
+        compared()
+    store, names, before = hermes.engine._store, {row["message_uid"] for row in parts}, hermes.loaded()
+    assert len(hermes.stored("one")) == hermes.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    after = hermes.engine.compress(deepcopy(before), current_tokens=count_messages_tokens(before), force=True)
+    held = store.host_uid_bindings_for(hermes.engine._host_uid_lineage_key()[0], names)
+    rows = {store_id for ids in held.values() for store_id, _kind in ids}
+    read = {store_id for _node, _tokens, store_id in hermes.engine._dag.get_leaf_sources_through("one", 10**9)}
+    shown = any(names & {message.get("message_uid"), *message.get("_absorbed_message_uids", ())} for message in after)
+    assert len(after) < len(before) and len(rows) == len(parts)
+    assert (rows <= read, shown) in ((True, False), (False, True)) and (rows <= read or not rows & read)
+    left = [row for store_id, row in store.get_batch(list(range(1, len(hermes.stored("one")) + 1))).items() if store_id not in read]
+    assert all(any((row["content"] or "") in str(message["content"]) for message in after) for row in left)
+    hermes.close()
 
 
 @pytest.mark.parametrize("seed", range(40))
