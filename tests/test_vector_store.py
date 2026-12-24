@@ -140,15 +140,18 @@ def test_a_store_without_summaries_or_messages_is_empty_not_broken(tmp_path, pre
     dag, messages = SummaryDAG(db_path), MessageStore(db_path)
     store = VectorStore(db_path, config=LCMConfig(embedding_binary_prescreen=prescreen))
     try:
-        if profile:  # warmup and the background pass register it before the first summary
+        if profile:  # warmup and the background pass register them before the first summary
             store.register_profile("scope", "mock", 2)
+            store.register_profile("scope", "mock", 2, task="chunk")
 
         def search():
             return [(found.coverage, found.reason) for found in (
                 store.knn([1.0, 0.0], model="scope"), store.knn([1.0, 0.0], model="scope", since=1.0),
                 store.knn_chunks([1.0, 0.0], model="scope"))]
 
-        assert search() == [("full", "no_summaries_in_scope")] * 2 + [("full", "no_messages_in_scope")]
+        # Before the first chunk profile there are no chunk tables, and the chunk search asks nothing more.
+        assert search() == [("full", "no_summaries_in_scope")] * 2 + [
+            ("full", "no_messages_in_scope") if profile else ("none", None)]
         messages.append("s", {"role": "user", "content": "A message without a chunk vector."})
         _add_summary(dag, session_id="s", created_at=2.0)
         assert search() == [("none", None)] * 3
