@@ -308,7 +308,7 @@ def test_r6_rollup_success_does_not_reset_live_failures_and_the_reverse(parts, m
     assert other.allows(config.summary_model)
 
 
-# -- R7: a rollup starts over after a pause: it has both of its requests again -------------------------------
+# -- R7: after a pause a rollup has both of its requests again ----------------------------------------------
 
 @pytest.mark.parametrize("bad_answer, builds", [(None, 1), ("", 3)], ids=["failures", "refused answers"])
 def test_r7_after_a_pause_a_rollup_has_both_requests_again(parts, monkeypatch, bad_answer, builds):
@@ -334,16 +334,17 @@ def test_r7_after_a_pause_a_rollup_has_both_requests_again(parts, monkeypatch, b
     assert len(provider.calls) == 2
 
 
-def test_r7_a_pause_still_follows_every_build_that_fails(parts, monkeypatch):
-    """While the model is away, each pause costs two requests and no more."""
+@pytest.mark.parametrize("bad_answer, builds", [(None, 1), ("", 3)], ids=["failures", "refused answers"])
+def test_r7_a_pause_costs_two_requests_and_no_more(parts, monkeypatch, bad_answer, builds):
+    """While the model is away or useless, the next pause begins after one build."""
     store, dag, config = parts
     _add_node(dag, LONG_SOURCE)
     breaker, now = SummaryCircuitBreaker(), [1000.0]
     monkeypatch.setattr(escalation.time, "monotonic", lambda: now[0])
-    provider = _provider(monkeypatch, None)
-    for pause in range(1, 4):
+    provider = _provider(monkeypatch, bad_answer)
+    for build in range(1, builds + 4):
         store.mark_stale_for_day(DAY, SCOPE)
         assert build_day(store, dag, config, SCOPE, DAY, circuit_breaker=breaker) is None
-        assert len(provider.calls) == 2 * pause
-        assert not breaker.allows("<rollup>:" + config.summary_model)
-        now[0] += breaker.cooldown_seconds + 1
+        assert len(provider.calls) == 2 * build
+        assert breaker.allows("<rollup>:" + config.summary_model) is (build < builds)
+        now[0] += breaker.cooldown_seconds + 1 if build >= builds else 1
