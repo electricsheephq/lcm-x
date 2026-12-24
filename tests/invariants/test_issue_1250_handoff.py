@@ -115,6 +115,42 @@ def test_chat_that_compacted_before_the_move(open_engine, calls):  # noqa: F811
     assert len(sources) == len(set(sources))
 
 
+def talk(*texts, start=0):
+    """Hermes gives every message an id and only the person's messages a time."""
+    rows = [{"role": "user" if i % 2 == 0 else "assistant", "content": text, "message_uid": f"m{i}"} for i, text in enumerate(texts, start)]
+    return [dict(row, timestamp=100.0 + i) if row["role"] == "user" else row for i, row in enumerate(rows, start)]
+
+
+@pytest.mark.parametrize("whole_list", [False, True], ids=["kept-list", "whole-list"])
+def test_position_of_the_last_compaction_moves_with_the_chat(open_engine, calls, whole_list):  # noqa: F811
+    """The first kept message says the same as a summarised one, or Hermes sends the summarised messages again.
+
+    Without the position a leaf takes the old row for the kept message, and the paid summary is refused."""
+    first = open_engine()
+    sent = talk("Is the backup on?", "Done.", "And the logs?", "Rotated weekly.", "Is the cache on?", "Done.")
+    bind(first, DESKTOP)
+    host = list(first.compress(list(sent)))
+    assert [row["content"] for row in host[1:]] == ["Done."]
+    for route in (TELEGRAM, DETACHED, TELEGRAM):  # Desktop opens the chat again; Hermes' own row stays with Telegram
+        hermes_rows(first, (SESSION, TELEGRAM, None))
+        engine = open_engine()
+        bind(engine, route)
+        turn = talk(f"And number {len(sent)}?", "Done.", "Is that all?", "Done.", start=len(sent))
+        host = (list(sent) if whole_list else host) + turn
+        sent += turn
+        host = list(engine.compress(host))
+        assert engine.last_compression_status == "compacted"
+        assert _digests(_rows(engine)) == _digests(sent)
+    sources = [sid for node in engine._dag.get_session_nodes(SESSION) if node.source_type == "messages" for sid in node.source_ids]
+    assert sorted(sources) == list(range(1, len(sent)))  # every message but the kept one, each once
+    assert len(calls) == 4
+
+
+def test_moved_rows_stay_with_their_owner_without_the_identity_anchor(open_engine, calls, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "false")
+    assert_refused(moved_chat(open_engine))
+
+
 def test_a_summary_from_before_the_move_is_known_as_this_chats_own(open_engine, calls):  # noqa: F811
     """#3248's rule for a summary head without its emission record follows the owners a leaf may take over."""
     first = open_engine()
