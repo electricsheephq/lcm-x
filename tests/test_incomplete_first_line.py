@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_lcm.vector_store as vector_store
-from hermes_lcm import evidence_pack, recall_session, recent, tools
-from hermes_lcm.embedding_provider import VoyageError
+from hermes_lcm import day_sources, evidence_pack, recall_session, recent, schemas, tools
+from hermes_lcm.dag import SummaryDAG
+from hermes_lcm.embedding_provider import HttpResponse, OpenAICompatibleProvider, VoyageError
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import KNNResult
 from tests.test_adaptive_retrieval import _engine, _start
@@ -18,11 +19,11 @@ from tests.test_lcm_recall import (  # noqa: F401 - shared pytest fixture
     MockProvider, _add_summary, _seed_chunk_vectors, _seed_summary_vectors, recall_engine,
 )
 from tests.test_recent_by_day import (  # noqa: F401 - shared pytest fixtures
-    DAY, _leaf, _raw, _read, _ready, reader, timed_reader,
+    DAY, _leaf, _raw, _raw_batch, _read, _ready, reader, timed_reader,
 )
 
 QUERY = "kanban migration"
-NOTHING = "nothing was searched to the end; no result here does not mean there is none. Ask again."
+NOTHING = "nothing was searched to the end; no result here does not mean there is none. Ask once more."
 MISSING = " A missing result does not mean there is none."
 WORDS, SUMMARIES, MESSAGES = (
     "the search by words", "the search by meaning over summaries", "the search by meaning over messages")
@@ -52,6 +53,7 @@ def case(recall_engine, monkeypatch):  # noqa: F811 - pytest fixture
     engine._disabled_tool_names = lambda: set()
     engine.handle_tool_call = LCMEngine.handle_tool_call.__get__(engine)
     engine._config.recall_query_timeout_s = 8.0
+    engine._config.embedding_provider = "ollama"  # needs no key, so it counts as set up
     clock = [100.0]
     monkeypatch.setattr(tools.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(vector_store, "_monotonic", lambda: clock[0])
@@ -133,6 +135,64 @@ def test_recall_provider_that_fails_or_does_not_answer(case, error):
 
     case.patch.setattr(tools, "_lcm_grep_embed_query", embed)
     assert _first(_ask(case), ONLY_WORDS)["total_results"] == 1
+
+
+def _search(engine, tool):
+    args = {"query": QUERY} if tool == "recall" else {"query": QUERY, "mode": tool}
+    return (tools.lcm_recall if tool == "recall" else tools.lcm_grep)(args, engine=engine)
+
+
+def _seed_words_and_vectors(engine):
+    config = engine._config
+    engine._store.append("session-cur", {"role": "user", "content": QUERY})
+    node = _add_summary(engine, "other words", session_id="session-cur", created_at=1.0)
+    _seed_summary_vectors(engine, [(node, (1.0, 0.0))], provider=config.embedding_provider, model=config.embedding_model)
+
+
+@pytest.mark.parametrize("tool", ["recall", "semantic", "hybrid"])
+@pytest.mark.parametrize(("provider", "model"), [
+    ("voyage", "voyage-3-large"), ("openai-compatible", "some-model"), ("openai-compatible", ""), ("nonesuch", "m"),
+], ids=["voyage-no-key", "openai-no-key", "no-model", "unknown-provider"])
+def test_provider_that_is_not_set_up_is_not_a_cut(recall_engine, monkeypatch, tool, provider, model):  # noqa: F811
+    for key in ("VOYAGE_API_KEY", "LCM_EMBEDDING_API_KEY", "SILICONFLOW_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    config = recall_engine._config
+    config.embedding_provider, config.embedding_model = provider, model or "some-model"
+    config.embedding_base_url = "http://127.0.0.1:9/v1"
+    _seed_words_and_vectors(recall_engine)
+    config.embedding_model = model
+    payload = json.loads(_search(recall_engine, tool))
+    assert "incomplete" not in payload
+    assert payload.get("degraded_reason") or "authentication failed" in payload["error"]
+
+
+@pytest.mark.parametrize("tool", ["recall", "semantic", "hybrid"])
+@pytest.mark.parametrize(("status", "cut"), [(401, False), (403, False), (404, False), (429, True), (503, True)])
+def test_provider_that_refuses_is_not_a_cut_but_a_busy_one_is(recall_engine, monkeypatch, tool, status, cut):  # noqa: F811
+    config = recall_engine._config
+    config.embedding_provider, config.embedding_model = "openai-compatible", "some-model"
+    config.embedding_base_url = "http://127.0.0.1:9/v1"
+    monkeypatch.setenv("LCM_EMBEDDING_API_KEY", "test-key")
+    _seed_words_and_vectors(recall_engine)
+    provider = OpenAICompatibleProvider("some-model", base_url=config.embedding_base_url, sleeper=lambda _s: None,
+                                        transport=lambda *a, **k: HttpResponse(status, {}, b"{}"))
+    monkeypatch.setattr(tools, "resolve_provider", lambda _config: provider)
+    # After two failures the provider is not asked for a while; the reason stays the first one.
+    answers = [json.loads(_search(recall_engine, tool)) for _ in range(3)]
+    assert "cooling down" in answers[2]["degraded_reason"]
+    assert ["incomplete" in answer for answer in answers] == [cut] * 3
+
+
+def test_recall_refused_voyage_key_is_not_a_cut(case):
+    def embed(*args, task, **kwargs):
+        if task in refused:
+            raise VoyageError("auth", "Voyage 401", status_code=401)
+        return [1.0, 0.0]
+
+    case.patch.setattr(tools, "_lcm_grep_embed_query", embed)
+    for refused in ({"summary"}, {"chunk"}):
+        payload = json.loads(_ask(case))
+        assert "incomplete" not in payload and "Voyage 401" in payload["degraded_reason"]
 
 
 def test_recall_provider_fails_for_messages_only(case):
@@ -249,6 +309,40 @@ def test_session_delivery_keeps_the_key(case, budget):
     assert ("error" in payload) is (budget is not None)
 
 
+def test_session_delivery_out_of_time_while_found_messages_are_read(case):
+    case.engine._config.recall_delivery_unit = "session"
+    chunk = tools._lcm_recall_chunk_arm
+
+    def last(*args, deadline, **kwargs):
+        case.clock[0] = deadline
+        return chunk(*args, deadline=deadline, **kwargs)
+
+    case.patch.setattr(tools, "_lcm_recall_chunk_arm", last)
+    payload = _first(_ask(case), "only the search finished; the read of the messages it found was cut off." + MISSING)
+    assert payload["timeout"] is True and payload["total_results"] == 0
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+@pytest.mark.parametrize("off", [True, False], ids=["words-only", "with-meaning"])
+def test_grep_word_search_over_summaries_fails(semantic_engine, monkeypatch, mode, off):  # noqa: F811
+    semantic_engine._config.embeddings_enabled = not off
+    node = _add_summary(semantic_engine, f"{QUERY} summary", session_id="session-a", created_at=1.0)
+
+    def broken(self, *args, **kwargs):
+        raise sqlite3.OperationalError("interrupted")
+
+    monkeypatch.setattr(SummaryDAG, "search", broken)
+    monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
+    monkeypatch.setattr(tools, "run_knn", lambda *a, **k: KNNResult([(str(node), 0.9, "summary")], coverage="full"))
+    raw = tools.lcm_grep({"query": QUERY, "mode": mode}, engine=semantic_engine)
+    if off:
+        assert _first(raw, NOTHING)["total_results"] == 0
+    elif mode == "hybrid":
+        _first(raw, f"only {SUMMARIES} finished; {WORDS} was cut off.{MISSING}")
+    else:
+        assert "incomplete" not in json.loads(raw)  # the word search was not asked for
+
+
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])
 def test_grep_out_of_time(semantic_engine, monkeypatch, mode):  # noqa: F811
     monkeypatch.setattr(tools, "_lcm_grep_semantic", lambda *a, **k: tools._lcm_grep_deadline_error(mode, "full_text"))
@@ -356,6 +450,36 @@ def test_recent_day_that_was_only_sampled_is_not_called_searched(reader, monkeyp
 
     monkeypatch.setattr(recent, "_probe_recent_day", sampled)
     _first(_read(engine, "3d")[0], NOTHING)
+
+
+@pytest.mark.parametrize("event_time", [True, False])
+@pytest.mark.parametrize(("sampled", "finished"), [
+    ((0,), "from 2026-07-13 to 2026-07-14"), ((1,), "of 2 of the days from 2026-07-13 to 2026-07-15"),
+])
+def test_recent_names_the_days_read_beside_a_sampled_one(reader, monkeypatch, event_time, sampled, finished):  # noqa: F811
+    engine, _ = reader
+    engine._config.event_time_dates = event_time
+    for offset in range(7):
+        day = DAY - recent.timedelta(days=offset)
+        if offset in sampled:
+            _raw_batch(engine, day, day_sources._EXACT_MESSAGES_PER_SESSION + 10)
+        else:
+            _leaf(engine, day, f"day {offset}")
+    clock, seen = [0.0], []
+    name = "_guard_recent_day" if event_time else "_probe_recent_day"
+    read = getattr(recent, name)
+
+    def slow(*args, **kwargs):
+        result = read(*args, **kwargs)
+        seen.append(1)
+        clock[0] = float(len(seen) >= 3)
+        return result
+
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(recent, name, slow)
+    _first(_read(engine, "7d")[0], (
+        f"only the read of the messages {finished} finished; the read of the messages from 2026-07-09 to "
+        "2026-07-12 was cut off." + MISSING))
 
 
 def test_recent_check_by_message_time_cut_off(reader, monkeypatch):  # noqa: F811
@@ -477,6 +601,13 @@ def test_tools_that_ask_recall_pass_it_on(tmp_path, monkeypatch):
             assert "incomplete" not in json.loads(engine.handle_tool_call(name, args))
     finally:
         engine.shutdown()
+
+
+def test_descriptions_hold_for_the_reader_too():
+    # The reader puts its own keys first, so no answer there "starts with" the key.
+    for schema in (schemas.LCM_GREP, schemas.LCM_RECALL, schemas.LCM_RECENT):
+        assert "If the answer has `incomplete`" in schema["description"]
+        assert "starts with `incomplete`" not in schema["description"]
 
 
 def complete_answers(engine, recent_engine, monkeypatch):
