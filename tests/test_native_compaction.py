@@ -1,0 +1,186 @@
+# ruff: noqa: F811  # Imported pytest fixture is intentionally injected by name.
+"""#1068: OpenAI must not compact the chats that LCM-X compacts.
+
+Hermes 1.0.3 and newer adds ``context_management`` to every request on a Codex sign-in. LCM-X takes that one entry out
+through Hermes' ``llm_request`` middleware, but only for its own chats and never against an explicit ``true``.
+"""
+import copy
+import sys
+
+import pytest
+
+from tests.test_issue_1931_delegate_children import DELEGATE, Agent, host  # noqa: F401
+from tests.test_issue_622_slow_load import _Ctx
+
+ENTRY = {"type": "compaction", "compact_threshold": 195808}
+OTHER = {"type": "something_else", "keep": 1}
+ITEM = {"type": "compaction", "id": "cmp_1", "encrypted_content": "sealed"}
+THOUGHT = {"type": "reasoning", "id": "rs_1", "encrypted_content": "thought"}
+CALL = {"provider": "openai-codex", "api_mode": "codex_responses", "model": "gpt-5.6", "platform": "cli",
+        "task_id": "t", "turn_id": "1", "api_request_id": "r", "base_url": "https://chatgpt.com/backend-api/codex"}
+
+
+def request(*entries):
+    return {"model": "gpt-5.6", "input": [{"role": "user", "content": "hello"}], "store": False,
+            **({"context_management": list(entries)} if entries else {})}
+
+
+@pytest.fixture
+def lcm(host, monkeypatch):
+    """The plugin on a host with the middleware API: ``send`` runs one request through what LCM-X registered."""
+    middleware = []
+    monkeypatch.setattr(_Ctx, "register_middleware", lambda self, kind, callback: middleware.append((kind, callback)),
+                        raising=False)
+    load, clone = host
+    ctx, module = load()
+    chat = clone(ctx)
+    chat.on_session_start("chat", platform="cli", context_length=200_000)
+
+    class Host:
+        def __init__(self):
+            self.ctx, self.module, self.clone, self.chat, self.middleware = ctx, module, clone, chat, middleware
+
+        def set(self, value):
+            config = {"compression": {"codex_responses_native": value}}
+            monkeypatch.setattr(sys.modules["hermes_cli.config"], "load_config", lambda: config, raising=False)
+
+        def send(self, body, session_id="chat"):
+            before = copy.deepcopy(body)
+            [(kind, callback)] = middleware
+            assert kind == "llm_request"
+            answer = callback(request=body, original_request=before, session_id=session_id, **CALL)
+            assert body == before  # the given request is never edited
+            return body if answer is None else answer["request"]
+
+    made = Host()
+    made.set("auto")
+    return made
+
+
+def test_only_openais_entry_goes(lcm):
+    assert lcm.send(request(ENTRY)) == request()  # an empty list means the key goes
+    assert lcm.send(request(OTHER, ENTRY)) == request(OTHER)
+    for untouched in (request(), request(OTHER), {**request(), "context_management": None}, {}):
+        assert lcm.send(untouched) is untouched
+
+
+@pytest.mark.parametrize("value", [True, "true", " On ", "1", 1])
+def test_the_users_own_true_stays_and_is_said_once(lcm, value, caplog):
+    lcm.set(value)
+    with caplog.at_level("WARNING"):
+        for _ in range(3):
+            assert lcm.send(request(ENTRY)) == request(ENTRY)
+    said = [record.getMessage() for record in caplog.records if "OpenAI's own compaction" in record.getMessage()]
+    assert len(said) == 1 and "compression.codex_responses_native: false" in said[0]
+
+
+@pytest.mark.parametrize("value", ["auto", " AUTO ", False, "false", None, 1.5])
+def test_anything_but_an_explicit_true_is_kept_out(lcm, value):
+    lcm.set(value)
+    assert lcm.send(request(ENTRY)) == request()
+
+
+def test_chats_lcm_does_not_run_keep_it(lcm, monkeypatch):
+    assert lcm.send(request(ENTRY), session_id="a chat of another engine") == request(ENTRY)
+    assert lcm.send(request(ENTRY), session_id="") == request(ENTRY)
+    own_engine = lcm.clone(lcm.ctx)
+    child = Agent("child", parent="chat", **DELEGATE)
+    child.start(own_engine)
+    assert own_engine._session_id_bypasses_lcm("child")
+    assert lcm.send(request(ENTRY), session_id="child") == request(ENTRY)
+    assert lcm.send(request(ENTRY)) == request()  # its parent's chat still goes without
+    monkeypatch.setattr(lcm.chat, "_session_ignored", True)  # an ignored session is compacted by Hermes' own compressor
+    assert lcm.send(request(ENTRY)) == request(ENTRY)
+
+
+def test_an_error_leaves_the_request_alone(lcm, monkeypatch):
+    def broken(**_):
+        raise RuntimeError("registry")
+
+    monkeypatch.setattr(lcm.module("native_compaction"), "resolve_active_lcm_engine", broken)
+    assert lcm.send(request(ENTRY)) == request(ENTRY)
+
+
+def test_doctor_and_log_use_the_same_words(lcm, caplog):
+    def line():
+        text = lcm.module("command").handle_lcm_command("doctor", lcm.chat)
+        return next(row for row in text.splitlines() if row.startswith("openai_own_compaction: ")), text
+
+    assert line()[0] == "openai_own_compaction: pass kept out of the chats LCM-X runs"
+    lcm.set(False)
+    assert line()[0] == "openai_own_compaction: pass off by your own setting (compression.codex_responses_native: false)"
+    lcm.set(True)
+    with caplog.at_level("WARNING"):
+        lcm.send(request(ENTRY))
+    words, text = line()
+    assert words.startswith("openai_own_compaction: warn on by your own setting")
+    assert words.removeprefix("openai_own_compaction: warn ") in caplog.text
+    assert "- set compression.codex_responses_native: false in Hermes' config.yaml and restart Hermes" in text
+
+
+def test_a_host_without_the_middleware_gets_only_the_warning(host, monkeypatch, caplog):
+    load, clone = host
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "load_config",
+                        lambda: {"compression": {"codex_responses_native": "auto"}}, raising=False)
+    with caplog.at_level("WARNING"):
+        ctx, module = load()
+    assert not hasattr(ctx, "register_middleware") and ctx.offered is not None
+    assert "OpenAI's own compaction: this Hermes cannot keep it out" in caplog.text
+    engine = clone(ctx)
+    engine.on_session_start("chat", platform="cli", context_length=200_000)
+    assert "openai_own_compaction: warn this Hermes cannot keep it out" in module("command").handle_lcm_command(
+        "doctor", engine)
+
+
+def test_another_engines_process_registers_nothing(host, monkeypatch):
+    middleware = []
+    monkeypatch.setattr(_Ctx, "register_middleware", lambda self, *a: middleware.append(a), raising=False)
+    monkeypatch.setattr(_Ctx, "register_context_engine", lambda self, engine: setattr(self, "offered", engine))
+    load, _ = host  # Hermes keeps the engine slot for something else
+    ctx, _ = load()
+    assert ctx._manager._context_engine is None and middleware == []
+
+
+# --- a chat that got OpenAI's item before the update ---
+
+
+def old_chat(item_at, turns=40):
+    rows = []
+    for i in range(turns):
+        rows += [{"role": "user", "content": f"[q{i}] " + "alpha beta gamma delta " * 40},
+                 {"role": "assistant", "content": f"[a{i}] " + "epsilon zeta eta theta " * 40}]
+    rows[2 * item_at + 1]["codex_reasoning_items"] = [THOUGHT, ITEM]
+    return rows
+
+
+@pytest.mark.parametrize("item_at", [10, 39], ids=["behind the fresh tail", "in the fresh tail"])
+def test_an_old_item_leaves_with_the_first_compaction(lcm, monkeypatch, item_at):
+    chat = lcm.chat
+    summaries = iter(range(1, 1000))
+    monkeypatch.setattr(sys.modules[type(chat).__module__], "summarize_with_escalation",
+                        lambda *a, **k: (f"Summary {next(summaries)}.\nExpand for details about: turns", 1))
+    chat._config.fresh_tail_count, chat._config.leaf_chunk_tokens = 4, 400
+    chat.threshold_tokens = 5_000
+    rows = old_chat(item_at)
+    given = copy.deepcopy(rows)
+    assert chat.should_compress_preflight(rows)
+    # Hermes counts only what it sends beside the item: far under the limit.
+    out = chat.compress(rows, current_tokens=1_200)
+    assert chat._last_compression_status == "compacted" and len(out) < len(rows)
+    assert not any(item.get("type") == "compaction" for row in out for item in row.get("codex_reasoning_items", ()))
+    assert [row.get("codex_reasoning_items") for row in rows] == [row.get("codex_reasoning_items") for row in given]
+    if item_at == 39:  # only the sealed item goes, the model's own reasoning stays
+        assert out[-1] == {**given[-1], "codex_reasoning_items": [THOUGHT]}
+    # The next turn matches every row LCM-X already stored: nothing double, nothing missing.
+    out += [{"role": "user", "content": "[q40] next"}, {"role": "assistant", "content": "[a40] answer"}]
+    chat.ingest(out)
+    stored = [row["content"] for row in chat._store.get_session_messages("chat")]
+    assert stored == [row["content"] for row in given] + ["[q40] next", "[a40] answer"]
+
+
+def test_an_old_item_stays_while_the_user_wants_it(lcm):
+    native = lcm.module("native_compaction")
+    assert native.has_old_item(old_chat(3)) and not native.has_old_item(old_chat(3)[:4])
+    for value in (True, False):  # OpenAI compacts on purpose, or Hermes ignores the item by itself
+        lcm.set(value)
+        assert not native.has_old_item(old_chat(3))
