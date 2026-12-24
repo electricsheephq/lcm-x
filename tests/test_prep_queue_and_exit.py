@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -53,7 +54,7 @@ def test_the_queue_keeps_the_newest_64_chats_and_counts_the_dropped(monkeypatch)
 
 
 CHILD = r'''
-import pathlib, sys, threading, types
+import pathlib, sys, threading, time, types
 import tests.conftest  # registers the checkout as hermes_lcm, as pytest does in the parent
 agent, client = types.ModuleType("agent"), types.ModuleType("agent.auxiliary_client")
 agent.__path__ = []
@@ -91,19 +92,20 @@ assert leaf_prep._LEAF_PREP.status()["queued_jobs"] == 1
 if leaving == "after_shutdown":
     for engine in engines:
         engine.shutdown()
-print("leaving", flush=True)
+print(time.time(), flush=True)
 '''
 
 
 @pytest.mark.parametrize("leaving", ["without_shutdown", "after_shutdown"])
 def test_leaving_does_not_wait_for_a_summary_call_or_a_queued_job(tmp_path, leaving):
     env = {**os.environ, "HERMES_HOME": str(tmp_path)}
-    # subprocess.run raises TimeoutExpired if the interpreter waits for the worker: its call lasts 600 s
     child = subprocess.run(
         [sys.executable, "-c", CHILD, str(tmp_path), leaving], env=env, capture_output=True, text=True, timeout=120,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     )
-    assert (child.returncode, child.stdout.strip()) == (0, "leaving"), child.stderr[-3000:]
+    ended = time.time()
+    assert child.returncode == 0, child.stderr[-3000:]
+    assert ended - float(child.stdout) < 10  # the shared exit limit of embedding maintenance; the call lasts 600 s
     with sqlite3.connect(tmp_path / "lcm.db") as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert conn.execute("SELECT COUNT(*), COUNT(DISTINCT content) FROM messages").fetchone() == (120, 120)
