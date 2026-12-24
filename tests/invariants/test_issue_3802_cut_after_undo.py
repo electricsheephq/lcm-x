@@ -126,12 +126,15 @@ class Chat:
         return before, self.size, reason
 
     def missing(self):
-        """Messages that are neither in the list nor under a summary the list shows."""
+        """Messages that are neither in the list nor under a summary the list shows. Equal words count one by one: each
+        message has its own time, in the list and in the store."""
         text = "\n".join(str(row["content"]) for row in self.rows)
         nodes = {int(n) for n in re.findall(r"\(d\d+, node (\d+)\)", text)}
         under = {sid for node in nodes for sid in self.engine._dag.source_message_ids(node, limit=2**62)}
-        seen = {row["content"] for row in self.stored if row["store_id"] in under}
-        return [row["content"][:12] for row in self.sent if "content" in row and row["content"] not in seen and row["content"] not in text]
+        seen = {(row["observed_at"], row["content"]) for row in self.stored if row["store_id"] in under}
+        listed = {(row["timestamp"], str(row["content"])) for row in self.rows}
+        return [row["content"][:12] for row in self.sent if "content" in row and (row["timestamp"], row["content"]) not in seen | listed
+                and not (_numbers(row["content"]) and row["content"] in text)]  # a numbered text is there only once
 
 
 @pytest.fixture
