@@ -4297,6 +4297,9 @@ class CompactionMixin:
 
     def _admit_foreground_leaf_call(self, state: _CompressionState, leaf_passes: int) -> bool:
         if state.budget.progress:
+            # #2955: only a leaf takes messages out of the prompt. After merges alone the next turn would compact again,
+            # so the soft target does not stop the first leaf; the hard bound does.
+            state.budget.first_leaf_owed = leaf_passes == 0
             try:  # #605: no pass work for a later leaf whose call could not start (sweep on or off)
                 state.budget.admit(self._primary_summary_route())
             except SweepBudgetExhausted as exc:

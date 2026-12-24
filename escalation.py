@@ -156,6 +156,7 @@ class ForegroundBudget:
 
     catchup_open = catchup_ended = False
     summary_reply_rejected = False
+    first_leaf_owed = False  # #2955: merges ran first; the pass still has to store a leaf
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
                  host_hard: float = float("inf")):
@@ -214,7 +215,7 @@ class ForegroundBudget:
                 raise self.stop()
         elif estimate > usable_left:
             refusal = "time_budget_exhausted"
-        elif self.soft > 0 and now + estimate > self.t0 + self.soft:
+        elif self.soft > 0 and not self.first_leaf_owed and now + estimate > self.t0 + self.soft:
             refusal = "soft_target_reached"
         if not refusal:
             return usable_left, ""

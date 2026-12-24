@@ -1,0 +1,1 @@
+- Fix: A compaction that first merges older summaries now also writes a new one (#2955). Before, one or two merges could use up its time target (60 seconds by default). It then ended without taking a single message out of the prompt, and the next turn compacted again. Such a compaction can now take one model call longer, still within the hard limit (120 seconds by default).

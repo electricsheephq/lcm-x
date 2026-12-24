@@ -304,7 +304,7 @@ def test_every_chat_has_its_own_turn(chat):
 
 
 def test_a_prepared_merge_still_counts_when_no_leaf_follows(chat):
-    """It is published without a call, and no leaf can be made after it: the pass reports the merge, as before."""
+    """It is published without a call, and no leaf can be made after it: the pass reports the merge."""
     c = chat(110.0)
     _grow_past_target(c)
     e = c.engine
@@ -313,7 +313,7 @@ def test_a_prepared_merge_still_counts_when_no_leaf_follows(chat):
     before = len(c.nodes(1))
     assert c.compact() == [] and len(c.nodes(1)) == before + 1
     status = e.get_status()["threshold_full_sweep"]
-    assert (status["condensation_passes"], status["status"]) == (1, "partial"), status
+    assert (status["condensation_passes"], status["stop_reason"]) == (1, "raw_prefix_drained"), status
     assert not e._sweep_budget_hold_active()
 
 
@@ -332,16 +332,17 @@ def test_a_merge_that_always_fails_does_not_keep_the_leaf_away(chat, clock, answ
     assert sum(leaves) >= 4 and all(a + b for a, b in zip(leaves, leaves[1:])), leaves
 
 
-@pytest.mark.parametrize("soft, both", [(160, True), (60, False)], ids=["both-bounds", "hard-bound-alone"])
-def test_the_operators_advice_for_a_slow_route(chat, soft, both):
-    """docs/operator-guide.md: which settings let a merge and a leaf of 65 seconds run in one pass."""
-    c = chat(65.0, foreground_hard_seconds=160, foreground_soft_seconds=soft)
+@pytest.mark.parametrize("hard, both", [(160, True), (120, False)])
+def test_the_operators_advice_for_a_slow_route(chat, hard, both):
+    """docs/operator-guide.md: the hard bound alone lets a merge and a leaf of 65 seconds run in one pass."""
+    c = chat(65.0, foreground_hard_seconds=hard)
     _grow_past_target(c)
     passes = []
     for _ in range(4):
         c.write(3)
         passes.append(_kinds(c.compact()))
-    assert passes == ([["merge", "leaf"]] * 4 if both else [["merge"], ["leaf"]] * 2)
+    assert passes == ([["merge", "leaf"]] * 4 if both else [["merge", "leaf"], ["leaf"], ["merge"], ["leaf"]])
+    assert [end for _kind, end, _timeout in c.calls].count("cut") == (0 if both else 1)
 
 
 def test_a_dead_route_is_still_closed(chat):
@@ -377,3 +378,72 @@ def test_a_list_over_the_window_gets_a_leaf_in_every_pass(chat, clock):
         c.write(3)
         clock.offset += 400
         assert _kinds(c.compact(tokens=210_000)) == ["leaf"]
+
+
+# #2955: the soft target (60 s) ends a pass that can stop. A pass that only merged cannot: no message has left the prompt.
+
+
+@pytest.mark.parametrize("merge_seconds, leaf_seconds, settings", [
+    (31.0, 31.0, {}), (43.0, 43.0, {}), (57.0, 57.0, {}),
+    (37.7, 25.0, {"foreground_hard_seconds": 90}),  # a user's report
+    (75.0, 75.0, {"foreground_soft_seconds": 100, "foreground_hard_seconds": 200}),
+])
+def test_a_merge_before_the_leaf_does_not_cost_the_leaf(chat, merge_seconds, leaf_seconds, settings):
+    """Main: the merge ends, the leaf would end after the soft target, and the pass returns the same messages."""
+    c = chat(leaf_seconds, **settings)
+    _grow_past_target(c)
+    c.answer = lambda merge: (SUMMARY, merge_seconds if merge else leaf_seconds)
+    c.write(3)
+    before = len(c.rows)
+    assert [(kind, end) for kind, end, _timeout in c.compact()] == [("merge", "ok"), ("leaf", "ok")]
+    assert len(c.rows) < before
+
+
+def test_only_the_first_leaf_passes_the_soft_target(chat):
+    """20 s per call and much text: three merges, one leaf after 60 s, and no second one."""
+    c = chat(20.0)
+    _grow_past_target(c)
+    c.engine._config.summary_prefix_target_tokens = 100_000
+    while len(c.engine._summary_frontier_nodes()) < 8:
+        c.write(3)
+        c.compact()
+    c.engine._config.summary_prefix_target_tokens = 1
+    c.write(40)
+    c.calls.clear()
+    c.compact()
+    assert _kinds(c.calls) == ["merge"] * 3 + ["leaf"]
+    assert c.engine.get_status()["threshold_full_sweep"]["stop_reason"] == "soft_target_reached"
+
+
+@pytest.mark.parametrize("seconds, merges", [(25.0, 1), (20.0, 2)])
+def test_a_merge_after_the_first_leaf_keeps_to_the_soft_target(chat, seconds, merges):
+    """The leaf takes every message that waits, and the old summaries are over their size again."""
+    c = chat(seconds)
+    _grow_past_target(c)
+    c.write(3)
+    c.engine._config.leaf_chunk_tokens = 100_000
+    c.engine._config.summary_prefix_target_tokens = c.engine._summary_frontier_tokens() - 1
+    c.compact()
+    status = c.engine.get_status()["threshold_full_sweep"]
+    assert (status["leaf_passes"], status["condensation_passes"], len(c.calls)) == (1, merges, 1 + merges), status
+
+
+def test_a_leaf_that_the_hard_bound_refuses_still_waits(chat):
+    c = chat(43.0)
+    _grow_past_target(c)
+    c.answer = lambda merge: (SUMMARY, 80.0)  # twice as slow as the route has ever been
+    c.write(3)
+    assert _kinds(c.compact()) == ["merge"]
+    assert c.engine.get_status()["threshold_full_sweep"]["stop_reason"] == "time_budget_exhausted"
+
+
+@pytest.mark.parametrize("seconds", [20.0, 30.0, 43.0, 57.0])
+def test_every_pass_of_a_long_chat_stores_a_leaf(chat, seconds):
+    c = chat(seconds)
+    _grow_past_target(c)
+    areas = []
+    for _ in range(25):
+        c.write(3)
+        assert "leaf" in _kinds(c.compact())
+        areas.append(c.engine._summary_frontier_tokens())
+    assert max(areas) <= 3 * TARGET, areas  # and the old summaries do not pile up
