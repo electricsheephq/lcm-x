@@ -1845,6 +1845,9 @@ def run_rollup_maintenance(
             if stepped_aside:
                 log_one_slot()
                 return builds_started
+        # The queue of the first-level way ends once the time is over, even if closed periods are left in it.
+        if first and time_budget_reached():
+            return builds_started
         if made_progress and (
             any(not first or _period_end(kind, start, calendar) <= now for kind, start in catchup_remaining)
             or (rebuilding and rebuild_left())
