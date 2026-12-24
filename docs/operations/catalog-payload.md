@@ -5,6 +5,7 @@ Catalog installs use a generated runtime payload under `plugin/` on the append-o
 The payload is the conservative AST import closure of root `__init__.py` plus the
 reviewed assets in `release/payload-assets.txt`. Conditional and lazy imports count.
 No development trees ship. Adding a runtime asset requires reviewing the allowlist.
+`optional` before a name means that older tags may lack the file; any other missing file stops the build.
 
 The **Publish catalog payload** workflow builds from a `v*` tag's resolved commit.
 Manual dispatch accepts an existing source tag, including historical backfills. It

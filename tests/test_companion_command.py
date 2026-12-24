@@ -170,10 +170,6 @@ def test_no_hint_where_the_command_would_not_help(case, home, no_package, open_c
     elif case == "two processors":
         monkeypatch.setattr(maintenance, "effective_cpus", lambda: 2)
     elif case == "still loading":
-        monkeypatch.undo()
-        monkeypatch.setattr(maintenance, "_COMPANION_HINTS", {})
-        monkeypatch.setattr(tools, "effective_cpus", lambda: 8)
-        monkeypatch.setattr(maintenance, "effective_cpus", lambda: 8)
         monkeypatch.setattr(tools, "probe_provider_availability", lambda config: {"available": True, "provider": "fastembed"})
         monkeypatch.setattr(maintenance, "probe_provider_availability", lambda config: {"available": True})
         monkeypatch.setattr(maintenance, "start_local_model_prepare", lambda *a, **k: False)
@@ -213,7 +209,26 @@ def test_no_shown_text_holds_a_placeholder(home, no_package, open_chat):
     for text in (probe["detail"], guidance, doctor):
         assert f"hermes {INSTALL}" in text
         assert "<LCM" not in text and "40-character" not in text
-    assert "`/lcm" not in guidance
+    assert "`/lcm" not in guidance and "LCM_EMBEDDINGS_ENABLED=true" not in guidance
+
+
+def test_the_doctor_says_that_a_small_host_needs_a_setting_too(home):
+    check = {"check": "embedding_provider_health", "status": "warn", "detail": {"available": False, "cpu_limited": True}}
+    action = doctor_guidance_for_check(check)["operator_action"]
+    assert f"hermes {INSTALL}" in action and "set LCM_EMBEDDINGS_ENABLED=true" in action
+
+
+@pytest.mark.parametrize("detail", [
+    {"available": True, "readiness": "model: preparing; coverage: 0/1 summaries"},
+    {"available": True, "readiness": "model: present; coverage: unavailable (x)"},
+    {"available": True, "reason": "summary catch-up stalled"},
+    {"available": True, "cpu_limited": True, "readiness": "model: preparing; coverage: 0/1 summaries"},
+    {"available": False},
+])
+def test_the_doctor_names_itself_and_not_the_slash_command(detail, home):
+    check = {"check": "embedding_provider_health", "status": "warn", "detail": detail}
+    action = doctor_guidance_for_check(check)["operator_action"]
+    assert "/lcm doctor" not in action and "call lcm_doctor again" in action
 
 
 @pytest.mark.parametrize("slash", [False, True])

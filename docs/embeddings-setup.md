@@ -197,7 +197,7 @@ To deliberately replace an existing host-managed companion, use:
 hermes plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --force --ref 5f3848c49456db48bdbf11ed42cace5d9d9823cf --enable
 ```
 
-The installer prints this command instead of forcing replacement. These host
+The installer prints this command, with the commit of its own checkout, instead of forcing replacement. These host
 pins reject external symlinks before processing `--force`. If an earlier install
 linked the companion, move only that link aside by hand, preserve its target,
 then run the original install command without `--force`. The installer preserves

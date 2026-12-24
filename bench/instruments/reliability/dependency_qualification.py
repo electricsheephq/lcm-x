@@ -282,7 +282,8 @@ class Qualification:
         assert command.startswith("hermes plugins install ") and command.endswith(" --enable"), first
         again = self.probe(home, "hint")  # a new process, like every command-line chat
         assert again["setup_hint"] is None and again["degraded"], again
-        text = self.run(home, ["bash", "-c", command], tty=True)
+        # As in a person's terminal: Hermes finds the home by itself.
+        text = self.run(home, ["env", "-u", "HERMES_HOME", "bash", "-c", command], tty=True)
         assert "Prepare these with Hermes through PM now?" in text, text
         result = self.probe(home, "import")
         assert result["companion_enabled"] and not result["companion_error"] and result["fastembed_imported"], result

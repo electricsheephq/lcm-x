@@ -106,6 +106,16 @@ def test_unresolved_local_import_is_refused(builder, source, tmp_path, text):
     assert not (tmp_path / "payload").exists()
 
 
+def test_an_optional_asset_may_be_missing_in_an_older_source(builder, source, tmp_path):
+    base = "plugin.yaml\nLICENSE\nskills/hermes-lcm/**\noptional after-install.md\n"
+    assert "after-install.md" not in [row["path"] for row in build(builder, source, tmp_path, base)["files"]]
+    (source / "after-install.md").write_text("fixture note\n")
+    commit(source)
+    (tmp_path / "newer").mkdir()
+    assert "after-install.md" in [row["path"] for row in build(builder, source, tmp_path / "newer", base)["files"]]
+    assert (ROOT / "after-install.md").is_file()  # this tree has it
+
+
 @pytest.mark.parametrize("assets", ["plugin.yaml\nLICENSE\n", "plugin.yaml\nLICENSE\nmissing.md\n"])
 def test_missing_or_unlisted_assets_refused(builder, source, tmp_path, assets):
     with pytest.raises(ValueError, match="asset"):
