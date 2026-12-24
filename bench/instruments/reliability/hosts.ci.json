@@ -1,5 +1,5 @@
 {
-  "comment": "Pinned CI hosts for the reliability-nightly and real-host workflows (ci.py prep). upstream-v1.0.3 is the oldest Hermes LCM-X supports (plugin.yaml requires_hermes); upstream-v1.0.8 is the newest Hermes release (its tree and v1.0.7's report 1.0.6); upstream-main is a recent upstream main commit.",
+  "comment": "Pinned CI hosts for the reliability-nightly and real-host workflows (ci.py prep). upstream-v1.0.3 is the oldest Hermes LCM-X supports (plugin.yaml requires_hermes); upstream-v1.1.0 is the newest Hermes release (its tree, v1.0.8's and v1.0.7's report 1.0.6); upstream-main is a recent upstream main commit.",
   "hosts": {
     "upstream-main": {
       "repo": "NousResearch/hermes-agent",
@@ -36,6 +36,14 @@
     "upstream-v1.0.8": {
       "repo": "NousResearch/hermes-agent",
       "sha": "a6a705983d77be85fa50121eb5f7768f4f6c321d",
+      "hermes_version": "1.0.6",
+      "python_version": "3.14",
+      "extras": "acp,edge-tts,bedrock,vertex,anthropic",
+      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+    },
+    "upstream-v1.1.0": {
+      "repo": "NousResearch/hermes-agent",
+      "sha": "064c0c9df2d1df27a813b5978bcd11fd757dcb2d",
       "hermes_version": "1.0.6",
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
