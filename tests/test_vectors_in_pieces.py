@@ -461,6 +461,9 @@ def test_a_dated_question_does_not_read_the_older_messages(tmp_path, monkeypatch
     for old in (1_000, 10_000):
         path = tmp_path / f"{old}.db"
         _history(path, old)
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            conn.execute("ANALYZE")  # With fresh statistics SQLite likes to scan all messages.
+            conn.commit()
         with _counted(monkeypatch) as cost:
             store = VectorStore(path)
             cost["steps"] = 0
