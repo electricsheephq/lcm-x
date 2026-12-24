@@ -12,7 +12,7 @@ The project is **LCM-X — Lossless Context Memory eXtension**. From v0.24.0 (#4
 | Plugin manifest and install directory | `hermes-lcm-x` (legacy, v0.23.x and earlier: `hermes-lcm`) |
 | Runtime context engine | `lcm-x` (legacy alias `lcm` accepted with a deprecation warning) |
 | Bundled skill | `hermes-lcm` (unchanged) |
-| Latest stable at the v0.34.2 cut | `v0.34.1@b160e598b449b9c44caa9540f21a1d51b371ec58` (ships `hermes-lcm-x` / `lcm-x`) |
+| Latest stable at the v0.34.3 cut | `v0.34.2@4b3751247251bf63a3a38417bd5739f2e46aee9d` (ships `hermes-lcm-x` / `lcm-x`) |
 
 The rename is a breaking change with a documented migration path; see the operator guide's migration section. Historical notes and upstream evidence retain the names and identities used when they were created.
 
@@ -20,11 +20,20 @@ The rename is a breaking change with a documented migration path; see the operat
 
 Each release since v0.27.0 has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) goes back to v0.16.
 
-v0.34.2 is a patch release on v0.34.1. It requires Hermes 1.0.3 or newer, as v0.34.1 does.
+v0.34.3 is a patch release on v0.34.2. It requires Hermes 1.0.3 or newer, as v0.34.2 does.
+A message sent into a chat with `hermes send` while its agent works is stored while the session goes on
+(#3803, for #2116). No setting, default, table or column changes.
+
+To go back, stop every Hermes process, reinstall v0.34.2 with
+`hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref 4b3751247251bf63a3a38417bd5739f2e46aee9d`
+and keep the database. If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.34.2`
+in that checkout in place of reinstalling. Then start the processes again.
+
+v0.34.2, published on 24 December 2026, is a patch release on v0.34.1. It requires Hermes 1.0.3 or newer, as v0.34.1 does.
 A compaction no longer reads the whole stored chat again for each tool output that LCM-X has
 stored away, except where `LCM_IGNORE_MESSAGE_PATTERNS` matches one (#3800, for #3799). No setting, default, table or column changes.
 
-To go back, stop every Hermes process, reinstall v0.34.1 with
+To go back from v0.34.2, stop every Hermes process, reinstall v0.34.1 with
 `hermes plugins install https://github.com/electricsheephq/lcm-x --force --ref b160e598b449b9c44caa9540f21a1d51b371ec58`
 and keep the database. If `scripts/install.sh` linked the plugin to a checkout, run `git checkout v0.34.1`
 in that checkout in place of reinstalling. Then start the processes again.

@@ -6,6 +6,19 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.34.3 (`hermes send` into a working chat is stored)
+
+A patch release on `release/v0.34.0`. One fix; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.2 does; the rollback target is v0.34.2.
+
+- Fix: a message sent into the chat with `hermes send` while a turn runs is stored while the session goes on. Hermes joins it with the
+  neighbouring reply or tool call when it loads the chat for the next turn, and LCM-X took the joined row for one it had stored; a compaction
+  before the next restart made the loss permanent. The message ids now show that a part is new, and only that part is stored. With
+  `LCM_HOST_MESSAGE_UID=off` nothing changes (#3803, for #2116).
+  Where `LCM_IGNORE_MESSAGE_PATTERNS` is set, every restart can store the joined message and the messages after it once more, until the
+  chat is next compacted. A message sent after a compaction and before your next message can be stored twice too. After going back to
+  v0.34.2, sent messages still in the list are stored a second time. Two messages sent in a row with no reply or tool call beside
+  them are still stored only at the next restart, as before.
+
 ## v0.34.2 (long chats: a compaction no longer reads the whole chat again and again)
 
 A patch release on `release/v0.34.0`. One fix; no setting, default, table or column changes. It needs Hermes 1.0.3 or newer, as v0.34.1 does; the rollback target is v0.34.1.
