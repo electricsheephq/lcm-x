@@ -643,10 +643,7 @@ def post_alarm(result: dict, scratch: Path) -> None:
 def post_latency(failed: list[str], scratch: Path) -> None:
     names = "\n".join(f"- `{name}`" for name in failed) or "The job ended without naming a failed test; see its log."
     body = f"[Reliability nightly run]({run_url()})\n\n### Failed latency tests\n\n{names}\n"
-    issue = open_alarm()
-    if issue is None:  # alarm_state needs a block in a new issue; in a comment it would replace the tracked cells
-        body += f"\n{ALARM_MARKER}[]\n```\n"
-    post_messages([body], issue, scratch)
+    post_messages([body], open_alarm(), scratch)
 
 
 def post_messages(messages: list[str], issue: dict | None, scratch: Path) -> None:
@@ -662,6 +659,8 @@ def post_messages(messages: list[str], issue: dict | None, scratch: Path) -> Non
                        "--description", "Reliability nightly found a new failing cell")
                 issue = open_alarm()
                 if issue is None:
+                    if ALARM_MARKER not in body:  # alarm_state needs a block here; in a comment it would replace the cells
+                        body_file.write_text(f"{body}\n{ALARM_MARKER}[]\n```\n")
                     print(gh("issue", "create", "--title", ALARM_TITLE, "--label", ALARM_LABEL,
                              "--body-file", str(body_file)).strip())
                     issue = open_alarm()

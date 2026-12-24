@@ -147,9 +147,13 @@ def alarm_issue(monkeypatch):
     return issue
 
 
-def test_failed_latency_tests_leave_the_tracked_cells_as_they_are(alarm_issue, tmp_path):
+@pytest.mark.parametrize("opened_meanwhile", [False, True])
+def test_failed_latency_tests_leave_the_tracked_cells_as_they_are(alarm_issue, tmp_path, monkeypatch, opened_meanwhile):
     cells = [["upstream-main/r1", ["long-80/in-place"]]]
     alarm_issue["body"] = f"{ci.ALARM_MARKER}{json.dumps(cells)}\n```\n"
+    if opened_meanwhile:
+        reads = iter([lambda: None])  # the first read finds no open issue, the later ones do
+        monkeypatch.setattr(ci, "open_alarm", lambda find=ci.open_alarm: next(reads, find)())
     assert ci.main(["alarm", "--post-latency", '["tests.test_a.test_slow"]', "--scratch", str(tmp_path)]) == 0
     assert alarm_issue["comments"] == [
         "[Reliability nightly run](https://github.test/example/repo/actions/runs/42)\n\n"
