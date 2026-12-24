@@ -26,6 +26,7 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import SummarySpendGuard
 from tests.test_issue_622_slow_load import _Ctx, _Manager, _install_host, _load_plugin
+from tests.test_prepared_merges_pass_side import _seed
 
 WINDOW = 60_000  # T = 45,000; P = 36,000; L = 45,000 - max(2 x 2,000, 6,000) = 39,000
 CHUNK = 2_000
@@ -605,6 +606,32 @@ def test_a_chain_whose_first_row_is_glued_into_the_summary_carrier_is_promoted(
     assert list(first) in _leaf_sources(engine)  # the glued row opens the promoted leaf
     flat = [store_id for ids in _leaf_sources(engine) for store_id in ids]
     assert len(flat) == len(set(flat))
+
+
+def test_prepared_chain_cannot_use_an_accounted_lookalike_for_a_glued_row(engine, provider, _isolated):
+    view = _crossing_view(engine)
+    engine._config.background_leaf_prep_enabled = False
+    result = engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    engine._config.background_leaf_prep_enabled = True
+    longer = result + _view(40)[len(view):]
+    _turn_end(engine, longer, tokens_now=engine.threshold_tokens - 1_000)
+    chain = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    at = next(i for i, row in enumerate(longer) if row["content"].startswith("[Recent Summary"))
+    lookalike = longer[at + 1]
+    assert lookalike["role"] == "user"
+    carrier = {"role": "user", "content": f"{longer[at]['content']}\n\n{lookalike['content']}"}
+    host = longer[:at] + [carrier] + longer[at + 1:]
+    assert engine._generated_context_carrier_remainder(carrier) == lookalike["content"]
+    mapping = engine._get_store_id_map_for_messages(host)
+    assert id(carrier) not in mapping
+    assert mapping[id(lookalike)] in chain[0].covered_store_ids
+    foreground = "Foreground handled the carrier.\nExpand for details about: repeated request"
+    provider.result = foreground
+
+    engine.compress(host, current_tokens=engine.threshold_tokens + 1)
+
+    assert _isolated.counters["rejected_host_unit_split"] > 0
+    assert any(node.summary == foreground for node in engine._dag.get_session_nodes("S"))
 
 
 def test_cache_bound_evicts_the_least_recently_used_conversation(
@@ -1431,13 +1458,9 @@ def test_r2_b_a_full_table_of_live_guards_skips_the_new_profile(_isolated):
     assert len(_isolated._spend_guards) == leaf_prep._PER_PROCESS
 
 
-# Review round 5: preserve the stop-bar evidence without changing opt-in policy.
+# An explicitly requested topic uses the foreground summariser.
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Accepted opt-in follow-up: D-4 permits preparation-time focus at promotion",
-)
 def test_r5_changed_focus_would_require_a_new_foreground_summary(
     engine, provider, _isolated, tmp_path
 ):
@@ -1469,14 +1492,104 @@ def test_r5_changed_focus_would_require_a_new_foreground_summary(
     engine.compress(
         view, current_tokens=engine.threshold_tokens + CHUNK, focus_topic=new_focus
     )
+    published = engine._dag.get_session_nodes("S", limit=100_000)
+    assert any(node.summary == new_summary for node in published)
+    assert all(node.summary != old_summary for node in published)
+    assert _isolated.counters["promoted"] == 0
+
+
+@pytest.mark.parametrize("topic", ["marina", ""], ids=["topic", "empty_topic"])
+@pytest.mark.parametrize(("sweep", "target", "turns"), [(True, 1100, 0), (True, 2010, 10), (False, 1100, 0)],
+                         ids=["sweep", "sweep_merges_after_the_leaves", "ordinary"])
+def test_explicit_topic_matches_both_preparation_switches_off(
+    tmp_path, provider, _isolated, monkeypatch, sweep, target, turns, topic,
+):
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)
+    calls = []
+
+    def summarize(prompt):
+        if threading.current_thread().name == "MainThread":
+            calls.append(prompt)
+            return "Foreground topic.\nExpand for details about: marina"
+        return "Worker topic.\nExpand for details about: orchard"
+
+    provider.result = summarize
+    arms = []
+    for enabled in (False, True):
+        instance = _engine(
+            tmp_path / str(enabled), background_leaf_prep_enabled=enabled,
+            background_merge_prep_enabled=enabled, summary_prefix_target_tokens=target,
+            condensation_fanin=2, incremental_max_depth=1,
+        )
+        try:
+            view = _view(turns) if turns else _crossing_view(instance)
+            for index in range(2):
+                instance._dag.add_node(SummaryNode(
+                    session_id="S", summary=f"Earlier source {index}. " * 150, token_count=1000,
+                    source_token_count=2000, created_at=index + 1,
+                ))
+            _turn_end(instance, view, tokens_now=instance.threshold_tokens + CHUNK)
+            if enabled:
+                assert leaf_prep.has_cached_leaf(instance._store.db_path, "conv", 0)
+                _seed(instance, instance._summary_frontier_nodes())
+                assert _isolated.has_cached_merge(instance._store.db_path, "conv")
+            instance._config.threshold_full_sweep_enabled = sweep
+            calls.clear()
+            result = instance.compress(view, current_tokens=instance.threshold_tokens + CHUNK, focus_topic=topic)
+            nodes = instance._dag.get_session_nodes("S", limit=100_000)
+            provenance = [instance._dag.get_node_provenance(node.node_id) for node in nodes]
+            rows = list(map(tuple, instance._store.connection.execute("SELECT * FROM messages ORDER BY store_id")))
+            arms.append((calls.copy(), result, nodes, provenance, rows))
+        finally:
+            instance.shutdown()
+
+    assert arms[0][4] == arms[1][4]
+    assert any(node.depth > 0 for node in arms[0][2])
+    assert any("Primary focus: marina" in prompt for prompt in arms[0][0]) == bool(topic)
+    assert arms[0][:4] == arms[1][:4]
+
+
+def test_explicit_worker_topic_still_calls_the_foreground(engine, provider, _isolated, monkeypatch):
+    topic = "orchard-budget"
+    monkeypatch.setattr(engine, "_derive_auto_focus_topic", lambda _view: topic)
+    provider.result = lambda prompt: SUMMARY if f"Primary focus: {topic}" in prompt else ""
+    view = _crossing_view(engine)
+    chain = _prepared(engine, _isolated, view)
+    assert chain[0].summary == SUMMARY
+
+    engine.compress(view, current_tokens=engine.threshold_tokens + CHUNK, focus_topic=topic)
+
+    assert _isolated.counters["promoted"] == 0
+    assert provider.on("MainThread") > 0
+
+
+def test_explicit_topic_without_frontier_movement_keeps_cached_summaries(engine, _isolated, monkeypatch):
+    view = _view(6)
+    engine._config.background_merge_prep_enabled = True
+    _turn_end(engine, view, tokens_now=engine.threshold_tokens + CHUNK)
+    frontier = _frontier(engine)
+    key = engine._store.db_path, "conv"
+    chain = leaf_prep.ready_chain(*key, frontier)
+    assert chain
+    for index in range(2):
+        engine._dag.add_node(SummaryNode(session_id="S", summary=f"Source {index}", token_count=10))
+    _seed(engine, engine._summary_frontier_nodes())
+
+    with monkeypatch.context() as settings:
+        # A larger foreground chunk keeps this small backlog below the admission minimum.
+        settings.setattr(engine._config, "leaf_chunk_tokens", 4 * CHUNK)
+        engine.compress(view, current_tokens=1, focus_topic="marina")
+
+    assert _frontier(engine) == frontier
+    assert leaf_prep.ready_chain(*key, frontier) == chain
+    assert _isolated.has_cached_merge(*key)
+    assert _isolated.counters["promoted"] == _isolated.counters["wasted"] == 0
+    assert _isolated.counters["published_merges"] == _isolated.counters["dropped_merges"] == 0
+
+    engine.compress(view, current_tokens=engine.threshold_tokens + CHUNK)
+
     assert _isolated.counters["promoted"] > 0
-    published = [
-        node for node in engine._dag.get_session_nodes("S", limit=100_000)
-        if node.source_ids == list(chain[0].covered_store_ids)
-    ]
-    assert len(published) == 1
-    # Expected RED: the current policy publishes old_summary despite the new focus.
-    assert published[0].summary == new_summary
+    assert list(chain[0].covered_store_ids) in _leaf_sources(engine)
 
 
 @pytest.mark.parametrize("field", ["role", "tool_call_id", "tool_calls", "tool_name"])

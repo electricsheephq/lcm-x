@@ -68,6 +68,7 @@ _PER_CONVERSATION = 16
 _PER_PROCESS = 64
 _MERGES_PER_CONVERSATION = 4
 _MERGE_CONVERSATIONS_PER_PROCESS = 64
+_BRAKE_AFTER_PASSES = 2
 _SCAN_LIMIT = 2000
 _MIN_FOREGROUND_SLOTS = 2
 _TURN_MARK_MAX_SECONDS = 3600
@@ -442,6 +443,9 @@ class _LeafPrep:
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
+        self._pass = threading.local()  # .used: per conversation, did this thread's compress() use a prepared leaf
+        # times in a row that a chat's leaves were lost unused; kept by discard(), or any engine's shutdown would end a brake
+        self._refused_passes: OrderedDict[tuple, int] = OrderedDict()
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._quota_until: dict[tuple[str, str], float] = {}  # same identities as _spend_guards
@@ -496,6 +500,9 @@ class _LeafPrep:
                 self.counters["jobs_superseded"] += 1
             self._jobs[job.key] = job
             self.counters["jobs_enqueued"] += 1
+            if len(self._jobs) > _PER_PROCESS:  # the longest waiting chat; its next turn enqueues a new job
+                self._jobs.popitem(last=False)
+                self.counters["jobs_dropped"] += 1
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(
                     target=self._run, name="lcm-leaf-prep", daemon=True
@@ -621,6 +628,8 @@ class _LeafPrep:
             stale = [leaf for leaf in leaves if leaf not in chain]
             if stale:
                 self._remove_locked(key, stale, "frontier_moved")
+                if not chain:  # passes went over the whole chain without looking at it: as useless as a refusal
+                    self._note_refused(key)
             return chain
 
     def peek_leaf_chain(self, job: _Job) -> tuple[PreparedLeaf, ...]:
@@ -635,13 +644,50 @@ class _LeafPrep:
             return tuple(chain)
 
     def reject(self, db_path: str, conversation_id: str, leaves, reason: str) -> None:
+        key = (str(db_path), conversation_id)
         with self._condition:
-            self._remove_locked((str(db_path), conversation_id), list(leaves), reason)
+            self._remove_locked(key, list(leaves), reason)
+        self._note_refused(key)
+
+    def _note_refused(self, key: tuple) -> None:
+        """For the running pass of this thread, settled at its end; the worker finds an overtaken chain after the pass."""
+        if (used := getattr(self._pass, "used", None)) is not None:
+            used.setdefault(key, False)
+        else:
+            self.settle_pass({key: False})
 
     def promoted(self, db_path: str, conversation_id: str, leaf: PreparedLeaf) -> None:
+        key = (str(db_path), conversation_id)
         with self._condition:
-            self._remove_locked((str(db_path), conversation_id), [leaf], None)
+            self._remove_locked(key, [leaf], None)
             self.counters["promoted"] += 1
+        if (used := getattr(self._pass, "used", None)) is not None:
+            used[key] = True
+
+    def settle_pass(self, used: dict[tuple, bool]) -> None:
+        """Count a pass: one that used a leaf ends the brake, the second in a row that only lost leaves starts it.
+        A pass that did neither is not in ``used`` and changes nothing."""
+        with self._condition:
+            for key, was_used in used.items():
+                refused = self._refused_passes.pop(key, 0)
+                if was_used:
+                    if refused >= _BRAKE_AFTER_PASSES:
+                        logger.info("LCM background leaf preparation brake released: conversation=%s", key[1])
+                    continue
+                self._refused_passes[key] = refused + 1
+                if refused + 1 == _BRAKE_AFTER_PASSES:
+                    self.counters["brake_trips"] += 1
+                    logger.info(
+                        "LCM background leaf preparation brake on: conversation=%s refused_passes=%d; "
+                        "one leaf at a time until one is used", key[1], refused + 1,
+                    )
+                if len(self._refused_passes) > _PER_PROCESS:
+                    self._refused_passes.popitem(last=False)
+
+    def _leaf_limit(self, key: tuple) -> int:
+        """How many prepared leaves may wait for this conversation."""
+        with self._condition:
+            return 1 if self._refused_passes.get(key, 0) >= _BRAKE_AFTER_PASSES else _PER_CONVERSATION
 
     def status(self) -> Dict[str, Any]:
         with self._condition:
@@ -654,12 +700,14 @@ class _LeafPrep:
                     for name in (
                         "jobs_enqueued",
                         "jobs_superseded",
+                        "jobs_dropped",
                         "prepared",
                         "promoted",
                         "wasted",
                         "failed",
                         "prep_guard_full",
                         "held_by_spend_guard",
+                        "brake_trips",
                         "prepared_merges",
                         "published_merges",
                         "dropped_merges",
@@ -1107,7 +1155,7 @@ class _LeafPrep:
             safe_end = position + tool_group_safe_end(messages[position:], end - position)
             return leaf_host_unit_end(position, safe_end, len(rows), unit_end) or position
 
-        while freed < need and len(chain) < _PER_CONVERSATION and position < len(rows):
+        while freed < need and len(chain) < self._leaf_limit(job.key) and position < len(rows):
             if self._foreground_active():
                 return
             if _is_stored_preserved_context(rows[position]):
@@ -1383,12 +1431,13 @@ def _merge_call_available(guard) -> bool:
 
 
 class compress_in_flight:
-    """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it.
+    """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it,
+    and settles at its end whether it used or refused the prepared leaves (``settle_pass``).
 
     A context manager rather than a decorator: ``compress`` keeps its own code object and frame, which the
     recorder watches and walks for ``self``."""
 
-    __slots__ = ("_on",)
+    __slots__ = ("_on", "_outer")
 
     def __init__(self, config):
         self._on = bool(getattr(config, "background_leaf_prep_enabled", False))
@@ -1397,12 +1446,16 @@ class compress_in_flight:
         if self._on:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing += 1
+            self._outer = getattr(_LEAF_PREP._pass, "used", None)  # compress() may run inside a pass on this thread
+            _LEAF_PREP._pass.used = {}
         return self
 
     def __exit__(self, *_exc):
         if self._on:
             with _LEAF_PREP._condition:
                 _LEAF_PREP._compressing -= 1
+            used, _LEAF_PREP._pass.used = _LEAF_PREP._pass.used, self._outer
+            _LEAF_PREP.settle_pass(used)
         return False
 
 

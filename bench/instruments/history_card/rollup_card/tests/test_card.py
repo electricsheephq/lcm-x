@@ -23,8 +23,10 @@ def product():
             monkeypatch.setattr(socket.socket, name, forbidden)
         # Prepared tests may run with local edits to the bench.
         run.seam.load_engine(dict(worktree=str(run.ROOT), sha=run.git("rev-parse", "HEAD")), allow_bench_edits=True)
-        from hermes_lcm import tokens
+        from hermes_lcm import rollup_builder, tokens
         monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+        # The prepared faults sit in the model's answers, so every period has to be asked for.
+        monkeypatch.setattr(rollup_builder, "_OWN_TEXT_MAX_TOKENS", 0)
         yield
 
 
@@ -259,7 +261,7 @@ class Prepared:
             raise TimeoutError("prepared lane fault")
         source = "\n".join(user[0].splitlines()[1:-1])
         facts = [f for f in self.manifest["facts"] if f["value"] in source]
-        daily = any(label in system for label in ("Target ~5000 tokens.", "Maximum 2500 tokens.")) and self.arm is not None
+        daily = max_tokens in (10_000, 5_000) and self.arm is not None  # the day build's output limits
         marker = "Filler-only receipt marker." if "Filler-only receipt marker." in source else ""
         if self.copied and self.arm == "on" and daily and marker:
             body = source

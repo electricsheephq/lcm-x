@@ -28,6 +28,9 @@ def engine(tmp_path, monkeypatch, request):
     tokens._count_tokens_cached.cache_clear()
     monkeypatch.setattr(escalation, "_call_llm_for_summary",
                         lambda *args, **kwargs: "Earlier turns retained. Expand for details about: turns")
+    # #3605: a session end waits only 50 ms for our own background writers, then leaves the session unfinished.
+    # Every host from 1.0.3 on starts a new engine for the next chat, so these tests wait for the writers instead.
+    monkeypatch.setattr("hermes_lcm.engine._SESSION_END_BUSY_TIMEOUT_MS", 30_000)
     instance = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"),
                                          fresh_tail_count=2, leaf_chunk_tokens=64,
                                          # The warm-up thread writes to the store: a session end waits only 50 ms for it.
