@@ -143,18 +143,19 @@ def test_a_store_without_summaries_or_messages_is_empty_not_broken(tmp_path, pre
         if profile:  # warmup and the background pass register them before the first summary
             store.register_profile("scope", "mock", 2)
             store.register_profile("scope", "mock", 2, task="chunk")
+            store.ensure_chunk_schema()
 
         def search():
             return [(found.coverage, found.reason) for found in (
                 store.knn([1.0, 0.0], model="scope"), store.knn([1.0, 0.0], model="scope", since=1.0),
-                store.knn_chunks([1.0, 0.0], model="scope"))]
+                store.knn_chunks([1.0, 0.0], model="scope"), store.knn_chunks([1.0, 0.0], model="scope", since=1.0))]
 
-        # Before the first chunk profile there are no chunk tables, and the chunk search asks nothing more.
+        # Without the chunk tables the chunk search asks nothing more.
         assert search() == [("full", "no_summaries_in_scope")] * 2 + [
-            ("full", "no_messages_in_scope") if profile else ("none", None)]
+            ("full", "no_messages_in_scope") if profile else ("none", None)] * 2
         messages.append("s", {"role": "user", "content": "A message without a chunk vector."})
         _add_summary(dag, session_id="s", created_at=2.0)
-        assert search() == [("none", None)] * 3
+        assert search() == [("none", None)] * 4
     finally:
         store.close()
         messages.close()
