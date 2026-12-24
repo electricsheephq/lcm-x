@@ -221,20 +221,27 @@ def test_an_old_item_stays_until_summaries_hold_what_only_it_held(lcm, monkeypat
     assert not native.summaries_replaced_it(chat, view)
 
 
-def test_what_lcmx_wrote_itself_stands_for_no_stored_row(lcm, monkeypatch):
+def test_an_old_item_stays_while_a_single_row_is_hidden(lcm, monkeypatch):
     chat, native = compacts(lcm, monkeypatch), lcm.module("native_compaction")
-    view = chat.compress([{"role": "system", "content": "You are an agent."}, *old_chat(39)], current_tokens=1_200)
-    assert chat._last_compression_status == "compacted" and not items(view)
-    assert [row["role"] for row in view[:2]] == ["system", "user"] and view[1]["content"].startswith("[Recent Summary")
-    view += [{"role": "user", "content": "[q40] next"}, {"role": "assistant", "content": "[a40] answer"},
-             {"role": "assistant", "content": "[sent] parcel"}]
+    calls = [row for n in range(8) for row in (
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}}]},
+        {"role": "tool", "tool_call_id": f"c{n}", "tool_name": "read_file", "content": f"[r{n}] " + "iota kappa " * 90})]
+    view = [{"role": "system", "content": "You are an agent."}, {"role": "user", "content": "[q0] go on"}, *calls]
+    for _ in range(2):
+        view = chat.compress(view, current_tokens=1_200, force=True)
+    # LCM-X keeps the question of a long turn in the list, although a summary covers it already.
+    assert len(view) == 6 and view[1]["content"] == "[q0] go on" and view[2]["content"].startswith("[Recent Summary")
+    view += [{"role": "assistant", "content": "[a0] answer"}, {"role": "assistant", "content": "[sent] parcel"},
+             {"role": "user", "content": "Explain CONTEXT SUMMARY"}]  # a person's words that read like a row of LCM-X
     chat.ingest(view)
     assert native.summaries_replaced_it(chat, view)
-    # One or two stored rows are neither in the list nor in a summary: only the old item tells of them.
-    assert not native.summaries_replaced_it(chat, view[:-1]) and not native.summaries_replaced_it(chat, view[:-2])
-    # Hermes shows two neighbouring answers as one row, with the id of the row it joined.
-    joined = {**view[-2], "content": "[a40] answer\n[sent] parcel", "_absorbed_message_uids": ["sent"]}
-    assert native.summaries_replaced_it(chat, [*view[:-2], joined])
+    # Neither the kept question nor LCM-X's note at the system prompt may stand in for a row that is not in the list.
+    for hidden in (view[-1:], view[-2:], view[-2:-1], view[3:4]):
+        assert not native.summaries_replaced_it(chat, [row for row in view if row not in hidden])
+    # Hermes shows two neighbouring answers as one row; that keeps the item until the row is summarised itself.
+    joined = {**view[-3], "content": "[a0] answer\n[sent] parcel"}
+    assert not native.summaries_replaced_it(chat, [*view[:-3], joined, view[-1]])
 
 
 def test_an_old_item_stays_while_the_user_wants_it(lcm, monkeypatch):

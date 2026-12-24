@@ -131,20 +131,19 @@ def count_the_whole_list(engine: Any, messages: Any, args: tuple, kwargs: dict[s
 
 
 def summaries_replaced_it(engine: Any, messages: list[Any]) -> bool:
-    """Whether the list shows every stored row that has no summary yet. While OpenAI compacted, rows left the list
-    without a summary; until LCM-X has summarised them, only the old item still tells of them.
+    """Whether every stored row that has no summary yet is in the list. While OpenAI compacted, rows left the list
+    without a summary; until LCM-X has summarised them, only the old item still tells of them. In doubt the item stays:
+    a list row counts for the one stored row it is matched to, so a row Hermes joined from two keeps the item.
     This holds an item only while its row is in the list: when a summary or the survival fit takes that row out, the
     item goes with it, covered or not."""
     try:
-        uncovered = engine._store._count_session_rows(
-            ["session_id = ?", "store_id > ?"], [engine._session_id, int(engine._last_compacted_store_id or 0)])
-        # LCM-X's own rows (a summary, its note at the system prompt) show no stored row, a joined row shows several.
-        shown = sum(1 + len(row.get("_absorbed_message_uids") or ()) for row in messages
-                    if not engine._identity_is_lcm_scaffold(row))
+        shown = set(engine._get_store_id_map_for_messages(messages).values())
+        waiting = engine._store.get_range(  # one more than the list could show is enough to know
+            engine._session_id, start_id=int(engine._last_compacted_store_id or 0) + 1, limit=len(messages) + 1)
+        return all(int(row["store_id"]) in shown for row in waiting)
     except Exception as exc:
         logger.debug("LCM-X keeps OpenAI's old item: %s", exc)
         return False
-    return uncovered <= shown
 
 
 def without_old_items(messages: list[Any]) -> list[Any]:
