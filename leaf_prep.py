@@ -500,6 +500,9 @@ class _LeafPrep:
                 self.counters["jobs_superseded"] += 1
             self._jobs[job.key] = job
             self.counters["jobs_enqueued"] += 1
+            if len(self._jobs) > _PER_PROCESS:  # the longest waiting chat; its next turn enqueues a new job
+                self._jobs.popitem(last=False)
+                self.counters["jobs_dropped"] += 1
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(
                     target=self._run, name="lcm-leaf-prep", daemon=True
@@ -697,6 +700,7 @@ class _LeafPrep:
                     for name in (
                         "jobs_enqueued",
                         "jobs_superseded",
+                        "jobs_dropped",
                         "prepared",
                         "promoted",
                         "wasted",
