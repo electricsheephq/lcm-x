@@ -480,7 +480,7 @@ def test_a_compaction_goes_on_after_one_that_was_cut(hermes, monkeypatch, gone, 
 
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 @pytest.mark.parametrize("budget", [8500, 9500, 10500, 11500, 12500, 13500])
-@pytest.mark.parametrize("joined", ["sent", "sent-twice", "questions"])
+@pytest.mark.parametrize("joined", ["sent", "sent-twice", "sent-stored-late", "questions"])
 def test_a_joined_message_goes_into_a_summary_with_all_its_rows_or_not_at_all(tmp_path, monkeypatch, joined, budget, mode):
     """Hermes shows sent messages and the call after them, or questions without an answer, as one message; its rows are stored
     one by one. What a compaction takes out of the list is in a summary, also when the summary ends beside such a message."""
@@ -492,8 +492,10 @@ def test_a_joined_message_goes_into_a_summary_with_all_its_rows_or_not_at_all(tm
     if joined == "questions":
         parts = [*hermes.stopped(1), *hermes.stopped(1), *hermes.talk()[:1]]
     else:
-        question, call, result, _answer = hermes.turn()
+        (question, call, result, _answer), before = hermes.turn(), hermes.loaded()
         parts = [*(hermes.row("assistant", "[sent] the parcel is at the door" + hermes.more) for _ in range(1 + (joined == "sent-twice"))), {**call, "content": ""}]
+        if joined == "sent-stored-late":  # the list of the turn came first, without the message that was sent into it
+            hermes.engine.ingest([*before, question, parts[-1], result])
         hermes.write(question, *parts, result)
         hermes.engine.on_turn_complete(hermes.loaded(), turn_id="cut", interrupted=True)
     compared()
