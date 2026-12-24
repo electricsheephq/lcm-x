@@ -21,14 +21,15 @@ to answer-quality gains at this configuration.
 | temporal | 41.7 | 42.7 | 43.8 | +1.0 | ✓ |
 | world-knowledge | 69.7 | 69.6 | 69.8 | −0.1 | ✓ |
 
-**Correction (2026-10-28):** this table first gave F48's adversarial baseline as 28.7. That is the category floor (32.7 − 4.0), not F48's banked 32.7 (F48 §3; RUN-SHEET-LOCOMO-C2-B3A). Against 32.7 the change is −2.4 (A) and −2.2 (A′): inside the −4.0 floor, so the verdict and the floor check are unchanged. §3 took its "≤ +1.6pt" from the same wrong row; the largest gain of arm A is +1.0 (temporal).
+**Correction (2026-12-25):** this table first gave F48's adversarial baseline as 28.7. That is the category floor (32.7 − 4.0), not F48's banked 32.7 (F48 §3; RUN-SHEET-LOCOMO-C2-B3A). Against 32.7 the change is −2.4 (A) and −2.2 (A′): inside the −4.0 floor, so the verdict and the floor check are unchanged. §3 took its "≤ +1.6pt" from the same wrong row; the largest gain is +1.0 in arm A and +2.1 in arm A′, both temporal.
 
 A/A′: spread 0.35pt aggregate; per-question discordance 71/1986 (3.58%) — consistent with the
 F48-era churn class (3.47%). Provenance both arms: frozen codex-cli 0.148.0, gpt-5.6-sol
 answer(medium)/judge(low), modelExplicit, isolated; 1,986/1,986 rows each, zero missing.
 
 ## 3. Why delivery gains didn't convert (registered-hypothesis disposition)
-The fusion-sim predicted single-hop/multi-hop/world gains; measured deltas are ≤ +1.0pt with
+The fusion-sim predicted single-hop/multi-hop/world gains; measured deltas are ≤ +1.0pt in arm A
+(≤ +2.1pt in arm A′) with
 single-hop mildly NEGATIVE — the retrieval-delivery improvements FTS-ON provides on paper are
 already answerable from the vector arm's context at this corpus/config, and the fts arm's
 literal-match wins land on rows the answerer already gets right (or wrong for reasons upstream
