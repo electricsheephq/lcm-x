@@ -193,6 +193,19 @@ def test_a_reset_that_keeps_the_summaries_keeps_the_position(open_engine, calls)
     assert [node.source_ids for node in engine._dag.get_session_nodes(SESSION)] == [[1, 2, 3, 4, 5], [6, 7]]
 
 
+def test_position_stays_below_a_message_that_is_in_no_summary(open_engine, calls):  # noqa: F811
+    """Two windows wrote into one session: the gateway keeps its own last message, not yet summarised, in reach."""
+    gateway, window = open_engine(), open_engine()
+    bind(gateway, DESKTOP)
+    gateway.ingest(list(EARLY))
+    window.on_session_start(SESSION, conversation_id=SESSION, platform="gui", context_length=200_000)
+    late = [window._store.append(SESSION, dict(row), conversation_id=SESSION) for row in LATER]
+    window._dag.add_node(SummaryNode(session_id=SESSION, depth=0, summary="Cobalt summary.", source_ids=late, source_type="messages"))
+    again = open_engine()
+    bind(again, DESKTOP)
+    assert again._lifecycle.get_by_conversation(DESKTOP).current_frontier_store_id == 0
+
+
 def test_a_summary_of_another_conversation_moves_no_position(open_engine):  # noqa: F811
     """Without proof the summaries that a session has under another conversation say nothing about this one."""
     first = open_engine()

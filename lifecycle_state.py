@@ -471,7 +471,9 @@ class LifecycleStateStore:
             """,
             {"session": session_id, "conversation": state.conversation_id, "names": json.dumps(names)},
         ).fetchone()
-        if (reached or 0) <= state.current_frontier_store_id:
+        # A message of this conversation that is in no summary yet stays above the position, as in a chat of two windows.
+        if (reached or 0) <= state.current_frontier_store_id or select_unpublished_provisional_rows(
+                self._conn, "store_id", session_id, [state.conversation_id], state.current_frontier_store_id, reached, 1):
             return state
         return self.advance_frontier(state.conversation_id, session_id, reached) or state
 
