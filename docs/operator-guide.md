@@ -1599,6 +1599,10 @@ chat without a summary stay out of the branch's view, and a search in the
 branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
 
+The summary a branch starts with stays in view and goes into the branch's own
+next summary. It still belongs to the first chat: `lcm_expand` cannot open its
+number from the branch.
+
 LCM-X now needs its summary model in these chats. While that model is down,
 older messages leave the request without a summary until it works again, as
 with any other provider. OpenAI's compaction no longer steps in. The
