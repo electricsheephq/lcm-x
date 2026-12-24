@@ -167,7 +167,11 @@ def test_provider_that_is_not_set_up_is_not_a_cut(recall_engine, monkeypatch, to
 
 
 @pytest.mark.parametrize("tool", ["recall", "semantic", "hybrid"])
-@pytest.mark.parametrize(("status", "cut"), [(401, False), (403, False), (404, False), (429, True), (503, True)])
+@pytest.mark.parametrize(("status", "cut"), [
+    (401, False), (403, False), (404, False),
+    # About one question (a text that is too long) or passing by itself, not about the setup.
+    (400, True), (424, True), (429, True), (503, True),
+])
 def test_provider_that_refuses_is_not_a_cut_but_a_busy_one_is(recall_engine, monkeypatch, tool, status, cut):  # noqa: F811
     config = recall_engine._config
     config.embedding_provider, config.embedding_model = "openai-compatible", "some-model"

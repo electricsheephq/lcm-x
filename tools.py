@@ -2350,13 +2350,16 @@ def _lcm_grep_resolve_provider(
 
 
 def _meaning_search_not_possible(exc: Exception, config: Any, provider_name: str = "") -> bool:
-    """Whether a search by meaning could not start or was refused, so that asking again cannot help."""
+    """Whether a search by meaning is not set up, or its key or address was refused, so that asking again cannot help.
+
+    Any other refusal is about one question (400 for a text that is too long) or passes by itself.
+    """
     if isinstance(exc, (TimeoutError, _WorkerCapacityError)):
         return False
     status = getattr(exc, "status_code", None) or getattr(exc, "last_status", None) or 0
     if (isinstance(exc, (ProviderUnavailable, ProviderNotWarmedUp)) or getattr(exc, "kind", None) == "auth"
             or str(exc).startswith("local semantic recall ")
-            or (400 <= status < 500 and status not in {408, 429})):
+            or status in {401, 403, 404}):
         return True
     config = copy.copy(config)
     config.embedding_provider = provider_name or config.embedding_provider
