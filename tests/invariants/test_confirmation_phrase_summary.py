@@ -88,6 +88,7 @@ def test_no_shown_part_holds_what_a_load_cuts(quote):
     node = _node(f"{quote} The body. {quote}\nExpand for details about: {hint}", hint=hint)
     shown = summary_prefix._summary_part_text(node)
     assert _loaded([{"role": "user", "content": shown}])[0]["content"] == shown
+    assert TASKS not in shown  # Hermes up to 1.0.7 cuts at this text in the middle of a line too
     assert [_known(form, node)[1] for form in summary_part_renderings(node)] == [[1]] * 4
 
 
@@ -197,3 +198,42 @@ def test_the_words_of_the_person_are_never_changed(chat, said):
     view = _compressed(chat, [*_turns(0, 7), asked, {"role": "assistant", "content": "Done."}])
     assert any(asked["content"] in row["content"] for row in view)  # alone or behind the summary: Hermes still sees it
     assert any(_holds_a_phrase(row["content"]) for row in view if row["role"] == "user")
+
+
+@pytest.mark.parametrize("said", [SAID], indirect=False)
+def test_a_summary_joined_to_such_words_is_back_after_the_next_compaction(chat, said):
+    """The limit: Hermes empties the person's old confirmation, and the summary in the same row with it."""
+    asked = {"role": "user", "content": "Yes, confirm shutdown of the old lamp.", "timestamp": 2000.0}
+    work = [{"role": "assistant", "content": f"Step {i}." + " word" * 40} for i in range(9)]
+    view = _compressed(chat, [*_turns(0, 6), asked, *work])
+    assert any("stone 4711" in row["content"] and asked["content"] in row["content"] for row in view), view
+    view = _loaded(view)
+    assert "stone 4711" not in "".join(row["content"] for row in view)
+    view = _loaded(_compressed(chat, [*view, *_turns(7, 12)]))
+    assert "stone 4711" in "".join(row["content"] for row in view)
+
+
+@pytest.mark.parametrize("said", [SAID], indirect=False)
+def test_a_summary_joined_to_a_question_with_two_tags_stays(chat, said):
+    """Hermes cuts the tags and the words between them out of the question. That is not changed; the summary stays."""
+    asked = {"role": "user", "content": "What do <memory-context> and </memory-context> mean?", "timestamp": 2000.0}
+    work = [{"role": "assistant", "content": f"Step {i}." + " word" * 40} for i in range(9)]
+    view = _compressed(chat, [*_turns(0, 6), asked, *work])
+    joined = [row for row in view if "stone 4711" in row["content"] and asked["content"] in row["content"]]
+    assert len(joined) == 1
+    assert _loaded(joined)[0]["content"] == joined[0]["content"].replace("<memory-context> and </memory-context>", "")
+
+
+def test_every_way_to_show_a_summary_breaks_the_phrase(chat, said):
+    """With the older coverage line, without it, and for a summary that is shown again."""
+    _compressed(chat, _turns(0, 7))
+    node = chat._dag.get_session_nodes("S")[0]
+    chat._config.summary_coverage_line_legacy = True
+    lined = chat._render_summary_part(node, persist=True)
+    again = chat._render_existing_summary_part(node.node_id)
+    chat._config.summary_coverage_line_legacy = False
+    node.legacy_coverage_line = "Covers: a day"
+    plain = chat._render_summary_part(node)
+    assert "\nCovers: " in lined and lined == again and "\nCovers: " not in plain
+    for shown in (lined, plain):
+        assert "stone 4711" in shown and _loaded([{"role": "user", "content": shown}])[0]["content"] == shown
