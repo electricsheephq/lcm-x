@@ -17,13 +17,15 @@ import struct
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from operator import not_
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator, Optional, Sequence
 
 from .config import LCMConfig
@@ -41,7 +43,7 @@ from .db_bootstrap import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error
-from .store import _hidden_copy_clause, _message_event_time_sql
+from .store import _EVENT_TIME_LATE_TOLERANCE_S, _hidden_copy_clause, _message_event_time_sql
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +139,23 @@ _SCAN_ALL_ROWS = -1
 # (observed failure at ~33k ids). Candidate id resolution loads ids into a temp
 # table in bounded chunks and JOINs instead, so it scales past that limit.
 _ID_INSERT_CHUNK = 500
+
+# A full scan lets SQLite join the vectors of one piece into ONE row: Python takes and
+# gives back its lock at every row it fetches, and 270,000 rows cost seconds.
+# Measured with 1,024 numbers per vector: larger pieces and more readers are slower.
+_PIECE_BYTES = 2 * 2**20
+_PIECE_READERS = 2
+_ONE_READER_BYTES = 16 * 2**20  # Up to this size a second reader costs more than it saves.
+# The reading stops this long before the deadline (at most a tenth of the time left), so
+# that the best vectors found so far can still be checked and returned.
+_PIECE_RESERVE_S = 0.6
+# The last bits of a matrix product depend on the rows that share it: by less than this.
+_SCORE_MARGIN = 1e-6
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
+
+
+def _is_interrupt(exc: BaseException) -> bool:
+    return getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
 
 
 class _UnverifiableProvenance(RuntimeError):
@@ -331,6 +349,7 @@ class VectorStore:
     # matrix across BOTH arms and across calls once the store is pooled, without
     # letting distinct candidate sets grow the cache without bound (sprint-opt-6).
     _MATRIX_CACHE_MAX_ENTRIES = 4
+    _piece_warning_given = False
 
     def __init__(
         self,
@@ -1411,6 +1430,20 @@ class VectorStore:
             args.append(float(bound))
         return where, args
 
+    def _fetch_ids(self, sql: str, args: Sequence[Any], *, one_row: bool) -> list[str]:
+        """The single id column of ``sql``, in its order; ``one_row``: joined by SQLite, fetched once."""
+        if one_row:
+            try:
+                packed = self._conn.execute(
+                    f"WITH ids(id) AS ({sql}) SELECT json_group_array(id) FROM ids", args
+                ).fetchone()[0]
+                return [str(value) for value in json.loads(packed)]
+            except (sqlite3.Error, MemoryError, ValueError) as exc:
+                if _is_interrupt(exc):
+                    raise
+                # Too long, or an id that JSON cannot hold: fetch the rows, or meet the same error.
+        return [str(row[0]) for row in self._conn.execute(sql, args).fetchall()]
+
     def _bounded_candidate_ids(
         self,
         identity_hash: str,
@@ -1421,6 +1454,7 @@ class VectorStore:
         source: str | None,
         limit: int,
         require_vector: bool = False,
+        one_row: bool = False,
     ) -> list[str]:
         """Enumerate at most ``limit`` live candidate ids, most-recent first.
 
@@ -1482,7 +1516,7 @@ class VectorStore:
                 if conversation_table is not None
                 else ""
             )
-            rows = self._conn.execute(
+            bounded_ids = self._fetch_ids(
                 f"""
                 SELECT m.embedded_id
                 FROM lcm_embedding_meta m
@@ -1493,8 +1527,8 @@ class VectorStore:
                 LIMIT ?
                 """,
                 args,
-            ).fetchall()
-        bounded_ids = [str(row[0]) for row in rows]
+                one_row=one_row,
+            )
         if source and bounded_ids:
             with self._temp_id_table(bounded_ids) as table:
                 allowed = self._source_allowed_ids(table, source)
@@ -2317,6 +2351,17 @@ class VectorStore:
             )
 
         probe = probe_window if time_filtered else None
+        compact = numpy is not None and self._has_binary(identity, chunk=False)
+        in_pieces = (
+            full_scan and not compact
+            and not self._scan_bounds_requested(scan_max_rows, scan_budget_s)
+            and self._reads_pieces(numpy, dtype)
+        )
+        if in_pieces and summary_columns and not time_filtered and conversation_ids is None and source is None:
+            whole = self._search_whole_corpus(numpy, identity, dim, query, k, chunk=False, deadline=deadline)
+            if whole is not None:
+                return whole
+            in_pieces = False
 
         # Two-stage full-corpus path when this identity's sign-bit prescreen is a
         # COMPLETE mirror of its vectors. A partial binary corpus (FIX 1) stays on
@@ -2326,7 +2371,7 @@ class VectorStore:
         # hard bound also routes to the exact path, which is the only one that
         # can enforce and disclose it.
         if (
-            numpy is not None
+            compact
             and source is None
             and not self._scan_bounds_requested(scan_max_rows, scan_budget_s)
             and self._binary_fully_synced(identity, chunk=False)
@@ -2391,7 +2436,8 @@ class VectorStore:
         # entire identity on every request.
         try:
             probed_ids, empty_result = self._read_candidate_window(
-                lambda reader: find_candidates(reader, since, until, limit=probe_limit),
+                lambda reader: find_candidates(
+                    reader, since, until, limit=probe_limit, **({"one_row": True} if in_pieces else {})),
                 scan_deadline,
                 probe=probe,
                 conversation_ids=conversation_ids,
@@ -2449,7 +2495,10 @@ class VectorStore:
                     for vector in vectors
                 ]
 
-        candidates, scanned_rows, stopped_early = self._scan_ranked(
+        found = self._search_in_pieces(
+            numpy, identity, dim, query, k, chunk=False, deadline=deadline, ids=scan_ids,
+        ) if in_pieces else None
+        candidates, scanned_rows, stopped_early = found or self._scan_ranked(
             candidate_ids=scan_ids,
             batch_rows=max(1, self.bounded_scan_rows),
             budget_s=scan_budget_s,
@@ -2464,6 +2513,194 @@ class VectorStore:
             if not stopped_early:
                 total = self._count_embedded_vectors(identity, chunk=False)
         return KNNResult(candidates, coverage=coverage, scanned=scanned, total=total)
+
+    # -- Full scans in few large reads ----------------------------------------
+
+    def _reads_pieces(self, numpy: Any, dtype: str) -> bool:
+        """Whether SQLite can join this store's vectors and private connections see all of them."""
+        db_path = str(self.db_path)
+        return (
+            numpy is not None and dtype == _VECTOR_DTYPE
+            and db_path != ":memory:" and not db_path.startswith("file:")
+            and not self._conn.in_transaction
+            and self._conn.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
+        )
+
+    def _search_whole_corpus(
+        self, numpy: Any, identity: str, dim: int, query: Sequence[float], k: int,
+        *, chunk: bool, deadline: float | None,
+    ) -> KNNResult | None:
+        """Unfiltered search without a candidate list; None: the row-by-row path answers (and names the coverage)."""
+        found = self._search_in_pieces(numpy, identity, dim, query, k, chunk=chunk, deadline=deadline)
+        if found is None:
+            return None
+        ranked, scanned, stopped = found
+        if stopped:
+            return KNNResult(ranked, coverage="bounded", scanned=scanned)
+        return KNNResult(ranked, coverage="full") if ranked else None
+
+    def _search_in_pieces(
+        self, numpy: Any, identity: str, dim: int, query: Sequence[float], k: int,
+        *, chunk: bool, deadline: float | None, ids: Sequence[str] | None = None,
+    ) -> tuple[list[tuple[str, float, str]], int, bool] | None:
+        """``_scan_ranked`` over ``ids``, or over every stored vector, with one fetched row per piece.
+
+        None when a piece could not be read: a damaged vector, a value too big, no memory.
+        The caller then scans row by row within the same deadline.
+        """
+        remaining = 5.0 if deadline is None else deadline - _monotonic()
+        if remaining <= 0:
+            return [], 0, True
+        stop_at = None if deadline is None else deadline - min(_PIECE_RESERVE_S, remaining * 0.1)
+        table, key = ("lcm_chunk_vectors", "chunk_id") if chunk else ("lcm_embedding_vectors", "embedded_id")
+        piece_rows = max(1, _PIECE_BYTES // (dim * 4))
+        query_array = numpy.asarray(query, dtype=numpy.float32)
+        connections: list[sqlite3.Connection] = []
+        pending: deque[tuple[str, tuple[Any, ...]]] = deque()
+        scored: list[tuple[Any, Any]] = []
+
+        def connect() -> tuple[sqlite3.Connection, Any]:
+            conn = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=remaining, check_same_thread=False,
+            )
+            connections.append(conn)
+            conn.execute("BEGIN")
+            return conn, conn.execute(
+                "SELECT data_version FROM lcm_embedding_profile WHERE identity_hash = ?", (identity,)
+            ).fetchone()
+
+        def score_pieces(conn: sqlite3.Connection) -> None:
+            while pending and (stop_at is None or _monotonic() < stop_at):
+                try:
+                    piece = pending.popleft()
+                except IndexError:  # The other reader took the last one.
+                    return
+                try:
+                    rowids, vectors = self._read_piece(numpy, conn, "v.rowid", *piece, dim)
+                    scores = vectors @ query_array
+                    if not numpy.isfinite(scores).all():
+                        raise ValueError("a stored vector holds a value that is not a number")
+                    scored.append((numpy.asarray(rowids, dtype=numpy.int64), scores))
+                except BaseException as exc:
+                    if _is_interrupt(exc):
+                        pending.appendleft(piece)
+                        return
+                    pending.clear()  # The other reader stops too.
+                    raise
+
+        everyone = SimpleNamespace(interrupt=lambda: [conn.interrupt() for conn in tuple(connections)])
+        try:
+            with _interrupt_read_on_deadline(everyone, stop_at):
+                first, version = connect()
+                if ids is None:
+                    # Two lookups: min() and max() in one SELECT would walk the table.
+                    low, high = first.execute(
+                        f"SELECT (SELECT min(rowid) FROM {table}), (SELECT max(rowid) FROM {table})").fetchone()
+                    rows = 0 if low is None else high - low + 1
+                    # Newest first: a scan that is cut short has seen the newest vectors.
+                    pending.extend(
+                        (f"{table} v WHERE v.rowid BETWEEN ? AND ? AND v.identity_hash = ?",
+                         (top - piece_rows + 1, top, identity))
+                        for top in range(high or 0, (high or 0) - rows, -piece_rows)
+                    )
+                else:
+                    rows = len(ids)
+                    pending.extend(
+                        (f"json_each(?) t CROSS JOIN {table} v ON v.{key} = t.value AND v.identity_hash = ?",
+                         (json.dumps(ids[start:start + piece_rows]), identity))
+                        for start in range(0, rows, piece_rows)
+                    )
+                readers = [first]
+                if rows * dim * 4 > _ONE_READER_BYTES:
+                    # All readers must see one state of the vectors, and every vector write raises
+                    # data_version. Else a row number given again could carry another vector's score.
+                    others = [connect() for _ in range(_PIECE_READERS - 1)]
+                    readers += [conn for conn, seen in others if seen == version]
+                if len(readers) == 1:
+                    score_pieces(first)
+                else:
+                    with ThreadPoolExecutor(len(readers), thread_name_prefix="lcm-vector-read") as pool:
+                        for reading in [pool.submit(score_pieces, conn) for conn in readers]:
+                            reading.result()
+            stopped = bool(pending)
+            scanned = sum(len(rowids) for rowids, _scores in scored)
+            if ids is not None and not stopped:
+                scanned = len(ids)
+            if not scored:
+                return [], scanned, stopped
+            with _interrupt_read_on_deadline(first, deadline):
+                return self._rank_pieces(
+                    numpy, first, identity, dim, query, k, scored, piece_rows, chunk=chunk), scanned, stopped
+        except (sqlite3.Error, MemoryError, ValueError, RuntimeError, OSError) as exc:
+            if _is_interrupt(exc):
+                return [], sum(len(rowids) for rowids, _scores in scored), True
+            if not self._piece_warning_given:
+                self._piece_warning_given = True
+                logger.warning("Vectors could not be read in large pieces, reading them row by row: %s", exc)
+            return None
+        finally:
+            for conn in connections:
+                conn.close()
+
+    @staticmethod
+    def _read_piece(
+        numpy: Any, conn: sqlite3.Connection, head: str, source: str, args: Sequence[Any], dim: int,
+    ) -> tuple[list[Any], Any]:
+        """``head`` of every vector ``v`` in ``source`` and their matrix, fetched as one row."""
+        heads, joined, damaged = conn.execute(
+            f"""SELECT json_group_array({head}), CAST(group_concat(v.vec, '') AS BLOB),
+                       sum(typeof(v.vec) <> 'blob' OR length(v.vec) <> {dim * 4}) FROM {source}""",
+            args,
+        ).fetchone()
+        if damaged:
+            raise ValueError("a stored vector has a wrong length")
+        heads = json.loads(heads)
+        return heads, numpy.frombuffer(joined or b"", dtype=numpy.dtype("<f4")).reshape(len(heads), dim)
+
+    def _rank_pieces(
+        self, numpy: Any, conn: sqlite3.Connection, identity: str, dim: int, query: Sequence[float], k: int,
+        scored: Sequence[tuple[Any, Any]], piece_rows: int, *, chunk: bool,
+    ) -> list[tuple[str, float, str]]:
+        """Best ``k`` rows that may be shown, scored again one by one.
+
+        Only the best rows are looked up in the tables that say whether a source is archived,
+        deleted or suppressed. The second score does not depend on the piece a vector came in,
+        so equal vectors tie and the newest comes first.
+        """
+        if chunk:
+            head = "json_array(v.rowid, v.chunk_id, 'chunk')"
+            source = """json_each(?) t CROSS JOIN lcm_chunk_vectors v ON v.rowid = t.value
+                CROSS JOIN lcm_chunk_meta m ON m.chunk_id = v.chunk_id AND +m.identity_hash = v.identity_hash
+                CROSS JOIN messages s ON s.store_id = m.store_id
+                WHERE v.identity_hash = ? AND m.archived = 0"""
+        else:
+            # "+": else SQLite may walk every row of the identity for each vector.
+            head = "json_array(v.rowid, v.embedded_id, m.embedded_kind)"
+            source = """json_each(?) t CROSS JOIN lcm_embedding_vectors v ON v.rowid = t.value
+                CROSS JOIN lcm_embedding_meta m ON m.embedded_id = v.embedded_id AND +m.identity_hash = v.identity_hash
+                CROSS JOIN summary_nodes s ON s.node_id = CAST(m.embedded_id AS INTEGER)
+                WHERE v.identity_hash = ? AND m.archived = 0"""
+            if "suppressed_at" in self._table_columns("summary_nodes"):
+                source += " AND s.suppressed_at IS NULL"
+        rowids = numpy.concatenate([part[0] for part in scored])
+        scores = numpy.concatenate([part[1] for part in scored])
+        exact_query = numpy.asarray(query, dtype=numpy.float64)
+        take = max(4 * k, 200)
+        while True:
+            everything = take >= len(scores)
+            edge = -numpy.inf if everything else numpy.partition(scores, len(scores) - take)[len(scores) - take]
+            near = rowids[scores >= edge - _SCORE_MARGIN].tolist()
+            best: list[tuple[int, str, float, str]] = []
+            for start in range(0, len(near), piece_rows):
+                heads, vectors = self._read_piece(
+                    numpy, conn, head, source, (json.dumps(near[start:start + piece_rows]), identity), dim)
+                exact = (vectors.astype(numpy.float64) * exact_query).sum(axis=1)
+                best.extend((int(row[0]), str(row[1]), float(score), str(row[2])) for row, score in zip(heads, exact))
+            inside = set(rowids[scores >= edge].tolist())
+            if everything or sum(row[0] in inside for row in best) >= k:
+                best.sort(key=self._rank_key)
+                return [(ident, score, kind) for _rowid, ident, score, kind in best[:k]]
+            take *= 8  # Too many of them are hidden.
 
     def _scan_limits(
         self, *, full_scan: bool, scan_max_rows: int
@@ -2787,6 +3024,31 @@ class VectorStore:
             )
         """)
 
+    def _recent_chunk_source(self, since: float) -> tuple[str, list[object]] | None:
+        """Chunks that ``since`` can pass, led by the messages written then; None when those are many.
+
+        A trusted event time is at most the tolerance later than the write, so no message
+        written before that passes. The caller's exact filter still judges every row.
+        """
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_ts'"
+        ).fetchone() is None:
+            return None
+        # One index seek per session: older messages are not even counted.
+        recent = """WITH RECURSIVE sessions(id) AS (
+                    SELECT min(session_id) FROM messages
+                    UNION ALL SELECT (SELECT min(session_id) FROM messages WHERE session_id > sessions.id)
+                    FROM sessions WHERE sessions.id IS NOT NULL)
+                SELECT r.store_id FROM sessions CROSS JOIN messages r INDEXED BY idx_msg_session_ts
+                WHERE r.session_id = sessions.id AND r.timestamp >= ?"""
+        written = since - _EVENT_TIME_LATE_TOLERANCE_S - 1  # A second more: the filter's sum can round up.
+        few = self._conn.execute(
+            f"SELECT (SELECT count(*) FROM ({recent})) * 4 < (SELECT max(rowid) FROM lcm_chunk_meta)", (written,)
+        ).fetchone()[0]
+        return (f"""({recent}) recent
+                CROSS JOIN lcm_chunk_meta cm ON cm.store_id = recent.store_id
+                CROSS JOIN messages m ON m.store_id = cm.store_id""", [written]) if few else None
+
     def _bounded_chunk_candidate_ids(
         self,
         identity_hash: str,
@@ -2800,6 +3062,7 @@ class VectorStore:
         hide_copies_same_observed_at: bool = False,
         require_vector: bool = False,
         has_observed_at: bool = True,
+        one_row: bool = False,
     ) -> list[str]:
         """Enumerate at most ``limit`` live chunk ids, most-recent-message first.
 
@@ -2847,25 +3110,29 @@ class VectorStore:
                 where.append(clause)
                 args.extend(copy_args)
         args.append(int(limit))
+        chunk_source = """lcm_chunk_meta cm
+                JOIN messages m ON m.store_id = cm.store_id"""
+        if one_row and since is not None:
+            chunk_source, source_args = self._recent_chunk_source(float(since)) or (chunk_source, [])
+            args = [*source_args, *args]
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = m.session_id"
                 if conversation_table is not None
                 else ""
             )
-            rows = self._conn.execute(
+            return self._fetch_ids(
                 f"""
                 SELECT cm.chunk_id
-                FROM lcm_chunk_meta cm
-                JOIN messages m ON m.store_id = cm.store_id
+                FROM {chunk_source}
                 {conversation_join}
                 WHERE {' AND '.join(where)}
                 {order_sql}
                 LIMIT ?
                 """,
                 args,
-            ).fetchall()
-        return [str(row[0]) for row in rows]
+                one_row=one_row,
+            )
 
     def _load_chunk_vectors_for_ids(
         self,
@@ -3084,6 +3351,22 @@ class VectorStore:
             return find_candidates(reader, None, None, limit=1, require_vector=True)
 
         probe = probe_window if time_filtered else None
+        unfiltered = (
+            not time_filtered
+            and conversation_ids is None and source is None
+            and not hide_copies
+        )
+        compact = numpy is not None and self._has_binary(identity, chunk=True)
+        in_pieces = (
+            full_scan and not compact
+            and not self._scan_bounds_requested(scan_max_rows, scan_budget_s)
+            and self._reads_pieces(numpy, dtype)
+        )
+        if in_pieces and message_columns and unfiltered:
+            whole = self._search_whole_corpus(numpy, identity, dim, query, k, chunk=True, deadline=deadline)
+            if whole is not None:
+                return whole
+            in_pieces = False
 
         # Two-stage full-corpus path when this chunk identity's sign-bit prescreen
         # is a COMPLETE mirror of its vectors (FIX 1 — a partial binary corpus
@@ -3093,15 +3376,10 @@ class VectorStore:
         # bound routes to the exact path, which is the only one that can enforce
         # and disclose it.
         if (
-            numpy is not None
+            compact
             and not self._scan_bounds_requested(scan_max_rows, scan_budget_s)
             and self._binary_fully_synced(identity, chunk=True)
         ):
-            unfiltered = (
-                not time_filtered
-                and conversation_ids is None and source is None
-                and not hide_copies
-            )
             try:
                 (binary_ids, binary_matrix), empty_result = self._read_knn_binary_matrix(
                     identity,
@@ -3164,7 +3442,8 @@ class VectorStore:
             )
         try:
             probed_ids, empty_result = self._read_candidate_window(
-                lambda reader: find_candidates(reader, since, until, limit=probe_limit),
+                lambda reader: find_candidates(
+                    reader, since, until, limit=probe_limit, **({"one_row": True} if in_pieces else {})),
                 scan_deadline,
                 probe=probe,
                 conversation_ids=conversation_ids,
@@ -3207,7 +3486,10 @@ class VectorStore:
                     for vector in vectors
                 ]
 
-        candidates, scanned_rows, stopped_early = self._scan_ranked(
+        found = self._search_in_pieces(
+            numpy, identity, dim, query, k, chunk=True, deadline=deadline, ids=scan_ids,
+        ) if in_pieces else None
+        candidates, scanned_rows, stopped_early = found or self._scan_ranked(
             candidate_ids=scan_ids,
             batch_rows=max(1, self.bounded_scan_rows),
             budget_s=scan_budget_s,
