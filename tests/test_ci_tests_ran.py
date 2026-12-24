@@ -5,10 +5,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import pytest
 
+from scripts.ci import collect_test_shards
 from scripts.ci.check_tests_ran import changed_tests, check
 
 
@@ -324,7 +326,33 @@ def test_workflow_requires_every_report_without_changing_test_selection():
     assert '-q -m "not latency" -n 4 -o junit_family=xunit1' in workflow
     assert 'tests/test_embedding_privacy.py -q -m "not latency" -o junit_family=xunit1' in workflow
     assert "needs: [test, test-312, test-313, test-314, bench-test-root]" in workflow
-    assert "reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4}/main.xml" in workflow
     assert "reports/test-{3.11,3.12,3.13,3.14}/privacy.xml" in workflow
     assert "shard-{n}/collection.txt" in workflow
     assert "if-no-files-found: error" in workflow
+
+
+def test_workflow_uses_one_shard_count_everywhere():
+    """A shard without a job, or a job without evidence, would leave tests unrun and still look green."""
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+    count = int(re.search(r"^ +PYTEST_SHARD_COUNT: (\d+)$", workflow, re.MULTILINE)[1])
+    numbers = [str(number) for number in range(1, count + 1)]
+    assert re.findall(r"^ +shard: \[(.*)\]$", workflow, re.MULTILINE) == [", ".join(numbers)] * 4
+    assert workflow.count(f"matrix.shard }}}}/{count})") == 4
+    assert f"for n in range(1, {count + 1})}}" in workflow
+    assert f"reports/test-{{3.11,3.12,3.13,3.14}}/shard-{{{','.join(numbers)}}}/main.xml" in workflow
+
+
+@pytest.mark.parametrize("count", [None, 12])
+def test_collector_puts_every_test_into_exactly_one_shard(tmp_path, monkeypatch, count):
+    monkeypatch.setenv("PYTEST_SHARD_DIR", str(tmp_path / "shards"))
+    monkeypatch.setenv("PYTEST_SHARD_FINGERPRINT", str(tmp_path / "collection.txt"))
+    if count:
+        monkeypatch.setenv("PYTEST_SHARD_COUNT", str(count))
+    else:
+        monkeypatch.delenv("PYTEST_SHARD_COUNT", raising=False)
+    nodeids = [f"tests/test_{number:03}.py::test" for number in range(101)]
+    collect_test_shards.pytest_collection_finish(SimpleNamespace(items=[SimpleNamespace(nodeid=nodeid) for nodeid in nodeids]))
+    shards = sorted((tmp_path / "shards").iterdir())
+    assert len(shards) == (count or 4)
+    assert sorted(line for shard in shards for line in shard.read_text().splitlines()) == nodeids
+    assert (tmp_path / "collection.txt").read_text().startswith("101 ")
