@@ -235,14 +235,14 @@ def test_interrupt_goes_up_and_nothing_runs_after_it(store, monkeypatch):
 @pytest.mark.parametrize("options", [
     {}, {"exclude_session_ids": {"other"}}, {"session_id": "small"}, {"time_from": T0 + 1e6}], ids=str)
 def test_message_rows_looked_up_do_not_grow_with_the_matches(tmp_path, monkeypatch, options):
-    """Counted, not timed: a filter that every row passes counts each message row the ranking looks up."""
+    """Counted, not timed: a first filter that every row passes counts each message row the ranking looks up."""
     counts = []
     for matches in (300, 3000):
         late = [(*row[:5], T0 + 2e6, None) for row in _varied(40, "small")]
         store = _open(tmp_path / f"{matches}.db", monkeypatch, _varied(matches) + late)
         seen = []
         store.connection.create_function("looked_up", 1, lambda store_id: seen.append(store_id) or 1)
-        monkeypatch.setattr(sm, "_source_filter_clause", lambda *a: ("looked_up(m.store_id)", []))
+        monkeypatch.setattr(sm, "exclude_head_copies", lambda where, *a: where.append("looked_up(m.store_id)"))
         try:
             assert len(store.search("alpha beta", limit=5, sort="relevance", **options)) == 5
         finally:
