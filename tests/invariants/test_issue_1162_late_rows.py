@@ -157,27 +157,26 @@ def test_a_late_row_waits_for_one_later_summary(tmp_path, monkeypatch):
         chat.engine.shutdown()
 
 
-def test_an_old_message_shown_late_does_not_hide_the_late_row(tmp_path, monkeypatch):
-    """One late row at the top, and one early message that the host shows at the end: only the first is left out."""
+def test_only_a_row_behind_later_ones_is_left_out(tmp_path, monkeypatch):
+    """One late row at the top, and one early message that the host shows further down: only the first is left out."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
-    chat = Chat(tmp_path, monkeypatch, **SMALL)
+    chat, asked = Chat(tmp_path, monkeypatch, **SMALL), []
+    choose = LCMEngine._head_waits_for_a_late_row
+    monkeypatch.setattr(LCMEngine, "_head_waits_for_a_late_row", lambda *a: asked.append(choose(*a)) or asked[-1])
     try:
         chat.ingest(chat.turns(0, 20))
         _late(chat, (0, [chat.message("user", "late0")]))
-        moved = chat.view.pop(12)
-        chat.view.append(moved)
+        chat.view.insert(30, chat.view.pop(12))
         chat.engine._ingest_cursor = len(chat.view)
-        before = len(chat.view)
-        for _ in range(3):
-            chat.compact()
-        assert len(chat.view) < before and chat.leaves() and chat.row("late0") not in chat.leaves()[0]
+        chat.compact()
+        assert asked[0] == {chat.row("late0")} and chat.leaves() and chat.row("late0") not in chat.leaves()[0]
     finally:
         chat.engine.shutdown()
 
 
 def test_two_old_tool_blocks_stored_again_do_not_stop_the_chat(tmp_path, monkeypatch):
-    """What a chat holds that was already stuck when it was updated: two old blocks whose rows were stored a second time, at
-    different times, so their rows stand apart. Leaving out only the last of them does not free it."""
+    """Two old blocks whose rows were stored a second time, at different times, so their rows stand apart. The base passes this
+    too; it guards the wider rule."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
     chat = Chat(tmp_path, monkeypatch, **SMALL)
     try:
