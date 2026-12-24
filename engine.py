@@ -12627,6 +12627,12 @@ class LCMEngine(
                 if self.threshold_tokens > 0:
                     # Keep a small window's summary prefix from filling the threshold (rc3).
                     target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
+                    # #2854: a fixed load (system prompt, tools) over half the threshold leaves them a quarter of the rest,
+                    # at least a twelfth of the threshold. An observation that fills the threshold says nothing about it.
+                    seen = getattr(self, "_survival_overhead_observation", None)
+                    if seen and seen[0] == self._conversation_id and self.threshold_tokens // 2 < seen[1] < self.threshold_tokens:
+                        room = int((self.threshold_tokens - seen[1]) * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE)
+                        target = min(target, max(room, self.threshold_tokens // 12))
         return max(1, target)
 
     def _run_threshold_sweep_condensation(
