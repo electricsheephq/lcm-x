@@ -478,7 +478,7 @@ class HostCompareMixin:
             if state is None or not lineage:
                 return
             with closing(_open(path)) as host:
-                if not _readable(host) or not (info := _session(host, self._session_id)):
+                if not _readable(host) or not (info := _session(host, self._session_id)) or _passed_over(info, self._config, lambda: [self._session_platform]):
                     return
                 rows = sorted(_one_row(
                     host, "SELECT json_group_array(json_array(id, message_uid)) FROM (SELECT id, message_uid FROM messages WHERE session_id=? AND id>? "
