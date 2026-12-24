@@ -102,8 +102,8 @@ LCM-X would. LCM-X takes that instruction out of the requests of its own chats,
 so `auto` and `false` both work. With an explicit `true` LCM-X leaves it in and
 makes almost no summaries; set it to `false` and restart Hermes to change that.
 The `openai_own_compaction` line of `/lcm doctor` shows which case applies. A
-chat OpenAI compacted before the update keeps OpenAI's sealed item until LCM-X
-makes its next summaries there; `/compress` does it at once. Details:
+chat OpenAI compacted before the update keeps OpenAI's sealed item until LCM-X's
+summaries cover its older messages; `/compress` speeds that up. Details:
 [operator guide](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md).
 
 ### Free cloud embeddings (Voyage AI)
