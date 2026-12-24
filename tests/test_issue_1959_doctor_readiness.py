@@ -258,7 +258,7 @@ def test_stall_guidance_is_actionable_on_every_host(cpus, reason):
     assert guidance["action"] == "inspect"
     assert reason in guidance["operator_action"]
     assert "`/lcm embed backfill --apply`" in guidance["operator_action"]
-    assert "`/lcm doctor`" in guidance["operator_action"]
+    assert "then call lcm_doctor again" in guidance["operator_action"]  # there with /lcm switched off too
     assert "companion" not in guidance["operator_action"]
     assert "CPU-limited as expected" not in guidance["rationale"]
 
