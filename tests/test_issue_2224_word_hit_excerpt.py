@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -94,6 +95,31 @@ def test_text_with_the_marks_in_it_keeps_the_piece(engine):
     content = BEFORE * 4 + ">>> harbour restaurant >>> print(1) " + BEFORE * 4
     put(engine, content)
     assert ask(engine, "harbour restaurant")["hits"][0]["snippet"] == marked_piece(engine, "harbour restaurant")[:300]
+
+
+def test_answer_ready_keeps_its_text_and_its_offsets(engine, monkeypatch):
+    """Beyond the opened hits a citation is the shown text itself, so it must stand at the published offset."""
+    for index in range(12):
+        # The match is within SQLite's 40 words but behind character 300, so the piece carries no mark.
+        engine._store.append(f"old-{index}", {"role": "user", "content": (
+            "> " + f"{'城' * 330}{index} harbour restaurant " + BEFORE * 2)})
+    with_it = ask(engine, "harbour restaurant", limit=12, detail="answer_ready")
+    unopened = [hit for hit in with_it["hits"] if "content" not in hit]
+    assert unopened
+    for hit in unopened:
+        content = engine._store.get(hit["store_id"])["content"]
+        at = hit["content_offset"]
+        assert content[at:at + hit["content_returned_chars"]] == hit["snippet"]
+    monkeypatch.setattr(tools, "_lcm_recall_filled_snippet", lambda *_: None)
+    without = ask(engine, "harbour restaurant", limit=12, detail="answer_ready")
+    assert [hit["snippet"] for hit in with_it["hits"]] == [hit["snippet"] for hit in without["hits"]]
+
+
+def test_the_reranker_reads_the_word_searchs_own_piece(engine, monkeypatch):
+    put(engine, BEFORE * 4 + "The harbour restaurant " + AFTER + BEFORE * 4)
+    rows, reason = tools._lcm_recall_fts_arm(engine, "harbour restaurant", candidate_limit=8,
+                                             deadline=time.monotonic() + 30, excluded_session_ids=set())
+    assert reason is None and ">>>harbour<<<" in rows[0]["snippet"] and len(rows[0]["_filled_snippet"]) == 300
 
 
 def test_grep_keeps_the_marked_piece(engine):
