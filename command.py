@@ -88,7 +88,7 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import RollupCalendar, stored_rollup_zone
+from .rollup_periods import RollupCalendar, resolve_first_level, stored_rollup_zone
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
@@ -559,9 +559,8 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
         "- /lcm rollups: show temporal-rollup status for the current session",
-        "- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; at the "
-        "default limits a day can take up to 4 minutes and a week or month up to 20, longer with fallback models or "
-        "a model that keeps sending text",
+        "- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; a "
+        "period can take minutes, sometimes much longer",
         "- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch",
         "- /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance",
         "- /lcm preset suggest: preview the best shipped preset for the current engine state",
@@ -2079,6 +2078,8 @@ def _rollups_status_text(engine) -> str:
         f"enabled: {_fmt_bool(status['enabled'])}",
         f"scope: {status['scope'] or '(unbound)'}",
     ]
+    if "days_built_from" in status:
+        lines.append(f"days_built_from: {status['days_built_from']}")
     if "time_zone" in status:
         lines.append(f"time_zone: {status['time_zone']}")
     if "time_zone_configured" in status:
@@ -2190,13 +2191,16 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         target_date = calendar.day(datetime.now(timezone.utc))
 
     if one_slot and not apply:
-        longest = rollup_builder.longest_build_seconds("day" if kind == "day" else "week", engine._config)
+        longest = rollup_builder.longest_build_seconds(
+            "day" if kind == "day" else "week", resolve_first_level(engine._dag.connection, engine._config))
         return "\n".join([
             "LCM temporal rollup rebuild",
             "status: not started",
             "warning: auxiliary.compression.max_concurrency is 1, so a compaction that starts during this rebuild "
             "may have to wait until the rebuild ends",
-            f"longest_build_per_period: {longest / 60:g} minutes, more if the model keeps sending text",
+            f"time_per_period: about {longest / 60:g} minutes if every call runs into its limit, sometimes much longer: "
+            "when Hermes falls back to another provider, an answer keeps streaming, or it is too long and is summarised "
+            "again",
             f"note: to rebuild anyway, run `/lcm rollups rebuild {kind} {target_date.isoformat()} apply`",
             *([] if kind == "day" else [
                 f"note: no background pass renews rollups here, so rebuild {_ONE_SLOT_REBUILD_ORDER}",

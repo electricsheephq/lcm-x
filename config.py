@@ -195,7 +195,8 @@ def _warn_dropped_env_items(
 
 def _warn_invalid_env(warnings: list[str] | None, key: str, raw: str, value: Any) -> None:
     if warnings is not None and raw.strip():
-        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; using {value!r}")
+        using = "the store then decides" if key == "LCM_ROLLUP_FROM_FIRST_LEVEL" else f"using {value!r}"
+        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; {using}")
 
 
 def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None) -> int:

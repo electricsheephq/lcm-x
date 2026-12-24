@@ -1,8 +1,10 @@
 - Changed: New stores build day, week and month rollups from first-level summaries (#3666), so a day's rollup is written
-  from that day and not from merged summaries of several days. A store counts as new if LCM-X never created rollup tables
-  in it before this release. Stores that already have them keep the older way and are not changed.
-  `LCM_ROLLUP_FROM_FIRST_LEVEL=true` or `false` wins on every store. Do not set `false` on a new store and unset it later:
-  the days built meanwhile hold up their week and month until you rebuild them.
-- Changed: A summary call for a week or month rollup may take 600 seconds instead of 120, on every store, unless you have
-  set a summary time limit. `/lcm rollups rebuild` uses the same limits, so a week or month can take up to 20 minutes with
-  one summary model, and longer if the model keeps sending text.
+  from that day and not from merged summaries of several days. A store counts as new if it has no rollup tables when this
+  release opens it with rollups on. Stores that already have them keep the older way and are not changed.
+  `LCM_ROLLUP_FROM_FIRST_LEVEL=true` or `false` wins on every store, and `/lcm rollups` shows which way a store builds.
+  Do not set `false` on a new store and unset it later: the days built meanwhile hold up their week and month until you
+  rebuild them.
+- Changed: A summary call for a week or month built from first-level summaries may take 600 seconds, unless you have set a
+  summary time limit; all other rollup calls keep 120. A build or `/lcm rollups rebuild` can take minutes, sometimes much
+  longer. If your model server takes one request at a time, a compaction can wait for a build and then store cut text: set
+  `auxiliary.compression.max_concurrency: 1` (no rollup is then built by itself) or `LCM_SUMMARY_TIMEOUT_MS=120000`.

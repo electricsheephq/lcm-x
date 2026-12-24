@@ -34,7 +34,7 @@ Summarizer = Callable[..., tuple[str, int]]
 _FAILED_ROLLUP_BACKOFF = timedelta(seconds=30)
 _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
-# One summary call of a week or month; two of them fit into a build's claim.
+# One summary call of a week or month built from first-level days; two of them fit into a build's claim.
 _AGGREGATE_CALL_SECONDS = 600.0
 _FRONTIER_WORK_LIMIT = 4_096
 _FRONTIER_TOTAL_LIMIT = 65_536
@@ -435,17 +435,22 @@ def _summary_controls(config: LCMConfig) -> dict[str, object]:
 
 
 def _call_seconds(kind: str, config: LCMConfig) -> float:
-    """The limit of one summary call: weeks and months get more time, unless a limit was set.
+    """The limit of one summary call: first-level weeks and months get more time, unless a limit was set.
 
-    It stays out of ``_summary_controls``, whose values decide whether a parked or waiting row is tried again.
+    ``config`` is the one resolved for the store. The limit stays out of ``_summary_controls``, whose values decide
+    whether a parked or waiting row is tried again.
     """
     default = (config.summary_timeout_ms == LCMConfig.summary_timeout_ms
                and config.config_sources.get("summary_timeout_ms", "default") == "default")
-    return _AGGREGATE_CALL_SECONDS if kind != "day" and default else config.summary_timeout_ms / 1000.0
+    longer = kind != "day" and config.rollup_from_first_level and default
+    return _AGGREGATE_CALL_SECONDS if longer else config.summary_timeout_ms / 1000.0
 
 
 def longest_build_seconds(kind: str, config: LCMConfig) -> float:
-    """Two calls (level 1, then level 2) that run into their limit, on every route of the summary model chain."""
+    """About the time of a build whose calls (level 1, then level 2) all run into their limit, on every route.
+
+    Not a ceiling: Hermes' own fallback, a streamed answer or an answer over the cap makes a build longer.
+    """
     routes = len(escalation._summary_model_chain(config.summary_model, config.summary_fallback_models))
     return 2 * routes * _call_seconds(kind, config)
 

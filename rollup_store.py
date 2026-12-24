@@ -6,7 +6,6 @@ only the durable schema-facing operations used by later temporal-memory work.
 
 from __future__ import annotations
 
-import copy
 import logging
 import sqlite3
 import threading
@@ -27,7 +26,8 @@ from .db_bootstrap import (
     verify_temporal_rollup_schema,
 )
 from .message_content import canonical_text
-from .rollup_periods import ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, stored_rollup_zone
+from .rollup_periods import FIRST_LEVEL_STORE_KEY, ROLLUP_ZONE_KEY, UTC_CALENDAR, RollupCalendar, \
+    resolve_first_level, stored_rollup_zone
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error, _sqlite_savepoint
 from .store import register_session_purge
@@ -38,12 +38,9 @@ logger = logging.getLogger(__name__)
 # can be reclaimed to ``stale`` by a later maintenance pass; the generation
 # compare-and-set in :meth:`RollupStore.mark_ready` still protects correctness
 # if the original builder returns late, so a generous lease only costs a
-# possible redundant rebuild, never a wrong publish. Two calls of the longest
-# rollup timeout (600 s) fit into it.
+# possible redundant rebuild, never a wrong publish. Two calls of a first-level
+# week or month (600 s each) fit into it; with fallback models a build can outlive it.
 _BUILD_LEASE_SECONDS = 1500
-# Noted just before the rollup tables are first created: this store never had a
-# rollup of the older form.
-FIRST_LEVEL_STORE_KEY = "rollup_first_level_store"
 # Store the one post-compaction retry alongside the opaque source digest.
 CATCHUP_FINGERPRINT_PREFIX = "catchup:"
 CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
@@ -152,13 +149,7 @@ class RollupStore:
 
     def resolve_first_level(self, config):
         """The settings as they apply to this store; an unset ``rollup_from_first_level`` follows the store's note."""
-        if config.rollup_from_first_level is not None:
-            return config
-        config = copy.copy(config)
-        config.rollup_from_first_level = self._conn.execute(
-            "SELECT 1 FROM metadata WHERE key=?", (FIRST_LEVEL_STORE_KEY,),
-        ).fetchone() is not None
-        return config
+        return resolve_first_level(self._conn, config)
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:

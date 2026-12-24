@@ -113,8 +113,6 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
     store, dag, config, clock = parts
     # Main has no such setting and ignores this attribute.
     config.rollup_from_first_level = False
-    # A limit that the user has set holds for weeks and months too, so the requests stay as main has them.
-    config.config_sources = {"summary_timeout_ms": "env:LCM_SUMMARY_TIMEOUT_MS"}
     # The display zone alone must leave every day, row and request as main has them (#3280).
     # Main gives these digests for both zones.
     config.summary_time_zone = zone
