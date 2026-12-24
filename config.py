@@ -1389,7 +1389,7 @@ class LCMConfig:
     # Run one bounded synchronous sweep after threshold pressure is reached.
     threshold_full_sweep_enabled: bool = True
     # Target frontier-summary size after a sweep (0 = one leaf budget, capped at a quarter of the compaction threshold;
-    # less when the fixed load takes over half of it, #2854).
+    # less when a large fixed load leaves too little room for it and the fresh tail, #2854).
     summary_prefix_target_tokens: int = 0
     # #605: from compress() entry, after the first stored leaf or condensed node no summariser call starts unless it is expected
     # to end by this many seconds (0 = no soft target; at most the hard bound).

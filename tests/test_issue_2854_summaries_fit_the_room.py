@@ -40,31 +40,55 @@ def make_engine(tmp_path, monkeypatch):
         engine.shutdown()
 
 
-@pytest.mark.parametrize(("window", "fixed", "limit"), [
+@pytest.mark.parametrize(("window", "fixed", "tail", "limit"), [
     # As before while the fixed load takes at most half of the threshold (three quarters of the window).
-    (128_000, 0, 24_000), (128_000, 30_000, 24_000), (128_000, 48_000, 24_000),
-    (32_000, 0, 6_000), (32_000, 12_000, 6_000),
-    (200_000, 30_000, 24_000), (200_000, 75_000, 24_000), (1_000_000, 30_000, 24_000),
-    # Above that a quarter of the rest, and at least a twelfth of the threshold.
-    (128_000, 48_001, 11_999), (128_000, 60_000, 9_000), (128_000, 75_000, 8_000), (128_000, 95_999, 8_000),
-    (200_000, 90_000, 15_000), (200_000, 110_000, 12_500), (32_000, 20_000, 2_000),
-    # Never more than before: the room of a large window is not a reason for a longer head.
-    (1_000_000, 400_000, 24_000), (1_000_000, 700_000, 24_000),
+    (128_000, 0, 24_000, 24_000), (128_000, 30_000, 24_000, 24_000), (128_000, 48_000, 24_000, 24_000),
+    (32_000, 12_000, 6_000, 6_000), (200_000, 30_000, 24_000, 24_000), (1_000_000, 30_000, 24_000, 24_000),
+    # As before while these summaries and the fresh tail both fit into the rest.
+    (128_000, 55_000, 9_600, 24_000), (128_000, 55_000, 17_000, 24_000), (200_000, 90_000, 24_000, 24_000),
+    (1_000_000, 700_000, 24_000, 24_000),
+    # Otherwise a quarter of the rest, and at least a twelfth of the threshold.
+    (128_000, 48_001, 24_000, 11_999), (128_000, 55_000, 17_001, 10_250), (128_000, 60_000, 24_000, 9_000),
+    (128_000, 75_000, 9_600, 8_000), (128_000, 75_000, 13_000, 8_000), (200_000, 110_000, 24_000, 12_500),
+    (32_000, 20_000, 2_000, 2_000),
+    # As before if the fresh tail does not fit beside the shorter summaries either.
+    (128_000, 75_000, 13_001, 24_000), (128_000, 75_000, 24_000, 24_000), (128_000, 82_000, 9_600, 24_000),
+    (32_000, 20_000, 2_001, 6_000),
     # A fixed load that leaves nothing under the threshold is no usable observation.
-    (128_000, 96_000, 24_000), (128_000, 300_000, 24_000),
+    (128_000, 96_000, 9_600, 24_000), (128_000, 300_000, 9_600, 24_000),
 ])
-def test_limit_follows_the_room_under_the_threshold(make_engine, window, fixed, limit):
+def test_limit_follows_the_room_beside_the_fresh_tail(make_engine, window, fixed, tail, limit):
     engine = make_engine(window)
     engine._survival_overhead_observation = ("conv", fixed)
+    engine._largest_fresh_tail = ("conv", tail)
     assert engine._summary_sweep_target_tokens() == limit
 
 
 def test_limit_is_as_before_without_an_observation_of_this_chat(make_engine):
     engine = make_engine()
+    engine._largest_fresh_tail = ("conv", 9_600)
     assert engine._survival_overhead_observation is None  # first turns, or after a restart
     assert engine._summary_sweep_target_tokens() == 24_000
     engine._survival_overhead_observation = ("another chat", 75_000)
     assert engine._summary_sweep_target_tokens() == 24_000
+
+
+def test_limit_does_not_go_back_and_forth_with_the_size_of_the_newest_messages(make_engine):
+    engine = make_engine()
+    engine._survival_overhead_observation = ("conv", 75_000)
+
+    def newest(size):
+        rows = [{"role": role, "content": "x" * 4 * size} for _ in range(12) for role in ("user", "assistant")]
+        assert engine._fresh_tail_boundary(rows).tokens >= 24 * size
+        return rows
+
+    assert engine._summary_sweep_target_tokens() == 24_000  # no compaction has met a fresh tail yet
+    assert engine._summary_sweep_target_tokens(newest(300)) == 8_000
+    assert engine._summary_sweep_target_tokens() == 8_000  # merges prepared in the background follow the same limit
+    assert engine._summary_sweep_target_tokens(newest(700)) == 24_000
+    assert engine._summary_sweep_target_tokens(newest(300)) == 24_000
+    engine._largest_fresh_tail = ("another chat", 20_000)
+    assert engine._summary_sweep_target_tokens(newest(300)) == 8_000
 
 
 @pytest.mark.parametrize(("settings", "limit"), [
@@ -73,6 +97,7 @@ def test_limit_is_as_before_without_an_observation_of_this_chat(make_engine):
 def test_explicit_settings_keep_their_meaning(make_engine, settings, limit):
     engine = make_engine(**settings)
     engine._survival_overhead_observation = ("conv", 75_000)
+    engine._largest_fresh_tail = ("conv", 9_600)
     assert engine._summary_sweep_target_tokens() == limit
 
 
@@ -137,16 +162,24 @@ def test_a_chat_with_a_large_fixed_load_does_not_compact_on_almost_every_turn(ma
     assert unseen == []
 
 
-@pytest.mark.parametrize("fixed", [75_000, 82_000])
-def test_heavy_turns_with_almost_no_room_are_still_summarised(make_engine, monkeypatch, fixed):
-    """The newest messages alone fill the room here, so every turn compacts and waits. Before, the summaries pushed
-    messages out of the prompt that no summary covered, and later compactions no longer wrote any."""
+def test_long_turns_gain_too_while_the_newest_messages_fit(make_engine, monkeypatch):
     engine = make_engine()
 
-    passes, limits, unseen = _talk(engine, monkeypatch, turns=100, fixed=fixed, turn_tokens=3_000)
+    passes, limits, unseen = _talk(engine, monkeypatch, turns=100, fixed=50_000, turn_tokens=3_000)
 
+    assert set(limits) == {11_500}
+    assert 0 < len(passes) <= 30  # more than 50 while the summaries could take 24,000
     assert unseen == []
-    assert len(passes) > 50 and set(limits) == {8_000}
+
+
+@pytest.mark.parametrize(("fixed", "turn_tokens"), [(75_000, 3_000), (82_000, 800)])
+def test_limit_stays_where_the_newest_messages_fill_the_room(make_engine, monkeypatch, fixed, turn_tokens):
+    """Every turn compacts here whatever the summaries take, so the limit stays as it was."""
+    engine = make_engine()
+
+    passes, limits, _unseen = _talk(engine, monkeypatch, turns=60, fixed=fixed, turn_tokens=turn_tokens)
+
+    assert passes and set(limits) == {24_000}
 
 
 def test_an_ordinary_chat_keeps_its_limit(make_engine, monkeypatch):

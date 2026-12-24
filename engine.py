@@ -1361,6 +1361,7 @@ class LCMEngine(
         self._session_owner_backoff: tuple[str, str, str, frozenset[int]] | None = None
         self._session_owner_warning_keys: set[tuple[str, str]] = set()
         self._survival_overhead_observation = None  # #1012 F4: (bound conversation key, largest overhead)
+        self._largest_fresh_tail = ("", 0)  # #2854: (conversation id, tokens)
         self._survival_pass_observed = False  # #1107: this compress() recorded the host's figure for its own list
         self._last_survival_fit: Optional[Dict[str, Any]] = None
         self._survival_fit_pending_warning: Optional[tuple[str, str]] = None  # (conversation key, text)
@@ -1867,6 +1868,7 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        self._largest_fresh_tail = ("", 0)
         self._pending_after_pass_prompt = None
         self.__dict__.pop("_retained_stop_backoffs", None)  # #2815: retained-stop holds never cross homes
         self.emit_automatic_compaction_status = False
@@ -12617,7 +12619,17 @@ class LCMEngine(
                 return nodes[: min(fanin, len(nodes))]
         return []
 
-    def _summary_sweep_target_tokens(self) -> int:
+    def _largest_fresh_tail_tokens(self, messages=None) -> int:
+        """#2854: the largest fresh tail this chat's compactions met, 0 before the first. The size of the newest messages
+        changes from turn to turn; with the largest one the summary target does not go back and forth with it."""
+        chat, tail = getattr(self, "_largest_fresh_tail", ("", 0))
+        tail = tail if chat == self._conversation_id else 0
+        if messages:
+            tail = max(tail, self._fresh_tail_boundary(messages).tokens)
+            self._largest_fresh_tail = (self._conversation_id, tail)
+        return tail
+
+    def _summary_sweep_target_tokens(self, messages=None) -> int:
         target = int(self._config.summary_prefix_target_tokens)
         if target <= 0:
             if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
@@ -12627,12 +12639,15 @@ class LCMEngine(
                 if self.threshold_tokens > 0:
                     # Keep a small window's summary prefix from filling the threshold (rc3).
                     target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
-                    # #2854: a fixed load (system prompt, tools) over half the threshold leaves them a quarter of the rest,
-                    # at least a twelfth of the threshold. An observation that fills the threshold says nothing about it.
+                    # #2854: a fixed load (system prompt, tools) over half the threshold can leave less room than these
+                    # summaries and the fresh tail need. A quarter of that room, at least a twelfth of the threshold, is
+                    # the target then, but only if the tail fits beside it: otherwise every turn compacts all the same.
                     seen = getattr(self, "_survival_overhead_observation", None)
-                    if seen and seen[0] == self._conversation_id and self.threshold_tokens // 2 < seen[1] < self.threshold_tokens:
-                        room = int((self.threshold_tokens - seen[1]) * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE)
-                        target = min(target, max(room, self.threshold_tokens // 12))
+                    if seen and seen[0] == self._conversation_id and self.threshold_tokens // 2 < seen[1]:
+                        room, tail = self.threshold_tokens - seen[1], self._largest_fresh_tail_tokens(messages)
+                        less = max(int(room * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE), self.threshold_tokens // 12)
+                        if tail and tail + less <= room < tail + target:
+                            target = less
         return max(1, target)
 
     def _run_threshold_sweep_condensation(
