@@ -74,4 +74,3 @@ def test_the_agent_and_the_reader_get_letters(tmp_path, name, args):
         assert "\u0431\u0443\u043a\u0432\u044b" in answer and "\u8033\u6735" in answer and "\U0001f680" in answer
         assert "\\\\u0431" in answer  # the literal backslash of the stored text
         assert "\\u0443" not in answer
-
