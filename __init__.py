@@ -672,6 +672,10 @@ def register(ctx):
         except (AttributeError, TypeError, ValueError):
             logger.info("LCM system-prompt section unavailable on this Hermes host; continuing")
 
+        from . import native_compaction
+
+        native_compaction.register(ctx)  # #1068: OpenAI must not compact the chats LCM-X compacts
+
     # Subscribe to the host's explicit subagent lifecycle events when available.
     # These carry the child_session_id/parent_session_id linkage directly, so LCM
     # can identify a subagent session from the host's own signal instead of

@@ -1,0 +1,107 @@
+"""Keep OpenAI's own compaction out of the chats LCM-X runs (#1068).
+
+Hermes 1.0.3 and newer asks OpenAI, by default on the official Codex sign-in,
+to compact the chat a little before LCM-X would. LCM-X then makes no summaries,
+and its list loses rows that no summary holds. Hermes' public ``llm_request``
+middleware lets a plugin change the outgoing request, so the one
+``context_management`` entry that asks for this is taken out here.
+
+Chats of another context engine, sub-agents and sessions LCM-X leaves alone
+keep the entry, and so does everyone who wrote
+``compression.codex_responses_native: true`` in Hermes' config.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from .engine_registry import resolve_active_lcm_engine
+
+logger = logging.getLogger(__name__)
+
+SETTING = "compression.codex_responses_native"
+SWITCH_OFF = f"set {SETTING}: false in Hermes' config.yaml and restart Hermes"
+_COST = f"OpenAI compacts the chat before LCM-X does, and LCM-X makes almost no summaries; {SWITCH_OFF}"
+_KEPT_OUT = "kept out of the chats LCM-X runs"
+_OFF = f"off by your own setting ({SETTING}: false)"
+_ON = f"on by your own setting ({SETTING}: true). {_COST}"
+_HOST_CANNOT = f"this Hermes cannot keep it out (no llm_request middleware). On a Codex sign-in {_COST}"
+
+_registered: bool | None = None  # None: LCM-X did not become the context engine of this process
+_warned: set[str] = set()
+
+
+def _host_setting() -> str:
+    """Hermes' own setting as ``on``, ``off`` or ``auto``; empty when the host has none or it cannot be read."""
+    try:
+        from hermes_cli import config as host_config
+
+        load = getattr(host_config, "load_config_readonly", None) or host_config.load_config
+        raw = load()["compression"]["codex_responses_native"]
+    except Exception:
+        return ""
+    if isinstance(raw, str):  # same reading as Hermes' native_compaction_settings
+        raw = raw.strip().lower()
+        return "auto" if raw == "auto" else "on" if raw in {"1", "true", "yes", "on"} else "off"
+    return "on" if isinstance(raw, int) and raw else "off"
+
+
+def status() -> tuple[str, str]:
+    """``(pass|warn, words)`` for `/lcm doctor` and the log; empty words when there is nothing to say."""
+    setting = _host_setting()
+    if _registered is None or not setting:
+        return "pass", ""
+    if setting == "off":
+        return "pass", _OFF
+    if setting == "on":
+        return "warn", _ON
+    return ("pass", _KEPT_OUT) if _registered else ("warn", _HOST_CANNOT)
+
+
+def _warn_once() -> None:
+    state, words = status()
+    if state == "warn" and words not in _warned:
+        _warned.add(words)
+        logger.warning("OpenAI's own compaction: %s", words)
+
+
+def _run_by_lcm(session_id: str) -> bool:
+    """Whether LCM-X manages this chat's context (the test of the system-prompt section)."""
+    engine = resolve_active_lcm_engine(session_id=session_id) if session_id else None
+    return engine is not None and not engine._session_id_bypasses_lcm(
+        session_id, platform=engine._lcm_session_last_platform.get(session_id, ""),
+    )
+
+
+def keep_native_compaction_out(request: Any = None, session_id: str = "", **_: Any) -> dict[str, Any] | None:
+    """``llm_request`` middleware: the request without OpenAI's compaction, or None for no change. Never raises."""
+    try:
+        entries = request.get("context_management") if isinstance(request, dict) else None
+        if not isinstance(entries, list):
+            return None
+        kept = [entry for entry in entries if not (isinstance(entry, dict) and entry.get("type") == "compaction")]
+        if len(kept) == len(entries) or not _run_by_lcm(str(session_id or "")):
+            return None
+        if _host_setting() == "on":
+            _warn_once()
+            return None
+        changed = {key: value for key, value in request.items() if key != "context_management"}
+        if kept:
+            changed["context_management"] = kept
+        return {"request": changed, "source": "lcm-x", "reason": "LCM-X compacts this chat"}
+    except Exception as exc:
+        logger.debug("LCM-X left the request unchanged: %s", exc)
+        return None
+
+
+def register(ctx: Any) -> None:
+    """Hook into Hermes' request middleware; without it, say once what the user can set."""
+    global _registered
+    _registered = False
+    try:
+        ctx.register_middleware("llm_request", keep_native_compaction_out)
+        _registered = True
+    except Exception as exc:
+        logger.debug("LCM-X could not register the llm_request middleware: %s", exc)
+    _warn_once()
