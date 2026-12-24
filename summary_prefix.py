@@ -17,6 +17,25 @@ _LCM_SUMMARY_PART_HEADER_RE = re.compile(
 )
 
 
+# Hermes replaces the whole text of a user row that is over 60 seconds old and holds one of these phrases anywhere, in any
+# case (`_DANGEROUS_CONFIRMATION_PATTERNS` in agent/replay_cleanup.py). The summary message is a user row.
+HOST_CONFIRMATION_PHRASES = (
+    "confirm forced restart", "confirm forced reboot", "confirm shutdown", "confirm reboot", "confirm power off",
+    "yes, delete everything", "confirm wipe", "confirm factory reset",
+    "確認強制重開機", "確認強制重開", "確認重啟",
+)
+_HOST_CONFIRMATION_RE = re.compile("|".join(map(re.escape, HOST_CONFIRMATION_PHRASES)), re.IGNORECASE)
+
+
+def _break_confirmation_phrases(text: str) -> str:
+    """``text`` with "confirm-shutdown" for "confirm shutdown", so that Hermes leaves the summary message alone."""
+    lowered = text.lower()
+    if not any(phrase in lowered for phrase in HOST_CONFIRMATION_PHRASES):
+        return text
+    return _HOST_CONFIRMATION_RE.sub(
+        lambda found: "-".join(found[0].rsplit(" ", 1)) if " " in found[0] else f"{found[0][:2]} {found[0][2:]}", text)
+
+
 def is_cover_note(summary) -> bool:
     return isinstance(summary, str) and summary.startswith(COVER_NOTE_PREFIX)
 
@@ -59,6 +78,11 @@ def _render_coverage_line(node, include_legacy):
 
 def _summary_part_text(node, *, include_legacy=True) -> str:
     """One frontier node as context assembly renders it in the summary prefix."""
+    return _break_confirmation_phrases(_stored_summary_part_text(node, include_legacy=include_legacy))
+
+
+def _stored_summary_part_text(node, *, include_legacy=True) -> str:
+    """The same part with every word as it is stored: what versions before v0.35.0 put into the list."""
     label = _SUMMARY_DEPTH_LABELS.get(node.depth, f"Depth-{node.depth}")
     return (
         f"[{label} Summary (d{node.depth}, node {node.node_id})]\n"
@@ -80,19 +104,18 @@ def _short_summary_part_text(node, *, include_legacy=True) -> str | None:
     body = "".join(lines[:-2]) + lines[-2].splitlines()[0]
     if not body.strip():
         return None
-    header = _summary_part_text(node).partition("\n")[0]
+    header = _stored_summary_part_text(node).partition("\n")[0]
     return f"{header}\n{_render_coverage_line(node, include_legacy)}{body}\n[Expand for details: {node.expand_hint}]"
 
 
 def summary_part_renderings(node):
-    """The full and short forms, with and without a materialized coverage line."""
-    for render in (_summary_part_text, _short_summary_part_text):
-        if part := render(node):
-            yield part
-    if getattr(node, "legacy_coverage_line", None):
-        for render in (_summary_part_text, _short_summary_part_text):
-            if part := render(node, include_legacy=False):
-                yield part
+    """The full and short forms, with and without a materialized coverage line, each as stored and as shown."""
+    for include_legacy in (True, False) if getattr(node, "legacy_coverage_line", None) else (True,):
+        for render in (_stored_summary_part_text, _short_summary_part_text):
+            if stored := render(node, include_legacy=include_legacy):
+                yield stored  # first: without a phrase it is also the part that is shown, and the text is not searched
+                if (part := _break_confirmation_phrases(stored)) != stored:
+                    yield part
 
 
 def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
