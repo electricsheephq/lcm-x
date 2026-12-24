@@ -468,8 +468,8 @@ audit now looks for them (#3586). The audit observes the host's flushes there: i
 and upstream-main (60f02fd5), `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and
 `p8-control/none` PASS; upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin have not run them yet.
 Hermes v1.1.0 removed the in-process ACP agent (`acp_adapter/server.py` and `commands.py`). The in-process cells replay
-its shape, so on upstream-v1.1.0 they are UNSUPPORTED, the P8 controls included, and the nightly cannot move to v1.1.0
-or to a later main before the cells have another shape.
+its turns or end with its `/compress`, so on upstream-v1.1.0 they are all UNSUPPORTED, the P8 controls included, and the nightly cannot move to v1.1.0
+or to a later main before the cells follow the gateway instead.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
 stay on LCM-X v0.32.x. upstream-v1.1.0 is the newest Hermes release (064c0c9d, pinned 2026-12-25), following
 upstream-v1.0.8 (a6a70598, pinned 2026-12-22), upstream-v1.0.7 (364f6582, pinned 2026-12-19) and upstream-v1.0.5 (e84079c3, pinned 2026-12-16). These four pins run in real-host.yml and host-suite.yml. To check a
