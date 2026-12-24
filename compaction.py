@@ -3436,7 +3436,7 @@ class CompactionMixin:
     def _match_replay_by_host_id(self, working, stored, spare, parts, *, carrier):
         """#3802: the run's rows when the chat holds the same messages as the store in another order or form: a message sent
         into a running turn, a picture question, a stopped tool call whose result Hermes shows as a notice. Hermes' id names
-        each message's rows; a leaf must hold every one of them, and one has to say what the message says now."""
+        each message's rows; one has to say what the message says now. Leaves must hold every stored row of the run, listed or not."""
         uids = [message.get("message_uid") for message in working]
         if (host_message_uid_mode() == "off" or not self._uid_recognition_allowed() or not all(map(_valid_uid, uids))
                 or len(set(uids)) < len(uids) or (key := self._host_uid_lineage_key()[0]) is None):
@@ -3457,7 +3457,7 @@ class CompactionMixin:
                 return [], set()
             rows.append(row)
             passed |= held
-        return rows, passed
+        return (rows, passed) if by_id.keys() <= spare else ([], set())
 
     def _latest_compaction_was_refused(self):
         # The existing emission mark survives a clean restart. It gates only
@@ -3549,7 +3549,7 @@ class CompactionMixin:
                 return [], ids, 0, 0
         else:
             replay = working[start:end]
-            if len(raw_tail) <= len(replay) or int(raw_tail[-1]["store_id"]) != frontier:
+            if not replay or len(raw_tail) < len(replay) or int(raw_tail[-1]["store_id"]) != frontier:
                 return [], ids, 0, 0
             has_joined_reply = any(
                 row.get("role") == "assistant" and isinstance(row.get("content"), str)
@@ -3585,6 +3585,8 @@ class CompactionMixin:
                 rows, merged_ids = self._match_replay_with_gaps(replay, stored, lineage, parts, carrier=carrier)
                 if not rows and uid_first:
                     rows, merged_ids = self._match_replay_by_host_id(replay, stored, lineage, parts, carrier=carrier)
+                    if ids is not None:  # with LCM_HOST_MESSAGE_UID=on every dropped message is checked by its row once more
+                        ids.update((id(message), int(row["store_id"])) for message, row in zip(replay, rows))
             else:
                 rows = []
             if not rows:
