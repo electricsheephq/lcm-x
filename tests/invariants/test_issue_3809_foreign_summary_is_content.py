@@ -1,12 +1,17 @@
 """#3809: a summary block of another chat is content here. Hermes' ``/branch`` copies the compacted list, first chat's
 summaries included; nothing in the branch writes them again, so a compaction must not take them out as its own."""
 
+import copy
+from types import SimpleNamespace
+
 import pytest
 
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX as OBJECTIVE
 from hermes_lcm.summary_prefix import summary_part_renderings
+from tests.invariants.test_issue_3328_head_copy_none_path import rotation, uid_mode  # noqa: F401
 from tests.test_issue_436_identity_anchor import _turns
 
 FILES = " src/module/file.py line 12 reads the setting;" * 300
@@ -151,12 +156,107 @@ def test_an_objective_that_quotes_a_foreign_summary_leaves_the_list(tmp_path, mo
     assert branch._is_regenerated_context_message(_row(f"{OBJECTIVE}\n{question['content']}"))
 
 
-def test_a_turn_without_a_compaction_never_asks(tmp_path, model, monkeypatch):
+def test_rows_that_the_store_cannot_look_up_as_they_are(tmp_path, model):
+    first, view, at = _compacted(tmp_path, model)
+    branch = _engine(tmp_path, "branch")
+    quote = "What does this mean?\n[Recent Summary (d0, node {})]\nold\n[Expand for details: old]"
+    for number in ("987654", "9" * 20):
+        picture = {"role": "user", "timestamp": 1.0, "content": [
+            {"type": "text", "text": quote.format(number)}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}
+        assert branch._is_regenerated_context_message(_row(quote.format(number)))  # neither nodes nor a stored row
+        assert branch._is_regenerated_context_message(picture)
+        branch.ingest([picture])
+        assert not branch._is_regenerated_context_message(picture)
+        branch = _engine(tmp_path, f"branch{number}")
+
+
+def test_without_a_session_the_shape_decides(tmp_path, model):
+    _first, view, at = _compacted(tmp_path, model)
+    unbound = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")))
+    assert not unbound._session_id
+    assert unbound._is_regenerated_context_message(view[at])
+
+
+def test_a_foreign_part_beside_an_own_one_is_content(tmp_path, model):
+    first, view, at = _compacted(tmp_path, model)
+    foreign = view[at]["content"].split("\n\n---\n\n")[0]
+    branch = _engine(tmp_path, "branch")
+    branch.compress(_long(60, 30, 5000.0), current_tokens=120_000)
+    own = next(iter(summary_part_renderings(branch._dag.get_session_nodes("branch")[-1])))
+    assert branch._is_regenerated_context_message(_row(own))
+    for parts in ((own, foreign), (foreign, own)):
+        assert not branch._is_regenerated_context_message(_row("\n\n---\n\n".join(parts)))
+    task_list = "[Your active task list was preserved across context compression]\n- [ ] read this: "
+    assert branch._is_regenerated_context_message(_row(f"{task_list}{foreign}"))
+    assert branch._is_regenerated_context_message(_row(f"{OBJECTIVE}\nWhat does this mean? {foreign}"))
+    assert not branch._is_regenerated_context_message(_row(f"What does this mean? {foreign}"))
+
+
+def test_the_other_places_that_take_rows_out_keep_a_foreign_block(tmp_path, model, monkeypatch):
+    first, view, at = _compacted(tmp_path, model)
+    own, block = first, view[at]
+    branch = _engine(tmp_path, "branch")
+    rows = [block, *_long(60, 6, 5000.0)]
+    branch.ingest(rows)
+
+    for engine in (own, branch):
+        engine._compress_occurrences = None  # as in a compaction without a commit proof
+    drops = [engine._uid_pretrim_replay_drops(rows, False, occurrences=None)[2] for engine in (own, branch)]
+    assert drops == [1, 0]
+
+    def merge_is_due(engine):
+        monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda tokens: 10)
+        monkeypatch.setattr(engine, "_raw_backlog_messages", lambda messages: messages)
+        return engine._merge_is_due(SimpleNamespace(
+            working_messages=[block], estimated_active_tokens=10 * engine.threshold_tokens))
+
+    assert [merge_is_due(engine) for engine in (own, branch)] == [True, False]
+
+
+def test_a_pass_without_a_summary_keeps_a_foreign_block(tmp_path, model):
+    """The stub-first exit: large tool results become placeholders and no model is called."""
+    _first, view, at = _compacted(tmp_path, model)
+    marks = [f"SUMMARY-{n + 1} " for n in range(len(model))]
+    rows = [view[at], {"role": "assistant", "content": "Going on.", "timestamp": 4999.0}]
+    for turn in range(12):
+        call = f"call{turn}"
+        rows += [{"role": "user", "content": f"read file {turn}", "timestamp": 5000.0 + 10 * turn},
+                 {"role": "assistant", "content": "", "timestamp": 5001.0 + 10 * turn, "tool_calls": [
+                     {"id": call, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": call, "tool_name": "read_file", "timestamp": 5002.0 + 10 * turn,
+                  "content": f"result {turn} " + FILES * 3},
+                 {"role": "assistant", "content": f"read {turn}", "timestamp": 5003.0 + 10 * turn}]
+    branch = _engine(tmp_path, "branch")
+    branch.ingest(rows)
+    before = len(model)
+    out = branch.compress(rows, current_tokens=120_000)
+    assert len(model) == before and branch._last_stub_first_exit, branch._last_compression_status
+    assert all(mark in _text(out) for mark in marks)
+
+
+@pytest.mark.parametrize("uid_mode", ["unset"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address"], indirect=True)
+def test_a_foreign_block_counts_as_something_to_summarise(rotation):  # noqa: F811
+    """Beside a carrier the check before a compaction looks at the leading rows too."""
+    engine, _head, original, carrier = rotation
+    tokens = {}
+    for owner in ("child", "another chat"):
+        node = engine._dag.get_node(engine._dag.add_node(SummaryNode(
+            session_id=owner, summary="Summary of an earlier turn", token_count=1, source_token_count=1,
+            source_ids=[original["store_id"]])))
+        block = _row(next(iter(summary_part_renderings(node))))
+        rows = [block, carrier, *_long(300, 1, 9000.0)]
+        tokens[owner] = engine._leaf_compaction_candidate_status_once(copy.deepcopy(rows))[2]
+    assert tokens["child"] == 0 < tokens["another chat"]
+
+
+def test_an_ordinary_turn_never_asks(tmp_path, model, monkeypatch):
     first, view, _at = _compacted(tmp_path, model)
     branch = _engine(tmp_path, "branch")
-    monkeypatch.setattr(LCMEngine, "_is_regenerated_context_message", lambda self, msg: pytest.fail("asked outside a compaction"))
+    monkeypatch.setattr(LCMEngine, "_is_regenerated_context_message", lambda self, msg: pytest.fail("asked in an ordinary turn"))
     for engine in (first, branch):
         for turn in range(3):
             rows = view + _long(100, turn + 1, 9000.0)
+            engine.should_compress_preflight(rows)
             engine.ingest(rows)
             engine.should_compress(20_000)

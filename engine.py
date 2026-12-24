@@ -8395,26 +8395,28 @@ class LCMEngine(
         """
         if not self._is_replayed_context_scaffold_message(msg):
             return False
-        content = (normalize_content_value(msg.get("content")) or "").lstrip()
-        if msg.get("role") == "system" or "[Expand for details:" not in content or (
+        text = normalize_content_value(msg.get("content")) or ""  # as stored: a message with a picture is JSON there
+        content = text.lstrip()
+        if not self._session_id or msg.get("role") == "system" or "[Expand for details:" not in content or (
                 content.startswith(_PRESERVED_TODO_CONTEXT_PREFIX)):
-            return True
+            return True  # without a session nothing tells whose summary it is
         header, objective = self._LCM_SUMMARY_PART_HEADER_RE, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"
         parts = [cut.end() for cut in re.finditer(r"(?:\A|\n\n---\n\n)(?=\[)", content) if header.match(content, cut.end())]
         if not parts and content.startswith(objective):
             return True
-        # An own block can quote a foreign one, and an objective stands before its summaries: any whole suffix proves it.
-        if any(self._verified_lcm_summary_prefix_end(content[start:]) == len(content) - start for start in parts):
+        # An own block can quote a foreign one: its bytes prove it. An objective stands before its summaries.
+        if any(self._verified_lcm_summary_prefix_end(content[start:]) == len(content) - start
+               for start in parts if start == 0 or content.startswith(objective)):
             return True
         named = [header.match(content, start).group(2) for start in parts] or _SUMMARY_NODE_NAME_RE.findall(content)
-        nodes = [self._dag.get_node(int(node_id)) for node_id in named]
+        nodes = [self._dag.get_node(int(node_id)) if len(node_id) < 19 else None for node_id in named]  # SQLite's range
         sessions = {node.session_id for node in nodes if node is not None} - {self._session_id}
         if sessions and not sessions <= set(self._rotation_predecessor_session_ids(self._session_id)):
             # This session's own request may quote such a block; the row that preserves it is still generated.
             return content.startswith(objective) and self._is_literal_user_text(content[len(objective):], None)
         # Deleted nodes prove nothing: only a row that is stored can go into a summary (#255).
         return None not in nodes or not self._store.find_session_rows_by_content(
-            self._session_id, str(msg.get("role") or ""), msg.get("content"), (1 << 63) - 1, limit=1)
+            self._session_id, str(msg.get("role") or ""), text, (1 << 63) - 1, limit=1)
 
     def _restore_ingest_payload_placeholders_in_value(self, value: Any, *, session_id: str, hermes_home=None) -> Any:
         if isinstance(value, dict):
