@@ -1819,7 +1819,7 @@ class IdentityAnchorMixin:
         shown: Optional[Counter] = None  # the view's unmapped occurrences, built once on first need
         in_view: set[int] = set()  # id() of the view objects, built with ``shown``
         self._identity_anchor_text_memo = {}
-        self._store_complete_joined = self._identity_anchor_joined_parts(view or chunk)
+        joined = self._identity_anchor_joined_parts(chunk)
         scope = [str(self._session_id), *self._identity_anchor_chain()]
 
         def outstanding_witness(message, group):
@@ -1853,7 +1853,7 @@ class IdentityAnchorMixin:
                             elif groups:
                                 prepared_witnesses[id(message)] = None
                 continue
-            if parts := self._store_complete_joined.get(id(message)):  # #3805: Hermes joined them, their text is in it
+            if parts := joined.get(id(message)):  # #3805: Hermes joined them, their text is in it
                 if prepared_witnesses is not None:
                     prepared_witnesses[id(message)] = parts
                 claims[id(message)] = [sid for sid in parts if sid not in mapped and sid not in claimed]
@@ -2087,7 +2087,7 @@ class IdentityAnchorMixin:
 
     def _identity_anchor_joined_parts(self, messages) -> dict:
         """#3805: ``{id(message): [store_id, ...]}`` for each message that Hermes joined and that is stored in parts: its
-        rows above the frontier, in order. A leaf takes the message with all of them, or it ends before the first."""
+        rows above the frontier, in order. A leaf that takes the message covers all of them."""
         if not (joined := self._host_uid_joined_parts(messages)):
             return {}
         frontier, carry = self._store_complete_frontier(), self._load_compression_carry_ranges()

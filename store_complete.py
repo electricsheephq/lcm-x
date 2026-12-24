@@ -147,7 +147,6 @@ class StoreCompleteMixin:
 
     _stuck_window_reset_enabled = True  # #3211: engine-only switch
     _retained_escape_enabled = True  # #1162: engine-only kill switch, never a config key
-    _store_complete_joined: dict = {}  # #3805: _identity_anchor_joined_parts of the list this leaf is taken from
 
     def _store_complete_frontier(self) -> int:
         """The publication frontier (the lifecycle row), never below the in-process marker. A frontier
@@ -569,7 +568,6 @@ class StoreCompleteMixin:
             full_map = self._get_store_id_map_for_messages(working[leading:])
         frontier = self._store_complete_frontier()
         mapped = set(full_map.values()) | set(self._get_store_ids_for_messages(working[:leading]) if leading else ())
-        mapped.update(*self._identity_anchor_joined_parts(working[leading:]).values())  # #3805: shown as one message
         end = min((store_id - 1 for store_id in mapped if store_id > frontier), default=None)
         if end is not None and end <= frontier:
             return self._last_hidden_backlog
@@ -636,12 +634,10 @@ class StoreCompleteMixin:
         # Rows this pass accounts for elsewhere: its exclusions (anchors, scaffold, committed replay)
         # and the dependent replies inside the raw chunk, which the consumed prefix covers.
         passive = set(accounted_ids) | {full_map[id(m)] for m in raw_chunk if id(m) in full_map and id(m) not in in_chunk}
-        # #3805: the rows of a message that Hermes joined and that stays in the list
-        joined = {s for m in view if id(m) not in in_chunk for s in self._store_complete_joined.get(id(m), ())}
         taken = {full_map[id(m)] for m in chunk if id(m) in full_map} | {s for ids in claims.values() for s in ids}
         top = max(taken, default=0)
         end = top - 1 if top > frontier else min(  # no host row: hidden backlog below the first retained row
-            (store_id - 1 for store_id in joined.union(full_map.values()) - passive
+            (store_id - 1 for store_id in set(full_map.values()) - passive
              if store_id > frontier and not escape_retained), default=None)
         stop = prepared_end
         if prepared_end is not None:
@@ -667,7 +663,7 @@ class StoreCompleteMixin:
                        for idx, message in enumerate(view) if id(message) not in full_map and not claims.get(id(message))]
         self._load_host_rewrite_overrides(matchable)
         shown = _match_occurrences(matchable, self._stored_row_forms, occurrences) if occurrences else {}
-        blocked = set() if escape_retained else set(joined)
+        blocked = set()
 
         def retained_kind(store_id):
             shown = store_id in blocked or (legacy_id := getattr(full_map, "legacy_id", None)) and not any(
@@ -675,7 +671,7 @@ class StoreCompleteMixin:
             return "shown" if shown else "mapped"
 
         escaped = {int(row["store_id"]): retained_kind(int(row["store_id"])) for row in matchable
-                   if escape_retained and int(row["store_id"]) in joined.union(full_map.values())}
+                   if escape_retained and int(row["store_id"]) in full_map.values()}
         for store_id, idx in shown.items():
             if id(view[idx]) in in_chunk:  # the chunk row's own text is this stored occurrence
                 claims.setdefault(id(view[idx]), []).append(store_id)
