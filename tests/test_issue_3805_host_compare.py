@@ -318,6 +318,30 @@ def test_a_call_whose_result_never_came_is_not_stored_again(tmp_path, monkeypatc
     hermes.close()
 
 
+@pytest.mark.parametrize("then", ["talk", "crash"])
+def test_a_question_that_hermes_joined_with_our_summary_is_not_stored_again(tmp_path, monkeypatch, then):
+    """After a compaction our summary is a row of Hermes, and as a user message it is joined with the question behind it."""
+    monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *_args, **_kwargs: "part " * 50)
+    hermes = Hermes(tmp_path, fresh_tail_count=4).open("one")
+    hermes.more = " word" * 1000
+    rows = [row for _ in range(8) for row in hermes.talk()]
+    before = hermes.loaded()
+    after = hermes.engine.compress(deepcopy(before), current_tokens=count_messages_tokens(before), force=True)
+    assert after[0]["role"] == after[1]["role"] == "user" and "Recent Summary" in after[0]["content"], [(r["role"], r["content"][:40]) for r in after]
+    hermes.db.execute("UPDATE messages SET active=0, compacted=1")
+    hermes.write(*({**row, "message_uid": row.get("message_uid") or hermes.row("user")["message_uid"], "timestamp": row.get("timestamp") or 1.0} for row in after))
+    if then == "crash":  # Hermes shows other words for the reply of the last turn afterwards, so the place in the list proves nothing
+        rows += [*hermes.talk(), *hermes.write(hermes.row("user"), hermes.row("assistant", FAILED))]
+        hermes.engine.ingest(hermes.loaded())
+        hermes.db.execute("UPDATE messages SET content=? WHERE message_uid=?", (SHUTDOWN, rows[-1]["message_uid"]))
+        hermes.close()
+        hermes.open("one")
+    rows += [*hermes.talk(), *hermes.talk()]
+    hermes.new("two")
+    assert hermes.stored("one") == texts(rows)
+    hermes.close()
+
+
 @pytest.mark.parametrize("sent", ["assistant", "user"], ids=["send", "cron"])
 @pytest.mark.parametrize("then", ["talk", "new", "crash"])
 def test_a_message_from_outside_into_a_turn_that_is_stopped_keeps_its_place(hermes, sent, then):
