@@ -54,6 +54,7 @@ def test_assembly_golden(case: Scenario, tmp_path: Path) -> None:
     # #2293 M5: ingest's BEGIN IMMEDIATE moves to its first write and savepoints of scopes that close before it are
     # never issued; compress-scaffold also records prelock=True, atomic(immediate=False), and two
     # write_generation call/return pairs. The other 84 scenarios match after SQL control normalization.
+    # #1250: compress-scaffold reads the session's proven route names twice, once per lookup of the rows a leaf may take over.
     expected = json.loads(GOLDEN.read_text())[case.name]
     actual = observe(case, tmp_path.resolve())
     difference = first_difference(expected, actual)

@@ -30,6 +30,7 @@ from .db_bootstrap import (
     refuse_schema_version_too_new,
     rotation_predecessor_session_ids,
     run_versioned_migrations,
+    session_route_names,
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .head_copy import known_head_copy_ids
@@ -57,7 +58,7 @@ def provisional_publication_owners(
     *,
     store_complete: bool = True,
 ) -> dict[str, list[str]]:
-    """Session-id owners whose skipped rows a store-complete leaf can cover."""
+    """Session-id owners, and this session's proven route names (#1250), whose skipped rows a store-complete leaf can cover."""
     if not store_complete or not identity_anchor_enabled():
         return {}
     if not conversation_id or not session_id or conversation_id == session_id:
@@ -73,7 +74,9 @@ def provisional_publication_owners(
     ).fetchone()
     if binding is None or binding[0] != session_id:
         return {}
-    return {source: chain[index:] for index, source in enumerate(chain)}
+    owners = {source: chain[index:] for index, source in enumerate(chain)}
+    owners[session_id] = chain + session_route_names(conn, conversation_id, session_id)
+    return owners
 
 
 def select_unpublished_provisional_rows(
@@ -1181,10 +1184,12 @@ class LifecycleStateStore:
                 predecessors = rotation_predecessor_session_ids(conn, session_id)
                 chain = [session_id, *predecessors]
                 position = {source: index for index, source in enumerate(chain)}
+                names = session_route_names(conn, conversation_id, session_id)
                 provisional_ids = [
                     int(row[0]) for row in snapshot_rows
                     if row[1] in position and row[2] in position
                     and position[row[1]] <= position[row[2]]
+                    or row[1] == session_id and row[2] in names
                 ] if conversation_id not in position else []
             else:
                 provisional_ids = []

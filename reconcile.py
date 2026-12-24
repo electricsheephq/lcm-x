@@ -68,6 +68,7 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
+from .db_bootstrap import session_route_names
 from .lifecycle_state import (
     COMPACTION_COMMIT_PROOF_METADATA_PREFIX as _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
 )
@@ -4348,13 +4349,18 @@ class ReconcileMixin:
             owners = {session_id, *predecessors}
             if self._conversation_id in owners:
                 return None
+            # #1250: after /handoff the previous binding is another proven name of this session.
+            names = []
+            if any(row["conversation_id"] not in {"", self._conversation_id, *owners} for row in stored_rows):
+                names = session_route_names(self._store.connection, self._conversation_id, session_id)
+            owners.update(names)
             stored_rows = [
                 row for row in stored_rows
                 if not (row["conversation_id"] in owners and row["source"] == _DELEGATE_SOURCE)
             ]
-            if not predecessors and not any(row["conversation_id"] == session_id for row in stored_rows):
+            if not predecessors and not any(row["conversation_id"] in owners for row in stored_rows):
                 return None
-            proof = self._provisional_rebind_proof([session_id, *predecessors])
+            proof = self._provisional_rebind_proof([session_id, *predecessors, *names])
             if not proof:
                 return None
             cursor = self._cursor_from_durable_commit_proof(messages, payload=proof, provisional_owners=owners)
@@ -4436,7 +4442,9 @@ class ReconcileMixin:
                         or durable_uids and uid not in durable_uids
                     )
                     uid_row = resolved_uids.get(index)
-                    same_uid = uid_row is not None and uid_row["store_id"] == store_id
+                    # #1250: after a move the id bound to this very row is a witness too, next to bytes and order.
+                    same_uid = (uid_row is not None and uid_row["store_id"] == store_id
+                                or names and uid is not None and uid in durable_uids)
                     same_stamp = stamp is not None and stamp == observed
                     if (uid_conflict or (stamp is not None and observed is not None and not same_stamp)
                             or not (same_stamp or same_uid)):

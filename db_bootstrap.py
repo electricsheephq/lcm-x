@@ -63,6 +63,22 @@ def rotation_predecessor_session_ids(
     return walk_rotation_predecessors(read_metadata, session_id, max_hops)
 
 
+def session_route_names_key(session_id: str) -> str:
+    return f"session_route_names:{session_id}"
+
+
+def session_route_names(conn: sqlite3.Connection, conversation_id: str, session_id: str) -> list[str]:
+    """#1250: the other conversation ids that Hermes gave this same session (``/handoff``).
+
+    The bind records them (``LCMEngine._record_session_route_names``), for one conversation; any other gets none."""
+    row = conn.execute("SELECT value FROM metadata WHERE key = ?", (session_route_names_key(session_id),)).fetchone()
+    try:
+        record = json.loads(row[0]) if row and row[0] else {}
+        return list(record["names"]) if record.get("conversation") == conversation_id else []
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []
+
+
 def walk_rotation_predecessors(read_metadata, session_id: str, max_hops: int) -> list[str]:
     predecessors = []
     current = session_id
