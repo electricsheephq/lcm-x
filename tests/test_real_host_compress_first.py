@@ -1,0 +1,217 @@
+"""#3550 through a real Hermes gateway: ``/compress``, or the clean-up before a turn, is the first thing LCM-X sees of a chat.
+
+Hermes builds the helper agent, runs the compaction, commits it and writes the reply; then the chat's own agent takes a turn.
+Only the models are played. LCM-X is loaded by the real plugin manager at its shipped settings.
+"""
+
+import json
+import subprocess
+import textwrap
+
+import pytest
+
+from tests.test_real_host_bypass_cooldown_wire import HERMES, REPO_ROOT
+
+pytestmark = pytest.mark.skipif(HERMES is None, reason="no real Hermes runtime available")
+
+PROBE = textwrap.dedent(r"""
+    import asyncio, io, json, logging, os, re, socket, sqlite3, sys, time
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock, patch
+
+    def blocked(*args, **kwargs):
+        raise OSError("network blocked by probe")
+
+    socket.socket.connect = socket.create_connection = socket.getaddrinfo = blocked
+    log = io.StringIO()
+    logging.basicConfig(stream=log, level=logging.INFO, force=True)
+    path, turns, home = sys.argv[1], int(sys.argv[2]), Path(os.environ["HERMES_HOME"])
+    from hermes_cli import plugins
+    plugins.discover_plugins(force=True)
+    from agent import title_generator
+    from agent.model_metadata import estimate_messages_tokens_rough
+    from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
+    from gateway.slash_commands_session import GatewaySessionCommandsMixin
+    from gateway.config import Platform
+    from persistence.conversation.messages import ConversationRequest, NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+    from run_agent import AIAgent
+
+    title_generator.call_llm = lambda **kwargs: NS(choices=[NS(message=NS(content="Records"))])
+    chat, key = "chat", "agent:main:telegram:dm:777"
+    runtime = {"api_key": "synthetic-key", "base_url": "https://provider.invalid/v1", "provider": "custom"}
+    summaries = []
+
+    def summary(*args, **kwargs):
+        summaries.append(1)
+        return "The user and the assistant went through the records.\nExpand for details about: the records"
+
+    def played(agent):
+        root = type(agent.context_compressor).__module__.rsplit(".", 1)[0]
+        assert agent.context_compressor.name == "lcm-x"
+        sys.modules[f"{root}.escalation"]._call_llm_for_summary = summary
+        return agent
+
+    def text(tag):
+        return f"[{tag}] " + "amber birch cedar delta elm fjord granite harbor " * 20
+
+    async def aio(value=None):
+        return value
+
+    class Sessions:
+        def __getattr__(self, name):  # the route of the chat: it moves nowhere in this test
+            return lambda *args, **kwargs: aio(True)
+
+    class Runner(GatewaySessionCommandsMixin, GatewayTurnHygieneMixin):
+        persistence, async_session_store, session_store = None, Sessions(), MagicMock()
+
+        def _session_key_for_source(self, source):
+            return key
+
+        def _resolve_session_agent_runtime(self, **kwargs):
+            return "test/model", dict(runtime)
+
+        def _resolve_session_reasoning_config(self, **kwargs):
+            return None
+
+        def _cached_agent_for(self, *args, **kwargs):
+            return None
+
+        def _evict_cached_agent(self, session_key):
+            pass
+
+        def _track_deferred_agent_worker(self, *args):
+            pass
+
+        def _event_thread_metadata(self, *args):
+            return None
+
+        def _delivery_adapter_for(self, source):
+            return None
+
+        def _session_has_compression_in_flight(self, session_key):
+            return aio(False)
+
+        async def _run_in_executor_with_context(self, func, *args):
+            return await asyncio.to_thread(func, *args)
+
+        async def _cleanup_agent_resources_off_loop(self, agent, **kwargs):
+            await asyncio.to_thread(agent.close)
+
+    def live_agent(session, conversation=key):
+        with patch("agent.process_bootstrap.OpenAI"):
+            agent = AIAgent(**runtime, model="test/model", quiet_mode=True, skip_context_files=True, skip_memory=True,
+                            enabled_toolsets=["todo"], platform="telegram", gateway_session_key=conversation,
+                            session_id=session, persistence=store)
+        agent.client, agent.save_trajectories = MagicMock(), False
+        agent._compression_feasibility_checked = True
+
+        def reply(*args, **kwargs):
+            from openai.types.chat import ChatCompletion
+            return ChatCompletion.model_validate({
+                "id": "r", "model": "test/model", "created": 0, "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": text("a-new")}}],
+                "usage": {"prompt_tokens": 9000, "completion_tokens": 10, "total_tokens": 9010}})
+
+        agent.client.chat.completions.create.side_effect = reply
+        return played(agent)
+
+    def transcript(session):
+        rows = store.messages.read_conversation(session, ConversationRequest(include_lineage=False))
+        return [row.as_openai_message() for row in rows]
+
+    def stored(*sessions):
+        db = sqlite3.connect(f"file:{home / 'lcm.db'}?mode=ro", uri=True)
+        try:
+            marks = ",".join("?" * len(sessions))
+            rows = db.execute(f"SELECT content, source FROM messages WHERE session_id IN ({marks}) ORDER BY store_id",
+                              sessions).fetchall()
+            nodes = db.execute(f"SELECT count(*) FROM summary_nodes WHERE session_id IN ({marks})", sessions).fetchone()[0]
+            chats = db.execute("SELECT conversation_id, current_session_id FROM lcm_lifecycle_state").fetchall()
+            tags = [m.group(1) for content, _ in rows for m in re.finditer(r"\[([ua]-?\w+)\]", content or "")]
+            return {"rows": len(rows), "tags": tags, "sources": sorted({s for _, s in rows}), "nodes": nodes, "chats": chats}
+        finally:
+            db.close()
+
+    with open_persistence(profile_scope(), eager=True) as store:
+        Runner.persistence = store
+        wanted = []
+        def fill(session, parent=None):
+            store.sessions.create(NewSession(session_id=session, source="telegram", model="test/model",
+                                             **({"parent_session_id": parent} if parent else {})))
+            now = time.time() - 86400
+            for i in range(turns):
+                for role, tag in (("user", f"u{i}"), ("assistant", f"a{i}")):
+                    store.messages.append(session, NewMessage.from_live(
+                        {"role": role, "content": text(tag), "timestamp": now + 10 * i + (role == "assistant")}))
+                    if session == chat:
+                        wanted.append(tag)
+        source = NS(platform=Platform.TELEGRAM, chat_id="777", chat_type="dm", thread_id=None, profile=None, user_id="777")
+        if path == "branch":  # /branch copies the messages of a chat that LCM-X knows into a new one
+            fill("parent")
+            parent = live_agent("parent", key)
+            parent.run_conversation(user_message=text("u-old"), conversation_history=transcript("parent"), task_id="parent")
+            parent.close()
+            fill(chat, "parent")
+        else:
+            fill(chat)
+        entry = NS(session_id=chat, session_key=key, last_prompt_tokens=0)
+        runner, before = Runner(), transcript(chat)
+        reply, started = None, time.monotonic()
+        if path == "cleanup":
+            if len(before) < 5000:  # 85% of the window: the provider's last count says so
+                entry.last_prompt_tokens = 250_000
+            with patch("agent.model_metadata.get_model_context_length_async", lambda *a, **k: aio(256_000)):
+                after = asyncio.run(runner._hmwa_run_session_hygiene(NS(), source, entry, key, before, key, 1))
+        else:
+            from agent.conversation_compression_manual import parse_compress_args
+            outcome = asyncio.run(runner._run_manual_compression_outcome(source, entry, before, parse_compress_args("")))
+            reply, after = outcome.text, transcript(entry.session_id)
+        took, first, trace = time.monotonic() - started, stored(chat, entry.session_id), log.getvalue()
+        made = len(summaries)
+        live = live_agent(entry.session_id)
+        result = live.run_conversation(user_message=text("u-new"), conversation_history=transcript(entry.session_id),
+                                       task_id=entry.session_id)
+        live.close()
+        print(json.dumps({
+            "reply": reply, "answer": result.get("final_response", "")[:7], "seconds": round(took, 2), "summaries": made,
+            "messages": [len(before), len(after)], "session": entry.session_id, "wanted": wanted, "first": first,
+            "then": stored(chat, entry.session_id),
+            "summary_in_list": "went through the records" in json.dumps(after, default=str),
+            "stepped_aside": len(re.findall("reclassified session|reason=host_fallback|LCM session skipped", trace)),
+        }))
+        (home / "probe.log").write_text(log.getvalue())
+""")
+
+
+def play(tmp_path, path, turns, **extra):
+    home = tmp_path / "home"
+    (home / "plugins").mkdir(parents=True)
+    (home / "plugins" / "hermes-lcm-x").symlink_to(REPO_ROOT)
+    (home / "config.yaml").write_text(
+        "plugins:\n  enabled: [hermes-lcm-x]\ncontext:\n  engine: lcm-x\n"
+        "model:\n  default: test/model\n  context_length: 256000\n"
+        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\nmodel_catalog:\n  enabled: false\n")
+    python, src = HERMES
+    env = {"HOME": str(tmp_path), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path),
+           "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1", **extra}
+    run = subprocess.run([python, "-c", PROBE, path, str(turns)], cwd=src or None, env=env,
+                         capture_output=True, text=True, timeout=300, check=False)
+    assert run.returncode == 0, run.stderr[-6000:]
+    return json.loads(run.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize("path", ["old-chat", "branch", "cleanup"])
+def test_the_first_compaction_of_a_chat_stores_it_and_is_lcms_own(tmp_path, path):
+    report = play(tmp_path, path, 80)
+    print({k: v for k, v in report.items() if k not in ("wanted", "first", "then")})
+    assert report["stepped_aside"] == 0, report
+    assert report["first"]["tags"] == report["wanted"], report
+    assert report["first"]["nodes"] > 0 and report["summary_in_list"], report
+    assert report["messages"][1] < report["messages"][0], report
+    # The chat's own agent goes on: every message is stored once, in the same chat.
+    assert report["answer"] == "[a-new]", report
+    assert report["then"]["tags"] == [*report["wanted"], "u-new", "a-new"], report
