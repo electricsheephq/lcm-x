@@ -66,14 +66,14 @@ jobs:
         run: python scripts/store_contract_gate.py --base-ref HEAD^1
 
   test:
-    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/4)
+    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
     steps: &test-shard-steps
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -227,10 +227,13 @@ jobs:
       - name: Collect deterministic test shards
         env:
           PYTEST_SHARD_DIR: ${{ runner.temp }}/pytest-shards
+          PYTEST_SHARD_COUNT: 12
           PYTEST_SHARD_FINGERPRINT: reports/test-${{ matrix.python-version }}/shard-${{ matrix.shard }}/collection.txt
         run: |
           ulimit -n 1024
           python -m pytest tests/ --collect-only -q -m "not latency" --ignore=tests/test_embedding_privacy.py -p no:randomly -p scripts.ci.collect_test_shards
+          # tests-ran compares this list with the tests this shard reports.
+          cp "$PYTEST_SHARD_DIR/shard-${{ matrix.shard }}.txt" "$(dirname "$PYTEST_SHARD_FINGERPRINT")/tests.txt"
 
       - name: Run pytest shard under low file descriptor limit
         run: |
@@ -267,36 +270,36 @@ jobs:
           if-no-files-found: error
 
   test-312:
-    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/4)
+    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps: *test-shard-steps
 
   test-313:
-    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/4)
+    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.13"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps: *test-shard-steps
 
   test-314:
-    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/4)
+    name: test-shard (${{ matrix.python-version }}, ${{ matrix.shard }}/12)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.14"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps: *test-shard-steps
 
   windows-collect:
@@ -446,21 +449,13 @@ jobs:
           pattern: junit-*
           path: reports/
           merge-multiple: true
-      - name: Require one identical test collection across each version's shards
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          for ver in ("3.11", "3.12", "3.13", "3.14"):
-              prints = {Path(f"reports/test-{ver}/shard-{n}/collection.txt").read_text() for n in range(1, 5)}
-              assert len(prints) == 1, f"{ver}: shard jobs collected different test lists: {sorted(prints)}"
-              print(ver, "collected", prints.pop().strip())
-          PY
       - name: Require executed tests and complete JUnit evidence
         run: >-
           python scripts/ci/check_tests_ran.py
-          --junit reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4}/main.xml
+          --junit reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4,5,6,7,8,9,10,11,12}/main.xml
           reports/test-{3.11,3.12,3.13,3.14}/privacy.xml
           reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-exact_rerun_rehearsal-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-history_card-rollup_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-rollup_turn_cell-tests,instruments-s2_realclock-tests,instruments-scale389-tests,instruments-store_hint_replay-tests,scoreboard,tools-tests,instruments-long_results-tests,instruments-memory_experiment-tests}.xml
+          --sharded reports/test-{3.11,3.12,3.13,3.14}
 
   session-end-attribution-cost:
     runs-on: ubuntu-latest
