@@ -473,6 +473,14 @@ def test_doctor_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     expected = json.loads((FIXTURES / "lcm_doctor.json").read_text())["cases"][case]
+    monkeypatch.setattr("hermes_lcm.store_owner.opener_profile", lambda _home: None)
+    identity_fields = list(expected["runtime_identity"].items())
+    owner_index = list(expected["runtime_identity"]).index("database_path_source") + 1
+    identity_fields.insert(owner_index, ("database_owner", {
+        "decision": "new", "stamp": None, "stamp_status": "none", "profile": None,
+        "path_owner": False, "shared_allowed": False, "refusal": "",
+    }))
+    expected["runtime_identity"] = dict(identity_fields)
     # The existing cases have no two-window sessions. Keep their recorded
     # output intact and assert the new check in its exact position.
     checks = expected["checks"]

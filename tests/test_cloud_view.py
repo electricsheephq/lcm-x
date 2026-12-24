@@ -1,7 +1,10 @@
 """Replica views remove ownership, independently checked through rows and readers."""
 import ast
 from contextlib import closing, ExitStack
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: fcntl is POSIX-only (#3178)
+    fcntl = None
 import hashlib
 import json
 import os
@@ -14,6 +17,9 @@ import sys
 import threading
 
 import pytest
+
+if fcntl is None:  # Windows: cross-process locking under fcntl is POSIX-only (#3178).
+    pytest.skip("fcntl is POSIX-only; this whole module's tests need it (#3178)", allow_module_level=True)
 
 from hermes_lcm import claude_code_store as cc, cloud_copy as cp, cloud_view as cv
 from hermes_lcm.config import LCMConfig
@@ -168,6 +174,22 @@ def built(world, **kwargs):
     assert result['code'] == 'ok', result
     pointer = json.loads((copy / 'view.json').read_bytes())
     return copy / pointer['folder'], pointer
+
+
+def test_legacy_coverage_metadata_follows_node_ownership(world):
+    _, copy, _ = world
+    source_db = copy / 'gen-1/lcm.db'
+    keys = {}
+    with closing(sqlite3.connect(source_db)) as conn, conn:
+        for node_id, session_id in conn.execute('SELECT node_id, session_id FROM summary_nodes'):
+            key = f'legacy_coverage_line:{node_id}'
+            value = json.dumps({'line': f'Covers: time unknown (#{node_id} to #{node_id}).',
+                                'summary_sha256': hashlib.sha256(key.encode()).hexdigest(), 'zone': 'UTC'})
+            conn.execute('INSERT INTO metadata VALUES (?, ?)', (key, value))
+            if session_id == V:
+                keys[key] = value
+    view, _ = built(world)
+    assert dict(sql(view / 'lcm.db', "SELECT key,value FROM metadata WHERE key GLOB 'legacy_coverage_line:*'")) == keys
 
 
 def test_a1_residue(world):

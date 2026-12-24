@@ -20,13 +20,17 @@ import uuid
 
 from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
-from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
+from .config import (
+    effective_embedding_model, embedding_provider_id, hermes_auxiliary_compression_max_concurrency, lcm_env_get,
+)
 from .command_auth import CommandInvocation, Decision, authorize
+from .store_owner import StoreOwnerRefused
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
 from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
     _doctor_text as _doctor_text,
 )
+from .command_map import _map_text as _map_text, _map_json_text as _map_json_text
 from .command_router import FALLBACK_HELP, route
 from .command_status import (
     _status_text as _status_text,
@@ -84,7 +88,9 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
+from .rollup_periods import RollupCalendar, resolve_first_level, stored_rollup_zone
 from .rollup_store import RollupStore
+from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
@@ -103,11 +109,14 @@ from .chunking import (
 from .embedding_maintenance import clear_incremental_embedding_failures, cloud_bad_requests
 from .embedding_maintenance import incremental_embedding_state as incremental_embedding_state
 from .engine_registry import live_bound_session_ids
+from .retention import MAX_PREVIEW_CANDIDATES, scan_archive_candidates, scan_db_footprint
 from .embedding_provider import (
+    ChunkRejectionBudgetExhausted,
     EmbeddedDocumentBatch,
     EmbeddingProviderError,
     FastembedProvider,
     ProviderPreDispatchError,
+    VoyageChunkRejectionBudgetExhausted,
     VoyageError,
     _VOYAGE_BATCH_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
@@ -123,6 +132,7 @@ from .embedding_provider import (
     resolve_provider,
 )
 from .tokens import count_tokens
+from .summary_prefix import is_cover_note
 from .vector_store import EmbeddingIdentity, EmbeddingPublishOutcome, VectorStore
 
 
@@ -459,6 +469,11 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
 _ROLLUPS_OUTPUT_CHAR_LIMIT = 20_000
 
 
+_ONE_SLOT_REBUILD_ORDER = (
+    "by name and in this order: missing days, then `week`, then `month`, each once it is over and with `apply`"
+)
+
+
 class _RollupBuildOutcome(str, Enum):
     READY = "ready"
     DEFERRED = "deferred"
@@ -505,6 +520,13 @@ def _fmt_size(num_bytes: int) -> str:
     return f"{value:.{precision}f} {units[unit]}"
 
 
+def _lcm_help_text(_tokens, engine) -> str:
+    calendar = RollupCalendar.from_config(getattr(engine, "_config", None))
+    if not calendar.enabled:
+        return _help_text()
+    return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
+
+
 def _help_text(error: str | None = None) -> str:
     lines = []
     if error:
@@ -514,6 +536,7 @@ def _help_text(error: str | None = None) -> str:
         "LCM command help",
         "- /lcm or /lcm status: show current LCM runtime/session status",
         "- /lcm doctor: run read-only LCM health checks",
+        "- /lcm map: read-only map of the prompt and the last threshold sweep, with a health scorecard (/lcm map json for JSON)",
         "- /lcm doctor clean: best-effort scan of obvious junk/noise session candidates without deleting anything",
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",
@@ -531,11 +554,13 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor source: read-only scan for legacy blank-source rows",
         "- /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown",
         "- /lcm doctor retention: read-only retention analysis for stored session footprint and age",
+        "- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention and per-table footprint",
         "- /lcm backup: create a timestamped SQLite backup before any future cleanup workflow",
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
         "- /lcm rollups: show temporal-rollup status for the current session",
-        "- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set",
+        "- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; a "
+        "period can take minutes, sometimes much longer",
         "- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch",
         "- /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance",
         "- /lcm preset suggest: preview the best shipped preset for the current engine state",
@@ -1437,6 +1462,81 @@ def _doctor_retention_text(engine) -> str:
     lines.append("note: stale sessions are listed before fresh ones; within each bucket, candidates are sorted by footprint (tokens/nodes/messages), with protected current-session entries listed after non-protected ones")
     lines.append("note: read-only analysis only — no rows were deleted")
     lines.append("note: if you prune later, create a safety snapshot first with `/lcm backup`")
+    lines.append("note: for whole-database archive-first retention of summarized raw rows, "
+                 "see `/lcm doctor retention archive`")
+    return "\n".join(lines)
+
+
+def _archive_bytes_label(value: int) -> str:
+    if value >= 1_000_000:
+        return f"{value} (~{value / 1_000_000:.1f} MB)"
+    if value >= 1_000:
+        return f"{value} (~{value / 1_000:.1f} kB)"
+    return str(value)
+
+
+def _doctor_retention_archive_text(engine) -> str:
+    days: int | None = None
+    scan = scan_archive_candidates(engine, days=days)
+    lines = ["LCM doctor retention archive"]
+    if scan["error"]:
+        lines += [
+            "status: error", f"error: {scan['error']}",
+                  "note: read-only preview — no rows were deleted"]
+        return "\n".join(lines)
+    lines += [
+        "status: preview",
+        f"database_path: {engine._store.db_path}",
+        f"retention_days: {scan['days']}",
+        f"sessions_total: {scan['sessions_total']}",
+        f"protected_sessions: {scan['protected_sessions']}",
+        f"eligible_sessions: {len(scan['candidates'])}",
+        f"eligible_messages: {scan['candidate_messages']}",
+        f"eligible_content_bytes: {_archive_bytes_label(scan['candidate_content_bytes'])}",
+        f"existing_archives: {scan['archive_files']} file(s), "
+        f"{_archive_bytes_label(scan['archive_bytes'])} under {scan['archive_dir']}",
+    ]
+    if scan["excluded"]:
+        lines.append("excluded: " + ", ".join(
+            f"{reason}={count}" for reason, count in scan["excluded"].items()))
+    if scan["candidates"]:
+        lines.append("eligible_sessions (oldest first):")
+        for item in scan["candidates"][:MAX_PREVIEW_CANDIDATES]:
+            lines.append(
+                f"  - {item['session_id']}: messages={item['message_count']} "
+                f"tokens={item['token_total']} bytes~={item['content_bytes']} "
+                f"age_days={item['age_days']:.1f} conversation={item['conversation_id']}"
+            )
+        if len(scan["candidates"]) > MAX_PREVIEW_CANDIDATES:
+            lines.append(f"  ... {len(scan['candidates']) - MAX_PREVIEW_CANDIDATES} more")
+    else:
+        lines.append("result: no sessions are eligible for retention archiving")
+    fp = scan_db_footprint(engine)
+    lines.append("footprint:")
+    lines.append(f"  db_file: {fp['file_bytes']} bytes ({fp['page_count']} pages, "
+                 f"{fp['freelist_pages']} free, auto_vacuum={fp['auto_vacuum']})")
+    if fp["error"]:
+        lines.append(f"  error: {fp['error']}")
+    if fp["source"] == "dbstat":
+        for item in fp["tables"][:10]:
+            lines.append(f"  - {item['name']}: {item['bytes']} bytes")
+    else:
+        lines.append("  per-table breakdown unavailable (dbstat compiled out or locked); "
+                     "file-level facts only")
+    if fp["payload_status"] == "unavailable":
+        lines.append(f"  externalized_payloads: unavailable ({fp['payload_error']})")
+    else:
+        lines.append(f"  externalized_payloads: {fp['payload_files']} file(s), "
+                     f"{_archive_bytes_label(fp['payload_bytes'])} under {fp['payload_dir']}")
+    lines += [
+        "note: read-only preview — nothing was deleted or modified",
+        "note: eligibility requires every raw row covered by a summary node, below the "
+        "published frontier, unpinned, assertion-free, aged, and unbound",
+        "note: per-table bytes are dbstat page counts x page_size; the payload store holds "
+        "externalized tool output that lives outside lcm.db",
+        "note: no row-deleting apply ships in this build; there is no supported store "
+        "reset (/lcm rotate is a read-only preview; its apply is refused, #1141)",
+    ]
     return "\n".join(lines)
 
 
@@ -1977,8 +2077,28 @@ def _rollups_status_text(engine) -> str:
         "LCM temporal rollups",
         f"enabled: {_fmt_bool(status['enabled'])}",
         f"scope: {status['scope'] or '(unbound)'}",
-        "period | ready | stale | building | failed",
     ]
+    if "days_built_from" in status:
+        lines.append(f"days_built_from: {status['days_built_from']}")
+    if "time_zone" in status:
+        lines.append(f"time_zone: {status['time_zone']}")
+    if "time_zone_configured" in status:
+        lines.append(
+            f"note: these rollups are days of {status['time_zone']}; the configured zone is "
+            f"{status['time_zone_configured']}"
+            + ("" if "automatic_builds" in status else "; the next maintenance pass rebuilds them")
+        )
+    if "automatic_builds" in status:
+        lines.extend([
+            f"automatic_builds: {status['automatic_builds']}",
+            "note: Hermes allows one compression call at a time here, so a background rollup build would make a "
+            "compaction wait; no rollup is built by itself",
+            "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
+            "in the profile's config.yaml, or remove the line; no restart is needed, the next background pass builds "
+            "rollups again",
+            f"note: `/lcm rollups rebuild` still works, {_ONE_SLOT_REBUILD_ORDER}",
+        ])
+    lines.append("period | ready | stale | building | failed")
     for kind in ("day", "week", "month"):
         counts = status["counts"][kind]
         lines.append(
@@ -2024,7 +2144,7 @@ def _classify_rollup_build_outcome(
         return _RollupBuildOutcome.NO_SOURCE, None
 
     status = str(row.get("status") or "missing")
-    error = str(row.get("error") or "").strip() or None
+    error = rollup_builder.rollup_error_detail(str(row.get("error") or "")).strip() or None
     if status == "ready":
         return _RollupBuildOutcome.READY, None
     if status == "failed":
@@ -2050,19 +2170,49 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "status: refused",
             "error: no active session",
         ])
+    # Only a profile that allows one compression call at a time asks for `apply`; the others accept it.
+    one_slot = hermes_auxiliary_compression_max_concurrency(str(getattr(engine, "_hermes_home", "") or "")) == 1
+    apply = bool(tokens) and tokens[-1].lower() in {"apply", "--apply"}
+    if apply:
+        tokens = tokens[:-1]
     if not tokens or len(tokens) > 2:
-        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date.")
+        return _help_text("`/lcm rollups rebuild` requires <day|week|month|all> and accepts one optional YYYY-MM-DD date and `apply`.")
 
     kind = tokens[0].lower()
     if kind not in {"day", "week", "month", "all"}:
         return _help_text("`/lcm rollups rebuild` period must be one of: day, week, month, all.")
+    calendar = RollupCalendar.from_config(engine._config)
     if len(tokens) == 2:
         try:
             target_date = date.fromisoformat(tokens[1])
         except ValueError:
-            return _help_text("`/lcm rollups rebuild` date must be a valid YYYY-MM-DD UTC date.")
+            return _help_text(f"`/lcm rollups rebuild` date must be a valid YYYY-MM-DD {calendar.name} date.")
     else:
-        target_date = datetime.now(timezone.utc).date()
+        target_date = calendar.day(datetime.now(timezone.utc))
+
+    if one_slot and not apply:
+        conn, timing = engine._dag.connection, []
+        try:
+            if conn is not None:  # a closed or unreadable store: the warning comes without a time
+                longest = rollup_builder.longest_build_seconds(
+                    "day" if kind == "day" else "week", resolve_first_level(conn, engine._config))
+                timing = [
+                    f"time_per_period: about {longest / 60:g} minutes if every call runs into its limit, sometimes "
+                    "much longer: when Hermes falls back to another provider, an answer keeps streaming, or it is too "
+                    "long and is summarised again"]
+        except sqlite3.Error:
+            pass
+        return "\n".join([
+            "LCM temporal rollup rebuild",
+            "status: not started",
+            "warning: auxiliary.compression.max_concurrency is 1, so a compaction that starts during this rebuild "
+            "may have to wait until the rebuild ends",
+            *timing,
+            f"note: to rebuild anyway, run `/lcm rollups rebuild {kind} {target_date.isoformat()} apply`",
+            *([] if kind == "day" else [
+                f"note: no background pass renews rollups here, so rebuild {_ONE_SLOT_REBUILD_ORDER}",
+            ]),
+        ])
 
     scope = engine.current_session_id
     targets = _rollup_period_targets(kind, target_date)
@@ -2078,9 +2228,12 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
     store = None
     outcomes: list[_RollupRebuildResult] = []
     try:
-        store = RollupStore(engine._dag.db_path)
+        store = RollupStore(engine._dag.db_path, calendar)
         if store.connection is None:  # pragma: no cover - RollupStore initialization contract
             raise RuntimeError("temporal rollup store is unavailable")
+        # Seed only after the store is on this calendar.
+        store.reconcile_calendar()
+        config = store.resolve_first_level(engine._config)
         # Durably seed a stale row for EVERY requested target BEFORE applying the
         # per-pass build budget, so targets beyond the budget remain durably
         # 'stale' (not absent) and are built by later maintenance (maintainer #391
@@ -2092,7 +2245,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             [
                 (period_kind, period_start.isoformat(), scope)
                 for period_kind, period_start in targets
-            ]
+            ],
+            reset_retry=config.rollup_from_first_level,
         )
 
         builders = {
@@ -2100,11 +2254,17 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             "week": rollup_builder.build_week,
             "month": rollup_builder.build_month,
         }
+        def readback(period_kind, period_key):
+            # Read the row with the zone note: a row of another zone is never reported ready.
+            with store._write_lock, _sqlite_savepoint(store.connection):
+                return (store.get_rollup(period_kind, period_key, scope),
+                        (stored_rollup_zone(store.connection) or "UTC") != calendar.name)
+
         for index, (period_kind, period_start) in enumerate(targets):
             period_key = period_start.isoformat()
             if index >= limit:
-                row = store.get_rollup(period_kind, period_key, scope)
-                status = str(row["status"]) if row else "missing"
+                row, moved = readback(period_kind, period_key)
+                status = "time_zone" if moved else str(row["status"]) if row else "missing"
                 outcomes.append(
                     _RollupRebuildResult(
                         period_kind,
@@ -2118,14 +2278,17 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             result = builders[period_kind](
                 store,
                 engine._dag,
-                engine._config,
+                config,
                 scope,
                 period_start,
                 circuit_breaker=engine._summary_circuit_breaker,
                 spend_guard=engine._rollup_spend_guard,  # #605 D3: rollups count on their own guard
             )
-            row = store.get_rollup(period_kind, period_key, scope)
+            row, moved = readback(period_kind, period_key)
             outcome, detail = _classify_rollup_build_outcome(result, row)
+            # Ready is only a build of one's own that published, in the zone the store has.
+            if moved or ((calendar.enabled or store.noted) and result is None and outcome is _RollupBuildOutcome.READY):
+                outcome, detail = _RollupBuildOutcome.SUPERSEDED, "time_zone" if moved else None
             outcomes.append(
                 _RollupRebuildResult(
                     period_kind,
@@ -2135,6 +2298,14 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
                     detail=detail,
                 )
             )
+        # A rebuilt day outdates its week and month, and at one call at a time no pass renews them.
+        left_open = one_slot and any(
+            row is not None and str(row["status"]) in {"stale", "failed"}
+            for row, _moved in (
+                readback(period_kind, period_start.isoformat())
+                for period_kind, period_start in _rollup_period_targets("all", target_date)
+            )
+        )
     except Exception as exc:  # pragma: no cover - defensive operator surface
         return "\n".join([
             "LCM temporal rollup rebuild",
@@ -2160,7 +2331,8 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
         f"status: {top_status}",
         f"scope: {scope}",
         f"requested: {kind}",
-        f"date_utc: {target_date.isoformat()}",
+        *([f"date: {target_date.isoformat()}", f"time_zone: {calendar.name}"] if calendar.enabled
+          else [f"date_utc: {target_date.isoformat()}"]),
         f"build_limit: {limit}",
         "outcomes:",
     ]
@@ -2172,6 +2344,11 @@ def _rollups_rebuild_text(tokens: list[str], engine) -> str:
             if outcome.detail:
                 rendered += f" ({outcome.detail})"
         lines.append(f"- {outcome.period_kind} {outcome.period_start}: {rendered}")
+    if left_open:
+        lines.append(
+            f"note: no background pass renews rollups here; next, {_ONE_SLOT_REBUILD_ORDER}; "
+            "if a build failed and no day is missing, run the same command again"
+        )
     return "\n".join(lines)
 
 
@@ -2181,7 +2358,7 @@ def _rollups_text(tokens: list[str], engine) -> str:
     elif tokens[0].lower() == "rebuild":
         result = _rollups_rebuild_text(tokens[1:], engine)
     else:
-        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date]`.")
+        result = _help_text("`/lcm rollups` accepts only `rebuild <day|week|month|all> [date] [apply]`.")
     return _bounded_rollups_text(result)
 
 
@@ -2559,7 +2736,7 @@ def _register_summary_has_text(conn: sqlite3.Connection) -> None:
     conn.create_function(
         "lcm_summary_has_text",
         1,
-        lambda value: int(isinstance(value, str) and bool(value.strip())),
+        lambda value: int(isinstance(value, str) and bool(value.strip()) and not is_cover_note(value)),
         deterministic=True,
     )
 
@@ -5745,6 +5922,10 @@ def _chunk_backfill_run(
     error: str | None = None
     stop_reason: str | None = None
     retry_after_s, request_by_index = None, {}
+    dispatched_any = False
+    # Automatic passes hold a rejected chunk for the hour, so it is neither resent nor
+    # picked first again on every pass (#3751).
+    hold_rejections = cloud_catchup or incremental
     backoff_lines: list[str] = []
     fallback_failures: dict[str, str] = {}
     built_batches = 0
@@ -5800,7 +5981,7 @@ def _chunk_backfill_run(
             raise ValueError(
                 "active chunk embedding identity changed before backfill dispatch"
             )
-        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
+        deferred = cloud_bad_requests(db_path, identity) if hold_rejections else frozenset()
         if retry_uncertain:
             cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
@@ -5825,7 +6006,8 @@ def _chunk_backfill_run(
                 whole_messages=request_fill > 0,
                 record_progress=incremental, chunk_cache=chunk_cache,
                 partial_window=partial_window, partial_turn=partial_turn,
-                gap_scan_state=gap_scan_state, **({"deferred": deferred} if cloud_catchup else {}),
+                # Base-install passes keep the base call shape while nothing is held.
+                gap_scan_state=gap_scan_state, **({"deferred": deferred} if cloud_catchup or deferred else {}),
             )
             if incremental:
                 _record_chunk_gapfill_walk(conn, identity, gap_scan_state)
@@ -5939,9 +6121,10 @@ def _chunk_backfill_run(
                 transitioned_requests: set[str] = set()
                 latest_request_id: str | None = None
                 published_ids: set[str] = set()
+                split_retry = False
 
                 def before_dispatch(indexes: tuple[int, ...]) -> None:
-                    nonlocal latest_request_id
+                    nonlocal latest_request_id, dispatched_any, identity_superseded, stop_reason
                     normalized = tuple(int(index) for index in indexes)
                     if (
                         not normalized
@@ -5961,6 +6144,16 @@ def _chunk_backfill_run(
                             )
                         except EmbeddingPrivacyPolicyError as exc:
                             raise ProviderPreDispatchError(str(exc)) from exc
+                    if split_retry:
+                        # A split retry sends more text after the batch's first
+                        # request: only while this chunk profile is still active.
+                        current = _chunk_current_profile(conn)
+                        if current is None or current["identity_hash"] != identity:
+                            identity_superseded = True
+                            stop_reason = "identity_superseded"
+                            raise ProviderPreDispatchError(
+                                "active chunk embedding identity changed before a split retry"
+                            )
                     request_id = uuid.uuid4().hex
                     ids = [batch[index][0] for index in normalized]
                     if _mark_dispatched(
@@ -5970,20 +6163,25 @@ def _chunk_backfill_run(
                         raise EmbeddingProviderError(
                             "embedding lease lost before provider dispatch"
                         )
+                    dispatched_any = True
                     indexes_by_request[request_id] = set(normalized)
                     request_by_index.update(
                         (index, request_id) for index in normalized
                     )
                     latest_request_id = request_id
 
-                def after_rejection(exc: VoyageError, will_retry: bool) -> None:
-                    nonlocal latest_request_id
+                def after_rejection(exc: EmbeddingProviderError, will_retry: bool) -> None:
+                    nonlocal latest_request_id, split_retry
                     request_id = latest_request_id
                     if request_id is None:
                         raise EmbeddingProviderError("provider rejected a request before dispatch")
                     indexes = sorted(indexes_by_request[request_id])
                     ids = [batch[index][0] for index in indexes]
-                    reason = f"provider_{exc.kind}:{exc}"
+                    reason = (
+                        f"provider_{exc.kind}:{exc}"
+                        if isinstance(exc, VoyageError)
+                        else f"provider_error:{exc}"
+                    )
                     if not _owned_inflight_transition(
                         conn, identity, lease, request_id,
                         error=reason, retryable=True,
@@ -5995,27 +6193,31 @@ def _chunk_backfill_run(
                     for index in indexes:
                         del request_by_index[index]
                     if will_retry:
+                        split_retry = True
                         _mark_inflight(
                             conn, identity, lease, ids,
                             authorized_uncertain_ids=batch_authorized_ids,
                         )
                     else:
-                        if cloud_catchup:
+                        if hold_rejections:
                             cloud_bad_requests(db_path, identity, ids)
                         rejected_indexes.update(indexes)
                         failed.extend((embedded_id, reason) for embedded_id in ids)
 
                 try:
-                    from .embedding_provider import (
-                        ChunkDispatchCallbacks,
-                        VoyageChunkRejectionBudgetExhausted,
-                    )
+                    from .embedding_provider import ChunkDispatchCallbacks
 
                     accepted_indexes: set[int] = set()
                     rejected_indexes: set[int] = set()
+                    # Providers that retry a rejected request in smaller pieces settle
+                    # each rejection here, so one bad chunk fails alone (#3235, #3751).
                     dispatch_hook = (
-                        ChunkDispatchCallbacks(before_dispatch, after_rejection)
+                        ChunkDispatchCallbacks(
+                            before_dispatch, after_rejection,
+                            stop_event.is_set if stop_event is not None else None,
+                        )
                         if getattr(provider, "supports_contextualized_grouping", False)
+                        or getattr(provider, "splits_rejected_requests", False)
                         else before_dispatch
                     )
                     for accepted_batch in _provider_chunk_document_batches(
@@ -6166,9 +6368,34 @@ def _chunk_backfill_run(
                         reason = f"provider_error:{exc}"
                     status_code = getattr(exc, "status_code", None)
                     cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
+                    rejections_spent = isinstance(
+                        exc, (VoyageChunkRejectionBudgetExhausted, ChunkRejectionBudgetExhausted)
+                    )
+                    # OpenAI-compatible or Ollama split tree out of rejections (#3751):
+                    # an automatic pass holds every unresolved chunk of the batch for
+                    # the hour; a manual run leaves them uncertain, as one rejected
+                    # request does without the split, so later runs move past them.
+                    spent_split = isinstance(exc, ChunkRejectionBudgetExhausted)
+                    unsent_uncertain = (
+                        spent_split and not hold_rejections and not lease_lost
+                        and latest_request_id is not None
+                    )
+                    if unsent_uncertain:
+                        unsent_ids = [batch[index][0] for index in exc.pending_indexes]
+                        if _mark_dispatched(
+                            conn, identity, lease, unsent_ids, latest_request_id,
+                            authorized_uncertain_ids=batch_authorized_ids,
+                        ) != len(unsent_ids):
+                            lease_lost = True
+                            stop_reason = "lease_lost"
+                        indexes_by_request[latest_request_id].update(exc.pending_indexes)
+                        request_by_index.update(
+                            (index, latest_request_id) for index in exc.pending_indexes
+                        )
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
+                        or (rejections_spent and not unsent_uncertain)
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -6177,7 +6404,7 @@ def _chunk_backfill_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
-                        if cloud_rejection and status_code == 400:
+                        if (cloud_rejection and status_code == 400) or (spent_split and hold_rejections):
                             cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
@@ -6191,8 +6418,12 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                     if not lease_lost:
-                        if isinstance(exc, VoyageChunkRejectionBudgetExhausted):
+                        if rejections_spent and not unsent_uncertain:
                             failed.extend((batch[index][0], reason) for index in exc.pending_indexes)
+                            if spent_split and hold_rejections:
+                                cloud_bad_requests(
+                                    db_path, identity, (batch[index][0] for index in exc.pending_indexes)
+                                )
                         for index, item in enumerate(batch):
                             if index in request_by_index:
                                 continue
@@ -6216,6 +6447,8 @@ def _chunk_backfill_run(
                     ):
                         error = str(exc)
                         stop_reason = "privacy_refused"
+                        break
+                    if identity_superseded:
                         break
                     if (
                         request_fill > 0 and not backoff_lines
@@ -6355,7 +6588,9 @@ def _chunk_backfill_run(
     if request_fill > 0:
         report["outer_batches"] = built_batches
     if cloud_catchup:
-        report.update(retry_after_s=retry_after_s, dispatched=bool(request_by_index or failed))
+        # A split retry can end before its first smaller request; the rejected
+        # request still counts as dispatched (#3751).
+        report.update(retry_after_s=retry_after_s, dispatched=bool(dispatched_any or request_by_index or failed))
         report["held_only"] = bool(not retry_uncertain and pending and not documents and not privacy_withheld)
     if backoff_lines:
         return "\n".join([_chunk_backfill_report(**report), *backoff_lines])
@@ -6434,12 +6669,14 @@ def handle_lcm_command(
                                      and (not context_conversation_id or context_conversation_id == active._conversation_id)),
         )
         return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
-    if not session_engine_resolved:
-        result = handle_lcm_command(raw_args, engine)
-        if decision is Decision.ALLOW_WITH_STORE:
-            return result + f"\nstore: {engine._store.db_path}"
-        return result
-    if not tokens:
-        return _status_text(engine)
-
-    return route(tokens[0], tokens[1:], engine, globals())
+    try:
+        if not session_engine_resolved:
+            result = handle_lcm_command(raw_args, engine)
+            if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
+                return result + f"\nstore: {engine._store.db_path}"
+            return result
+        if not tokens:
+            return _status_text(engine)
+        return route(tokens[0], tokens[1:], engine, globals())
+    except StoreOwnerRefused as exc:
+        return str(exc)

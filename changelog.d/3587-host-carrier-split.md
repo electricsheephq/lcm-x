@@ -1,1 +1,0 @@
-- Fix: on Hermes v1.0.0 and later, LCM-X again recognises a compaction summary the host wrote when it predicts which user rows the host merges, so a row LCM-X generates right after such a summary is hidden from the transcript view instead of shown (#3587).

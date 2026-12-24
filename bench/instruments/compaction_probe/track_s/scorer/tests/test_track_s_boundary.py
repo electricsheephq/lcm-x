@@ -92,13 +92,164 @@ def test_explicit_bounds_follow_dst():
     )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def deterministic_boundary_clock():
+    from bench.instruments.compaction_probe.track_s.boundary import cell
+
+    cell._load_checkout()
+    from hermes_lcm import recent, rollup_builder
+
+    build = cell._build
+
+    def flushed_build(engine, *args):
+        result = build(engine, *args)
+        # Raw builds do not drain in the instrument before reading UTC arms.
+        assert engine.drain_rollup_maintenance(30), "boundary rollup maintenance did not drain before reading arms"
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        # At this instant UTC and Tokyo have different local dates. Both arms
+        # must nevertheless read the very same instant from the fixture clock.
+        patch.setattr(cell, "READ_TIME", datetime(2026, 12, 5, 18, 44, tzinfo=UTC))
+        # This test compares content/coverage, not the maintenance time budget.
+        # Under load, a partially completed pass can leave one arm stale.
+        patch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+        # lcm_recent gives each read a 0.5 s deadline on the same clock; a slow read
+        # under load records "deadline" in one arm's reasons and not the other's.
+        patch.setattr(recent, "monotonic", lambda: 0.0)
+        patch.setattr(cell, "_build", flushed_build)
+        yield
+
+
 @pytest.fixture(scope="module")
 def report(tmp_path_factory):
     from bench.instruments.compaction_probe.track_s.boundary.cell import main
 
     out = tmp_path_factory.mktemp("boundary")
-    assert main(["--out", str(out), "--seed", "7"]) == 0
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("LCM_SUMMARY_TIME_ZONE", "LCM_SUMMARY_INPUT_STAMPS", "LCM_SUMMARY_COVERAGE_LINE"):
+            patch.delenv(name, raising=False)
+        assert main(["--out", str(out), "--seed", "7"]) == 0
     return json.loads((out / "boundary.json").read_text()), (out / "boundary.md").read_text()
+
+
+def test_guard_exempts_summary_time_zone():
+    from bench.instruments.compaction_probe.track_s.boundary.cell import _check_local_day_fields
+
+    _check_local_day_fields(["summary_time_zone"])
+
+
+@pytest.mark.parametrize("name", ["recall_time_zone", "local_tz", "timezone", "tz"])
+def test_guard_rejects_other_time_zone_fields(name):
+    from bench.instruments.compaction_probe.track_s.boundary.cell import _check_local_day_fields
+
+    with pytest.raises(RuntimeError, match=f"Local-day config field {name!r} exists; arm S needs a design decision"):
+        _check_local_day_fields(["summary_time_zone", name])
+
+
+def test_boundary_cell_refuses_extra_time_zone_field(tmp_path, monkeypatch):
+    from bench.instruments.compaction_probe.track_s.boundary import cell
+
+    cell._load_checkout()
+    from hermes_lcm.config import LCMConfig
+
+    name = "fixture_time_zone"
+    monkeypatch.setitem(LCMConfig.__dataclass_fields__, name, None)
+    with pytest.raises(RuntimeError, match=f"Local-day config field {name!r} exists; arm S needs a design decision"):
+        cell.main(["--out", str(tmp_path), "--seed", "7"])
+
+
+def _run_summary_zone_arm(out, monkeypatch, *, zone, stamped):
+    from bench.instruments.compaction_probe.track_s.boundary import cell
+
+    build = cell._build
+    settings = []
+
+    def record_build(engine, *args):
+        config = engine._config
+        settings.append((config.summary_time_zone, config.summary_input_stamps, config.summary_coverage_line))
+        return build(engine, *args)
+
+    with monkeypatch.context() as patch:
+        if zone is None:
+            patch.delenv("LCM_SUMMARY_TIME_ZONE", raising=False)
+        else:
+            patch.setenv("LCM_SUMMARY_TIME_ZONE", zone)
+        for name in ("LCM_SUMMARY_INPUT_STAMPS", "LCM_SUMMARY_COVERAGE_LINE"):
+            if stamped:
+                patch.setenv(name, "true")
+            else:
+                patch.delenv(name, raising=False)
+        patch.setattr(cell, "_build", record_build)
+        assert cell.main(["--out", str(out), "--seed", "7"]) == 0
+
+    data = json.loads((out / "boundary.json").read_text())
+    assert settings
+    assert settings == [(zone or "UTC", stamped, stamped)] * len(data["builds"])
+    assert data["summary_settings"] == {
+        "time_zone": zone or "UTC", "input_stamps": stamped, "coverage_line": stamped,
+    }
+    return data
+
+
+# Reference node ids, per-arm summary lists and listed summary diagnostics vary
+# between identical runs, even before the summary zone existed. With stamps and
+# the coverage line on, an offset adds a few characters to stored summaries.
+# Near-identical summaries rank differently in capped reference lists, and one
+# synthetic store adds a merge, so per-arm outcomes are omitted there. Verdict and
+# replay still cover summary flags and replay-cell outcomes. Day windows use the
+# fixture's zone and UTC. Evidence comes from raw, served, reasons, coverage and every default outcome.
+def _boundary_results(report, *, include_outcomes):
+    from bench.instruments.compaction_probe.track_s.boundary.cell import CELL_KEYS
+
+    cells = report["cells"]
+    assert len(cells) == 192
+    assert any(arm.get("raw", {}).get("returned") for cell in cells for arm in cell["arms"].values())
+    assert any(
+        cell["arms"]["U"]["bounds"] != cell["arms"]["L"]["bounds"]
+        for cell in cells if "bounds" in cell["arms"]["L"]
+    )
+
+    arm_fields = ("bounds", "raw", "served", "reasons", "coverage")
+    if include_outcomes:
+        arm_fields += ("outcome",)
+    cell_fields = (*CELL_KEYS, "reference_limit", "reference_truncated")
+    # A failure names its arms' outcomes; leave them out where outcomes are left out.
+    failures = report["failures"] if include_outcomes else [
+        {key: value for key, value in failure.items() if key not in ("U", "local")} for failure in report["failures"]
+    ]
+    return {
+        **{field: report[field] for field in ("verdict", "pending", "replay")},
+        "failures": failures,
+        "builds": [
+            {field: build[field] for field in ("store", "shape", "level", "roles")}
+            for build in report["builds"]
+        ],
+        "cells": [
+            {
+                **{field: cell[field] for field in cell_fields},
+                "arms": {
+                    name: {field: arm[field] for field in arm_fields if field in arm}
+                    for name, arm in cell["arms"].items()
+                },
+            }
+            for cell in cells
+        ],
+    }
+
+
+def test_summary_time_zone_preserves_boundary_report(report, tmp_path, monkeypatch):
+    unset, markdown = report
+    assert unset["summary_settings"] == {"time_zone": "UTC", "input_stamps": False, "coverage_line": False}
+    assert "Summary settings · time_zone=UTC, input_stamps=false, coverage_line=false" in markdown.splitlines()
+    tokyo = _run_summary_zone_arm(tmp_path, monkeypatch, zone="Asia/Tokyo", stamped=False)
+    assert _boundary_results(tokyo, include_outcomes=True) == _boundary_results(unset, include_outcomes=True)
+
+
+def test_summary_time_zone_with_stamps_and_coverage(tmp_path, monkeypatch):
+    unset = _run_summary_zone_arm(tmp_path / "unset", monkeypatch, zone=None, stamped=True)
+    tokyo = _run_summary_zone_arm(tmp_path / "tokyo", monkeypatch, zone="Asia/Tokyo", stamped=True)
+    assert _boundary_results(tokyo, include_outcomes=False) == _boundary_results(unset, include_outcomes=False)
 
 
 def test_compaction_crosses_both_boundaries(report):
@@ -163,10 +314,17 @@ def test_main_tool_behavior(report):
     assert len(raw) == 72
     for cell in raw:
         arms = cell["arms"]
-        assert arms["S"]["outcome"] == "NOT_BUILT"
         u, local = arms["U"], arms["L"]
         if cell["tool"] == "lcm_recent":
             assert local["outcome"] == "NOT_EXPRESSIBLE"
+            # With local days, lcm_recent never returns another day's event.
+            assert arms["S"]["outcome"] != "wrong" and not arms["S"]["raw"]["extra"], cell
+            # A day with items returns at least one item of that day.
+            assert not arms["S"]["raw"]["gold"] or arms["S"]["raw"]["returned"], cell
+        else:
+            assert arms["S"]["bounds"] == [cell["day"], cell["day"]]
+            assert arms["S"]["raw"] == local["raw"]
+        if cell["tool"] == "lcm_recent":
             assert u["raw"]["returned"] or (u["outcome"] == "unusable" and u["raw"]["reason"])
             if cell["store"] != "UTC":
                 assert u["outcome"] in {"split", "wrong"}, cell
@@ -204,7 +362,7 @@ def test_main_compacted_characterization(report):
             assert summary["reference_incomplete"] == bool(summary["unreferenced"]) == (
                 key in listed["reference_incomplete"]
             )
-            assert summary["reference_truncated"] == cell["reference_truncated"] == (
+            assert summary["reference_truncated"] == result.get("reference_truncated", cell["reference_truncated"]) == (
                 key in listed["reference_truncated"]
             )
             raw = result["raw"]["outcome"]

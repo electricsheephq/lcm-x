@@ -64,7 +64,7 @@ from .store import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _run_sqlite_write_with_snapshot_retry
-from .summary_prefix import summary_coverage_end
+from .summary_prefix import COVER_NOTE_PREFIX, legacy_coverage_key, summary_coverage_end
 
 
 logger = logging.getLogger(__name__)
@@ -518,6 +518,11 @@ class SummaryDAG:
         node_ids = [int(row[0]) for row in rows]
         if node_ids:
             id_placeholders = ",".join("?" for _ in node_ids)
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
+                conn.execute(
+                    f"DELETE FROM metadata WHERE key IN ({id_placeholders})",
+                    [legacy_coverage_key(node_id) for node_id in node_ids],
+                )
             conn.execute(
                 f"DELETE FROM summary_nodes WHERE node_id IN ({id_placeholders})",
                 node_ids,
@@ -709,6 +714,19 @@ class SummaryDAG:
         counts["unrecorded"] = sum(int(count) for level, count in rows if level is None)
         return counts
 
+    def cover_note_stats(self, session_id: str) -> dict[str, int]:
+        """Count cover notes and their sources without reading provenance."""
+        with self._db_lock:
+            row = self._conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(json_array_length(source_ids)), 0),
+                          COALESCE(SUM(source_token_count), 0), COALESCE(SUM(token_count), 0)
+                   FROM summary_nodes
+                   WHERE session_id = ? AND depth = 0 AND source_type = 'messages'
+                         AND substr(summary, 1, ?) = ?""",
+                (session_id, len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX),
+            ).fetchone()
+        return dict(zip(("nodes", "messages", "source_tokens", "tokens"), row))
+
     def get_session_depth_samples(
         self,
         session_id: str,
@@ -747,7 +765,19 @@ class SummaryDAG:
         any higher-depth node. ``newest`` selects the newest ``limit``
         nodes instead of the oldest (#653); both return oldest-first.
         """
+        return self._select_uncondensed_at_depth(session_id, depth, limit, newest)
+
+    def get_uncondensed_at_depth_without_cover_notes(self, session_id: str, depth: int) -> List[SummaryNode]:
+        """Read the oldest merge candidates with the limit applied after excluding notes."""
+        return self._select_uncondensed_at_depth(session_id, depth, 100, False, exclude_cover_notes=True)
+
+    def _select_uncondensed_at_depth(self, session_id: str, depth: int, limit: int, newest: bool,
+                                     *, exclude_cover_notes: bool = False) -> List[SummaryNode]:
         order = "n.created_at DESC, n.node_id DESC" if newest else "n.created_at"
+        filter_notes = "\n                   AND substr(n.summary, 1, ?) != ?" if exclude_cover_notes else ""
+        params = (session_id, depth, session_id, depth)
+        if exclude_cover_notes:
+            params += (len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX)
         with self._db_lock:
             rows = self._conn.execute(
                 f"""SELECT {_NODE_SELECT_N} FROM summary_nodes n
@@ -756,9 +786,9 @@ class SummaryDAG:
                        SELECT json_each.value FROM summary_nodes p,
                        json_each(p.source_ids)
                        WHERE p.session_id = ? AND p.depth > ? AND p.source_type = 'nodes'
-                   )
+                   ){filter_notes}
                    ORDER BY {order} LIMIT ?""",
-                (session_id, depth, session_id, depth, limit),
+                (*params, limit),
             ).fetchall()
         nodes = [self._row_to_node(r) for r in rows]
         return nodes[::-1] if newest else nodes

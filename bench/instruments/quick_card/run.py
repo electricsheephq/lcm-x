@@ -467,8 +467,9 @@ def run(args, shadow=None) -> dict[str, Any]:
     db = out / "lcm.db"
     measure = None
     if engine_module is not None:
-        verify = import_module("hermes_lcm.summary_prefix").verify_summary_prefix
-        measure = partial(reach.measure, db, kit["target"]["conversation_id"], verify=verify)
+        prefix = import_module("hermes_lcm.summary_prefix")
+        measure = partial(reach.measure, db, kit["target"]["conversation_id"], verify=prefix.verify_summary_prefix,
+                          load_coverage=getattr(prefix, "load_legacy_coverage_line", None))
     config = rt.config_for(config_module, db)
     logs = CompactionLogs()
     logging.getLogger("hermes_lcm").addHandler(logs)

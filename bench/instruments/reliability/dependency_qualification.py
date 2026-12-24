@@ -11,7 +11,10 @@ import errno
 import json
 import os
 from pathlib import Path
-import pty
+try:  # Windows: pty is POSIX-only; guarded so import succeeds there (#3178).
+    import pty
+except ModuleNotFoundError:
+    pty = None
 import re
 import select
 import shutil
@@ -25,15 +28,20 @@ CORE = "hermes-lcm-x"
 COMPANION = "hermes-lcm-x-local-embeddings"
 SOURCE = "electricsheephq/lcm-x/companions/" + COMPANION
 GIB = 1024**3
+# The pinned CI hosts (hosts.ci.json). All install plugin dependencies through the package manager (PM).
+HOSTS = ("upstream-v1.0.3", "upstream-v1.0.5", "upstream-v1.0.7", "upstream-v1.0.8", "upstream-main")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def allocated_bytes(root: Path) -> int:
-    """Allocated blocks, counting a hard-linked inode once within this tree."""
+    """Allocated blocks, counting a hard-linked inode once within this tree. Skips files that vanish during the walk."""
     seen, total = set(), 0
     for directory, _, files in os.walk(root):
         for name in files:
-            stat = (Path(directory) / name).lstat()
+            try:
+                stat = (Path(directory) / name).lstat()
+            except FileNotFoundError:
+                continue
             inode = stat.st_dev, stat.st_ino
             if inode not in seen:
                 total += stat.st_blocks * 512
@@ -42,8 +50,26 @@ def allocated_bytes(root: Path) -> int:
 
 
 def answer_prompt(prompt: str, *, decline: bool) -> str:
-    """Test user input is sent only after an actual host y/N prompt appears."""
+    """Test user input is sent only after an actual host y/N prompt appears. The test user accepts every
+    question except the dependency question it declines, and the settings editor that Hermes 1.0.x offers
+    after an install (``plugins_settings/cli.py`` ``offer_settings_after_install``): it takes the host's
+    default No there, because a yes opens a menu that waits for keys no y/N answer gives."""
+    if "Edit these now?" in prompt:
+        return "n"
     return "n" if decline and "Prepare these with Hermes through PM now?" in prompt else "y"
+
+
+class QualificationTimeout(subprocess.TimeoutExpired):
+    """A timed-out command whose message, which pytest prints, carries its last cleaned output and the
+    prompts already answered, so the job log shows what it was waiting on (the raw bytes stay in the receipts)."""
+
+    def __init__(self, cmd, timeout, tail: str, prompts: list):
+        super().__init__(cmd, timeout)
+        self.tail, self.prompts = tail, prompts
+
+    def __str__(self) -> str:
+        return (f"{super().__str__()}\nlast output (ANSI stripped, last 1500 characters):\n{self.tail}\n"
+                f"answered prompts: {json.dumps(self.prompts)}")
 
 
 class Qualification:
@@ -51,7 +77,7 @@ class Qualification:
                  *, route: str = "native", allow_locked_tools: bool = False):
         self.host, self.python, self.src = host, python, src
         self.scratch, self.out = scratch, out
-        self.pm = host == "upstream-main"
+        self.pm = host in HOSTS
         self.route = route
         self.allow_locked_tools = allow_locked_tools
         self.sequence = 0
@@ -137,14 +163,15 @@ class Qualification:
                                            start_new_session=True)
                 raw, err = process.communicate(timeout=timeout)
             status = "COMPLETE" if process.returncode == 0 else "VERIFIED_FAILURE"
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             status = "STOP_REBUILD_OVER_10_MINUTES"
             if process is not None:
                 os.killpg(process.pid, signal.SIGKILL)
                 tail, stderr = process.communicate()
                 raw += tail or b""
                 err += stderr or b""
-            raise
+            shown = ANSI.sub("", (raw + err).decode(errors="replace"))[-1500:]
+            raise QualificationTimeout(command, timeout, shown, prompts) from exc
         finally:
             prefix.with_suffix(".stdout").write_bytes(raw)
             prefix.with_suffix(".stderr").write_bytes(err)
@@ -296,7 +323,23 @@ class Qualification:
         self.record("a-profile-installer", profile=name, root_unchanged=True, **result)
 
     def profiles(self, home: Path) -> None:
+        # Let the default home settle first (#3586, release manager's A2): one plain sync through the public PM
+        # API rebuilds() also uses, no extra, plugin or setting named. Hermes 1.0.x's first sync after a generation
+        # holding huggingface_hub (the companion's fastembed requires it) records the trace-upload extra
+        # (pm/extras.py committed_generation_extras) and rebuilds once. That rebuild is measured here on its own,
+        # so cell c tests only Hermes's promise that a second profile builds nothing new.
+        settle = "from pm import sync_venv; sync_venv(explicit=True); print('SYNC_COMPLETE')"
+        settling = {"command": settle, "state_before": self.probe(home, "state"),
+                    "stamp_inputs_before": self.probe(home, "stamp-inputs")}
+        self.run(home, [str(self.python), "-c", settle])
+        settling.update(state_after=self.probe(home, "state"), stamp_inputs_after=self.probe(home, "stamp-inputs"))
+        settling["changed"] = sorted(
+            key for key in set(settling["stamp_inputs_before"]) | set(settling["stamp_inputs_after"])
+            if settling["stamp_inputs_before"].get(key) != settling["stamp_inputs_after"].get(key))
+        self.record("c-settle", **settling)
         before = self.probe(home, "state")
+        # What the stamp was computed from, reported beside the compared state (never compared itself).
+        inputs = {"before": self.probe(home, "stamp-inputs")}
         observations = [self.probe(home, "import")]
         for name in ("qualification-one", "qualification-two"):
             self.cli(home, "profile", "create", name, "--no-alias", "--no-skills")
@@ -310,9 +353,10 @@ class Qualification:
             self.cli(profile, "plugins", "enable", COMPANION)
             observations.append(self.probe(profile, "import"))
             after = self.probe(profile, "state")
-            assert after == before, (before, after)
+            inputs[name] = self.probe(profile, "stamp-inputs")
+            assert after == before, (before, after, {"stamp_inputs": inputs, "settling": settling})
         assert self.probe(home, "state") == before
-        self.record("c", generation=before, observations=observations)
+        self.record("c", generation=before, observations=observations, stamp_inputs=inputs, settling=settling)
 
     def unattended_update(self, home: Path) -> None:
         before = self.probe(home, "state") if self.pm else None
@@ -442,7 +486,7 @@ class Qualification:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", choices=["ref-0.21.5", "upstream-main"], required=True)
+    parser.add_argument("--host", choices=HOSTS, required=True)
     parser.add_argument("--python", type=Path, required=True)
     parser.add_argument("--src", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True)

@@ -96,6 +96,7 @@
    "message_content.py",
    "message_patterns.py",
    "model_routing.py",
+   "native_compaction.py",
    "placeholder_ledger.py",
    "plugin_identity.py",
    "prefix_matching.py",
@@ -113,12 +114,14 @@
    "session_patterns.py",
    "sqlite_util.py",
    "store.py",
+   "store_owner.py",
    "store_complete.py",
    "stuck_window.py",
    "summary_attempt.py",
    "summary_input_clip.py",
    "summary_outcome.py",
    "summary_prefix.py",
+   "summary_stamps.py",
    "survival_codec.py",
    "survival_fit.py",
    "tokens.py",
@@ -149,6 +152,7 @@
   "command_auth.py",
   "command_router.py",
   "command_status.py",
+  "command_map.py",
   "cpu_capacity.py",
   "doctor_dedupe.py",
   "engine_registry.py",
@@ -247,6 +251,7 @@
     "reset_state.py",
     "lifecycle_state.py",
     "store.py",
+    "store_owner.py",
     "maintenance_scheduler.py"
    ],
    "symbols": [
@@ -380,7 +385,8 @@
     "config.py",
     "fresh_tail.py",
     "head_copy.py",
-    "summary_prefix.py"
+    "summary_prefix.py",
+    "summary_stamps.py"
    ],
    "symbols": [
     "summarize_leaf_chunk_with_rescue",
@@ -409,7 +415,8 @@
     "rollup_store.py",
     "lifecycle_state.py",
     "head_copy.py",
-    "summary_prefix.py"
+    "summary_prefix.py",
+    "summary_stamps.py"
    ],
    "symbols": [
     "_maybe_condense",
@@ -485,6 +492,7 @@
     "ingest_protection.py",
     "engine.py",
     "store.py",
+    "store_owner.py",
     "tools.py",
     "ingest_policy.py",
     "ingest_content.py",
@@ -535,6 +543,7 @@
     "retrieval_core.py",
     "search_query.py",
     "store.py",
+    "store_owner.py",
     "dag.py",
     "engine.py",
     "__init__.py",
@@ -607,6 +616,7 @@
    "paths": [
     "db_bootstrap.py",
     "store.py",
+    "store_owner.py",
     "dag.py",
     "vector_store.py",
     "lifecycle_state.py",
@@ -634,6 +644,7 @@
     "sqlite_util.py",
     "db_bootstrap.py",
     "store.py",
+    "store_owner.py",
     "sqlite_session.py",
     "engine.py",
     "config.py",
@@ -666,6 +677,7 @@
     "engine.py",
     "compaction.py",
     "store.py",
+    "store_owner.py",
     "leaf_prep.py",
     "tokens.py",
     "config.py",
@@ -716,7 +728,7 @@
   {
    "id": "M18",
    "name": "Hermes host integration",
-   "behaviour": "Plugs into Hermes hosts from the supported floor through upstream main: hook registration, capability probes, the host-fallback compressor and Hermes config reads.",
+   "behaviour": "Plugs into Hermes hosts from the supported floor (Hermes 1.0.3) through upstream main: hook registration, capability probes, the host-fallback compressor, Hermes config reads, read-only message-key lookup and keeping OpenAI's own compaction out.",
    "paths": [
     "plugin.yaml",
     "__init__.py",
@@ -724,6 +736,8 @@
     "engine.py",
     "bypass.py",
     "plugin_identity.py",
+    "message_key.py",
+    "native_compaction.py",
     "config.py"
    ],
    "symbols": [
@@ -737,6 +751,8 @@
     "_host_has_post_tool_reanchor",
     "BypassMixin",
     "load_hermes_config",
+    "resolve_message_key",
+    "keep_native_compaction_out",
     "_hermes_compression_threshold_with_source"
    ]
   },
@@ -751,11 +767,13 @@
     "command.py",
     "host_uid.py",
     "store.py",
+    "store_owner.py",
     "__init__.py",
     "plugin.yaml",
     "requirements-semantic.txt",
     "companions/**",
-    "runtime_identity.py"
+    "runtime_identity.py",
+    "retention.py"
    ],
    "symbols": [
     "DoctorFacts",
@@ -765,7 +783,9 @@
     "lcm_doctor",
     "fresh_sqlite_check",
     "host_uid_doctor_lines",
-    "records_doctor"
+    "records_doctor",
+    "scan_archive_candidates",
+    "scan_db_footprint"
    ]
   },
   {

@@ -59,7 +59,8 @@ TURN_PATH_FILES = {
     "host_rewrite.py", "host_uid.py", "host_uid_emit.py", "identity_anchor.py", "ingest_protection.py",
     "leaf_prep.py", "lifecycle_state.py", "message_analysis.py", "message_content.py", "placeholder_ledger.py",
     "prefix_matching.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
-    "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "summary_prefix.py", "survival_codec.py",
+    "summary_attempt.py", "summary_input_clip.py", "summary_outcome.py", "summary_prefix.py",
+    "summary_stamps.py", "survival_codec.py",
     "survival_fit.py", "tokens.py", "tool_pairs.py",
     "config.py",  # Defaults and loaders set fresh-tail cuts, filters and summary requests.
     "db_bootstrap.py",  # Conversation-range selection shapes compaction inputs and ownership.
@@ -68,6 +69,7 @@ TURN_PATH_FILES = {
     "maintenance_scheduler.py",  # Runs default-on maintenance and the exit drain that stores pending session-end tails.
     "message_patterns.py",  # Pattern matches omit rows from ingest, replay and compaction.
     "model_routing.py",  # Sets provider, model and effort on the summary request.
+    "native_compaction.py",  # Takes OpenAI's own compaction out of the main model's request.
     "plugin_identity.py",  # Engine-name matching gates post-turn ingest and clone resolution.
     "rollup_builder.py",  # Default-on maintenance builds and sends rollup summary requests.
     "rollup_periods.py",  # Default-on rollups select period boundaries and summary source rows.
@@ -76,6 +78,7 @@ TURN_PATH_FILES = {
     "session_patterns.py",  # Session matches choose LCM management versus host fallback.
     "sqlite_util.py",  # Owns the transaction/retry that commits a leaf and its frontier.
     "store.py",  # Ingest protection and row normalization decide what a turn stores.
+    "store_owner.py",  # The profile guard decides whether a turn can bind the store.
     "stuck_window.py",  # A user-armed reset changes leaf selection for one pass.
     "tool_registry.py",  # Selects model-facing schemas exposed on the default turn.
     "reset_state.py",  # resets the ingest cursor and compaction progress on rotation
@@ -87,6 +90,7 @@ TURN_PATH_FILES = {
 }
 # Explicit exclusions: classify every top-level Python module, not just reachable dependencies.
 NON_TURN_PATH_FILES = {
+    "message_key.py",  # Explicit read-only lookup for other plugins; no LCM turn calls it.
     "ingest_classifier.py",  # Pure, unwired P2 classifier; L1 moves it to TURN_PATH_FILES when wired.
     "recorder.py",  # Default-off recorder (#2243): register() imports it only when LCM_RECORDER_ENABLED is on.
     "recorder_read.py",  # Offline recording reader (#2243): imports nothing from the plugin.
@@ -114,6 +118,7 @@ NON_TURN_PATH_FILES = {
     "command_doctor.py",  # Read-only /lcm doctor text diagnostics only.
     "command_router.py",  # Explicit slash-command grammar only.
     "command_status.py",  # Operator status rendering only.
+    "command_map.py",  # Memory-only operator diagnostics for the explicit /lcm map command.
     "doctor_dedupe.py",  # Explicit /lcm doctor dedupe command only; no ingest, assembly or compaction path.
     "cpu_capacity.py",  # Explicit recall/doctor policy; no ingest or context shaping.
     "embedding_maintenance.py",  # Default-off embedding maintenance.
@@ -142,6 +147,7 @@ NON_TURN_PATH_FILES = {
     "recent.py",  # Explicit recent-history tool response only.
     "day_sources.py",  # Read-only source selection for the explicit recent-history tool.
     "requirements_compiler.py",  # Default-off pre-answer compilation.
+    "retention.py",  # Read-only /lcm doctor retention archive operator preview only.
     "retrieval_context.py",  # Retrieval-reader connection bindings only.
     "retrieval_core.py",  # Explicit retrieval; proactive assembly defaults off.
     "runtime_identity.py",  # Status/doctor provenance fields only.

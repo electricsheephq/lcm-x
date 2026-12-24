@@ -39,11 +39,38 @@ class ContextEngine(ABC):
     def should_compress_info(self, prompt_tokens=None):
         return self.should_compress(prompt_tokens), None
 
+    def prune_tool_results_only(self, messages, current_tokens=None, *, cold_cache=False, turn_start=None):
+        return messages, 0
+
+    def select_context(self, request_messages, *, conversation_messages=None, incoming_message=None, budget_tokens=0):
+        return None
+
+    def on_turn_complete(self, messages, usage=None, **kwargs):
+        return
+
     def should_compress_preflight(self, messages):
+        return False
+
+    def should_defer_preflight_to_real_usage(self, rough_tokens):
         return False
 
     def get_automatic_compaction_status_message(self, *, phase, default_message, **context):
         return default_message if self.emit_automatic_compaction_status else None
+
+    def has_content_to_compress(self, messages):
+        return True
+
+    def bind_host(self, host):
+        pass
+
+    def on_turn_snapshot(self, turn):
+        pass
+
+    def on_compaction_started(self, event):
+        pass
+
+    def on_compaction_ended(self, event):
+        pass
 
     def on_session_start(self, session_id, **kwargs):
         pass

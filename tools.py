@@ -18,13 +18,14 @@ import unicodedata
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import cache, partial
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
 from . import recall_delivery
 from .cpu_capacity import effective_cpus
+from .store_owner import StoreOwnerRefused
 from .externalize import (
     _inspect_top_level_json_string_fields_before_content as _externalized_top_level_fields_before_content,
     _read_externalized_payload_metadata_prefix_from_handle,
@@ -36,6 +37,8 @@ from .externalize import (
     read_externalized_payload_search_prefix,
 )
 from .embedding_provider import (
+    ProviderNotWarmedUp,
+    ProviderUnavailable,
     VoyageError,
     default_chunk_model,
     probe_provider_availability,
@@ -86,6 +89,8 @@ from . import expand_tools as _expand_tools
 from .presets import preset_status_payload
 from . import recent as _recent
 from .retrieval_context import RetrievalContext
+from .rollup_periods import RollupCalendar
+from .summary_prefix import COVER_NOTE_PREFIX, is_cover_note
 from .retrieval_core import (
     _hit_identity,
     _lcm_recall_excerpt_expand_hint,
@@ -104,13 +109,15 @@ from .retrieval_core import (
     _shape_summary_hit,
     hydrate_chunk_hits,
     hydrate_semantic_nodes,
+    incomplete_sentence,
+    lead_with_incomplete,
     rrf_fuse,
     run_chunk_knn,
     run_knn,
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    normalize_search_sort, recall_content_terms,
+    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
@@ -376,6 +383,42 @@ def _parse_optional_timestamp(value: Any, name: str) -> tuple[float | None, str 
     return (timestamp, None) if math.isfinite(timestamp) else (None, non_finite)
 
 
+def _parse_search_time_bounds(
+    args: Dict[str, Any], config: Any,
+) -> tuple[float | None, float | None, str | None, str | None]:
+    calendar = RollupCalendar.from_config(config)
+    zone = None
+    bounds = []
+    for name in ("time_from", "time_to"):
+        value = args.get(name)
+        if calendar.enabled and isinstance(value, str):
+            value = value.strip()
+        if calendar.enabled and isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value):
+            return None, None, None, f"{name} must use {value[:4]}-{value[4:6]}-{value[6:]} for a date"
+        if calendar.enabled and isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            try:
+                day = date.fromisoformat(value)
+            except ValueError:
+                return None, None, None, f"{name} is not a valid date: {value}"
+            try:
+                start, end = calendar.bounds("day", day)
+            except (ValueError, OverflowError):
+                return None, None, None, f"{name} date {value} is outside the supported range in {calendar.name}"
+            if start >= end:
+                return None, None, None, f"{name} date {value} does not exist in {calendar.name}"
+            zone = calendar.name
+            timestamp = start.timestamp() if name == "time_from" else math.nextafter(end.timestamp(), -math.inf)
+        else:
+            timestamp, error = _parse_optional_timestamp(value, name)
+            if error:
+                return None, None, None, error
+        bounds.append(timestamp)
+    lower, upper = bounds
+    if lower is not None and upper is not None and upper < lower:
+        return None, None, None, "time_to must be greater than or equal to time_from"
+    return lower, upper, zone, None
+
+
 def _parse_grep_role(value: Any) -> tuple[str | None, str | None]:
     if value is None:
         return None, None
@@ -547,6 +590,7 @@ _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # budget; hybrid recall reserves the remainder for provider resolution, vector
 # arms, hydration, fusion, and optional reranking.
 _LCM_RECALL_FTS_MAX_BUDGET_FRACTION = 0.25
+_LCM_RECALL_EXACT_RERUN_TIME_SHARE = 0.5
 # Disclosure for a capped FTS expiry. Removed again when the arm is re-run (#265).
 _LCM_RECALL_FTS_CAPPED_REASON = "full-text arm capped to preserve semantic recall budget"
 # The vector-corpus preflight guards the budget split above, so its own scan
@@ -757,6 +801,9 @@ def _is_compact_externalized_marker(content: str, ref: str | None) -> bool:
     )
 
 
+_COVER_NOTE_SOURCE_PAGE_SIZE = 200
+
+
 def _expand_message_sources(
     engine: "LCMEngine",
     node,
@@ -779,6 +826,8 @@ def _expand_message_sources(
     total_sources = len(node.source_ids)
     source_offset = min(max(0, source_offset), total_sources)
     remaining_source_count = max(0, total_sources - source_offset)
+    if is_cover_note(node.summary):
+        remaining_source_count = min(remaining_source_count, _COVER_NOTE_SOURCE_PAGE_SIZE)
     if source_limit is None:
         source_limit = remaining_source_count
     else:
@@ -1437,14 +1486,9 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return json.dumps({"error": role_error})
-    time_from, time_from_error = _parse_optional_timestamp(args.get("time_from"), "time_from")
-    if time_from_error:
-        return json.dumps({"error": time_from_error})
-    time_to, time_to_error = _parse_optional_timestamp(args.get("time_to"), "time_to")
-    if time_to_error:
-        return json.dumps({"error": time_to_error})
-    if time_from is not None and time_to is not None and time_to < time_from:
-        return json.dumps({"error": "time_to must be greater than or equal to time_from"})
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    if time_error:
+        return json.dumps({"error": time_error})
     summary_filter_active = role is not None or conversation_id is not None
     raw_message_filter_active = summary_filter_active or time_from is not None or time_to is not None
     externalized_filter_active = raw_message_filter_active or source is not None
@@ -1931,6 +1975,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["time_from"] = time_from
     if time_to is not None:
         response["time_to"] = time_to
+    if time_zone is not None:
+        response["time_zone"] = time_zone
     if summary_filter_active:
         response["summary_results_omitted"] = True
     if externalized_results_omitted:
@@ -2138,10 +2184,13 @@ def _lcm_grep_full_text_with_deadline(
             name="lcm-full-text",
             worker_slots=_lcm_full_text_worker_slots,
         )
-    except (_WorkerCapacityError, TimeoutError):
-        return _lcm_grep_deadline_error(
+    except (_WorkerCapacityError, TimeoutError) as exc:
+        payload = _lcm_grep_deadline_error(
             str(args.get("mode") or "semantic").lower(), "full_text"
         )
+        if args.get("mode") == "recall" and isinstance(exc, _WorkerCapacityError):
+            payload["_workers_busy"] = True  # Private to recall.
+        return payload
     except Exception as exc:
         return {
             "error": f"full-text fallback failed: {damaged_store_answer(engine, exc) or exc}",
@@ -2300,6 +2349,25 @@ def _lcm_grep_resolve_provider(
     return provider
 
 
+def _meaning_search_not_possible(exc: Exception, config: Any, provider_name: str = "") -> bool:
+    """Whether a search by meaning is not set up, or its key or address was refused, so that asking again cannot help.
+
+    Any other refusal is about one question (400 for a text that is too long) or passes by itself.
+    """
+    if isinstance(exc, (TimeoutError, _WorkerCapacityError)):
+        return False
+    status = getattr(exc, "status_code", None) or getattr(exc, "last_status", None) or 0
+    if (isinstance(exc, (ProviderUnavailable, ProviderNotWarmedUp)) or getattr(exc, "kind", None) == "auth"
+            or str(exc).startswith("local semantic recall ")
+            or status in {401, 403, 404}):
+        return True
+    config = copy.copy(config)
+    config.embedding_provider = provider_name or config.embedding_provider
+    if embedding_provider_id(normalize_embedding_provider(config.embedding_provider)) == "fastembed":
+        return False  # Its own errors above say so; the recall already asked for its availability.
+    return not probe_provider_availability(config).get("available")
+
+
 def _resolve_recall_provider(
     engine: "LCMEngine",
     *,
@@ -2420,18 +2488,14 @@ def _lcm_grep_semantic(
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return {"error": role_error}
-    time_from, time_from_error = _parse_optional_timestamp(args.get("time_from"), "time_from")
-    if time_from_error:
-        return {"error": time_from_error}
-    time_to, time_to_error = _parse_optional_timestamp(args.get("time_to"), "time_to")
-    if time_to_error:
-        return {"error": time_to_error}
-    if time_from is not None and time_to is not None and time_to < time_from:
-        return {"error": "time_to must be greater than or equal to time_from"}
+    time_from, time_to, _, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    if time_error:
+        return {"error": time_error}
 
-    def degraded(reason: str) -> dict[str, Any]:
+    def degraded(reason: str, *, cut: bool = False) -> dict[str, Any]:
         if not allow_fallback:
             return {
+                "_meaning_cut": cut,  # Private: lcm_grep turns it into ``incomplete``.
                 "mode": mode,
                 "degraded_to_fts": True,
                 "degraded_reason": reason,
@@ -2450,6 +2514,7 @@ def _lcm_grep_semantic(
             payload["degraded_to_fts"] = True
             payload["degraded_reason"] = reason
             payload["coverage"] = "none"
+            payload["_meaning_cut"] = cut
         return payload
 
     if not bool(getattr(engine._config, "embeddings_enabled", False)):
@@ -2534,11 +2599,14 @@ def _lcm_grep_semantic(
             name="lcm-provider-resolution",
         )
     except _WorkerCapacityError as exc:
-        return degraded(f"semantic capacity exhausted: {exc}")
+        return degraded(f"semantic capacity exhausted: {exc}", cut=True)
     except TimeoutError:
         return _lcm_grep_deadline_error(mode, "provider_resolution")
     except Exception as exc:
-        return degraded(str(exc) if str(exc).startswith("local semantic recall ") else f"embedding provider unavailable: {exc}")
+        if str(exc).startswith("local semantic recall "):
+            return degraded(str(exc))  # The local model is not ready: nothing started.
+        return degraded(f"embedding provider unavailable: {exc}",
+                        cut=not _meaning_search_not_possible(exc, engine._config))
     if provider is None:
         return degraded("embedding provider is not configured")
 
@@ -2558,11 +2626,11 @@ def _lcm_grep_semantic(
                 "error": f"Embedding provider authentication failed; {exc}",
                 "mode": mode,
             }
-        return degraded(f"query embedding failed: {exc}")
+        return degraded(f"query embedding failed: {exc}", cut=not _meaning_search_not_possible(exc, engine._config))
     except _WorkerCapacityError as exc:
-        return degraded(f"semantic capacity exhausted: {exc}")
+        return degraded(f"semantic capacity exhausted: {exc}", cut=True)
     except Exception as exc:
-        return degraded(f"query embedding failed: {exc}")
+        return degraded(f"query embedding failed: {exc}", cut=not _meaning_search_not_possible(exc, engine._config))
 
     def _run_knn() -> Any:
         # VectorStore is resolved through this module's namespace so tests that
@@ -2589,12 +2657,14 @@ def _lcm_grep_semantic(
         )
         coverage = knn_results.coverage
         ranked_rows = list(knn_results)
+        # The bounded window counts its corpus; a scan stopped by the deadline does not.
+        scan_cut = coverage == "bounded" and (knn_results.total is None or not ranked_rows)
     except _WorkerCapacityError as exc:
-        return degraded(f"semantic capacity exhausted: {exc}")
+        return degraded(f"semantic capacity exhausted: {exc}", cut=True)
     except TimeoutError as exc:
-        return degraded(f"semantic vector search exceeded the latency budget: {exc}")
+        return degraded(f"semantic vector search exceeded the latency budget: {exc}", cut=True)
     except Exception as exc:
-        return degraded(f"semantic vector search failed: {exc}")
+        return degraded(f"semantic vector search failed: {exc}", cut=True)
 
     if knn_conversation_ids and all(knn_conversation_ids):
         scope = "this session" if len(knn_conversation_ids) == 1 else "these sessions"
@@ -2613,7 +2683,7 @@ def _lcm_grep_semantic(
     if coverage == "none":
         return degraded("semantic vectors are unavailable (coverage=none)")
     if not ranked_rows:
-        return degraded("semantic retrieval returned no vector candidates")
+        return degraded("semantic retrieval returned no vector candidates", cut=scan_cut)
 
     try:
         hydrated_nodes = _run_within_deadline(
@@ -2627,11 +2697,11 @@ def _lcm_grep_semantic(
             name="lcm-result-hydration",
         )
     except _WorkerCapacityError as exc:
-        return degraded(f"semantic capacity exhausted: {exc}")
+        return degraded(f"semantic capacity exhausted: {exc}", cut=True)
     except TimeoutError:
         return _lcm_grep_deadline_error(mode, "result_resolution")
     except Exception as exc:
-        return degraded(f"semantic result hydration failed: {exc}")
+        return degraded(f"semantic result hydration failed: {exc}", cut=True)
 
     current_session_id = engine.current_session_id
     has_current_session = bool(current_session_id)
@@ -2668,7 +2738,7 @@ def _lcm_grep_semantic(
             break
 
     if not results and not excluded_candidates:
-        return degraded("semantic vector candidates could not be resolved")
+        return degraded("semantic vector candidates could not be resolved", cut=scan_cut)
 
     response: dict[str, Any] = {
         "query": query,
@@ -2682,6 +2752,7 @@ def _lcm_grep_semantic(
         "results": results[:limit] if candidate_limit is None else results,
         "coverage": coverage,
         "degraded_to_fts": False,
+        "_meaning_cut": scan_cut,
     }
     if role is not None:
         response["role"] = role
@@ -2728,7 +2799,7 @@ def _lcm_grep_hybrid(
     if "error" in fts:
         return fts
 
-    def degraded_to_fts(reason: str, *, coverage: str = "none") -> dict[str, Any]:
+    def degraded_to_fts(reason: str, *, coverage: str = "none", cut: bool = True) -> dict[str, Any]:
         response = dict(fts)
         response["mode"] = "hybrid"
         response["limit"] = limit
@@ -2737,6 +2808,7 @@ def _lcm_grep_hybrid(
         response["degraded_to_fts"] = True
         response["degraded_reason"] = reason
         response["coverage"] = coverage
+        response["_meaning_cut"] = cut
         if requested_limit > _LCM_GREP_HARD_LIMIT_CAP:
             response["limit_clamped_from"] = requested_limit
         else:
@@ -2769,6 +2841,7 @@ def _lcm_grep_hybrid(
         return degraded_to_fts(
             str(semantic.get("degraded_reason", "semantic arm unavailable")),
             coverage=str(semantic.get("coverage", "none")),
+            cut=semantic.get("_meaning_cut", False),
         )
 
     if time.monotonic() >= deadline:
@@ -2815,6 +2888,7 @@ def _lcm_grep_hybrid(
     response["total_results"] = len(ordered)
     response["results"] = results
     response["coverage"] = semantic.get("coverage", "none")
+    response["_meaning_cut"] = semantic.get("_meaning_cut", False)
     response["degraded_to_fts"] = False
     response["fusion"] = "rrf"
     response["rrf_k"] = _LCM_GREP_RRF_K
@@ -2823,6 +2897,24 @@ def _lcm_grep_hybrid(
     else:
         response.pop("limit_clamped_from", None)
     return response
+
+
+def _lcm_grep_timed_answer(payload: dict[str, Any]) -> str:
+    """Serialize a semantic or hybrid answer, led by what its time limit cut off."""
+    meaning_cut = payload.pop("_meaning_cut", False)
+    finished: list[str] = []
+    cut: list[str] = []
+    if payload.get("timeout"):
+        cut = ["fts", "summary"]
+    elif "error" not in payload:
+        if payload.get("mode") == "hybrid" or payload.get("degraded_to_fts"):
+            failed = "message_search_error" in payload or "summary_search_error" in payload
+            (cut if failed else finished).append("fts")
+        if meaning_cut:
+            cut.append("summary")
+        elif payload.get("coverage") in {"full", "full_approx"}:
+            finished.append("summary")
+    return json.dumps(lead_with_incomplete(payload, incomplete_sentence(finished, cut)))
 
 
 def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
@@ -2915,11 +3007,11 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     )
     deadline = request_started + timeout_s
     if time.monotonic() >= deadline:
-        return json.dumps(_lcm_grep_deadline_error(mode, "tool_entry"))
+        return _lcm_grep_timed_answer(_lcm_grep_deadline_error(mode, "tool_entry"))
     if mode == "semantic":
-        return json.dumps(_lcm_grep_semantic(parsed_args, engine=engine, deadline=deadline))
+        return _lcm_grep_timed_answer(_lcm_grep_semantic(parsed_args, engine=engine, deadline=deadline))
     if mode == "hybrid":
-        return json.dumps(_lcm_grep_hybrid(parsed_args, engine=engine, deadline=deadline))
+        return _lcm_grep_timed_answer(_lcm_grep_hybrid(parsed_args, engine=engine, deadline=deadline))
     return json.dumps({
         "error": "mode must be one of: full_text, semantic, hybrid",
     })
@@ -4313,7 +4405,9 @@ def _lcm_recall_summary_arm(
     )
     if timing is not None:
         timing.completed_vector_scans.add("summary")
-        timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
+        if _recall_vector_scan_cut(engine, knn_results):
+            timing.vector_cut = True
+            timing.cut_vector_scans.add("summary")
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
@@ -4400,7 +4494,9 @@ def _lcm_recall_chunk_arm(
     )
     if timing is not None:
         timing.completed_vector_scans.add("chunk")
-        timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
+        if _recall_vector_scan_cut(engine, knn_results):
+            timing.vector_cut = True
+            timing.cut_vector_scans.add("chunk")
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
@@ -5115,7 +5211,9 @@ class _RecallTiming:
         self.fusion_started: float | None = None
         self.timeout = False
         self.fts_capped = False
+        self.fts_runs: list[str] = []
         self.vector_cut = False
+        self.cut_vector_scans: set[str] = set()
         self.completed_vector_scans: set[str] = set()
         self.arms: list[str] = []
 
@@ -5157,8 +5255,9 @@ class _RecallTiming:
 
     def log(self) -> None:
         fields = " ".join(f"{key}_ms={value}" for key, value in self.snapshot().items())
-        logger.info("LCM recall timing: %s timeout=%s fts_capped=%s arms_run=%s",
-                    fields, self.timeout, self.fts_capped, ",".join(self.arms))
+        logger.info("LCM recall timing: %s timeout=%s fts_capped=%s arms_run=%s fts_runs=%s",
+                    fields, self.timeout, self.fts_capped, ",".join(self.arms),
+                    ",".join(self.fts_runs) or "none")
 
 
 _recall_dispatch_timing: ContextVar[list[_RecallTiming] | None] = ContextVar(
@@ -5205,14 +5304,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if not query:
         return json.dumps({"error": "No query provided"})
 
-    time_from, time_from_error = _parse_optional_timestamp(args.get("time_from"), "time_from")
-    if time_from_error:
-        return json.dumps({"error": time_from_error})
-    time_to, time_to_error = _parse_optional_timestamp(args.get("time_to"), "time_to")
-    if time_to_error:
-        return json.dumps({"error": time_to_error})
-    if time_from is not None and time_to is not None and time_to < time_from:
-        return json.dumps({"error": "time_to must be greater than or equal to time_from"})
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    if time_error:
+        return json.dumps({"error": time_error})
     time_window = (
         {"time_from": time_from, "time_to": time_to}
         if time_from is not None or time_to is not None else None
@@ -5343,7 +5437,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     embedding_query_metrics: list[dict[str, Any]] = []
     timed_out = False
     fts_capped_expiry = False
-    fts_rerun = False
+    # Searches by meaning this store is not set up for, or that the provider
+    # refused. Asking again cannot help, so they do not count as cut off;
+    # ``degraded_reason`` names what is missing.
+    not_set_up: set[str] = set()
     provider: Any = None
 
     def _has_usable_vector_corpus(provider_name: str, model_name: str) -> bool:
@@ -5356,16 +5453,18 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     served_fts_index = "plain"
     # -- FTS arm (the default-on value: works with embeddings disabled) --
-    def _run_fts_arm(fallback: bool = False) -> None:
+    def _run_fts_arm(fallback: bool = False, *, optional_rerun: bool = False) -> None:
         nonlocal timed_out, served_fts_index, fts_capped_expiry
         fts_deadline = deadline
+        if optional_rerun:
+            start = time.monotonic()
+            fts_deadline = min(deadline, start + (deadline - start) * _LCM_RECALL_EXACT_RERUN_TIME_SHARE)
         fts_sub_budget_applied = False
         configured_provider = provider_override or str(
             getattr(engine._config, "embedding_provider", "") or ""
         ).strip()
         configured_model = effective_embedding_model(configured_provider, getattr(engine._config, "embedding_model", ""))
-        # A fallback runs because the semantic arm already failed, so it gets the
-        # whole remaining budget rather than the cap reserved for that arm (#887).
+        # The ordinary fallback keeps the full remaining budget (#887).
         semantic_available = (
             not fallback
             and embeddings_enabled
@@ -5389,6 +5488,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             fts_deadline = now + fts_budget_s
             fts_sub_budget_applied = fts_deadline < deadline
         fts_started = time.monotonic()
+        fts_raised_timeout = False
         try:
             hits, fts_error = _lcm_recall_fts_arm(
                 engine,
@@ -5398,28 +5498,35 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 excluded_session_ids=excluded_session_ids,
                 **(time_window or {}),
             )
-        except (_WorkerCapacityError, TimeoutError) as exc:
+        except _WorkerCapacityError:
+            hits, fts_error = [], {"_workers_busy": True}
+        except TimeoutError as exc:
+            fts_raised_timeout = True
             hits, fts_error = [], {"error": str(exc)}
+        except Exception:
+            timing.fts_runs.append("error")
+            raise
         finally:
             timing.record("fts", fts_started)
+        if fts_error is not None and fts_error.pop("_workers_busy", False):
+            coverage["fts"] = "none"
+            timing.fts_runs.append("busy")
+            if fallback and fts_capped_expiry:
+                degraded_reasons.append("full-text rerun skipped: workers busy")
+            else:
+                degraded_reasons.append("full-text arm skipped: workers busy")
+            return
+        if optional_rerun and fts_error is not None and fts_error.get("timeout"):
+            coverage["fts"] = "none"
+            timing.fts_runs.append("expired")
+            degraded_reasons.append("full-text rerun expired")
+            return
+        if fallback and fts_capped_expiry:
+            degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
         if fts_error is not None:
             coverage["fts"] = "none"
-            # The sub-budget above is a DELIBERATE cap, so its expiry is not
-            # budget exhaustion: the request still has time left and the vector
-            # arms are about to spend it. Reporting it as the request-level
-            # ``timeout`` would tell the agent its whole recall was cut short
-            # when in fact only this arm was fenced -- an assertion the run
-            # itself refutes. It degrades as missing FTS coverage instead
-            # (coverage stays in the none/ok vocabulary, with its own reason),
-            # and a genuine request-deadline overrun still falls through to the
-            # exhaustion branch below.
-            # ``timeout``-shaped errors are not all deadline expiries: worker
-            # saturation returns the same shape (``_run_within_deadline``
-            # raises ``_WorkerCapacityError``; ``_lcm_grep_full_text_with_
-            # deadline`` converts both causes to the deadline payload). The
-            # cap may only take credit when the sub-deadline actually elapsed
-            # -- otherwise an arm that never ran would be reported as
-            # deliberately fenced.
+            # Count a timeout as the deliberate cap only after the FTS
+            # sub-deadline has passed and while the request still has time left.
             capped_expiry = (
                 fts_sub_budget_applied
                 and bool(fts_error.get("timeout"))
@@ -5429,13 +5536,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if capped_expiry:
                 fts_capped_expiry = True
                 timing.fts_capped = True
+                timing.fts_runs.append("capped")
                 degraded_reasons.append(_LCM_RECALL_FTS_CAPPED_REASON)
             else:
+                timing.fts_runs.append("expired" if fts_raised_timeout or fts_error.get("timeout") else "error")
                 degraded_reasons.append("full-text arm unavailable")
                 if DAMAGED_STORE in str(fts_error.get("error")):
                     degraded_reasons.append(fts_error["error"])
                 timed_out = timed_out or bool(fts_error.get("timeout"))
         else:
+            timing.fts_runs.append("ok")
             served_fts_index = getattr(hits, "fts_index", "plain")
             arm_hits["fts"] = hits
             coverage["fts"] = "ok"
@@ -5501,6 +5611,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 )
                 if provider is None:
                     degraded_reasons.append("embedding provider is not configured")
+                    not_set_up.update(("summary", "chunk"))
                     summary_fts_fallback = not run_fts and run_summary
                 elif run_summary:
                     query_vector = _lcm_grep_embed_query(
@@ -5514,6 +5625,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         _lcm_embedding_query_metric(provider)
                     )
             except EmbeddingIdentityStaleError as exc:
+                not_set_up.add("summary")
                 coverage["summary"] = "none"
                 degraded_reasons.append(_EMBEDDING_PREFIX_STALE_REASON if str(exc) == _EMBEDDING_PREFIX_STALE_REASON else _EMBEDDING_IDENTITY_STALE_REASON)
                 summary_fts_fallback = not run_fts and run_summary
@@ -5522,6 +5634,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 raise
             except VoyageError as exc:
                 provider = None
+                if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                    not_set_up.update(("summary", "chunk"))
                 degraded_reasons.append(f"query embedding failed: {exc}")
                 summary_fts_fallback = not run_fts and run_summary
             except TimeoutError:
@@ -5530,6 +5644,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 summary_fts_fallback = not run_fts and run_summary
             except Exception as exc:  # noqa: BLE001 - degrade, never bare-error the whole tool
                 provider = None
+                if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                    not_set_up.update(("summary", "chunk"))
                 degraded_reasons.append(f"embedding provider unavailable: {exc}")
                 summary_fts_fallback = not run_fts and run_summary
             finally:
@@ -5548,6 +5664,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         name="lcm-chunk-provider-resolution",
                     )
                     if chunk_provider is None:
+                        not_set_up.add("chunk")
                         degraded_reasons.append(
                             "chunk embedding provider is not configured"
                         )
@@ -5573,16 +5690,21 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             _lcm_embedding_query_metric(chunk_provider)
                         )
                 except EmbeddingIdentityStaleError as exc:
+                    not_set_up.add("chunk")
                     coverage["chunk"] = "none"
                     degraded_reasons.append(_EMBEDDING_PREFIX_STALE_REASON if str(exc) == _EMBEDDING_PREFIX_STALE_REASON else _EMBEDDING_IDENTITY_STALE_REASON)
                 except EmbeddingPrivacyPolicyError:
                     # Deterministic configuration error — never degrade (#367).
                     raise
                 except VoyageError as exc:
+                    if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                        not_set_up.add("chunk")
                     degraded_reasons.append(f"chunk query embedding failed: {exc}")
                 except TimeoutError:
                     timed_out = True
                 except Exception as exc:  # noqa: BLE001
+                    if _meaning_search_not_possible(exc, engine._config, selected_provider):
+                        not_set_up.add("chunk")
                     degraded_reasons.append(
                         f"chunk embedding provider unavailable: {exc}"
                     )
@@ -5628,6 +5750,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         coverage["summary"] = "none"
                         summary_fts_fallback = not run_fts and run_summary
                     except EmbeddingIdentityStaleError as exc:
+                        not_set_up.add("summary")
                         coverage["summary"] = "none"
                         degraded_reasons.append(_EMBEDDING_PREFIX_STALE_REASON if str(exc) == _EMBEDDING_PREFIX_STALE_REASON else _EMBEDDING_IDENTITY_STALE_REASON)
                         summary_fts_fallback = not run_fts and run_summary
@@ -5677,6 +5800,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         timed_out = True
                         coverage["chunk"] = "none"
                     except EmbeddingIdentityStaleError as exc:
+                        not_set_up.add("chunk")
                         coverage["chunk"] = "none"
                         degraded_reasons.append(_EMBEDDING_PREFIX_STALE_REASON if str(exc) == _EMBEDDING_PREFIX_STALE_REASON else _EMBEDDING_IDENTITY_STALE_REASON)
                     except EmbeddingPrivacyPolicyError:
@@ -5689,23 +5813,40 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     finally:
                         timing.record("chunk", arm_started)
 
-    # -- FTS re-run (#265). The sub-budget cap is a bet that the semantic arms
-    # will spend the rest of the request. When the capped FTS arm expired and no
-    # semantic arm then produced a hit (provider unusable, or reference-strict
-    # summaries that yielded only non-evidence leads), FTS is again the only arm
-    # that can return evidence, so it runs ONCE more under the REQUEST deadline.
-    # Never runs when a semantic arm has hits, and never past the deadline. As a
-    # fallback run it gets no sub-budget, and a failure is classified like an
-    # uncapped FTS failure, including a worker-capacity timeout before the deadline.
-    if (
+    # -- Retry capped FTS once within the request deadline if the semantic arms
+    # returned no hits (#265). With exact reruns enabled, identifier and quoted
+    # queries can also retry with semantic hits in hand. Per-turn recall (proactive
+    # recall and the pre-answer evidence hook) opts out of that extension so it
+    # keeps the original per-turn behavior.
+    # The optional rerun uses at most half the remaining time, so delivery keeps the rest.
+    fts_rerun = (
         fts_capped_expiry
         and not arm_hits.get("summary")
         and not arm_hits.get("chunk")
         and time.monotonic() < deadline
-    ):
+    )
+    exact_rerun = (
+        fts_capped_expiry
+        and not fts_rerun
+        and kwargs.get("exact_rerun", True)
+        and getattr(engine._config, "recall_exact_rerun_enabled", False)
+        and (is_identifier_shaped_query(query) or bool(extract_quoted_phrases(query)))
+        and time.monotonic() < deadline
+    )
+    if fts_rerun or exact_rerun:
         fts_rerun = True
-        degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
-        _run_fts_arm(fallback=True)
+        _run_fts_arm(fallback=True, optional_rerun=exact_rerun)
+
+    # What each search did, not which reason it left: some cuts leave none. A
+    # requested search counts as cut off unless it returned or could not start.
+    by_meaning = embeddings_enabled and not local_fallback_reasons
+    requested = {"fts": run_fts or "fts" in coverage, "summary": run_summary and by_meaning,
+                 "chunk": run_chunk and by_meaning}
+    incomplete = incomplete_sentence(
+        [arm for arm in requested if coverage.get(arm) in {"ok", "full", "full_approx"}],
+        [arm for arm, wanted in requested.items() if wanted and arm not in not_set_up
+         and (arm not in arm_hits or arm in timing.cut_vector_scans)],
+    )
 
     timing.fusion_started = time.monotonic()
     ordered, arm_order, arm_weights = fuse_candidates(
@@ -5879,6 +6020,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ),
         delivery_order=delivery_order,
         **({"time_window": time_window} if time_window else {}),
+        **({"time_zone": time_zone} if time_zone is not None else {}),
+        **({"incomplete": incomplete} if incomplete else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
     if copy_filter is None or delivery_unit == "session":
@@ -6244,16 +6387,21 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
     }
 
 
-def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, Any]:
+def _summary_quality_stats(engine: "LCMEngine", session_id: str, *, known_empty: bool = False) -> dict[str, Any]:
     """Return read-only summary compression quality diagnostics for one session."""
     conn = engine._dag.connection
     if conn is None:
         raise RuntimeError("LCM DAG connection is not initialized")
+    clause = ""
+    params: tuple = (session_id,)
+    if not known_empty and engine._dag.cover_note_stats(session_id)["nodes"]:
+        clause = " AND substr(summary, 1, ?) != ?"
+        params += (len(COVER_NOTE_PREFIX), COVER_NOTE_PREFIX)
     rows = conn.execute(
-        """
+        f"""
         SELECT node_id, session_id, depth, token_count, source_token_count
         FROM summary_nodes
-        WHERE session_id = ? AND source_token_count > 0
+        WHERE session_id = ? AND source_token_count > 0{clause}
         ORDER BY
             CASE WHEN token_count <= 0 THEN 1 ELSE 0 END DESC,
             CASE WHEN token_count > 0
@@ -6262,10 +6410,10 @@ def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, An
             END DESC
         LIMIT 5
         """,
-        (session_id,),
+        params,
     ).fetchall()
     totals = conn.execute(
-        """
+        f"""
         SELECT
             COUNT(*),
             COALESCE(SUM(source_token_count), 0),
@@ -6276,9 +6424,9 @@ def _summary_quality_stats(engine: "LCMEngine", session_id: str) -> dict[str, An
                       AND CAST(source_token_count AS REAL) / token_count >= 400
                      THEN 1 ELSE 0 END)
         FROM summary_nodes
-        WHERE session_id = ?
+        WHERE session_id = ?{clause}
         """,
-        (session_id,),
+        params,
     ).fetchone()
     total_nodes = int(totals[0] or 0)
     total_source_tokens = int(totals[1] or 0)
@@ -6604,19 +6752,25 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     )
     inactive_payload = {"inactive_process": inactive_process} if inactive_process else {}
     if not session_id:
+        identity = engine.get_runtime_identity()
+        refusal = (identity.get("database_owner") or {}).get("refusal")
         return json.dumps({
-            "error": "No active session",
-            "runtime_identity": engine.get_runtime_identity(),
+            "error": refusal or "No active session",
+            "runtime_identity": identity,
             "token_counter": token_counter_status(),
             "identity_migration": getattr(engine, "identity_migration", None),
             **inactive_payload,
-            "embeddings": _lcm_status_embeddings(engine),
+            "embeddings": (_lcm_status_embeddings(engine) if not refusal
+                           else {"enabled": bool(engine._config.embeddings_enabled)}),
             "config": _lcm_status_config(engine),
             "config_sources": dict(getattr(engine._config, "config_sources", {}) or {}),
         })
 
     # Store stats
-    store_messages = engine._store.get_session_count(session_id)
+    try:
+        store_messages = engine._store.get_session_count(session_id)
+    except StoreOwnerRefused as exc:
+        return json.dumps({"error": str(exc)})
     store_tokens = engine._store.get_session_token_total(session_id)
 
     # DAG stats by depth
@@ -6625,7 +6779,21 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     total_dag_tokens = sum(d["tokens"] for d in depths.values())
     total_source_tokens = sum(d["source_tokens"] for d in depths.values())
     total_dag_nodes = sum(d["count"] for d in depths.values())
-    compression_ratio = round(total_source_tokens / total_dag_tokens, 1) if total_dag_tokens > 0 else 0
+    try:
+        cover_notes = engine._dag.cover_note_stats(session_id)
+    except sqlite3.Error:
+        cover_notes = None
+    if cover_notes is None:
+        # Without the note figures the ratio would count notes as summaries; report both as unknown.
+        compression_ratio = "unknown"
+        cover_note_fields = {"cover_notes": "unknown"}
+    else:
+        summary_tokens = total_dag_tokens - cover_notes["tokens"]
+        summary_source_tokens = total_source_tokens - cover_notes["source_tokens"]
+        ratio = round(summary_source_tokens / summary_tokens, 1) if summary_tokens > 0 else 0
+        compression_ratio = f"{ratio}:1"
+        cover_note_fields = ({"cover_notes": {"nodes": cover_notes["nodes"], "messages": cover_notes["messages"]}}
+                             if cover_notes["nodes"] else {})
     full_status = engine.get_status()
     lifecycle = full_status.get("lifecycle")
     lifecycle_fragmentation = full_status.get("lifecycle_fragmentation")
@@ -6665,8 +6833,6 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "provider": full_status.get("provider", ""),
         "raw_context_length": full_status.get("raw_context_length", engine.context_length),
         "context_length": engine.context_length,
-        "effective_context_length_cap": full_status.get("effective_context_length_cap"),
-        "effective_context_length_reason": full_status.get("effective_context_length_reason", ""),
         "context_length_source": full_status.get("context_length_source", ""),
         "configured_context_threshold": full_status.get("configured_context_threshold", engine._config.context_threshold),
         "context_threshold": full_status.get("context_threshold", engine._config.context_threshold),
@@ -6689,10 +6855,11 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "total_nodes": total_dag_nodes,
             "nodes_by_escalation_level": engine._dag.count_nodes_by_escalation_level(session_id),
             "total_tokens": total_dag_tokens,
-            "compression_ratio": f"{compression_ratio}:1",
+            "compression_ratio": compression_ratio,
             "depths": {
                 f"d{depth}": info for depth, info in sorted(depths.items())
             },
+            **cover_note_fields,
         },
         "config": _lcm_status_config(engine),
         "proactive_recall": {
@@ -7008,8 +7175,10 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         })
 
     # 3. Orphaned DAG nodes (nodes referencing store_ids that don't exist)
+    known_empty = False
     try:
         all_nodes = engine._dag.get_session_nodes(session_id)
+        known_empty = not all_nodes
         orphaned = 0
         for node in all_nodes:
             if node.source_type == "messages":
@@ -7031,7 +7200,7 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         })
 
     try:
-        summary_quality = _summary_quality_stats(engine, session_id)
+        summary_quality = _summary_quality_stats(engine, session_id, known_empty=known_empty)
         degraded_count = (
             summary_quality.get("extreme_ratio_nodes", 0)
             + summary_quality.get("tiny_large_source_nodes", 0)

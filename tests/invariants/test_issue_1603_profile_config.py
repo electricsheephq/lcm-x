@@ -222,7 +222,7 @@ def test_scope_failure_uses_defaults(host, load_profile, tmp_path, monkeypatch):
     assert sys.modules[module.__name__ + ".config"].lcm_env_get("VOYAGE_API_KEY", "missing") == "missing"
 
 
-@pytest.mark.parametrize("api", ["full", "floor", "absent", "nonrouting_failure"])
+@pytest.mark.parametrize("api", ["full", "absent", "nonrouting_failure"])
 def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_path, api):
     """All dataclass fields equal the main d411e404 fixture, not selected values."""
     fixture = json.loads((ROOT / "tests/fixtures/issue_1603_single_profile.json").read_text())
@@ -231,8 +231,6 @@ def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_pat
     # Config-only: the artificial containment base is deliberately not a real
     # home. Loading an engine here would conflate config parsing with storage.
     host.routed = False
-    if api == "floor":
-        _floor_api(monkeypatch)
     if api == "nonrouting_failure":
         def fail():
             raise RuntimeError("host predicate unavailable")
@@ -244,7 +242,7 @@ def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_pat
     module, _ = load_profile(register=False)
     config = importlib.import_module(module.__name__ + ".config")
     with host.bind(tmp_path):
-        assert asdict(config.LCMConfig.from_env()) == fixture["expected"]
+        assert asdict(config.LCMConfig.from_env()) == {**fixture["expected"], "allow_shared_database": False}
         for key in ("VOYAGE_API_KEY", "SILICONFLOW_API_KEY", "LCM_EMBEDDING_API_KEY"):
             assert config.lcm_env_get(key) == fixture["env"][key]
         command = importlib.import_module(module.__name__ + ".command")
@@ -276,22 +274,8 @@ def test_no_scope_snapshot_matches_main(host, load_profile, monkeypatch, tmp_pat
             engine.shutdown()
 
 
-def _floor_api(monkeypatch):
-    """Exactly the public functions shipped by floor-0.21.3 secret_scope.py."""
-    scope = sys.modules["agent.secret_scope"]
-    monkeypatch.delattr(scope, "serves_routed_profile")
-    monkeypatch.delattr(scope, "current_secret_scope_home")
-    assert {name for name in vars(scope) if not name.startswith("_")} == {
-        "set_multiplex_active", "is_multiplex_active", "set_secret_scope",
-        "reset_secret_scope", "current_secret_scope", "get_secret", "get_secret_str",
-        "load_env_file", "build_profile_secret_scope",
-    }
-
-
-@pytest.mark.parametrize("api", ["full", "floor"])
+@pytest.mark.parametrize("api", ["full"])
 def test_one_module_two_homes_and_clones(host, load_profile, tmp_path, monkeypatch, api):
-    if api == "floor":
-        _floor_api(monkeypatch)
     module = None
     profiles = []
     for index in range(2):
@@ -373,12 +357,16 @@ def test_environment_read_inventory():
             "identity check to distinguish routed snapshot from process mapping",
         ("config.py", "containment_base_dir"): "LCM_HERMES_BASE_DIR: operator containment root stays process-wide",
         ("embedding_provider.py", "__init__"): "FASTEMBED_CACHE_PATH: process-wide model download cache",
+        ("embedding_provider.py", "_ort_reports_allowed"):
+            "ORT_DISABLE_TELEMETRY: ONNX Runtime's own process-wide switch, not profile configuration (#3769)",
+        ("embedding_provider.py", "_switch_off_ort_reports"):
+            "ORT_DISABLE_TELEMETRY: ONNX Runtime's own process-wide switch, not profile configuration (#3769)",
         ("inactive_record.py", "_process_start"): "LC_ALL=C subprocess for ps process identity, not profile configuration",
         ("runtime_identity.py", "_git"):
             "GIT_OPTIONAL_LOCKS=0 subprocess for the git status probe: the process environment is passed through "
             "to git, not profile configuration (#2884)",
         ("__init__.py", "_engine_took_slot"): "HERMES_HOME: process launch identity for inactive-record ownership, not profile configuration",
-        ("cloud_restore.py", "_safe_path"): "HERMES_HOME: scalar restore destination guard, not profile configuration",
+        ("cloud_restore.py", "_hermes_home"): "HERMES_HOME: scalar restore destination guard, not profile configuration (isolated from config.py by test_A4_isolation)",
         ("adapters/claude-code/bin/lcmx_hook.py", "main"):
             "Claude Code plugin hook: the harness's own variables (capture switch, config dir, plugin paths), "
             "never Hermes profile configuration",
@@ -391,6 +379,11 @@ def test_environment_read_inventory():
         ("cloud_reader.py", "main"):
             "cloud recall merger process: LCMX_LOCAL_READER_CMD, the stock reader's argv handed over by the "
             "Claude Code launcher through reader-override.json, never profile configuration",
+        ("cloud_reader.py", "__init__"):
+            "cloud recall merger process: a reader process gets the merger's environment, plus LCMX_DAYS_FROM (the "
+            "caller's home) for another store; never read as profile configuration (#3692)",
+        ("mcp_reader.py", "main"):
+            "lcm-x mcp reader process: LCMX_DAYS_FROM, the home whose day settings the merger asks for (#3692)",
         ("docs/process/evidence/1880-persisted-hold/compat_probe.py", "main"):
             "synthetic compatibility proof tool: isolated home and lazy-install controls only",
         ("docs/process/evidence/1880-persisted-hold/cost/cost_probe.py", "main"):
@@ -447,7 +440,7 @@ def test_environment_read_inventory():
             if key == ("embedding_provider.py", "__init__"):
                 call = parents.get(parents.get(node))
                 assert isinstance(call, ast.Call) and ast.literal_eval(call.args[0]) == "FASTEMBED_CACHE_PATH"
-            if key in {("__init__.py", "_engine_took_slot"), ("cloud_restore.py", "_safe_path")}:
+            if key in {("__init__.py", "_engine_took_slot"), ("cloud_restore.py", "_hermes_home")}:
                 call = parents.get(parents.get(node))
                 assert isinstance(call, ast.Call) and ast.literal_eval(call.args[0]) == "HERMES_HOME"
     assert not failures, "\n".join(failures)
@@ -462,8 +455,6 @@ def api():
 @pytest.fixture
 def scheduled_profiles(host, load_profile, tmp_path, monkeypatch, api):
     """One module, two pinned homes; workers must inherit B without binding it."""
-    if api == "floor":
-        _floor_api(monkeypatch)
     module = None
     for name, batch in [("launch", "11"), ("B", "23")]:
         home = tmp_path / name
@@ -486,7 +477,7 @@ def scheduled_profiles(host, load_profile, tmp_path, monkeypatch, api):
     return module, engine, home, mapping
 
 
-@pytest.mark.parametrize("api", ["full", "floor"])
+@pytest.mark.parametrize("api", ["full"])
 def test_contextless_query_worker(host, scheduled_profiles, api):
     module, engine, home, mapping = scheduled_profiles
     provider_module = importlib.import_module(module.__name__ + ".embedding_provider")
@@ -508,7 +499,7 @@ def test_contextless_query_worker(host, scheduled_profiles, api):
     assert headers == ["Bearer fixture-B"]
 
 
-@pytest.mark.parametrize("api", ["full", "floor"])
+@pytest.mark.parametrize("api", ["full"])
 def test_contextless_maintenance_worker(host, scheduled_profiles, monkeypatch, api):
     module, engine, home, mapping = scheduled_profiles
     config = importlib.import_module(module.__name__ + ".config")
@@ -840,3 +831,26 @@ def test_assertion_worker_profile_model(host, scheduled_profiles, monkeypatch):
     assert engine._assertion_extraction_idle.wait(3)
     assert seen == [("fixture/B", "fixture/B")]
     assert engine._assertion_extraction_sources_failed == 0
+
+
+def test_routed_read_without_the_host_home_accessor_fails_closed(host, load_profile, tmp_path, monkeypatch):
+    """#3586: every supported host has hermes_cli.config.get_hermes_home. A routed read that cannot resolve the
+    home fails closed instead of trusting the bound home."""
+    module, _ = load_profile(register=False)
+    config = importlib.import_module(module.__name__ + ".config")
+    monkeypatch.setenv("VOYAGE_API_KEY", "fixture-launch")
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", None)
+    with host.bind(tmp_path, {"VOYAGE_API_KEY": "fixture-profile"}):
+        assert config.lcm_env_get("VOYAGE_API_KEY", "missing") == "missing"
+
+
+def test_routing_is_read_from_serves_routed_profile_only(host, load_profile, tmp_path, monkeypatch):
+    """#3586: every supported host has serves_routed_profile, so is_multiplex_active is no longer a fallback.
+    A scope without the predicate reads as non-routing: the process env, exactly as without Hermes."""
+    module, _ = load_profile(register=False)
+    config = importlib.import_module(module.__name__ + ".config")
+    monkeypatch.setenv("VOYAGE_API_KEY", "fixture-launch")
+    with host.bind(tmp_path, {"VOYAGE_API_KEY": "fixture-profile"}):
+        assert config.lcm_env_get("VOYAGE_API_KEY") == "fixture-profile"
+        monkeypatch.delattr(sys.modules["agent.secret_scope"], "serves_routed_profile")
+        assert config.lcm_env_get("VOYAGE_API_KEY") == "fixture-launch"

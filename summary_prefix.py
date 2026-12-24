@@ -1,10 +1,15 @@
 """Rendered LCM summary parts, prefix verification and source coverage."""
 
+import hashlib
 import json
 import re
+import sqlite3
 
-from .db_bootstrap import conversation_owns_stored_id, rotation_predecessor_session_ids
+from .db_bootstrap import LEGACY_COVERAGE_LINE_PREFIX, conversation_owns_stored_id, rotation_predecessor_session_ids
 
+
+COVER_NOTE_PREFIX = "[LCM cover note, not a summary]"
+COVER_NOTE_MODEL = "cover-note"
 
 _SUMMARY_DEPTH_LABELS = {0: "Recent", 1: "Session Arc", 2: "Durable"}
 _LCM_SUMMARY_PART_HEADER_RE = re.compile(
@@ -12,17 +17,57 @@ _LCM_SUMMARY_PART_HEADER_RE = re.compile(
 )
 
 
-def _summary_part_text(node) -> str:
+def is_cover_note(summary) -> bool:
+    return isinstance(summary, str) and summary.startswith(COVER_NOTE_PREFIX)
+
+
+def legacy_coverage_key(node_id):
+    return f"{LEGACY_COVERAGE_LINE_PREFIX}{node_id}"
+
+
+def legacy_summary_digest(node):
+    return hashlib.sha256(node.summary.encode()).hexdigest()
+
+
+def read_legacy_coverage_entry(conn, node):
+    row = conn.execute("SELECT value FROM metadata WHERE key = ?", (legacy_coverage_key(node.node_id),)).fetchone()
+    if not row:
+        return None
+    entry = json.loads(row[0])
+    if (isinstance(entry, dict) and isinstance(entry.get("zone"), str)
+            and entry.get("summary_sha256") == legacy_summary_digest(node)):
+        line = entry.get("line")
+        if isinstance(line, str) and line.startswith("Covers: ") and line.splitlines() == [line]:
+            return entry
+    return None
+
+
+def load_legacy_coverage_line(conn, node):
+    if node is not None:
+        try:
+            entry = read_legacy_coverage_entry(conn, node)
+        except (sqlite3.Error, ValueError, TypeError):
+            entry = None
+        node.legacy_coverage_line = entry["line"] if entry else None
+    return node
+
+
+def _render_coverage_line(node, include_legacy):
+    line = getattr(node, "legacy_coverage_line", None) if include_legacy else None
+    return f"{line}\n" if line else ""
+
+
+def _summary_part_text(node, *, include_legacy=True) -> str:
     """One frontier node as context assembly renders it in the summary prefix."""
     label = _SUMMARY_DEPTH_LABELS.get(node.depth, f"Depth-{node.depth}")
     return (
         f"[{label} Summary (d{node.depth}, node {node.node_id})]\n"
-        f"{node.summary}\n"
+        f"{_render_coverage_line(node, include_legacy)}{node.summary}\n"
         f"[Expand for details: {node.expand_hint}]"
     )
 
 
-def _short_summary_part_text(node) -> str | None:
+def _short_summary_part_text(node, *, include_legacy=True) -> str | None:
     """The same part without the repeated hint line in its body."""
     lines = node.summary.rstrip().splitlines(keepends=True)
     if not node.expand_hint or len(lines) < 2:
@@ -36,7 +81,18 @@ def _short_summary_part_text(node) -> str | None:
     if not body.strip():
         return None
     header = _summary_part_text(node).partition("\n")[0]
-    return f"{header}\n{body}\n[Expand for details: {node.expand_hint}]"
+    return f"{header}\n{_render_coverage_line(node, include_legacy)}{body}\n[Expand for details: {node.expand_hint}]"
+
+
+def summary_part_renderings(node):
+    """The full and short forms, with and without a materialized coverage line."""
+    for render in (_summary_part_text, _short_summary_part_text):
+        if part := render(node):
+            yield part
+    if getattr(node, "legacy_coverage_line", None):
+        for render in (_summary_part_text, _short_summary_part_text):
+            if part := render(node, include_legacy=False):
+                yield part
 
 
 def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
@@ -53,11 +109,9 @@ def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMAR
         # A quoted part of an unrelated session's summary is user content (#484 item 11j).
         if node is None or not owns_session(node.session_id) or int(node.depth) != int(header.group(1)):
             return None, []
-        part = _summary_part_text(node)
-        if not content.startswith(part, pos):
-            part = _short_summary_part_text(node)
-            if part is None or not content.startswith(part, pos):
-                return None, []
+        part = next((form for form in summary_part_renderings(node) if content.startswith(form, pos)), None)
+        if part is None:
+            return None, []
         pos += len(part)
         node_ids.append(int(node.node_id))
         if content.startswith("\n\n---\n\n", pos) and header_re.match(content, pos + 7):

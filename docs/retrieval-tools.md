@@ -279,6 +279,43 @@ Current-scope full-text search also returns summaries whose covered span overlap
 the time window, inclusive at both ends. With a `role` or `conversation_id` filter,
 it returns only raw message hits and reports `summary_results_omitted`.
 
+### When a search was cut off (`incomplete`)
+
+The first key of an answer is `incomplete` when a search that should have run did
+not finish: the time limit ended it, the word search reached its share of the time,
+no worker was free, or the embedding provider failed, was busy or did not answer. It holds one
+sentence that says which searches finished and which did not, for example
+`only the search by words finished; the search by meaning over summaries and the search by meaning over messages were cut off. A missing result does not mean there is none.`
+With this key, "0 results" does not mean that nothing exists. Ask once more. If the
+answer is cut off again, tell the person what was not searched. The size limit of an
+answer never removes the key.
+
+- `lcm_recall`, `lcm_grep` with `mode='semantic'` or `'hybrid'`, and `lcm_recent`
+  search under a time limit and can carry the key. `lcm_evidence_pack`,
+  `lcm_compile_evidence` and `lcm_retrieve` pass it on from the search they ran.
+- `lcm_recent` names dates. A date counts as read only after its check by message
+  time. Ask once more, or for fewer days. If the answer is cut off again, tell the
+  person which days are missing.
+- `lcm_grep` with `mode='full_text'` and `lcm_expand_query` search without a time
+  limit, so they never carry it. The time limit of `lcm_expand_query` covers only the
+  written answer. A reader that also searches copies of other stores waits only
+  briefly for those copies in every mode, and marks a missing one `late` in
+  `other_stores`.
+- The key is absent when every search finished. It is also absent when asking again
+  cannot help: a search is switched off, the store is not set up for it (no provider,
+  key or model, a local model that is not ready, vectors that are missing or belong to
+  older settings), or the provider refused the key or the address (401, 403, 404).
+  Then `degraded_reason` or `error` says so. Any other refusal is about one question,
+  such as a text that is too long, and keeps the key. A configured row limit
+  (`LCM_RECALL_SCAN_MAX_ROWS`) and the 400-day bound of `lcm_recent` are not cuts either.
+- With session delivery the key is also there when the time runs out while the messages
+  that were found are being read. In other steps after the search, `timeout` or the field
+  of that step says so.
+- When the by-day read of `lcm_recent` fails with a database error, for example because
+  the store is locked, the stored sections come back without the key.
+- Through the read-only MCP reader the key follows the reader's own `store_uuid` and
+  `reader` keys. With copies of other stores, `other_stores` comes first too.
+
 ### Full-text, semantic, and hybrid modes
 
 `lcm_grep` defaults to `mode='full_text'`. Omitting `mode` or setting it to
@@ -503,24 +540,36 @@ then returns a hit, `lcm_recall` runs the full-text arm once more under the
 remaining request deadline (#265). The usual causes are an embedding provider
 that cannot be resolved, and reference-strict summaries that have no surviving
 source messages and yield only drill-down leads. Any other run whose semantic
-arms return nothing qualifies too. The re-run replaces the capped reason. On
-success it reports full-text coverage `ok`. On failure it reports
-`full-text arm unavailable`, plus `timeout` when the failure was timeout-shaped
-(the request deadline expired, or the worker pool was saturated).
-`provenance.fts_rerun: true` marks a response where the re-run happened; the
-key is absent otherwise.
+arms return nothing qualifies too. A successful re-run replaces the capped
+reason with full-text coverage `ok`. A deadline expiry replaces the capped
+reason with `full-text arm unavailable` and sets `timeout`. Other failures
+also report `full-text arm unavailable`.
+
+When all full-text workers are busy, a first attempt or summaries-only fallback
+reports `full-text arm skipped: workers busy`. A busy re-run keeps the capped
+reason and adds `full-text rerun skipped: workers busy`. In either case,
+full-text coverage is `none`, semantic hits are retained, and worker
+saturation does not set the request's `timeout` flag.
+
+`provenance.fts_rerun: true` marks a response where a re-run was attempted;
+when it could not run, the degraded reasons record the failure. The key is absent
+otherwise.
 
 When the agent invokes `lcm_recall` through the plugin's tool dispatch (the
 native tool or the registered tool), it logs one `LCM recall timing:` line at
-INFO without query text, IDs, or retrieved content. A recall the plugin runs
-internally writes no such line, and neither does the read-only MCP reader. The
-response includes `provenance.elapsed_ms` only for a request timeout (also one
-reached while a vector arm hydrates its hits), a full-text time cap, or a
-vector scan deadline, including a scan stopped by `recall_scan_budget_s`. A
-vector row cap alone leaves the field absent. So does a deadline confined to
-answer-ready hydration, reranking, or reads for snippet windows, adjacent
-replies, later statements, duplicate and copy-family markers, event times, or
-extra entries.
+INFO without query text, IDs, or retrieved content. The `fts_runs` field covers
+recall's own full-text arm, excluding the opt-in later-statements search.
+It lists comma-separated outcomes in order: `ok` (returned without error),
+`capped` (sub-deadline expired), `expired` (another timeout), `busy` (all
+workers occupied), `error` (another failure), or `none` if the arm did not run.
+A recall the plugin runs internally writes no such line, and neither does the
+read-only MCP reader. The response includes `provenance.elapsed_ms` only for
+a request timeout (including one while a vector arm hydrates its hits), a
+full-text time cap, or a vector scan deadline, including a scan stopped by
+`recall_scan_budget_s`. A vector row cap alone leaves the field absent. So does
+a deadline confined to answer-ready hydration, reranking, or reads for snippet
+windows, adjacent replies, later statements, duplicate and copy-family
+markers, event times, or extra entries.
 A hydration read interrupted after its scan completed also leaves it absent.
 A deadline reached while session delivery reads its rows is a request timeout
 and adds the block. The integer milliseconds cover `total`, `scope` (session
@@ -670,7 +719,24 @@ Sections are newest first and fit within 20,000 serialized characters.
 are listed in `more_days` and counted in `total_sections`. The same limit bounds
 summary leads across the sections and the top-level `leads` list, with extra node
 IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
-or an uncovered message with `lcm_expand(store_id=...)`. Complete legacy answers
+or an uncovered message with `lcm_expand(store_id=...)`. Open omitted summary
+parts through their leads.
+When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls
+with the supplied `session_id`, `time_from` and `time_to`. Page with `next_cursor`
+as `after_store_id` until done. Each call reads a range in one session and may
+return messages from other days.
+If uncovered messages were left out and `uncovered.load_rest` is missing, ask
+`lcm_recent` for that single day. The call may be missing because there was no
+room, or because the lookup failed or ran out of time.
+Replayed rows are also listed on the day of their trusted host time. These bounds
+use the same trusted host time or stored-time fallback as `lcm_load_session`.
+Proven head copies may be omitted by `lcm_load_session`.
+A `partial` entry gives a lower bound on the range to read in a sampled or
+uncertain section. `load_rest_more_sessions` counts additional sessions without
+a named call. That count is also a lower bound for a partial section.
+A very busy day may omit messages whose host time lies on another day.
+Sessions that the sample did not show may also be missing.
+Complete legacy answers
 keep their original bytes. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
 unless it serves the same rollup itself.

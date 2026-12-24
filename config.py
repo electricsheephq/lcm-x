@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from zoneinfo import ZoneInfo
 
 try:
     import yaml
@@ -66,29 +67,22 @@ def _resolved_profile_home(raw_home: str) -> str:
 def lcm_env():
     """Resolve the home before consulting its registration pin.
 
-    Non-routing hosts keep live process-env semantics, including partial older
-    APIs. Only positively detected routing may fail closed; never call get_secret.
+    Non-routing hosts and processes without Hermes keep live process-env
+    semantics. Only positively detected routing may fail closed; never call get_secret.
     """
     try:
         from agent import secret_scope
-        routed = getattr(secret_scope, "serves_routed_profile", None)
-        multiplex = getattr(secret_scope, "is_multiplex_active", None)
-        routing = routed() if callable(routed) else callable(multiplex) and multiplex()
+        routing = secret_scope.serves_routed_profile()
     except Exception:
         return os.environ
     if not routing:
         return os.environ
     try:
-        scope_home = getattr(secret_scope, "current_secret_scope_home", lambda: None)
-        bound_home = scope_home()
-        try:
-            from hermes_cli.config import get_hermes_home
-            home = get_hermes_home()
-        except ImportError:
-            home = bound_home
+        bound_home = secret_scope.current_secret_scope_home()
+        from hermes_cli.config import get_hermes_home
+        home = get_hermes_home()
         home = _resolved_profile_home(str(home)) if home else None
-        current_scope = getattr(secret_scope, "current_secret_scope", lambda: None)
-        mapping = current_scope()
+        mapping = secret_scope.current_secret_scope()
         if mapping is not None and bound_home:
             try:
                 from hermes_constants import get_hermes_home_override
@@ -102,10 +96,7 @@ def lcm_env():
         if mapping is None:
             if home in _profile_envs:
                 return _profile_envs[home]
-            # Floor hosts cannot stamp scope provenance: an unbound read must
-            # use its own pin or defaults, never reconstruct/borrow a scope.
-            build = getattr(secret_scope, "build_profile_secret_scope", None)
-            mapping = build(Path(home)) if home and callable(routed) and callable(build) else {}
+            mapping = secret_scope.build_profile_secret_scope(Path(home)) if home else {}
         return MappingProxyType(ChainMap({"HERMES_HOME": home}, mapping)) if home else mapping
     except Exception:
         return {}
@@ -121,6 +112,12 @@ def containment_base_dir():
     It is never routed through a profile, so a profile can neither drop nor widen it.
     """
     return os.environ.get("LCM_HERMES_BASE_DIR")
+
+
+DEFAULT_SUMMARY_SENDER_PLATFORMS = (
+    "telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,"
+    "wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local"
+)
 
 
 def _parse_pattern_list(raw: str) -> list[str]:
@@ -198,7 +195,8 @@ def _warn_dropped_env_items(
 
 def _warn_invalid_env(warnings: list[str] | None, key: str, raw: str, value: Any) -> None:
     if warnings is not None and raw.strip():
-        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; using {value!r}")
+        using = "the store then decides" if key == "LCM_ROLLUP_FROM_FIRST_LEVEL" else f"using {value!r}"
+        warnings.append(f"invalid env {key}={repr(raw)[:40]} ignored; {using}")
 
 
 def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None) -> int:
@@ -512,59 +510,104 @@ def _parse_yaml_fallback_scalar(value: str):
         return value
 
 
+def _config_yaml_file_identity(cfg_path: Path) -> tuple | None:
+    """Stat identity of the file, or None when it cannot be statted (fresh-read path)."""
+    try:
+        st = cfg_path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+# Parsed-document cache for _load_hermes_config_yaml (#3515). One plugin
+# registration makes ~11 calls against the same profile file and each call used
+# to parse the whole document (measured: ~1.0 s of every process start-up). A
+# parse is a pure function of the file bytes plus the parser that reads them,
+# so rows key on file identity — path + (dev, ino, size, mtime_ns, ctime_ns) —
+# pinned to the parser object that produced the document. Every call re-stats
+# the file, so the staleness *decision* is never cached; any doubt (no row,
+# changed identity, swapped parser) takes the original uncached path, and so
+# does every failure (stat, read, parse — only successful parses are stored).
+# One row per path: a rewrite replaces the row instead of accumulating
+# history, and a file that cannot be statted (deleted, or a race with a
+# rename-replace) retires its row, so a recreation is never served stale —
+# the absence marker the host's declaration cache carries in its signature.
+# Two in-place rewrites inside one coarse clock tick with identical size are
+# indistinguishable by stat identity; that is the same assumption the host's
+# pm/declaration_cache and plugin_catalog memos make, and in-place same-size
+# same-tick config writers do not exist (editors rename over the file, which
+# moves ino/ctime). Cached documents are SHARED across callers — callers must
+# treat the returned dict as read-only (all in-tree callers already do), the
+# same contract as the host's plugin-catalog memo.
+_CONFIG_YAML_CACHE: dict[str, tuple[tuple, object, dict]] = {}
+
+
 def _load_hermes_config_yaml(cfg_path: Path | None = None) -> dict[str, Any]:
+    """Read the profile config.yaml; the parsed document is cached per file identity.
+
+    The returned dict is shared with other callers: treat it as read-only.
+    """
     cfg_path = _hermes_config_path() if cfg_path is None else cfg_path
+    key = str(cfg_path)
+    identity = _config_yaml_file_identity(cfg_path)
+    parser = yaml if yaml is not None else ruamel_yaml
+    if identity is None:
+        _CONFIG_YAML_CACHE.pop(key, None)  # absent/unstattable: retire the row
+    else:
+        row = _CONFIG_YAML_CACHE.get(key)
+        if row is not None and row[0] == identity and row[1] is parser:
+            return row[2]
     try:
         text = cfg_path.read_text()
     except Exception:
         return {}
-    if yaml is not None:
+    doc: dict[str, Any] | None = None
+    if parser is not None:
         try:
-            loaded = yaml.safe_load(text) or {}
-            return loaded if isinstance(loaded, dict) else {}
+            if parser is yaml:
+                loaded = yaml.safe_load(text) or {}
+            else:
+                loaded = _plain_yaml_value(ruamel_yaml.YAML(typ="safe", pure=True).load(text))
+            doc = loaded if isinstance(loaded, dict) else {}
         except Exception:
             return {}
-
-    if ruamel_yaml is not None:
-        try:
-            loaded = _plain_yaml_value(ruamel_yaml.YAML(typ="safe", pure=True).load(text))
-            return loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            return {}
-
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip()
-        content = line
-        quoted_scalar = r"(?:^\s*|^[^:#]*:\s*)(?:" + _YAML_QUOTED_SCALAR + ")"
-        if line.partition(":")[2].lstrip().startswith("["):
-            quoted_scalar = r"(?<=[\[,])\s*(?:" + _YAML_QUOTED_SCALAR + ")|" + quoted_scalar
-        for match in re.finditer(quoted_scalar + r"|(?<!\S)#", line):
-            if match.group() == "#":
-                content = line[:match.start()]
-                break
-        if ":" not in content:
-            continue
-        indent = len(line) - len(line.lstrip(" \t"))
-        key, raw_value = line.strip().split(":", 1)
-        # Unquote the key as well as the value below. PyYAML resolves `"": 0.5`
-        # to an empty-string key, which callers reject; without this the
-        # fallback keeps the literal two-character key `""` and the entry
-        # survives. That divergence only appears where PyYAML is absent, so it
-        # passes locally and fails in CI.
-        key = key.strip().strip("'\"")
-        while stack and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1] if stack else root
-        value = raw_value.strip()
-        if not value or value.startswith("#"):
-            child: dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-            continue
-        parent[key] = _parse_yaml_fallback_scalar(value)
-    return root
+    else:
+        root: dict[str, Any] = {}
+        stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
+        for raw_line in text.splitlines():
+            line = raw_line.rstrip()
+            content = line
+            quoted_scalar = r"(?:^\s*|^[^:#]*:\s*)(?:" + _YAML_QUOTED_SCALAR + ")"
+            if line.partition(":")[2].lstrip().startswith("["):
+                quoted_scalar = r"(?<=[\[,])\s*(?:" + _YAML_QUOTED_SCALAR + ")|" + quoted_scalar
+            for match in re.finditer(quoted_scalar + r"|(?<!\S)#", line):
+                if match.group() == "#":
+                    content = line[:match.start()]
+                    break
+            if ":" not in content:
+                continue
+            indent = len(line) - len(line.lstrip(" \t"))
+            key_name, raw_value = line.strip().split(":", 1)
+            # Unquote the key as well as the value below. PyYAML resolves `"": 0.5`
+            # to an empty-string key, which callers reject; without this the
+            # fallback keeps the literal two-character key `""` and the entry
+            # survives. That divergence only appears where PyYAML is absent, so it
+            # passes locally and fails in CI.
+            key_name = key_name.strip().strip("'\"")
+            while stack and indent <= stack[-1][0]:
+                stack.pop()
+            parent = stack[-1][1] if stack else root
+            value = raw_value.strip()
+            if not value or value.startswith("#"):
+                child: dict[str, Any] = {}
+                parent[key_name] = child
+                stack.append((indent, child))
+                continue
+            parent[key_name] = _parse_yaml_fallback_scalar(value)
+        doc = root
+    if identity is not None:
+        _CONFIG_YAML_CACHE[key] = (identity, parser, doc)
+    return doc
 
 
 _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
@@ -572,6 +615,7 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
     "context_threshold_tokens",
     "model_thresholds",
     "summary_reasoning_effort",
+    "summary_sender_platforms",
     "expansion_reasoning_effort",
     "embedding_query_prefix", "embedding_document_prefix",
     "recall_adjacent_reply",
@@ -922,6 +966,7 @@ _ENV_RANGES = {
     "survival_reserve": (0.0, 0.9, True),
     "leaf_chunk_tokens": (1, None, True),
     "summary_timeout_ms": (0, None, False),
+    "retention_archive_days": (1, None, True),
 }
 
 
@@ -943,6 +988,8 @@ def _warn_env_range(name: str, value: Any, warnings: list[str]) -> None:
         effect += f"; treated as {minimum} for leaf sizing"
     elif name == "summary_timeout_ms":
         effect += "; summary calls receive a timeout of <=0 s; only pre-compaction extraction is floored at 0.001 s"
+    elif name == "retention_archive_days":
+        effect += "; retention archive eligibility gets no age floor below 1 day"
     warnings.append(f"out-of-range env {key}={repr(raw)[:40]} (must be {bounds}); {effect}")
 
 
@@ -1089,6 +1136,12 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("reserve_tokens_floor", "LCM_RESERVE_TOKENS_FLOOR", int),
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
     _EnvFieldSpec("summary_prompt_version", "LCM_SUMMARY_PROMPT_VERSION", int),
+    _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
+    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool),
+    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool),
+    _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
+    _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
+    _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
     _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
     _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
     _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str),
@@ -1145,6 +1198,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_timeout_ms", "LCM_SUMMARY_TIMEOUT_MS", int),
     _EnvFieldSpec("expansion_timeout_ms", "LCM_EXPANSION_TIMEOUT_MS", int),
     _EnvFieldSpec("database_path", "LCM_DATABASE_PATH", str),
+    _EnvFieldSpec("allow_shared_database", "LCM_ALLOW_SHARED_DATABASE", bool),
     _EnvFieldSpec("embeddings_enabled", "LCM_EMBEDDINGS_ENABLED", bool),
     _EnvFieldSpec("rerank_enabled", "LCM_RERANK_ENABLED", bool),
     _EnvFieldSpec("rerank_model", "LCM_RERANK_MODEL", str),
@@ -1204,6 +1258,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("embedding_query_spend_backoff_seconds", "LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS", float),
     _EnvFieldSpec("new_session_retain_depth", "LCM_NEW_SESSION_RETAIN_DEPTH", int),
     _EnvFieldSpec("doctor_clean_apply_enabled", "LCM_DOCTOR_CLEAN_APPLY_ENABLED", bool),
+    _EnvFieldSpec("retention_archive_days", "LCM_RETENTION_ARCHIVE_DAYS", int),
     _EnvFieldSpec("empty_lifecycle_gc_enabled", "LCM_EMPTY_LIFECYCLE_GC_ENABLED", bool),
     _EnvFieldSpec("empty_lifecycle_gc_threshold", "LCM_EMPTY_LIFECYCLE_GC_THRESHOLD", int),
     _EnvFieldSpec("temporal_rollups_enabled", "LCM_TEMPORAL_ROLLUPS_ENABLED", bool),
@@ -1212,11 +1267,18 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_daily_max_tokens", "LCM_ROLLUP_DAILY_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_builds_per_pass", "LCM_ROLLUP_BUILDS_PER_PASS", int),
+    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int),
+    _EnvFieldSpec("rollup_lookback_days", "LCM_ROLLUP_LOOKBACK_DAYS", int),
     _EnvFieldSpec("rollup_maintenance_budget_ms", "LCM_ROLLUP_MAINTENANCE_BUDGET_MS", int),
     _EnvFieldSpec("background_leaf_prep_enabled", "LCM_BACKGROUND_LEAF_PREP_ENABLED", bool),
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
     _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
+    _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool),
+    _EnvFieldSpec("rollup_paged_read_enabled", "LCM_ROLLUP_PAGED_READ_ENABLED", bool),
+    _EnvFieldSpec("rollup_from_first_level", "LCM_ROLLUP_FROM_FIRST_LEVEL", bool),
+    _EnvFieldSpec("local_days", "LCM_LOCAL_DAYS", bool),
+    _EnvFieldSpec("cover_notes_enabled", "LCM_COVER_NOTES_ENABLED", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1473,6 +1535,7 @@ class LCMConfig:
 
     # -- Storage ---
     database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override
+    allow_shared_database: bool = False
 
     # -- Embeddings (automatic local default; non-local providers require opt-in) ---
     embeddings_enabled: bool | None = None  # None distinguishes omitted consent.
@@ -1655,6 +1718,13 @@ class LCMConfig:
     # Safety gate: destructive `/lcm doctor clean apply` workflow is disabled by default.
     doctor_clean_apply_enabled: bool = False
 
+    # -- Retention analysis ---
+    # Read-only age threshold for `/lcm doctor retention archive`: a session's
+    # fully summarized raw rows are reported as archive-eligible only after it
+    # has been quiet for at least this many days. No mutation path ships with
+    # this setting (docs/operator-guide.md).
+    retention_archive_days: int = 30
+
     # -- Lifecycle GC ---
     # Enables automatic pruning of lifecycle rows for sessions that never
     # ingested any messages or nodes (gateway restart orphans, ephemeral
@@ -1704,6 +1774,7 @@ class LCMConfig:
     # Summariser prompt version (#646): 1 = original prompts and 2x output
     # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling;
     # 3 = version 1 with name/value pairing rules at merge depths.
+    # 4 and 5 record dated events and keep the original 2x ceiling.
     summary_prompt_version: int = 1
     # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing (default off).
     background_leaf_prep_enabled: bool = False
@@ -1733,7 +1804,59 @@ class LCMConfig:
     hermes_context_timeout_seconds: float = 0.0
     background_merge_prep_enabled: bool = False
 
+    summary_input_stamps: bool = False
+    summary_coverage_line: bool = False
+    summary_time_zone: str = "UTC"
+    summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
+    # The history switches came after the summary fields; appended last for the same reason.
+    recall_exact_rerun_enabled: bool = False
+    rollup_paged_read_enabled: bool = True
+    # The citation-date switch came after the history switches; appended last for the same reason.
+    summary_citation_dates: bool = False
+    rollup_builds_per_turn: int = 0
+    rollup_lookback_days: int = 90
+    summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
+    rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
+    local_days: bool = False
+    cover_notes_enabled: bool = False
+
+    @staticmethod
+    def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
+        invalid = "invalid LCM_SUMMARY_SENDER_PLATFORMS; using the default platforms"
+        if not isinstance(raw, str):
+            warnings.append(invalid)
+            return DEFAULT_SUMMARY_SENDER_PLATFORMS
+        platforms = _parse_pattern_list(raw.lower())
+        if not platforms:
+            warnings.append("empty LCM_SUMMARY_SENDER_PLATFORMS; using the default platforms")
+            return DEFAULT_SUMMARY_SENDER_PLATFORMS
+        if any(
+            name != "*" and (
+                not re.fullmatch(r"[a-z0-9_.-]{1,32}", name)
+                or not re.search(r"[a-z]", name)
+                or name in {"true", "false", "yes", "no", "on", "off", "none", "null"}
+            )
+            for name in platforms
+        ):
+            warnings.append(invalid)
+            return DEFAULT_SUMMARY_SENDER_PLATFORMS
+        return "*" if "*" in platforms else ",".join(platforms)
+
+    @staticmethod
+    def _checked_summary_zone(name: str, warnings: list[str]) -> str:
+        if name != "UTC":
+            try:
+                ZoneInfo(name)
+            except Exception:
+                warnings.append(f"invalid LCM_SUMMARY_TIME_ZONE={name!r}; using UTC")
+                return "UTC"
+        return name
+
     def __post_init__(self):
+        self.summary_time_zone = self._checked_summary_zone(self.summary_time_zone, self.config_source_warnings)
+        self.summary_sender_platforms = self._checked_summary_sender_platforms(
+            self.summary_sender_platforms, self.config_source_warnings,
+        )
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
             self.turn_start_defer_ceiling, self, "turn_start_defer_ceiling", self.config_source_warnings,
         )
@@ -2022,7 +2145,7 @@ class LCMConfig:
         c.summary_prompt_version, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
-        if c.summary_prompt_version not in (1, 2, 3):
+        if c.summary_prompt_version not in (1, 2, 3, 4, 5):
             warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
             c.summary_prompt_version, source = 1, "default"
         _record("summary_prompt_version", source, warning)
@@ -2078,6 +2201,37 @@ class LCMConfig:
                     f"deprecated: {spec.env_key} is set; this experiment is removed in {removal} (#1246). "
                     "Until then it behaves as before."
                 )
+
+        c.summary_time_zone = c._checked_summary_zone(c.summary_time_zone, config_source_warnings)
+        sender_platform_source = None
+        warning_count = len(config_source_warnings)
+        if "LCM_SUMMARY_SENDER_PLATFORMS" in env:
+            sender_platform_source = "env:LCM_SUMMARY_SENDER_PLATFORMS"
+        elif isinstance(prefix_yaml, dict) and "summary_sender_platforms" in prefix_yaml:
+            sender_platform_source = "config_yaml:lcm.summary_sender_platforms"
+            raw_platforms = prefix_yaml["summary_sender_platforms"]
+            if isinstance(raw_platforms, str):
+                c.summary_sender_platforms = raw_platforms
+            else:
+                config_source_warnings.append("invalid config.yaml lcm.summary_sender_platforms; expected a string")
+        c.summary_sender_platforms = c._checked_summary_sender_platforms(
+            c.summary_sender_platforms, config_source_warnings,
+        )
+        if sender_platform_source:
+            _record("summary_sender_platforms", sender_platform_source
+                    if len(config_source_warnings) == warning_count else "default")
+        if c.summary_prompt_version in (4, 5) and not c.summary_input_stamps:
+            config_source_warnings.append(
+                "LCM_SUMMARY_PROMPT_VERSION 4 and 5 expect LCM_SUMMARY_INPUT_STAMPS=true; "
+                "without it the summariser is not told the current date"
+            )
+        if c.summary_citation_dates and (
+            not c.summary_coverage_line or not c.summary_input_stamps or c.summary_prompt_version not in (4, 5)
+        ):
+            config_source_warnings.append(
+                "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
+                "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
+            )
 
         # Validate after the scalar loop so the configured survival reserve is available.
         defer_key = "LCM_TURN_START_DEFER_CEILING"

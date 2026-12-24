@@ -10,7 +10,8 @@ from hermes_lcm.command_router import ROUTES
 # Literal pre-refactor policy, including the two reads parsed by preset itself.
 READ_PATHS = {
     "status", "help", "doctor clean", "doctor clean lifecycle", "doctor source",
-    "doctor dedupe", "doctor retention", "rotate", "rollups", "preset show", "preset suggest",
+    "doctor dedupe", "doctor retention", "doctor retention archive", "rotate", "rollups",
+    "preset show", "preset suggest",
 }
 REGISTERED_PATHS = tuple(" ".join(entry.path) for entry in ROUTES)
 EXTRA_PATHS = (
@@ -49,13 +50,15 @@ def test_registered_paths_with_extra_arguments_default_to_write(path):
 
 def test_registry_write_metadata_gaps_are_characterized():
     # Check, do not derive or repair the policy sets in this slice.
+    #3662: read-only, ownership required (not added to the read list)
     assert set(REGISTERED_PATHS) - command_auth.WRITE_LCM_SUBCOMMANDS == {
         "status", "help", "doctor clean", "doctor clean lifecycle", "doctor source",
-        "doctor dedupe", "doctor retention", "rotate", "rollups", "assertions", "preset",
+        "doctor dedupe", "doctor retention", "doctor retention archive", "rotate", "rollups",
+        "assertions", "preset", "map", "map json",
     }
     assert {path for path in REGISTERED_PATHS if path not in READ_PATHS} - (
         command_auth.WRITE_LCM_SUBCOMMANDS
-    ) == {"assertions", "preset"}
+    ) == {"assertions", "preset", "map", "map json"}
 
 
 def test_write_metadata_is_not_consulted(monkeypatch):

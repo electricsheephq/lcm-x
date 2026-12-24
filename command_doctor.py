@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from .config import companion_enable_command
+from .command_status import cover_note_observation
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
-from .diagnostics import fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
+from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
+from .native_compaction import ADVICE as NATIVE_COMPACTION_ADVICE, status as native_compaction_status
 from .store import _MESSAGE_SELECT_COLUMNS
 
 
@@ -166,6 +168,9 @@ class DoctorFacts:
     # Exception text remains in the corresponding result; flags preserve branch identity.
     probe_errors: dict[str, bool]
     after_pass_prompt: tuple[int, int | str] | None = None
+    cover_notes: str = ""
+    cover_note_opportunity: str = ""
+    native_compaction: tuple[str, str] = ("pass", "")
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -515,8 +520,12 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         other_window_compaction=other_window_compaction,
         stub_first_exit=stub_first_exit,
         after_pass_prompt=after_pass_prompt,
+        cover_notes=cover_note_observation(engine) if isinstance(total_nodes, int) and total_nodes else "",
+        cover_note_opportunity=cover_note_opportunity(engine, hidden_only.get("hidden_only_last_pass") or {})
+        if hidden_only.get("hidden_only_streak", 0) >= 3 else "",
         inactive_process=inactive_process,
         inactive_action=inactive_action,
+        native_compaction=native_compaction_status(),
         embedding_check=embedding_check,
         embedding_action=embedding_action,
         triage_guidance=triage_guidance,
@@ -779,6 +788,10 @@ def render_doctor(facts: DoctorFacts) -> str:
     if (hidden_streak := facts.hidden_only.get("hidden_only_streak", 0)) >= 3:
         remaining = hidden_rows_left_observation(facts.hidden_only.get("hidden_only_last_pass") or {})
         observations.append(f"hidden_only_streak: {hidden_streak}; {remaining}")
+        if facts.cover_note_opportunity:
+            observations.append(facts.cover_note_opportunity)
+    if facts.cover_notes:
+        observations.append(facts.cover_notes)
     if facts.other_window_compaction:
         observations.append(f"compaction: {facts.other_window_compaction}")
     if facts.stub_first_exit:  # #671: a partial stop; the rows no leaf summarised stay stored as backlog
@@ -797,6 +810,9 @@ def render_doctor(facts: DoctorFacts) -> str:
         recommended_actions.append(facts.embedding_action)
     if facts.wal_reset_affected:
         recommended_actions.append(SQLITE_WAL_RESET_ACTION)
+    native_state, native_words = facts.native_compaction
+    if native_state == "warn":
+        recommended_actions.append(NATIVE_COMPACTION_ADVICE)
 
     doctor_status = "issues-found" if not facts.integrity_ok or issues else (
         "action-recommended" if recommended_actions else "ok"
@@ -862,6 +878,8 @@ def render_doctor(facts: DoctorFacts) -> str:
         f"token_counter_state: {facts.token_counter['state']}",
         *facts.host_uid_lines,
     ]
+    if native_words:
+        lines.append(f"openai_own_compaction: {native_state} {native_words}")
     if facts.inactive_process:
         lines.append(f"inactive_process: {facts.inactive_process}")
     if facts.embedding_check is not None:

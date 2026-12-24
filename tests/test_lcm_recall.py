@@ -4019,11 +4019,9 @@ def test_worker_saturation_is_not_reported_as_the_fts_cap(recall_engine, monkeyp
     arm ever running, so it must not be reported as the deliberate cap firing.
 
     ``_run_within_deadline`` raises ``_WorkerCapacityError`` when all slots are
-    busy and ``_lcm_grep_full_text_with_deadline`` converts that to the same
-    ``timeout: True`` payload as a real expiry. The cap may only take credit
-    when the sub-deadline actually elapsed; here the clock never advances, so
-    the honest disclosure is "unavailable", not "capped to preserve semantic
-    recall budget".
+    busy and ``_lcm_grep_full_text_with_deadline`` marks the deadline-shaped
+    payload as worker saturation for recall. Recall reports the busy pool
+    with no request timeout.
     """
     recall_engine._config.recall_query_timeout_s = 8.0
     node = _add_summary(
@@ -4044,6 +4042,7 @@ def test_worker_saturation_is_not_reported_as_the_fts_cap(recall_engine, monkeyp
             "mode": "recall",
             "timeout": True,
             "timeout_stage": "full_text",
+            "_workers_busy": True,
         }
 
     monkeypatch.setattr(lcm_tools.time, "monotonic", lambda: clock[0])
@@ -4060,8 +4059,9 @@ def test_worker_saturation_is_not_reported_as_the_fts_cap(recall_engine, monkeyp
 
     assert payload["provenance"]["coverage"]["fts"] == "none"
     reasons = [r.strip() for r in payload["degraded_reason"].split(";")]
-    assert "full-text arm unavailable" in reasons
+    assert "full-text arm skipped: workers busy" in reasons
     assert "full-text arm capped to preserve semantic recall budget" not in reasons
+    assert "timeout" not in payload
 
 
 def test_scope_resolution_timeout_does_not_cap_the_fts_arm(recall_engine, monkeypatch):

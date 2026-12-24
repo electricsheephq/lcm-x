@@ -6,7 +6,7 @@ shapes are bound to the plugin's overrides (including mixin implementations).
 """
 
 import ast
-import importlib.util
+import importlib
 import inspect
 from itertools import product
 import os
@@ -37,8 +37,9 @@ def _stub_engine():
 
 def _real_engine(monkeypatch):
     src = Path(os.environ["LCM_REAL_HERMES_SRC"]).resolve()
-    path = src / "agent/context_engine.py"
-    assert path.is_file(), "LCM_REAL_HERMES_SRC must contain agent/context_engine.py"
+    # One module up to Hermes 1.0.7, a package from 1.0.8.
+    layouts = [src / "agent/context_engine.py", src / "agent/context_engine/__init__.py"]
+    assert any(path.is_file() for path in layouts), "LCM_REAL_HERMES_SRC must contain agent.context_engine"
     # Collection may already have imported agent from the unit-test stub. Load
     # this host's dependencies too, and restore that namespace after inspection.
     saved = {name: mod for name, mod in sys.modules.items()
@@ -48,9 +49,8 @@ def _real_engine(monkeypatch):
         for name in saved:
             patch.delitem(sys.modules, name)
         try:
-            spec = importlib.util.spec_from_file_location("_lcm_real_context_engine", path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            module = importlib.import_module("agent.context_engine")
+            assert Path(module.__file__).resolve() in layouts, f"read another agent.context_engine: {module.__file__}"
             return module.ContextEngine
         finally:
             for name in list(sys.modules):
@@ -220,6 +220,30 @@ def test_ci_stub_and_lcm_overrides_match_real_host(monkeypatch):
 
     differences = _differences(_real_engine(monkeypatch), _stub_engine(), LCMEngine, ContextEngine)
     assert not differences, "ContextEngine parity differences:\n" + "\n".join(differences)
+
+
+def _public_method_differences(real, stub):
+    """Every public method the real ContextEngine defines, with its parameters (#3586)."""
+    differences = []
+    for name, method in inspect.getmembers(real, inspect.isfunction):
+        if name.startswith("_"):
+            continue
+        stub_method = getattr(stub, name, None)
+        if not inspect.isfunction(stub_method):
+            differences.append(f"stub lacks real public method: {name}{_signature(method)}")
+        elif _signature(stub_method) != _signature(method):
+            differences.append(
+                f"stub signature {name}: real {_signature(method)}; stub {_signature(stub_method)}"
+            )
+    return differences
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LCM_REAL_HERMES_SRC"), reason="LCM_REAL_HERMES_SRC is not set"
+)
+def test_ci_stub_has_every_real_public_method(monkeypatch):
+    differences = _public_method_differences(_real_engine(monkeypatch), _stub_engine())
+    assert not differences, "ContextEngine stand-in method differences:\n" + "\n".join(differences)
 
 
 def test_optional_completion_still_checks_override_call_shapes():

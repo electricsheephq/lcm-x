@@ -90,9 +90,11 @@ exclusions and fail-closed reasons; attempts needing an unknown session get no r
 expectations in both directions, never surplus licences: a missing stored reply or an extra copy fails.
 `numbers.B2.host_held_inflight_replies` lists each selected tag, lineage, 12-character key and host row ids, and is
 absent when empty. Any other assistant row is surplus.
-On the upstream-main and upstream-uid hosts a restart resumes the parent session and abandons the rotation child
-whose last row is the interrupted turn's reply, so the host keeps a reply the plugin is never shown again; the
-scorer fails that run on B1 and B2, tracked in #2624.
+On the September upstream-main pin (6f7a7991) and upstream-uid a restart resumed the parent session and abandoned the
+rotation child whose last row is the interrupted turn's reply, so the host kept a reply the plugin is never shown
+again; the scorer fails that run on B1 and B2, tracked in #2624. Both pins retired with the Hermes 1.0.3 floor
+(#3586), and #2624 now excuses that failure on no host; on every current pin the acp-process cells that would show it
+are UNSUPPORTED (viewer-only), so no FAIL of this shape reaches the gate.
 - **B1** every `[Tnn]` user tag (`[A-Z]\d{2,3}`: T100-T103 on 100-turn cells) and `reply to Tnn` sits in
   exactly as many stored rows as expected,
   and every stored `continue` row has the reply of its own host occurrence.
@@ -385,9 +387,11 @@ remain opt-in; these in-process controls do not establish release readiness.
 
 ## Positive controls
 `controls.py` holds each control's refs, hosts, cells and expected red/green pattern; `run_matrix.py --control
-PC-1 --out <dir>` runs it and writes CONTROL.json (HOLDS or the mismatches). PC-1 is a differential: lcm-x `47bd28e7` (before #498, the #494 fix) vs `ae1fb16d` on ref-0.21.5, rs34-0.21.5
-and upstream-main: `baseline/in-place/acp` PASSes at both, `acp-trailing/in-place` FAILs only at
-`47bd28e7` (the host's post-commit-proof persist strip). customer-0.21.2 passes both refs (no such strip).
+PC-1 --out <dir>` runs it and writes CONTROL.json (HOLDS or the mismatches). PC-1 is a differential: lcm-x `47bd28e7` (before #498, the #494 fix) vs `ae1fb16d`: `baseline/in-place/acp` PASSes
+at both, `acp-trailing/in-place` FAILs only at `47bd28e7` (the host's post-commit-proof persist strip). It held on
+ref-0.21.5, rs34-0.21.5 and the September upstream-main; customer-0.21.2 passes both refs (no such strip). Since the
+Hermes 1.0.3 floor (#3586) it requires upstream-v1.0.3, upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8, rs34-0.21.5 and
+upstream-main, and it has not run on the pinned hosts yet.
 
 ## Limits
 In-process only: no real `hermes acp`/gateway process, transport, model or timing. Gateway timestamp
@@ -447,31 +451,56 @@ names its hosts in its own matrix (adding a `hosts.ci.json` entry alone adds no 
 
 | Nightly host | Python |
 |---|---|
-| ref-0.21.5, floor-0.21.3, r34.4-0.21.5, r34.10-0.21.5 | 3.11 |
-| r34.15-0.21.5 (fleet runtime candidate) | 3.12 |
-| upstream-main, upstream-uid, upstream-v1.0.2 | 3.14 |
+| upstream-v1.0.3, upstream-main | 3.14 |
 
 The release manager updates the pins in `hosts.ci.json` with every minor release and at least monthly.
-On Hermes v0.23.6 and v1.0.2, `hermes-acp` is only a viewer: the agent and the plugin run in a gateway daemon. The
-`acp-process` cells neither kill that daemon at a crash nor end it after a cell, so on upstream-v1.0.2 they are
-UNSUPPORTED with that reason. The in-process cells cover the other crashes there, but not a crash between the reply and
-its storage (the `reply-held-crash/*` cells). Bar B9 is not scored there either: its hook does not know the new store yet.
-floor-0.21.3 is upstream v2026.9.14 (345cd2b0), the oldest host the plugin declares (`requires_hermes: ">=0.21.3"`).
-It replaced customer-0.21.2 in the nightly matrix. Hermes skips the plugin below the declared floor, so every cell
-on that host errors by design.
-floor-0.21.3 does not re-anchor the turn after a post-tool compaction, so on those turns its request copy replaces the
-live tool results with its own dangling-tail notices while the host stores the dispatched results (0.21.5 re-anchors).
-B2 then expects the dispatched result for such a call and reports it under `host_wire_notice_licensed`; the licence
-is scoped by host sha to 0.21.3 and 0.21.4 (`tool_calls.HOSTS_WITHOUT_POST_TOOL_REANCHOR`). upstream-uid (2667c960) is pinned after the addition of message uids and the P8
-flush seams. upstream-main (6f7a7991) stays before it, where the host archive copies uncovered rows behind the running
-turn (the shape that exposed #845). `ci.py prep`
+On Hermes v0.23.6, v1.0.2, v1.0.3, v1.0.5, v1.0.7 and v1.0.8, `hermes-acp` is only a viewer: the agent and the plugin run in
+a gateway daemon. Every pinned host is viewer-only (`return GatewayACPAgent()` in `acp_adapter/server.py` of
+0d114645, e84079c3, 364f6582, a6a70598 and 1eb1c8f2, which `process_cell.viewer_only` detects). The `acp-process` cells neither
+kill that daemon at a crash nor end it after a cell, so on every pinned host every `acp-process` cell is UNSUPPORTED
+with that reason. Until the R2 lane drives the
+gateway daemon, R2 gates nothing on the pinned hosts: the B9 rule of the acp-process exact cells, the retirement of
+#2624 and every other acp-process gate have no effect anywhere. The in-process cells cover the other crashes there,
+but not a crash between the reply and its storage (the `reply-held-crash/*` cells). In-process, Hermes 1.0.x keeps the
+P8 audit's resolvers in its store package (`persistence/sqlite/conversation/_store/transcript_repair.py`), where the
+audit now looks for them (#3586). The audit observes the host's flushes there: in #3597's own run on upstream-v1.0.3
+and upstream-main (60f02fd5), `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and
+`p8-control/none` PASS; upstream-v1.0.5, upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin have not run them yet.
+upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
+stay on LCM-X v0.32.x. upstream-v1.0.8 is the newest Hermes release (a6a70598, pinned 2026-12-22), following
+upstream-v1.0.7 (364f6582, pinned 2026-12-19) and upstream-v1.0.5 (e84079c3, pinned 2026-12-16). These three pins run in real-host.yml and host-suite.yml. To check a
+newer Hermes release without a pull request, change these five places on a branch:
+
+- `hosts.ci.json`: its pin.
+- `real-host.yml`: its name in both host lists and in the three `if:` lines.
+- `dependency_probe.py`: its sha with the Python and uv digests, in `APPROVED_ARCHIVES`. Without it the
+  dependency-qualification jobs fail, whatever the host does.
+- `dependency_qualification.py`: its name in `HOSTS`. Without it those jobs treat the host as one from before the package
+  manager, skip those checks and can still pass.
+- `tests/test_issue_1186_host_dependencies.py`: the host list that it expects.
+
+Push the branch and start the run with `gh workflow run real-host.yml --ref <branch>`. #3775 is an example of a full host
+update, which also covers the other workflows.
+
+The nightly
+uses the matrix above. upstream-main is a recent upstream main commit (1eb1c8f2 since 2026-12-16; the floor
+re-pinned it to 60f02fd5); the September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated
+upstream head and the 0.21.x hosts (the 0.21.3 floor and the 0.21.5 and r34 hosts) were retired then, and no
+reliability excuse carries over to a pinned host by its name. A host without the post-tool re-anchor (0.21.3, 0.21.4) replaces the live tool results with
+its own dangling-tail notices on such turns while it stores the dispatched results; B2 then expects the dispatched
+result and reports it under `host_wire_notice_licensed`. The licence is scoped by host sha to 0.21.4
+(`tool_calls.HOSTS_WITHOUT_POST_TOOL_REANCHOR`); every pinned host re-anchors. `ci.py prep`
 fetches the sha and installs it editable with `[acp,edge-tts,bedrock,vertex,anthropic]` (the harness verifies git HEAD
 and cites source); R1 all cells and R2 acp-process all cells run with `--plugin-ref HEAD`; MATRIX.md is the job
 summary and results are uploaded. `ci.py gate` fails on any ERROR, on a FAIL in the G-REL-1 cell set unless every
 failed bar is declared by at least one open target in `cells.ISSUES`, and on an empty set or any missing, duplicate or unexpected row per (host, transport,
 plugin sha) against that transport's `--cells all` list. Linux has no `sandbox-exec`: there containment is the proxy sink plus the socket guard.
 A FAIL with empty or missing `failed_bars` always gates; an open target absent from `ISSUES` declares no bars, and a
-target listed in `cells.ISSUE_HOSTS` declares its bars only on hosts whose name starts with one of its prefixes.
+target listed in `cells.ISSUE_HOSTS` declares its bars only on hosts whose name starts with one of its prefixes (a
+target not listed there declares them on every host). `ISSUE_HOSTS` is empty since the Hermes 1.0.3 floor (#3586):
+every entry named only retired hosts, and each left together with its bars. The closed ones left `ISSUES` for
+`cells.UNDECLARED_TARGETS`; the open #871, #1506, #1508 and #2624 stay in `ISSUES` with no bars, so they excuse nothing
+on any host and the triage rule in AGENTS.md still keeps them open.
 G-REL-1 diagnostics list uncovered bars, targets and open targets.
 
 The scheduled comparison reads all three rounds, including default-window R1, against the latest completed scheduled run
@@ -491,10 +520,12 @@ Omit `baseline_run` to use the scheduled baseline selection for the candidate re
 `python -m bench.instruments.reliability.ci compare --mode respin --candidate <candidate-tables> --baseline <ga-tables>`
 with the candidate and previous GA runs.
 The exact-cell additions in `ci.CELL_GATE` are: R2 `continuity/forced-compaction-then-turn/{in-place,rotation}`
-on every pinned host at B1/B2/B3/B4/B8/F4, plus B9 on `upstream-uid`; R1 `native-on-off/{v0.23.3,v0.24.3}/in-place`
+at B1/B2/B3/B4/B8/F4 and B9 on every host (B9 gated only on the retired upstream-uid before #3586; a host without the
+flush seams scores B9 UNSUPPORTED). Every pinned host is viewer-only, so these acp-process cells are UNSUPPORTED and
+gate nothing there yet. R1 `native-on-off/{v0.23.3,v0.24.3}/in-place`
 at B3/B4/B8; and R1 `overflow-recovery-restart/{in-place,rotation}` and `upgrade-crash-after-rotation/rotation`
-at B1/B2. The last three gate on UID-capable hosts; stamp-only failures remain excused by open #534/#1508
-and #1501/#1506 targets via `ISSUE_HOSTS`. Other continuity cells remain outside the gate.
+at B1/B2, on every pinned host (the stamp-only excuses of #534/#1508 and #1501/#1506 were scoped to hosts the
+Hermes 1.0.3 floor retired). Other continuity cells remain outside the gate.
 On runtime hosts, R1 `publication-failure/rotation-child-persistent` gates only on derived `B2D`: a B2 FAIL
 with a positive or missing deficit count; B1 mismatches and B2 surplus remain accepted under #1588, independently of #1797's open state.
 
@@ -508,8 +539,9 @@ receipts even on a reported PASS. A B2S-gated row reported UNSUPPORTED, INCONCLU
 PASS or FAIL fails closed even when its counts are clean, because its scenario was not proven. This change promotes no `CELL_GATE` entry and does not prove that the P1 gate passes.
 
 ### Claim boundary
-R2 proves the plugin's behaviour through a real `hermes acp` process on the pinned host shas, with every model route
-at a deterministic localhost fake. It does not prove live-model behaviour, the gateway process, several sessions in
+R2 proves the plugin's behaviour through a real `hermes acp` process, with every model route at a deterministic
+localhost fake, only on a host whose `hermes acp` runs the agent itself. Every current pin is viewer-only, so R2 proves
+nothing about them until the lane drives the gateway daemon. It does not prove live-model behaviour, the gateway process, several sessions in
 one process, or the process-side publication-failure hook (R2b, #569), and it says nothing about customer boxes.
 
 P8 / B9 audits R1 in-process and R2 `acp-process` host flushes using the host's own resolvers and digests:
@@ -525,7 +557,10 @@ keep their previous scoring. A flushed dict whose address resolves to no row is 
 On R2 the same controls inject after the second commit inside the ACP subprocess.
 The nightly gate checks this pattern per host and transport, with B9 required in each FAIL's failed bars.
 `controls.py` records the measured must-support pairs, where missing or UNSUPPORTED controls gate; other pairs
-may be UNSUPPORTED, but any PASS/FAIL must match.
+may be UNSUPPORTED, but any PASS/FAIL must match. Since #3586 the pinned hosts are required in-process; the pattern
+was measured on upstream-v1.0.3 and the 60f02fd5 main pin. The controls have yet to run on upstream-v1.0.5,
+upstream-v1.0.7, upstream-v1.0.8 and the 1eb1c8f2 main pin.
+acp-process requires no host, because every pin is viewer-only there.
 Disable wraps with `LCM_RELIABILITY_P8=off` or `--lcm-env LCM_RELIABILITY_P8=off`; faults stay.
 
 ## Held-reply crash (#2624)
@@ -584,9 +619,10 @@ larger prompts or tool descriptions make the host compress earlier, and their cr
 window is the same there. `rotation-turn` needs the first child, and the controls need
 the root, so their depth is exact. (Depth 1 does not prove that T12 is the first reply
 of that child.) The first three target #2624; the controls gate every host. #2624
-covers rows lost from the interrupted turn only: B2 may miss the rows B1 names for that
-turn and its tool rows; any other count in B1 or B2 gates. On main,
-upstream-main and upstream-uid should FAIL the first three with B1/B2, classified
+covered rows lost from the interrupted turn only: B2 may miss the rows B1 names for that
+turn and its tool rows; any other count in B1 or B2 gates. Since the Hermes 1.0.3 floor (#3586)
+#2624 declares nothing on any host, so the rest of this section records the retired pins. On main,
+the September upstream-main pin and upstream-uid FAILed the first three with B1/B2, classified
 KNOWN under #2624: `rotation-turn` lacks the T12 reply (B1 `reply T12`, B2 deficit
 1), and in some runs also the T12 user row (B1 `T12` and `reply T12`, B2 deficit
 2), because at a run's first rotation the plugin sometimes stores the user row
@@ -594,9 +630,9 @@ only together with the reply; `plain-turn` lacks the T15 reply (B1 `reply T15`, 
 deficit 1), and in a first-level child also the T15 user row (B1 `T15` and `reply
 T15`, B2 deficit 2); `multi-hop` lacks the T22 user row and
 reply (B1 `T22` and `reply T22`, B2 deficit 2). Both controls should PASS.
-All five should PASS on r34.10-0.21.5.
+All five PASSed on r34.10-0.21.5.
 The two additional cells use turn/depth 15/1 and two distinct `read_file` paths.
-On upstream-main and upstream-uid, KNOWN under #2624: `tool-turn` should FAIL B1
+On those two pins, KNOWN under #2624: `tool-turn` FAILed B1
 (`reply T15`), B2 deficit 1 and `tool_missing_rows` 4; `tool-loop` should FAIL B2
 with `tool_missing_rows` 4 only. In a first-level child both also lack the T15 user
 row (B1 `T15`, B2 deficit one higher). Both should PASS on every
@@ -609,7 +645,7 @@ keep B6 applicable and cap a passing B2 at INCONCLUSIVE.
 Other exact known failures retain their existing classification; other failed bars
 remain findings. Depth validation decides validity, not the cell's name.
 
-The measured upstream-main store uses WAL journal mode. The reservation blocks
+The store measured on the September upstream-main pin uses WAL journal mode. The reservation blocks
 every writer in either WAL or delete journal mode. This proves behavior while
 the reservation prevents a store commit. The
 reservation, rather than natural slowness, creates that window. It does not prove

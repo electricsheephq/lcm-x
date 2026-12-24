@@ -159,10 +159,11 @@ def test_overflow_cell_restart_and_bars_contract():
         assert c["faults"][1] == {"kind": "crash_after_compaction_before_reply", "after_status": "overflow_recovery", "offset": 1}
         assert c["faults"][2] == {"kind": "clean_exit_before_turn", "after_restart": 1}
         assert set(c["lcm_env"]) == set(cells.tight(c["window"]))
-    assert cells.ISSUES[534] == (("B1", "B2"), "")
     assert cells.ISSUES[1505][0] == ("B1", "B2")
-    assert cells.ISSUES[1508][0] == ("B1", "B2")
-    assert cells.ISSUE_HOSTS[1508] == ("ref-", "floor-", "upstream-main")
+    # #3586: #534 and #1508 were declared only on retired hosts, so they declare nothing on any host (open #1508 stays
+    # in ISSUES with no bars).
+    assert 534 not in cells.ISSUES and 534 in cells.UNDECLARED_TARGETS and cells.ISSUES[1508][0] == ()
+    assert not {534, 1508} & set(cells.ISSUE_HOSTS)
 
 
 @pytest.mark.parametrize("stored_result,verdict", [("real host result", "PASS"), ("wrong result", "FAIL")])
@@ -363,9 +364,11 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-# floor-0.21.3 (345cd2b0): after a post-tool compaction the request copy carries the host's dangling-tail notice in
+# 0.21.4 (d337b736): after a post-tool compaction the request copy carries the host's dangling-tail notice in
 # place of this turn's live results; the host persists the dispatched result (tool_calls.bind wire_notices).
-FLOOR_SHA, REF_SHA = "345cd2b057a452236de401d3534b8502a7465e8d", "f97608f178d1ffeca59860195ab7da295f7c8e5f"
+# The 0.21.3 floor pin (345cd2b0) left the licensed set with the Hermes 1.0.3 floor (#3586).
+NO_REANCHOR_SHA, FLOOR_SHA = "d337b736aa1e8ebecfab043842d13e4a2d2f48a3", "345cd2b057a452236de401d3534b8502a7465e8d"
+REF_SHA = "f97608f178d1ffeca59860195ab7da295f7c8e5f"
 
 
 @pytest.mark.parametrize("flagged,dispatch_sha,stored,verdict,licensed,dispatch_ok,lost", [
@@ -378,7 +381,7 @@ FLOOR_SHA, REF_SHA = "345cd2b057a452236de401d3534b8502a7465e8d", "f97608f178d1ff
     (True, True, ("r0", "r1"), "FAIL", 2, True, True),  # a licensed call whose stored row is lost still fails
 ])
 def test_b2_scores_the_dispatched_result_behind_a_host_wire_notice(tmp_path, flagged, dispatch_sha, stored, verdict, licensed,
-                                                                  dispatch_ok, lost, host_sha=FLOOR_SHA):
+                                                                  dispatch_ok, lost, host_sha=NO_REANCHOR_SHA):
     events, rows, kw = tool_cell()
     for e in events:
         k = e.get("id", "")[-1:]
@@ -399,9 +402,10 @@ def test_b2_scores_the_dispatched_result_behind_a_host_wire_notice(tmp_path, fla
         assert "B2" not in out["failed_bars"], out["failed_bars"]
 
 
-@pytest.mark.parametrize("host_sha", [REF_SHA, None])
+@pytest.mark.parametrize("host_sha", [REF_SHA, FLOOR_SHA, None])
 def test_b2_wire_notice_licence_is_scoped_to_the_hosts_without_the_reanchor(tmp_path, host_sha):
-    """The PASS case on 0.21.5 (which re-anchors) or on a cell with no host sha: a notice there is a regression."""
+    """The PASS case on 0.21.5 (which re-anchors), on the retired 0.21.3 floor pin or on a cell with no host sha: a
+    notice there is a regression."""
     test_b2_scores_the_dispatched_result_behind_a_host_wire_notice(tmp_path, True, True, ("r0", "r1"), "FAIL", 0, True,
                                                                   False, host_sha=host_sha)
 
@@ -1073,6 +1077,40 @@ def test_r2a4_reports_licences_visibly(tmp_path):
     assert "| host-dup |" in matrix and "| h: B2 1/B1 1 |" in matrix
     assert "- `baseline/in-place/acp` on h: B2 1 / B1 1 rows licensed" in matrix
     assert "lcm [3, 7] host rows [3, 7]" in im and "tags T02" in im
+
+
+def test_issue_map_says_no_bars_declared_for_an_issue_kept_without_bars(tmp_path):
+    """#3586: an open issue kept in ISSUES with no bars has nothing to pass, so a passing cell is not a PASS on it."""
+    assert cells.ISSUES[871][0] == ()
+    out = make(tmp_path, rows=clean_rows(), events=clean_events())
+    rec = {"cell": "crash-between-end-and-start/rotation", "host": "h", "plugin_ref": "r", "plugin_sha": "a" * 40,
+           "host_sha": "b" * 40, "targets": [871], **out}
+    report.write(tmp_path, [rec], 1.0)
+    row = next(line for line in (tmp_path / "ISSUE-MAP.md").read_text().splitlines() if line.startswith("| 871 |"))
+    assert "| no bars declared |" in row and "PASS" not in row
+
+
+def test_issue_map_keeps_the_not_covered_reason_for_an_issue_without_bars(tmp_path):
+    """#3586 review: an issue kept without bars whose targeting cell errored still says NOT COVERED, with the reason."""
+    assert cells.ISSUES[871][0] == ()
+    out = make(tmp_path, rows=clean_rows(), events=clean_events())
+    rec = {"cell": "crash-between-end-and-start/rotation", "host": "h", "plugin_ref": "r", "plugin_sha": "a" * 40,
+           "host_sha": "b" * 40, "targets": [871], **out, "verdict": "ERROR", "reason": "probe crashed before turn 3"}
+    report.write(tmp_path, [rec], 1.0)
+    row = next(line for line in (tmp_path / "ISSUE-MAP.md").read_text().splitlines() if line.startswith("| 871 |"))
+    assert "| NOT COVERED (probe crashed before turn 3) |" in row and "no bars declared" not in row
+
+
+def test_issue_map_keeps_the_partial_error_mark_for_an_issue_without_bars(tmp_path):
+    """#3586 review: with one live and one errored targeting cell, the no-bars row still says some cells errored."""
+    assert cells.ISSUES[871][0] == ()
+    out = make(tmp_path, rows=clean_rows(), events=clean_events())
+    base = {"host": "h", "plugin_ref": "r", "plugin_sha": "a" * 40, "host_sha": "b" * 40, "targets": [871], **out}
+    live = {**base, "cell": "crash-between-end-and-start/rotation"}
+    errored = {**base, "cell": "crash-between-end-and-start/errored-copy", "verdict": "ERROR", "reason": "probe crashed"}
+    report.write(tmp_path, [live, errored], 1.0)
+    row = next(line for line in (tmp_path / "ISSUE-MAP.md").read_text().splitlines() if line.startswith("| 871 |"))
+    assert "| no bars declared (some ERROR/UNSUPPORTED) |" in row and "PASS" not in row
 
 
 def test_r2a4_541_gate_cell_injects_once_and_the_persistent_cell_gates_deficits():

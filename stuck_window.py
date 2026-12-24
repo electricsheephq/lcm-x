@@ -18,6 +18,7 @@ from .externalize import (
 from .lifecycle_state import LifecyclePublicationConflictError
 from .message_content import canonical_value, normalize_content_value
 from .store import _normalize_observed_at
+from .summary_prefix import is_cover_note
 
 logger = logging.getLogger(__name__)
 
@@ -211,12 +212,15 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
                 return {}, i, "repeated_object"
             seen.add(id(row))
     carrier_nodes, carrier = [], None
+    carrier_has_note = False
     if leading < len(view):
         head = view[leading]
         if head.get("role") == "user" and isinstance(head.get("content"), str):
             carrier = engine._generated_context_carrier_remainder(head)
             if carrier is not None:
-                _, carrier_nodes = engine._verified_lcm_summary_prefix(head["content"])
+                loaded_nodes = {}
+                _, carrier_nodes = engine._verified_lcm_summary_prefix(head["content"], loaded_nodes=loaded_nodes)
+                carrier_has_note = any(is_cover_note(loaded_nodes[node_id].summary) for node_id in carrier_nodes)
             elif head["content"].startswith(
                 ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
             ):
@@ -238,13 +242,14 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
         if stamp == candidate.get("refusal_digest"):
             return candidate, candidate.get("stop_position"), candidate.get("stop_reason")
     window, position, reason = _prove(engine, view, host, frontier, leading, start, boundary,
-                                      boundary_id, carrier_nodes, carrier)
+                                      boundary_id, carrier_nodes, carrier, carrier_has_note=carrier_has_note)
     if stamp is not None and reason != "read_failed":
         window["refusal_digest"] = stamp
     return window, position, reason
 
 
-def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, carrier_nodes, carrier):
+def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, carrier_nodes, carrier,
+           *, carrier_has_note):
     if not engine._retained_escape_memo_strict()[0]:
         return {}, leading, "read_failed"
     carry = engine._load_compression_carry_ranges()
@@ -305,7 +310,8 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
     used = set()
     if carrier_nodes:
         remainder = _payload({**view[leading], "content": carrier})
-        carrier_matches = [sid for sid, row in engine._store.get_batch(sorted(carrier_source_ids)).items()
+        read_carrier = engine._store.get_batch_chunked if carrier_has_note else engine._store.get_batch
+        carrier_matches = [sid for sid, row in read_carrier(sorted(carrier_source_ids)).items()
                            if sid in sources and engine._identity_anchor_owned(row, carry)
                            and row.get("conversation_id") in ("", conversation) and _payload(row, stored=True) == remainder]
         if len(carrier_matches) != 1:

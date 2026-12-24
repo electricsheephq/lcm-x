@@ -24,6 +24,8 @@ summary block that comes back as a user message under the id LCM-X gave it is no
 if a finished compaction never reaches the host, old messages can stay out of the model's sight for longer than before,
 until the next summary is saved. They stay in the store.)
 
+With `LCM_HOST_MESSAGE_UID=on` that look before the write is taken only for a row that Hermes joined from several messages, and for its results.
+
 With `LCM_HOST_MESSAGE_UID=on`, a tool result that comes back under the same message id with text equal to
 Hermes' saved form of the stored image result is kept once. Editing an earlier message in Hermes' terminal
 interface can give a new tool result the id of an older one. If the new result has exactly the same text,
@@ -172,7 +174,8 @@ A session-end pass deferred under contention is absent from the durable host-uid
   existing version, carrier, composite and rollback cases, and the shadow window reports the generated, carrier and
   composite outcomes next to the counted bindings. Any disagreement that would lose, duplicate or reorder a row is
   fixed, or that case stays on the content rules. #891 (fork-child anchor scope) is fixed.
-- **A deployed host carries uids.** Today no managed runtime sends them.
+- **A deployed host carries uids.** Every supported Hermes (1.0.3 and later) mints `message_uid` and lists it as
+  persistence-only (`agent/message_metadata.py`).
 - **Persistence-only probe.** The host declares `message_uid` persistence-only. The probe runs once per process
   and fails closed.
 - **Default stays `shadow`.** `on` ships as an opt-in value, and the default stays `shadow` for at least one minor.

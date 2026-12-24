@@ -17,6 +17,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .retrieval_core import lead_with_incomplete
 from .store import get_recall_message
 from .occurrence_time import resolve_occurrence_time
 from .reasoning import (
@@ -614,6 +615,7 @@ def _run_retrieval_probe(
             and delta.get("termination_reason") == "no_novel_exact_ref"
         )
         return {
+            "incomplete": payload.get("incomplete"),
             "status": (
                 "novel_refs_available"
                 if novel
@@ -838,6 +840,7 @@ def build_evidence_pack(
             "usage": {},
         }
     )
+    incomplete = retrieval.pop("incomplete", None)
     computation: dict[str, Any] | None = None
     computation_reason: str | None = None
     from .evidence_compiler import observation_independent
@@ -881,7 +884,7 @@ def build_evidence_pack(
         else (list(grounded_resolved), 0)
     )
     selection = _latest_selection(plan, output_evidence)
-    response = {
+    response = lead_with_incomplete({
         "status": status,
         "version": EVIDENCE_PACK_VERSION,
         "question_date": question_date.public_dict() if question_date else None,
@@ -928,7 +931,7 @@ def build_evidence_pack(
             "rejected_ref_count": len(rejections),
             "latency_ms": round((time.perf_counter() - started) * 1_000.0, 3),
         },
-    }
+    }, incomplete)
     encoded = json.dumps(response, ensure_ascii=False)
     if len(encoded) <= RESPONSE_CHAR_CAP:
         return encoded
@@ -958,10 +961,10 @@ def build_evidence_pack(
     if len(encoded) <= RESPONSE_CHAR_CAP:
         return encoded
     # Constant-size fallback: no caller text, partial evidence or computation.
-    return json.dumps({
+    return json.dumps(lead_with_incomplete({
         "status": "fallback", "evidence": [], "computation": None, "selection": None,
         "completeness": {"state": "partial", "reason_code": "response_char_cap_exceeded",
                          "product_verified": False},
         "retrieval": {"status": "truncated"},
         "truncation": {"response_truncated": True},
-    }, separators=(",", ":"))
+    }, incomplete), separators=(",", ":"))

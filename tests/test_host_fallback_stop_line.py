@@ -152,3 +152,55 @@ def test_concurrent_host_wait_stays_on_its_own_thread(tmp_path, monkeypatch, cap
     assert float(lines[child_thread["id"]].group(9)) == pytest.approx(0.4, abs=0.2)
     assert lines[threading.get_ident()].group(8) is None, "the foreground line must not carry the child's host wait"
     eng.shutdown()
+
+
+def test_fallback_compressor_disposal_calls_host_methods_without_probing_them(caplog):
+    """#3586: every supported host's ContextCompressor has on_session_end and on_session_reset; a stub without them
+    is logged at debug, never raised."""
+    from hermes_lcm.bypass import BypassMixin
+
+    calls = []
+
+    class Host:
+        def on_session_end(self, session_id, messages):
+            calls.append(("end", session_id, messages))
+
+        def on_session_reset(self):
+            calls.append(("reset",))
+
+    BypassMixin._dispose_host_fallback_compressor(Host(), "s1")
+    BypassMixin._dispose_host_fallback_compressor(Host(), "")
+    assert calls == [("end", "s1", []), ("reset",), ("reset",)]
+    with caplog.at_level(logging.DEBUG, logger="hermes_lcm.bypass"):
+        BypassMixin._dispose_host_fallback_compressor(object(), "s1")
+    assert "session-end reset failed" in caplog.text and "fallback compressor reset failed" in caplog.text
+
+
+def test_fallback_compressor_has_no_signature_retries(tmp_path, monkeypatch, caplog):
+    """#3586: every supported host's ContextCompressor takes LCM-X's keyword construction and update_model call. A
+    stand-in that cannot is logged (deterministic trim, debug sync failure), never retried with an older shape."""
+    import sys
+    from types import ModuleType
+
+    from tests.harness import engine_context
+
+    calls = []
+
+    class OlderShape:
+        def __init__(self, model, threshold_percent=0.5, protect_first_n=3, protect_last_n=6, quiet_mode=False):
+            calls.append("init")
+
+        def update_model(self, model, context_length, base_url, api_key):
+            calls.append("sync")
+
+    module = ModuleType("agent.context_compressor")
+    module.ContextCompressor = OlderShape
+    monkeypatch.setitem(sys.modules, "agent.context_compressor", module)
+    with engine_context(tmp_path, window=200_000, session_id="ignored-3586",
+                        ignore_session_patterns=["ignored-*"]) as engine:
+        engine.model = "test-model"
+        with caplog.at_level(logging.DEBUG, logger="hermes_lcm.bypass"):
+            assert engine._get_host_fallback_compressor() is None
+            engine._sync_host_fallback_compressor(OlderShape.__new__(OlderShape))
+    assert calls == []
+    assert "using deterministic trim" in caplog.text and "model sync failed" in caplog.text

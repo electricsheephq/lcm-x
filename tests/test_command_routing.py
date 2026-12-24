@@ -9,6 +9,7 @@ from hermes_lcm import command
 HELP = """LCM command help
 - /lcm or /lcm status: show current LCM runtime/session status
 - /lcm doctor: run read-only LCM health checks
+- /lcm map: read-only map of the prompt and the last threshold sweep, with a health scorecard (/lcm map json for JSON)
 - /lcm doctor clean: best-effort scan of obvious junk/noise session candidates without deleting anything
 - /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only
 - /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes
@@ -26,11 +27,12 @@ HELP = """LCM command help
 - /lcm doctor source: read-only scan for legacy blank-source rows
 - /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown
 - /lcm doctor retention: read-only retention analysis for stored session footprint and age
+- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention and per-table footprint
 - /lcm backup: create a timestamped SQLite backup before any future cleanup workflow
 - /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)
 - /lcm rotate apply: refused on Hermes (#1141); use /compress here N
 - /lcm rollups: show temporal-rollup status for the current session
-- /lcm rollups rebuild <day|week|month|all> [date]: synchronously rebuild a bounded UTC target set
+- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; a period can take minutes, sometimes much longer
 - /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch
 - /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance
 - /lcm preset suggest: preview the best shipped preset for the current engine state
@@ -42,7 +44,8 @@ DOCTOR_ERROR = (
     "`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, "
     "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "
     "`repair schema-stamp apply`, `source`, `source apply`, and `retention` as "
-    "extra subcommands, plus `repair level3`, `repair level3 apply`, `repair stuck-window [apply]`, `dedupe`, and `dedupe mark`. "
+    "extra subcommands, plus `repair level3`, `repair level3 apply`, `repair stuck-window [apply]`, "
+    "`dedupe`, `dedupe mark`, and `retention archive`. "
     "Use `repair event-index` to preview or `repair event-index apply` to build the event-time index."
 )
 ERRORS = {
@@ -64,6 +67,8 @@ HANDLER_CASES = (
     ("doctor repair", "_doctor_repair_text", None),
     ("doctor source", "_doctor_source_text", None),
     ("doctor retention", "_doctor_retention_text", None),
+    ("doctor retention archive", "_doctor_retention_archive_text", None),
+    ("DOCTOR RETENTION ARCHIVE", "_doctor_retention_archive_text", None),
     ("doctor clean apply", "_doctor_clean_apply_text", None),
     ("doctor clean lifecycle", "_doctor_clean_lifecycle_text", None),
     ("doctor clean lifecycle apply", "_doctor_clean_lifecycle_apply_text", None),
@@ -123,6 +128,15 @@ class UntouchedEngine:
         raise AssertionError(f"unexpected engine read: {name}")
 
 
+class ConfigOnlyEngine:
+    # Help reads the configuration alone, to name the configured day (#3280).
+    def __getattribute__(self, name):
+        if name == "_config":
+            from hermes_lcm.config import LCMConfig
+            return LCMConfig()
+        raise AssertionError(f"unexpected engine read: {name}")
+
+
 @pytest.fixture
 def recordings(monkeypatch):
     calls = []
@@ -166,7 +180,7 @@ def test_public_handler_exact_help(recordings, raw, error, padded):
     if padded:
         raw = " \t" + "  ".join(raw.split()) + "\n "
     expected = HELP if error is None else error + "\n\n" + HELP
-    assert command.handle_lcm_command(raw, UntouchedEngine()) == expected
+    assert command.handle_lcm_command(raw, ConfigOnlyEngine()) == expected
     assert recordings == [("_help_text", () if error is None else (error,))]
 
 

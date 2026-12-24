@@ -78,17 +78,22 @@ does not expose this source SHA.
 ## Scanner and consent boundary
 
 The scanner remains enabled. The committed medium-or-higher baseline in
-`tests/fixtures/catalog-scanner-findings.json` includes `proc_access` (high) in
-`cpu_capacity.py` and `python_subprocess` (medium) in `inactive_record.py` and
-`runtime_identity.py`, with occurrence counts (2, 1 and 1 respectively). Added or
-removed medium-or-higher occurrences fail the real-host cell; critical findings fail.
-The CPU detector's read-only proc discovery currently produces CAUTION; no path
-literal is disguised to change that verdict. Historical 0.28.1 and rc1 payloads
-scan SAFE with the measured upstream scanner.
+`tests/fixtures/catalog-scanner-findings.json` is `python_subprocess` (medium) in
+`inactive_record.py` and `runtime_identity.py`, one occurrence each. The real-host
+cell checks this baseline with plugin-guard-v17 on Hermes 1.0.3, 1.0.5, 1.0.7, 1.0.8 and
+the pinned upstream main. Added or removed medium-or-higher occurrences fail the real-host cell;
+critical findings fail. Hermes 1.0.3 and later treat a read-only `/proc/self/cgroup`
+or `/proc/self/mountinfo` read as benign (`hermes_cli/plugins_install_scan_context.py`
+`is_own_proc_read`), so the CPU detector's proc discovery in `cpu_capacity.py` no
+longer produces the two `proc_access` (high) findings, and the candidate scans SAFE.
+Older hosts reported them and scanned CAUTION; no path literal is disguised to change
+that verdict. On these hosts the historical 0.28.1 payload scans CAUTION: a docstring
+in its `ingest_pem_scan.py` names a PEM header line, which the `embedded_private_key`
+rule flags (high in a docstring); later payloads reword it.
 
 The real-host cell uses isolated local Git transport and the ordinary catalog,
 scanner, checkout, revision metadata and engine loader. It proves those mechanics
-on the two pinned hosts; it does not prove network distribution or publication.
+on the pinned hosts; it does not prove network distribution or publication.
 Adding tools can require explicit catalog repin consent. The 0.28.1-to-candidate
 unattended repin must raise `RepinConsentRequired` and preserve the installed
 revision. A successful reviewed catalog install does not prove a consent-free

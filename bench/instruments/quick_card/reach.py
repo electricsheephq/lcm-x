@@ -49,7 +49,7 @@ def _reach_key(role, content, call_id, tool_calls):
     return base, calls
 
 
-def measure(db_path, conversation_id, host_rows, verify):
+def measure(db_path, conversation_id, host_rows, verify, *, load_coverage=None):
     """Count stored rows out of reach. ``verify`` is the product's ``verify_summary_prefix``: only a row it accepts
     to the last character is a summary row. Any other row that carries a summary title withholds the figure."""
     active, raw, in_reach, outside = set(), Counter(), Counter(), []
@@ -64,7 +64,11 @@ def measure(db_path, conversation_id, host_rows, verify):
 
         for row in host_rows:
             content = row.get("content")
-            end, node_ids = verify(content, get_node, lambda _session_id: True) if isinstance(content, str) else (None, [])
+            getter = get_node
+            if isinstance(content, str) and load_coverage is not None and "\nCovers: " in content:
+                def getter(node_id):
+                    return load_coverage(conn, get_node(node_id))
+            end, node_ids = verify(content, getter, lambda _session_id: True) if isinstance(content, str) else (None, [])
             if node_ids and end == len(content):
                 active.update(node_ids)
                 continue

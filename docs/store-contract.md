@@ -62,6 +62,8 @@ Column entries below give name, declared type, nullability, default SQL and prim
 ## How a consumer may write
 
 Write core rows only through the contracted `MessageStore` methods below. `MessageStore` opens the store; `SummaryDAG(db_path)` is contracted for schema creation only. Close opened stores after use. `connection` is a read-oriented property and may be `None` after close; only consumer-owned rows have the SQL-write exception below.
+
+`store_guard` is an internal Hermes engine callback for profile admission. Other consumers use the constructor surface listed below.
 `append_batch` returns stable store ids; `ingest_atomic` and `atomic` own transaction boundaries. Bind host uids and relations through their methods; `record_session_lineage` keeps the first parent link. Metadata helpers read and update JSON values. `register_session_purge` registers a named callback for consumer-owned session data in the caller transaction; it grants no automatic-maintenance deletion authority.
 `db_bootstrap.SCHEMA_VERSION` is 5 (the on-disk schema stamp, distinct from this contract version). `mark_migration_step_complete` records a named additive step. The reader API is `StoreReader` (construction, preparation, envelope formatting and tool calls) and `handle(reader, request)`, which handles a JSON-RPC request and returns a response or `None` for a notification.
 

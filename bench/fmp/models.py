@@ -1,7 +1,10 @@
 """Subscription-plan harness backends (codex exec, claude -p) and the opt-in OpenRouter path
 with its process-safe reservation/spend ledger."""
 import argparse
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import json
 import math
 import os

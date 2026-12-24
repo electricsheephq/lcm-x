@@ -6,6 +6,7 @@ same schema-version marker, PRAGMA settings, and FTS repair behavior.
 
 from __future__ import annotations
 
+import errno
 import json
 from functools import lru_cache
 import logging
@@ -14,13 +15,23 @@ import os
 import re
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
+import types
+import unicodedata
 import uuid
-from contextlib import closing, contextmanager
+import weakref
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Iterable, Sequence
+from urllib.parse import unquote
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 from .config import _parse_bool_env, lcm_env_get, sqlite_mmap_size
 from .schema_families import SchemaFinding
@@ -28,6 +39,7 @@ from .schema_families import SchemaFinding
 logger = logging.getLogger(__name__)
 _wal_reset_warned = False  # no lock: a rare duplicate warning beats a lock a forked child could inherit held
 _stores_on_host_list: set[tuple[int, str]] = set()  # no lock either: an entry made twice does no harm
+LEGACY_COVERAGE_LINE_PREFIX = "legacy_coverage_line:"
 SQLITE_WAL_RESET_ACTION = (
     "Upgrade to a Python whose SQLite is 3.51.3 or newer "
     "(or 3.50.7+ on the 3.50 branch, 3.44.6+ on the 3.44 branch)."
@@ -235,8 +247,7 @@ def put_store_on_host_list(path: str) -> None:
 
             track_connection(path)
         except Exception as exc:
-            if not (isinstance(exc, ModuleNotFoundError) and exc.name == "hermes_cli.sqlite_safe_read"):
-                failed(exc)  # an older Hermes without the list gets none while it runs
+            failed(exc)
 
     try:
         threading.Thread(target=enter, name="lcm-host-list", daemon=True).start()
@@ -244,13 +255,293 @@ def put_store_on_host_list(path: str) -> None:
         failed(exc)
 
 
+# The two shared locks that SQLite keeps while a connection in WAL mode is open (os_unix.c): the byte of -shm that says
+# "somebody uses this file", and the shared range of the database.
+_STORE_LOCKS = {"-shm": (128, 1), "": (0x40000000 + 2, 510)}
+
+_File = tuple[int, int]  # device and inode
+_StoreLocks = dict[_File, tuple[int, int]]  # a store's files, each with the place to lock
+_store_locks: list[_StoreLocks] = []  # one entry for each store that this process has open
+_store_lock_names: dict[int, frozenset[str]] = {}  # keyed by the identity of each locks record
+_configured_store_names: set[str] = set()  # names this copy opens, even if it has no locks on them
+_store_locks_guard = threading.RLock()  # reentrant: a garbage collection while it is held can close a store
+_inherited_files: set[_File] = set()  # in a forked process: the files that its parent had locked
+
+
+def _forget_inherited_store_locks() -> None:
+    """In a forked process: SQLite's handles are its parent's too, and an unlock here would unlock them for the parent."""
+    global _store_locks_guard
+    _store_locks_guard = threading.RLock()  # another thread may have held it at that moment
+    registry = sys.modules.get(_AUDIT_REGISTRY)
+    if registry is not None:
+        registry.guard = threading.RLock()
+    with _store_locks_guard:
+        for locks in _store_locks:
+            _inherited_files.update(locks)
+            locks.clear()
+        _store_locks.clear()
+        _store_lock_names.clear()
+        _stop_watching_if_idle()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_inherited_store_locks)
+
+
+def _lock_handles(locks: _StoreLocks, kind: int) -> set:
+    """Set or lift our lock on every handle that this process has of these files. SQLite's own handles are among them.
+
+    The lock belongs to the open handle and ends with it. SQLite's own locks belong to the process; nothing here changes
+    them. Returns the files that had a handle.
+    """
+    found = set()
+    for handle in range(8192):  # they are given out lowest first, and Hermes allows itself 4,096 open files
+        try:
+            os.get_inheritable(handle)  # fails for a number that is not open; os.fstat would let other threads run each time
+            file = os.fstat(handle)
+        except OSError:  # not open, or not a file of ours
+            continue
+        place = locks.get((file.st_dev, file.st_ino))
+        if place is None:
+            continue
+        # F_OFD_SETLK by number: the standalone Python that Hermes installs has no name for it.
+        if sys.platform == "darwin":
+            command, record = 90, struct.pack("qqihh", *place, 0, kind, 0)
+        else:
+            command, record = 37, struct.pack("hhqqi4x", kind, 0, *place, 0)
+        try:
+            fcntl.fcntl(handle, command, record)
+            found.add((file.st_dev, file.st_ino))
+        except OSError as exc:
+            if exc.errno != errno.EBADF and kind != fcntl.F_UNLCK:  # closed in the meantime, or open for writing only
+                raise
+    return found
+
+
+def _store_check_name(path: str) -> str:
+    return unicodedata.normalize("NFC", os.path.basename(os.path.normpath(path))).casefold()
+
+
+def register_store_check_name(database: str | Path) -> None:
+    """Remember the name before a store open, including a first open through a link."""
+    path = os.fsdecode(database)
+    if path.startswith("file:"):
+        uri = path
+        path = _path_of_uri(uri)
+        if "mode=memory" in uri.partition("#")[0].partition("?")[2].split("&"):
+            return
+    if path and path != ":memory:":
+        _configured_store_names.add(_store_check_name(path))
+
+
+def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) -> None:
+    """Hold SQLite's two long-lived locks on the store a second time, where no other code can drop them (#3534).
+
+    SQLite's own locks belong to the process. Any code in it that opens lcm.db or lcm.db-shm directly and closes it again
+    drops them. The next other process that closes the store then takes itself for the last one and deletes the WAL that
+    is in use here. What is written after that goes to a deleted file, and the store is damaged.
+
+    The second ones belong to SQLite's own file handles. Hermes guards its state.db in the same way (lockguard.py).
+
+    Fills ``locks`` for ``release_store_locks``. It stays empty outside WAL mode, or where the system refuses such locks.
+    """
+    if fcntl is None:
+        return
+    try:
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            return  # every commit needs the database for itself then
+        files = {}
+        for suffix, place in _STORE_LOCKS.items():
+            file = os.stat(path + suffix)
+            files[file.st_dev, file.st_ino] = place
+        names = frozenset(_store_check_name(name) for name in (
+            path, os.path.realpath(path), getattr(conn, "_lcm_opened_name", ""),
+        ) if name)
+        with _store_locks_guard:
+            _store_locks.append(locks)
+            _store_lock_names[id(locks)] = names
+            _watch_for_replaced_stores()
+            locks.update(files)  # before the first lock is set: the close cleans up after an interrupt
+            if _lock_handles(locks, fcntl.F_RDLCK) != set(files):
+                # As Hermes' lockguard: only files that this process has open. Otherwise somebody replaced the store
+                # since it opened, and a lock on its old -shm would only keep SQLite from resetting it.
+                raise OSError(errno.ENOENT, "a file of the store has no handle here")
+    except Exception as exc:
+        release_store_locks(locks)  # first: a log handler may fail
+        with suppress(Exception):
+            logger.debug("LCM store: no locks of its own: %s", type(exc).__name__)  # no path in a log
+
+
+def release_store_locks(locks: _StoreLocks) -> None:
+    """Undo ``hold_store_locks``, right before the connection closes: SQLite's last one removes the WAL."""
+    with _store_locks_guard:
+        _store_locks[:] = [other for other in _store_locks if other is not locks]
+        _store_lock_names.pop(id(locks), None)
+        last = {file: place for file, place in locks.items()
+                if file not in _inherited_files and not any(file in other for other in _store_locks)}
+        if last:
+            with suppress(OSError):
+                _lock_handles(last, fcntl.F_UNLCK)
+        locks.clear()
+        _stop_watching_if_idle()
+
+
+def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
+    """Before SQLite opens a file in this process: let go of our locks on a store that somebody replaced (#3534).
+
+    Somebody put a backup over ``lcm.db`` while an agent had the store open, and its ``-shm`` stayed. SQLite resets an
+    old ``-shm`` only when no lock is set on its byte 128, and it does not see its own process' locks there, but it sees
+    ours. So the opening would use the old index with the new file, and the store would be damaged. The locks belong to
+    a file that is gone from the path: without them, this process is where it is without the guard.
+
+    Only ``os.stat``: opening and closing the files would drop SQLite's locks, which is the fault itself.
+    """
+    if event != "sqlite3.connect" or not _store_locks:
+        return
+    replaced = []
+    try:
+        path = os.fsdecode(args[0])
+        if path.startswith("file:"):
+            path = _path_of_uri(path)
+        name = _store_check_name(path)
+        if name not in _configured_store_names and not any(
+            name in names for names in tuple(_store_lock_names.values())
+        ):
+            return
+        path = os.path.realpath(path)  # as SQLite: links followed, "." and ".." taken out
+        with _store_locks_guard:  # the files as they are now, not before another thread changed the records
+            try:
+                shm = os.stat(path + "-shm")
+            except FileNotFoundError:
+                return  # SQLite makes a new -shm, which none of our locks is on
+            try:
+                database = os.stat(path)
+                file = (database.st_dev, database.st_ino)
+            except FileNotFoundError:
+                file = None  # SQLite makes a new one
+            if any(file in locks for locks in _store_locks):
+                return  # the store at the path is one we hold
+            replaced = [locks for locks in _store_locks if (shm.st_dev, shm.st_ino) in locks]
+            for locks in replaced:
+                release_store_locks(locks)
+    except Exception as exc:  # an audit hook that raises would stop every opening in the process
+        replaced = []
+        with suppress(Exception):
+            logger.debug("LCM store: no check for a replaced store: %s", type(exc).__name__)  # no path in a log
+    if replaced:  # after the release and outside the guard: a log handler may fail, or open a database itself
+        with suppress(Exception):
+            logger.warning("LCM store was replaced while it was open; its old locks are released")
+
+
+def _path_of_uri(uri: str) -> str:
+    """The file of an SQLite ``file:`` URI, read as SQLite reads it (``urlsplit`` drops tabs and line breaks)."""
+    rest = uri[len("file:"):].split("?", 1)[0].split("#", 1)[0]
+    if rest.startswith("//"):
+        slash = rest.find("/", 2)
+        rest = rest[slash:] if slash != -1 else ""
+    return unquote(rest).split("\0", 1)[0]  # SQLite's name ends at an encoded NUL
+
+
+_AUDIT_REGISTRY = "_lcm_x_sqlite_audit"
+_watching_for_replaced_stores = False
+_registered_store_checks: list[weakref.ReferenceType] | None = None
+
+
+def _prune_store_checks(checks: list, remove=None) -> None:
+    for ref in tuple(checks):
+        check = ref()
+        if check is None or check is remove:
+            with suppress(ValueError):
+                checks.remove(ref)
+
+
+def _stop_watching_if_idle() -> None:
+    global _registered_store_checks, _watching_for_replaced_stores
+    if not _store_locks and _watching_for_replaced_stores:
+        checks, _registered_store_checks = _registered_store_checks, None
+        _watching_for_replaced_stores = False
+        if checks is not None:
+            _prune_store_checks(checks, remove=_let_go_of_a_replaced_store)
+
+
+def _store_audit_hook(event, args, checks):
+    if event == "sqlite3.connect":
+        for ref in tuple(checks):
+            try:
+                check = ref()
+                if check is not None:
+                    check(event, args)
+            except BaseException:
+                pass  # a check must never veto a SQLite open
+
+
+def _watch_for_replaced_stores() -> None:
+    """Register this copy with the process hook before taking its first store locks."""
+    global _registered_store_checks, _watching_for_replaced_stores
+    if _watching_for_replaced_stores:
+        return
+    registry = sys.modules.get(_AUDIT_REGISTRY)
+    if registry is None:
+        registry = types.ModuleType(_AUDIT_REGISTRY)
+        registry.__builtins__ = __builtins__
+        registry.guard = threading.RLock()
+        registry = sys.modules.setdefault(_AUDIT_REGISTRY, registry)
+    with registry.guard:
+        # Keep the list itself when updating in place: the old hook already reads it.
+        for name in ("_lcm_x_store_checks", "_lcm_x_store_hook_refused"):
+            if name in vars(sqlite3):
+                setattr(registry, name, vars(sqlite3).pop(name))
+        if getattr(registry, "_lcm_x_store_hook_refused", False):
+            raise RuntimeError("no audit hook")
+        checks = getattr(registry, "_lcm_x_store_checks", None)
+        if checks is None:
+            checks = []
+            # addaudithook can return without adding a hook. Probe without opening a connection.
+            heard = []
+
+            def answer(event: str, args: tuple) -> None:
+                heard.append(event)
+
+            try:
+                # The hook keeps only registry globals and weak references to checks.
+                hook = types.FunctionType(_store_audit_hook.__code__, vars(registry), "watch", (checks,))
+                sys.addaudithook(hook)
+                checks.append(weakref.ref(answer))
+                sys.audit("sqlite3.connect", ":memory:")
+                if not heard:
+                    raise RuntimeError("no audit hook")
+            except BaseException:
+                registry._lcm_x_store_hook_refused = True
+                raise
+            finally:
+                checks.clear()
+            registry._lcm_x_store_checks = checks
+            registry._lcm_x_store_hook_refused = False
+        _prune_store_checks(checks)
+        if not any(check() is _let_go_of_a_replaced_store for check in tuple(checks)):
+            checks.append(weakref.ref(_let_go_of_a_replaced_store))
+        _registered_store_checks = checks
+        _watching_for_replaced_stores = True
+
+
+class _LinkedStoreConnection(sqlite3.Connection):
+    """Retains the opening name when SQLite and the store use the resolved path."""
+
+
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     """``sqlite3.connect`` for a connection that can write to the store."""
-    if not sqlite_wal_reset_affected():
+    register_store_check_name(database)
+    linked = os.path.islink(database)
+    affected = sqlite_wal_reset_affected()
+    if not affected and (not linked or "factory" in kwargs):
         return sqlite3.connect(database, **kwargs)
-    conn = sqlite3.connect(database, factory=HeldCheckpointConnection, **kwargs)
-    conn.execute("PRAGMA wal_autocheckpoint=0")
-    conn._lcm_path = _database_path_for_connection(conn)
+    factory = HeldCheckpointConnection if affected else _LinkedStoreConnection
+    conn = sqlite3.connect(database, factory=factory, **kwargs)
+    if linked:
+        conn._lcm_opened_name = os.path.basename(os.fsdecode(database))
+    if affected:
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn._lcm_path = _database_path_for_connection(conn)
     return conn
 
 
@@ -3376,7 +3667,7 @@ _FTS_CORRUPTION_SIGNATURES = (
 )
 
 # A single-quoted SQL string literal, with '' as the escaped quote.
-_SQL_STRING_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+_SQL_STRING_LITERAL_PATTERN = r"'(?:[^']|'')*'"
 
 
 def _is_fts_corruption_error(detail: str) -> bool:
@@ -3715,7 +4006,7 @@ def _normalize_trigger_sql(sql: str) -> str:
     chunks: list[str] = []
     cursor = 0
     source = sql or ""
-    for literal in _SQL_STRING_LITERAL_RE.finditer(source):
+    for literal in re.finditer(_SQL_STRING_LITERAL_PATTERN, source):
         chunks.append(_normalize_trigger_sql_syntax(source[cursor:literal.start()]))
         chunks.append(literal.group(0))
         cursor = literal.end()

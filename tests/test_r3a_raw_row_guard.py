@@ -267,7 +267,28 @@ def test_g4_busy_live_month_uses_one_observed_index_read_per_day(reader):
 
     base, base_message_queries = read(False)
     payload, message_queries = read(True)
-    assert payload == base
+
+    def without_rest(raw):
+        """Split the bounds of ``load_rest`` from the answer: they follow the switch on purpose (#3688)."""
+        answer = json.loads(raw)
+        return answer, [
+            (entry.pop("time_from"), entry.pop("time_to"))
+            for section in answer["sections"] for entry in section["uncovered"].get("load_rest", ())
+        ]
+
+    (answer, bounds), (base_answer, base_bounds) = without_rest(payload), without_rest(base)
+    assert answer == base_answer
+    # Each section names its one session. A sampled day covers its limits; the switch moves nothing else.
+    assert len(bounds) == len(base_bounds) == len(answer["sections"]) > 0
+    assert all(0 <= old - new <= 2 for pair, base_pair in zip(bounds, base_bounds)
+               for new, old in zip(pair, base_pair))
+    assert bounds != base_bounds
+    # One lookup for the whole answer, on either side.
+    rest, base_rest = ([sql for sql in queries if "json_each" in sql and "session_id" in sql.split("FROM")[0]]
+                       for queries in (message_queries, base_message_queries))
+    assert len(rest) == len(base_rest) == 1
+    message_queries = [sql for sql in message_queries if sql not in rest]
+    base_message_queries = [sql for sql in base_message_queries if sql not in base_rest]
     observed = [sql for sql in message_queries if "idx_msg_conversation_observed" in sql]
     assert len(observed) == 31
     for day in range(31):

@@ -35,9 +35,6 @@ def _host(monkeypatch, key="model_only"):
     if key is not None:
         module.MODEL_ONLY_DISPLAY_METADATA_KEY = key
     monkeypatch.setitem(sys.modules, "agent.context_compressor", module)
-    resolver = getattr(engine_module, "_model_only_display_metadata_key", None)
-    if resolver is not None:
-        resolver.cache_clear()
 
 
 _REAL_CARRIER_SPLIT = getattr(engine_module, "_host_summary_carrier_split", None)  # absent before #3587
@@ -50,10 +47,6 @@ def host(monkeypatch):
     # Hermes (whose session_rules.turns would win the lookup) is on the path.
     monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lambda: getattr(
         sys.modules.get("agent.context_compressor"), "split_user_originated_turn", None), raising=False)
-    yield
-    resolver = getattr(engine_module, "_model_only_display_metadata_key", None)
-    if resolver is not None:
-        resolver.cache_clear()
 
 
 @pytest.fixture
@@ -155,12 +148,12 @@ for rows in json.load(sys.stdin):
 print(json.dumps(results))
 """
 _REAL_STAMP_PROBE = _HOST_IMPORTS + """
-from lcm_merge_probe.engine import _model_only_display_metadata_key, _stamp_generated_model_only
+from lcm_merge_probe.engine import _MODEL_ONLY_DISPLAY_METADATA_KEY, _stamp_generated_model_only
 results = []
 for rows, generated in json.load(sys.stdin):
     _stamp_generated_model_only(rows, [rows[i] for i in generated])
     merged, repairs = host_repair(rows)
-    results.append(dict(key=_model_only_display_metadata_key(), merged=merged, repairs=repairs))
+    results.append(dict(key=_MODEL_ONLY_DISPLAY_METADATA_KEY, merged=merged, repairs=repairs))
 print(json.dumps(results))
 """
 
@@ -228,7 +221,7 @@ print(json.dumps(dict(merged=merged, repairs=repairs)))
     return json.loads(completed.stdout.strip().splitlines()[-1])
 
 
-@pytest.mark.parametrize("key", [None, "model_only", "host_model_only"])
+@pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("sentinel_row", ["generated", "human"])
 def test_r5_pinned_host_sentinel_merge_keeps_human_visible(monkeypatch, key, sentinel_row):
     _host(monkeypatch, key)
@@ -311,7 +304,7 @@ def test_r3_generated_merge_group_display_real_host(engine, monkeypatch, tmp_pat
 
 
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
-@pytest.mark.parametrize("key", [None, "model_only", "host_model_only"])
+@pytest.mark.parametrize("key", ["model_only"])
 def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, monkeypatch, tmp_path, key):
     _host(monkeypatch, key)
     _seed(engine)
@@ -371,10 +364,8 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
 def test_issue_3587_real_host_decode_later_merge_keeps_human_visible(tmp_path, rows):
     [probed] = _run_probe(_REAL_STAMP_PROBE, [[deepcopy(rows), list(range(len(rows) - 1))]], tmp_path)
     assert any(_HUMAN in str(row.get("content")) for row in probed["merged"]), probed
-    if probed["key"] is None:
-        pytest.skip("this host has no model-only display key")
     hidden = [row for row in probed["merged"] if _HUMAN in str(row.get("content"))
-              and (row.get("display_metadata") or {}).get(probed["key"] or "model_only")]
+              and (row.get("display_metadata") or {}).get(probed["key"])]
     assert not hidden, probed
 
 
@@ -436,7 +427,19 @@ def test_issue_3587_raising_carrier_split_predicts_merge(monkeypatch):
                                                     {"role": "user", "content": "Human."}) is True
 
 
-@pytest.mark.parametrize("key", ["model_only", "host_model_only"])
+@pytest.mark.parametrize("prompt_builder", ["absent", "present"])
+def test_steer_row_never_predicts_a_merge(monkeypatch, prompt_builder):
+    """#3586: the steer kind is the literal every supported host uses; no agent.prompt_builder lookup."""
+    module = ModuleType("agent.prompt_builder")
+    module.STEER_DISPLAY_KIND = "not-steer"  # a lookup would change the verdict; the literal must not
+    monkeypatch.setitem(sys.modules, "agent.prompt_builder", module if prompt_builder == "present" else None)
+    following = {"role": "user", "content": _HUMAN}
+    assert engine_module._host_will_merge_user_rows(
+        {"role": "user", "content": "Steer text.", "display_kind": "steer"}, following) is False
+    assert engine_module._host_will_merge_user_rows({"role": "user", "content": "Plain text."}, following) is True
+
+
+@pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("following", [
     {"role": "assistant", "content": "A human-visible reply."},
     {"role": "user", "content": [{"type": "text", "text": "A structured request."}]},
@@ -495,21 +498,17 @@ def _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path):
     carrier = {"role": "user", "content": summary + "\n\nHuman request."}
     engine._survival_summary_identity(carrier, summary, None, "carrier")
     assert "display_metadata" not in carrier
-    _host(monkeypatch, None)
-    unsupported = {"role": "user", "content": summary}
-    engine._survival_summary_identity(unsupported, summary, None, "survival_summary")
-    assert "display_metadata" not in unsupported
     return fitted
 
 
-@pytest.mark.parametrize("key", ["model_only", "host_model_only"])
+@pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
 def test_r2_survival_fit_stamps_standalone_summary(engine, monkeypatch, key, path):
     _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
 
 
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
-@pytest.mark.parametrize("key", ["model_only", "host_model_only"])
+@pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("path", ["direct", "normal-compress", "exception-compress"])
 def test_r2_survival_fit_standalone_summary_real_host(engine, monkeypatch, tmp_path, key, path):
     fitted = _r2_survival_fit_standalone_summary(engine, monkeypatch, key, path)
@@ -519,11 +518,11 @@ def test_r2_survival_fit_standalone_summary_real_host(engine, monkeypatch, tmp_p
     assert any("Newest human request." in row["content"] for row in visible)
 
 
-@pytest.mark.parametrize("key", ["model_only", "host_model_only"])
+@pytest.mark.parametrize("key", ["model_only"])
 @pytest.mark.parametrize("origin", [False, True], ids=["empty-metadata", "keep-other-metadata"])
 @pytest.mark.parametrize("path", ["assistant-merge", "prepend-text", "prepend-list", "prepend-dict"])
 def test_r2_human_text_merge_removes_stale_marker(monkeypatch, key, origin, path):
-    _host(monkeypatch, key)  # the host-advertised key is cleared too, not only the literal one
+    _host(monkeypatch, key)
     metadata = {key: True, **({"origin": "host"} if origin else {})}
     row = {"role": "assistant", "content": "Earlier generated context.", "display_metadata": metadata}
     if path == "assistant-merge":
@@ -581,18 +580,17 @@ def test_t1_compaction_leaves_mergeable_summary_visible(engine):
 
 
 @pytest.mark.parametrize("missing", ["attribute", "module"])
-def test_t2_unsupported_host_full_output_unchanged(engine, monkeypatch, missing):
+def test_t2_stamp_needs_no_host_constant(engine, monkeypatch, missing):
+    """#3586: every supported host uses the literal key, so a stand-in without the constant still stamps."""
     _seed(engine)
-    tail = [{"role": "user", "content": "A real request."}]
+    following = {"role": "assistant", "content": "A human-visible reply."}
     _host(monkeypatch, None)
     if missing == "module":
         monkeypatch.setitem(sys.modules, "agent.context_compressor", None)
-    # This is the complete base assembly, including role and summary formatting.
-    output = engine._assemble_context(None, tail, persist=False)
-    assert output == [
-        {"role": "user", "content": "[Recent Summary (d0, node 1)]\nEarlier work completed.\n[Expand for details: work]"},
-        *tail,
-    ]
+    output = engine._assemble_context(None, [deepcopy(following)], persist=False)
+    assert _summary_rows(output) == [output[0]]
+    assert output[0]["display_metadata"] == {"model_only": True}
+    assert output[1] == following
 
 
 @pytest.mark.parametrize("shape", ["retained-fold", "retained-structured", "user-carrier"])
@@ -728,19 +726,18 @@ def test_t5_metadata_does_not_change_identity_or_reconciliation(engine, tmp_path
     assert results[0] == results[1]
 
 
-def test_t6_existing_metadata_and_host_constant(engine, monkeypatch):
-    _host(monkeypatch, "host_model_only")
+def test_t6_existing_metadata(engine, monkeypatch):
     _seed(engine)
-    metadata = {"origin": "recall", "host_model_only": False}
+    metadata = {"origin": "recall", "model_only": False}
     recall = {"role": "user", "content": "Retrieved context.", "display_metadata": metadata}
     monkeypatch.setattr(engine, "_build_proactive_recall_message", lambda *a: recall.copy())
     tail = [{"role": "user", "content": [{"type": "text", "text": "A real request."}],
              "display_metadata": {"origin": "human"}}]
     output = engine._assemble_context(None, tail)
     assert next(row for row in output if row["content"] == recall["content"])["display_metadata"] == {
-        "origin": "recall", "host_model_only": True}
+        "origin": "recall", "model_only": True}
     assert output[-1]["display_metadata"] == tail[0]["display_metadata"]
-    assert metadata == {"origin": "recall", "host_model_only": False}
+    assert metadata == {"origin": "recall", "model_only": False}
 
 
 @pytest.mark.parametrize("builder", ["summary-l1", "summary-l2", "extraction", "assertion",

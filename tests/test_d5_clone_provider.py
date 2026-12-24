@@ -395,8 +395,28 @@ def test_the_placeholder_size_pattern_is_bounded():
     import time
     from bench.instruments.d5_clone.provider import HIDDEN
 
-    start = time.perf_counter()
-    assert HIDDEN.findall("[Externalized " * 20_000) == []
-    assert time.perf_counter() - start < 1.0
+    from statistics import median
+
+    def scan_time(text):
+        start = time.thread_time()
+        assert HIDDEN.findall(text) == []
+        return time.thread_time() - start
+
+    # Thread CPU time excludes time spent descheduled on a busy runner. Pair
+    # samples to reduce sensitivity to core speed changes between measurements.
+    # The original scale: 280,000 characters, then twice that.
+    small_text = "[Externalized " * 20_000
+    large_text = small_text * 2
+    ratios, smalls = [], []
+    for _ in range(11):
+        small = scan_time(small_text)
+        # Fail fast on a pathological pattern: a healthy scan takes about 0.1 s of CPU.
+        assert small < 5.0, f"one scan of 280,000 characters took {small:.1f} CPU seconds"
+        large = scan_time(large_text)
+        smalls.append(small)
+        ratios.append(large / max(small, 1e-9))
+    assert median(ratios) < 3, f"scan growth ratios: {ratios}"
+    # The original one-second bound, now in thread CPU time so that a loaded runner cannot trip it.
+    assert min(smalls) < 1.0, f"CPU seconds per scan of 280,000 characters: {smalls}"
     assert HIDDEN.findall("[Externalized tool output: tool=" + "t" * 64 + "; tool_call_id=c; chars=12; bytes=12]") == ["12"]
     assert HIDDEN.findall("[GC'd externalized tool output: tool_call_id=c; chars=7; ref=r]") == ["7"]

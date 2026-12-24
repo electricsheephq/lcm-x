@@ -50,6 +50,7 @@ class RetrievalContext(Generic[_StoreT, _DAGT]):
         read_dag = copy.copy(self.dag)
         read_store._conn = message_conn
         read_store._write_lock = threading.RLock()
+        read_store._file_locks = None  # the live store's (#3534): this clone is closed too, when it is thrown away
         read_dag._conn = dag_conn
         read_dag._db_lock = threading.RLock()
         return RetrievalIO(read_store, read_dag)

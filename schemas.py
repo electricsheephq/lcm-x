@@ -5,6 +5,11 @@ _MESSAGE_TIME_BOUNDS_DESCRIPTION = (
     "(not before 2000 and not more than 5 minutes after LCM stored it), else its stored time."
 )
 
+_INCOMPLETE_DESCRIPTION = (
+    " If the answer has `incomplete`, part of the search was cut off: ask once more. "
+    "If it is cut off again, tell the person what was not searched."
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -17,6 +22,7 @@ LCM_GREP = {
         "to drill into its full content. Set content_scope='externalized' or 'both' to opt into bounded, active-session "
         "search over recoverable payload sidecars. For Hermes-tracked session history outside the LCM database, use session_search. "
         "For open-ended cross-conversation recall ('have we ever discussed…'), prefer lcm_recall."
+        + _INCOMPLETE_DESCRIPTION
     ),
     "parameters": {
         "type": "object",
@@ -169,6 +175,7 @@ LCM_RECALL = {
         "timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. "
         "Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact "
         "refs into answer-ready evidence windows without running another search."
+        + _INCOMPLETE_DESCRIPTION
     ),
     "parameters": {
         "type": "object",
@@ -938,7 +945,10 @@ LCM_RECENT = {
         "The open day uses summaries and uncovered message handles. Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
         "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
-        "coverage result."
+        "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
+        "and follow next_cursor, to read the rest. "
+        "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
+        "If it is cut off again, tell the person which days are missing."
     ),
     "parameters": {
         "type": "object",
@@ -1348,5 +1358,39 @@ def recall_guidance_schemas(schemas, variant):
                     **{key: {"type": "integer", "default": default, "description":
                              f"Rows {key} the anchor, clamped to 0..40; used only with anchor_store_id."}
                        for key, default in (("before", 6), ("after", 12))}}}}
+        selected.append(schema)
+    return selected
+
+
+def local_day_schemas(schemas, calendar):
+    """Advertise calendar dates in the configured zone when local days are on."""
+    if not calendar.enabled:
+        return schemas
+    selected = []
+    for schema in schemas:
+        if schema.get("name") == "lcm_recent":
+            params = schema["parameters"]
+            period = params["properties"]["period"]
+            schema = {
+                **schema,
+                "description": schema["description"].replace(
+                    "composed by UTC day", f"composed by day in the {calendar.name} time zone"),
+                "parameters": {**params, "properties": {**params["properties"], "period": {
+                    **period,
+                    "description": period["description"].replace("UTC period:", f"Period in {calendar.name} days:")
+                    + f" Dates, today and yesterday are {calendar.name} dates; window instants stay in UTC.",
+                }}},
+            }
+        elif schema.get("name") in {"lcm_grep", "lcm_recall"}:
+            params = schema["parameters"]
+            properties = dict(params["properties"])
+            for name, edge in (("time_from", "start"), ("time_to", "end")):
+                bound = properties[name]
+                properties[name] = {
+                    **bound,
+                    "description": bound["description"]
+                    + f" A plain YYYY-MM-DD uses the {edge} of that day in {calendar.name}.",
+                }
+            schema = {**schema, "parameters": {**params, "properties": properties}}
         selected.append(schema)
     return selected

@@ -38,9 +38,9 @@ def assemble(engine, system, tail, **kwargs):
 
 @pytest.mark.parametrize("window,objective,pairs,nodes,node_tokens,kept,total,digest", [
     (32_768, 18_000, 2, 8, 3000, 2, 27_839,
-     "16ca530d97f1ed547eb1af0f5b53f62abad0d9ff3c97f50986b867f61501dd55"),
+     "156c1844e52de792d04df5c8e36ff49216815f48c16e595edaa7ab09c70128c8"),
     (131_072, 8000, 42, 12, 2500, 9, 110_139,
-     "1dd0c96c844df000749fec1160361be1acd900722a6cbe17977552231978db0d"),
+     "f164cf43d74bf18284c5ca71ad2e35f055c3156d13d41a7ab431513ec8ae9b02"),
 ])
 def test_fitting_objective_neighbor_bytes(engine, window, objective, pairs, nodes, node_tokens, kept, total, digest):
     system, tail, source, anchor = bounded_objective_scenario(engine, window, objective, pairs, nodes, node_tokens)
@@ -72,7 +72,7 @@ def test_large_objective_default_modes(engine, window, enabled):
         assert engine._survival_measure(fitted) <= 27_852
         assert engine._last_survival_fit["uncovered_rows"] == 0
     elif not enabled:
-        assert context_digest(result) == "66ff945b818c7b7d10c80d35f884d04f75bc8a99d3d4c5bca66edff1b5de172a"
+        assert context_digest(result) == "d5f1a82dc5ccd1d98496b0d804939eafd80f8e8a862c6d8752597f46a56f4d72"
         assert engine._survival_fit(source, result, 0, "contract") is result
     else:
         assert visible_node_ids(result) == [1]

@@ -6,7 +6,208 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-- Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
+## v0.34.1 (ONNX Runtime's usage reports are switched off)
+
+A patch release on `release/v0.34.0`. One change for users; no setting, default, table or column changes otherwise. It needs Hermes 1.0.3 or newer, as v0.34.0 does; the rollback target is v0.34.0.
+
+- Privacy: LCM-X switches off the usage reports that ONNX Runtime 1.29.0 and newer, the library behind the default local
+  embeddings, sends to Microsoft. They hold computer details and an install id; we found no message text in the ones we
+  read. If another plugin loads that library first, the log says so. `ORT_DISABLE_TELEMETRY=0` keeps the reports (#3769).
+- Changed: the real-host CI checks now also run on Hermes 1.0.8. Hermes 1.0.3 stays the oldest supported Hermes.
+
+## v0.34.0 (a capped forced recovery no longer returns an empty list; cover notes and a retention preview, opt-in or read-only)
+
+A minor release, cut from main on `release/v0.34.0`. No existing setting's default changed: cover notes are off by default and the retention preview is read-only. It needs Hermes 1.0.3 or newer, as v0.33.2 does; the rollback target is v0.33.2.
+
+- Changed: the real-host CI checks now also run on Hermes 1.0.7. Hermes 1.0.3 stays the oldest supported Hermes.
+- Fix: With an assembly cap set (`LCM_MAX_ASSEMBLY_TOKENS` or
+  `LCM_RESERVE_TOKENS_FLOOR` above 0; both are off by default), forced overflow
+  recovery recognizes a preserved objective carried over from an earlier
+  assembly. It reports a recovery shortfall when assembly loses the newest user
+  turn, including when its over-budget note fits, unless the same pass's leaf
+  has just summarized it (#3745). Estimated host overhead can consume at most
+  half the assembly cap during forced recovery (#3072).
+- New: Opt into cover notes with `LCM_COVER_NOTES_ENABLED` (off by default).
+  When a large backlog of stored messages has already left the chat, a note records
+  the count and dates so compaction can reach the visible chat sooner. Daily
+  rollups omit the covered stretch. If the host sends a covered message again,
+  it leaves the prompt and remains available through `lcm_expand` and `lcm_grep`.
+- New: Read-only row-level retention analysis for `lcm.db`: `/lcm doctor retention archive` previews
+  which closed-session raw message rows are already covered by leaf summaries — only sessions that are closed,
+  summarized into the DAG, fully below the published frontier, aged past `LCM_RETENTION_ARCHIVE_DAYS`,
+  unpinned, unasserted, not sidecar lanes, and not bound by any live engine — and prints a per-table
+  footprint of the database (dbstat page bytes when available) plus the size of the externalized
+  payload store, so operators can see where growth lives before choosing a policy. Nothing is deleted
+  or modified; no row-level apply command ships in this build (there is no supported store reset:
+  `/lcm rotate` is a read-only preview and its apply is refused, #1141), because deliberate raw-row
+  deletion changes what recall and resume see and needs the archive-readback doctrine settled first.
+
+## v0.33.2 (LCM-X's SQLite audit hook scoped to its own stores)
+
+A patch release on v0.33.1, on `release/v0.33.1`. No default or schema changes. It needs Hermes 1.0.3 or newer, as v0.33.1 does; the rollback target is v0.33.1.
+
+- Fix: Scope the SQLite audit hook to LCM-X's own store files. It keeps its registry off the `sqlite3` module, and each updated copy removes its check when it releases its last store locks (#3723).
+
+## v0.33.1 (days in your own time zone, dated older summaries and day rollups from first-level summaries, each behind a setting; a cloud restore fix)
+
+A patch release on v0.33.0, cut from main on `release/v0.33.1`. No default changes: the three new settings are off by default. It needs Hermes 1.0.3 or newer, as v0.33.0 does; the rollback target is v0.33.0.
+
+- New: Opt-in `LCM_LOCAL_DAYS` makes the rollups and `lcm_recent` use the days, weeks and months of `LCM_SUMMARY_TIME_ZONE`; a change of zone rebuilds the rollups, and `lcm_recent` answers from summaries until then. It also enables local date bounds in `lcm_grep` and `lcm_recall`.
+- Fix: Cloud restore now asks Hermes for its home folder when checking restore targets (#3398).
+- New: Opt-in `LCM_ROLLUP_FROM_FIRST_LEVEL` builds day rollups (UTC days, or local days with `LCM_LOCAL_DAYS` on) from dated first-level summaries, weeks from their days, and months from whole weeks and edge days, with fresh periods taking priority over retries and retry waits growing to 24 hours while inputs stay unchanged.
+- New: With `LCM_LOCAL_DAYS` on, a plain date given to `lcm_grep` or `lcm_recall`, such as `2026-11-25`, means that day in `LCM_SUMMARY_TIME_ZONE`; with it off, a plain date is refused as before, and an ISO 8601 time needs a zone offset or `Z` (#3689).
+- New: Set `LCM_SUMMARY_COVERAGE_LINE_LEGACY=true` to show a dated `Covers:` line for summaries that lack one when LCM-X assembles the prompt. The line uses the summary's stored source messages and the configured time zone. The feature defaults to off.
+
+## v0.33.0 (Hermes 1.0.3 or newer, a store guarded per profile, and rollups for big sessions)
+
+A minor release on v0.32.1, cut from main on `release/v0.33.0`. It needs Hermes 1.0.3 or newer. Changed defaults: paged rollup reads, and a store stamped for another profile is refused; the rollback target is v0.32.1.
+
+- Fix: LCM-X refuses a database stamped for a different Hermes profile when opened outside the active profile's
+  default store path. Set `LCM_ALLOW_SHARED_DATABASE=true` to share a store deliberately. Check inherited
+  `LCM_DATABASE_PATH` settings on gateways that serve multiple profiles (#1340).
+  LCM-X stamps a store only in its profile's home (`<home>/lcm.db`). A store that has only ever been at a custom path stays
+  unstamped: LCM-X logs a warning when it opens an existing one and does not refuse other profiles. A store stamped in a
+  profile's home keeps that stamp when it is opened from a custom path: other profiles are refused, and so is that profile
+  after a rename. Then move the store into the renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
+  `LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses it stopped, together with every file
+  whose name starts with the store's file name (its `-wal`, `-shm` and `.records` files), each renamed with the same ending
+  (`a.db-wal` becomes `lcm.db-wal`). Saved tool results stay in the opening profile's `lcm-large-outputs` folder, or in the folder
+  that `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH` names, so a store moved into another profile's folder needs its results
+  copied to where the new profile looks. Tools that open copies of a store under another profile's name set
+  `LCM_ALLOW_SHARED_DATABASE=true`.
+- Fix: A saved content file notes whether the content was a list or an object, so background summaries read it in the same form as a turn does (#1409).
+- Changed: the real-host CI checks now also run on Hermes 1.0.5, and the pinned upstream main moved to a December 2026 commit. Hermes 1.0.3 stays the oldest supported Hermes.
+- New: Opt-in exact recall retries capped full-text search for identifiers and quoted phrases even when semantic search finds results. An expired retry preserves the semantic results.
+- Fix: The profile `config.yaml` reader now caches the parsed document per file identity (path plus device, inode, size, mtime_ns, ctime_ns, pinned to the parser that produced it), so one plugin registration parses the file once instead of eleven times (~1.0 s saved per process start-up, #3515). The file is re-statted on every call, so a rewritten or deleted file is read again; a same-size rewrite within one file-system timestamp tick can still return the earlier document.
+- Fix: a summary that is written during a turn now sees the start and the end of large tool results that are saved outside the chat, newest first and up to a limit, as background preparation already does. The same holds for pre-compaction extraction and the level 3 repair command. A small piece (up to 4,000 tokens by default) stays as it was. If a saved file is missing, the note about it stays in place as before. A try that follows a failed one, and a larger first try that the previews would take over its budget, go without them, as before (#3516).
+- Fix: one read of the store's files inside a Hermes process no longer lets another program delete the log in use (#3534).
+  SQLite's locks belong to the whole process, and any direct open and close of `lcm.db` or `lcm.db-shm` in it drops them:
+  an export or a full clone of a profile, or a script that copies the files. The next other program that closed the store
+  then deleted its log, and the store was damaged. While an agent has the store open, LCM-X now holds the two long-lived
+  locks itself as well, where no other code can drop them (Linux and macOS, where the file system allows it). Restart every
+  Hermes process after the update: one that still runs an older LCM-X has no such protection. When somebody puts a backup
+  over `lcm.db` while Hermes runs, the next opening lets go of the old store's locks, so the backup opens as it did before. A direct read during a write
+  or a search can still do harm, and a short moment remains while the last agent on a store closes. So the rules in the
+  operator guide stay. Restore a backup only with every Hermes process stopped: a backup put over the store while Hermes
+  runs can still be damaged once another program opens it. A second copy of LCM-X loaded into the same process can still lift its held locks (#3668).
+- Changed: LCM-X now requires Hermes 1.0.3 or newer. On an older Hermes, stay on LCM-X v0.32.x.
+- Fix: on Hermes v1.0.0 and later, LCM-X again recognises a compaction summary the host wrote when it predicts which user rows the host merges, so a row LCM-X generates right after such a summary is hidden from the transcript view instead of shown (#3587).
+- Changed: on a Codex (`openai-codex`) sign-in, LCM-X now budgets compaction against the context window Hermes reports for the model instead of capping it from its own copy of an old table (which clamped, for example, a 500,000-token `gpt-5.6-sol` window to 272,000), and `lcm_status` and `/lcm status` no longer show the `effective_context_length_cap` and `effective_context_length_reason` fields (#3596).
+- Fix: The turn now checks the ends of saved tool-result files for the list or object flag, avoiding full reads for recognized structured results when building summary previews (#3599).
+- Changed: In a turn, a saved list or object that is recognised from the end of its file gets no raw-text excerpt in the summary input, even when it does not decode back to its saved form. The preview room such an excerpt used goes to older saved text results of the same piece. The background worker still shows the excerpt, and the content stays stored and readable with `lcm_expand` (#3599).
+- Fix: When a turn reads saved tool results for summary previews, it releases each decoded list or object as soon as it has checked for a preview. This reduces peak memory while preserving the summary input (#3599).
+- Fix: Log failed rollup builds as warnings that name the period and error class.
+- New: Paged reads for day, week and month rollup builds (`LCM_ROLLUP_PAGED_READ_ENABLED`) raise the work cap from 4,096 to 65,536 summaries per session.
+- Fix: Speed up rollup builds and recent-memory lookups when they check many summaries for overlapping coverage.
+- Fix: Recall keeps semantic hits when the full-text worker pool is busy and reports the outcome of each full-text attempt in its timing log.
+- Fix: Park rollups when every summary route refuses the full input solely for size, without tripping the rollup circuit. Retry when the sources or the rollup's LCM-X summary settings change, or on an operator rebuild.
+- New: `/lcm map` shows the last real prompt against the compaction trigger and the room left before it, and what the last threshold compaction this engine recorded did, which can come from an earlier session on the same engine (the summary prefix against its target and, when measured, Hermes' fixed load), with a short health scorecard; `/lcm map json` gives the same as JSON. It reads only what the engine already holds and changes nothing in the chats; on an engine that has not opened its store yet, it can create an empty one (#3662, #3671).
+- New: Background rollup builds log model requests, estimated token usage, and elapsed time.
+- New: Set `LCM_ROLLUP_BUILDS_PER_TURN` to build rollups after completed turns with a per-session allowance. The setting is off by default.
+- New: Automatic rollup catch-up discovers closed days within `LCM_ROLLUP_LOOKBACK_DAYS` and builds eligible periods nearest first when `LCM_ROLLUP_BUILDS_PER_TURN` is above zero.
+- Fix: Exact recall now says when busy workers prevented a full-text retry from starting.
+- Changed: Day, week and month rollup builds use paged reads by default. That raises the work limit of a rollup read from 4,096 summaries to 65,536, so a session with more than 4,096 summaries no longer fails closed on that limit. A build still fails closed above 65,536 sources, or above 65,536 lineage roots, nodes or edges. Rollups that failed on the old limit, in a session within the new one, are retried by maintenance, which calls the summary model for them within maintenance's per-pass limit and the rollup spend guard. Set `LCM_ROLLUP_PAGED_READ_ENABLED=false` to restore the 4,096-row work limit. The evidence for this change comes from synthetic stores: no real session measured so far is large enough to reach the paged path.
+- New: With `LCM_SUMMARY_CITATION_DATES=true`, a summary that covers more than one local day shows the day beside a cited message number where the line has no date such as `12-04` or `12/04`, for example `(#12 on 12-04)`. Citations between backticks or in fenced code blocks stay as written. Off by default; it needs the coverage line, input stamps and prompt version 4 or 5.
+- Changed: Give real message labels a fresh code on every stamped leaf summary call.
+- New: Configure which recorded sender platforms qualify for sender tags with `LCM_SUMMARY_SENDER_PLATFORMS`.
+- Fix: Preserve raw coverage-shaped lines when a leaf is stored whole with coverage enabled.
+- New: Opt-in summary input stamps, source coverage lines and an IANA display time zone (UTC by default). New versions v4 and v5 record rules as dated events, and v5 adds the sender metadata tags `USER(SENDER RECORDED)` and `USER(NO SENDER)` with stamps, terse wording and a rule's stated or implied end. With v4 or v5, rollups use the merge contract and level-3 repair uses v1 prompts.
+
+## v0.32.1 (long chats get shorter again, no doubled messages, and a safer store)
+
+A patch release on v0.32.0, cut from main on `release/v0.32.1`. No schema change and no changed default; the rollback target is v0.32.0.
+
+- Fix: On SQLite versions with the WAL-reset fault (before 3.51.3, other than 3.44.6 to 3.44.x and 3.50.7 to 3.50.x, which have SQLite's own fix), the plugin now copies its write-ahead log into the database only while it holds the write lock, so a commit at the same moment can no longer damage the store. Restart every Hermes process on the machine after the update, because one process without the fix can still cause the damage. Fixed SQLite versions work as before. Refs #1085.
+- Fix: Background summaries now see the text of messages with pictures and the start and end of large tool results.
+- Fix: a chat no longer stops compacting after you write a short text such as "continue" twice (#1555). It happened when
+  LCM-X had kept the earlier copy in view after its summary: the next passes paid for a summary and then refused it with
+  "source coverage is not contiguous", in some chats for good. A chat that is stuck this way compacts again after the
+  update. If it holds very many messages that are already summarised, one step is left: `/lcm status` shows "compaction
+  stuck", and `/lcm doctor repair stuck-window apply`, run once, frees the chat.
+- Fix: Messages that Hermes sends again with an id LCM-X already knows, and with the same text, are no
+  longer stored a second time. This happened after a broken-off turn, after a restart and in chats with
+  a Hermes task list, and the copies then came up twice in search. LCM-X's own summary block is no
+  longer stored as if the user had typed it. The check for known ids works with `LCM_HOST_MESSAGE_UID=shadow`, the default, not with `on` or `off`. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set. If a finished compaction never reaches
+  Hermes (the process ends first), old messages can stay out of the model's sight for longer than before,
+  until the next summary is saved; they stay in the store.
+- Fix: Large searches now return results when full-text search falls back to matching words, and report how many words were skipped.
+- Fix: Level 3 repair makes one backup just before its first attempt to save repaired text, so a run that skips every group makes no copy.
+- Changed: The missed depth-target log line ends with `figure=estimate`. `/lcm doctor` shows the estimate beside the provider's prompt count when available, and the `lcm_status` sweep block adds `provider_prompt_tokens_next_request`.
+- Fix: With `LCM_HOST_MESSAGE_UID=on`, a screenshot result that Hermes sends back as its saved text under
+  the same message id is recognized as the stored result. Prepared summaries can still use the stored row.
+- Fix: compaction tries to take the next stored messages in when only messages without a stored row of their own would
+  be left to summarise, for example messages that an earlier summary already covers (#3006). Before, it paid for a
+  summary of them, usually refused it with "selected leaf chunk lacks raw store lineage", and did the same on the next
+  turn. A chat in which every chosen message is already summarised can still stop there, and can still pay for a refused
+  summary.
+- Fix: LCM status and doctor now show how many stored messages, at most,
+  compaction works through before the chat can get shorter. Use `/new` to start fresh
+  while keeping the old chat searchable.
+- Fix: Compaction can summarise more of the older messages that are still stored
+  but no longer shown in the chat. Each larger block gets one attempt. If it brings
+  no summary, that model gets the usual size for a day, or until Hermes restarts.
+- Fix: with `LCM_EMBEDDING_PRIVACY_ENABLED=true` and `LCM_RERANK_ENABLED=true`, a single rerank candidate refused by the
+  embedding privacy residual detector (for example two commit IDs on consecutive lines) no longer fails the whole
+  `lcm_recall` call. No rerank request is sent to Voyage. The rerank stage keeps the incoming order and reports
+  the status `skipped: privacy-withheld candidate (N of M)`. A refused query, a policy revision mismatch and the
+  dispatch-time check still fail the call (#3122).
+- Fix: Show when compaction gets stuck and how many tokens are waiting in `/lcm status` and `/lcm doctor`.
+- Fix: parse unquoted YAML special floats (`.inf`, `-.inf`, `+.inf`, `.Inf`, `-.Inf`, `+.Inf`, `.INF`, `-.INF`, `+.INF`, `.nan`, `.NaN`, and `.NAN`) in the fallback YAML loader when neither PyYAML nor `ruamel.yaml` is installed (#3371).
+- Changed: LCM-X now also recognises its summary block when the topics stand there only once. A later release will print them once; this one still prints both lines. It makes the step back from that release safe.
+- Fix: A summary reply that writes its `Expand for details about:` line below the closing `</lcm-summary>` tag is accepted. Such replies were rejected, so a compaction could end without storing a summary (#3388).
+- Fix: A quoted tag from the source no longer discards an otherwise valid summary that is missing its closing tag.
+- Changed: Summary rejection logs give the exact fault without showing the reply text.
+- Fix: when a compaction stops because the summary calls failed, its reason names the error, and says when it was a rate or quota limit. It no longer reads as if the model had written a bad summary.
+- Fix: On Windows, more places of LCM-X now ask Hermes for its home folder (#3398): the command that `/lcm doctor` prints
+  to switch on local embeddings, the check that keeps the Claude Code store out of that folder, the recorder, and one
+  fallback of the diagnostics. Before, they looked in the folder that Linux and macOS use, unless `HERMES_HOME` was set.
+  The printed command now works in PowerShell too, and in a gateway with several profiles it names the profile of the
+  chat. Restoring from the cloud still has the gap. Thanks to @Alberto7131.
+- Fix: The doctor shows the token count that actually triggers compaction.
+- Fix: `lcm_status` shows the active settings and where each came from before a session starts, not only `No active session`.
+- Fix: The compaction stop line names the refusal when a selected chunk produces no leaf.
+- Fix: Stuck-window repair explains which refusals it can repair, and ownership warnings direct operators to the active chat.
+- Fix: Prepared merges are now bounded across conversations in one process (#3405).
+- Fix: Search by meaning now explains whether a session has no summaries or its summaries still need vectors.
+- Fix: Search by meaning now works when embeddings are stored at a smaller width than the provider returns.
+- Fix: Background leaf preparation's own spend guard is now a sliding-window rate limit. At `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` calls per window it holds preparation back instead of stopping it for `LCM_SUMMARY_SPEND_BACKOFF_SECONDS`: once the oldest call has left the window the next job can prepare again, if the other admission checks allow it (an idle session prepares nothing until its next turn). Each job it holds back counts as `held_by_spend_guard` in the `lcm_status` tool's `background_leaf_prep` block, with one INFO line per window. `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` is therefore a sustained rate: a worker that needs more than the limit keeps making up to that many calls per window (48 an hour per profile at the defaults), where each burst used to be followed by a 30-minute stop (about 16 an hour per profile). The foreground spend guard and the quota stop back off as before. (#3443)
+- Fix: If a request is too large and summarization fails during a long turn, LCM-X can remove the oldest finished tool steps from the prompt to keep the turn going, while those steps stay stored and searchable.
+- Fix: With a slow summary model (when one of the last eight calls took more than about one minute)
+  a long chat no longer stops compacting when its older summaries need to be merged, and messages no
+  longer leave the live context for that reason. Where one compaction has no time for both, the merge
+  and the next summary now take turns.
+- Fix: Compaction no longer counts an earlier summary as freed space when it shares a message with a user turn.
+- Fix: `/compress` now compacts a chat that has no agent loaded, for example after an hour without a message or after a restart. Before, it compacted nothing and could take the summary block out of the chat.
+- Fix: `/compress` in the CLI, TUI or Desktop no longer stores the chat's earlier replies a second time. It could happen when a message was sent with a space or line break at its end, and always with `compression.in_place: false`.
+- Fix: Host-row recovery (`LCM_HOST_ROW_RECOVERY_ENABLED`, off by default) works again on Hermes 0.23.3 and newer. LCM-X now reads Hermes' sessions through the store handle that Hermes offers to plugins, so this and the catch-up for unfinished chats also keep working when Hermes removes the old one (#3520).
+- Fix: `@folder:`, `@file:` and Hermes' file browser leave the store's files alone while LCM-X uses them (#3534). They
+  opened `lcm.db` inside the running process, which then lost its file locks. With a second process writing to the same
+  store, that could damage it. The store now goes on Hermes' list of open databases, and as soon as it is there, these
+  three leave its files alone. One thing changes for you: from then until Hermes restarts, the file browser refuses to
+  open, download or rename `lcm.db`, and to rename its folder. Use `/lcm backup` for a copy. Two things are still a
+  danger: exporting or fully cloning a profile from a running Hermes, and a script or plugin that opens these files
+  itself inside a Hermes process. The operator guide says what to do instead.
+- Fix: LCM-X now tells you what to do when its store is damaged (#3536). Its tools and the `/lcm` commands name the file
+  and a new page, [Recover a damaged store](docs/operations/recover-damaged-store.md), also when the store no longer
+  opens. Before, they failed with SQLite's bare error, and the doctor could list "issues: none" under the damage. The page
+  brought back 4,416 of 4,455 messages in our eight damaged test stores. If only a search index is damaged, the doctor says
+  that the repair command is enough.
+- Fix: With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true` (off by default), a `lcm_retrieve` search through `lcm_recent` could return no sources once the day's summary was ready. Such a search now answers with the single summaries, as it does while no day, week or month summary exists. They can be opened with `lcm_expand`. Direct `lcm_recent` calls are unchanged (#3544).
+- Fix: a chat compacts again when the text behind its summary is stored behind the messages that follow it. LCM-X
+  tied the first message of the chat to that late stored message, and every compaction ended without a summary
+  (#3548; @Alberto7131 sent a fix for the same fault in #3549). With `LCM_HOST_MESSAGE_UID=shadow`, the default, some of these chats still stop compacting; `/new` helps there.
+- Fix: With Hermes 0.23.6 and newer, a message that Hermes joins behind its own
+  task list is stored again. It was missing when a turn broke off after a
+  compaction with an open task list and you wrote again.
+- Fix: The full output of a long command or code run is stored again. Since Hermes v0.23.4 the note about a saved output
+  shows its start and its end, and LCM-X kept only that note. In gateway chats this also stored messages a second time
+  after every restart. Refs #3560.
+- Changed: The stored row of such an output is now a reference to its full text, as for other large results. So the
+  default `lcm_grep` search no longer finds the words that the note showed; with `content_scope="both"` it finds the
+  words of the output, also those in its middle, within the first 512,000 bytes of each stored file. Refs #3560.
+- Bench: bench/fmp no longer stops a run when a Codex account's weekly window passes 95% (the --quota-stop option is gone), and the C1 compaction-probe throttle no longer pauses at 85% or stops when it cannot read the counter. A run still stops when the provider reports a usage limit (#3584).
+- Changed: explicit `openai-codex/<model>` auxiliary overrides select the registered Hermes Codex provider instead of inheriting the task's default endpoint. `custom:openai-codex/<model>` normalizes to the same built-in provider; other canonical model namespaces remain unchanged. A setting that already used this prefix now needs a working Codex sign-in in Hermes.
+- Changed: The operator guide says that a closed day becomes eligible for its daily summary once a check proves that summaries cover all of its messages, or 24 hours after the day ends (the check covers at most 2,000 messages per session, so a larger day always waits the 24 hours), and that until a ready daily summary can answer for a closed day, `lcm_recent` answers from the day's stored summaries within the same length limit.
 
 ## v0.32.0 (recall within a time window, a day-by-day `lcm_recent`, dates from a message's own time, and cloud embeddings that set themselves up)
 
@@ -20,6 +221,7 @@ main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31
   background without `/lcm embed warmup` (#3303, refs #3270); a mismatched registration backs off and is reported (#3332).
 - Fix: a store recreated after a remembered embedding setup registers again (#3411); automatic catch-up honours
   `Retry-After` across triggers (#3297); the manual backfill's review follow-ups (#3402).
+- Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
 - Changed: `lcm_recent` combines ready daily rollups with summaries and handles for uncovered rows, reports verified
   empty days and coverage gaps (#3294), and never calls a day empty while its raw rows exist (#3346).
 - New: temporal rollups build closed UTC periods in the background (#3298, #3334, #3343). A closed day's daily summary is

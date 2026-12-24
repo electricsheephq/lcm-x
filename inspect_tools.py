@@ -8,7 +8,9 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, TYPE_CHECKING
 
+from .config import hermes_auxiliary_compression_max_concurrency
 from .externalize import extract_externalized_refs
+from .rollup_periods import RollupCalendar, resolve_first_level, stored_rollup_zone
 from .session_patterns import build_session_match_keys, compile_session_pattern
 
 if TYPE_CHECKING:
@@ -296,6 +298,8 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
         "oldest_stale_age_seconds": None,
         "last_error": None,
     }
+    if enabled and hermes_auxiliary_compression_max_concurrency(str(getattr(engine, "_hermes_home", "") or "")) == 1:
+        payload["automatic_builds"] = "off: auxiliary.compression.max_concurrency is 1"
     # Disabled deployments deliberately avoid even the metadata reads. This
     # keeps the optional feature inert while preserving a stable status shape.
     if not enabled or not scope:
@@ -305,6 +309,18 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
     if conn is None:
         return payload
     try:
+        payload["days_built_from"] = (
+            "the day's own summaries (new way)" if resolve_first_level(conn, engine._config).rollup_from_first_level
+            else "all summaries that touch the day (older way)"
+        ) + "; decided by " + (
+            "this store" if engine._config.rollup_from_first_level is None else "LCM_ROLLUP_FROM_FIRST_LEVEL")
+        # A store whose local days were never on has no note and keeps its status shape.
+        noted = stored_rollup_zone(conn)
+        calendar = RollupCalendar.from_config(engine._config)
+        if noted is not None or calendar.enabled:
+            payload["time_zone"] = noted or "UTC"
+            if (noted or "UTC") != calendar.name:
+                payload["time_zone_configured"] = calendar.name
         rows = conn.execute(
             """
             SELECT period_kind, status, COUNT(*)
@@ -335,11 +351,13 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
             stale_start = datetime.combine(
                 datetime.fromisoformat(str(oldest_stale[0])).date(),
                 datetime.min.time(),
-                tzinfo=timezone.utc,
+                tzinfo=RollupCalendar(noted or "UTC").zone,
             )
             payload["oldest_stale_age_seconds"] = max(
                 0, int((datetime.now(timezone.utc) - stale_start).total_seconds())
             )
+
+        from .rollup_builder import ROLLUP_ERROR_HEADER_MAX_CHARS, rollup_error_detail
 
         error_row = conn.execute(
             """
@@ -349,10 +367,12 @@ def _temporal_rollups_status(engine: "LCMEngine") -> dict[str, Any]:
             ORDER BY rollup_id DESC
             LIMIT 1
             """,
-            (_tools._OPERATOR_TEXT_FIELD_MAX_CHARS + 1, scope),
+            (_tools._OPERATOR_TEXT_FIELD_MAX_CHARS + 1 + ROLLUP_ERROR_HEADER_MAX_CHARS, scope),
         ).fetchone()
-        if error_row:
-            last_error, was_truncated = _bounded_operator_field(error_row[0])
+
+        error = rollup_error_detail(error_row[0]) if error_row else ""
+        if error:
+            last_error, was_truncated = _bounded_operator_field(error)
             payload["last_error"] = last_error
             if was_truncated:
                 payload.setdefault("truncated_fields", []).append("last_error")
