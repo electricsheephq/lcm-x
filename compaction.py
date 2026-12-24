@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from .config import host_message_uid_mode, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
-from .db_bootstrap import conversation_owns_stored_id
+from .db_bootstrap import conversation_owns_stored_id, session_route_names_key
 from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
@@ -5705,6 +5705,13 @@ class CompactionMixin:
                 state.sweep_raw_drained = True
                 state.sweep_stop_reason = "raw_prefix_drained"
                 return "break", None
+            return "continue", None
+
+        if (not self._compress_host_rows_consumed and state.leaf_passes < _THRESHOLD_FULL_SWEEP_MAX_PASSES
+                and self._store.read_metadata_json(session_route_names_key(self._session_id))):
+            # #1250: a chat that moved can hold messages twice. A leaf of copies alone frees nothing in the list and holds
+            # the next pass, so this pass goes on, as a full sweep does.
+            state.max_leaf_passes = max(state.max_leaf_passes, state.leaf_passes + 1)
             return "continue", None
 
         if not self._config.dynamic_leaf_chunk_enabled:
