@@ -1,0 +1,283 @@
+"""A typed /compress without a topic takes the prepared leaves down to the depth target, also under the trigger."""
+
+import threading
+
+import pytest
+
+from hermes_lcm import leaf_prep, tokens
+from hermes_lcm.dag import SummaryNode
+from hermes_lcm.engine import LCMEngine
+from tests.test_787_slice1_background_leaf_prep import CHUNK, SUMMARY, WINDOW, _turn_end, _view
+from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
+from tests.test_787_slice1_background_leaf_prep import provider as provider
+from tests.test_prepared_merges_pass_side import _seed
+from tests.test_prepared_pass_stops import ON, _compress, _rows
+from tests.test_promote_before_condensation import _trace
+from tests.test_promote_before_condensation import clock as clock
+from tests.test_promote_before_condensation import sweep as sweep
+
+
+def _chat(engine, share):
+    """A list of this share of the window."""
+    turns = 1
+    while tokens.count_messages_tokens(_view(turns)) < share * WINDOW:
+        turns += 1
+    return _view(turns)
+
+
+@pytest.fixture
+def quiet_chat(sweep, monkeypatch, provider, clock):
+    """At 60 % of the window, under the trigger of 75 %, after a pause in which the worker prepared what it wanted."""
+    def make(share=0.6, prepared=True, block=1, **settings):
+        engine = sweep(leaves=64, **{**ON, "dynamic_leaf_chunk_max": 2 * CHUNK, **settings})
+        engine._config.summary_prefix_target_tokens = engine._summary_frontier_tokens() // block
+        view = _chat(engine, share)
+        if prepared:
+            _turn_end(engine, view, tokens_now=55_000)
+        else:
+            engine.ingest(view)
+        events = _trace(monkeypatch, provider, clock, seconds=1)
+        asked = provider.result  # nobody waits for what the worker asks for afterwards
+        provider.result = lambda prompt: SUMMARY if threading.current_thread().name == "lcm-leaf-prep" else asked(prompt)
+        return engine, view, events
+    return make
+
+
+def test_after_a_quiet_pause_it_makes_no_call_and_reaches_the_target(quiet_chat):
+    engine, view, events = quiet_chat()
+    assert tokens.count_messages_tokens(view) < engine.threshold_tokens
+    before = _rows(engine)
+    result = _compress(engine, view, force=True)
+    assert events and set(events) == {"promote"}
+    assert tokens.count_messages_tokens(result) <= 0.3 * WINDOW + CHUNK
+    assert result[-2:] == view[-2:] and _rows(engine) == before
+    assert engine._last_threshold_full_sweep["stop_reason"] in ("prepared_leaves_promoted", "depth_target_reached")
+
+
+def _keep_ready(engine, count):
+    prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
+    del prep._cache[key][count:]
+    prep._changed[key] = True
+    prep.save_changed()  # otherwise the file brings them back
+
+
+@pytest.mark.parametrize("settings", [
+    {}, {"dynamic_leaf_chunk_max": 5 * CHUNK}, {"dynamic_leaf_chunk_enabled": True}, {"deferred_maintenance_enabled": True},
+    {"dynamic_leaf_chunk_enabled": True, "deferred_maintenance_enabled": True}, {"depth_target_ratio": 0.7},
+], ids=["one call", "a larger call", "dynamic", "deferred", "several calls", "a high target"])
+@pytest.mark.parametrize("ready", [0, 1, 3, 4, 8, 99])
+@pytest.mark.parametrize("share", [0.6, 0.67, 0.72, 0.9], ids=["under the low water", "over it", "under the trigger", "over the trigger"])
+def test_without_due_merges_never_longer_and_never_higher(quiet_chat, monkeypatch, clock, share, ready, settings):
+    """The ready leaves go first. A call is only made if they reach less than the same /compress reaches without the rule."""
+    seen = {}
+    for rule in (False, True):
+        clock.offset = 0
+        engine, view, events = quiet_chat(share=share, **settings)
+        _keep_ready(engine, ready)
+        with monkeypatch.context() as patch:
+            if "deferred_maintenance_enabled" in settings:
+                patch.setattr(engine, "_should_run_deferred_maintenance", lambda *_a, **_k: True)
+            if not rule:
+                patch.setattr(engine, "_typed_compress_uses_prepared", lambda *_: False)
+            result = _compress(engine, view, force=True)
+        seen[rule] = len(events) - events.count("promote"), tokens.count_messages_tokens(result), list(events), result
+    assert seen[True][0] <= seen[False][0] and seen[True][1] <= seen[False][1]
+    target = settings.get("depth_target_ratio", 0.3) * WINDOW + 2 * CHUNK
+    if ready == 0:
+        assert seen[True] == seen[False]
+    elif ready == 99:
+        assert set(seen[True][2]) == {"promote"}
+        assert seen[True][1] <= target or share == 0.9  # there the room for 32 small leaves ends first
+    elif share == 0.6:  # as many of them as there are, or down to the target; then the calls
+        used = seen[True][2].count("promote")
+        assert seen[True][2] == ["promote"] * used + ["leaf"] * seen[True][0]
+        assert used == ready or seen[True][1] <= target
+
+
+@pytest.mark.parametrize("merge_ready", [False, True])
+def test_a_merge_that_only_the_ready_leaf_made_due_is_not_asked_for(quiet_chat, monkeypatch, clock, merge_ready):
+    """Six old summaries, merges of eight: the call's leaf makes seven, the ready leaf before it makes eight."""
+    seen = []
+    for rule in (False, True):
+        clock.offset = 0
+        engine, view, events = quiet_chat(incremental_max_depth=3, dynamic_leaf_chunk_max=CHUNK)
+        engine._config.condensation_fanin = 8
+        engine._config.summary_prefix_target_tokens = 1
+        _keep_ready(engine, 1)
+        if merge_ready:
+            _seed(engine, engine._summary_frontier_nodes()[:4])
+        with monkeypatch.context() as patch:
+            if not rule:
+                patch.setattr(engine, "_typed_compress_uses_prepared", lambda *_: False)
+            _compress(engine, view, force=True)
+        seen.append((list(events), leaf_prep.status()["published_merges"]))
+    assert seen[0][0] == ["leaf"]
+    assert seen[1] == (["promote", "leaf"], int(merge_ready))
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_no_call_below_the_line_that_a_call_reaches(quiet_chat, monkeypatch, deferred):
+    """One call takes two chunks here; three ready leaves are more, so nothing is made although the target is far.
+    Deferred maintenance changes nothing: with a fixed leaf size such a /compress ends after one leaf."""
+    engine, view, events = quiet_chat(deferred_maintenance_enabled=deferred)
+    monkeypatch.setattr(engine, "_should_run_deferred_maintenance", lambda *_a, **_k: deferred)
+    chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
+    enough = next(count for count in range(1, 9) if sum(leaf.source_tokens for leaf in chain[:count]) >= 2 * CHUNK)
+    _keep_ready(engine, enough)
+    result = _compress(engine, view, force=True)
+    assert events == ["promote"] * enough and tokens.count_messages_tokens(result) > 0.3 * WINDOW + CHUNK
+
+
+def test_typed_again_after_another_pause(quiet_chat, clock):
+    """Three leaves are ready, then the background prepares the rest: the second one reaches the target, no call at all."""
+    engine, view, events = quiet_chat(dynamic_leaf_chunk_max=CHUNK)
+    _keep_ready(engine, 3)
+    clock.offset += 700
+    view = _compress(engine, view, force=True)
+    assert events == ["promote"] * 3
+    engine.last_prompt_tokens = 55_000
+    engine._prepare_leaves_after_turn(view)
+    assert leaf_prep._LEAF_PREP.wait_idle(10)
+    events.clear()
+    result = _compress(engine, view, force=True)
+    assert events and set(events) == {"promote"}
+    assert tokens.count_messages_tokens(result) <= 0.3 * WINDOW + CHUNK
+
+
+@pytest.mark.parametrize("prompt", [30_000, 42_000, 50_000, 60_000], ids=[
+    "under the low water", "over it", "over the trigger", "still over the low water afterwards"])
+def test_the_last_ready_leaf_takes_everything_and_no_merge_is_asked_for(sweep, monkeypatch, provider, clock, prompt):
+    """Seven summaries, merges of eight, and the block far over its target: a full sweep would merge a part of a group."""
+    seen, view = [], _view(2)
+    view[1]["content"] *= 5  # the first turn is one whole leaf, the second one the fresh tail
+    events = _trace(monkeypatch, provider, clock, seconds=1)
+    for rule in (False, True):
+        engine = sweep(leaves=64, **{**ON, "dynamic_leaf_chunk_max": 2 * CHUNK})
+        engine._config.condensation_fanin = 8
+        _turn_end(engine, view, tokens_now=55_000)
+        assert leaf_prep.has_cached_leaf(str(engine._store.db_path), "conv")
+        leaf_prep._LEAF_PREP._merges.clear()  # no merge is ready
+        clock.offset = 0
+        events.clear()
+        with monkeypatch.context() as patch:
+            if not rule:
+                patch.setattr(engine, "_typed_compress_uses_prepared", lambda *_: False)
+            engine.compress(view, current_tokens=prompt, force=True)
+        seen.append(list(events))
+    assert seen[1] == ["promote"], seen
+
+
+@pytest.fixture
+def leaves_a_merge(quiet_chat, provider):
+    """Six summaries and three ready leaves, merges of nine, the block under its target: the /compress makes a merge due."""
+    engine, view, events = quiet_chat(incremental_max_depth=3, dynamic_leaf_chunk_max=CHUNK)
+    engine._config.condensation_fanin, engine._config.summary_prefix_target_tokens = 9, 10_000
+    _keep_ready(engine, 3)
+
+    def named(prompt):  # a topic from the last turns stands in both prompts, an old summary only in that of a merge
+        events.append("merge" if "Earlier turns" in prompt else "leaf")
+        return SUMMARY
+
+    provider.result = named
+    return engine, view, events
+
+
+@pytest.mark.parametrize("between", ["nothing", "a short turn", "another chat's turn", "a restart"])
+@pytest.mark.parametrize("deeper", [0, 8], ids=["one level", "two levels"])
+def test_the_next_one_asks_for_no_merge_that_this_one_left(leaves_a_merge, monkeypatch, clock, between, deeper):
+    """Ready leaves make more small summaries than a call would. As long as they are under their target, nobody merges them."""
+    engine, view, events = leaves_a_merge
+    for part in range(deeper):
+        engine._dag.add_node(SummaryNode(session_id="S", depth=1, summary=f"Earlier turns, part {part}", token_count=20,
+                                         source_token_count=2000, source_ids=[], source_type="nodes", created_at=1.0))
+    if between == "another chat's turn":
+        leaf_prep._LEAF_PREP.mark_turn("B", "t", active=True)
+    view = _compress(engine, view, force=True)
+    assert events == ["promote"] * 3
+    new = engine
+    if between == "a restart":
+        engine.on_session_end("S", view)
+        engine.shutdown()
+        monkeypatch.setattr(leaf_prep, "_LEAF_PREP", leaf_prep._LeafPrep())
+        new = LCMEngine(config=engine._config)
+        new.on_session_start("S", platform="telegram", context_length=WINDOW, conversation_id="conv")
+    try:
+        if between == "a short turn":
+            view = view + [{"role": "user", "content": "a short question"}, {"role": "assistant", "content": "a short answer"}]
+            _turn_end(new, view, tokens_now=15_000)
+        leaf_prep._LEAF_PREP.mark_turn("B", "t")
+        assert leaf_prep._LEAF_PREP.wait_idle(10)
+        clock.offset += 300
+        events.clear()
+        _compress(new, view, force=True)
+        assert events == ["leaf"]
+    finally:
+        if new is not engine:
+            new.shutdown()
+
+
+@pytest.mark.parametrize(("times", "fanin", "depth", "calls"), [
+    (1.9, 2, 3, ["leaf"]), (2.1, 2, 3, ["leaf", "merge"]), (2.1, 8, 3, ["leaf"]), (2.1, 2, 0, ["leaf"]),
+], ids=["under twice the target", "over it", "over it, no full group", "over it, merging is off"])
+def test_at_most_one_merge_and_only_over_twice_the_target(quiet_chat, provider, times, fanin, depth, calls):
+    """Nobody else merges in a chat that is only compacted by hand and never comes near its preparation line."""
+    engine, view, _ = quiet_chat(prepared=False, incremental_max_depth=depth)
+    block = engine._summary_frontier_tokens() + tokens.count_tokens(SUMMARY)  # with the leaf that it makes
+    engine._config.condensation_fanin, engine._config.summary_prefix_target_tokens = fanin, int(block / times)
+    events = []
+
+    def named(prompt):
+        events.append("merge" if "group 0" in prompt else "leaf")
+        return SUMMARY
+
+    provider.result = named
+    _compress(engine, view, force=True)
+    assert events == calls
+    if len(calls) == 1:
+        assert engine._summary_frontier_tokens() == block
+
+
+@pytest.mark.parametrize("ends_first", [False, True])
+def test_the_short_lived_agent_of_a_typed_compress_finds_them(quiet_chat, ends_first):
+    """Hermes gives a /compress in Telegram or Desktop an engine of its own for the same session."""
+    engine, view, events = quiet_chat()
+    if ends_first:
+        engine.shutdown()
+    short_lived = LCMEngine(config=engine._config)
+    try:
+        short_lived.on_session_start("S", platform="telegram", context_length=WINDOW, conversation_id="conv")
+        result = _compress(short_lived, view[1:], force=True)
+        assert events and set(events) == {"promote"}
+        assert tokens.count_messages_tokens(result) <= 0.3 * WINDOW + CHUNK
+    finally:
+        short_lived.shutdown()
+
+
+@pytest.mark.parametrize("case", ["topic", "nothing prepared", "other route", "no target", "no merge prep"])
+@pytest.mark.parametrize(("dynamic", "block"), [(False, 1), (True, 1), (False, 6)])
+def test_otherwise_it_works_as_before(quiet_chat, monkeypatch, clock, case, dynamic, block):
+    """The same chat with the rule and without it: calls, list, stored rows and summaries, status."""
+    seen = []
+    for rule in (True, False):
+        clock.offset = 0
+        engine, view, events = quiet_chat(
+            prepared=case != "nothing prepared", block=block, dynamic_leaf_chunk_enabled=dynamic,
+            **({"depth_target_ratio": 0.0} if case == "no target" else {}),
+            **({"background_merge_prep_enabled": False} if case == "no merge prep" else {}))
+        if case == "other route":
+            engine._config.custom_instructions = "Write in French."
+        with monkeypatch.context() as patch:
+            if not rule:
+                patch.setattr(engine, "_typed_compress_uses_prepared", lambda *_: False)
+            result = _compress(engine, view, force=True, **({"focus_topic": "alpha"} if case == "topic" else {}))
+        nodes = [(node.node_id, node.depth, node.summary, node.source_ids) for node in engine._summary_frontier_nodes()]
+        seen.append((list(events), result, _rows(engine), nodes, engine._last_threshold_full_sweep.get("status"),
+                     engine._last_compression_status))
+    assert seen[0] == seen[1]
+    assert "leaf" in seen[0][0]
+
+
+def test_room_from_the_trigger_to_a_low_target(sweep):
+    engine = sweep(leaves=64, **{**ON, "depth_target_ratio": 0.1})
+    _turn_end(engine, _chat(engine, 1.6), tokens_now=5 * WINDOW)
+    assert leaf_prep.status()["cached_leaves"] == 32

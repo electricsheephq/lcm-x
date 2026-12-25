@@ -12246,6 +12246,7 @@ class LCMEngine(
         focus_topic: Optional[str] = None,
         *,
         force_overflow: bool = False,
+        at_most: int | None = None,
     ) -> int:
         """Check if any depth level has enough nodes for condensation."""
         self._last_condensation_suppressed_reason = ""
@@ -12271,6 +12272,8 @@ class LCMEngine(
         fanin = max(1, self._config.condensation_fanin)
 
         for depth in range(upper):
+            if at_most is not None and condensation_passes >= at_most:
+                break
             uncondensed = self._dag.get_uncondensed_at_depth(
                 self._session_id, depth
             )
