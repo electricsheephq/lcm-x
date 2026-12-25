@@ -6,7 +6,6 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -34,13 +33,12 @@ def tiny(tmp_path_factory):
     return home, source
 
 
-@pytest.mark.parametrize("cut, enabled, busy, expected", [
-    (True, False, False, ["capped"]),
-    (True, True, False, ["capped", "ok"]),
-    (False, True, False, ["ok"]),
-    (True, True, True, ["capped", "ok"]),
+@pytest.mark.parametrize("cut, busy, expected", [
+    (True, False, ["capped"]),
+    (True, True, ["capped", "ok"]),  # no hit from the vector arms: the word search runs again, as by default
+    (False, False, ["ok"]),
 ])
-def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, enabled, busy, expected):
+def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, busy, expected):
     from bench.instruments.exact_rerun_rehearsal import recall
     from hermes_lcm import tools, vector_store
     from hermes_lcm.dag import SummaryDAG
@@ -55,7 +53,7 @@ def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, ena
     with closing(MessageStore(db, hermes_home=str(home))) as store, closing(SummaryDAG(db)) as dag:
         target = store._conn.execute("SELECT store_id FROM messages WHERE content LIKE ?", ("%tag0aaa_42.%",)).fetchone()[0]
         config, stubs = recall.active_stubs(store._conn)
-        engine = recall.host_engine(store, dag, replace(config, recall_exact_rerun_enabled=enabled), home)
+        engine = recall.host_engine(store, dag, config, home)
         clock = 100.0
         attempts = 0
         real_fts = tools._lcm_recall_fts_arm
@@ -78,10 +76,10 @@ def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, ena
                 patch.setattr(tools, "_lcm_semantic_worker_slots", slots)
             with recall.observe(stubs):
                 row = recall.call(engine, {"index": 1, "query": target_query, "targets": {target}},
-                                  "on" if enabled else "off", 1)
+                                  "off", 1)
         assert row["cut"] == cut
         assert row["fts_runs"] == expected
-        assert bool(row["target_ranks"]) == (not cut or enabled)
+        assert bool(row["target_ranks"]) == (not cut or busy)
         assert (read.SEMANTIC_BUSY in row["reasons"]) == busy
         if not busy:
             assert row["coverage"]["summary"] == "full"

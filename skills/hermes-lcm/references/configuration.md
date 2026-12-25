@@ -536,7 +536,7 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `int` | `8` | — | — |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `float` | `600.0` | — | — |
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `bool` | `false` | — | — |
-| `LCM_RECALL_EXACT_RERUN_ENABLED` | `bool` | `false` | — | — |
+| `LCM_RECALL_EXACT_RERUN_ENABLED` | `bool` | `false` | — | Removed v0.36.0; ignored |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `bool` | `true` | — | — |
 | `LCM_ROLLUP_FROM_FIRST_LEVEL` | `bool` | `null` | — | — |
 | `LCM_LOCAL_DAYS` | `bool` | `false` | — | — |
