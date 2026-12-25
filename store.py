@@ -2521,15 +2521,6 @@ class MessageStore:
             (session_id, session_id, int(limit))).fetchall()
         return [str(row[0]) for row in rows]
 
-    def sessions_in_conversation(self, conversation_id: str, session_ids: Iterable[str]) -> set[str]:
-        """Those of ``session_ids`` that hold messages of ``conversation_id``: one index seek for each."""
-        if not (conversation_id := _normalize_conversation_id_value(conversation_id)):
-            return set()
-        return {row[0] for row in self._conn.execute(
-            "SELECT value FROM json_each(?) WHERE EXISTS "
-            "(SELECT 1 FROM messages WHERE conversation_id = ? AND session_id = value)",
-            (json.dumps(sorted(set(session_ids))), conversation_id))}
-
     def find_rows_by_observed_at(
         self, conversation_id: str, session_ids: List[str], observed_ats: List[float], *, ensure_schema: bool = True,
     ) -> List[Dict[str, Any]]:

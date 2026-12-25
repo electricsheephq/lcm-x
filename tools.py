@@ -6295,16 +6295,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             scope_session_ids.update(engine._store.session_lineage_descendants(str(engine.current_session_id or "")))
     except Exception as exc:
         logger.debug("LCM subagent scope read failed: %s", exc)
-    same_place: set[str] = set()
-    try:  # /new, /resume and a reset begin another chat in the same messenger place.
-        elsewhere = {str(entry["hit"].get("session_id") or "") for entry in ordered} - scope_session_ids
-        if scope_bias and elsewhere and time.monotonic() < deadline:
-            same_place = engine._store.sessions_in_conversation(engine.current_conversation_id, elsewhere)
-    except Exception as exc:
-        logger.debug("LCM conversation scope read failed: %s", exc)
+    place = getattr(engine, "current_conversation_id", None)  # /new, /resume and a reset begin another chat in it
     ordered = apply_prior(
-        ordered, scope_session_ids, now, scope_bias, same_place=same_place,
+        ordered, scope_session_ids, now, scope_bias,
         recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
+        same_place={store_id for store_id, row in identity_rows.items()
+                    if place and row.get("conversation_id") == place and not is_own_answer(row)},
     )
     window = rows_in_window(identity_rows, scope_session_ids, live_messages)
     # An own answer is only a copy, so it goes behind the messages of the window too.

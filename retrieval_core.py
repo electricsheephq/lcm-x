@@ -1068,12 +1068,13 @@ def fuse_candidates(
 
 def apply_prior(
     entries: list[dict[str, Any]], scope_ids: set[str], now: float, bias: float,
-    *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR, same_place: Collection[str] = (),
+    *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR, same_place: Collection[int] = (),
 ) -> list[dict[str, Any]]:
     """Return scope/recency-ranked entries using the caller's explicit clock.
 
-    ``same_place`` names the other chats of the messenger place that is asked from. The preference for ``scope_ids`` never
-    lifts an older hit above a newer one from there that stands higher without it: that would put a changed decision last.
+    ``same_place``: the messages of the messenger place that is asked from, whatever chat there they are in. The preference
+    for ``scope_ids`` never lifts an older hit above a newer one of them that stands higher without it: a changed decision
+    would stand behind the old one.
 
     Scores and order change only on fresh entry dictionaries; source hits and
     input entries are retained unchanged. No clock or store is read here.
@@ -1084,7 +1085,7 @@ def apply_prior(
     #    conversation-scope session set, not a single session-id equality, so a
     #    mid-conversation session rotation keeps the boost (SCOPE-1). --
     ordered = [dict(entry) for entry in entries]
-    preferred, others = [], []
+    preferred, others, taken = [], [], set()
     for entry in ordered:
         hit = entry["hit"]
         rank_score = float(entry.get("rrf_score", 0.0))
@@ -1092,12 +1093,18 @@ def apply_prior(
         stamp = entry.get("_prior_timestamp", hit.get("timestamp"))
         recency = _lcm_recall_recency_boost(stamp, now=now, floor=recency_floor)
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
-        if same_place and (is_current or hit.get("session_id") in same_place):
-            (preferred if is_current else others).append((entry, _seconds(stamp), rank_score * recency))
-    for entry, stamp, plain in preferred:
-        newer = min((score for _, later, score in others if later > stamp and score > plain), default=None)
-        if newer is not None and entry["_final_score"] >= newer:
-            entry["_final_score"] = math.nextafter(newer, 0.0)  # behind all of them, never lower than without the preference
+        if is_current:
+            preferred.append((entry, _seconds(stamp), rank_score * recency))
+        elif hit.get("store_id") in same_place:
+            others.append((_seconds(stamp), rank_score * recency))
+    for entry, stamp, plain in sorted(preferred, key=lambda found: -found[0]["_final_score"]) if others else ():
+        newer = min((score for later, score in others if later > stamp > 0 and score > plain), default=math.inf)
+        if entry["_final_score"] >= newer:  # behind all of them, but not lower than without the preference
+            newer = math.nextafter(newer, 0.0)
+            while newer in taken:  # the preferred ones keep their order among themselves
+                newer = math.nextafter(newer, 0.0)
+            taken.add(newer)
+            entry["_final_score"] = newer
     ordered.sort(
         key=lambda entry: (
             -float(entry["_final_score"]),
