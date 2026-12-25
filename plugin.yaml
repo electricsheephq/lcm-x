@@ -13,7 +13,6 @@ config_schema:
 provides_tools:
   - lcm_grep
   - lcm_recall
-  - lcm_query_state
   - lcm_compute
   - lcm_compile_evidence
   - lcm_evidence_pack
@@ -26,7 +25,6 @@ provides_tools:
   - lcm_status
   - lcm_inspect
   - lcm_doctor
-  - lcm_memory
 provides_middleware:
   - llm_request
 provides_hooks:

@@ -380,34 +380,6 @@ def test_shutdown_attempts_all_cleanup_and_remains_retryable_after_failure(tmp_p
 
 
 
-def test_assertion_store_is_default_off_and_closes_when_enabled(tmp_path):
-    disabled_db = tmp_path / "assertions-disabled.db"
-    disabled = LCMEngine(config=LCMConfig(database_path=str(disabled_db)))
-    try:
-        assert disabled._assertions is None
-        assert disabled._store._conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'lcm_assertion%'"
-        ).fetchone()[0] == 0
-    finally:
-        disabled.shutdown()
-
-    enabled_db = tmp_path / "assertions-enabled.db"
-    enabled = LCMEngine(
-        config=LCMConfig(
-            database_path=str(enabled_db),
-            assertions_enabled=True,
-        )
-    )
-    assertion_store = enabled._assertions
-    assert assertion_store is not None
-    assert assertion_store.db_path == enabled._store.db_path == enabled_db
-
-    enabled.shutdown()
-
-    assert assertion_store._conn is None
-
-
-
 def test_discord_short_turn_ingest_preserves_conversation_id(tmp_path):
     config = LCMConfig(database_path=str(tmp_path / "discord-lanes.db"))
     engine = LCMEngine(config=config)
@@ -529,37 +501,6 @@ def test_reused_engine_rebinds_storage_when_hermes_home_changes(tmp_path):
 
         assert rows_a == [("session-a", "message from profile a")]
         assert rows_b == [("session-b", "message from profile b")]
-    finally:
-        engine.shutdown()
-
-
-
-def test_assertion_store_rebinds_with_profile_home(tmp_path):
-    home_a = tmp_path / "assertion-profile-a"
-    home_b = tmp_path / "assertion-profile-b"
-    config = LCMConfig(database_path="", assertions_enabled=True)
-    engine = LCMEngine(config=config, hermes_home=str(home_a))
-    try:
-        first_store = engine._assertions
-        assert first_store is not None
-        assert first_store.db_path == engine._store.db_path == home_a / "lcm.db"
-
-        engine.on_session_start(
-            "session-b",
-            hermes_home=str(home_b),
-            platform="cli",
-            context_length=200_000,
-        )
-
-        assert first_store._conn is None
-        assert engine._assertions is not None
-        assert engine._assertions.db_path == engine._store.db_path == home_b / "lcm.db"
-        for db_path in (home_a / "lcm.db", home_b / "lcm.db"):
-            with sqlite3.connect(db_path) as conn:
-                assert conn.execute(
-                    "SELECT COUNT(*) FROM sqlite_master "
-                    "WHERE type='table' AND name='lcm_assertions'"
-                ).fetchone()[0] == 1
     finally:
         engine.shutdown()
 

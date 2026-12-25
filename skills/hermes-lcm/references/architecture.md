@@ -13,7 +13,7 @@ Stable runtime identity and a later main checkout are separate proof planes.
 4. Context assembly combines selected summaries with a protected fresh raw tail.
 5. Recall tools recover exact source rows or bounded expanded context when summaries are insufficient.
 
-Raw messages are source truth. Summary nodes, embeddings, temporal rollups, query views, and assertions are derived and rebuildable layers with explicit provenance.
+Raw messages are source truth. Summary nodes, embeddings, temporal rollups, and query views are derived and rebuildable layers with explicit provenance.
 
 Interrupted `on_turn_complete` callbacks persist rows only when the bound engine
 proves the incoming replay prefix belongs to its session under the stable-use
@@ -128,9 +128,8 @@ The ready queue admits 64 databases and retains up to 64 overflow databases for 
 
 ## V4 derived state
 
-The V4 branch adds same-database, default-off assertion/query-view state and provider-neutral reasoning/evidence components. They remain subordinate to raw messages:
+The V4 branch adds same-database, default-off query-view state and provider-neutral reasoning/evidence components. They remain subordinate to raw messages:
 
-- assertions require exact message IDs, spans, quotes, and lifecycle provenance;
 - query views cache evidence dependencies and coverage, never final prose;
 - computation validates exact operands and emits an immutable trace;
 - evidence packs return bounded evidence/computation, not an authoritative answer.

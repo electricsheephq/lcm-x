@@ -18,6 +18,7 @@ import pytest
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 from bench.instruments.memory_experiment import asof, check, fixture, run
+from tests.legacy_facts import add_assertion_tables, add_entity_tables
 
 REPO = Path(__file__).resolve().parents[4]
 WORDS = list(fixture.MARKERS.values())
@@ -1258,8 +1259,8 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
             ensure_message_copy_table(store.connection)
         mark_copies(store)
         for ensure in (db_bootstrap.ensure_temporal_rollup_tables, db_bootstrap.ensure_embedding_tables,
-                       db_bootstrap.ensure_chunk_tables, db_bootstrap.ensure_assertion_tables,
-                       db_bootstrap.ensure_entity_tables):
+                       db_bootstrap.ensure_chunk_tables, add_assertion_tables,
+                       add_entity_tables):
             ensure(store.connection)
         store.connection.commit()
     with closing(sqlite3.connect(db)) as conn:

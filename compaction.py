@@ -121,7 +121,6 @@ _hidden_leaf_sizing = ContextVar("_hidden_leaf_sizing", default=None)
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
-_EXTRACTION_HEADROOM_SECONDS = 2.0  # overhead between the extraction timeout and the next admit
 _MAX_COVER_NOTES_PER_PASS = 8
 _HIDDEN_LEAF_MAX_TOKENS = 80_000  # Upper target for a leaf made entirely of hidden rows.
 _MAX_TAKEN_BACK_ROWS = 2_000  # #3802: how many stored rows that left the list a replayed run is read past
@@ -1687,12 +1686,12 @@ class CompactionMixin:
             return
         spans = trace.spans
         spans.setdefault("pre_loop", total)  # the phase ended before the leaf loop
-        accounted = spans["pre_loop"] + sum(trace.steps.values()) + spans.get("extraction", 0.0)
+        accounted = spans["pre_loop"] + sum(trace.steps.values())
         logger.warning(
             "LCM pre-leaf phase ran past the hard bound: total=%.1fs (budget %gs) reached=%s; steps: %s; spans: %s "
             "lock_wait=%.1fs; unaccounted=%.1fs; slow_sql=%d/%.1fs slowest=%.1fs \"%s\"",
             total, budget.hard, reached, ", ".join(f"{step}={sec:.1f}s" for step, sec in trace.steps.items()) or "none",
-            " ".join(f"{name}={spans.get(name, 0.0):.1f}s" for name in ("pre_loop", "ingest", "condensation", "extraction")),
+            " ".join(f"{name}={spans.get(name, 0.0):.1f}s" for name in ("pre_loop", "ingest", "condensation")),
             trace.lock_wait, max(0.0, total - accounted), trace.slow_count, trace.slow_seconds, trace.slowest,
             trace.slowest_sql,
         )
@@ -4323,10 +4322,9 @@ class CompactionMixin:
 
     def _admit_foreground_leaf_call(self, state: _CompressionState, leaf_passes: int) -> bool:
         if state.budget.progress:
-            if leaf_passes == 0 and not self._config.extraction_enabled:
+            if leaf_passes == 0:
                 # #2955: only a leaf takes messages out of the prompt. After merges alone the next turn would compact
-                # again, so the soft target does not stop the first leaf; the hard bound does. An extraction call
-                # before the leaf needs that time itself.
+                # again, so the soft target does not stop the first leaf; the hard bound does.
                 state.budget.first_leaf_owed = True
             try:  # #605: no pass work for a later leaf whose call could not start (sweep on or off)
                 state.budget.admit(self._primary_summary_route())
@@ -5342,36 +5340,6 @@ class CompactionMixin:
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
             promoting = state.preparing_promotion and leaf.prepared is not None
-            # Pre-compaction extraction: best-effort, never blocks compaction.
-            # Use the same dependency-filtered view as summarization so ignored
-            # turns cannot leak through derived assistant/tool replies.
-            if self._config.extraction_enabled:
-                # #1122: reserve the next admit's floor/estimate and timeout-handling overhead.
-                est = state.budget.estimate(self._primary_summary_route())
-                extraction_deadline = (
-                    state.budget.usable_deadline
-                    - max(est, _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS)
-                    - _EXTRACTION_HEADROOM_SECONDS
-                )
-                if state.budget.progress and state.budget.soft > 0:
-                    extraction_deadline = min(
-                        extraction_deadline, state.budget.t0 + state.budget.soft - est - _EXTRACTION_HEADROOM_SECONDS
-                    )
-                extraction_deadline = min(extraction_deadline, state.sweep_deadline)
-                span_started = time.monotonic()
-                try:
-                    self._run_pre_compaction_extraction(leaf.summary_input_chunk, deadline=extraction_deadline)
-                finally:
-                    self._pre_leaf_span("extraction", span_started)
-            if bool(
-                getattr(
-                    self._config,
-                    "assertion_extraction_enabled",
-                    False,
-                )
-            ):
-                self._schedule_pre_compaction_assertions(leaf.summary_input_chunk)
-
             if not promoting:
                 self._end_pre_leaf_phase(state.budget, "first_leaf")
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
@@ -5796,7 +5764,6 @@ class CompactionMixin:
         if not getattr(self._config, "cover_notes_enabled", False):
             return None
         if (state.no_call_only or (state.window_reset is not None and state.window_reset.masked)
-                or self._config.extraction_enabled or self._config.assertion_extraction_enabled
                 or state.cover_notes_written >= _MAX_COVER_NOTES_PER_PASS or not self._summary_route_available()):
             return None
         full_map = self._compress_run.store_ids_by_message_id
@@ -6240,8 +6207,7 @@ class CompactionMixin:
             budget = (self._working_leaf_chunk_tokens(0) if self._stamp_budget_enabled()
                       else max(1, int(self._config.leaf_chunk_tokens)))
         hidden_budget = None
-        if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
-                and not (self._config.extraction_enabled or self._config.assertion_extraction_enabled)):
+        if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)):
             sizing = _hidden_leaf_sizing.set(leaf)
             try:
                 target = self._larger_hidden_leaf_tokens(budget)
@@ -6498,7 +6464,7 @@ class CompactionMixin:
         condensation_topic = focus_topic
         promotion_frontier = None
         prepared_key = None
-        if (state.prep_enabled and not self._config.extraction_enabled
+        if (state.prep_enabled
                 and threshold_full_sweep_active and other_window_conflict is None
                 and self._session_id and self._conversation_id):
             prepared_key = (self._store.db_path, self._conversation_id)

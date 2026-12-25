@@ -490,7 +490,7 @@ def test_finish_phase_callbacks_preserve_auxiliary_at_host_depth(
         assert max(distance for row in distances.values() for distance in row.values()) < 28
 
 
-@pytest.mark.parametrize("path", ["live", "prepared", "dependent", "extraction"])
+@pytest.mark.parametrize("path", ["live", "prepared", "dependent"])
 def test_leaf_summary_and_publication_callbacks_at_host_depth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
 ) -> None:
@@ -522,7 +522,7 @@ def test_leaf_summary_and_publication_callbacks_at_host_depth(
     settings = dict(fresh_tail_count=2, fresh_tail_max_tokens=0, leaf_chunk_tokens=800,
                     context_threshold=0.001, max_assembly_tokens=100000, summary_model="trace-model",
                     threshold_full_sweep_enabled=False, embeddings_enabled=False, temporal_rollups_enabled=False,
-                    large_output_externalization_enabled=False, extraction_enabled=path == "extraction",
+                    large_output_externalization_enabled=False,
                     background_leaf_prep_enabled=path == "prepared")
     if path == "prepared":
         settings.update(context_threshold=0.75, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000,
@@ -624,7 +624,7 @@ def test_leaf_summary_and_publication_callbacks_at_host_depth(
         finally:
             sys.setprofile(previous)
         required = {"live": "L4:_summarize_leaf_chunk_with_rescue", "prepared": "L4:summarize",
-                    "dependent": "L4:count_messages_tokens", "extraction": "L4:_run_pre_compaction_extraction"}
+                    "dependent": "L4:count_messages_tokens"}
         assert required[path] in distances
         assert "L5:count_messages_tokens" in distances
         print(json.dumps(dict(path=path, distances=distances, paths=paths), sort_keys=True))
@@ -810,7 +810,7 @@ def test_leaf_selection_and_input_callbacks_at_host_depth(
     settings = dict(fresh_tail_count=2, fresh_tail_max_tokens=0, leaf_chunk_tokens=800,
                     context_threshold=0.001, max_assembly_tokens=100000, summary_model="trace-model",
                     threshold_full_sweep_enabled=False, embeddings_enabled=False, temporal_rollups_enabled=False,
-                    large_output_externalization_enabled=False, extraction_enabled=path == "extraction",
+                    large_output_externalization_enabled=False,
                     background_leaf_prep_enabled=path == "prepared")
     if path == "prepared":
         settings.update(context_threshold=0.75, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000,

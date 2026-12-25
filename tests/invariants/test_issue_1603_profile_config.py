@@ -466,9 +466,6 @@ def scheduled_profiles(host, load_profile, tmp_path, monkeypatch, api):
             "LCM_EMBEDDINGS_ENABLED": "false",
             "LCM_EMBEDDING_PROVIDER": "voyage",
             "LCM_EMBEDDING_MODEL": "voyage-4",
-            "LCM_ASSERTIONS_ENABLED": "true",
-            "LCM_ASSERTION_EXTRACTION_ENABLED": "true",
-            "LCM_ASSERTION_EXTRACTION_MODEL": f"fixture/{name}",
         }
         home.mkdir()
         (home / ".env").write_text("\n".join(f"{key}={value}" for key, value in mapping.items()))
@@ -809,30 +806,6 @@ def test_profile_bound_resets_lcm_turn_state(host, scheduled_profiles):
         assert worker.submit(wrapped).result(timeout=3) == ("fixture-B", None, True)
     finally:
         worker.shutdown()
-
-
-def test_assertion_worker_profile_model(host, scheduled_profiles, monkeypatch):
-    module, engine, home, mapping = scheduled_profiles
-    config = importlib.import_module(module.__name__ + ".config")
-    extraction = importlib.import_module(module.__name__ + ".assertion_extraction")
-    seen = []
-
-    def model_call(prompt, model, timeout):
-        seen.append((model, config.lcm_env_get("LCM_ASSERTION_EXTRACTION_MODEL")))
-        source = json.loads(prompt.split("EXACT_SOURCE:\n", 1)[1])
-        return json.dumps({"schema_version": 1, "source_store_id": source["store_id"],
-                           "source_content_sha256": source["content_sha256"],
-                           "assertions": [], "relations": []}), 0, 0
-
-    monkeypatch.setattr(extraction, "_call_structured_assertion_llm", model_call)
-    engine._session_id = "fixture-session"
-    messages = [{"role": "user", "content": "I prefer tea."}]
-    engine._store.append(engine._session_id, messages[0])
-    with host.bind(home, mapping):
-        assert engine._schedule_pre_compaction_assertions(messages)
-    assert engine._assertion_extraction_idle.wait(3)
-    assert seen == [("fixture/B", "fixture/B")]
-    assert engine._assertion_extraction_sources_failed == 0
 
 
 def test_routed_read_without_the_host_home_accessor_fails_closed(host, load_profile, tmp_path, monkeypatch):

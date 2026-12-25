@@ -16,8 +16,6 @@ import math
 import re
 from typing import Any, Literal, Mapping, Sequence
 
-from .assertion_state import query_assertion_state
-from .assertion_store import AssertionStore
 from .store import MessageStore, get_recall_message
 
 
@@ -163,15 +161,6 @@ class GroundedEvidence:
     key: str | None
     label: str | None
     evidence_date: date | None
-    assertion_id: str | None
-    assertion_kind: str | None
-    subject_key: str | None
-    predicate_key: str | None
-    scope_key: str | None
-    active: bool | None
-    unresolved_conflict: bool | None
-    group_active_assertion_ids: tuple[str, ...]
-    group_state_truncated: bool
 
 
 @dataclass(frozen=True)
@@ -727,67 +716,24 @@ def _ground_one(
     raw: Any,
     *,
     messages: MessageStore,
-    assertions: AssertionStore | None,
     as_of: float | None,
     session_dates: Mapping[str, Any] | None,
     withhold_mixed: bool = True,
 ) -> tuple[GroundedEvidence | None, str | None]:
     if not isinstance(raw, dict):
         return None, "each operand must be an object"
-    assertion_id = str(raw.get("assertion_id") or "").strip().casefold() or None
-    assertion_row: dict[str, Any] | None = None
-    active: bool | None = None
-    conflict: bool | None = None
-    group_active_ids: tuple[str, ...] = ()
-    group_truncated = False
-    if assertion_id:
-        if assertions is None:
-            return None, "assertion_id requires the V4 assertion store"
-        try:
-            rows = assertions.query_assertions(
-                assertion_id=assertion_id,
-                as_of=as_of,
-                limit=1,
-            )
-        except ValueError as exc:
-            return None, str(exc)
-        if not rows:
-            return None, "assertion_id is missing or source-invalidated"
-        assertion_row = rows[0]
-        store_id = int(assertion_row["source_store_id"])
-        span_start = int(assertion_row["source_span_start"])
-        span_end = int(assertion_row["source_span_end"])
-        quote = str(assertion_row["source_quote"])
-        state = query_assertion_state(
-            assertions,
-            subject_key=str(assertion_row["subject_key"]),
-            predicate_key=str(assertion_row["predicate_key"]),
-            kinds=[str(assertion_row["kind"])],
-            scope_key=str(assertion_row["scope_key"]),
-            as_of=as_of,
-            limit=500,
-        )
-        state_row = next(
-            (row for row in state.assertions if row["assertion_id"] == assertion_id),
-            None,
-        )
-        if state_row is None:
-            return None, "assertion state is unavailable"
-        active = bool(state_row["active"])
-        conflict = bool(state_row["unresolved_conflict"])
-        group_active_ids = state.active_assertion_ids or ()
-        group_truncated = state.assertions_truncated or state.relations_truncated
-    else:
-        for field in ("store_id", "span_start", "span_end", "quote"):
-            if field not in raw:
-                return None, "raw operands require store_id, span_start, span_end, and quote"
-        try:
-            store_id = int(raw["store_id"])
-            span_start = int(raw["span_start"])
-            span_end = int(raw["span_end"])
-        except (TypeError, ValueError, OverflowError):
-            return None, "raw operand refs require integer store_id/span offsets"
-        quote = str(raw.get("quote") or "")
+    if str(raw.get("assertion_id") or "").strip():
+        return None, "assertion_id requires the V4 assertion store"  # removed in v0.36.0 (#1246)
+    for field in ("store_id", "span_start", "span_end", "quote"):
+        if field not in raw:
+            return None, "raw operands require store_id, span_start, span_end, and quote"
+    try:
+        store_id = int(raw["store_id"])
+        span_start = int(raw["span_start"])
+        span_end = int(raw["span_end"])
+    except (TypeError, ValueError, OverflowError):
+        return None, "raw operand refs require integer store_id/span offsets"
+    quote = str(raw.get("quote") or "")
 
     if not quote or len(quote) > _MAX_QUOTE_CHARS:
         return None, f"operand quote must contain 1..{_MAX_QUOTE_CHARS} characters"
@@ -799,22 +745,6 @@ def _ground_one(
         return None, "operand span is outside the exact source row"
     if content[span_start:span_end] != quote:
         return None, "operand quote does not match the exact source span"
-    if assertion_row is not None:
-        supplied_ref = any(field in raw for field in ("store_id", "span_start", "span_end", "quote"))
-        if supplied_ref:
-            try:
-                supplied_store_id = int(raw.get("store_id", store_id))
-                supplied_span_start = int(raw.get("span_start", span_start))
-                supplied_span_end = int(raw.get("span_end", span_end))
-            except (TypeError, ValueError, OverflowError):
-                return None, "assertion_id supplied ref requires integer store_id/span offsets"
-            if (
-                supplied_store_id != store_id
-                or supplied_span_start != span_start
-                or supplied_span_end != span_end
-                or str(raw.get("quote", quote)) != quote
-            ):
-                return None, "assertion_id and supplied exact ref disagree"
 
     value = raw.get("value")
     if isinstance(value, bool) or not isinstance(value, (int, float, str, type(None))):
@@ -847,10 +777,7 @@ def _ground_one(
         if not _quote_supports_key(quote, key):
             return None, "canonical key is not token-supported by its exact quote"
 
-    assertion_day = None
-    if assertion_row is not None:
-        assertion_day = _day_from_epoch(assertion_row.get("event_at"))
-    evidence_day = assertion_day
+    evidence_day = None
 
     source_observed_at = stored.get("observed_at")
     trusted_session_date = (session_dates or {}).get(
@@ -883,14 +810,14 @@ def _ground_one(
         if supplied_date and supplied_date != str(resolved.get("event_date") or ""):
             return None, "occurrence_time date is not supported by the exact quote"
         occurrence_day = _parse_day(str(resolved.get("event_date") or ""))
-        evidence_day = occurrence_day or evidence_day
+        evidence_day = occurrence_day
 
     raw_date = str(raw.get("date") or "").strip()
     if raw_date:
         claimed_day = _parse_day(raw_date)
         if claimed_day is None:
             return None, f"date {raw_date!r} is invalid or timezone-ambiguous"
-        if claimed_day not in {assertion_day, occurrence_day} and not _quote_supports_day(
+        if claimed_day != occurrence_day and not _quote_supports_day(
             quote, claimed_day, raw_date
         ):
             return None, f"date {raw_date!r} is not supported by metadata or exact quote"
@@ -898,15 +825,7 @@ def _ground_one(
 
     if as_of is not None:
         source_observation_grounded = False
-        if assertion_row is not None:
-            try:
-                assertion_observed_at = float(assertion_row.get("observed_at"))
-            except (TypeError, ValueError, OverflowError):
-                return None, "assertion observation timestamp is invalid"
-            if not math.isfinite(assertion_observed_at) or assertion_observed_at > as_of:
-                return None, "assertion was observed after the question-date boundary"
-            source_observation_grounded = True
-        elif stored.get("observed_at") is not None:
+        if stored.get("observed_at") is not None:
             try:
                 stored_observed_at = float(stored.get("observed_at"))
             except (TypeError, ValueError, OverflowError):
@@ -952,15 +871,6 @@ def _ground_one(
         key=key,
         label=label,
         evidence_date=evidence_day,
-        assertion_id=assertion_id,
-        assertion_kind=str(assertion_row["kind"]) if assertion_row else None,
-        subject_key=str(assertion_row["subject_key"]) if assertion_row else None,
-        predicate_key=str(assertion_row["predicate_key"]) if assertion_row else None,
-        scope_key=str(assertion_row["scope_key"]) if assertion_row else None,
-        active=active,
-        unresolved_conflict=conflict,
-        group_active_assertion_ids=group_active_ids,
-        group_state_truncated=group_truncated,
     ), None
 
 
@@ -968,7 +878,6 @@ def ground_evidence(
     raw_operands: Any,
     *,
     messages: MessageStore,
-    assertions: AssertionStore | None,
     as_of: float | None = None,
     session_dates: Mapping[str, Any] | None = None,
     withhold_mixed: bool = True,
@@ -984,7 +893,6 @@ def ground_evidence(
         operand, error = _ground_one(
             raw,
             messages=messages,
-            assertions=assertions,
             as_of=as_of,
             session_dates=session_dates,
             withhold_mixed=withhold_mixed,
@@ -1479,67 +1387,9 @@ def execute_plan(
             entities=projected_labels,
         )
 
-    if any(operand.assertion_id is None for operand in selected):
-        return ComputationDecision(
-            "fallback", reason="latest_fact requires typed assertion operands"
-        )
-    identities = {
-        (
-            operand.subject_key,
-            operand.predicate_key,
-            operand.scope_key,
-            operand.assertion_kind,
-        )
-        for operand in selected
-    }
-    if len(identities) != 1:
-        return ComputationDecision(
-            "fallback",
-            reason="latest_fact operands must share subject, predicate, scope, and kind",
-        )
-    if any(operand.group_state_truncated for operand in selected):
-        return ComputationDecision(
-            "fallback", reason="latest_fact state was truncated and is not safely complete"
-        )
-    active_ids = set().union(
-        *(set(operand.group_active_assertion_ids) for operand in selected)
-    )
-    selected_ids = {operand.assertion_id for operand in selected}
-    if not active_ids.issubset(selected_ids):
-        return ComputationDecision(
-            "fallback", reason="latest_fact operands omit active typed state candidates"
-        )
-    if any(operand.unresolved_conflict for operand in selected if operand.active):
-        return ComputationDecision(
-            "fallback", reason="latest_fact has unresolved conflicting active state"
-        )
-    active = [operand for operand in selected if operand.active]
-    if not active or any(operand.evidence_date is None for operand in active):
-        return ComputationDecision(
-            "fallback", reason="latest_fact requires dated active typed state"
-        )
-    latest_day = max(operand.evidence_date for operand in active)  # type: ignore[type-var]
-    latest = [operand for operand in active if operand.evidence_date == latest_day]
-    latest_values = {str(operand.value) for operand in latest}
-    if len(latest_values) != 1:
-        return ComputationDecision(
-            "fallback", reason="latest_fact has multiple values at the latest timestamp"
-        )
-    chosen = latest[0]
-    if chosen.value is None:
-        return ComputationDecision("fallback", reason="latest_fact value is missing")
-    result = (
-        _format_quantity(float(chosen.value), chosen.unit)
-        if isinstance(chosen.value, (int, float))
-        else str(chosen.value)
-    )
-    return _trace(
-        plan,
-        selected,
-        result=result,
-        result_value=chosen.value,
-        unit=chosen.unit,
-        steps=[f"Selected the only non-conflicting active state dated {latest_day.isoformat()}"],
+    # Typed facts were removed in v0.36.0 (#1246); the operation keeps its answer from before.
+    return ComputationDecision(
+        "fallback", reason="latest_fact requires typed assertion operands"
     )
 
 

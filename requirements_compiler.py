@@ -1293,7 +1293,6 @@ def _compute(
     grounding = ground_evidence(
         raw_operands,
         messages=engine._store,
-        assertions=getattr(engine, "_assertions", None),
         as_of=question_date_as_of_epoch(contract.question_as_of),
         session_dates=getattr(engine, "_session_occurrence_dates", None),
         withhold_mixed=_date_dependent(contract),
@@ -1982,7 +1981,6 @@ def _finite_enumeration(
     grounding = ground_evidence(
         raw_operands,
         messages=engine._store,
-        assertions=getattr(engine, "_assertions", None),
         as_of=question_date_as_of_epoch(contract.question_as_of),
         session_dates=getattr(engine, "_session_occurrence_dates", None),
         withhold_mixed=_date_dependent(contract),

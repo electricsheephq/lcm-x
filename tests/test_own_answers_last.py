@@ -410,17 +410,7 @@ def test_a_saved_own_answer_keeps_the_last_place_only_when_it_found_the_words(ar
         assert (hits[9] == ref) is found and not any("_found" in hit for hit in result["results"])
 
 
-def test_lcm_memory_counts_every_mention_when_own_answers_fill_its_window(engine):
-    engine.on_session_start("one", conversation_id="one", context_length=200_000)
-    message = engine._store.append("one", {"role": "user", "content": CHINESE})
-    crowd(engine, 1000, CHINESE + CHINESE, "one")
-    engine._config.entities_enabled = True
-    card = json.loads(tools.lcm_memory({"action": "lookup", "name": "蓝色石头", "limit": 3}, engine=engine))
-    assert card["mention_count"] == 1001
-    assert card["sessions"][0]["snippets"][0]["store_id"] == message
-
-
-def test_lcm_expand_query_and_lcm_memory_take_messages_first(engine):
+def test_lcm_expand_query_takes_messages_first(engine):
     for session in ("one", "two"):
         crowd(engine, 8, FACT["en"], session)
     message = engine._store.append("two", {"role": "user", "content": FACT["en"] + ". " + "More words follow. " * 30})
@@ -430,14 +420,11 @@ def test_lcm_expand_query_and_lcm_memory_take_messages_first(engine):
     _, rows = expand_query_tools._retrieve_expand_query_matches(
         engine=engine, query="key shed", raw_node_ids=[], session_ids=["one", "two"], max_results=4)
     assert {row["store_id"] for row in rows[:2]} == {message, opened} and len(rows) == 4
-    engine._config.entities_enabled = True
-    card = json.loads(tools.lcm_memory({"action": "lookup", "name": "shed", "limit": 3}, engine=engine))
-    assert card["mention_count"] == 18
-    assert message in [snippet["store_id"] for found in card["sessions"] for snippet in found["snippets"]]
 
 
 NAMES = [None, "", "terminal", "lcm_recall", "lcm_status", "lcm_of", "xlcm_recall", "LCM_RECALL", "mcp__lcm__lcm_recall",
-         "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm__other", "mcp__math__lcm_gcd", "mcp_lcm_recall", "mcp__lcm_grep"]
+         "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm__other", "mcp__math__lcm_gcd", "mcp_lcm_recall", "mcp__lcm_grep",
+         "lcm_memory", "mcp__lcm-x__lcm_memory", "lcm_query_state"]  # removed in v0.36.0; older chats hold their answers
 
 
 def test_the_rule_in_sql_and_in_python_is_one(engine):
@@ -452,6 +439,7 @@ def test_the_rule_in_sql_and_in_python_is_one(engine):
                 f"SELECT {_own_answer_sql(prefix)} FROM (SELECT ? AS role, ? AS tool_name, ? AS content) m", tuple(row.values())).fetchone()[0]
             assert in_sql == is_own_answer(row), row
     assert {row["tool_name"] for row in rows if is_own_answer(row)} == {
-        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep", *served}
+        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep",
+        "lcm_memory", "mcp__lcm-x__lcm_memory", "lcm_query_state", *served}
     assert not any(is_own_answer(row) for row in rows if row["content"] in (opened, wrapped))
     assert all(is_own_answer({"role": "tool", "tool_name": spec.name}) for spec in TOOL_REGISTRY)

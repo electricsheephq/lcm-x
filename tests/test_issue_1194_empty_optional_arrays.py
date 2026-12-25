@@ -27,8 +27,6 @@ def _engine(tmp_path: Path, name: str = "lcm.db") -> LCMEngine:
         config=LCMConfig(
             database_path=str(tmp_path / name),
             embeddings_enabled=False,
-            assertions_enabled=True,
-            entities_enabled=True,
             adaptive_retrieval_enabled=True,
             large_output_externalization_enabled=True,
             large_output_externalization_threshold_chars=200,
@@ -108,7 +106,6 @@ def _proposal(**fields):
 
 # (tool, base args, path of the optional array parameter, documented exception or None)
 _CASES = [
-    ("lcm_memory", {"action": "lookup", "name": "kanban"}, ("aliases",), None),
     ("lcm_grep", {"query": "kanban"}, ("externalized_refs",), None),
     (
         "lcm_grep",
@@ -128,7 +125,6 @@ _CASES = [
         "seen_refs schema: supplied with detail='answer_ready' it is the delta cursor "
         "(exact-ref-delta-v1); omitting it preserves the baseline response bytes",
     ),
-    ("lcm_query_state", {"subject_key": "user:self"}, ("kinds",), None),
     ("lcm_load_session", {"session_id": CURRENT}, ("roles",), None),
     (
         "lcm_expand_query",
@@ -312,13 +308,8 @@ def test_grep_non_empty_externalized_refs_with_history_scope_still_errors(seeded
     assert payload == {"error": "externalized_refs requires content_scope=externalized or both"}
 
 
-def test_query_state_and_expand_query_still_reject_malformed_arrays(seeded):
+def test_expand_query_still_rejects_malformed_arrays(seeded):
     engine, _seed_data = seeded
-    kinds = json.loads(
-        engine.handle_tool_call(
-            "lcm_query_state", {"subject_key": "user:self", "kinds": "fact"}
-        )
-    )
     session_ids = json.loads(
         engine.handle_tool_call(
             "lcm_expand_query",
@@ -326,7 +317,6 @@ def test_query_state_and_expand_query_still_reject_malformed_arrays(seeded):
         )
     )
 
-    assert kinds == {"error": "kinds must be a non-empty array"}
     assert session_ids == {"error": "session_ids must be a non-empty array of strings"}
 
 
@@ -470,6 +460,5 @@ def test_bundled_reference_documents_empty_array_contract():
     externalized_note = source.split('- `externalized_refs` is optional,', 1)[1].split('\n\n', 1)[0]
     assert '- `externalized_refs` is optional,' + externalized_note in reference
     note = reference.split('## Empty optional arrays\n', 1)[1].split('\n## ', 1)[0]
-    assert all(f'`{arg}' in note for arg in ('externalized_refs', 'lcm_query_state(kinds=[]',
-                                          'lcm_expand_query(session_ids=[]', 'seen_refs=[]'))
+    assert all(f'`{arg}' in note for arg in ('externalized_refs', 'lcm_expand_query(session_ids=[]', 'seen_refs=[]'))
     assert "`detail='answer_ready'`" in note and 'cursor contract, even when empty' in note

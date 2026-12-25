@@ -81,7 +81,6 @@ SCENARIOS = (
     Scenario("leaf-phase-dependent", shape="dependent-only", setup="dependent-leaf",
              overrides=(("leaf_chunk_tokens", 1),)),
     Scenario("leaf-phase-no-call-stop", mode="open-circuit"),
-    Scenario("leaf-phase-soft-extraction", sweep=True, overrides=(("extraction_enabled", True),)),
     Scenario("leaf-phase-budget-after-leaf", mode="timeout-after-leaf", sweep=True),
     Scenario("leaf-phase-raise-cleanup", mode="cancel-first"),
     Scenario("leaf-phase-lineage-moved", mode="move-lineage"),
@@ -274,9 +273,6 @@ SCENARIOS = (
         ("fresh_tail_count", 8), ("max_assembly_tokens", 10))),
     Scenario("objective-without-cap", shape="objective", overrides=(
         ("fresh_tail_count", 8), ("max_assembly_tokens", 0))),
-    Scenario("optional-extraction-host-unavailable", overrides=(
-        ("extraction_enabled", True), ("dynamic_leaf_chunk_enabled", True),
-        ("assertion_extraction_enabled", True))),
     Scenario("unattributed-rotated-history", setup="rotated", retry=True,
              overrides=(("fresh_tail_pressure_yield_enabled", False),)),
     Scenario("prepared-leaf-promotion", setup="prepared", sweep=True, force=False,
@@ -320,7 +316,7 @@ SCENARIOS = (
                ("dynamic_leaf_chunk_enabled", dynamic), ("survival_fit", False)))
       for dynamic in (False, True)),
     Scenario("selection-unattributed", setup="rotated", retry=True,
-             overrides=(("fresh_tail_pressure_yield_enabled", False), ("extraction_enabled", True))),
+             overrides=(("fresh_tail_pressure_yield_enabled", False),)),
 
     Scenario("selection-prepared-input-price-change", setup="prepared-input-price-change", force=False,
              current_tokens=150000, overrides=(("background_leaf_prep_enabled", True),
@@ -523,10 +519,8 @@ OBSERVED_ATTRIBUTES = (
     "_remember_generated_ignored_dependent_reply",
     "_replay_occurrences",
     "_retained_escape_enabled",
-    "_run_pre_compaction_extraction",
     "_run_threshold_sweep_condensation",
     "_sanitize_active_context_messages",
-    "_schedule_pre_compaction_assertions",
     "_select_oldest_leaf_chunk",
     "_serialize_messages_with_clip",
     "_session_id",
@@ -927,7 +921,7 @@ def leaf_selection_probe(engine: Any, case: Scenario, provider: Any, events: Tra
     source = ast.parse(inspect.getsource(compaction))
     selected_lines = {node.lineno for node in ast.walk(source) if isinstance(node, ast.Assign)
                       and any(isinstance(t, ast.Attribute) and t.attr == "selected" for t in node.targets)}
-    counts = {"selected": 0, "chunks": 0, "match": 0, "matched": 0, "refused": 0, "extraction": 0, "matched_input": 0, "split_input": 0, "rerun": 0}
+    counts = {"selected": 0, "chunks": 0, "match": 0, "matched": 0, "refused": 0, "matched_input": 0, "split_input": 0, "rerun": 0}
     rejections: list[str] = []
     pending_rerun: list[int] = []
     provider_calls = provider.calls
@@ -983,11 +977,9 @@ def leaf_selection_probe(engine: Any, case: Scenario, provider: Any, events: Tra
             if frame.f_back.f_code.co_name in {"_compress_impl", "_prepare_leaf_input"}:
                 assert frame.f_locals["reason"] == "host_unit_split"
                 pending_rerun.append(engine._foreground_budget.leaves)
-        if name == "_run_pre_compaction_extraction":
-            counts["extraction"] += 1
         if name == "_warn_unattributed_leaf":
             counts["refused"] += 1
-            assert provider.calls == provider_calls and counts["extraction"] == 0
+            assert provider.calls == provider_calls
 
     sys.settrace(trace)
     sys.setprofile(profile)
@@ -1213,15 +1205,6 @@ def observe(case: Scenario, root: Path) -> Trace:
                 clock.now += 301  # the route circuit expires before the longer sweep hold
                 events.clear()
                 provider.calls = 0
-            if case.name == "leaf-phase-soft-extraction":
-                from types import ModuleType
-
-                auxiliary = ModuleType("agent.auxiliary_client")
-                def extract_call(**kwargs: Any) -> Any:
-                    events.append(f"extraction timeout={kwargs.get('timeout')} progress={engine._foreground_budget.progress}")
-                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="[]"))])
-                auxiliary.call_llm = extract_call
-                patch.setitem(sys.modules, auxiliary.__name__, auxiliary)
             initial = state(engine, canonical)
             conns = connections(engine)
             shapes: dict[tuple[str, str], int] = {}
@@ -1510,9 +1493,6 @@ def observe(case: Scenario, root: Path) -> Trace:
                                 assert leaf_probe["summaries"] == 0 and leaf_probe["models"] > 0
                             if case.name == "leaf-phase-no-call-stop":
                                 assert leaf_probe["summaries"] == leaf_probe["models"] == provider.calls == 0
-                            if case.name == "leaf-phase-soft-extraction":
-                                assert any(event.startswith("extraction timeout=") and event.endswith("progress=leaf")
-                                           for event in events)
                             if case.setup == "rescue-loses":
                                 assert provider.calls == 2 and leaf_probe["models"] == 0, (provider.calls, leaf_probe, engine._last_compression_noop_reason)
                                 assert engine._last_compression_noop_reason == "selected leaf chunk lacks raw store lineage"

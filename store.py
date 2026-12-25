@@ -87,7 +87,7 @@ from .head_copy import (
     known_head_copy_ids,
 )
 from .tokens import count_message_tokens
-from .tool_registry import TOOL_REGISTRY
+from .tool_registry import REMOVED_TOOL_NAMES, TOOL_REGISTRY
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +130,7 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
-_OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+_OWN_TOOL_NAMES = frozenset((*(spec.name for spec in TOOL_REGISTRY), *REMOVED_TOOL_NAMES))
 _OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (

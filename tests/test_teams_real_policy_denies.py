@@ -34,7 +34,7 @@ def _context(principal: str = "carus") -> AccessContextV1:
 
 @pytest.mark.parametrize(
     "kind",
-    ["backup", "assertions_rebuild", "embedding_backfill", "chunk_backfill"],
+    ["backup", "embedding_backfill", "chunk_backfill"],
 )
 def test_the_real_policy_denies_every_store_wide_operation(kind: str) -> None:
     """These rebuild or copy state spanning EVERY principal.
@@ -87,7 +87,6 @@ def test_every_store_wide_kind_the_command_layer_uses_is_enumerated() -> None:
 
     used = set()
     for name in (
-        "_assertions_rebuild_text",
         "_embedding_backfill_summary_text",
         "_chunk_backfill_text",
     ):

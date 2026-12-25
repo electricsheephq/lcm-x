@@ -558,20 +558,6 @@ def test_large_shown_row_keeps_the_normal_selection_and_prompt(make_engine):
     assert observed[0] == observed[1]
 
 
-@pytest.mark.parametrize("option", ["extraction_enabled", "assertion_extraction_enabled"])
-def test_extraction_keeps_the_normal_leaf_size(make_engine, monkeypatch, option):
-    make, prompts = make_engine
-    engine = make(**{option: True})
-    extract = Mock()
-    name = "_run_pre_compaction_extraction" if option == "extraction_enabled" else "_schedule_pre_compaction_assertions"
-    monkeypatch.setattr(engine, name, extract)
-    host, ids = _seed(engine, _rows(125), hidden=84)
-    _compress(engine, host)
-    assert _prompt_sizes(prompts) == [24]
-    assert _sources(engine) == [ids[:24]]
-    assert len(extract.call_args.args[0]) == 24
-
-
 def test_all_routes_unavailable_leaves_no_larger_refusal(make_engine):
     make, prompts = make_engine
     engine = make()

@@ -66,7 +66,6 @@ ALLOWLIST = (
     ('docs/process/evidence/1880-persisted-hold/cost-review-delta/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe on held._dag._conn, the separate DAG connection'),
     ('docs/process/evidence/1880-persisted-hold/cost-review-delta/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe on held._lifecycle._conn, the separate lifecycle connection'),
     ('engine.py', 'LCMEngine._derive_legacy_coverage_line', 'set_progress_handler', 'local read-only connection opened and closed in this function; separate from MessageStore and the DAG; used only for the lookup deadline'),
-    ('memory_tools.py', '_assertions', 'create_function', 'AssertionStore.connection; AssertionStore._open_connection opens it independently of MessageStore'),
     ('expand_tools.py', '_branch_origins', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('recall_session.py', 'deliver_session', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('retrieval_core.py', '_run_pooled_knn', 'set_progress_handler', 'VectorStore/ReadOnlyVectorStore._conn; each constructor opens its own connection, separate from MessageStore'),

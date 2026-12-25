@@ -38,6 +38,7 @@ from .compaction_policy import (
 from .config import (
     LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
     identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
+    warn_removed_settings,
 )
 from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
@@ -90,7 +91,6 @@ from .externalize import (
     read_externalized_payload_structured_owner,
 )
 from .extraction import (
-    extract_before_compaction,
     sanitize_pre_compaction_content,
     sanitize_pre_compaction_tool_arguments,
     strip_injected_context_blocks,
@@ -157,9 +157,6 @@ from .rollup_builder import (
     run_rollup_maintenance,
 )
 from .rollup_periods import RollupCalendar
-from .assertion_extraction import ModelAssertionExtractor
-from .assertion_store import AssertionStore, SourceSnapshot
-from .entity_store import EntityStore
 from .adaptive_retrieval import AdaptiveRetrievalRegistry
 from .query_view_store import QueryViewStore
 from .tool_registry import TOOL_REGISTRY
@@ -349,7 +346,6 @@ def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = F
                 row.pop("display_metadata", None)
         start = end
 
-_ASSERTION_EXTRACTION_PROCESS_SLOT = threading.BoundedSemaphore(1)
 _EMBEDDING_SCHEMA_READY: set[tuple[Path, bool]] = set()
 _EMBEDDING_SCHEMA_LOCK = threading.Lock()
 
@@ -1162,6 +1158,7 @@ class LCMEngine(
                 "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED is no longer supported (removed in v0.30.0) and is ignored; "
                 "summarized tool rows are no longer rewritten"
             )
+        warn_removed_settings(self._config)
         self._hermes_home = hermes_home
         self._stable_use_lock = threading.Lock()
         self._compaction_gate = threading.Condition()
@@ -1178,20 +1175,6 @@ class LCMEngine(
         self._stable_use_closed = False
         self._pending_session_tails: list[dict] = []
         self._session_end_flush_active = False
-        self._assertion_extraction_metrics_lock = threading.RLock()
-        self._assertion_extraction_idle = threading.Event()
-        self._assertion_extraction_idle.set()
-        self._assertion_extraction_batches_scheduled = 0
-        self._assertion_extraction_batches_skipped_busy = 0
-        self._assertion_extraction_sources_scheduled = 0
-        self._assertion_extraction_sources_completed = 0
-        self._assertion_extraction_sources_failed = 0
-        self._assertion_extraction_provider_calls = 0
-        self._assertion_extraction_input_tokens = 0
-        self._assertion_extraction_output_tokens = 0
-        self._assertion_extraction_last_duration_ms = 0.0
-        self._assertion_extraction_last_error = ""
-        self._assertion_extraction_last_model = ""
 
         self._db_path = self._resolve_db_path(hermes_home)
         self._storage_lock = threading.RLock()
@@ -1685,11 +1668,8 @@ class LCMEngine(
     _store = _lazy_storage_property("_store")
     _dag = _lazy_storage_property("_dag")
     _lifecycle = _lazy_storage_property("_lifecycle")
-    _assertions = _lazy_storage_property("_assertions")
-    _entities = _lazy_storage_property("_entities")
     _query_views = _lazy_storage_property("_query_views")
     _adaptive_retrieval = _lazy_storage_property("_adaptive_retrieval")
-    _assertion_extractor = _lazy_storage_property("_assertion_extractor")
 
     def _ensure_storage(self) -> None:
         """Open once on real use; recursive binder reads share this lock."""
@@ -1730,11 +1710,8 @@ class LCMEngine(
 
     def _bind_storage(self, db_path: str | Path, hermes_home: str = "") -> None:
         """Bind store/DAG/lifecycle helpers to one SQLite database."""
-        self._assertions = None
-        self._entities = None
         self._query_views = None
         self._adaptive_retrieval = None
-        self._assertion_extractor = None
         owner = StoreGuard(self._config.database_path, hermes_home, self._config.allow_shared_database)
         self._storage_owner = owner
         try:
@@ -1753,13 +1730,6 @@ class LCMEngine(
                 # this engine can publish or delete a DAG node.
                 initialize_rollup_invalidation_outbox(self._dag)
             self._lifecycle = LifecycleStateStore(db_path, stuck_window_keys=self._store._stuck_window_keys)
-            self._assertions = (
-                AssertionStore(db_path)
-                if bool(getattr(self._config, "assertions_enabled", False))
-                else None
-            )
-            self._entities = (EntityStore(db_path, profile_key=lambda: self._entity_profile_key(db_path))
-                if self._config.entities_enabled else None)
             self._query_views = (
                 QueryViewStore(db_path)
                 if bool(getattr(self._config, "query_views_enabled", False))
@@ -1773,15 +1743,6 @@ class LCMEngine(
                 )
                 else None
             )
-            if (
-                self._assertions is not None
-                and bool(getattr(self._config, "assertion_extraction_enabled", False))
-            ):
-                self._assertion_extractor = ModelAssertionExtractor(
-                    self._assertions,
-                    model=self._assertion_extraction_model(),
-                    timeout_seconds=self._assertion_extraction_timeout(),
-                )
         except Exception:
             self._close_storage()
             raise
@@ -1800,7 +1761,7 @@ class LCMEngine(
         return store.get_context_window_tokens(session_id)
 
     # The message store comes last: its locks cover the others (#3534).
-    _CLOSING_ORDER = ("_adaptive_retrieval", "_dag", "_lifecycle", "_assertions", "_entities", "_query_views", "_store")
+    _CLOSING_ORDER = ("_adaptive_retrieval", "_dag", "_lifecycle", "_query_views", "_store")
 
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
@@ -1820,7 +1781,7 @@ class LCMEngine(
 
     def _detach_storage(self) -> None:
         # A pending tail retains its own store, then closes it on drain.
-        for attr in (*self._CLOSING_ORDER, "_assertion_extractor"):
+        for attr in self._CLOSING_ORDER:
             self.__dict__[attr] = None
 
     def _warn_storage_refusal(self, owner: StoreGuard) -> None:
@@ -1845,20 +1806,6 @@ class LCMEngine(
             raise
         owner.finish(store)
         self._storage_owner = owner
-
-    def _assertion_extraction_model(self) -> str:
-        return str(
-            getattr(self._config, "assertion_extraction_model", "")
-            or getattr(self._config, "extraction_model", "")
-            or getattr(self._config, "summary_model", "")
-            or ""
-        )
-
-    def _assertion_extraction_timeout(self) -> float:
-        value = float(
-            getattr(self._config, "assertion_extraction_timeout_seconds", 30.0)
-        )
-        return min(120.0, max(0.1, value))
 
     def _reset_profile_runtime_state(self) -> None:
         """Clear process-local session state that cannot cross profile homes."""
@@ -7574,33 +7521,6 @@ class LCMEngine(
                 ) if self.context_length > 0 else None,
                 turn_start_deferred_checks=self._turn_start_deferred_checks,
             )
-        with self._assertion_extraction_metrics_lock:
-            status["assertion_extraction"] = {
-                "store_enabled": self._assertions is not None,
-                "enabled": bool(
-                    getattr(self._config, "assertion_extraction_enabled", False)
-                ),
-                "model": self._assertion_extraction_model(),
-                "extractor": (
-                    getattr(self._assertion_extractor, "kind", "")
-                    if self._assertion_extractor is not None
-                    else ""
-                ),
-                "busy": not self._assertion_extraction_idle.is_set(),
-                "batches_scheduled": self._assertion_extraction_batches_scheduled,
-                "batches_skipped_busy": self._assertion_extraction_batches_skipped_busy,
-                "sources_scheduled": self._assertion_extraction_sources_scheduled,
-                "sources_completed": self._assertion_extraction_sources_completed,
-                "sources_failed": self._assertion_extraction_sources_failed,
-                "provider_calls": self._assertion_extraction_provider_calls,
-                "input_tokens": self._assertion_extraction_input_tokens,
-                "output_tokens": self._assertion_extraction_output_tokens,
-                "last_duration_ms": round(
-                    self._assertion_extraction_last_duration_ms, 3
-                ),
-                "last_error": self._assertion_extraction_last_error,
-                "last_model": self._assertion_extraction_last_model,
-            }
         session_id = self.current_session_id
         conversation_id = self.current_conversation_id
         lifecycle_state = self._lifecycle.get_by_conversation(conversation_id) if conversation_id else None
@@ -11764,180 +11684,6 @@ class LCMEngine(
         return out
 
     # -- Internal: summarization -------------------------------------------
-
-    def _run_pre_compaction_extraction(
-        self,
-        messages: List[Dict[str, Any]],
-        *,
-        timeout_seconds: Optional[float] = None,
-        deadline: Optional[float] = None,
-    ) -> None:
-        """Best-effort extraction of decisions before compaction."""
-        try:
-            serialized = self._serialize_messages(messages)
-            output_path = self._config.extraction_output_path
-            if not output_path:
-                base = self._hermes_home or os.path.expanduser("~/.hermes")
-                output_path = os.path.join(base, "lcm-extractions")
-            extraction_model = self._config.extraction_model or self._config.summary_model
-            timeout = timeout_seconds if timeout_seconds is not None else self._config.summary_timeout_ms / 1000
-            if deadline is not None:
-                timeout = min(timeout_seconds or self._config.summary_timeout_ms / 1000, deadline - time.monotonic())
-                if timeout < 1.0:
-                    logger.debug(
-                        "Pre-compaction extraction skipped: less than 1s remains after reserving the next summary call"
-                    )
-                    return
-            extract_before_compaction(
-                serialized_messages=serialized,
-                output_path=output_path,
-                session_id=self._session_id or "",
-                model=extraction_model,
-                timeout=timeout,
-                deadline=deadline,
-            )
-        except Exception as e:
-            logger.warning("Pre-compaction extraction failed (non-blocking): %s", e)
-
-    def _run_assertion_extraction_batch(
-        self,
-        db_path: str,
-        snapshots: tuple[SourceSnapshot, ...],
-        model: str,
-        timeout_seconds: float,
-    ) -> None:
-        """Derive one bounded batch on a daemon worker outside raw writes."""
-        started = time.perf_counter()
-        completed = 0
-        failed = 0
-        last_error = ""
-        extractor = None
-        writer = None
-        try:
-            writer = AssertionStore(db_path)
-            extractor = ModelAssertionExtractor(
-                writer,
-                model=model,
-                timeout_seconds=timeout_seconds,
-            )
-            for snapshot in snapshots:
-                try:
-                    if writer.has_current_receipt(snapshot):
-                        completed += 1
-                        continue
-                    extraction = extractor(snapshot)
-                    writer.publish_source(
-                        snapshot,
-                        extraction.assertions,
-                        relations=extraction.relations,
-                    )
-                    completed += 1
-                except Exception as exc:
-                    failed += 1
-                    last_error = f"{type(exc).__name__}: {exc}"[:300]
-                    logger.warning(
-                        "Structured assertion extraction failed for store_id %s: %s",
-                        snapshot.store_id,
-                        last_error,
-                    )
-        except Exception as exc:
-            failed += max(1, len(snapshots) - completed)
-            last_error = f"{type(exc).__name__}: {exc}"[:300]
-            logger.warning("Structured assertion batch failed: %s", last_error)
-        finally:
-            if writer is not None:
-                try:
-                    writer.close()
-                except Exception:
-                    logger.warning(
-                        "Structured assertion writer close failed",
-                        exc_info=True,
-                    )
-            duration_ms = (time.perf_counter() - started) * 1000
-            with self._assertion_extraction_metrics_lock:
-                self._assertion_extraction_sources_completed += completed
-                self._assertion_extraction_sources_failed += failed
-                self._assertion_extraction_last_duration_ms = duration_ms
-                self._assertion_extraction_last_error = last_error
-                self._assertion_extraction_last_model = model
-                if extractor is not None:
-                    self._assertion_extraction_provider_calls += extractor.call_count
-                    self._assertion_extraction_input_tokens += extractor.total_input_tokens
-                    self._assertion_extraction_output_tokens += extractor.total_output_tokens
-            self._assertion_extraction_idle.set()
-            _ASSERTION_EXTRACTION_PROCESS_SLOT.release()
-
-    def _schedule_pre_compaction_assertions(
-        self, messages: List[Dict[str, Any]]
-    ) -> bool:
-        """Queue exact persisted rows without blocking the compaction path."""
-        if (
-            not bool(getattr(self._config, "assertion_extraction_enabled", False))
-            or self._assertions is None
-            or not messages
-        ):
-            return False
-        max_sources = min(
-            8,
-            max(
-                1,
-                int(
-                    getattr(
-                        self._config,
-                        "assertion_extraction_max_sources_per_pass",
-                        4,
-                    )
-                ),
-            ),
-        )
-        store_ids = sorted(dict.fromkeys(self._get_store_ids_for_messages(messages)))
-        snapshots: list[SourceSnapshot] = []
-        for store_id in store_ids:
-            try:
-                snapshot = self._assertions.snapshot_source(store_id)
-                if snapshot.role not in {"user", "assistant"}:
-                    continue
-                if not self._assertions.has_current_receipt(snapshot):
-                    snapshots.append(snapshot)
-            except (KeyError, sqlite3.Error):
-                continue
-            if len(snapshots) >= max_sources:
-                break
-        if not snapshots:
-            return False
-        if not _ASSERTION_EXTRACTION_PROCESS_SLOT.acquire(blocking=False):
-            with self._assertion_extraction_metrics_lock:
-                self._assertion_extraction_batches_skipped_busy += 1
-            return False
-
-        model = self._assertion_extraction_model()
-        timeout_seconds = self._assertion_extraction_timeout()
-        with self._assertion_extraction_metrics_lock:
-            self._assertion_extraction_batches_scheduled += 1
-            self._assertion_extraction_sources_scheduled += len(snapshots)
-        self._assertion_extraction_idle.clear()
-        worker = threading.Thread(
-            target=profile_bound(self._run_assertion_extraction_batch),
-            args=(str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
-            name="lcm-assertion-extraction",
-            daemon=True,
-        )
-        try:
-            worker.start()
-        except Exception as exc:
-            last_error = f"{type(exc).__name__}: {exc}"[:300]
-            with self._assertion_extraction_metrics_lock:
-                self._assertion_extraction_sources_failed += len(snapshots)
-                self._assertion_extraction_last_error = last_error
-                self._assertion_extraction_last_model = model
-            self._assertion_extraction_idle.set()
-            _ASSERTION_EXTRACTION_PROCESS_SLOT.release()
-            logger.warning(
-                "Structured assertion worker could not start: %s",
-                last_error,
-            )
-            return False
-        return True
 
     def _serialize_messages(self, messages: List[Dict[str, Any]], session_id: Optional[str] = None) -> str:
         return self._serialize_messages_with_clip(messages, session_id)[0]

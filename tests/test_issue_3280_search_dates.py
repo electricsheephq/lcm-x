@@ -180,17 +180,6 @@ def test_switch_off_pins_legacy_dates(recall_engine, tool):
     assert _call(tool, engine, time_from="20261125") == _call(tool, engine, time_from=20261125)
 
 
-def test_as_of_keeps_legacy_parser(recall_engine):
-    engine = recall_engine
-    engine._config.local_days = True
-    engine._config.summary_time_zone = BANGKOK
-    engine._assertions = SimpleNamespace(query_state=lambda **kwargs: [])
-    for as_of in (DAY, f" {DAY} "):
-        assert tools.lcm_query_state({"subject_key": "test", "as_of": as_of}, engine=engine) == (
-            '{"error": "as_of ISO timestamp must include a timezone offset or Z"}'
-        )
-
-
 @pytest.mark.parametrize("enabled", [False, True])
 def test_both_schema_exposures(plugin, monkeypatch, enabled):
     monkeypatch.setenv("LCM_LOCAL_DAYS", str(enabled).lower())

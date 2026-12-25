@@ -148,7 +148,7 @@ def test_parsers_keep_dictionary_contract(caplog):
     ("SURVIVAL_RESERVE", "nan", "clamped to 0.0"),
     ("LEAF_CHUNK_TOKENS", "0", "treated as 1 for leaf sizing"),
     ("SUMMARY_TIMEOUT_MS", "0", "summary calls receive a timeout of <=0 s"),
-    ("SUMMARY_TIMEOUT_MS", "-5000", "only pre-compaction extraction is floored at 0.001 s"),
+    ("SUMMARY_TIMEOUT_MS", "-5000", "summary calls receive a timeout of <=0 s"),
     ("EMBEDDING_PROVIDER", "voyge", "ProviderUnavailable"),
     ("PREANSWER_EVIDENCE_MODE", "bogus", "ignored; using 'off'"),
     ("EMBEDDING_STORAGE_DTYPE", "float8", "ignored; using 'float32'"),
