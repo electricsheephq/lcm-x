@@ -1112,20 +1112,6 @@ _ENV_CHOICES = {
     "survival_fit_notice": (("chat", "log"), str.lower, "ignored; using 'chat'"),
 }
 
-# Fields of removed features: still parsed, read nowhere. One set to something else than its default is named once in
-# the log when the engine is built.
-REMOVED_ENV_FIELDS: dict[str, str] = {
-    "extraction_enabled": "v0.36.0",
-    "extraction_model": "v0.36.0",
-    "extraction_output_path": "v0.36.0",
-    "entities_enabled": "v0.36.0",
-    "assertions_enabled": "v0.36.0",
-    "assertion_extraction_enabled": "v0.36.0",
-    "assertion_extraction_model": "v0.36.0",
-    "assertion_extraction_max_sources_per_pass": "v0.36.0",
-    "assertion_extraction_timeout_seconds": "v0.36.0",
-}
-
 # Deprecation/removal versions shared by the loader and generated reference.
 ENV_FIELD_DEPRECATIONS: dict[str, tuple[str, str]] = {
     "deferred_maintenance_enabled": ("v0.30.0", "v0.33.0"),
@@ -1144,11 +1130,13 @@ def _warn_env_choice(name: str, raw: str, warnings: list[str]) -> None:
 @dataclass(frozen=True)
 class _EnvFieldSpec:
     """One scalar ``LCM_*`` environment override: which config field it sets,
-    its environment variable, and the Python type used to parse it."""
+    its environment variable, and the Python type used to parse it. ``removed``
+    names the release that took the setting out: still parsed, and ignored."""
 
     name: str
     env_key: str
     py_type: type
+    removed: str = ""
 
 
 # Single source of truth for the scalar LCM_* env overrides. ``from_env`` applies
@@ -1194,28 +1182,30 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
-    _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
-    _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
-    _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str),
-    _EnvFieldSpec("entities_enabled", "LCM_ENTITIES_ENABLED", bool),
-    _EnvFieldSpec("assertions_enabled", "LCM_ASSERTIONS_ENABLED", bool),
+    _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool, "v0.36.0"),
+    _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str, "v0.36.0"),
+    _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str, "v0.36.0"),
+    _EnvFieldSpec("entities_enabled", "LCM_ENTITIES_ENABLED", bool, "v0.36.0"),
+    _EnvFieldSpec("assertions_enabled", "LCM_ASSERTIONS_ENABLED", bool, "v0.36.0"),
     _EnvFieldSpec("query_views_enabled", "LCM_QUERY_VIEWS_ENABLED", bool),
     _EnvFieldSpec(
         "adaptive_retrieval_enabled", "LCM_ADAPTIVE_RETRIEVAL_ENABLED", bool
     ),
     _EnvFieldSpec(
-        "assertion_extraction_enabled", "LCM_ASSERTION_EXTRACTION_ENABLED", bool
+        "assertion_extraction_enabled", "LCM_ASSERTION_EXTRACTION_ENABLED", bool, "v0.36.0"
     ),
-    _EnvFieldSpec("assertion_extraction_model", "LCM_ASSERTION_EXTRACTION_MODEL", str),
+    _EnvFieldSpec("assertion_extraction_model", "LCM_ASSERTION_EXTRACTION_MODEL", str, "v0.36.0"),
     _EnvFieldSpec(
         "assertion_extraction_max_sources_per_pass",
         "LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS",
         int,
+        "v0.36.0",
     ),
     _EnvFieldSpec(
         "assertion_extraction_timeout_seconds",
         "LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS",
         float,
+        "v0.36.0",
     ),
     _EnvFieldSpec("sensitive_patterns_enabled", "LCM_SENSITIVE_PATTERNS_ENABLED", bool),
     _EnvFieldSpec("embedding_privacy_enabled", "LCM_EMBEDDING_PRIVACY_ENABLED", bool),
@@ -2357,3 +2347,15 @@ class LCMConfig:
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
         return c
+
+
+_REMOVED_SETTINGS_WARNED: set[str] = set()
+
+
+def warn_removed_settings(config: LCMConfig) -> None:
+    """One log line per process for each removed setting that is not at its default; the value is ignored."""
+    for spec in ENV_FIELD_SPECS:
+        default = getattr(LCMConfig, spec.name, None)
+        if spec.removed and spec.env_key not in _REMOVED_SETTINGS_WARNED and getattr(config, spec.name, default) != default:
+            _REMOVED_SETTINGS_WARNED.add(spec.env_key)
+            logger.warning("%s was removed in %s and has no effect", spec.env_key, spec.removed)

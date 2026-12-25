@@ -7,17 +7,22 @@ from pathlib import Path
 import pytest
 
 import hermes_lcm.engine as engine_module
-from hermes_lcm.config import ENV_FIELD_SPECS, REMOVED_ENV_FIELDS, LCMConfig
+from hermes_lcm import config as config_module
+from hermes_lcm.config import ENV_FIELD_SPECS, LCMConfig
 from tests.harness import engine_context, pin_char_counter
 
 SPECS = {spec.name: spec for spec in ENV_FIELD_SPECS}
-FIELDS = tuple(REMOVED_ENV_FIELDS)
+FIELDS = (
+    "extraction_enabled", "extraction_model", "extraction_output_path", "entities_enabled", "assertions_enabled",
+    "assertion_extraction_enabled", "assertion_extraction_model", "assertion_extraction_max_sources_per_pass",
+    "assertion_extraction_timeout_seconds",
+)
 SAMPLES = {bool: ("true", True), str: ("some/value", "some/value"), int: ("7", 7), float: ("7.5", 7.5)}
 
 
 @pytest.fixture(autouse=True)
 def fresh_process(monkeypatch):
-    monkeypatch.setattr(engine_module, "_REMOVED_SETTINGS_LOGGED", set())
+    monkeypatch.setattr(config_module, "_REMOVED_SETTINGS_WARNED", set())
 
 
 def _build(tmp_path, name, config):
@@ -37,7 +42,7 @@ def test_a_removed_setting_is_read_and_named_once(monkeypatch, tmp_path, caplog,
         _build(tmp_path, f"{field}-{turn}", config)
     lines = [record for record in caplog.records if spec.env_key in record.getMessage()]
     assert [record.getMessage() for record in lines] == [
-        f"{spec.env_key} was removed in {REMOVED_ENV_FIELDS[field]} and has no effect"]
+        f"{spec.env_key} was removed in v0.36.0 and has no effect"]
     assert lines[0].levelno == logging.WARNING
 
 

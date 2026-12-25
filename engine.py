@@ -36,8 +36,9 @@ from .compaction_policy import (
     threshold_tokens,
 )
 from .config import (
-    LCMConfig, REMOVED_ENV_FIELDS, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
+    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
     identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
+    warn_removed_settings,
 )
 from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
@@ -247,7 +248,6 @@ _DIAGNOSTIC_ENGINE_TOKENS = itertools.count(1)
 _NATIVE_RECOVERY_WARNING_LOGGED = False
 _CACHE_FRIENDLY_CONDENSATION_WARNING_LOGGED = False
 _LARGE_OUTPUT_TRANSCRIPT_GC_WARNING_LOGGED = False
-_REMOVED_SETTINGS_LOGGED: set[str] = set()
 
 
 # Hermes' MODEL_ONLY_DISPLAY_METADATA_KEY (agent/context_compressor.py), the same on every supported host (>=1.0.3).
@@ -1158,10 +1158,7 @@ class LCMEngine(
                 "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED is no longer supported (removed in v0.30.0) and is ignored; "
                 "summarized tool rows are no longer rewritten"
             )
-        for name, removed_in in REMOVED_ENV_FIELDS.items():
-            if name not in _REMOVED_SETTINGS_LOGGED and getattr(self._config, name) != getattr(LCMConfig, name):
-                _REMOVED_SETTINGS_LOGGED.add(name)
-                logger.warning("LCM_%s was removed in %s and has no effect", name.upper(), removed_in)
+        warn_removed_settings(self._config)
         self._hermes_home = hermes_home
         self._stable_use_lock = threading.Lock()
         self._compaction_gate = threading.Condition()
