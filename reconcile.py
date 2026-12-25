@@ -47,6 +47,7 @@ from .emission_projection import (
     _project_emitted_occurrences as _project_emitted_occurrences,
 )
 from .externalize import (
+    _is_standalone_externalized_placeholder,
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
@@ -661,6 +662,12 @@ def _host_loaded_text(content: str) -> str:
     except (ImportError, AttributeError):  # no Hermes: nothing cut the text
         return content
     return sanitize_context(content).strip() or content
+
+
+def _host_shown_text(role: str, content: str) -> str:
+    """``content`` without what Hermes adds to it or cuts from it between two turns."""
+    content = _strip_volatile_host_scaffolding(content)
+    return _host_loaded_text(content) if role in ("user", "assistant") else content
 
 
 _TOOL_PARTS_RE = re.compile(r'\[\{"(?:text|type|detail|image_url|input_audio)"|\{"(?:_multimodal|content|meta|text_summary)"')
@@ -1536,9 +1543,7 @@ class ReconcileMixin:
         # Strip ONLY the prefix (up to and including the closing "]" and
         # trailing newlines) so the user's actual content survives and
         # identity matching works across the switch boundary.
-        content = _strip_volatile_host_scaffolding(content)
-        if role in ("user", "assistant"):
-            content = _host_loaded_text(content)
+        content = _host_shown_text(role, content)
         # Out-of-band user messages appended mid-turn are delivery scaffolding
         # ONLY once THIS row is durable with them: the stored row carries them
         # and the replayed row does not, or vice versa.  Stripping a block this
@@ -1683,15 +1688,26 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id,
                 **(dict(hermes_home=hermes_home) if hermes_home is not None else {}))
-        ref = extract_externalized_ref(content)
-        if ref and "quarantined_assistant_output" not in content:
+        for _ in range(2):  # the text behind a note may quote another note: it is read as in a row that holds it whole
+            ref = extract_externalized_ref(content)
+            if not ref or "quarantined_assistant_output" in content:
+                break
+            quoted = not _is_standalone_externalized_placeholder(content)
             payload = load_externalized_payload(
                 ref,
                 config=self._config,
                 hermes_home=self._hermes_home if hermes_home is None else hermes_home,
             )
-            if payload is not None and isinstance(payload.get("content"), str):
-                content = payload["content"].strip() if strip_payload else payload["content"]
+            if payload is None or not isinstance(payload.get("content"), str):
+                break
+            # The text behind a note is compared like the text itself (#3907).
+            content = _host_shown_text(role, payload["content"].strip() if strip_payload else payload["content"])
+            if not stored_row:
+                content = self._strip_out_of_band_blocks_for_identity(
+                    content, stored_row=False, tool_call_id=str(msg.get("tool_call_id") or ""),
+                    **(dict(store=store, session_id=session_id) if store is not None else {}))
+            if quoted:
+                break
         if role == "tool" and msg.get("tool_call_id"):
             content = _host_saved_tool_text(content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
