@@ -51,7 +51,6 @@ def parts(tmp_path, monkeypatch):
     config.l3_truncate_tokens = 1  # Short weeks and months are asked for here, not stored as they are.
     # Also runs against the pinned base, where setting this attribute has no effect.
     config.rollup_from_first_level = True
-    config.recent_other_chats = False
     try:
         yield store, dag, config, Clock
     finally:

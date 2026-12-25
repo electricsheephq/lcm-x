@@ -1861,7 +1861,7 @@ class LCMConfig:
     local_days: bool = False
     cover_notes_enabled: bool = False
     survival_fit_notice: str = "chat"  # #3432: "log" keeps the survival fit's one-time warning out of the chat
-    recent_other_chats: bool = True  # lcm_recent also brings the text of the person's other chats
+    recent_other_chats: bool = True  # at the computer lcm_recent also brings the other local chats
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:

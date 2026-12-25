@@ -42,7 +42,7 @@ def timed_reader(tmp_path, monkeypatch):
     lifecycle = LifecycleStateStore(path)
     engine = SimpleNamespace(
         _dag=dag, _store=messages, _lifecycle=lifecycle,
-        _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True, recent_other_chats=False),
+        _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True),
         current_session_id=CURRENT, current_conversation_id="conversation",
     )
     with lifecycle.connection:

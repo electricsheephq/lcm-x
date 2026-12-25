@@ -17,6 +17,7 @@ NOON = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microseco
 DM, DM_TWO = "agent:main:telegram:dm:1001", "agent:main:telegram:dm:2002"
 GROUP = "agent:main:telegram:group:-100777"
 ONE, TWO = "telegram:1001", "telegram:2002"
+WINDOW = dict(key="agent:main:local:dm:w1", platform="desktop")  # /new goes on under the key of the window.
 
 
 class Chats:
@@ -100,11 +101,10 @@ def test_a_store_without_other_chats_keeps_its_answer(chats):
     assert "other_chats_note" not in chats.ask() and "other_chats" not in chats.ask("7d")
 
 
-@pytest.mark.parametrize("viewer", [dict(), dict(key=DM, platform="telegram", sender=ONE), dict(key=GROUP, platform="telegram")])
 @pytest.mark.parametrize("error", [recent._RecentQueryDeadline, sqlite3.OperationalError, ValueError])
-def test_a_cut_read_is_said_and_calls_no_day_empty(chats, monkeypatch, viewer, error):
-    chats.say("old", "we fixed the heron pump", **viewer)
-    chats.start(**viewer)
+def test_a_cut_read_is_said_and_calls_no_day_empty(chats, monkeypatch, error):
+    chats.say("old", "we fixed the heron pump")
+    chats.start()
 
     def cut(*args):
         raise error
@@ -159,66 +159,9 @@ def _never(chats, *words, periods=("yesterday", "7d")):
         assert not [word for word in words if word in answer]
 
 
-def test_a_group_never_sees_a_direct_chat_or_another_group(chats):
-    chats.say("private", "secretword", "secretreply", key=DM, platform="telegram", sender=ONE)
-    chats.say("elsewhere", "otherword", key=GROUP + "8", platform="telegram", sender=ONE)
-    chats.say("desk", "deskword")
-    chats.say("before", "groupword", key=GROUP, platform="telegram", sender=ONE)
-    chats.start(key=GROUP, platform="telegram", sender=ONE)
-    _never(chats, "secret", "private", "otherword", "elsewhere", "desk")
-    answer = chats.ask()
-    assert _sessions(answer) == ["before"]
-    assert answer["other_chats_note"].startswith(
-        "This window also has 1 other chat (1 message) in this same conversation, newest first in other_chats.")
-
-
-def test_a_group_does_not_see_a_session_that_was_a_direct_chat_before(chats):
-    chats.say("moved", "secretword", key=DM, platform="telegram", sender=ONE, at=NOON - timedelta(days=30))
-    chats.say("moved", "groupword", key=GROUP, platform="telegram", sender=ONE)
-    chats.start(key=GROUP, platform="telegram", sender=ONE)
-    _never(chats, "secretword", "groupword")
-
-
-def test_a_direct_chat_sees_its_own_conversation_only(chats):
-    chats.say("mine", "myword", key=DM, platform="telegram", sender=ONE)
-    chats.say("topic", "topicword", key=DM + ":55", platform="telegram", sender=ONE)
-    chats.say("shared", "groupword", key=GROUP, platform="telegram", sender=ONE)
-    chats.say("theirs", "theirword", key=DM_TWO, platform="telegram", sender=TWO)
-    chats.say("theirgroup", "theirgroupword", key=GROUP + "8", platform="telegram", sender=TWO)
-    chats.say("desk", "deskword")
-    chats.start(key=DM, platform="telegram", sender=ONE)
-    _never(chats, "their", "deskword", "\"desk\"", "groupword", "shared", "topicword", "\"topic\"")
-    assert _sessions(chats.ask()) == ["mine"]
-
-
-def test_what_others_wrote_in_a_shared_thread_stays_there(chats):
-    key = "agent:main:slack:group:T0AAA:C0BBB:1700000000.000100"
-    chats.say("thread", "hello", key=key, platform="slack", sender="slack:U1")
-    chats.say("thread", "afterwardssecret", key=key, platform="slack", sender="slack:U2", at=NOON + timedelta(hours=3))
-    chats.start(key="agent:main:slack:dm:T0AAA:D0CCC", platform="slack", sender="slack:U1")
-    _never(chats, "afterwardssecret", "hello")
-
-
-@pytest.mark.parametrize("before, viewer", [
-    (dict(key=GROUP, platform="telegram", sender=ONE), dict(key=DM, platform="telegram", sender=ONE)),
-    (dict(key="agent:main:discord:dm:5", platform="discord"), dict(key=DM, platform="telegram", sender=ONE)),
-    (dict(key="agent:work:telegram:dm:1001", platform="telegram", sender=ONE), dict(key=DM, platform="telegram", sender=ONE)),
-    (dict(key=GROUP, platform="telegram"), dict(key=GROUP + "8", platform="telegram")),  # The group got another id.
-    (dict(key=GROUP, platform="cli"), dict(key=GROUP, platform="telegram")),  # `hermes --resume` of the group's session at the computer.
-])
-def test_a_session_that_was_another_chat_before_is_not_shown_and_the_answer_says_so(chats, before, viewer):
-    chats.say("moved", "earliersecret", at=NOON - timedelta(days=30), **before)
-    chats.say("moved", "myword", **viewer)
-    chats.start(**viewer)
-    _never(chats, "earliersecret", "myword", "\"moved\"")
-    answer, day = chats.ask("7d"), NOON.date().isoformat()
-    assert "Something is left out, because it is not certain" in answer["other_chats_note"]
-    assert answer["coverage"] == "incomplete" and not any(r["start"] <= day <= r["end"] for r in answer["empty_ranges"])
-
-
 # Every platform Hermes has a key for (gateway/config.py and plugins/platforms), an unknown app, and the ids they use.
 PLATFORMS = ("telegram", "discord", "whatsapp", "whatsapp_cloud", "slack", "signal", "mattermost", "matrix", "email", "sms", "api_server",
-             "bluebubbles", "relay", "a2a", "buzz", "google_chat", "irc", "line", "ntfy", "photon", "raft", "simplex", "teams", "webui")
+             "bluebubbles", "relay", "webhook", "msgraph_webhook", "a2a", "buzz", "google_chat", "irc", "line", "ntfy", "photon", "raft", "simplex", "teams", "webui")
 IDS = {"api_server": "webui:alice", "teams": "a:1me", "slack": "T0AAA:D0CCC", "matrix": "!room:host", "google_chat": "spaces/AAA", "email": "one@example.org"}
 KINDS = ("dm", "group", "channel", "thread")
 
@@ -227,54 +170,14 @@ def _place(platform, kind="dm"):
     return dict(key=f"agent:main:{platform}:{kind}:{IDS.get(platform, '1001')}", platform=platform, sender=f"{platform}:api")
 
 
-VIEWERS = {
-    "direct": dict(key=DM, platform="telegram", sender=ONE), "direct without a sender": dict(key=DM, platform="telegram"),
-    "group": dict(key=GROUP, platform="telegram", sender=ONE), "thread": dict(key=GROUP + ":5", platform="telegram", sender=ONE),
+VIEWERS = {  # Not at the computer.
+    "direct without a sender": dict(key=DM, platform="telegram"), "direct": dict(key=DM, platform="telegram", sender=ONE),
+    "topic": dict(key=DM + ":55", platform="telegram", sender=ONE), "no id": dict(key="agent:main:telegram:dm", platform="telegram"),
     "a2a": dict(key="agent:main:local:dm:local-2", platform="a2a"), "room": dict(key="agent:main:local:dm:local-2", platform="bot_room"),
-    "detached": dict(key="agent:main:detached:s1", platform="telegram", sender=ONE), "no key": dict(platform="webui"),
+    "local room": dict(key="agent:main:local:room:7", platform="local"), "detached": dict(key="agent:main:detached:s1", platform="telegram"),
+    "moved from the computer": dict(key=GROUP, platform="cli"), "no key": dict(platform="webui"), "no platform": dict(platform=""),
     **{f"{platform} {kind}": _place(platform, kind) for platform in PLATFORMS for kind in KINDS},
 }
-
-
-def _neighbours(viewer):
-    """Other people's chats of the same app, with ids around the one that asks, and the same sender everywhere."""
-    if key := viewer.get("key"):
-        first = key.rsplit(":", 1)[0]
-        yield from ({**viewer, "key": other} for other in (key + ":55", key + "7", key[:-1], first, first + ":bob", key.upper(), key + "\U0010ffff"))
-
-
-@pytest.mark.parametrize("viewer", VIEWERS.values(), ids=VIEWERS)
-@pytest.mark.parametrize("own", [False, True])
-def test_the_answer_is_the_same_byte_for_byte_with_and_without_somebody_elses_chats(chats, viewer, own):
-    chats.start(**viewer)
-    if own and viewer.get("key"):
-        chats.say("own", "ownword", at=NOON - timedelta(hours=2), **viewer)
-    periods = ("yesterday", "7d", "month", f"date:{NOON.date()}", f"date:{(NOON - timedelta(days=3)).date()}")
-    before = [tools.lcm_recent({"period": period}, engine=chats.engine) for period in periods]
-    for n, other in enumerate((dict(), dict(platform="desktop"), dict(key=DM_TWO, platform="telegram", sender=TWO), dict(key=DM_TWO, platform="telegram"),
-                               dict(key=GROUP + "8", platform="telegram", sender=TWO), dict(key="agent:main:discord:dm:5", platform="discord", sender="discord:5"),
-                               dict(platform="api_server"), dict(platform=""), dict(key="agent:main:local:dm:local-9", platform="desktop"),
-                               *_neighbours(viewer))):
-        for days in (0, 1, 3):
-            chats.say(f"other{n}", "othersecret", "x" * 3000, at=NOON - timedelta(days=days), **other)
-    after = [tools.lcm_recent({"period": period}, engine=chats.engine) for period in periods]
-    window = re.compile(r'"end": "[^"]*"')  # A running day ends now.
-    assert [window.sub("", text) for text in after] == [window.sub("", text) for text in before]
-    assert all("This covers this chat only" in json.loads(text)["other_chats_note"] for text in after)
-    assert not own or not viewer.get("key") or "ownword" in after[0]
-
-
-@pytest.mark.parametrize("viewer", [VIEWERS["direct"], VIEWERS["group"], _place("teams"), _place("api_server")])
-def test_very_many_other_chats_do_not_use_up_the_time_of_a_messenger_chat(chats, slow_clock, viewer):
-    chats.start(**viewer)
-    chats.say("own", "ownword", **viewer)
-    before, first = chats.ask(), viewer["key"].rsplit(":", 1)[0]
-    with chats.engine._store.connection as conn:
-        conn.executemany("INSERT INTO messages(session_id, source, conversation_id, role, content, timestamp, sender_id, sender_source) "
-                         "VALUES (?, ?, ?, 'user', 'x', ?, ?, 'gateway_principal')",
-                         ((f"other{n}", viewer["platform"] if n % 2 else "cli", f"{first}:a:1x{n}" if n % 2 else f"desk{n}", NOON.timestamp(),
-                           viewer["sender"]) for n in range(1600)))
-    assert chats.ask() == before and _sessions(before) == ["own"]
 
 
 def _statements(chats, period):
@@ -285,53 +188,41 @@ def _statements(chats, period):
     return answer, seen
 
 
-def _strangers(chats, count=800):
-    """Many other direct chats, one message each, with ids around the one that asks."""
-    with chats.engine._store.connection as conn:
-        conn.executemany("INSERT INTO messages(session_id, source, conversation_id, role, content, timestamp, sender_id, sender_source) "
-                         "VALUES (?, 'telegram', ?, 'user', 'x', ?, ?, 'gateway_principal')",
-                         ((f"other{n}", f"agent:main:telegram:dm:1001{n}" if n % 2 else f"agent:main:telegram:dm:{n}:7", NOON.timestamp(),
-                           f"telegram:1001{n}") for n in range(count)))
-
-
-@pytest.mark.parametrize("viewer", [VIEWERS["direct"], VIEWERS["group"]])
-def test_other_peoples_chats_change_no_statement_of_a_messenger_chat(tmp_path, monkeypatch, viewer):
+@pytest.mark.parametrize("viewer", VIEWERS.values(), ids=VIEWERS)
+def test_away_from_the_computer_nothing_changes(tmp_path, monkeypatch, viewer):
+    """The same bytes and the same SQL statements as with the switch off, which is the answer of before."""
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)  # The time that is left stands in a statement.
     chats = Chats(tmp_path, temporal_rollups_enabled=False)  # A background build would change the statements.
     chats.engine._store._ensure_identity_anchor_schema()
+    first = viewer.get("key", "x:1").rsplit(":", 1)[0]
+    others = [dict(), dict(platform="desktop"), dict(key="agent:main:local:dm:local-9", platform="desktop"), dict(platform=""),
+              dict(key=DM_TWO, platform="telegram", sender=TWO), dict(key=GROUP + "8", platform="telegram", sender=TWO), viewer,
+              *({**viewer, "key": key} for key in (first, first + ":bob", viewer.get("key", "x") + ":55", viewer.get("key", "x") + "7"))]
+    for n, other in enumerate(others):
+        for back in (0, 1, 3):
+            at = NOON - timedelta(days=back)
+            chats.summary(f"other{n}", "a summary", chats.say(f"other{n}", "one word", "another", "a third", at=at, **other)[:2], at=at)
+    chats.say("new", "a word of the running chat", **viewer)
     chats.start(**viewer)
-    chats.say("own", "ownword", **viewer)
-    answer, statements = _statements(chats, "yesterday")
-    _strangers(chats)
-    after = _statements(chats, "yesterday")
-    assert after[0] == answer and _sessions(answer) == ["own"]
-    assert [pair for pair in zip(statements, after[1]) if pair[0] != pair[1]] == [] and len(statements) == len(after[1])
+    periods = ("yesterday", "today", "7d", "month", f"date:{NOON.date()}")
+
+    def ask():
+        answers = [_statements(chats, period) for period in periods]
+        # A running day ends now, and so do the statements that read it.
+        return re.sub(r"[0-9]{10}[.][0-9]+|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z", "", json.dumps(answers))
+
+    after = ask()
+    assert "a word of the running chat" in after and "other_chats" not in after
+    chats.config.recent_other_chats = False
+    assert ask() == after
 
 
-def test_a_cut_read_of_a_direct_chat_is_the_same_with_other_peoples_chats_and_gives_no_number(chats, slow_clock):
-    viewer = VIEWERS["direct"]
-    for n in range(12):
-        chats.say(f"own{n}", f"heronword{n}", *["filler"] * 90, at=NOON - timedelta(minutes=50 * n), **viewer)
-    chats.start(**viewer)
-    before = chats.ask()
-    _strangers(chats)
-    assert chats.ask() == before
-    note = before["other_chats_note"]
-    assert "Not everything was looked at" in note and not re.search(r"[0-9]", note)
-
-
-@pytest.mark.parametrize("viewer, number", [(VIEWERS["direct"], False), (VIEWERS["group"], False), (dict(), True)])
-def test_a_text_that_was_not_read_in_time_gives_no_number_in_a_messenger(chats, monkeypatch, viewer, number):
-    chats.say("own", "heron", **viewer)
-    chats.start(**viewer)
-
-    def cut(*args):
-        raise recent._RecentQueryDeadline
-
-    monkeypatch.setattr(recent, "_read_chat_text", cut)
-    answer = chats.ask()
-    assert _sessions(answer) == ["own"] and "Not everything was looked at" in answer["other_chats_note"]
-    assert ("1 other chat (1 message)" in answer["other_chats_note"]) is number
+def test_a_chat_that_moves_into_a_messenger_loses_the_other_chats(chats):
+    chats.say("desk", "deskword")
+    chats.start()
+    assert _sessions(chats.ask()) == ["desk"]
+    chats.start(key=GROUP, platform="telegram")  # Hermes' /handoff: the same session under the key of the group.
+    _never(chats, "deskword", "other_chats")
 
 
 @pytest.mark.parametrize("platform", ["a2a", "bot_room"])
@@ -343,225 +234,6 @@ def test_a_peer_or_a_room_hosted_as_local_is_not_the_local_user(chats, platform)
     chats.start("mydesk", key="agent:main:local:dm:local-4", platform="desktop")
     answer = chats.ask()
     assert _sessions(answer) == ["desk"] and "peerword" not in json.dumps(answer)
-
-
-def test_a_direct_chat_without_a_recorded_sender_sees_its_own_conversation_only(chats):
-    chats.say("mine", "myword", key=DM, platform="telegram")
-    chats.say("theirs", "theirword", key=DM_TWO, platform="telegram", sender=TWO)
-    chats.say("desk", "deskword")
-    chats.start(key=DM, platform="telegram")
-    assert _sessions(chats.ask()) == ["mine"]
-    _never(chats, "theirword", "deskword")
-
-
-@pytest.mark.parametrize("key, platform", [
-    ("agent:main:local:room:7", "local"), ("agent:main:slack:dm:T0AAA:G0BBB", "slack"), ("agent:main:matrix:dm:!room:host", "matrix"), ("agent:main:telegram:dm", "telegram"),
-    ("agent:main:ntfy:dm:7", "ntfy"), ("agent:main:raft:dm:7", "raft"), ("agent:main:a2a:dm:7", "a2a"),
-])
-def test_a_direct_chat_of_any_messenger_sees_no_other_chat_there(chats, key, platform):
-    chats.say("private", "secretword", key=f"agent:main:{platform}:dm:D0123", platform=platform, sender=ONE)
-    chats.start(key=key, platform=platform, sender=ONE)
-    _never(chats, "secretword", "private")
-
-
-@pytest.mark.parametrize("mine, theirs", [("webui:alice", "webui:bob"), ("alice", "alice:bob"), ("alice:bob", "alice"), ("alice", "bob")])
-def test_users_of_the_api_server_do_not_see_each_other(chats, mine, theirs):
-    api = "agent:main:api_server:dm:"  # Hermes gives all of them the same sender.
-    chats.say(theirs, "bobsecret", "answerbob", key=api + theirs, platform="api_server", sender="api_server:api")
-    chats.start("new", key=api + mine, platform="api_server", sender="api_server:api")
-    _never(chats, "bobsecret", "answerbob")
-
-
-def test_a_teams_group_that_came_without_a_type_does_not_see_another_one(chats):
-    teams = "agent:main:teams:dm:19:"
-    chats.say("g1", "said in the first group", key=teams + "one@thread.v2", platform="teams", sender="teams:u1")
-    chats.start(key=teams + "two@thread.v2", platform="teams", sender="teams:u1")
-    _never(chats, "said in the first group")
-
-
-# A text is shown only if every message behind it was said in this conversation.
-
-HERE = dict(key=GROUP, platform="telegram", sender=ONE)
-ELSEWHERE = {"computer": dict(), "direct chat": dict(key=DM_TWO, platform="telegram", sender=TWO), "older id": dict(key=GROUP + "8", platform="telegram")}
-
-
-def _merged(chats, session, text, nodes, at=NOON):
-    return chats.engine._dag.add_node(SummaryNode(
-        session_id=session, summary=text, source_ids=nodes, source_type="nodes", depth=1, token_count=9, source_token_count=90,
-        created_at=at.timestamp(), earliest_at=at.timestamp(), latest_at=at.timestamp() + 60))
-
-
-def _node_ids(chats):
-    return [row[0] for row in chats.engine._dag.connection.execute("SELECT node_id FROM summary_nodes ORDER BY node_id")]
-
-
-@pytest.mark.parametrize("merged", [False, True])
-@pytest.mark.parametrize("before", ELSEWHERE.values(), ids=ELSEWHERE)
-def test_a_summary_of_words_from_elsewhere_is_not_shown(chats, before, merged):
-    """/new can hand the summaries of the old session to the new one, and no record joins the two."""
-    private = chats.say("before", "private words", "private answer", **before)
-    here = chats.say("after", "now in here", "good", at=NOON + timedelta(hours=1), **HERE)
-    chats.say("after", "not covered", at=NOON + timedelta(hours=2), **HERE)
-    chats.summary("after", "PRIVATESUMMARY of the time before", private)
-    if merged:
-        chats.summary("after", "a summary of here", here, at=NOON + timedelta(hours=1))
-        _merged(chats, "after", "PRIVATESUMMARY of both", _node_ids(chats))
-        with chats.engine._store.connection as conn:  # The older ones are gone from sight, only the merged one is left there.
-            conn.execute("UPDATE summary_nodes SET session_id = 'before' WHERE source_type = 'messages'")
-    chats.start(**HERE)
-    _never(chats, "PRIVATESUMMARY", "private")
-    answer = chats.ask()
-    text = json.dumps(answer)
-    assert "now in here" in text and "not covered" in text
-    assert "Something is left out" in answer["other_chats_note"] and answer["coverage"] == "incomplete"
-
-
-@pytest.mark.parametrize("event_time_dates", [True, False])
-def test_a_summary_that_reaches_back_to_words_from_elsewhere_is_not_shown(tmp_path, event_time_dates):
-    """Only a message of another day is from elsewhere: the summary of the asked day covers it too."""
-    chats = Chats(tmp_path, event_time_dates=event_time_dates)
-    private = chats.say("before", "private words", at=NOON - timedelta(days=3))
-    chats.summary("after", "PRIVATESUMMARY", private + chats.say("after", "now in here", **HERE))
-    chats.start(**HERE)
-    _never(chats, "PRIVATESUMMARY", "private words")
-    assert "now in here" in json.dumps(chats.ask())
-
-
-def test_a_summary_and_a_merged_one_of_this_chats_own_words_are_shown(chats):
-    ids = chats.say("before", "rawone", "rawtwo", "rawthree", "rawfour", **HERE)
-    chats.summary("before", "first half", ids[:2])
-    chats.summary("before", "second half", ids[2:])
-    _merged(chats, "after", "Both halves together.", _node_ids(chats))
-    chats.say("after", "later", at=NOON + timedelta(hours=1), **HERE)
-    chats.start(**HERE)
-    answer = chats.ask()
-    assert "half" in json.dumps(answer) and "rawone" not in json.dumps(answer) and "left out" not in answer["other_chats_note"]
-
-
-@pytest.mark.parametrize("ruin", ["message", "node", "nothing behind it", "not a list of messages"])
-def test_a_summary_whose_messages_are_gone_is_not_shown(chats, ruin):
-    ids = chats.say("before", "rawone", "rawtwo", **HERE)
-    chats.summary("before", "SUMMARY", ids)
-    _merged(chats, "after", "SUMMARY of it", _node_ids(chats))
-    chats.say("after", "later", at=NOON + timedelta(hours=1), **HERE)
-    with chats.engine._store.connection as conn:
-        if ruin == "message":
-            conn.execute("DELETE FROM messages WHERE store_id = ?", (ids[0],))
-        elif ruin == "node":
-            conn.execute("DELETE FROM summary_nodes WHERE source_type = 'messages'")
-        elif ruin == "nothing behind it":
-            conn.execute("UPDATE summary_nodes SET source_ids = '[]'")
-        else:
-            conn.execute("UPDATE summary_nodes SET source_type = 'other'")
-    chats.start(**HERE)
-    _never(chats, "SUMMARY")
-    assert "Something is left out" in chats.ask()["other_chats_note"]
-
-
-def test_a_real_compaction_after_a_handover_into_a_group(tmp_path):
-    chats = Chats(tmp_path, temporal_rollups_enabled=False)
-
-    def start(session, key=GROUP, platform="telegram", **more):
-        chats.engine.on_session_start(session, platform=platform, context_length=200000, hermes_home=str(tmp_path), conversation_id=key, **more)
-
-    start("seg1", "seg1", "cli")
-    chats.summary("seg1", "PRIVATESUMMARY of the time at the computer", chats.say("seg1", "private words", "private answer"))
-    start("seg1")  # Hermes' /handoff: the same session under the key of the group.
-    chats.say("seg1", "now in the group", at=NOON + timedelta(hours=1), **HERE)
-    start("seg2", boundary_reason="compression", old_session_id="seg1")
-    chats.say("seg2", "after the compaction", at=NOON + timedelta(hours=2), **HERE)
-    for session in ("third", "fourth"):
-        chats.engine.on_session_end(chats.engine.current_session_id, [])
-        start(session)
-        chats.say(session, "hello", at=datetime.now(timezone.utc), **HERE)
-    _never(chats, "PRIVATESUMMARY", "private")
-    assert "Something is left out" in chats.ask()["other_chats_note"]
-
-
-@pytest.mark.parametrize("hops", [1, 40])
-def test_a_chat_that_goes_on_from_one_elsewhere_is_not_shown(chats, hops):
-    """What a compaction keeps can be stored once more, under the id of the conversation it goes on in."""
-    chats.say("seg0", "private words", at=NOON - timedelta(days=30))
-    for n in range(1, hops + 1):
-        chats.say(f"seg{n}", "private words", "groupword", at=NOON - timedelta(hours=n - hops), **HERE)
-        chats.engine._store.write_metadata_json([f"rotation_predecessor_session:seg{n}"], json.dumps(f"seg{n - 1}"))
-    chats.start(**HERE)
-    _never(chats, "private words")
-
-
-@pytest.mark.parametrize("record", ["reowned_session_rows", "session_route_names"])
-def test_messages_that_a_compaction_took_over_are_not_shown(chats, record):
-    """#1250: their conversation id is the new one now. Only LCM-X's record of the move still tells it."""
-    chats.say("moved", "private words", **HERE)
-    chats.engine._store.write_metadata_json([f"{record}:moved"], json.dumps([]))
-    chats.start(**HERE)
-    _never(chats, "private words")
-    assert "Something is left out" in chats.ask()["other_chats_note"]
-
-
-def _hermes(chats, *rows):
-    with sqlite3.connect(chats.path / "state.db") as host:
-        host.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, model_config TEXT)")
-        host.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?)", [
-            (name, parent, source, json.dumps({"_branched_from": parent} if parent else {})) for name, parent, source in rows])
-
-
-@pytest.mark.parametrize("between", [False, True])
-def test_a_branch_of_a_chat_from_elsewhere_is_not_shown(chats, between):
-    """/branch copies the messages, and LCM-X stores the copies under the id of the chat that has the branch."""
-    _hermes(chats, ("desk", None, "telegram"), ("first", "desk", "telegram"), ("second", "first", "telegram"))
-    chats.say("desk", "private words", "private answer")
-    copies = chats.say("first", "private words", "private answer", "here", **HERE)
-    if between:
-        copies = chats.say("second", "private words", "private answer", "here", "good", "there", **HERE)
-    chats.summary("second" if between else "first", "PRIVATESUMMARY of the copies", copies[:2])
-    chats.start(**HERE)
-    _never(chats, "private", "PRIVATESUMMARY")
-    answer = chats.ask()
-    assert _sessions(answer) == [] and "Something is left out" in answer["other_chats_note"]
-
-
-@pytest.mark.parametrize("started, viewer, shown", [
-    ("cli", HERE, False), ("desktop", HERE, False), ("discord", HERE, False), ("telegram", HERE, True),
-    ("a client's own name", _place("api_server"), True), ("cli", _place("api_server"), False),
-])
-def test_a_session_that_hermes_started_elsewhere_is_not_shown(chats, started, viewer, shown):
-    """LCM-X can come in after a move and store all of the session under the id it has by then. Hermes' row still tells the start."""
-    _hermes(chats, ("moved", None, started))
-    chats.say("moved", "earlier words", **viewer)
-    chats.start(**viewer)
-    answer = chats.ask()
-    assert ("earlier words" in json.dumps(answer)) is shown and ("Something is left out" in answer["other_chats_note"]) is not shown
-
-
-def test_a_branch_nobody_can_check_is_not_shown(chats):
-    chats.say("branch", "private words", **HERE)
-    (chats.path / "state.db").write_bytes(b"not a database, " * 64)
-    chats.start(**HERE)
-    _never(chats, "private words")
-    assert "Something is left out" in chats.ask()["other_chats_note"]
-
-
-def test_a_day_text_is_never_used_outside_the_computer(chats, monkeypatch):
-    from hermes_lcm import rollup_builder
-
-    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", lambda text, **_: ("The day text about herons.", 1))
-    chats.summary("old", "a plain summary", chats.say("old", "rawone", "rawtwo", **HERE))
-    for _ in range(4):
-        rollup_builder.run_rollup_maintenance(chats.engine._dag, chats.config, "old")
-    chats.start(**HERE)
-    content = chats.ask()["other_chats"][0]["content"]
-    assert content == "a plain summary"
-
-
-@pytest.mark.parametrize("before", ["", "a question first: "])
-def test_a_copy_of_a_summary_that_cannot_be_taken_off_is_not_shown(chats, before):
-    copy = "[Recent Summary (d0, node 99)]\nPRIVATESUMMARY" + " and more" * 200 + "\n[Expand for details: node link]\n\nmy words"
-    chats.say("old", before + copy, "good", **HERE)
-    chats.start(**HERE)
-    _never(chats, "PRIVATESUMMARY")
-    answer = chats.ask()
-    assert "good" in answer["other_chats"][0]["content"] and "Something is left out" in answer["other_chats_note"]
 
 
 @pytest.mark.parametrize("other", [
@@ -682,12 +354,12 @@ def test_a_ready_day_text_is_used(chats, monkeypatch):
 
 
 def test_the_last_finished_session_shows_the_words_no_summary_has(chats):
-    chats.start("first", key=DM, platform="telegram", sender=ONE)
-    ids = chats.say("first", "rawone", "rawtwo", key=DM, platform="telegram", sender=ONE)
+    chats.start("first", **WINDOW)
+    ids = chats.say("first", "rawone", "rawtwo", **WINDOW)
     chats.summary("first", "The heron pump was repaired.", ids)
-    chats.say("first", "afterwards we ate", key=DM, platform="telegram", sender=ONE, at=NOON + timedelta(hours=1))
+    chats.say("first", "afterwards we ate", **WINDOW, at=NOON + timedelta(hours=1))
     chats.engine.on_session_end("first", [])
-    chats.start("second", key=DM, platform="telegram", sender=ONE)
+    chats.start("second", **WINDOW)
     text = json.dumps(chats.ask())
     assert text.count("The heron pump was repaired.") == 1 and "afterwards we ate" in text
 
@@ -830,7 +502,7 @@ def test_tool_results_are_counted_and_a_chat_of_nothing_else_is_not_called_whole
 
 
 def test_a_finished_session_says_that_its_summaries_are_in_the_sections(chats):
-    who = dict(key=DM, platform="telegram", sender=ONE)
+    who = WINDOW
     chats.start("first", **who)
     chats.summary("first", "The heron pump was repaired.", chats.say("first", "one", "two", **who))
     chats.engine.on_session_end("first", [])
@@ -843,7 +515,7 @@ def test_a_finished_session_says_that_its_summaries_are_in_the_sections(chats):
 
 @pytest.mark.parametrize("limit", [1, None])
 def test_in_sections_is_said_only_for_days_that_stand_there(chats, limit):
-    who = dict(key=DM, platform="telegram", sender=ONE)
+    who = WINDOW
     chats.start("first", **who)
     for back in range(14):
         at = NOON - timedelta(days=back)
@@ -857,13 +529,13 @@ def test_in_sections_is_said_only_for_days_that_stand_there(chats, limit):
 
 
 def test_sessions_of_one_conversation_are_one_chat(chats):
-    who = dict(key=DM, platform="telegram", sender=ONE)
+    who = WINDOW
     for n in range(6):
         chats.say(f"part{n}", f"word{n}", at=NOON - timedelta(hours=n), **who)
     chats.start(**who)
     answer = chats.ask()
     (chat,) = answer["other_chats"]
-    assert "1 other chat (6 messages) in this same conversation, newest" in answer["other_chats_note"]
+    assert "1 other chat (6 messages) on this computer, newest" in answer["other_chats_note"]
     assert all(f"word{n}" in chat["content"] for n in range(6))
     assert [call["session_id"] for call in chat["load_rest"]] == ["part0", "part1", "part2", "part3"] and chat["load_rest_more_sessions"] == 2
 
@@ -975,7 +647,7 @@ def test_both_reads_share_one_half_second_and_the_running_chat_comes_first(chats
 
 
 def test_the_words_of_the_last_finished_session_stand_once(chats):
-    who = dict(key=DM, platform="telegram", sender=ONE)
+    who = WINDOW
     chats.start("first", **who)
     chats.say("first", "we fixed the heron pump", "the valve was stuck", **who)
     chats.engine.on_session_end("first", [])
@@ -986,7 +658,7 @@ def test_the_words_of_the_last_finished_session_stand_once(chats):
     assert "without content" not in answer["other_chats_note"]
 
 
-@pytest.mark.parametrize("who", [dict(), dict(key=DM, platform="telegram")])
+@pytest.mark.parametrize("who", [dict(), WINDOW])
 def test_what_a_branch_copied_counts_once_on_the_day_it_was_said(chats, who):
     now = datetime.now(timezone.utc)
     if now.hour == 0 and now.minute < 10:
@@ -1055,7 +727,7 @@ def test_local_days_decide_which_day_a_message_belongs_to(tmp_path):
     assert _sessions(chats.ask()) == ["after"]
 
 
-@pytest.mark.parametrize("viewer", [dict(), dict(key=DM, platform="telegram", sender=ONE), dict(key=GROUP, platform="telegram")])
+@pytest.mark.parametrize("viewer", [dict(), WINDOW])
 def test_no_query_scans_the_messages(chats, viewer):
     chats.engine._store._ensure_identity_anchor_schema()
     for n in range(30):
@@ -1085,15 +757,6 @@ def _fill(chats, session, count, start):
     with chats.engine._store.connection as conn:
         conn.executemany("INSERT INTO messages(session_id, source, conversation_id, role, content, timestamp, ingested_at, observed_at) "
                          "VALUES (?, 'cli', ?, 'user', 'word', ?, ?, ?)", ((session, session, *(start.timestamp() + n,) * 3) for n in range(count)))
-
-
-def test_somebody_elses_long_chat_costs_a_direct_chat_nothing(chats):
-    _fill(chats, "desk", 30_000, NOON - timedelta(days=60))
-    chats.say("desk", "one word yesterday")
-    chats.say("mine", "myword", key=DM, platform="telegram", sender=ONE)
-    chats.start(key=DM, platform="telegram", sender=ONE)
-    steps, answer = _steps(chats, "yesterday")
-    assert _sessions(answer) == ["mine"] and steps < 100
 
 
 def test_one_later_stored_message_does_not_open_its_whole_session(chats):
