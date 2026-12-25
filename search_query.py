@@ -25,7 +25,13 @@ _EMOJI_RE = re.compile(
     r"\U0001F300-\U0001FAFF"
     r"]"
 )
-_CYRILLIC_WORD_RE = re.compile(r"[\u02bc\u0300-\u036f\u0400-\u052f]+")
+_CYRILLIC_WORD_RE = re.compile(
+    r"["
+    r"\u02bc"  # the Ukrainian apostrophe
+    r"\u0300-\u036f"  # a stress mark, or a letter in two parts
+    r"\u0400-\u052f"
+    r"]+"
+)
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _BOOLEAN_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
 _ASCII_CASE_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
