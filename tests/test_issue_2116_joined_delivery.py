@@ -9,10 +9,11 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 
 import pytest
 
-from hermes_lcm import host_uid_emit
+from hermes_lcm import host_uid_emit, store
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from tests.test_host_uid_shadow import _state_db
@@ -161,6 +162,33 @@ def test_a_joined_call_row_that_keeps_its_time_is_no_different(tmp_path, moment,
         engine.ingest(loaded(chat.rows, timed=True))
         assert sum(SENT in text for text in texts(engine)) == 1
         assert [row for row in Counter(stored(engine)).items() if row[1] > 1] == []
+
+
+@pytest.mark.parametrize("moment", ["before-call", "between-calls"])
+def test_only_the_first_part_of_a_joined_call_keeps_its_delivery_time(tmp_path, moment, mode, monkeypatch):
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    midnight = datetime(2026, 11, 20, tzinfo=timezone.utc).timestamp()
+    delivered_at = midnight - 60
+    seen, chat.rows = delivered(chat, moment, SENT)
+    delivery_index = next(i for i, row in enumerate(chat.rows) if row["message_uid"] == "sent-0")
+    chat.rows[delivery_index + 1]["content"] = "I will check."
+    if moment == "between-calls":
+        spoken = chat.row("before-second-call", "assistant", "The first check is done.")
+        seen.insert(delivery_index, spoken)
+        chat.rows.insert(delivery_index, spoken)
+        delivery_index += 1
+    for offset, row in enumerate(chat.rows, start=-delivery_index):
+        row["timestamp"] = delivered_at + offset
+    with opened(tmp_path) as engine, monkeypatch.context() as clock:
+        clock.setattr(store.time, "time", lambda: midnight - 1)
+        engine.ingest(deepcopy(seen))
+        clock.setattr(store.time, "time", lambda: midnight + 60)
+        chat.clock = midnight + 60
+        engine.ingest([*loaded(chat.rows, timed=True), *chat.turn("c")])
+        delivery, = (row for row in engine._store.get_session_messages("S") if row["content"] == SENT)
+        assert delivery["ingested_at"] > midnight
+        assert delivery["observed_at"] == (delivered_at if moment == "before-call" else None)
 
 
 def test_notes_that_push_the_joined_call_behind_the_cursor_do_not_store_its_result_again(tmp_path):

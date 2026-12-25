@@ -11506,7 +11506,9 @@ class LCMEngine(
                     anchor_remainders[absolute_idx] = None
                 joined = (anchor_plan or {}).get("joined", {}).get(absolute_idx)
                 if joined and joined[0] is not None:  # #2116: only the text LCM never got; its calls and other texts are stored
-                    store_msg = {**replay_msg, "content": joined[0], "timestamp": None, "tool_calls": None}
+                    text, _, first_part_only = joined
+                    store_msg = {**replay_msg, "content": text,
+                                 "timestamp": replay_msg.get("timestamp") if first_part_only else None, "tool_calls": None}
                     anchor_remainders[absolute_idx] = None
                 if (
                     str(original_msg.get("role") or "") == "tool"

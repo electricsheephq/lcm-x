@@ -474,22 +474,22 @@ class LifecycleStateStore:
         ).fetchone()
         if (reached or 0) <= state.current_frontier_store_id:
             return state
-        # In a chat of two windows, this conversation's messages above its own newest summarised one are in no summary yet
-        # and stay above the position. One missing further down was left out on purpose, as an ignored message or a second
-        # copy is: a publication accounts for every message of its conversation up to its end.
+        # A summary accounts for its own conversation up to its end. Check each proven name for messages still waiting.
         waiting = self._conn.execute(
             """
-            SELECT 1 FROM messages WHERE session_id = :session AND conversation_id = :conversation
-                AND store_id <= :reached AND COALESCE(source, '') != :delegate AND store_id > (
+            SELECT 1 FROM json_each(:names) AS owner
+            CROSS JOIN messages AS waiting ON waiting.conversation_id = owner.value
+            WHERE waiting.session_id = :session AND waiting.store_id <= :reached
+                AND COALESCE(waiting.source, '') != :delegate AND waiting.store_id > (
                     SELECT MAX(:position, COALESCE(MAX(m.store_id), 0))
                     FROM summary_nodes AS node, json_each(node.source_ids) AS source
                     CROSS JOIN messages AS m ON m.store_id = source.value
                     WHERE node.session_id = :session AND node.source_type = 'messages'
-                        AND m.session_id = :session AND m.conversation_id = :conversation
+                        AND m.session_id = :session AND m.conversation_id = owner.value
                 )
             LIMIT 1
             """,
-            {"session": session_id, "conversation": state.conversation_id, "reached": reached,
+            {"session": session_id, "names": json.dumps([state.conversation_id, *names]), "reached": reached,
              "position": state.current_frontier_store_id, "delegate": _DELEGATE_SOURCE},
         ).fetchone()
         if waiting:

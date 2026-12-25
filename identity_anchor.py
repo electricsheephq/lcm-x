@@ -696,7 +696,7 @@ class IdentityAnchorMixin:
                                len(missed), min(missed), self._session_id)
 
     def _identity_anchor_joined_rows(self, messages, identity_messages, indexes, held) -> Optional[dict]:
-        """#2116: ``{index: (new text or None, its ids)}`` for the assistant rows in ``indexes`` that hold a message LCM never got.
+        """#2116: ``{index: (new text or None, its ids, first part only)}`` for joined assistant rows with new text.
 
         ``hermes send`` during a turn saves the message as an assistant row of its own. At the next load Hermes joins it
         with the neighbouring reply or call row, texts by one line break in the order of the ids. The ids decide, not the
@@ -742,16 +742,16 @@ class IdentityAnchorMixin:
                 if not {_tool_call_id(call) for call in calls} <= stored_calls:
                     continue
                 if not self._host_uid_calls_stored(calls, {row["store_id"]: row for part in parts for row in part}.values()):
-                    out[idx] = (None, new)
+                    out[idx] = (None, new, False)
                     continue
                 texts = self._host_uid_part_texts(parts)
                 content = content.strip()
                 if any(content in part for part in texts if part):
                     continue
-                text = _joined_new_text(content, texts)
+                text, first_part_only = _joined_new_text(content, texts)
                 if (text and text not in unnamed
                         and not self._matches_ignore_message_patterns({"role": "assistant", "content": text})):
-                    out[idx] = (text, new)
+                    out[idx] = (text, new, first_part_only)
         except Exception as exc:
             self._raise_ingest_busy(exc)
             logger.warning("LCM joined-row ids unavailable (%s); keeping positional replays", type(exc).__name__)

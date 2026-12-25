@@ -86,21 +86,21 @@ _NO_STATE_DB = (None, "unresolved")  # cached by identity: a host without state.
 _LINEAGE_CACHE_CAP = 512  # entries; the oldest is dropped first
 
 
-def _joined_new_text(content: str, parts: list) -> str:
-    """#2116: ``content`` without the stored texts at its two ends. ``parts``: per joined host row its possible stored
-    texts, longest first, None for a row that is not stored. The whole ``content`` where they do not fit."""
+def _joined_new_text(content: str, parts: list) -> tuple[str, bool]:
+    """#2116: Remove the stored texts at both ends and say whether only the first part remains.
+    ``parts`` holds possible texts in host order, longest first for each part, or None for an unstored part."""
     new = [at for at, texts in enumerate(parts) if texts is None]
     if any(texts and texts[0] for texts in parts[new[0]:new[-1]]):
-        return content  # stored text between two new ones
+        return content, False  # stored text between two new ones
     rest = f"\n{content}\n"
     for texts, front in [(texts, True) for texts in parts[:new[0]]] + [(texts, False) for texts in parts[:new[-1]:-1]]:
         text = next((text for text in texts if not text or (
             rest.startswith(f"\n{text}\n") if front else rest.endswith(f"\n{text}\n"))), None)
         if text is None:
-            return content
+            return content, False
         if text:
             rest = rest[len(text) + 1:] if front else rest[:-len(text) - 1]
-    return rest.strip()
+    return rest.strip(), new == [0]
 
 
 def _valid_uid(value) -> bool:
@@ -621,7 +621,7 @@ class HostUidShadowMixin:
             found = [row for row in rows if self._host_uid_says_the_same(message, row)]
             if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
                 found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
-                    content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))]
+                    content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))[0]]
             if found:
                 out[idx] = found[0]
         return out
