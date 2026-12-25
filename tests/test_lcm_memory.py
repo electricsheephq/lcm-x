@@ -10,6 +10,7 @@ from hermes_lcm import tools
 from hermes_lcm.assertion_store import AssertionCandidate
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.store import _own_answer_sql
 
 BASE = Path(__file__).with_name('fixtures') / 'e1a_default_bytes.json'
 
@@ -602,11 +603,17 @@ def test_sql_cost_max_input_and_mention_growth(tmp_path, monkeypatch):
                 if args.get('question') and args['name'] == 'quillon':
                     assert len(base_traces.pop('question')) == 1
                     base_counts['question'] = 0
-                # Ranked statements, including inherited paging, equal the base at identical inputs.
+                # Ranked statements, including inherited paging, equal the base at identical inputs. New since the
+                # base is one key only: answers of LCM-X's own tools go last.
+                own = ' '.join(_own_answer_sql('m.').split())
                 for stage in ('mention', 'question'):
                     ranked = [sql for label, sql in head_records if label == stage and
                               _n2_stages([(label, sql)])[stage]]
-                    assert [' '.join(sql.split()) for sql in ranked] == [
+                    ranked = [' '.join(sql.split()) for sql in ranked]
+                    assert all(f', {own} AS key_own' in sql and 'ORDER BY key_own, ' in sql for sql in ranked
+                               if sql.startswith('WITH ranked'))
+                    assert [sql.replace(f', {own} AS key_own', '').replace(f'ORDER BY {own}, ', 'ORDER BY ').replace(
+                        'ORDER BY key_own, ', 'ORDER BY ') for sql in ranked] == [
                         ' '.join(sql.split()) for sql in base_traces.get(stage, [])], stage
                 expected = {'mention': base_counts['mention'],
                             'metadata': sum(stage == 'mention' for stage, _, _ in searches),
@@ -814,7 +821,7 @@ def test_equal_forms_preserve_base_counts_order_and_unaffected_aggregates(tmp_pa
             assert [s for s in statements if s in ('BEGIN', 'COMMIT')] == ['BEGIN', 'COMMIT']
             statements = [s for s in statements if s.lstrip().upper().startswith(('SELECT', 'WITH'))]
             assert len(statements) == (4 if case == 0 else 3)
-            assert sum('json_each' in q for q in statements) == 1
+            assert sum("kind='carried_stamp'" in q and 'json_each' in q for q in statements) == 1
             assert sum('sqlite_master' in q for q in statements) == (case == 0)
             actual_ids = [m['store_id'] for s in card['sessions'] for m in s['snippets']]
             assert actual_ids == ids

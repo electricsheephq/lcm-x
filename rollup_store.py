@@ -38,8 +38,8 @@ logger = logging.getLogger(__name__)
 # can be reclaimed to ``stale`` by a later maintenance pass; the generation
 # compare-and-set in :meth:`RollupStore.mark_ready` still protects correctness
 # if the original builder returns late, so a generous lease only costs a
-# possible redundant rebuild, never a wrong publish. Two calls of a first-level
-# week or month (600 s each) fit into it; with fallback models a build can outlive it.
+# possible redundant rebuild, never a wrong publish. Two calls of a week or month
+# (600 s each) or three of a day (300 s) fit into it; with fallback models a build can outlive it.
 _BUILD_LEASE_SECONDS = 1500
 # Store the one post-compaction retry alongside the opaque source digest.
 CATCHUP_FINGERPRINT_PREFIX = "catchup:"

@@ -3,8 +3,6 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
-from statistics import median
-from time import perf_counter, thread_time
 
 import pytest
 
@@ -458,28 +456,23 @@ def test_zero_match_cost_stays_near_rc1(guard_store):
             ("guard", row["store_id"], "", "continue"),
         ).fetchone()
 
-    queries = []
-    conn.set_trace_callback(queries.append)
-    try:
-        assert not is_known_head_copy(conn, row)
-    finally:
-        conn.set_trace_callback(None)
-    assert not any("WITH RECURSIVE walk" in query for query in queries)
+    def work(call):
+        """The call's statements, and its SQLite instructions in hundreds: the same on a busy machine."""
+        queries, steps = [], []
+        conn.set_trace_callback(queries.append)
+        conn.set_progress_handler(lambda: steps.append(1), 100)
+        try:
+            assert not call()
+        finally:
+            conn.set_progress_handler(None, 0)
+            conn.set_trace_callback(None)
+        return queries, len(steps)
 
-    def measure(call):
-        wall_start = perf_counter()
-        cpu_start = thread_time()
-        assert not call()
-        return (thread_time() - cpu_start) * 1_000, (perf_counter() - wall_start) * 1_000
-
-    rc1, guard = zip(*[(measure(rc1_remainder_query), measure(lambda: is_known_head_copy(conn, row)))
-                       for _ in range(21)])
-    rc1_cpu, rc1_wall = map(median, zip(*rc1))
-    guard_cpu, guard_wall = map(median, zip(*guard))
-    print(f"{covered:,} covered rows, 21 calls per arm. Median thread CPU: rc1 SQL {rc1_cpu:.3f} ms, "
-          f"guard predicate {guard_cpu:.3f} ms, delta {guard_cpu - rc1_cpu:+.3f} ms. "
-          f"Median elapsed: rc1 SQL {rc1_wall:.3f} ms, guard {guard_wall:.3f} ms.")
-    assert guard_cpu <= rc1_cpu + 3
+    _, rc1 = work(rc1_remainder_query)
+    queries, guard = work(lambda: is_known_head_copy(conn, row))
+    print(f"{covered:,} covered rows, hundreds of SQLite instructions: rc1 SQL {rc1:,}, guard predicate {guard:,}.")
+    assert not any("source_ids" in query for query in queries)  # without a match it never reads the covered ids
+    assert covered / 100 < rc1 and guard <= rc1  # rc1's one pass over the rows is the limit
 
 
 @pytest.mark.usefixtures("old_joined_rows")

@@ -22,6 +22,7 @@ tests/compat/test_issue_3074_api_content_restore.py  # Needs a real Hermes Sessi
 tests/invariants/test_portA_mode_unset_identity.py  # Needs PORTA_MAIN_REF / PORTA_UID_ON_REF, pinned checkouts of main and the release line; every cell skips without them. The two-tree uid-port gates run by hand on each head of the port PRs, with results in the PR.
 tests/test_real_host_cold_compress.py  # Needs a real Hermes with the gateway's cold plugin engine route; real-host.yml runs it, and its pinned hosts skip it because they are older. Run by hand on v0.23.6 and v1.0.2, with results in the PR (#3509).
 tests/test_real_host_compress_first.py  # Needs a real Hermes (its gateway's /compress and clean-up); real-host.yml runs it on the pinned hosts (#3550).
+tests/test_real_host_confirmation_phrases.py  # Needs a real Hermes (its own functions change the message); real-host.yml runs it on the pinned hosts.
 tests/test_real_host_helpers_stay_out.py  # Needs a real Hermes (it builds the helper agents); real-host.yml runs it on the pinned hosts (#3550).
 tests/test_real_host_message_key.py  # Needs a real Hermes (its plugin manager and turn loop); real-host.yml runs it on the pinned hosts (#3754).
 tests/test_real_host_native_compaction.py  # Needs a real Hermes (its plugin manager and request building); real-host.yml runs it on the pinned hosts (#1068).

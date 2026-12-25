@@ -47,6 +47,33 @@ def lcm_system_prompt_note(disabled: set[str]) -> str:
     return note.rstrip()
 
 
+# LCM_RECALL_GUIDANCE=look puts this paragraph behind the note. Its words are the ones that were measured, so a
+# change here is a change of what the agent does (tests/test_issue_900_note_prompt_section.py holds its digest).
+LCM_WHEN_TO_LOOK_NOTE = (
+    "When to look. "
+    "Only the latest part of what you know about this person stands here; the rest is stored and can be "
+    "searched. "
+    "Before you write something that somebody will act on (a message, booking, payment, instructions, a "
+    "plan), ask which facts it rests on: a name, address, time, price, code or setting, or what was "
+    "tried before. "
+    "If a recent message here (not only a summary) gives them, or if the text only passes on what the "
+    "person just said, write it without a search. "
+    "Otherwise search by name, even if nobody asks: a fact may have changed, somebody may still go by "
+    "the old one, or it failed before. "
+    'Search too when the person points to something that does not stand here ("as last time", "the '
+    'usual"), and when they plan the day or ask what they should know: look for what you promised and '
+    "what is due. "
+    "No search for small talk. "
+    "A \"don't look it up\" holds for the whole reply: write it without a search and leave open what is "
+    "missing. "
+    'One or two are enough: lcm_recall for what is known, lcm_grep with session_scope="all" for an exact '
+    "name. "
+    "If results differ, the newest counts; say so if somebody may go by the old one. "
+    "Leave out what is not needed. "
+    "If nothing is found, say so."
+)
+
+
 # Hermes' plugin load deadline (plugins.load_timeout_seconds) covers import plus
 # register(); measure the load from here (#622).
 _MODULE_IMPORTED_AT = time.monotonic()
@@ -97,6 +124,10 @@ def _env_flag_enabled(name: str, default: bool = False) -> bool:
     else:  # Standalone plugin inspection has no package context.
         _parse_bool_env = _load_standalone_config()._parse_bool_env
     return _parse_bool_env(name, default, unknown=False, false_values=())
+
+
+def _slash_command_on() -> bool:
+    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
 
 
 def _disabled_tool_names() -> set[str]:
@@ -509,13 +540,12 @@ def _warn_if_embedding_provider_unavailable(config) -> None:
             "unavailable: %s (provider=%s, model=%s). Semantic retrieval is "
             "degraded to full-text: lcm_recall reports degraded=true and "
             "lcm_grep mode=semantic falls back to FTS. Stored history is intact "
-            "and nothing is lost. Follow the detail's host plugin-manager "
-            "command for the local-embeddings companion, or fix the named "
-            "provider credential. Restart Hermes after companion enable, then "
-            "run `/lcm doctor` to confirm.",
+            "and nothing is lost. Run the command above, or fix the named "
+            "provider credential, and restart Hermes. To confirm, %s.",
             probe.get("detail"),
             probe.get("provider"),
             probe.get("model"),
+            "run `/lcm doctor`" if _slash_command_on() else "have the agent call lcm_doctor",
         )
     except Exception as exc:  # pragma: no cover - defensive; must never break load
         logger.debug("LCM embedding provider startup probe failed: %s", exc)
@@ -663,7 +693,12 @@ def register(ctx):
                     session_id, platform=resolved._lcm_session_last_platform.get(session_id, ""),
                 ):
                     return ""
-                return lcm_system_prompt_note(_disabled_tool_names())
+                disabled = _disabled_tool_names()
+                note = lcm_system_prompt_note(disabled)
+                if (getattr(resolved._config, "recall_guidance", "v1") == "look"
+                        and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
+                    note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
+                return note
             except Exception:
                 return ""
 
@@ -765,6 +800,7 @@ def register(ctx):
                     or ""
                 )
                 def prepare(active_engine):
+                    getattr(active_engine, "note_turn_started", lambda: None)()
                     create_pending(active_engine, payload)
                     return _pre_llm_context(active_engine, payload)
 
@@ -842,7 +878,7 @@ def register(ctx):
         )
 
     register_command = getattr(ctx, "register_command", None)
-    slash_enabled = _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
+    slash_enabled = _slash_command_on()
     if callable(register_command) and slash_enabled:
         from .command import handle_lcm_command
 
@@ -870,11 +906,11 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
-        from .embedding_maintenance import _cloud_embedding_catchup_active
+        from .embedding_maintenance import turn_catchup_ready
 
-        def _cloud_turn_catchup_ready(active_engine):
+        def _turn_catchup_ready(active_engine):
             try:
-                return _cloud_embedding_catchup_active(active_engine._config, lambda: active_engine._store.connection)
+                return turn_catchup_ready(active_engine._config, lambda: active_engine._store.connection)
             except Exception:
                 return False
 
@@ -914,7 +950,7 @@ def register(ctx):
                         logger.debug("LCM post_llm_call turn-complete notification error: %s", exc)
                 turn_ingest = getattr(active_engine, "_last_ingest_attribution", None)
                 if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
-                        and _cloud_turn_catchup_ready(active_engine)):
+                        and _turn_catchup_ready(active_engine)):
                     active_engine._schedule_embedding_maintenance()
                 # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
@@ -937,7 +973,7 @@ def register(ctx):
                     stored = store_child(session_id, history, platform=platform, outcome=outcome, **flags)
                     try:
                         if (isinstance(stored, int) and stored > 0
-                                and _cloud_turn_catchup_ready(active_engine)):
+                                and _turn_catchup_ready(active_engine)):
                             active_engine._schedule_embedding_maintenance()
                     except Exception:
                         logger.debug("LCM could not schedule delegated-child embedding maintenance", exc_info=True)
