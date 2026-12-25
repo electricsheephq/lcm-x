@@ -39,7 +39,8 @@ def ask_in(engine, chat, *, closed_last=None, seen=None, **args):
     if closed_last:
         engine.on_session_start(closed_last, conversation_id=HERE, context_length=200_000)
         engine._lifecycle.finalize_session(HERE, closed_last)
-    engine.on_session_start(chat, conversation_id=HERE, context_length=200_000)
+    if engine.current_session_id != chat:
+        engine.on_session_start(chat, conversation_id=HERE, context_length=200_000)
     live = {} if seen is None else {"messages": [{"role": "user", "content": text} for text in seen]}
     result = json.loads(engine.handle_tool_call("lcm_recall", {"query": QUESTION, **args}, **live))
     assert "error" not in result and not result.get("timeout"), result
