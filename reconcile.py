@@ -18,6 +18,7 @@ avoid an import cycle (staticmethod resolution is identical).
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import json
@@ -47,9 +48,11 @@ from .emission_projection import (
     _project_emitted_occurrences as _project_emitted_occurrences,
 )
 from .externalize import (
+    _mark_stands_alone,
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
+    has_embedded_externalized_placeholder,
     load_externalized_payload,
 )
 from .ingest_content import _EXTERNALIZED_PLACEHOLDER_PREFIX
@@ -248,6 +251,9 @@ def _merge_append_cut(identity, is_base, start: int = 0) -> bool:
 _HOST_REWRITE_IDENTITY_METADATA_PREFIX = "host_rewrite_identity"
 # The in-process override cache is read-through (a miss reloads from metadata): FIFO-bounded.
 _HOST_REWRITE_OVERRIDE_CACHE_CAP = 1024
+# Set only while the digests of a commit proof are read that an older version wrote: they took a text that quotes a file mark
+# for the file.
+_QUOTED_MARKS_AS_FILES: contextvars.ContextVar[bool] = contextvars.ContextVar("lcm_quoted_marks_as_files", default=False)
 
 
 def _commit_proof_identity_digest(identity) -> str:
@@ -1644,8 +1650,10 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id,
                 **(dict(hermes_home=hermes_home) if hermes_home is not None else {}))
+        # Only a mark that stands alone is the file it names. A text or a message in parts that quotes a mark is its own
+        # message: read as the file, it would share one identity with every other message that quotes the same mark.
         ref = extract_externalized_ref(content)
-        if ref and "quarantined_assistant_output" not in content:
+        if ref and "quarantined_assistant_output" not in content and (_mark_stands_alone(content) or _QUOTED_MARKS_AS_FILES.get()):
             payload = load_externalized_payload(
                 ref,
                 config=self._config,
@@ -3356,7 +3364,29 @@ class ReconcileMixin:
         return coalesced
 
     def _cursor_from_durable_commit_proof(
-        self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, provisional_owners=(),
+        self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, **options
+    ) -> Optional[int]:
+        """``_walk_durable_commit_proof``; where that proves nothing, the digests of a proof without ``quoted_marks`` are read
+        once more as an older version wrote them. Else the first start after an update stores untimed replies again."""
+        try:
+            payload = self._durable_commit_proof_payload() if payload is None else payload
+        except Exception:
+            logger.debug("LCM durable compaction-commit proof load failed", exc_info=True)
+            return None
+        cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
+        if cursor is None and payload is not None and not payload.get("quoted_marks") and any(
+                has_embedded_externalized_placeholder(normalize_content_value(m.get("content")) or "") for m in messages):
+            token = _QUOTED_MARKS_AS_FILES.set(True)
+            try:
+                if allow_replaced_tail:
+                    allow_replaced_tail.clear()
+                cursor = self._walk_durable_commit_proof(messages, allow_replaced_tail, payload=payload, **options)
+            finally:
+                _QUOTED_MARKS_AS_FILES.reset(token)
+        return cursor
+
+    def _walk_durable_commit_proof(
+        self, messages, allow_replaced_tail: Optional[list] = None, *, payload, provisional_owners=(),
         emitted_only: bool = False,
     ) -> Optional[int]:
         """Cursor proven by the last compaction's durable output proof, else None.
@@ -3369,8 +3399,6 @@ class ReconcileMixin:
         the accepted carry range is appended to it.
         """
         try:
-            if payload is None:
-                payload = self._durable_commit_proof_payload()
             if payload is None:
                 return None
 
@@ -3483,6 +3511,7 @@ class ReconcileMixin:
                 return index
             while index < n and occurrences[index] is None and projection.entries[index].kind == "recovery":
                 index += 1
+            _QUOTED_MARKS_AS_FILES.set(False)  # the stored rows behind the output are read as they are now
             after_store_id = int(payload.get("last_store_id") or 0)
             while True:
                 page = self._store.get_session_messages_after(

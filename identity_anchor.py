@@ -1654,14 +1654,18 @@ class IdentityAnchorMixin:
     def _identity_anchor_media_row(self, identity, message, rows, consumed) -> Optional[dict]:
         """The unconsumed user row at the SAME host stamp that holds this message's pictures or sound: nothing differs but the
         marks Hermes puts in their place, or the text it added behind them for the turn. The view's form is recorded whole
-        (``_record_ws_host_rewrite``). Never a row that Hermes knows under other ids only."""
+        (``_record_ws_host_rewrite``). Never a row that Hermes knows under other ids only, and never a form that the store id
+        map could not find again: what is kept of it, read back as a stored row, must be what the map looks for. A mark in it
+        that names another file, or a redacted secret, makes two different texts of the two sides."""
         if identity[0] != "user" or not identity[1].strip():
             return None
+        from .ingest_protection import redact_sensitive_value
         from .reconcile import _proof_user_identity
 
         # In parts also uncut: Hermes adds its task list as one part more, and joins no message of the person to parts.
         raw = normalize_content_value(message.get("content")) or ""
         views = {identity[1], raw} if raw.startswith("[{") else {identity[1]}
+        kept = {"role": "user", "content": redact_sensitive_value(message.get("content"), self._config)}
         for row, forms in rows:
             if row.get("role") != "user" or int(row["store_id"]) in consumed:
                 continue
@@ -1670,7 +1674,9 @@ class IdentityAnchorMixin:
             if ((_proof_user_identity(identity) in shown or not message.get("_merged_turn_prefix") and any(
                     _host_media_grown(stored[1], view) for stored in forms for view in views))
                     and self._identity_anchor_same_uid(message, row)):
-                return row
+                found = self._message_replay_identity(kept, stored_row=True)
+                looked_for = self._message_replay_identity(message, strip_carrier=False)
+                return row if _proof_user_identity(found) == _proof_user_identity(looked_for) else None
         return None
 
     def _identity_anchor_note_media(self, messages) -> None:

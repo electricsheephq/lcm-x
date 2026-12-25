@@ -12,10 +12,11 @@ from types import ModuleType
 
 import pytest
 
-from hermes_lcm import host_uid_emit
+from hermes_lcm import escalation, host_uid_emit, reconcile
+from hermes_lcm.compaction import CompactionMixin
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.identity_anchor import _host_media_cut, _host_media_forms, _host_media_grown
+from hermes_lcm.identity_anchor import IdentityAnchorMixin, _host_media_cut, _host_media_forms, _host_media_grown
 from hermes_lcm.reconcile import _PRESERVED_TODO_CONTEXT_PREFIX, _TODO_CLOSING_LINE
 from tests.test_host_uid_shadow import _state_db
 
@@ -45,9 +46,9 @@ def id_mode(request, monkeypatch, tmp_path):
 
 
 @contextmanager
-def opened(path):
-    engine = LCMEngine(config=LCMConfig(database_path=str(path / "lcm.db"), embeddings_enabled=False), hermes_home=str(path))
-    engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
+def opened(path, session="S", **settings):
+    engine = LCMEngine(config=LCMConfig(database_path=str(path / "lcm.db"), embeddings_enabled=False, **settings), hermes_home=str(path))
+    engine.on_session_start(session, platform="telegram", context_length=200_000, conversation_id="conv")
     try:
         yield engine
     finally:
@@ -329,6 +330,139 @@ def test_ids_that_cannot_be_read_decide_for_a_row_of_its_own(tmp_path, id_mode, 
         assert engine._identity_anchor_same_uid(row(3, "look"), first) is (id_mode == "off")
         monkeypatch.setattr(engine, "_host_uid_lineage_key", lambda *args, **kwargs: (None, "unresolved"))
         assert engine._identity_anchor_same_uid(row(3, "look"), first) is True
+
+
+SMALL = dict(fresh_tail_count=2, leaf_chunk_tokens=200, context_threshold=0.5)
+TALK = [row(n, f"line {n} " + "word " * 200, "assistant" if n % 2 == 0 else "user") for n in range(7, 15)]
+
+
+@pytest.fixture
+def summaries(monkeypatch):
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *args, **kwargs: "Earlier turns.\nExpand for details about: turns")
+
+
+def test_a_password_in_the_text_that_hermes_added_behind_a_picture(tmp_path, summaries):
+    """The password is stored nowhere. The redacted text is no identity, so a restart stores the message once more, as before."""
+    secret = "hunter2S3cretValue"
+    grown = row(3, [*asked("look", 1), {"type": "text", "text": f"Remembered: password = {secret}"}])
+    now = [row(5, "and now?"), row(6, "a dog", "assistant")]
+
+    def rows(engine):
+        return [sum(text in content for content in stored(engine)) for text in ("/m/1.png", "and now?", "line 14")]
+
+    with opened(tmp_path, sensitive_patterns_enabled=True, **SMALL) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)))
+        turn(engine, OPENING, grown, ANSWER)
+        turn(engine, OPENING, grown, ANSWER, *now)
+        assert rows(engine) == [1, 1, 0]
+    with opened(tmp_path, sensitive_patterns_enabled=True, **SMALL) as engine:
+        messages = turn(engine, OPENING, grown, ANSWER, *now, *TALK)
+        assert rows(engine) == [2, 1, 1]
+        engine.note_turn_complete()
+        history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        assert engine._dag.get_session_nodes("S", limit=10)
+        turn(engine, history, row(15, "thanks"))
+        assert rows(engine) == [2, 1, 1] and stored(engine)[-1] == "thanks"
+    held = [str(path) for path in tmp_path.rglob("*") if path.is_file() and secret.encode() in path.read_bytes()]
+    assert held == []
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+@pytest.mark.parametrize("later", ["parts", "saved text"])
+def test_a_key_in_the_text_that_hermes_added_behind_a_picture(tmp_path, later, restart):
+    """LCM-X keeps a digest in place of the key, and the store id map cannot find the message by that. So the picture's row is
+    not taken for it: the message is stored beside it, as before."""
+    added = "Remembered: api_key = sk-proj-abcdefghijklmnopqrstuvwx1234567890"
+    with opened(tmp_path, sensitive_patterns_enabled=True, **SMALL) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        content = [*asked("look", 1), {"type": "text", "text": added}] if later == "parts" else f"{saved('look', 1)}\n{added}"
+        shown = [*OPENING, row(3, content), ANSWER]
+        if not restart:
+            turn(engine, shown, *TALK[:2])
+    with opened(tmp_path, sensitive_patterns_enabled=True, **SMALL) as engine:
+        messages = turn(engine, shown, *TALK)
+        own = [r["store_id"] for r in engine._store.get_session_messages("S", limit=100) if "/m/1.png" in r["content"]]
+        assert len(own) == 2 and "LCM sensitive" in stored(engine)[own[1] - 1] and "sk-proj" not in str(stored(engine))
+
+
+QUOTED = "[Externalized payload: kind=raw_payload; ref=fixture.json]"
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+@pytest.mark.parametrize("later", ["parts", "saved text"])
+@pytest.mark.parametrize("picture_first", [False, True], ids=["words first", "picture first"])
+@pytest.mark.parametrize("size", [40, 30_000], ids=["small", "big"])
+@pytest.mark.parametrize("quoted", ["another picture's file", "no file"])
+def test_a_picture_message_that_quotes_a_file_mark_keeps_its_one_row(tmp_path, summaries, quoted, size, picture_first, later, restart):
+    """The quoted mark names another message's file. The message is not that file: it is one row, and a compaction finds it."""
+    with opened(tmp_path, **SMALL) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        mark = stored(engine)[2] if quoted != "no file" else QUOTED
+        parts = [asked(f"what is {mark} there?", 2)[0], picture(2, size)]
+        text = parts[0]["text"] + "\n[screenshot]"
+        if picture_first:
+            parts, text = parts[::-1], "[screenshot]\n" + parts[0]["text"]
+        before = [*OPENING, row(3, saved("look", 1)), ANSWER]
+        turn(engine, before, row(5, parts), row(6, "a dog", "assistant"))
+        shown = [*before, row(5, parts if later == "parts" else text), row(6, "a dog", "assistant")]
+        if not restart:
+            turn(engine, shown, *TALK[:2])
+    with opened(tmp_path, **SMALL) as engine:
+        messages = turn(engine, shown, *TALK)
+        own = [r["store_id"] for r in engine._store.get_session_messages("S", limit=100) if "/m/2.png" in r["content"]]
+        assert own == [5] and engine._get_store_id_map_for_messages(messages).get(id(messages[4])) == 5
+        engine.note_turn_complete()
+        output = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        covered = {store_id for node in engine._dag.get_session_nodes("S", limit=50) for store_id in node.source_ids}
+        assert "/m/2.png" in json.dumps(output) or 5 in covered
+
+
+@pytest.mark.parametrize("pictures", [False, True], ids=["words", "pictures"])
+@pytest.mark.parametrize("session", ["S", "S2"], ids=["same session", "new segment"])
+def test_messages_that_quote_one_file_mark_stay_different_messages(tmp_path, session, pictures):
+    """Read as the file, all of them and the file's own message would be one text. After a restart the matching then took one
+    for the other and passed over what stood between them: a new segment had no row for it, and a compaction dropped it."""
+    _state_db(tmp_path, [("S", None, "compression"), ("S2", "S", None)])
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+        mark = stored(engine)[2]
+        first, shown = [*OPENING, row(3, asked("look", 1)), ANSWER], [*OPENING, row(3, saved("look", 1)), ANSWER]
+        for at in range(5, 17, 2):
+            words, reply = f"what is {mark} there, {at}?", row(at + 1, f"The log says {mark}, {at}.", "assistant")
+            with_picture = pictures and at in (7, 13)
+            first += [row(at, asked(words, at) if with_picture else words), reply]
+            shown += [row(at, saved(words, at) if with_picture else words), reply]
+        turn(engine, first)
+        assert len(stored(engine)) == 16
+    with opened(tmp_path, session) as engine:
+        messages = turn(engine, shown, row(17, "and now?"))
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(message)) for message in messages] == list(range(1, 18))
+
+
+def test_a_store_from_before_with_a_quoted_mark_goes_on_without_second_rows(tmp_path, monkeypatch, summaries):
+    """An older version took a text that quotes a mark for the file, in the proof of its last compaction too. The first start
+    after an update still accepts that proof. Hermes hands the replies of a saved chat over without a time."""
+    with monkeypatch.context() as older:
+        older.setattr(reconcile, "_is_standalone_externalized_placeholder", lambda text: True)
+        older.setattr(IdentityAnchorMixin, "_identity_anchor_media_row", lambda *args: None)
+        payload = CompactionMixin._compress_commit_proof_payload
+        older.setattr(CompactionMixin, "_compress_commit_proof_payload",
+                      lambda self, *args: {k: v for k, v in payload(self, *args).items() if k != "quoted_marks"})
+        with opened(tmp_path, **SMALL) as engine:
+            turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+            mark = stored(engine)[2]
+            quoting = [row(15, f"what is {mark} there?"), row(16, "a dog", "assistant")]
+            messages = turn(engine, OPENING, row(3, asked("look", 1)), ANSWER, *TALK, *quoting)
+            engine.note_turn_complete()
+            history = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+            assert engine._dag.get_session_nodes("S", limit=10) and any(mark in str(m["content"]) for m in history)
+            history = turn(engine, history, row(17, "and now?"), row(18, "a bird", "assistant"))
+            before = stored(engine)
+    bare = [{k: v for k, v in m.items() if k != "timestamp"} if m["role"] == "assistant" else m for m in history]
+    with opened(tmp_path, **SMALL) as engine:
+        turn(engine, bare, row(19, "thanks"))
+        assert stored(engine) == [*before, "thanks"]
 
 
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):

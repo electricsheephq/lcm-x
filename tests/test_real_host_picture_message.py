@@ -96,3 +96,41 @@ def test_hermes_hands_a_picture_message_back_without_the_memory_text(tmp_path):
     if isinstance(result, dict):
         pytest.skip(f"this Hermes has no such function: {result['missing']}")
     assert result == _sanitize(text) and result.strip() == saved("look", 1)
+
+
+_JOIN_PROBE = textwrap.dedent(
+    """
+    import json, sys
+    try:
+        from session_rules.turns import repair_message_sequence
+    except ImportError:  # its older place; a Hermes that has it in neither turns this red
+        from agent.agent_runtime_helpers import repair_message_sequence
+    lists = json.loads(sys.argv[1])
+    for messages in lists:
+        repair_message_sequence(None, messages)
+    print(json.dumps([[{"role": m["role"], "content": m["content"]} for m in messages] for messages in lists]))
+    """
+)
+
+
+def test_hermes_joins_no_message_to_the_parts_of_a_picture(tmp_path):
+    """Two messages of the person without an answer between them. Behind a picture's parts the second one stays a message of
+    its own, so a text part more in that place is never the person's. Behind the saved text it is joined with a blank line,
+    and LCM-X stores its words. The function is there in 1.0.3, 1.0.5, 1.0.7, 1.0.8 and 1.1.0; without it this test fails."""
+    from tests.test_issue_2989_picture_message_once import OPENING, asked, opened, row, saved, stored, turn
+
+    python, src = HERMES
+    new, parts = "and the dog?", asked("look", 1, pictures=[]) + [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]
+    lists = [[*OPENING, row(3, first), row(5, new)] for first in (parts, saved("look", 1))]
+    completed = subprocess.run(
+        [python, "-c", _JOIN_PROBE, json.dumps(lists)], cwd=src or None, capture_output=True, text=True, timeout=300, check=False,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    behind_parts, behind_text = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert [message["content"] for message in behind_parts[2:]] == [parts, new]
+    assert [message["content"] for message in behind_text[2:]] == [f"{saved('look', 1)}\n\n{new}"]
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, parts))
+        turn(engine, OPENING, row(3, behind_text[2]["content"]), row(6, "a dog", "assistant"))
+        assert sum(new in content for content in stored(engine)) == 1

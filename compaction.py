@@ -50,8 +50,8 @@ from .escalation import (
     pause_larger_input,
 )
 from .externalize import (
-    _is_standalone_externalized_placeholder,
-    extract_externalized_ref,
+    _has_embedded_payload_marker,
+    has_embedded_externalized_placeholder,
     ingest_payload_writes,
     is_externalized_placeholder,
     payload_lookup_scope,
@@ -144,19 +144,6 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
     "source_wrong_depth",
     "source_already_claimed",
 })
-
-
-def _has_embedded_payload_marker(content):
-    # Replay identity extracts the ref from the whole serialized content.
-    replay_text = content if isinstance(content, str) else normalize_content_value(content)
-    if not extract_externalized_ref(replay_text or ""):
-        return False
-    if isinstance(content, list) and len(content) == 1:
-        content = content[0]
-        if (isinstance(content, dict) and content.keys() <= {"type", "text", "cache_control"}
-                and _part_type(content) in _TEXT_PART_TYPES):
-            content = content.get("text")
-    return not (isinstance(content, str) and _is_standalone_externalized_placeholder(content))
 
 
 _PROGRESS_FIELDS = ("role", "content", "tool_call_id", "tool_calls")
@@ -2102,6 +2089,8 @@ class CompactionMixin:
             ],
             "emissions": copy.deepcopy(proof.get("emissions") or []),
         }
+        if any(has_embedded_externalized_placeholder(identity[1]) for identity in proof["output"]):
+            payload["quoted_marks"] = True  # such a text is itself in these digests; an older version took it for the file
         if proof.get("filtered_row_keys") is not None:
             payload["filtered_row_keys"] = [list(key) for key in proof["filtered_row_keys"]]
         if not payload["effective_sha256"]:
