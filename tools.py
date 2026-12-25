@@ -99,6 +99,7 @@ from .retrieval_core import (
     fuse_candidates,
     rows_in_window,
     window_rows_last,
+    swap_in_best_summary,
     collapse_duplicate_candidates,
     collapse_duplicate_hits,
     duplicate_identity_rows,
@@ -6156,6 +6157,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
+    # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
+    #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
+    #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
+    #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
+    extra_n = _recall_extra_entries(kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)))
+    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or later_n or extra_n)
+            and kwargs.get("fts_anchor", True)):
+        ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
                     fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
     protected_entry = ordered[anchor_index] if anchor_index is not None else None
@@ -6246,9 +6255,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         adjacent_reply=adjacent_pairs,
         adjacent_reply_unavailable=adjacent_unavailable,
         place_later=place_later,
-        extra_entries=_recall_extra_entries(
-            kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)),
-        ),
+        extra_entries=extra_n,
         snippet_window_hits=_recall_snippet_window_hits(
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),

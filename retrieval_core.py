@@ -1105,6 +1105,25 @@ def window_rows_last(ordered: list[dict[str, Any]], window: set[int]) -> list[di
     return sorted(ordered, key=lambda entry: entry["hit"].get("node_id") is None and entry["hit"].get("store_id") in window)
 
 
+def swap_in_best_summary(ordered, arm_hits, limit):
+    """Let the summary arm's best summary take the place of the lowest other summary in the window.
+
+    Age and the current chat can rank a weaker summary above the one that fits best. Rank-only: scores are
+    untouched. The two summaries change places, so every message keeps its own, also behind the window;
+    without another summary in the window nothing moves.
+    """
+    best = _hit_identity(arm_hits["summary"][0]) if arm_hits.get("summary") else ("message", None)
+    at = next((i for i, entry in enumerate(ordered) if _hit_identity(entry["hit"]) == best), -1)
+    if best[0] != "node" or at < limit:
+        return ordered
+    slot = next((i for i in reversed(range(limit)) if ordered[i]["hit"].get("node_id") is not None), None)
+    if slot is None:
+        return ordered
+    ordered = list(ordered)
+    ordered[slot], ordered[at] = ordered[at], ordered[slot]
+    return ordered
+
+
 def fts_anchor_index(ordered, arm_hits, arm_order, limit, arm_weights=None):
     """Find the enabled FTS anchor, including a representative of a replay group."""
     if len(arm_order) < 2 or "fts" not in arm_order or limit < 4 or not arm_hits.get("fts"):
