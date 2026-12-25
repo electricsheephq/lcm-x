@@ -3866,8 +3866,11 @@ class MessageStore:
         def fetch(fetch_args: list[Any]) -> list[sqlite3.Row]:
             def page() -> list[sqlite3.Row]:
                 return self._conn.execute(
-                    f"SELECT {select_columns} FROM messages WHERE {' AND '.join(where)} {order_by} LIMIT ? OFFSET ?",
-                    [*fetch_args, candidate_cap, 0]).fetchall()
+                    f"""SELECT {select_columns}
+                    FROM messages
+                    WHERE {' AND '.join(where)}
+                    {order_by}
+                    LIMIT ? OFFSET ?""", [*fetch_args, candidate_cap, 0]).fetchall()
 
             rows = page()
             own = [row for row in rows if role is None and is_own_answer({"role": row[3], "tool_name": row[7]})]

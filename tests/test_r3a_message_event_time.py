@@ -221,7 +221,11 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
     selects = [statement for statement in trace if statement.lstrip().startswith(("SELECT", "WITH"))]
     assert len(selects) >= 5
     # The head-copy port (#3324) adds one bounded copy probe, the first statement (the session-load count's copy check);
-    # every other statement is unchanged.
+    # every other statement is unchanged, except for one key: answers of LCM-X's own tools go last.
+    own = store._own_answer_sql("m.")
+    for part, former in ((f", {own} AS key_own", ""), (f"ORDER BY {own}, ", "ORDER BY "), ("ORDER BY key_own, ", "ORDER BY ")):
+        assert sum(part in statement for statement in selects) == 1
+        selects = [statement.replace(part, former) for statement in selects]
     assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
 
 
