@@ -52,14 +52,18 @@ KNOWN = {  # step: what is known about it, how the fault looks
                               lambda week: bool(set(_told(week)) & set("ABD") and set(_told(week)) & set("EF")) and "C" not in _told(week)),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
                      lambda week: {"2026-11-16", "2026-11-19"} <= set(_plumber_days(week))),
+    "decision_new_before_old": ("#3951: the search prefers the chat that was closed last here, so an old decision in it stands "
+                                "above the newer one from another chat; both are shown, each with its day",
+                                lambda week: decision_new_value(week) and not decision_new_before_old(week) and decision_dates(week)),
 }
 KNOWN_AT_TIMES = {  # step: the answer, what it says when the fault is there, since when
     "fact_in_other_words": ("meaning", "catching up", "since #1956: right after another question the search by meaning is off for "
                             "all chats, until the newest messages are read"),
 }
-# Both together; may only go down. It rose from 1 to 3 once, when the two steps for a branched chat came in: they are new
-# steps for faults that were there before, not new faults.
-MOST_KNOWN = 3
+# Both together; may only go down. It rose from 1 to 3 when the two steps for a branched chat came in, and to 4 with the step
+# for the order of two decisions: these are new steps for faults that were there before, not new faults. The order has no
+# simple repair: with "the newer one first", a later message that only mentions the old value stands above the correction.
+MOST_KNOWN = 4
 
 
 class Week(dict[str, Any]):
@@ -270,7 +274,9 @@ def test_step(week: dict[str, Any], step: Any) -> None:
     seen += [REPEAT]
     if name in KNOWN:
         issue, fault = KNOWN[name]
-        seen.insert(0, told := f"told for the 19th: {_told(week)}, days of the plumber: {_plumber_days(week)}, {week['branch']['copied']}")
+        places = {text: _place(week["last"]["answers"]["decision"], said) for text, said in (("new", life.NEW), ("old", life.OLD))}
+        seen.insert(0, told := f"told for the 19th: {_told(week)}, days of the plumber: {_plumber_days(week)}, "
+                               f"{week['branch']['copied']}, places of the decision: {places}")
         assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN; {told}\n{REPEAT}"
         assert fault(week), "\n".join([f"{name} fails, but not as known ({issue})", *seen])
         pytest.xfail(f"{issue}; {told}")
@@ -308,6 +314,19 @@ def test_the_branch_steps_tell_right_from_wrong() -> None:
         fault = KNOWN[step.__name__][1]
         assert step(right) and not fault(right) and not step(wrong) and fault(wrong)
         assert not step(lost) and not fault(lost)
+
+
+def test_the_order_of_two_decisions_is_known_only_with_both_and_their_days() -> None:
+    """Without a Hermes: a lost newer decision, or one under a wrong day, is not the known fault."""
+    def week(*said: tuple[str, str]) -> dict[str, Any]:
+        return {"last": {"answers": {"decision": {"hits": [{"snippet": text, "event_time": day} for text, day in said]}}}}
+
+    old, new, step = (life.OLD, "2026-11-10T09:00:00Z"), (life.NEW, "2026-11-13T09:00:00Z"), decision_new_before_old
+    fault = KNOWN[step.__name__][1]
+    assert step(week(new, old)) and not fault(week(new, old))
+    assert not step(week(old, new)) and fault(week(old, new))
+    for wrong in (week(old), week((life.OLD, new[1]), new), week(old, (life.NEW, old[1]))):
+        assert not step(wrong) and not fault(wrong)
 
 
 def test_a_day_that_broke_off_is_named() -> None:
