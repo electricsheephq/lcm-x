@@ -248,6 +248,7 @@ class _CompressionState:
     _compress_started: float = 0.0
     observed_prompt_tokens: Optional[int] = None
     force_overflow: bool = False
+    forced: bool = False
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
     replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
@@ -3683,7 +3684,7 @@ class CompactionMixin:
                            focus_topic: Optional[str] = None,
                            force: bool = False) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
         """Consume the invocation request and handle empty or bypassed inputs."""
-        state.host_messages = messages
+        state.host_messages, state.forced = messages, force
         if self._compaction_is_closing():
             return "return", messages
         self._objective_only_noop = False
@@ -4010,12 +4011,15 @@ class CompactionMixin:
         recall_reserve = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
         return estimate + state.depth_load_addend + recall_reserve <= state.depth_target_tokens
 
+    def _runs_on_prepared_work(self, state: _CompressionState) -> bool:
+        """#3439: an automatic pass that used prepared leaves, with leaves and merges prepared between turns and a depth target."""
+        return bool(state.promoted_leaves and state.depth_target_tokens and state.prep_enabled
+                    and self._config.background_merge_prep_enabled and not state.forced and not state.explicit_focus_topic)
+
     def _prepared_work_is_enough(self, state: _CompressionState, *, saved: int = 0) -> bool:
-        """#3439: with leaves and merges prepared between turns and a depth target, a pass that used prepared leaves
-        asks the model for nothing more once the prompt is at or under the ordinary low water (or the target, if higher).
-        ``saved``: summary tokens that prepared merges saved and the estimate does not have yet."""
-        if not (state.depth_target_tokens and state.prep_enabled and self._config.background_merge_prep_enabled
-                and state.promoted_leaves):
+        """#3439: such a pass asks the model for nothing more once the prompt is at or under the ordinary low water (or
+        the target, if higher). ``saved``: summary tokens that prepared merges saved and the estimate does not have yet."""
+        if not self._runs_on_prepared_work(state):
             return False
         levels = leaf_prep.levels(self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(0))
         line = max(state.depth_target_tokens, levels[1] if levels else 0)
@@ -4260,6 +4264,7 @@ class CompactionMixin:
                         on_cached_merge=record_cached_merge,
                         cached_only=True,
                         count_as_progress=state.started_oversized,
+                        **({"any_depth": True} if self._runs_on_prepared_work(state) else {}),
                     )
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
@@ -5110,7 +5115,7 @@ class CompactionMixin:
                             focus_topic=focus_topic,
                             allow_prepared=not state.explicit_focus_topic,
                             on_cached_merge=record_cached_merge,
-                            **({"cached_only": True} if cached_only else {}),
+                            **({"cached_only": True, "any_depth": True} if cached_only else {}),
                             **({"on_stored": credit_group} if state.depth_target_tokens else {}),
                         )
                     )
@@ -6662,7 +6667,7 @@ class CompactionMixin:
                 if leaf_passes >= max_leaf_passes:
                     break
             if promotion_frontier is None and self._prepared_work_is_enough(state):
-                sweep_stop_reason, no_call_only = "prepared_leaves_promoted", False
+                sweep_stop_reason = "prepared_leaves_promoted"
                 break
             try:
                 leaf = _LeafState()
