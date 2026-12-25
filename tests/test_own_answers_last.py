@@ -198,6 +198,20 @@ def test_the_only_row_with_every_word_keeps_the_last_place_when_it_is_an_own_ans
         assert set(own) & {hit["store_id"] for hit in hits} and not any("_found" in hit for hit in hits)
 
 
+@pytest.mark.parametrize("sort", ("relevance", "recency", "hybrid", None))
+def test_an_own_answer_that_found_nothing_costs_no_message_its_place(engine, sort):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    others = engine._store.append_batch("now", [{"role": "user", "content": f"key number {number}"} for number in range(12)])
+    empty = engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "content": json.dumps(
+        {"query": "spare key shed", "results": []})})
+    args = {"sort": sort} if sort else {}
+    for limit in (1, 2, 10, 12):
+        hits = [hit["store_id"] for hit in ask(engine, "lcm_grep", "spare key shed", limit=limit, **args)]
+        assert len(hits) == limit and set(hits) <= set(others), limit
+    hits = [hit["store_id"] for hit in ask(engine, "lcm_grep", "spare key shed", limit=20, **args)]
+    assert set(hits[:12]) == set(others) and hits[12:] == [empty]
+
+
 @pytest.mark.parametrize("name", ["lcm_expand", "mcp__lcm-x__lcm_expand"])
 def test_an_opened_saved_output_is_found_like_the_output_itself(engine, name):
     """The store holds only a stub of a saved output, so what ``lcm_expand`` opened is the one row with its text."""
@@ -377,6 +391,23 @@ def test_saved_outputs_of_the_first_try_stay_and_own_ones_go_last(archive):  # n
     result = archive.call(query=f"{TOKEN} gamma delta")["results"]
     assert result[0]["store_id"] == message and result[1]["session_id"] == "other-one"
     assert [hit.get("tool_name") for hit in result] == [None, None, "lcm_grep", "lcm_load_session", "lcm_load_session"]
+
+
+@pytest.mark.parametrize("found", (True, False))
+@pytest.mark.parametrize("where", ("reader", "all"))
+def test_a_saved_own_answer_keeps_the_last_place_only_when_it_found_the_words(archive, where, found):  # noqa: F811
+    others = archive.store.append_batch("now", [{"role": "user", "content": f"key number {number}"} for number in range(12)])
+    archive.store.append("own", {
+        "role": "tool", "tool_name": "lcm_load_session", "tool_call_id": "call-own", "content": json.dumps(
+            {"query": "spare key shed", "results": ["padding " * 1700, FACT["en"] if found else "nothing"]})})
+    ref, = (path.name for path in archive.storage.iterdir())
+    for sort in ("relevance", "recency", "hybrid"):
+        args = {"query": "spare key shed", "sort": sort}
+        result = archive.call(**args) if where == "reader" else hermes_grep(
+            archive, content_scope="both", **args)
+        hits = [hit.get("ref") or hit["store_id"] for hit in result["results"]]
+        assert result["retried"] == "any_term" and len(hits) == 10 and set(hits[:9]) <= set(others)
+        assert (hits[9] == ref) is found and not any("_found" in hit for hit in result["results"])
 
 
 def test_lcm_memory_counts_every_mention_when_own_answers_fill_its_window(engine):

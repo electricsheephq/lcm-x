@@ -2015,6 +2015,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     not reader_mode and payload.get("session_id") == current_session_id))
                 if is_own_answer({"tool_name": payload.get("tool_name")}):
                     item["tool_name"] = payload["tool_name"]
+                    if args.get("_payload_any_term_stash") and tier != 2:
+                        item["_found"] = _found_every_word(content, match_operands)
             if stash_any_term and tier == 2:
                 any_term_matches.append(item)  # only the any-term retry shows it, after history
                 continue
@@ -3139,7 +3141,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         # An own answer repeats the question it was asked, so it can hold every word when no message does.
         first_hits = payload.get("results") or []
         only_own = bool(first_hits) and is_own_answer(first_hits[0])  # they stand last
-        kept = sorted(first_hits, key=lambda hit: not hit.pop("_found", False))[:1]
+        kept = [hit for hit in first_hits if hit.pop("_found", False)][:1]
         if (
             (payload.get("total_results") == 0 or only_own) and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
@@ -3178,9 +3180,9 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                     retried_payload["results"] = sorted(
                         retried_payload["results"] + hits, key=is_own_answer)[:retried_payload["limit"]]
             page = retried_payload.get("results")
-            if only_own and isinstance(page, list) and retried_payload["limit"] > 1 and (
+            if kept and isinstance(page, list) and retried_payload["limit"] > 1 and (
                     kept[0].get("store_id") or kept[0]["ref"]) not in {hit.get("store_id") or hit.get("ref") for hit in page}:
-                # The answer that found every word, if one did, keeps the last place: its source may be out of this search's reach.
+                # The first answer that found every word keeps the last place: its source may be out of this search's reach.
                 page[retried_payload["limit"] - 1:] = kept
                 retried_payload["total_results"] = max(retried_payload["total_results"], len(page))
             payload = retried_payload
