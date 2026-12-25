@@ -23,6 +23,7 @@ from tests.test_issue_1116_stub_first_exit_commit_proof import Host, committed_s
 from tests.test_issue_671_stub_first_exit import (
     THRESHOLD, exit_engine, make_engine, run, summaries, text_view, tool_view,  # noqa: F401
 )
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 pytestmark = pytest.mark.usefixtures("head_copy_subset")
@@ -131,6 +132,7 @@ def _assert_carrier(host, carrier_id, head, remainder):
     return row
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("remainder", REMAINDERS)
 @pytest.mark.parametrize("merged", [True, False], ids=["merged", "own-row"])
 @pytest.mark.parametrize("stamped", [True, False], ids=["stamped", "unstamped"])
@@ -179,6 +181,7 @@ def _replay_carrier(host, head, own_row, *, stamp):
     return target
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("later_covered", [False, True], ids=["fresh", "later-covered"])
 def test_replay_twin_stays_a_known_head_copy(session, later_covered):
     host = session
@@ -206,6 +209,7 @@ def test_replay_twin_stays_a_known_head_copy(session, later_covered):
     assert carrier_id not in _assembled_ids(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("stamped", [True, False], ids=["distinct-stamps", "unstamped"])
 def test_fresh_repeat_with_an_uncovered_twin_stays_visible(session, stamped):
     host = session
@@ -218,6 +222,7 @@ def test_fresh_repeat_with_an_uncovered_twin_stays_visible(session, stamped):
     assert target in _assembled_ids(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("stamped", [True, False], ids=["stamped", "unstamped"])
 def test_new_repeat_of_emitted_carrier_survives(session, stamped):
     host = session
@@ -260,6 +265,7 @@ def test_new_repeat_of_emitted_carrier_survives(session, stamped):
     assert target in _leaf_sources(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_unstamped_replay_without_emission_evidence_stays_visible(session):
     host = session
     remainder = "continue"
@@ -273,6 +279,7 @@ def test_unstamped_replay_without_emission_evidence_stays_visible(session):
     assert carrier_id in _assembled_ids(host)
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("stamped", [False, True], ids=["unstamped", "flush-stamped"])
 def test_flushed_emission_matches_clean_twin(stamped, uid_mode, make_engine, summaries, caplog):  # noqa: F811
     # Exercise host flush and seed the v0.30.2 copy with its ledger placement.
@@ -475,6 +482,7 @@ def test_zero_match_cost_stays_near_rc1(guard_store):
     assert guard_cpu <= rc1_cpu + 3
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("consumer", ["grep", "expand", "expand-node"])
 @pytest.mark.parametrize("stamped", [True, False], ids=["stamped", "unstamped"])
 def test_recall_finds_fresh_carrier(session, consumer, stamped):
