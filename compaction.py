@@ -285,6 +285,7 @@ class _CompressionState:
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
     head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
+    covered_replies: frozenset = frozenset()  # #1162: a reply that Hermes put back behind the block that covers it, by id()
     late_messages: frozenset = frozenset()  # #1162: that choice left these out too, by id() (not with host ids "on")
     resumed_prefix: bool = False
     resumed_ahead: int = 0
@@ -4551,6 +4552,8 @@ class CompactionMixin:
         # those with the scaffold, keeping any row committed lineage does not hold.
         # Reuse the map when the pass maps this same list.
         drops, leaf.premapped_store_ids, kept = set(range(leaf.leading_anchor_count, leaf.candidate_start)), None, 0
+        if state.covered_replies:
+            drops.update(i for i, row in enumerate(state.working_messages) if id(row) in state.covered_replies)
         resumed = []
         if leaf_passes == 0 and not state.resumed_prefix and not leaf.hidden_backlog:
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
@@ -6225,6 +6228,30 @@ class CompactionMixin:
         return "next", None
 
 
+    def _takes_out_a_covered_reply(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """After a compaction Hermes puts the reply it has just delivered back, behind our block, though a summary in the block
+        covers it. Alone in a leaf (a large picture stands behind it) it has no row left to take, and the pass would stop.
+        It leaves the list, if the block covers all rows up to the frontier and each of its messages is one of them."""
+        chunk, frontier = leaf.selected_raw_chunk, self._store_complete_frontier()
+        if leaf.prepared is not None or not chunk or any(row.get("role") not in {"assistant", "tool"} for row in chunk):
+            return False
+        at = next((i for i, row in enumerate(state.anchor_source_messages) if row is chunk[0]), 0)
+        if self._shown_coverage_end(state.anchor_source_messages[:at]) != frontier:
+            return False
+        lineage = {store_id for _node, _tokens, store_id in self._dag.get_leaf_sources_through(self._session_id, frontier)}
+        stored = self._store.get_session_rows_through(self._session_id, frontier, len(chunk) + _MAX_TAKEN_BACK_ROWS)
+        rows, passed = self._match_replay_with_gaps(chunk, stored, lineage, self._host_uid_joined_parts(chunk), carrier=False)
+        if not rows or not {int(row["store_id"]) for row in rows} | passed <= lineage:
+            return False
+        placed = set((self._compress_run.store_ids_by_message_id or {}).values())
+        later = [row for row in self._store.get_session_messages_after(
+            self._session_id, frontier, limit=len(state.working_messages) + _MAX_TAKEN_BACK_ROWS) if int(row["store_id"]) not in placed]
+        if any(self._replay_row_admits(message, row) for message in chunk for row in later):
+            return False  # the same words again, in a row that no summary covers and no other message of the list has
+        state.covered_replies |= {id(row) for row in chunk}
+        logger.info("LCM took %d messages of a reply out of the list that the summaries in front of it cover", len(chunk))
+        return True
+
     def _skip_unprojected_summary_head(self, head: dict) -> bool:
         """Recognize a durable engine summary for this pass's candidate selection. The emission mark may be missing or older
         than the block (a later pass added a summary): the checks below read the whole block."""
@@ -6446,6 +6473,8 @@ class CompactionMixin:
                     and self._skip_unprojected_summary_head(head)):
                 state.skipped_unprojected_summary_head = True
                 return "continue", None
+            if self._takes_out_a_covered_reply(state, leaf):
+                return "continue", None
             self._warn_unattributed_leaf(leaf.selected_raw_chunk)  # #1147 r1: refuse before the first call.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             self._remember_stuck_window_refusal(state)
@@ -6487,6 +6516,10 @@ class CompactionMixin:
                         detail,
                     )
             return "continue", None
+        if (leaf.prepared is None and not any(id(message) in leaf_map for message in leaf.selected_raw_chunk)
+                and not self._leaf_can_be_stored(leaf, leaf.summary_input_chunk, dependent_reply_message_ids)
+                and self._takes_out_a_covered_reply(state, leaf)):
+            return "continue", None  # its text comes again later in the chat, so the chunk alone found that row
         if state.head_in_order:
             # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
             leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
