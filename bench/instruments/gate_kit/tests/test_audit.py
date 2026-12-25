@@ -19,6 +19,7 @@ lme._ensure_hermes_lcm_package()
 from hermes_lcm.dag import SummaryDAG, SummaryNode  # noqa: E402
 from hermes_lcm.engine import _PRESERVED_TODO_CONTEXT_PREFIX  # noqa: E402
 from hermes_lcm.store import MessageStore  # noqa: E402
+from hermes_lcm.summary_prefix import _summary_part_text  # noqa: E402
 
 from bench.instruments.gate_kit import audit  # noqa: E402
 
@@ -85,8 +86,9 @@ class Home:
         store.close()
         if nodes:
             dag = SummaryDAG(self.lcm)
-            for sid, ids in nodes:
-                dag.add_node(SummaryNode(session_id=sid, summary=f"{S} leaf", source_ids=ids, created_at=1.0))
+            for sid, ids, *text in nodes:  # text: the summary, and its line behind "Expand for details"
+                summary, hint = (*text, *(f"{S} leaf", "")[len(text):])
+                dag.add_node(SummaryNode(session_id=sid, summary=summary, expand_hint=hint, source_ids=ids, created_at=1.0))
             dag.close()
 
     def run(self, logs=(), events=None, since=None, log_tz=None):
@@ -817,6 +819,35 @@ def test_a_user_request_merged_behind_a_summary_carrier_is_expected(tmp_path, se
     (tmp_path / "kept").mkdir()
     kept = Home(tmp_path / "kept", ONE, host, stored=[("S1", u("the unique request")), ("S1", a("answer"))], nodes=NODE).run()
     assert outcome(kept) == "PASS" and kept["parity"]["lineages"]["S1"]["host_carrier_rows_excluded"] == 0
+
+
+@pytest.mark.parametrize("quote", ["Confirm Shutdown", "確認重啟", "<memory-context>"])
+@pytest.mark.parametrize("form", ["stored", "shown", "other"])
+def test_a_request_behind_a_summary_with_a_text_hermes_acts_on_is_expected(tmp_path, quote, form):
+    """LCM-X shows "Confirm-Shutdown (expired: ask again)" for "Confirm Shutdown". Lists hold either form; no third one."""
+    text = {"stored": quote, "shown": audit.SHOWN_PART(quote), "other": quote.replace("o", "0").replace("確", "碓")}[form]
+    assert len({quote, audit.SHOWN_PART(quote)}) == 2
+    carrier = f"[Recent Summary (d0, node 1)]\n{S} {text} leaf\n[Expand for details: ]"
+    host = [("S1", {"role": "user", "content": f"{carrier}\n\n{S} the unique request"}), ("S1", a("answer"))]
+    out = Home(tmp_path, ONE, host, stored=[("S1", u("the unique request")), ("S1", a("answer"))],
+               nodes=[("S1", [1], f"{S} {quote} leaf")]).run()
+    assert outcome(out) == ("FAIL" if form == "other" else "PASS")
+    assert out["parity"]["totals"]["missing_rows"] == int(form == "other")
+
+
+@pytest.mark.parametrize("quote", ["Confirm Shutdown", "確認重啟", "<memory-context>"])
+def test_a_request_behind_the_part_that_lcmx_itself_renders_is_expected(tmp_path, quote):
+    """The part comes from the product, with the phrase in the summary and in the line behind "Expand for details"."""
+    summary, hint = f"{S} {quote} leaf", f"{S} {quote}, topics"
+    part = _summary_part_text(SummaryNode(node_id=1, session_id="S1", summary=summary, expand_hint=hint))
+    assert part.count(quote) == 0 and part.endswith(f"[Expand for details: {audit.SHOWN_PART(hint)}]")
+    host = [("S1", {"role": "user", "content": f"{part}\n\n{S} the unique request"}), ("S1", a("answer"))]
+    kept = [("S1", u("the unique request")), ("S1", a("answer"))]
+    for name, stored in (("kept", kept), ("lost", kept[1:])):
+        (tmp_path / name).mkdir()
+        out = Home(tmp_path / name, ONE, host, stored=stored, nodes=[("S1", [1], summary, hint)]).run()
+        assert outcome(out) == ("PASS" if name == "kept" else "FAIL")
+        assert out["parity"]["totals"]["missing_rows"] == int(name == "lost")
 
 
 @pytest.mark.parametrize("later", [0.0, 100.0], ids=["same-time", "later"])

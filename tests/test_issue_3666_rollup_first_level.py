@@ -118,6 +118,8 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
     # The display zone alone must leave every day, row and request as main has them (#3280).
     # Main gives these digests for both zones.
     config.summary_time_zone = zone
+    # Main's requests had 120 seconds. That limit, set by hand, brings back every request as it was.
+    config.config_sources = {**config.config_sources, "summary_timeout_ms": "env:LCM_SUMMARY_TIMEOUT_MS"}
     config.summary_model = "generated-model"
     config.rollup_builds_per_pass = 8
     config.rollup_daily_target_tokens = config.rollup_daily_max_tokens = 64

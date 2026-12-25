@@ -844,7 +844,7 @@ class TestEngineCompress:
         assert instance._ingest_cursor == len(result)
         assert nodes == []
         assert instance._last_compression_status == "noop"
-        assert "raw store lineage" in instance._last_compression_noop_reason
+        assert instance._last_compression_noop_reason == "no eligible raw backlog outside fresh tail"
 
     def test_compress_reassembles_backed_active_summary_marker_on_noop(
         self,

@@ -3,9 +3,17 @@
     "lifetime": "process",
     "why": "Owned by one engine for its lifetime; session transitions update the held values without replacing the holder."
   },
+  "_largest_fresh_tail": {
+    "lifetime": "conversation",
+    "why": "Carries the conversation id beside the count, so another conversation reads 0; a profile rebind clears it."
+  },
   "_pending_after_pass_prompt": {
     "lifetime": "session",
     "why": "Cleared on a new foreground pass, session reset, conversation change, or profile rebind."
+  },
+  "_passes_over_threshold": {
+    "lifetime": "conversation",
+    "why": "Counts passes of one host turn that stored no summary over the threshold; cleared below it, at both ends of a turn and for another chat."
   },
   "_recovery_streak": {
     "lifetime": "conversation",

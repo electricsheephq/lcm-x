@@ -96,9 +96,11 @@ from .retrieval_core import (
     _lcm_recall_excerpt_expand_hint,
     _lcm_recall_recency_boost as _lcm_recall_recency_boost,  # re-export for direct imports; the prior runs it in retrieval_core
     apply_prior,
+    _LCM_RECALL_WORDS_ONLY_RRF_K,
     fuse_candidates,
     rows_in_window,
     window_rows_last,
+    swap_in_best_summary,
     collapse_duplicate_candidates,
     collapse_duplicate_hits,
     duplicate_identity_rows,
@@ -1240,6 +1242,7 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
         response["limit_clamped_from"] = requested_limit
     if requested_max_content_chars > _LCM_LOAD_SESSION_HARD_MAX_CONTENT_CHARS:
         response["max_content_chars_clamped_from"] = requested_max_content_chars
+    response.update(_expand_tools._branch_point(engine, session_id))  # #3809
     return json.dumps(response)
 
 
@@ -3811,6 +3814,24 @@ def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
     return fields
 
 
+def _lcm_recall_stored_date(row: dict[str, Any]) -> dict[str, str]:
+    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's."""
+    stored = _normalize_observed_at(row.get("timestamp"))
+    # Before 2000: an import takes any number as a time, and a machine without a clock starts in 1970.
+    if stored is None or stored < 946_684_800 or any(key in row for key in recall_delivery._EVENT_TIME_KEYS):
+        return {}
+    return {"stored": datetime.fromtimestamp(stored, tz=timezone.utc).strftime("%Y-%m-%d")}
+
+
+def _lcm_recall_with_stored_dates(encoded: str, *, ensure_ascii: bool) -> str:
+    """Add the stored dates to a finished answer, best hit first, while it has room; no hit ever leaves for them."""
+    response = json.loads(encoded)
+    room = (_LCM_RECALL_RESPONSE_CHAR_CAP - len(encoded)) // len(', "stored": "2026-07-03"')
+    for hit in response["hits"][:max(0, room)]:
+        hit.update(_lcm_recall_stored_date(hit))
+    return json.dumps(response, ensure_ascii=ensure_ascii)
+
+
 def _lcm_recall_event_time_rows(
     engine: "LCMEngine", store_ids: list[int], *, deadline: float
 ) -> tuple[dict[int, dict[str, Any]], str | None]:
@@ -4464,6 +4485,14 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
                     and not getattr(engine._config, "embeddings_enabled_explicit", True)
                     and embedding_provider_id(str(held[0])) != "fastembed"):
                 return f"store's profile belongs to {held[0]}"
+            if embedding_provider_id(provider.provider_id) == "fastembed":
+                active = conn.execute(
+                    "SELECT model_name FROM lcm_embedding_profile WHERE active=1 AND archived_at IS NULL "
+                    "AND replace(task, '+prefix', '')=? AND lower(provider)='fastembed' "
+                    "ORDER BY registered_at DESC, identity_hash DESC LIMIT 1", (task,)).fetchone()
+                if active and active[0] != str(provider.model_id).strip():
+                    # An index that is no longer the active one gets no new rows, however complete it was.
+                    return f"{task} semantic index belongs to the model {active[0]}"
             if (_lcm_embedding_profile_revision(conn, provider=provider.provider_id, model=provider.model_id, task=task, revision_suffix=None) is not None
                     and _lcm_embedding_profile_revision(conn, provider=provider.provider_id, model=provider.model_id, task=task, revision_suffix=expected) is None):
                 return _EMBEDDING_PREFIX_STALE_REASON
@@ -4634,6 +4663,7 @@ def _lcm_recall_summary_arm(
             "session_id": node.session_id,
             "timestamp": node.latest_at or node.created_at or 0,
             "snippet": (node.summary or "")[:_LCM_RECALL_SNIPPET_CHARS],
+            "_summary": node.summary or "",
             "from_current_session": bool(current) and node.session_id == current,
         }
         hit["expand_hint"] = _lcm_recall_summary_expand_hint(hit)
@@ -5440,6 +5470,8 @@ class _RecallTiming:
                     ",".join(self.fts_runs) or "none")
 
 
+# Not None exactly while the model's own lcm_recall runs: read by the timing line, the words-only RRF constant
+# and the stored dates.
 _recall_dispatch_timing: ContextVar[list[_RecallTiming] | None] = ContextVar(
     "recall_dispatch_timing", default=None,
 )
@@ -6031,7 +6063,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     timing.fusion_started = time.monotonic()
     ordered, arm_order, arm_weights = fuse_candidates(
-        arm_hits, getattr(engine._config, "recall_arm_weights", None)
+        arm_hits, getattr(engine._config, "recall_arm_weights", None),
+        # Set only around the model's own call (engine.handle_tool_call): what LCM asks for itself keeps the 60.
+        **({"words_only_k": _LCM_RECALL_WORDS_ONLY_RRF_K} if dispatch_timings is not None else {}),
     )
     timing.arms = arm_order
     timing.timeout = timed_out
@@ -6109,6 +6143,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ordered, fts_anchor_info = place_fts_anchor(
             ordered, anchor_hits, arm_order, limit, arm_weights=arm_weights
         )
+    # -- Best summary for the lowest other one; every message keeps its place, also the anchored one and those of the window.
+    #    Proactive recall keeps out with the same internal keyword: it drops hits by their own score.
+    #    Answer mode, the session floor, later statements and extra entries choose messages by what is already
+    #    shown (a summary counts for its chat and its first source message), so there a swap could cost one. --
+    extra_n = _recall_extra_entries(kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)))
+    if (detail == "snippets" and delivery_unit == "hits" and not (min_sessions or later_n or extra_n)
+            and kwargs.get("fts_anchor", True)):
+        ordered = swap_in_best_summary(ordered, arm_hits, limit)
     anchor_index = (fts_anchor_info["position"] - 1 if fts_anchor_info["fired"] else
                     fts_anchor_index(ordered, anchor_hits, arm_order, limit, arm_weights)) if (later_n or min_sessions) and fts_anchor_info is not None else None
     protected_entry = ordered[anchor_index] if anchor_index is not None else None
@@ -6141,6 +6183,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
             allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
             event_time_fields=_lcm_recall_event_time,
+            stored_date=_lcm_recall_stored_date if dispatch_timings is not None else None,
             occurrence=include_occurrence_time,
             summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
@@ -6199,9 +6242,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         adjacent_reply=adjacent_pairs,
         adjacent_reply_unavailable=adjacent_unavailable,
         place_later=place_later,
-        extra_entries=_recall_extra_entries(
-            kwargs.get("extra_entries", getattr(engine._config, "recall_extra_entries", 0)),
-        ),
+        extra_entries=extra_n,
         snippet_window_hits=_recall_snippet_window_hits(
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),
@@ -6211,19 +6252,23 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         **({"incomplete": incomplete} if incomplete else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if copy_filter is None or delivery_unit == "session":
+    if delivery_unit == "session":
         return result
-    # A receipt alone must not change which hits or event fields fit the cap.
-    response = json.loads(result)
-    provenance = response["provenance"]
-    provenance["copy_filter"] = copy_filter
-    if folded_copies:
-        # Preserve the grouped receipt's position immediately after ordering.
-        keys = list(provenance)
-        for key in keys[keys.index("ordering") + 1:-1]:
-            provenance[key] = provenance.pop(key)
-    encoded = json.dumps(response, ensure_ascii=detail == "snippets")
-    return encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
+    if copy_filter is not None:
+        # A receipt alone must not change which hits or event fields fit the cap.
+        response = json.loads(result)
+        provenance = response["provenance"]
+        provenance["copy_filter"] = copy_filter
+        if folded_copies:
+            # Preserve the grouped receipt's position immediately after ordering.
+            keys = list(provenance)
+            for key in keys[keys.index("ordering") + 1:-1]:
+                provenance[key] = provenance.pop(key)
+        encoded = json.dumps(response, ensure_ascii=detail == "snippets")
+        result = encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
+    if dispatch_timings is not None:
+        result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
+    return result
 
 
 def lcm_describe(args: Dict[str, Any], **kwargs) -> str:
@@ -6795,7 +6840,7 @@ _LCM_STATUS_EMBEDDING_ESTIMATE_TIMEOUT_S = 0.5
 
 def _lcm_status_embeddings(engine) -> dict[str, Any]:
     from . import command
-    from .command_status import _embedding_backlog_label
+    from .command_status import _embedding_backlog_label, local_index_note
 
     enabled = bool(getattr(engine._config, "embeddings_enabled", False))
     result: dict[str, Any] = {"enabled": enabled}
@@ -6867,6 +6912,11 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
                 "provider": profile["provider"], "model": profile["model_name"],
                 "catchup": catchup, "behind": behind,
             }
+        try:
+            if note := local_index_note(engine, conn, command._chunk_current_profile(conn)):
+                result["local_index"] = note
+        except Exception:  # noqa: BLE001 - the note is advisory
+            logger.debug("Local embedding index note failed", exc_info=True)
     return result
 
 

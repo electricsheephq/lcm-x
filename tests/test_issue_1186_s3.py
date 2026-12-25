@@ -21,7 +21,7 @@ MODEL = "BAAI/bge-small-en-v1.5"
 
 
 @pytest.mark.parametrize("profile,profile_home", [(None, False), ("work", False), (None, True)])
-def test_missing_companion_matches_installer_command(tmp_path, monkeypatch, profile, profile_home):
+def test_disabled_companion_matches_installer_command(tmp_path, monkeypatch, profile, profile_home):
     from tests.test_issue_1186_dependency_companion import run_resolving_installer
     from hermes_lcm.embedding_provider import probe_provider_availability
     result, home, target, _ = run_resolving_installer(
@@ -34,6 +34,7 @@ def test_missing_companion_matches_installer_command(tmp_path, monkeypatch, prof
     else:
         monkeypatch.delenv("HERMES_PROFILE", raising=False)
     monkeypatch.setattr("importlib.util.find_spec", lambda *a: None)
+    (target / "plugins/hermes-lcm-x-local-embeddings").mkdir(parents=True)  # the stubbed host verb copies nothing
     probe = probe_provider_availability(LCMConfig(embedding_provider="fastembed", embedding_model=MODEL))
     expected = next(line.split("run: ", 1)[1] for line in result.stdout.splitlines()
                     if line.startswith("If the companion is disabled, run:"))

@@ -5064,7 +5064,7 @@ class ReconcileMixin:
 
     def _get_store_id_map_for_messages(
         self, messages: List[Dict[str, Any]], occurrences=None, *, exclude_store_ids=frozenset(), uid_first=True,
-        head_in_order=False,
+        head_in_order=False, late_messages=frozenset(),
     ) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
@@ -5083,6 +5083,7 @@ class ReconcileMixin:
 
         ``head_in_order`` (#3548): the text behind our own summary at the top stands before every later message, so
         it does not take a stored row that lies behind one of theirs (a copy, or a head that was stored again).
+        ``late_messages`` (#1162), by id(), take no stored row either; they still count among the messages equal to them.
         """
         candidates: list[Dict[str, Any]] = []
         head = self._leading_carrier_index(messages) if head_in_order else None
@@ -5390,7 +5391,8 @@ class ReconcileMixin:
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
             msg_content = normalize_content_value(msg.get("content")) or ""
-            if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
+            if id(msg) not in late_messages and msg.get("store_id") is None and (
+                    self._content_has_externalized_placeholder_ref(msg_content)):
                 raw_identity = self._raw_externalized_placeholder_replay_identity(msg)
                 if placeholder_identity_counts.get(raw_identity, 0) > 1:
                     match_idx = find_raw_placeholder_match_index(raw_identity, store_idx)
@@ -5433,6 +5435,8 @@ class ReconcileMixin:
             surplus = active_surplus_skips.get(message_identity, 0)
             if surplus > 0:
                 active_surplus_skips[message_identity] = surplus - 1
+                continue
+            if id(msg) in late_messages:
                 continue
             match_idx = find_message_match_index(msg, store_idx)
             if msg_idx == head and match_idx is not None and match_idx > store_idx and not (

@@ -169,8 +169,8 @@ def main() -> None:
     if mode == "import":
         import fastembed
         result["fastembed_imported"] = bool(fastembed)
-    elif mode == "fts":
-        assert not result["fastembed_spec"], "decline home must start without fastembed"
+    elif mode in {"fts", "hint"}:
+        assert not result["fastembed_spec"], "this home must start without fastembed"
         engine = manager._context_engine
         assert engine is not None, result
         token = "quartzneedle1186"
@@ -183,6 +183,16 @@ def main() -> None:
         )
         result["recall"] = json.loads(engine.handle_tool_call(
             "lcm_recall", {"query": token, "include": "verbatim", "limit": 5}))
+        if mode == "hint":
+            plugins.invoke_hook(  # the next turn's ingest notes in the store that the agent got the hint
+                "post_llm_call", session_id="dependency-fixture", task_id="fixture", turn_id="two",
+                user_message="Thanks.", assistant_response="Welcome.", model="synthetic", platform="cli",
+                conversation_history=[*history, {"role": "user", "content": "Thanks."},
+                                      {"role": "assistant", "content": "Welcome."}],
+            )
+            print(json.dumps({"setup_hint": result["recall"].get("setup_hint"), "degraded": result["recall"].get("degraded"),
+                              "fastembed_spec": result["fastembed_spec"]}))
+            return
         result["doctor"] = json.loads(engine.handle_tool_call("lcm_doctor", {}))
         assert token in json.dumps(result["recall"]), result
         assert result["recall"].get("degraded") is True, result

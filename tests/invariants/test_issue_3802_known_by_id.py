@@ -52,6 +52,13 @@ def stopped_tool(chat):
     return lambda: shown_as(chat, result, UNKNOWN)
 
 
+def picture_from_a_tool(chat):
+    called(chat, [{"type": "text", "text": "[m907] The page."}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}])
+    chat.sent.pop()  # ``missing`` compares texts only
+    chat.say("assistant")
+    return lambda: None
+
+
 def picture(chat):
     """Stored with the picture, and as text once Hermes loads the chat."""
     text = "[m901] " + "What is on this picture? " * 20
@@ -102,10 +109,35 @@ def reply_the_summary_holds(chat):
     return lambda: None
 
 
+def stopped_call_stored_again(chat, **other):
+    """A stopped tool call that a restart stores a second time: no summary takes the copy in. Its notice comes without an id."""
+    result = called(chat, UNKNOWN)
+    call = next(row for row in reversed(chat.stored) if row["role"] == "assistant")
+    db = chat.engine._store._conn
+    names = ", ".join(row[1] for row in db.execute("PRAGMA table_info(messages)") if row[1] != "store_id")
+    copy = db.execute(f"INSERT INTO messages ({names}) SELECT {names} FROM messages WHERE store_id = ?", (call["store_id"],)).lastrowid
+    for column, value in other.items():
+        db.execute(f"UPDATE messages SET {column} = ? WHERE store_id = ?", (value, copy))
+    db.commit()
+    chat.say("assistant")
+
+    def load():
+        for node in chat.leaves:
+            assert copy not in node.source_ids or other
+        _forget(chat, copy)
+        chat.rows[next(at for at, row in enumerate(chat.rows) if row is result)] = {
+            name: value for name, value in result.items() if name != "message_uid"}
+    return load
+
+
 FORMS = {"order": [sent_into_a_turn], "stopped tool": [stopped_tool], "order and stopped tool": [sent_into_a_turn, stopped_tool],
          "order and picture": [picture, sent_into_a_turn], "order and no reply": [reply_that_never_came, sent_into_a_turn],
+         "order and picture from a tool": [picture_from_a_tool, sent_into_a_turn],
          "joined questions": [deliveries_and_a_question], "order and joined questions": [sent_into_a_turn, deliveries_and_a_question],
-         "reply under the summary": [reply_the_summary_holds]}
+         "reply under the summary": [reply_the_summary_holds],
+         "stopped call stored again": [stopped_call_stored_again],
+         "order and stopped call stored again": [stopped_call_stored_again, sent_into_a_turn],
+         "two stopped calls stored again": [stopped_call_stored_again, stopped_call_stored_again]}
 
 
 def compacted(chat):
@@ -175,3 +207,87 @@ def test_words_that_are_not_a_notice_stay_in_the_list(chat, stored, words):
     chat.go_on()
     assert not chat.missing()
     assert any(row["content"] == words for row in chat.rows) or any(row["content"] == words for row in chat.stored)
+
+
+@pytest.mark.parametrize("turns", [10, 25], ids=["right behind the summaries", "the last turn"])
+def test_a_copy_among_the_newest_messages_does_not_stop_it(chat, turns):
+    chat = chat(turns)
+    load = stopped_call_stored_again(chat)
+    chat.dropped_compaction("stop")
+    _call, copy = (row["store_id"] for row in chat.stored if row.get("tool_calls"))
+    assert copy > max(store_id for node in chat.leaves for store_id in node.source_ids)
+    load()
+    chat.engine.shutdown()
+    chat.open()
+    _goes_on(chat)
+
+
+def test_a_listed_message_that_says_something_else_now_stays(chat):
+    """The id names the row of the tool result, but the words are new. No restart, so the new words are not stored either."""
+    chat = chat(2)
+    stopped_tool(chat)
+    chat.turn()
+    chat.dropped_compaction("stop")
+    at = next(at for at, row in enumerate(chat.rows) if row["role"] == "tool")
+    result, chat.rows[at] = chat.rows[at], {**chat.rows[at], "content": "[m907] The build is done."}
+    chat.sent[chat.sent.index(result)] = chat.rows[at]
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert chat.rows[at]["content"] == "[m907] The build is done."
+    assert not chat.missing()
+
+
+@pytest.mark.parametrize("other", [
+    {"content": "[m906] Something else."}, {"tool_call_id": "call-906"},
+    {"tool_calls": '[{"id": "call-906", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]'}], ids=lambda other: [*other][0])
+def test_a_second_row_that_differs_stops_it(chat, other):
+    """Only a copy, word for word, may stay without a summary. Any other row that the list does not show keeps the list as it is."""
+    chat = chat(2)
+    load = stopped_call_stored_again(chat, **other)
+    chat.turn()
+    chat.dropped_compaction("stop")
+    load()
+    chat.engine.shutdown()
+    chat.open()
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert not chat.missing()
+
+
+def test_only_a_notice_is_found_by_its_call_number(chat):
+    """Two calls with the same number and the same output. The second result has no id, and no summary holds its row."""
+    chat = chat(2)
+    sent_into_a_turn(chat)
+    for _ in range(2):
+        chat.say("user")
+        add(chat, "assistant", "", tool_calls=[{"id": "call_0", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}])
+        result = add(chat, "tool", "ok", tool_call_id="call_0", tool_name="terminal")
+        row = chat.stored[-1]["store_id"]
+        chat.say("assistant")
+    chat.turn()
+    chat.dropped_compaction("stop")
+    _forget(chat, row)
+    at = next(at for at, other in enumerate(chat.rows) if other is result)
+    chat.rows[at] = {name: value for name, value in result.items() if name != "message_uid"}
+    chat.engine.shutdown()
+    chat.open()
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert not chat.missing()
+
+
+def test_the_same_plain_words_said_again_stop_it(chat):
+    """A restart stores only a tool call and its result again. The same plain words can be a message of their own."""
+    chat = chat(3)
+    chat.rows[2]["content"] = chat.rows[0]["content"]
+    first, again = (chat.stored[at]["store_id"] for at in (0, 2))
+    db = chat.engine._store._conn
+    db.execute("UPDATE messages SET content = (SELECT content FROM messages WHERE store_id = ?) WHERE store_id = ?", (first, again))
+    db.commit()
+    chat.dropped_compaction("stop")
+    _forget(chat, again)
+    assert any(first in node.source_ids for node in chat.leaves)
+    del chat.rows[2:4], chat.sent[2:4]
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert not chat.missing()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import partial
 import json
+import re
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -409,8 +410,9 @@ def test_handle_tool_call_pins_windows_off(ranked):
     e._disabled_tool_names = lambda: set()
     args = {"query": "ANSWER_TOKEN", "limit": 7}
     off = tools.lcm_recall(args, engine=e, snippet_window_hits=0)
-    assert LCMEngine.handle_tool_call(e, "lcm_recall", args, snippet_window_hits=0) == off
-    assert "snippet_window" not in off
+    own = LCMEngine.handle_tool_call(e, "lcm_recall", args, snippet_window_hits=0)
+    assert re.sub(r', "stored": "\d{4}-\d\d-\d\d"', "", own) == off  # the stored dates are the only difference
+    assert "snippet_window" not in own
 
 
 def test_private_window_read_avoids_shared_store_connection(ranked, monkeypatch):

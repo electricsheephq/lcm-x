@@ -485,7 +485,9 @@ class StoreReader:
                 with self._open_call() as (engine, context):
                     args = unqualify_inputs(arguments or {}, context["store_uuid"])
                     args = self._apply_defaults(name, args, engine)
-                    raw = getattr(tools, name)(args, engine=engine)
+                    # The model asks here too, so words alone rank as in Hermes (engine.handle_tool_call).
+                    with tools._log_dispatched_recall_timing() if name == "lcm_recall" else contextlib.nullcontext():
+                        raw = getattr(tools, name)(args, engine=engine)
             except StoreOfflineError as exc:
                 self._evict_pooled_vector_store()
                 raw = json.dumps({"error": str(exc)})

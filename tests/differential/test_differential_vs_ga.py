@@ -300,7 +300,6 @@ class SummaryCoverageGap(AssertionError):
     """Stored history is outside both the live context and summary coverage."""
 
 
-@pytest.mark.xfail(strict=True, raises=SummaryCoverageGap, reason="#1247: 32K history lacks summary coverage")
 def test_i1247_32k_history_is_live_or_summarized(outputs):
     import json
     cid = "i1139_small_window_32k"
@@ -385,6 +384,23 @@ def test_i3448_delta_needs_an_outage_and_a_small_cut(change, accepted):
     case = dict(window=32_000, summarizer=change.get("summarizer", "outage"))
     candidate = dict(calls=cand, produced=["a", "b"], stored=change.get("stored", ["a", "b"]))
     assert i3448_fits_after_a_rejection(case, dict(calls=ga), candidate, {}) is accepted
+
+
+@pytest.mark.parametrize("change, accepted", [
+    ({}, True),
+    (dict(metric="compress_runs", ga=49, candidate=78), True),
+    (dict(candidate=129), False),
+    (dict(ga=4), False),
+    (dict(uncovered=1), False),  # the calls are accepted only for the summaries they buy
+    (dict(id="i1139_small_window_40k"), False),
+])
+def test_i1247_delta_is_one_cell_with_nothing_uncovered(change, accepted):
+    from .ACCEPTED_DELTAS import i1247_32k_history_is_summarised
+    case = dict(id=change.get("id", "i1139_small_window_32k"))
+    detail = dict(metric="summarizer_calls", ga=3, candidate=128)
+    detail.update({key: value for key, value in change.items() if key in detail})
+    assert i1247_32k_history_is_summarised(
+        case, {}, dict(uncovered_rows=change.get("uncovered", 0)), dict(detail=detail)) is accepted
 
 
 def test_i1123_40k_delta_is_a_separate_exact_cell():
