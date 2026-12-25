@@ -187,15 +187,17 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
 # read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
 # pins from before still match. The sort key for answers of LCM-X's own tools is taken out before the comparison.
+# The four SQL pins changed once more for searches in Chinese, Japanese, Korean or emoji over other chats: a hit counts as
+# found only when its whole text holds every term, so ``grep-like-all`` and ``grep-like-session`` read a row by its id.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "5d2eee082d639ae7b07c7ebd62647644863009de0f10068e37e725036334417a",
+    ("off", "replay", "sql"): "eea0a647878f0d991a0d0d97f46b49a56834594a47f3fd492325546708dae138",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "07551e46a450cdde534648e0e175577f36ed0b735a5d2261d995fd629aaa79fd",
+    ("off", "live", "sql"): "c24d417d53b71eb852083e809c88da66fb9f42faddfcab5fee049de6d881c36e",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "6a5d9be5237c7d157db82882e1459048010bfd5047b40ca7f067a6d9739c9ed8",
+    ("on", "replay", "sql"): "ebc5abc3f76bc4856d3741afeee1c7cb0dd341a980899d57e6162ea7a33e22cd",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "9f60c9c1d8cc52e5257daf8f87d4adb9aa1a8303d600184d9edebca400077601",
+    ("on", "live", "sql"): "3f9e4810da4aca1e203b5b0fbdd717e9dedd05ec099d3c9fb0a1d8819ee1f866",
 }
 
 
