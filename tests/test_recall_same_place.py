@@ -34,13 +34,14 @@ def say(engine, chat, text, days_ago, place=HERE, **fields):
     engine._store.connection.commit()
 
 
-def ask_in(engine, chat, *, closed_last=None, **args):
-    """The chats with a hit, best first, asked from ``chat``."""
+def ask_in(engine, chat, *, closed_last=None, seen=None, **args):
+    """The chats with a hit, best first, asked from ``chat``; ``seen`` are the messages the model still reads."""
     if closed_last:
         engine.on_session_start(closed_last, conversation_id=HERE, context_length=200_000)
         engine._lifecycle.finalize_session(HERE, closed_last)
     engine.on_session_start(chat, conversation_id=HERE, context_length=200_000)
-    result = json.loads(engine.handle_tool_call("lcm_recall", {"query": QUESTION, **args}))
+    live = {} if seen is None else {"messages": [{"role": "user", "content": text} for text in seen]}
+    result = json.loads(engine.handle_tool_call("lcm_recall", {"query": QUESTION, **args}, **live))
     assert "error" not in result and not result.get("timeout"), result
     return [hit["session_id"] for hit in result["hits"]]
 
@@ -88,6 +89,22 @@ def test_a_newer_remark_does_not_bring_the_old_decision_back(engine):
     say(engine, "remark", "Is the summer party on Sunday? The summer party needs lamps.", 0.5)
     order = ask_in(engine, "today", closed_last="party")
     assert order.index("party") < order.index("garden"), order
+
+
+@pytest.mark.parametrize("kind", ["still in the window", "an own answer"])
+def test_what_goes_last_anyway_lifts_nothing_above_the_newest_decision(engine, kind):
+    """The newest decision was made in a group, the one before it in another chat of this place."""
+    own = {"role": "tool", "tool_name": "lcm_recall", "tool_call_id": "c1"} if kind == "an own answer" else {}
+    if own:
+        say(engine, "today", MILL, 6, **own)
+    else:  # Hermes hands it over with every call, so the engine has stored it itself.
+        engine.on_session_start("today", conversation_id=HERE, context_length=200_000)
+        engine.handle_tool_call("lcm_status", {}, messages=[{"role": "user", "content": MILL}])
+        engine._store.connection.execute("UPDATE messages SET timestamp = timestamp - ?", (6 * 86_400,))
+        engine._store.connection.commit()
+    say(engine, "party", LAKE, 3)
+    say(engine, "group", "The summer party is in the barn. The summer party!", 1, place=ELSEWHERE)
+    assert ask_in(engine, "today", seen=[] if own else [MILL]) == ["group", "party", "today"]
 
 
 def entry(chat, score, days_ago, store_id=None, **fields):
