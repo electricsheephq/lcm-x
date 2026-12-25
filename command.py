@@ -88,7 +88,7 @@ from .level3_repair import repair_level3_fragments, scan_level3_fragments
 from .assertion_rebuild import rebuild_assertions
 from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import SET_ZONE_SOURCES, UTC_CALENDAR, engine_calendar, host_zone, resolve_first_level, stored_day_zone, stored_rollup_zone
+from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_day_zone, stored_rollup_zone
 from .rollup_store import RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
@@ -521,7 +521,7 @@ def _fmt_size(num_bytes: int) -> str:
 
 
 def _lcm_help_text(_tokens, engine) -> str:
-    calendar = engine.tool_calendar() if hasattr(engine, "tool_calendar") else UTC_CALENDAR
+    calendar = engine.tool_calendar() if hasattr(engine, "tool_calendar") else engine_calendar(engine)
     if not calendar.enabled:
         return _help_text()
     return _help_text().replace("a bounded UTC target set", f"a bounded {calendar.name} target set")
