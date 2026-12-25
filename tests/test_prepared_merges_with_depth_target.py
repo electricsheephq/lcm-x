@@ -99,7 +99,7 @@ def test_merges_have_one_turn_per_job(sweep, monkeypatch, ratio, order):
     """A merge that fails before the leaves is not asked again behind them."""
     engine = sweep(leaves=64, background_merge_prep_enabled=True, depth_target_ratio=ratio)
     view, steps, prep = _crossing_view(engine), [], leaf_prep._LEAF_PREP
-    leaves, merges = prep._prepare_on, prep._prepare_merges
+    leaves = prep._prepare_on
     monkeypatch.setattr(prep, "_prepare_on", lambda *args: steps.append("leaves") or leaves(*args))
     monkeypatch.setattr(prep, "_prepare_merges", lambda *args: steps.append("merges"))
     _turn_end(engine, view, tokens_now=55_000)
