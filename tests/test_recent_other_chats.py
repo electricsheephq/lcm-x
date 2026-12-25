@@ -353,11 +353,14 @@ def test_a_ready_day_text_is_used(chats, monkeypatch):
     assert "The day text about herons." in content and "a plain summary" not in content
 
 
+@pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize("period", ["7d", "date"])
-def test_a_message_stored_after_its_day_stands_beside_the_day_text(chats, period):
-    """The summary holds it, the day text doesn't: that is made of the messages stored on the day."""
+def test_a_message_stored_after_its_day_stands_beside_the_day_text(tmp_path, period, own):
+    """The summary holds it. A day text made of the messages stored on the day doesn't, one made of summaries does."""
     from hermes_lcm import rollup_builder
 
+    chats = Chats(tmp_path)
+    chats.config.rollup_from_first_level = own
     chats.engine._store._ensure_identity_anchor_schema()
     day = NOON - timedelta(days=3)
     ids = chats.say("old", "rawone", "rawtwo", at=day)
@@ -370,7 +373,26 @@ def test_a_message_stored_after_its_day_stands_beside_the_day_text(chats, period
         rollup_builder.run_rollup_maintenance(chats.engine._dag, chats.config, "old")
     chats.start()
     content = chats.ask(f"date:{day.date()}" if period == "date" else period)["other_chats"][0]["content"]
-    assert "[USER]: rawone" in content and f"#{late} user: a late word" in content and "a summary over midnight" not in content
+    assert ("[USER]: rawone" in content) is own and (f"#{late} user: a late word" in content) is own
+    assert own or "over midnight" in content
+
+
+@pytest.mark.parametrize("room, note", [(280, "This window also has 2 other chats (2 messages) that did not fit."), (20, None)])
+def test_an_almost_full_answer_names_the_others_in_short_or_not_at_all(tmp_path, room, note):
+    chats = Chats(tmp_path, temporal_rollups_enabled=False)
+    chats.say("desk", "deskword")
+    chats.say("phone", "phonesecret", key=DM, platform="telegram")
+    chats.summary("new", "x" * 100, chats.say("new", "one", "two"))
+    chats.start()
+
+    def ask(shown):
+        chats.config.recent_other_chats = shown
+        return tools.lcm_recent({"period": "yesterday"}, engine=chats.engine)
+
+    with chats.engine._store.connection as conn:
+        conn.execute("UPDATE summary_nodes SET summary = ?", ("x" * (100 + tools._LCM_RECENT_MAX_RESPONSE_CHARS - room - len(ask(False))),))
+    before, after = json.loads(ask(False)), json.loads(ask(True))
+    assert after.get("other_chats_note") == note and after["sections"] == before["sections"] and "other_chats" not in after
 
 
 def test_the_last_finished_session_shows_the_words_no_summary_has(chats):
