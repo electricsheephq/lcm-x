@@ -20,10 +20,8 @@ from .day_sources import day_coverage, day_sources, first_level_day_sources
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
-from .rollup_periods import (
-    UTC_CALENDAR, WAITS_PREFIX, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage, store_calendar,
-    stored_day_move,
-)
+from .rollup_periods import UTC_CALENDAR, WAITS_PREFIX, RollupCalendar, CoverageNode, canonical_frontier, \
+    load_source_lineage, store_calendar, stored_day_move
 from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )

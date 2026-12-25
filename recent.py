@@ -698,11 +698,9 @@ def _snapshot_legacy_rollups(store, window, scope, family, enabled):
 
 
 def _text_before_the_move(conn, store, window, scope, family):
-    """The text a store had for this period before it moved to its own days, until the new one is written.
+    """The text a store had for this period before it moved to its own days, headed by its hours, until there is a new one.
 
-    It names the hours it was written for. A single day has one only if the answer would lose most of its summaries:
-    they hold the right hours, and an old text can tell much of other days.
-    """
+    A single day has one only if the answer would lose most of its summaries: an old text can tell much of other days."""
     calendar, start = window.calendar, window.calendar.day(window.start)
     if (not (calendar.enabled and calendar.noted)
             or _snapshot_legacy_rollups(store, window, scope, family, True)[1] == "rollups_span_multiple_sessions"):
