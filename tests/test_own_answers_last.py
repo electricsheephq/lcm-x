@@ -10,6 +10,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import extract_externalized_ref
+from hermes_lcm.search_query import agent_grep_operands
 from hermes_lcm.store import _own_answer_sql, is_own_answer
 from hermes_lcm.tool_registry import TOOL_REGISTRY
 from tests.test_issue_2225_reader_payload_search import TOKEN, archive, payload_hits  # noqa: F401 - pytest fixture
@@ -210,6 +211,22 @@ def test_an_own_answer_that_found_nothing_costs_no_message_its_place(engine, sor
         assert len(hits) == limit and set(hits) <= set(others), limit
     hits = [hit["store_id"] for hit in ask(engine, "lcm_grep", "spare key shed", limit=20, **args)]
     assert set(hits[:12]) == set(others) and hits[12:] == [empty]
+
+
+@pytest.mark.parametrize("query, answer, found", [
+    ("spare key", {"names_searched": ["spare key", "shed"], "mention_count": 0, "sessions": []}, False),
+    ("spare key", {"names_searched": ["Ann"], "sessions": [{"snippets": ["the >>>spare<<< key"]}]}, True),
+    ("cat dog", {"query": "cat dog", "results": [{"snippet": "concatenate dog"}]}, False),
+    ("cat dog", {"query": "cat dog", "results": [{"snippet": "a dog\nCat"}]}, True),
+    ("invoices dog", {"query": "invoices dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
+    ("invo* dog", {"query": "invo* dog", "results": [{"snippet": "one invoice of the dog"}]}, True),
+    ('"spare key" shed', {"query": "spare key shed", "results": [{"snippet": "the key is spare, in the shed"}]}, False),
+    ('"spare key" shed', {"query": "spare key shed", "results": [{"snippet": "the spare key is in the shed"}]}, True),
+])
+def test_an_own_answer_found_the_words_only_when_its_hits_hold_them_as_words(query, answer, found):
+    text = json.dumps(answer)
+    for content in (text, json.dumps({"result": text})):  # as Hermes stores it, and as an MCP client wraps it
+        assert tools._found_every_word(content, agent_grep_operands(query)[2]) is found, content
 
 
 @pytest.mark.parametrize("name", ["lcm_expand", "mcp__lcm-x__lcm_expand"])

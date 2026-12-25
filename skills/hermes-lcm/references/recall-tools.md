@@ -36,7 +36,7 @@ Use for discovery across current-session raw messages and summary nodes.
 
 - `query` is FTS5 text by default; it is not a regex.
 - Indexed history full-text queries AND terms by default; uppercase OR/NOT, quoted phrases, and term* prefixes (2+ alphanumeric characters) are honoured.
-- In `mode='full_text'`, indexed history zero hits (stored answers of LCM's own tools do not count) with multiple terms retry once with any-term matching; `retried='any_term'` reports this. It also puts hits on other forms of the words (`invoices` finds `invoice`) between the hits as typed, for several words only with `sort` left out or `relevance`, and for a single word too; `fts_index: "stem"` says that the page holds some. Not for a query with a quoted phrase or a `term*` prefix, or for one token that is no plain lower-case or capitalized word (`config_loader.py`, `ERR_4471`, `ENOENT`). The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
+- In `mode='full_text'`, indexed history zero hits (stored answers of LCM's own tools, and messages of this chat that you still read, do not count) with multiple terms retry once with any-term matching; `retried='any_term'` reports this. It also puts hits on other forms of the words (`invoices` finds `invoice`) between the hits as typed, for several words only with `sort` left out or `relevance`, and for a single word too (not with another `sort` when only messages you still read hold it); `fts_index: "stem"` says that the page holds some. Not for a query with a quoted phrase or a `term*` prefix, or for one token that is no plain lower-case or capitalized word (`config_loader.py`, `ERR_4471`, `ENOENT`). The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
 - With `session_scope='all'` or `'session'` and no `content_scope`, a full-text search also searches saved tool outputs, newest first, for about half a second, unless a message of another chat holds all the words (the current chat and earlier answers of these tools do not count). Files stand first, fill the places that messages leave free, and take at most three places from the messages. `partial` says how many were searched and why it stopped; name one session to search older ones.
 - `content_scope='externalized'` matches the query as typed or all its terms in any order (quoted phrases kept, uppercase OR honoured); a NOT query matches only as typed.
 - Keep `sort='recency'` for recent events, use `sort='relevance'` for the strongest older match, and use `sort='hybrid'` when both matter.
@@ -57,7 +57,7 @@ Use for discovery across current-session raw messages and summary nodes.
   summary coverage. The response retains message hits, including through an
   any-term retry, and still reports the summary search failure.
 
-- If a `semantic` or `hybrid` answer has `incomplete`, see `lcm_recall` below: part of the search was cut off.
+- If an answer has `incomplete`, see `lcm_recall` below: part of the search was cut off.
 
 Do not treat a short search snippet as sufficient evidence for a detail-heavy answer.
 
