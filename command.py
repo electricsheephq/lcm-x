@@ -2103,8 +2103,9 @@ def _rollups_status_text(engine) -> str:
     if status["enabled"] and getattr(engine._config, "local_days", False) is None:
         lines.append(_own_days_line(engine))
     if "automatic_builds" in status:
+        lines.append(f"automatic_builds: {status['automatic_builds']}")
+    if "automatic_builds" in status and not engine_calendar(engine).unknown:  # There even a rebuild writes nothing.
         lines.extend([
-            f"automatic_builds: {status['automatic_builds']}",
             "note: Hermes allows one compression call at a time here, so a background rollup build would make a "
             "compaction wait; no rollup is built by itself",
             "note: if the model can serve two requests at once, set auxiliary.compression.max_concurrency to 2 or more "
