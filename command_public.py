@@ -10,6 +10,7 @@ the text of an error) stays out, also one that a later version adds.
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 import re
 import threading
 
@@ -17,6 +18,7 @@ from .command_auth import Decision
 from .command_doctor import WHOLE_STORE_CHECKS
 from .diagnostics import DAMAGED_STORE
 
+logger = logging.getLogger(__name__)
 READING = frozenset({"status", "map", "map json", "doctor"})
 # The names Hermes gives its own windows; every other name, and none at all, counts as a shared chat.
 LOCAL_WINDOWS = frozenset({"cli", "tui", "desktop", "local"})
@@ -45,7 +47,7 @@ _UNKNOWN = "This /lcm command is locked, or there is no such command."
 HELP = """LCM-X commands
 - /lcm or /lcm status: how this chat's memory is doing
 - /lcm map: what fills the prompt and what the last compaction did, in numbers
-- /lcm doctor: checks the database and the settings and repairs nothing
+- /lcm doctor: checks the database and the settings; it repairs nothing itself
 - /lcm help: this list
 The other commands list, copy, change or delete stored data (backup, rollups, embed, doctor repair and more) and are
 locked. To unlock them for everybody who may type commands to this agent, run
@@ -63,19 +65,29 @@ def answer(raw_args: str | None, platform: str, run: Callable[[], str]) -> str:
         return f"{_UNKNOWN}\n\n{HELP}"
     local = str(platform or "").strip().lower() in LOCAL_WINDOWS
     if path != "doctor":
-        text = run()
+        text = _run(run, path, local)
     elif not _doctor_running.acquire(blocking=False):  # it reads the whole database: one at a time
         return _BUSY
     else:
         deep = WHOLE_STORE_CHECKS.set(local)
         try:
-            text = run()
+            text = _run(run, path, local)
         finally:
             WHOLE_STORE_CHECKS.reset(deep)
             _doctor_running.release()
     if text in (Decision.PROFILE_MISMATCH.value, Decision.OWNERSHIP_UNPROVEN.value):
         return _NOT_LOADED
     return text if local else _shared(path, text)
+
+
+def _run(run: Callable[[], str], path: str, local: bool) -> str:
+    try:
+        return run()
+    except Exception:  # raised in a chat, Hermes would call the command unknown: a store newer than this LCM-X, say
+        if local:
+            raise
+        logger.warning("/lcm %s failed in a chat", path, exc_info=True)
+        return ""  # _shared answers _FAILED
 
 
 def _shared(path: str, text: str) -> str:

@@ -4,7 +4,9 @@ LCM-X is loaded by the real plugin manager at its shipped settings; the real dis
 policy run. Only the chat platform is played.
 """
 
+import contextlib
 import json
+import sqlite3
 import subprocess
 import textwrap
 
@@ -62,8 +64,12 @@ PROBE = textwrap.dedent(r"""
 """)
 
 
-def play(tmp_path, admins, **extra):
+def play(tmp_path, admins, *, store_version=None, **extra):
     home = make_home(tmp_path)
+    if store_version:
+        with contextlib.closing(sqlite3.connect(home / "lcm.db")) as db, db:
+            db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("INSERT INTO metadata VALUES ('schema_version', ?)", (store_version,))
     python, src = HERMES
     env = {"HOME": str(tmp_path), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path),
            "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1", **extra}
@@ -89,6 +95,14 @@ def test_a_group_without_admins(tmp_path, platform):
             assert said[text].startswith("This /lcm command is locked"), said
         assert not [text for text, answer in said.items() if str(tmp_path) in answer or "-100777" in answer], said
     assert report["backups"] == []
+
+
+def test_a_store_newer_than_the_plugin_is_no_unknown_command(tmp_path):
+    """After going back to an older LCM-X. Hermes answers "unknown command" when a handler raises (None here)."""
+    said = play(tmp_path, [], store_version="99999")["said"]
+    for text in ("/lcm", "/lcm doctor"):
+        assert said[f"telegram guest {text}"].startswith("LCM-X could not answer here."), said
+        assert "99999" not in said[f"telegram guest {text}"] and str(tmp_path) not in said[f"telegram guest {text}"], said
 
 
 def test_a_group_with_admins_keeps_hermes_own_rule(tmp_path):

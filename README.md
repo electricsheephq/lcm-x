@@ -663,7 +663,7 @@ behavior.
 ### Slash commands
 
 You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right after the install. They change
-nothing. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
+nothing themselves. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
 Hermes' terminal and desktop app show the full one. The short doctor also leaves out the checks that read the
 whole database (SQLite's check of the file, and whether the word index matches every message), because chats would
 wait for them. LCM-X runs the second one by itself in the background.

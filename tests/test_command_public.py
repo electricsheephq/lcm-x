@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import inspect
 from pathlib import Path
@@ -132,6 +133,28 @@ def test_the_first_thing_in_a_new_chat(plugin, monkeypatch, engine, tmp_path, pr
         said = ask("map", platform="telegram")
         assert said.startswith("Prompt") or said == command_public._NOT_LOADED
         assert str(tmp_path) not in said
+    finally:
+        fresh.shutdown()
+
+
+def test_a_store_newer_than_the_plugin(plugin, monkeypatch, tmp_path, caplog):
+    """After going back to an older LCM-X the store does not open; Hermes calls a command that raises unknown."""
+    path = tmp_path / "new" / "lcm.db"
+    path.parent.mkdir()
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        db.execute("INSERT INTO metadata VALUES ('schema_version', '99999')")
+    fresh = LCMEngine(config=LCMConfig(database_path=str(path), embeddings_enabled=False))
+    monkeypatch.setattr(command, "has_resident_lcm_engine", lambda: False)
+    try:
+        ask = handler(plugin, monkeypatch, fresh, resolved=False)
+        for raw in ("status", "doctor", "doctor"):  # twice: the first failure gives the lock back
+            caplog.clear()
+            assert ask(raw, platform="telegram") == command_public._FAILED
+            warned = [record for record in caplog.records if record.name == command_public.__name__]
+            assert len(warned) == 1 and warned[0].exc_info[0] is db_bootstrap.SchemaVersionTooNewError
+            with pytest.raises(db_bootstrap.SchemaVersionTooNewError):
+                ask(raw, platform="cli")
     finally:
         fresh.shutdown()
 
@@ -272,8 +295,10 @@ def test_one_database_check_at_a_time():
         go.set()
         first.join(10)
     assert said[0].startswith("LCM doctor\nstatus: ok")
-    with pytest.raises(RuntimeError):
-        command_public.answer("doctor", "telegram", lambda: (_ for _ in ()).throw(RuntimeError()))
+    for window in ("telegram", "cli"):
+        with pytest.raises(RuntimeError) if window == "cli" else contextlib.nullcontext():
+            assert command_public.answer("doctor", window, lambda: (_ for _ in ()).throw(RuntimeError())) == command_public._FAILED
+        assert command_doctor.WHOLE_STORE_CHECKS.get()
     assert command_public.answer("doctor", "telegram", lambda: "LCM doctor").startswith("LCM doctor")  # and it is free again
 
 
