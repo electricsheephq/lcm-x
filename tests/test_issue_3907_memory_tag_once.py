@@ -83,6 +83,32 @@ def test_a_message_that_is_only_a_tag_and_a_tool_result_keep_their_text(tmp_path
         assert engine._message_replay_identity(result)[1] == result["content"]
 
 
+@pytest.mark.parametrize("later", [reconcile._HERMES_PRUNED_TOOL_PLACEHOLDER, "another text"])
+def test_a_call_with_the_tag_is_not_stored_again_at_every_restart(tmp_path, id_mode, later):
+    """Hermes shortens the result behind the call: from then on it is as with a call whose text has no tag."""
+    grown = {}
+    for name, words in (("plain", "I look for it"), ("tag", f"I look for {OPEN} in it")):
+        home = tmp_path / name
+        home.mkdir()
+        _state_db(home, [("S", None, None)])
+        call = {**row(4, words, "assistant"),
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]}
+        result = {**row(5, "line " * 40, "tool"), "tool_call_id": "c1", "tool_name": "read_file"}
+        with opened(home) as engine:
+            turn(engine, OPENING, row(3, "read it"), call, result, row(6, "done", "assistant"))
+        history = [loaded(m) for m in [*OPENING, row(3, "read it"), call, {**result, "content": later}, row(6, "done", "assistant")]]
+        history = [m if m["role"] == "user" else {k: v for k, v in m.items() if k != "timestamp"} for m in history]
+        grown[name] = []
+        for start in range(3):
+            history += [row(10 + 2 * start, f"next {start}"), row(11 + 2 * start, f"answer {start}", "assistant")]
+            with opened(home) as engine:
+                turn(engine, history)
+                grown[name].append(len(stored(engine)))
+    assert grown["tag"] == grown["plain"]
+    if id_mode != "off":  # without ids a plain call has this fault too
+        assert [b - a for a, b in zip(grown["tag"], grown["tag"][1:])] == [2, 2]
+
+
 def _fails(_text):
     raise TypeError("another Hermes")
 
