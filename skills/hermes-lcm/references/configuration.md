@@ -46,7 +46,9 @@ steps for a legacy install without deleting anything. With Hermes available, it
 enables core through the host (updating `config.yaml`) unless a separate older copy
 requires migration first. It natively installs the optional local-embeddings
 companion with host-owned consent; failure prints a retry while core stays usable
-with full-text recall. Context-engine selection remains manual. `HERMES_PROFILE`
+with full-text recall. After any other install, for example from Hermes' catalog, the package is missing:
+the agent's first `lcm_recall` answer in a store and `lcm_doctor` then name one command
+that installs it as printed. Context-engine selection remains manual. `HERMES_PROFILE`
 selects the named profile; with a root-shaped home, unset or `default` selects the root despite a sticky
 active profile. `HERMES_HOME` sets that root; printed commands preserve both choices.
 A profile-shaped `HERMES_HOME=<root>/profiles/<name>` selects that profile; a conflicting `HERMES_PROFILE` is refused before links.

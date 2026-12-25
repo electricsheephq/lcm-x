@@ -110,6 +110,7 @@ Use for semantic discovery across all conversations stored in the local LCM data
 
 - If an answer has `incomplete`, part of the search was cut off and the sentence says which part, so "0 results" does not mean that nothing exists: ask once more, and if it is cut off again, tell the person what was not searched. `lcm_grep` (`semantic` and `hybrid`), `lcm_recent` and the evidence tools use the same key.
 - `scope_bias` and recency are ranking boosts, never hard filters.
+- `setup_hint` stands in one answer per store, when search by meaning is on but its Python package is not installed. Tell the person once, with the command it holds and its costs, and let them run it: do not run it yourself. Until then the search uses words only. `lcm_doctor` names the same command at any time.
 - Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix
   seconds (number or numeric string) or ISO 8601 with `Z` or an offset.
   With `LCM_LOCAL_DAYS=true`, both `lcm_recall` and `lcm_grep` also accept
