@@ -8,3 +8,5 @@
   chose another local model. It names that model, and it also comes after a question in non-Latin letters then.
 - Fix: with session delivery (`LCM_RECALL_DELIVERY_UNIT=session`), the description of `lcm_recall` also tells the agent what
   `incomplete` means and that saved tool outputs are searched by `lcm_grep`.
+- Fix: a search between two dates no longer moves what you said yesterday to the end because the assistant repeated it word for word
+  today. A message counts as still in the agent's view only when it came from the same speaker.

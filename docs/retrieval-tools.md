@@ -542,7 +542,7 @@ the ranked window. When two or more arms ran and fusion pushed the full-text
 arm's position-1 message past `limit`, that one message moves into the window at
 the start of the 10th distinct session (the window's last slot when it holds
 fewer distinct sessions than that), so at most one session leaves the window.
-A message of this chat that the model still has word for word in its context is
+A message of this chat that the model still has word for word, from the same speaker, in its context is
 passed over: the next best full-text match takes the place. The move is
 order-only: the hit keeps its own `score`, so a relevance floor on `score`
 still applies to it. It is inert with a single
