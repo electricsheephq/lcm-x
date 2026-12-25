@@ -176,7 +176,7 @@ def test_another_process_deletes_the_session_while_the_file_is_written(prepared,
         temporary.write_text("the text of the chat")
         replace(temporary, target)
 
-    temporary = path.with_name("written")
+    temporary = path.with_name("written.tmp")
     monkeypatch.setattr(os, "replace", deleted_meanwhile)
     leaf_prep.reject(engine._store.db_path, "conv", _state(engine)[0][3:], "host_unit_split")
     leaf_prep._LEAF_PREP.save_changed()
@@ -253,7 +253,7 @@ def test_the_text_goes_with_the_chat_and_with_the_setting(prepared, monkeypatch)
     leaf_prep._LEAF_PREP.save_changed()
     assert not list(path.parent.iterdir())
     _turn_end(engine, view, tokens_now=55_000)
-    another = path.with_name("another-chat.json")
+    another = prep_file._file(engine._store.db_path, "another chat")
     another.write_text("{}")
     assert path.exists()
     engine = restart(engine, monkeypatch, background_leaf_prep_enabled=False)
@@ -292,6 +292,76 @@ def test_the_end_of_another_engine_costs_nothing(prepared, provider):
     calls = len(provider.calls)
     engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
     assert len(provider.calls) == calls and leaf_prep.status()["promoted"]
+
+
+@pytest.mark.parametrize("moment", ["session start", "compaction", "deletion"])
+@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
+def test_foreign_files_in_the_folder_stay(sweep, provider, moment, on):
+    """The folder's name comes from the database's alone, so it can be somebody's own."""
+    engine = sweep(leaves=3, background_merge_prep_enabled=on)
+    engine._config.background_leaf_prep_enabled = on
+    view, folder = _crossing_view(engine), prep_file.folder(engine._store.db_path)
+    engine.ingest(view)
+    own = prep_file._file(engine._store.db_path, "another chat")
+    foreign = [folder / name for name in ("letter.txt", "another-chat.json", "a" * 31 + ".json", "a" * 32 + ".json.bak", own.stem + ".x.tmp")]
+    (folder / "a folder").mkdir(parents=True)
+    for file in (own, own.with_suffix(".77.tmp"), *foreign):
+        file.write_text("{}")
+    if moment == "session start":
+        engine.on_session_start("S", platform="telegram", context_length=60_000, conversation_id="conv")
+    elif moment == "compaction":
+        engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    else:
+        engine._store.delete_session_messages("another session")
+    assert all(file.read_text() == "{}" for file in foreign) and (folder / "a folder").is_dir()
+    assert own.exists() is (on and moment != "deletion")
+
+
+@pytest.mark.parametrize(("prompt", "kept"), [(5, False), (3, True)], ids=["with sender tags", "without them"])
+def test_leaves_made_for_other_sender_platforms_are_dropped_at_the_start(prepared, monkeypatch, prompt, kept):
+    """Their input names who wrote what, so the setting is part of them. Otherwise only the compaction finds it out."""
+    ready, restart = prepared
+    engine, _ = ready(summary_input_stamps=True, summary_prompt_version=prompt)
+    leaves, _ = _state(engine)
+    assert _state(restart(engine, monkeypatch, summary_sender_platforms="slack"))[0] == (leaves if kept else [])
+
+
+def test_a_chat_that_leaves_the_memory_keeps_its_file(prepared, monkeypatch, provider):
+    """The room is for the whole process. The oldest chat reads its file again at its next turn or compaction."""
+    ready, restart = prepared
+    engine, view = ready()
+    before, saved = _state(engine), _file(engine).read_text()
+    leaf_prep.restore(engine)  # it has looked for its file once already
+    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", len(before[0]) + 4)
+    other = LCMEngine(config=engine._config)
+    try:
+        other.on_session_start("T", platform="telegram", context_length=60_000, conversation_id="other")
+        _turn_end(other, view, tokens_now=55_000)
+        assert leaf_prep.status()["cached_leaves"] <= len(before[0]) + 4 and _state(engine) == ([], [])
+        assert _file(engine).read_text() == saved
+        calls = len(provider.calls)
+        engine._prepare_leaves_after_turn(view)
+        assert leaf_prep._LEAF_PREP.wait_idle(10)
+        assert _state(engine) == before and len(provider.calls) == calls
+        assert leaf_prep.status()["cached_leaves"] <= len(before[0]) + 4  # reading obeys the limit, too
+    finally:
+        other.shutdown()
+
+
+def test_a_chat_with_unsaved_changes_or_a_waiting_job_stays_in_the_memory(prepared, monkeypatch):
+    ready, _ = prepared
+    engine, _ = ready()
+    prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
+    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 1)
+    for waiting in (prep._changed, prep._jobs):
+        with prep._condition:
+            waiting[key] = True
+            prep._make_room_locked((key[0], "another"))
+            assert key in prep._cache
+            del waiting[key]
+    with prep._condition:
+        prep._make_room_locked((key[0], "another"))
+    assert _state(engine) == ([], []) and _file(engine).exists()
 
 
 def test_no_file_without_preparation(sweep, provider):

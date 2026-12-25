@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -22,6 +23,7 @@ from .summary_stamps import DateAudit
 logger = logging.getLogger(__name__)
 
 _FORMAT = 1
+_OUR_NAMES = re.compile(r"[0-9a-f]{32}\.(json|\d+\.tmp)")  # what ``_file`` and ``save`` make; a folder of this name can be somebody's
 
 
 def folder(db_path) -> Path:
@@ -99,10 +101,11 @@ def _tuples(fields: dict) -> dict:
 
 
 def clear(db_path) -> None:
-    """Drop the files of all chats of this database."""
+    """Drop the files of all chats of this database, and nothing else that lies there."""
     if folder(db_path).is_dir():
         for file in folder(db_path).iterdir():
-            file.unlink(missing_ok=True)
+            if _OUR_NAMES.fullmatch(file.name):
+                file.unlink(missing_ok=True)
 
 
 def _purge(conn, _sessions_sql, _args) -> None:

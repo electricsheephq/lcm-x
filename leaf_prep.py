@@ -48,7 +48,7 @@ from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
 from .summary_prefix import is_cover_note
 from .summary_stamps import (
-    DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids,
+    DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids, origin_tags_enabled,
     stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -202,6 +202,8 @@ def route_fingerprint(config) -> str:
         values.extend((True, getattr(config, "summary_time_zone", "UTC")))
     if getattr(config, "summary_coverage_line", False):
         values.append("summary_coverage_line")
+    if origin_tags_enabled(config):
+        values.append(config.summary_sender_platforms)
     payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -825,6 +827,7 @@ class _LeafPrep:
         with self._condition:
             if leaves:
                 self._cache[key] = leaves
+                self._make_room_locked(key)
             if merges:
                 self._merges[key] = {merge.source_ids: merge for merge in merges}
                 self._touch_merge_state_locked(key)
@@ -1114,7 +1117,6 @@ class _LeafPrep:
         from .summary_stamps import (
             best_row_time,
             leaf_policy_context,
-            origin_tags_enabled,
             stamps_from_row_times,
             summary_policy_context,
             tag_user_stamps,
@@ -1532,12 +1534,20 @@ class _LeafPrep:
             self._cache.move_to_end(job.key)
             self._changed[job.key] = True
             self.counters["prepared"] += 1
-            while sum(len(cached) for cached in self._cache.values()) > _LEAVES_PER_PROCESS:
-                oldest = next(iter(self._cache))
-                if oldest == job.key:
-                    break
-                self._remove_locked(oldest, list(self._cache[oldest]), "stale_evicted")
+            self._make_room_locked(job.key)
             return True
+
+    def _make_room_locked(self, key: tuple) -> None:
+        """Too many leaves for the process: the oldest chats leave the memory, not their files, and read them again at their
+        next turn or compaction. Not a chat whose file is behind the memory, or whose waiting job counts on what is there."""
+        while sum(len(cached) for cached in self._cache.values()) > _LEAVES_PER_PROCESS:
+            oldest = next((chat for chat in self._cache if chat != key and chat not in self._changed and chat not in self._jobs), None)
+            if oldest is None:
+                break
+            self.counters["rejected_stale_evicted"] += len(self._cache.pop(oldest))
+            if oldest in self._merge_recency:
+                self._drop_merge_state_locked(oldest)
+            self._restored.discard(oldest)
 
 
 @dataclass
