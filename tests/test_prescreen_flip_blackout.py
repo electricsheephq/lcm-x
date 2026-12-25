@@ -7,13 +7,11 @@
 """
 from __future__ import annotations
 
-
 import hermes_lcm.vector_store as vector_store_module
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
-from hermes_lcm.ingest_policy import EmbeddingIdentity
 from hermes_lcm.vector_store import _BINARY_PRESCREEN_REVISION_TAG as TAG
-from hermes_lcm.vector_store import VectorStore, _pack_sign_bits
+from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore, _pack_sign_bits
 
 
 MODEL = "flip-model"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -344,9 +345,13 @@ def test_prescreen_before_suffix(tmp_path, monkeypatch):
         try:
             hashes.append(store.register_profile("prefix-test", "ollama", 2,
                           revision=base, revision_suffix=provider.identity_revision_suffix))
-            assert captured(store, "ollama", "summary").revision == "binprescreen+prefix:" + digest()
+            identity = captured(store, "ollama", "summary")
+            assert identity.revision == "binprescreen+prefix:" + digest()
+            store.record_embedding(base or "later", "summary", "prefix-test", [1.0, 0.0], identity=identity)
         finally:
             store.close()
+        with closing(sqlite3.connect(tmp_path / "vectors.db")) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM lcm_embedding_binary").fetchone() == (len(hashes),)
     assert hashes[0] == hashes[1]
 
 

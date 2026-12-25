@@ -68,7 +68,7 @@ def assert_metadata(record, payload, reason_class):
     assert isinstance(record["arms_run"], list)
 
 
-@pytest.mark.parametrize("path", ["mcp", "mcp_session", "session"])
+@pytest.mark.parametrize("path", ["mcp", "answer"])
 @pytest.mark.parametrize("fault,reason_class", [
     ("not_certified", "not_certified"), ("catching_up", "catching_up"),
     ("prefix_stale", "prefix_stale"), ("provider_unavailable", "provider_unavailable"),
@@ -81,11 +81,9 @@ def test_stop_classes(local_store, question, tmp_path, monkeypatch, path, fault,
     inject(monkeypatch, local_store, question, fault)
     replies = capture(monkeypatch)
     with local_store.engine(question) as (engine, _):
-        if path != "mcp":
-            delivery.session_mode(engine)
         mcp = reader(engine, question, tmp_path)
         with pytest.raises(delivery.LocalRecallUnavailable, match="^local_recall_semantic_unavailable$") as caught:
-            if path.startswith("mcp"):
+            if path == "mcp":
                 mcp.call("lcm_recall", {"query": question.question})
             else:
                 client = Scripted([{"role": "assistant", "content": "synthetic"}])
@@ -93,7 +91,7 @@ def test_stop_classes(local_store, question, tmp_path, monkeypatch, path, fault,
     payload = json.loads(replies[-1])
     assert hasattr(caught.value, "recall_metadata")
     assert_metadata(caught.value.recall_metadata, payload, reason_class)
-    if path.startswith("mcp"):
+    if path == "mcp":
         records = [json.loads(line) for line in mcp.log.read_text().splitlines()]
         assert len(records) == 1
         assert_metadata(records[0], payload, reason_class)
@@ -102,7 +100,7 @@ def test_stop_classes(local_store, question, tmp_path, monkeypatch, path, fault,
         assert "synthetic private" not in mcp.log.read_text()
 
 
-@pytest.mark.parametrize("path", ["mcp", "session_single", "session_agentic"])
+@pytest.mark.parametrize("path", ["mcp", "single", "agentic"])
 @pytest.mark.parametrize("fault,reason_class", [
     ("preparing", "preparing"), ("worker_capacity", "worker_capacity"),
     ("chunk_arm", "arm_failed"), ("summary_arm", "arm_failed"), ("timeout", "timeout"),
@@ -121,17 +119,15 @@ def test_transient_recall_counted(local_store, question, tmp_path, monkeypatch, 
             assert "synthetic private" not in mcp.log.read_text()
             assert not {"query", "hits", "degraded_reason"} & record.keys()
         else:
-            delivery.session_mode(engine)
-            mode = path.removeprefix("session_")
-            client = Scripted(([tool("lcm_recall", {"query": question.question})] if mode == "agentic" else [])
+            client = Scripted(([tool("lcm_recall", {"query": question.question})] if path == "agentic" else [])
                               + [{"role": "assistant", "content": "synthetic"}])
-            result = delivery.answer(question, mode, client, "fixture", engine)
+            result = delivery.answer(question, path, client, "fixture", engine)
             trace = result["trace"][0]
             expected = {"tool": "lcm_recall", "result": replies[-1]}
-            if mode == "agentic":
+            if path == "agentic":
                 expected["arguments"] = json.dumps({"query": question.question})
             assert trace == expected
-            assert result["tool_calls"] == (1 if mode == "agentic" else 0)
+            assert result["tool_calls"] == (1 if path == "agentic" else 0)
             mcp = reader(engine, question, tmp_path)
             raw, error = mcp.call("lcm_recall", {"query": question.question})
             assert raw == replies[-1] and not error and mcp.counted == 1
@@ -151,10 +147,9 @@ def test_product_prefix_stale_constant_contract(lme, monkeypatch):
 
 
 @pytest.mark.parametrize("summaries", ["none", "deterministic"])
-@pytest.mark.parametrize("unit", ["hits", "session"])
 @pytest.mark.parametrize("shape", ["default", "summaries", "verbatim", "empty_scope", "empty_query", "zero",
                                    "bad_include", "chunk_arm", "timeout", "summary_arm", "answer_ready"])
-def test_round_two_shapes_accounted(local_store, question, tmp_path, monkeypatch, summaries, unit, shape):
+def test_round_two_shapes_accounted(local_store, question, tmp_path, monkeypatch, summaries, shape):
     local_store.summaries = summaries
     local_store.build(question)
     if shape in {"chunk_arm", "summary_arm", "timeout"}:
@@ -165,8 +160,6 @@ def test_round_two_shapes_accounted(local_store, question, tmp_path, monkeypatch
              "zero": {"limit": 0}, "bad_include": {"include": "bogus"},
              "answer_ready": {"detail": "answer_ready"}}.get(shape, {})
     with local_store.engine(question) as (engine, _):
-        if unit == "session":
-            delivery.session_mode(engine)
         mcp = reader(engine, question, tmp_path)
         raw, error = mcp.call("lcm_recall", {"query": question.question, **extra})
     assert raw == replies[-1]

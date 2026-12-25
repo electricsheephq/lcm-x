@@ -753,9 +753,11 @@ def test_t7_prefix_configured_profile_uses_vector_arms(tmp_path, monkeypatch, _h
     assert payload["reader"]["capabilities"]["embeddings"] is True  # #2180: the flag agrees with the gate
 
 
-def test_t7_index_with_sign_bits_uses_vector_arms(tmp_path, monkeypatch, _hash_provider):
+@pytest.mark.parametrize("suffix", ["", "+prefix:0123456789ab"])
+def test_t7_index_with_sign_bits_uses_vector_arms(tmp_path, monkeypatch, _hash_provider, suffix):
     """An index of before v0.36.0 that was built with LCM_EMBEDDING_BINARY_PRESCREEN is still read."""
-    reader = make_reader(build_store(tmp_path, revision="binprescreen"), monkeypatch)
+    _hash_provider.identity_revision_suffix = suffix
+    reader = make_reader(build_store(tmp_path, revision="binprescreen", suffix=suffix), monkeypatch)
     payload, _, _ = call(reader, "lcm_recall", {"query": "which logo did we choose for Aurora"})
     assert payload["reader"]["degraded"] == []
     assert payload["provenance"]["coverage"]["summary"] == "full_approx"

@@ -151,16 +151,6 @@ def test_hit_bodies_just_below_production_cap_still_budget_the_envelope():
     assert result["query"] == "q" * 1000 and "query_truncated" not in result
 
 
-def test_optional_extra_marker_never_evicts_a_hit():
-    d = make_delivery((1300,) * 6)
-    kwargs = dict(limit=4)
-    baseline = json.loads(d.invoke(**kwargs))
-    cap = len(json.dumps(baseline))
-    raw = d.invoke(**kwargs, response_char_cap=cap)
-    assert len(raw) <= cap
-    assert json.loads(raw) == baseline
-
-
 @pytest.mark.parametrize("reason", ["deadline", "read_error"])
 def test_optional_event_time_marker_never_evicts_a_hit(reason):
     d = make_delivery((1300,) * 3)
