@@ -1,1 +1,1 @@
-- Fix: In a messenger, `lcm_recall` could show an old decision above the newer one, because it prefers the chat you closed last. A newer message from the same messenger chat that matches better by itself now goes first.
+- Fix: In a messenger, `lcm_recall` could show an old decision above the newer one, because it prefers the chat you closed last. A message from the same messenger chat that was sent later and matches better by itself now goes first.

@@ -1,8 +1,8 @@
 """In one messenger place a changed decision stands above the old one in lcm_recall, whichever chat was closed last.
 
 Hermes gives every chat after /new, /resume or a reset the same key, and LCM-X stores it as the conversation. The running chat
-and the one closed last are preferred. A newer message from the same place that stands higher without that preference goes
-before them; everything else keeps its order."""
+and the one closed last are preferred. A message from the same place that was sent later and stands higher without that
+preference goes before them; everything else keeps its order."""
 
 import json
 import random
@@ -27,10 +27,12 @@ def engine(tmp_path):
     made.shutdown()
 
 
-def say(engine, chat, text, days_ago, place=HERE, **fields):
+def say(engine, chat, text, days_ago, place=HERE, *, sent="then", **fields):
+    """Store a message ``days_ago``; it was sent ``then``, that many days ago, or nobody knows when (None)."""
     row = engine._store.append(chat, {"role": "user", "content": text, **fields}, conversation_id=place)
-    engine._store.connection.execute(
-        "UPDATE messages SET timestamp = ? WHERE store_id = ?", (time.time() - days_ago * 86_400, row))
+    stored = time.time() - days_ago * 86_400
+    sent = stored if sent == "then" else sent and time.time() - sent * 86_400
+    engine._store.connection.execute("UPDATE messages SET timestamp = ?, observed_at = ? WHERE store_id = ?", (stored, sent, row))
     engine._store.connection.commit()
 
 
@@ -92,6 +94,21 @@ def test_a_newer_remark_does_not_bring_the_old_decision_back(engine):
     assert order.index("party") < order.index("garden"), order
 
 
+@pytest.mark.parametrize("sent", [90, None])
+def test_an_old_chat_that_is_stored_late_does_not_look_new(engine, sent):
+    """It is from before the install and was resumed today; then the person closed the chat with the change."""
+    say(engine, "party", LAKE, 3)
+    say(engine, "garden", MILL, 0, sent=sent)
+    say(engine, "garden", f"Good, the summer party is at the old mill then. {MILL}", 0, sent=None, role="assistant")
+    assert ask_in(engine, "today", closed_last="party")[0] == "party"
+
+
+def test_without_a_known_time_nothing_changes(engine):
+    say(engine, "garden", MILL, 6)
+    say(engine, "party", LAKE, 3, sent=None)
+    assert ask_in(engine, "today", closed_last="garden") == ["garden", "party"]
+
+
 @pytest.mark.parametrize("kind", ["still in the window", "an own answer"])
 def test_what_goes_last_anyway_lifts_nothing_above_the_newest_decision(engine, kind):
     """The newest decision was made in a group, the one before it in another chat of this place."""
@@ -101,7 +118,7 @@ def test_what_goes_last_anyway_lifts_nothing_above_the_newest_decision(engine, k
     else:  # Hermes hands it over with every call, so the engine has stored it itself.
         engine.on_session_start("today", conversation_id=HERE, context_length=200_000)
         engine.handle_tool_call("lcm_status", {}, messages=[{"role": "user", "content": MILL}])
-        engine._store.connection.execute("UPDATE messages SET timestamp = timestamp - ?", (6 * 86_400,))
+        engine._store.connection.execute("UPDATE messages SET timestamp = timestamp - ?1, observed_at = timestamp - ?1", (6 * 86_400,))
         engine._store.connection.commit()
     say(engine, "party", LAKE, 3)
     say(engine, "group", "The summer party is in the barn. The summer party!", 1, place=ELSEWHERE)
@@ -115,6 +132,7 @@ def entry(chat, score, days_ago, store_id=None, **fields):
 
 
 def order(*entries, bias=0.5, **options):
+    options.setdefault("sent", {found["hit"]["store_id"]: found["hit"]["timestamp"] for found in entries if found["hit"]["timestamp"]})
     return [found["hit"]["store_id"] for found in apply_prior(list(entries), {"here"}, 1e9, bias, **options)]
 
 

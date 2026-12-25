@@ -27,7 +27,7 @@ from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Collection, Dict, Iterator, TYPE_CHECKING
+from typing import Any, Collection, Dict, Iterator, Mapping, TYPE_CHECKING
 
 from .head_copy import _could_be_head_copy, known_head_copy_ids
 from .message_content import normalize_content_value
@@ -1069,14 +1069,16 @@ def fuse_candidates(
 def apply_prior(
     entries: list[dict[str, Any]], scope_ids: set[str], now: float, bias: float,
     *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR,
-    same_place: Collection[int] = (), last: Collection[int] = (),
+    same_place: Collection[int] = (), last: Collection[int] = (), sent: Mapping[int, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Return scope/recency-ranked entries using the caller's explicit clock.
 
-    ``same_place``: the messages of the messenger place that is asked from, whatever chat there they are in. One that is
-    newer than a hit of ``scope_ids``, and stands higher without that preference, goes before it: else a changed decision
+    ``same_place``: the messages of the messenger place that is asked from, whatever chat there they are in. One that was
+    sent after a hit of ``scope_ids``, and stands higher without that preference, goes before it: else a changed decision
     would stand behind the old one. It doesn't pass a hit of ``scope_ids`` that is newer still, and messages in ``last``,
     which the caller puts behind all others, raise nothing. All other hits keep their order.
+    ``sent``: when messages were sent, as far as that is known. A message without it is not raised: an old chat that is
+    stored late, for example resumed for the first time after the install, would look new.
 
     Scores and order change only on fresh entry dictionaries; source hits and
     input entries are retained unchanged. No clock or store is read here.
@@ -1096,10 +1098,11 @@ def apply_prior(
         recency = _lcm_recall_recency_boost(stamp, now=now, floor=recency_floor)
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
         message = hit.get("store_id") if hit.get("node_id") is None else None  # a summary carries a message's id, too
+        when = (sent or {}).get(message)
         if is_current and message not in last:
-            preferred.append((entry, _seconds(stamp), rank_score * recency))
-        elif not is_current and message in same_place:
-            others.append((entry, _seconds(stamp), rank_score * recency))
+            preferred.append((entry, when or _seconds(stamp), rank_score * recency))
+        elif when and not is_current and message in same_place:
+            others.append((entry, when, rank_score * recency))
     for entry, stamp, plain in sorted(others, key=lambda found: found[2]) if preferred else ():
         newer_still = min((found["_final_score"] for found, when, _ in preferred
                            if when > stamp and found["_final_score"] > entry["_final_score"]), default=math.inf)
