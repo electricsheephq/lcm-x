@@ -38,10 +38,11 @@ _REPO = Path(__file__).resolve().parents[1]
 DAYS = {"first": 1_794_301_200, "second": 1_794_560_400, "last": 1_794_819_600,  # 10, 13 and 16 November 2026, 09:00 UTC
         "branch": 1_795_078_800, "after": 1_795_338_000}  # the 19th and the 22nd
 
-TIME = 900  # seconds for all days together: the job of real-host.yml has 30 minutes, for everything
+TIME = 600  # seconds for all days together: the job of real-host.yml has 30 minutes, for everything
 REPEAT = """To repeat this run (another Hermes: see bench/instruments/reliability/hosts.ci.json):
-python -m bench.instruments.reliability.ci prep --host upstream-v1.0.7 --root "$PWD/hosts" --out hosts.json
-export LCM_REAL_HERMES_PYTHON="$PWD/hosts/upstream-v1.0.7/venv/bin/python" LCM_REAL_HERMES_SRC="$PWD/hosts/upstream-v1.0.7/src"
+H=$(mktemp -d); pip install uv==0.11.26 pytest numpy
+python -m bench.instruments.reliability.ci prep --host upstream-v1.0.7 --root "$H" --out "$H/hosts.json"
+export LCM_REAL_HERMES_PYTHON="$H/upstream-v1.0.7/venv/bin/python" LCM_REAL_HERMES_SRC="$H/upstream-v1.0.7/src"
 PYTHONPATH="$PWD:$LCM_REAL_HERMES_SRC" python -m pytest tests/test_real_host_one_install.py -q -s -rA"""
 
 # Older single messages that are copied into a branch are told as that day's talk too. The first step does not look at them
@@ -109,7 +110,7 @@ def compacted(week: dict[str, Any]) -> bool:
 
 
 def stored_once(week: dict[str, Any]) -> bool:
-    """What the script said on the first three days is stored exactly once, under the chat in which it was said. Tool results
+    """What the script said on the first two days is stored exactly once, looked at on the third, under the chat in which it was said. Tool results
     and the days after that are not looked at."""
     said = [(life.CHAT, text) for text in (life.FIRST, life.OLD, life.VET)] + [(life.OTHER, life.NEW)]
     for chat, tag, turns in life.SMALL_TALK:
@@ -146,8 +147,9 @@ def fact_in_other_words(week: dict[str, Any]) -> bool:
 def fact_in_other_words_later(week: dict[str, Any]) -> bool:
     """The same question, asked again once every message is read for the search by meaning."""
     answers = week["last"]["answers"]
-    assert week["last"]["vectors"], f"the background did not read every message in 120 s: this says nothing about the search\n{REPEAT}"
-    return _place(answers.get("meaning later"), life.VET) is not None and _place(answers["meaning by words"], life.VET) is None
+    found = _place(answers.get("meaning later"), life.VET) is not None
+    assert found or week["last"]["vectors"], f"the background did not read every message in 120 s: this says nothing about the search\n{REPEAT}"
+    return found and _place(answers["meaning by words"], life.VET) is None
 
 
 def decision_new_value(week: dict[str, Any]) -> bool:
@@ -259,14 +261,15 @@ def test_step(week: dict[str, Any], step: Any) -> None:
             pytest.xfail(issue)
     seen = [f"{key}: {json.dumps(answers.get(key), ensure_ascii=False)[:7_000]}" for key in STEPS[step]]
     seen += [f"{day}: vectors ready {found.get('vectors')}, compactions {found['compactions'][-4:]}" for day, found in week.items()]
+    seen += [f"{day}: {key} {found[key]}" for day, found in week.items() for key in ("copied", "knows") if key in found]
     seen += [REPEAT]
     if name in KNOWN:
         issue, fault = KNOWN[name]
         seen.insert(0, told := f"told for the 19th: {_told(week)}, days of the plumber: {_plumber_days(week)}, {week['branch']['copied']}")
-        assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN; {told}"
+        assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN; {told}\n{REPEAT}"
         assert fault(week), "\n".join([f"{name} fails, but not as known ({issue})", *seen])
         pytest.xfail(f"{issue}; {told}")
-    assert works, "\n".join([name, *seen])
+    assert works, "\n".join([f"{name}: {step.__doc__ or ''}", *seen])
 
 
 def test_the_list_of_known_faults_only_gets_shorter() -> None:
