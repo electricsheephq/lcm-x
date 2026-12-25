@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -18,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from hermes_lcm import command, command_router, mcp_reader, rollup_builder, rollup_periods, rollup_store
+from hermes_lcm import command, command_router, mcp_reader, rollup_builder, rollup_periods, rollup_store, tools
 from hermes_lcm.command import _rollups_rebuild_text, _rollups_status_text
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -54,7 +55,7 @@ class Host:
 
     def process(self, *, hermes=None, machine=None):
         self.hermes, self.machine = hermes, machine
-        self.patch.setattr(rollup_periods, "_opened_stores", set())
+        self.patch.setattr(rollup_periods, "_opened_stores", {})
 
 
 @pytest.fixture
@@ -360,6 +361,55 @@ def test_the_switch_wins_over_the_stores_zone_and_leaves_the_note(host, opened, 
     assert store_calendar(engine._dag.connection, engine._config).noted == ""
     assert _metadata(path)[NOTE] == BKK
     assert "days:" not in _rollups_status_text(engine) and "Days are UTC" not in _rollups_status_text(engine)
+
+
+@pytest.mark.parametrize("tool", ["lcm_recent", "lcm_grep", "lcm_recall"])
+@pytest.mark.parametrize("read_before", [False, True])
+def test_no_tool_waits_for_a_busy_connection_to_learn_the_zone(host, opened, tmp_path, tool, read_before):
+    host.process(hermes=BKK)
+    engine = opened()
+    engine.on_session_start("s", conversation_id="c", platform="cli", hermes_home=str(tmp_path / "home"))
+    if read_before:
+        assert engine.tool_calendar().name == BKK
+    connection, busy = engine._dag.connection, threading.Event()
+    connection.create_function("nap", 1, lambda seconds: (busy.set(), time.sleep(seconds)) and 0)
+
+    def long_query():
+        with engine._dag._db_lock:
+            connection.execute("SELECT nap(2)").fetchone()
+
+    other = threading.Thread(target=long_query)
+    other.start()
+    assert busy.wait(5)
+    started = time.monotonic()
+    calendar = rollup_periods.engine_calendar(engine)
+    assert time.monotonic() - started < 0.2 and calendar.name == BKK
+    if tool == "lcm_recent":
+        answer = json.loads(engine.handle_tool_call(tool, {"period": "date:2026-06-01"}))
+        assert "contention" in answer["incomplete_reasons"]
+        assert answer["time_zone"] == BKK and time.monotonic() - started < 1.5 and other.is_alive()
+    else:
+        assert tools._parse_search_time_bounds({"time_from": "2026-06-01"}, engine)[2:] == (BKK, None)
+        assert time.monotonic() - started < 0.5
+    other.join()
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_reading_that_fails_leaves_the_days_as_they_were(host, opened, closed):
+    host.process(hermes=BKK)
+    engine = opened()
+
+    def fail(connection):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    if closed:
+        engine._dag.close()
+    else:
+        host.patch.setattr(rollup_periods, "stored_day_zone", fail)
+    assert rollup_periods.engine_calendar(engine).noted == BKK
+    for tool in () if closed else ("lcm_recent", "lcm_grep", "lcm_recall"):
+        answer = json.loads(engine.handle_tool_call(tool, {"period": "today", "query": "kiln", "time_from": "2026-06-01"}))
+        assert answer["time_zone"] == BKK
 
 
 # -- tool descriptions, which Hermes asks for before the store is open ------------------------------------------------

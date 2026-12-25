@@ -11,6 +11,7 @@ from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
+from threading import RLock
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -355,8 +356,8 @@ FIRST_LEVEL_STORE_KEY = "rollup_first_level_store"
 LOCAL_DAY_ZONE_KEY = "local_day_zone"
 _UTC_NAMES = {"UTC", "UCT", "ZULU", "UNIVERSAL", "GREENWICH", "GMT", "GMT0", "GMT+0", "GMT-0"}
 SET_ZONE_SOURCES = ("LCM_SUMMARY_TIME_ZONE", "Hermes' `timezone`")
-# Stores this process has opened: a later open must not bring an old setting back.
-_opened_stores: set[str] = set()
+# Stores this process has opened, and their zones then: a later open must not bring an old setting back.
+_opened_stores: dict[str, str | None] = {}
 
 
 def _stored_note(connection, key: str) -> str | None:
@@ -422,7 +423,7 @@ def note_day_zone(connection, config, path, *, new: bool) -> None:
         # An empty store has nothing to move: its rollups count as built for its zone. No note there means UTC.
         for key in (LOCAL_DAY_ZONE_KEY, *([ROLLUP_ZONE_KEY] if not noted and zone != "UTC" else ())):
             connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", (key, zone))
-    _opened_stores.add(os.path.realpath(path))
+    _opened_stores[os.path.realpath(path)] = zone
 
 
 def _own_calendar(noted, config) -> RollupCalendar:
@@ -441,8 +442,18 @@ def store_calendar(connection, config) -> RollupCalendar:
 
 
 def engine_calendar(engine) -> RollupCalendar:
+    """The days of the engine's store. Never waits: while the connection is busy, closed or broken, the last reading counts."""
     dag = getattr(engine, "_dag", None)
-    return store_calendar(getattr(dag, "connection", None), getattr(engine, "_config", None))
+    connection, lock = getattr(dag, "connection", None), getattr(dag, "_db_lock", None) or RLock()
+    if connection is not None and lock.acquire(blocking=False):
+        try:
+            engine._day_zone = stored_day_zone(connection)
+        except sqlite3.Error:
+            pass
+        finally:
+            lock.release()
+    noted = getattr(engine, "_day_zone", None) or _opened_stores.get(os.path.realpath(getattr(dag, "db_path", "")))
+    return _own_calendar(noted, getattr(engine, "_config", None))
 
 
 def unopened_calendar(path, config, *, opens: bool = True) -> RollupCalendar:
