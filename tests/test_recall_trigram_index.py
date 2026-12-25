@@ -244,8 +244,8 @@ def test_a_long_question_is_asked_with_its_rarest_pieces(engine):
     common = "".join(chr(0x4E00 + i) for i in range(80))
     fill(engine._store, *[common] * 5, "旧服务器在地下室")
     pieces = trigram_terms(f"{common}旧服务器在地下室")[0]
-    asked, all_asked = engine._store._indexed_pieces(pieces, ["天气"], 400)
-    assert asked[:6] == ["旧服务", "服务器", "务器在", "器在地", "在地下", "地下室"] and len(asked) == 48 and all_asked
+    asked, left_out = engine._store._indexed_pieces(pieces, ["天气"])
+    assert asked[:6] == ["旧服务", "服务器", "务器在", "器在地", "在地下", "地下室"] and len(asked) == 48 and not left_out
     assert common[-2:] + "旧" not in asked  # no message holds it
 
 
@@ -279,38 +279,72 @@ def test_a_short_word_of_the_question_counts_too(engine, question, text, other):
 
 def test_a_short_word_between_spaces_is_not_the_beginning_of_another(engine):
     fill(engine._store, "PR已经合并了", "price很高，不买", "Pre-order已经开始")
-    assert engine._store._indexed_pieces([], ["PR"], 400) == (["pr已"], True)
+    assert engine._store._indexed_pieces([], ["PR"]) == (["pr已"], False)
 
 
-def test_the_rare_continuations_of_a_word_count_too(engine, monkeypatch):
+@pytest.fixture
+def many(engine):
+    """小明 is followed by 250 characters, twice each, and at last by one that stands there only once."""
     fill(engine._store, *[f"小明{chr(0x5000 + i)}了{j}" for i in range(250) for j in range(2)], "小明辞职了，下周走")
-    question = {"query": "小明 OR 辞职", "allow_operators": True, "stemmed": True, "sort": "relevance", "limit": 5}
-    assert engine._store.search(**question)[0]["store_id"] == 501
+    return engine
 
-    # Of words in very many messages only the common ones are asked, and the others when the page stays empty.
-    asked, real = [], MessageStore._indexed_pieces
 
-    def big(store, pieces, pairs, most):
-        store._conn.create_function("many", 1, lambda doc: doc * 1_000_000)
-        connection = store._conn
+QUESTION = {"query": "小明", "allow_operators": True, "stemmed": True, "sort": "relevance", "limit": 5}
 
-        class Counted:
-            def execute(self, sql, *args):
-                return connection.execute(sql.replace("SELECT term, doc", "SELECT term, many(doc)"), *args)
 
-        store._conn = Counted()
-        try:
-            asked.append(real(store, pieces, pairs, most))
-        finally:
-            store._conn = connection
-        return asked[-1]
+def test_only_the_common_continuations_of_a_word_are_asked_while_the_page_is_full(many, monkeypatch):
+    assert len(many._store._indexed_pieces([], ["小明"])[0]) == 200
+    monkeypatch.setattr(MessageStore, "_scan_for_pieces", lambda *a, **k: pytest.fail("scanned"))
+    assert len(many._store.search(**QUESTION)) == 5 and many._store._last_fts_index == "trigram"
 
-    monkeypatch.setattr(MessageStore, "_indexed_pieces", big)
-    question["query"] = "小明"
-    assert len(engine._store.search(**question)) == 5
-    assert [(len(pieces), whole) for pieces, whole in asked] == [(200, False)]
-    assert [hit["store_id"] for hit in engine._store.search(**question, time_from=1_750_000_500.0)] == [501]
-    assert [(len(pieces), whole) for pieces, whole in asked[1:]] == [(200, False), (251, True)]
+
+def test_the_scan_finds_the_rare_continuations_when_the_page_is_short(many, monkeypatch):
+    monkeypatch.setattr("hermes_lcm.store._SCAN_LOOKS", 0)  # no range is narrow
+    late = {"time_from": 1_750_000_490.0}
+    hits = [hit["store_id"] for hit in many._store.search(**{**QUESTION, "limit": 20}, **late)]
+    assert sorted(hits) == list(range(491, 502)) and many._store._last_fts_index == "trigram"
+
+    # Time runs out before that step: what the index found stays, and the answer says so.
+    notes = {}
+    many._store.search_deadline = 0.0
+    assert many._store.search("小明 OR 了0", allow_operators=True, stemmed=True, sort="relevance", term_notes=notes, **late)
+    assert notes == {"cut": True}
+
+
+def test_recall_says_that_the_last_step_was_cut(many, monkeypatch):
+    def cut(store, *args, **kwargs):
+        kwargs["term_notes"]["cut"] = True
+        return []
+
+    monkeypatch.setattr("hermes_lcm.store._SCAN_LOOKS", 0)
+    monkeypatch.setattr(MessageStore, "_scan_for_pieces", cut)
+    answer = json.loads(many.handle_tool_call("lcm_recall", {"query": "小明 了0", "time_from": "2025-06-15T15:14:00Z"}))
+    assert answer["hits"] and answer["provenance"]["coverage"]["fts"] == "bounded"
+    assert "nothing was searched to the end" in answer["incomplete"] and "cut off" in answer["degraded_reason"]
+
+
+@pytest.mark.parametrize("narrow", [{"time_from": 1_750_000_490.0}, {"time_from": 1_750_000_495.0, "time_to": 1_750_000_500.0},
+                                    {"session_id": "late"}])
+def test_a_narrow_range_is_scanned_and_misses_nothing(many, monkeypatch, narrow):
+    rows = [{"role": "user", "content": text, "timestamp": 1_760_000_000.0} for text in ("小明在大阪", "大阪下雨", "PRINT 小", "PR 小")]
+    many._store.append_batch("late", rows, [9] * 4)
+    monkeypatch.setattr(MessageStore, "_indexed_pieces", lambda *a: pytest.fail("asked the index"))
+    store, found = many._store, lambda text: [hit["store_id"] for hit in many._store.search(**{**QUESTION, "query": text, "limit": 50}, **narrow)]
+    if "session_id" in narrow:
+        assert found("小明 OR 大阪") == [502, 503]  # both words before one
+        assert found("PR OR 小") == [505, 504, 502] and store._last_fts_index == "plain"  # PRINT is another word
+    else:
+        assert 501 in found("小明 OR 辞职") and found("小明 OR 辞职")[0] == 501
+        assert store.search(**{**QUESTION, "query": "辞职"}, **narrow)[0]["snippet"] == "小明辞职了，下周走"
+        assert len(found("小明")) == {490.0: 12, 495.0: 6}[narrow["time_from"] - 1_750_000_000]
+
+
+def test_the_scan_reads_its_messages_in_packed_pages(many, monkeypatch):
+    monkeypatch.setattr("hermes_lcm.store._SCAN_PAGE", 100)
+    statements = []
+    many._store.connection.set_trace_callback(statements.append)
+    assert len(many._store.search(**{**QUESTION, "limit": 600}, session_id="earlier")) == 501
+    assert len([sql for sql in statements if "json_group_array(json_array(store_id, timestamp" in sql]) == 6
 
 
 @pytest.mark.parametrize("question", ["SQL 的 NOT NULL 约束", "ＡＰＩ 密钥"])
@@ -343,13 +377,32 @@ def test_the_shown_text_is_the_messages_own(engine):
         assert re.sub(">>>|<<<", "", hit["snippet"]) == text and ">>>" in hit["snippet"]
 
 
+def test_the_shown_text_is_long_enough(engine):
+    fill(engine._store, "今天天气很好我们去公园散步" * 9 + "旧服务器在地下室" + "明天也许会下雨所以要带伞" * 9)
+    snippet = engine._store.search("服务器", allow_operators=True, stemmed=True, sort="relevance")[0]["snippet"]
+    assert len(re.sub(r">>>|<<<|\.\.\.", "", snippet)) > 60
+
+
+def test_the_place_in_each_ranking_counts(engine):
+    fill(engine._store, "服务器服务器", "服务器在很远很远的一个地方，我们都没有去过", "a server")
+    ids = [hit["store_id"] for hit in engine._store.search("server OR 服务器", allow_operators=True, stemmed=True, sort="relevance")]
+    assert ids[2] == 2 and set(ids[:2]) == {1, 3}  # the first of either ranking comes before the second of one
+
+
+def test_a_quoted_phrase_minds_no_comma_between_whole_words(engine):
+    fill(engine._store, "الخادم، القديم في الطابق السفلي", "القديم ثم الخادم", "旧、服务器")
+    assert trigram_terms('"الخادم القديم"')[2] == ['"الخادم القديم"'] and trigram_terms('"旧服务器"')[2] == []
+    hits = engine._store.search('"الخادم القديم"', allow_operators=True, stemmed=True, sort="relevance")
+    assert [hit["store_id"] for hit in hits] == [1]
+
+
 def test_the_page_walks_its_matches_once(engine):
     fill(engine._store, *FACTS.values())
     statements = []
     engine._store.connection.set_trace_callback(statements.append)
     assert engine._store.search("服务器", allow_operators=True, stemmed=True, sort="relevance")
     pages = [sql for sql in statements if "numbered_keys keys" in sql]
-    assert pages and all("FROM messages_fts_tri fts" in sql for sql in pages)
+    assert pages and all(re.search(r"FROM messages_fts_tri fts\s+CROSS JOIN numbered_keys keys", sql) for sql in pages)
 
 
 def test_an_interrupted_question_is_not_answered_another_way(engine, monkeypatch):
@@ -453,6 +506,26 @@ def test_a_repair_does_not_wait_for_the_filling_which_begins_again(unfilled, mon
     with monkeypatch.context() as filling:
         filling.setitem(boot._stem_threads, ("a store", "messages_fts_tri"), Filling())
         boot.join_background_integrity_scans(but="messages_fts_tri")
+
+
+def test_an_index_that_lost_its_triggers_meanwhile_is_not_called_ready(unfilled, monkeypatch):
+    conn, spec, seen = unfilled.connection, build_message_trigram_fts_spec(), []
+
+    def pause(seconds):
+        seen.append(seconds)
+        if len(seen) == 2:  # another process with an older SQLite opens the store
+            with monkeypatch.context() as older:
+                older.setattr(boot, "trigram_supported", lambda: False)
+                assert not boot.ensure_message_trigram_fts(conn, spec)
+
+    monkeypatch.setattr(boot.time, "sleep", pause)
+    boot._run_stem_backfill(str(unfilled.db_path), spec, "one")
+    fill(unfilled, "触发器没有看到的消息")
+    assert unfilled._index_state("fts_tri_state") == "backfilling"
+    assert unfilled.search("触发器", allow_operators=True, stemmed=True)  # by the scan
+    with closing(MessageStore(unfilled.db_path)):
+        boot.join_background_stem_backfills(30)
+    assert len(indexed(conn)) == 351 and complete(conn)
 
 
 def test_a_full_disk_leaves_the_store_open_without_the_index(tmp_path, monkeypatch):

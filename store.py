@@ -10,9 +10,11 @@ retain their row identity (`store_id`) for DAG/source lookup.
 
 
 import hashlib
+import heapq
 import json
 import logging
 import math
+import re
 import secrets
 import sqlite3
 import threading
@@ -65,6 +67,7 @@ from .search_query import (
     sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
+    SPACED_WORD_END,
     TRIGRAM_SCRIPT_RANGES,
     is_spaced_word,
     trigram_terms,
@@ -274,6 +277,10 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+# A range is scanned while messages x (6 + pieces of the question) stay below this: 34,000 messages for one word, 9,600
+# for a sentence of 19 pieces. In 200,000 Chinese messages of 300 characters the scan of so many takes about as long as
+# the scan without this index does; above that the index answers sooner.
+_SCAN_LOOKS, _SCAN_BASE, _SCAN_PAGE = 240_000, 6, 500
 _RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
 
@@ -3477,10 +3484,16 @@ class MessageStore:
         pieces, pairs, words = trigram_terms(query)
         if not (pieces or pairs) or not getattr(self, "_trigram_usable", True) or self._index_state("fts_tri_state") != "ready":
             return None
-        results: List[Dict[str, Any]] = []
-        for most in (400, 4000):
+        limit = kwargs.get("limit", 20)
+        first, last, count = self._trigram_range(*args, **kwargs)
+        scanned = ([*pieces, *pairs], first, last)
+        left_out, index = False, "plain"
+        if count * (_SCAN_BASE + len(scanned[0])) <= _SCAN_LOOKS:
+            results = self._scan_for_pieces(query, scanned, *args, **kwargs)
+        else:
+            results, index = [], "trigram"
             try:
-                asked, all_asked = self._indexed_pieces(pieces, pairs, most)
+                asked, left_out = self._indexed_pieces(pieces, pairs)
             except sqlite3.Error as exc:
                 if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
                     raise
@@ -3488,32 +3501,110 @@ class MessageStore:
                 return None
             if asked:
                 match = " OR ".join(f'"{piece}"' for piece in asked)
-                results = self._search_fts(query, *args, _trigram_match=match, **kwargs)
+                results = self._search_fts(query, *args, _trigram_match=(match, first, last), **kwargs)
                 if self._last_fts_index != "trigram":
                     return results  # the index failed; the character scan answered
-            if all_asked or len(results) >= kwargs.get("limit", 20):
-                break  # else a rare piece left out may be the only one inside the asked time or session
-        if self._index_state("fts_tri_state") != "ready":
-            return None
+            if self._index_state("fts_tri_state") != "ready":
+                return None
         if words:
             merged: dict[int, Dict[str, Any]] = {}
             for ranking in (results, self._search_fts(" OR ".join(words), *args, stemmed=True, **kwargs)):
                 for place, hit in enumerate(ranking, 1):
-                    first = merged.setdefault(hit["store_id"], {**hit, "search_rank": 0.0})
-                    first["search_rank"] -= 1 / (60 + place)
-            results = sorted(merged.values(), key=lambda hit: hit["search_rank"])[:kwargs.get("limit", 20)]
-        self._last_fts_index = "trigram"
+                    hit = merged.setdefault(hit["store_id"], {**hit, "search_rank": 0.0})
+                    hit["search_rank"] -= 1 / (60 + place)
+            results = sorted(merged.values(), key=lambda hit: hit["search_rank"])[:limit]
+        if left_out and len(results) < limit:
+            # A rare piece left out may stand in the only messages there are.
+            known = {hit["store_id"] for hit in results}
+            results += [{**hit, "search_rank": 0.0} for hit in self._scan_for_pieces(query, scanned, *args, **kwargs)
+                        if hit["store_id"] not in known][:limit - len(results)]
+        self._last_fts_index = index
         return results
 
-    def _indexed_pieces(self, pieces: list[str], pairs: list[str], most: int) -> tuple[list[str], bool]:
-        """What to ask the trigram index: the pieces, and for each pair the pieces that begin with it, the most
-        common first and about ``most`` in all. And whether that is every piece there is for the pairs.
+    def _trigram_range(self, first_filter: str | None = None, *_: Any, session_id: str | None = None,
+                       time_from: float | None = None, time_to: float | None = None, **__: Any) -> tuple[int, int, float]:
+        """(first id, last id, how many) of the messages that a session and a time range let through; without either all."""
+        where, args = [], []
+        if (session_id := first_filter if session_id is None else session_id) is not None:
+            where.append("session_id = ?")
+            args.append(session_id)
+        if time_from is not None or time_to is not None:
+            event_time = _message_event_time_sql(
+                enabled=self._event_time_dates, has_observed_at="observed_at" not in self._search_missing_time_columns())
+            for limit, compare in ((time_from, ">="), (time_to, "<=")):
+                if limit is not None:
+                    where.append(f"{event_time} {compare} ?")
+                    args.append(limit)
+        if not where:
+            return 0, 2**63 - 1, math.inf
+        count, first, last = self._conn.execute(
+            f"SELECT count(*), min(store_id), max(store_id) FROM messages WHERE {' AND '.join(where)}", args).fetchone()
+        return first or 0, last or 0, count
+
+    def _scan_for_pieces(self, query: str, scanned: tuple[list[str], int, int], *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+        """``_search_like`` for these pieces between two ids. With a deadline it stops in time, so that what is found
+        already can be answered; ``term_notes`` then says that it was cut."""
+        kwargs = {key: value for key, value in kwargs.items() if key not in ("allow_operators", "agent_operators")}
+        kwargs["_include_excerpt"] = kwargs.pop("_include_like_excerpt", False)
+        return self._search_like(query, *args, _pieces=scanned, **kwargs)
+
+    def _best_by_pieces(self, where: str, args: list[Any], scanned: tuple[list[str], int, int], limit: int,
+                        sort: str | None, notes: dict | None) -> dict[int, tuple[float, list[str]]]:
+        """The ``limit`` best messages: id -> (score, its pieces, the rarest first). A piece counts once a message, and
+        more the fewer messages hold it.
+
+        Messages come packed, since every single one fetched can cost a wait for Python's lock."""
+        pieces = [piece.lower() for piece in scanned[0]]
+        ends = {piece: re.compile(re.escape(piece) + SPACED_WORD_END) for piece in pieces if len(piece) < 3 and is_spaced_word(piece)}
+        holds: Counter[str] = Counter()
+        found: dict[tuple[str, ...], list[tuple[float, str, int]]] = {}  # which pieces -> its newest messages
+        count, last = 0, scanned[1] - 1
+        deadline = getattr(self, "search_deadline", None)
+        stop = math.inf if deadline is None else deadline - 0.2 * max(0.0, deadline - time.monotonic())
+        while True:
+            if time.monotonic() >= stop:
+                if notes is not None:
+                    notes["cut"] = True
+                break
+            page = f"""SELECT store_id, timestamp, role, content FROM messages
+                WHERE store_id > ? AND store_id <= ? AND {where} ORDER BY store_id LIMIT {_SCAN_PAGE}"""
+            try:
+                rows = json.loads(self._conn.execute(
+                    f"SELECT json_group_array(json_array(store_id, timestamp, role, content)) FROM ({page})",
+                    [last, scanned[2], *args]).fetchone()[0])
+            except sqlite3.Error as exc:
+                if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_TOOBIG, sqlite3.SQLITE_NOMEM):
+                    raise
+                rows = self._conn.execute(page, [last, scanned[2], *args]).fetchall()
+            for store_id, timestamp, role, content in rows:
+                text = content.lower()
+                held = tuple(piece for piece in pieces if piece in text and (piece not in ends or ends[piece].search(text)))
+                if held:
+                    holds.update(held)
+                    found.setdefault(held, []).append((timestamp, role, store_id))
+            count += len(rows)
+            if len(rows) < _SCAN_PAGE:
+                break
+            last = rows[-1][0]
+        weight = {piece: math.log(1 + (count - held + 0.5) / (held + 0.5)) for piece, held in holds.items()}
+        best = []
+        for held, messages in found.items():
+            score = sum(map(weight.__getitem__, held))
+            best += [(score, held, message) for message in heapq.nlargest(limit, messages)]
+        best.sort(key=lambda row: (*_fallback_result_sort_key(
+            {"_fallback_score": row[0], "timestamp": row[2][0], "role": row[2][1]}, sort), -row[2][2]))
+        return {store_id: (score, sorted(held, key=weight.__getitem__, reverse=True))
+                for score, held, (_, _, store_id) in best[:limit]}
+
+    def _indexed_pieces(self, pieces: list[str], pairs: list[str]) -> tuple[list[str], bool]:
+        """What to ask the trigram index: the pieces, and for each pair the most common pieces that begin with it,
+        about 400 in all. And whether some were left out.
 
         A long question is asked with its 48 rarest pieces only: they tell the messages apart, and hundreds of common
         ones would not be done in time in a big store. Of a pasted text the beginning and the end count, where the
         question itself stands."""
         if len(pieces) <= 48 and not pairs:
-            return pieces, True
+            return pieces, False
         read_only = self._conn.execute("PRAGMA query_only").fetchone()[0]
         try:
             if read_only:  # a list of the index's pieces in this connection's own temporary space, nothing in the store
@@ -3530,20 +3621,18 @@ class MessageStore:
                     "SELECT doc FROM temp.messages_fts_tri_pieces WHERE term = ?", (piece.lower(),)).fetchone()
                 if row:  # a longer word is no single piece; the word index is asked for it
                     messages[piece] = row[0]
-            return sorted(messages, key=messages.__getitem__)[:48], True
-        found: list[list[tuple[str, int]]] = []
+            return sorted(messages, key=messages.__getitem__)[:48], False
+        each, left_out = max(8, 400 // max(2, len(pairs))), False
+        asked = list(pieces)
         for pair in pairs:
-            rows = self._conn.execute(
-                "SELECT term, doc FROM temp.messages_fts_tri_pieces WHERE term >= ? AND term < ? ORDER BY doc DESC",
-                (pair.lower(), pair.lower() + "\U0010ffff")).fetchall()
-            found.append([row for row in rows if not is_spaced_word(row[0][2:])] if is_spaced_word(pair) else rows)
-        # FTS5 looks at every piece for every row that holds one of them, so rare words can have all theirs.
-        if sum(map(len, found)) * sum(doc for rows in found for _, doc in rows) > 20_000_000:
-            each = max(8, min(most // 2, most // len(pairs)))
-        else:
-            each = 100_000
-        asked = [*pieces, *(piece for rows in found for piece, _ in rows[:each])]
-        return list(dict.fromkeys(asked)), all(len(rows) <= each for rows in found)
+            found = [term for (term,) in self._conn.execute(
+                "SELECT term FROM temp.messages_fts_tri_pieces WHERE term >= ? AND term < ? ORDER BY doc DESC",
+                (pair.lower(), pair.lower() + "\U0010ffff"))]
+            if is_spaced_word(pair):
+                found = [term for term in found if not is_spaced_word(term[2:])]
+            asked += found[:each]
+            left_out |= len(found) > each
+        return list(dict.fromkeys(asked)), left_out
 
     @_search_with_head_copy_filter
     def _search_fts(self, query: str, session_id: str | None = None,
@@ -3558,7 +3647,8 @@ class MessageStore:
                     agent_operators: bool = False,
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
-                    _include_like_excerpt: bool = False, _memory=None, *, _trigram_match: str = "", hide_copies: bool = False,
+                    _include_like_excerpt: bool = False, _memory=None, *,
+                    _trigram_match: tuple[str, int, int] | None = None, hide_copies: bool = False,
                     hide_copies_same_observed_at: bool = False, _copy_ids=None,
                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
@@ -3584,7 +3674,7 @@ class MessageStore:
         terms = extract_search_terms(safe_query)
         phrases = extract_quoted_phrases(safe_query)
         if _trigram_match:
-            fts_table, safe_query, terms, phrases = "messages_fts_tri", _trigram_match, [], []
+            fts_table, safe_query, terms, phrases = "messages_fts_tri", _trigram_match[0], [], []
         # LIKE is the fallback for text sanitization LOSES (CJK/emoji) and for a
         # query with no term left after it. A raw natural-language question is
         # NOT one of those: it sanitizes to a term form the index answers, so it
@@ -3642,6 +3732,9 @@ class MessageStore:
         results: list[Dict[str, Any]] = []
         head_copy_where, head_copy_args = [], []
         exclude_head_copies(head_copy_where, head_copy_args, _copy_ids, "m.store_id")
+        # FTS5 seeks to the first id and stops behind the last one.
+        between = "" if not _trigram_match or not _trigram_match[1] else \
+            " AND fts.rowid BETWEEN {} AND {}".format(*map(int, _trigram_match[1:]))
         while True:
             try:
                 where = [f"{fts_table} MATCH ?", *head_copy_where]
@@ -3703,11 +3796,11 @@ class MessageStore:
                        CROSS JOIN {sources[1]}
                        CROSS JOIN messages m
                        WHERE fts.rowid = keys.key_id AND m.store_id = keys.key_id
-                         AND {fts_table} MATCH ?
+                         AND {fts_table} MATCH ?{between}
                        ORDER BY keys.ordinal"""
                 rows = None
                 # ``_memory`` reads every matching row anyway.
-                if offset == 0 and _memory is None and normalize_search_sort(sort) == "relevance":
+                if offset == 0 and _memory is None and not between and normalize_search_sort(sort) == "relevance":
                     rows = _fetch_rank_first_rows(
                         self._conn, fts_table=fts_table, match=safe_query, session_id=session_id, time_from=time_from,
                         filters=where[1:], filter_args=args[1:], page_sql=page_sql, limit=limit, fetch_limit=fetch_limit,
@@ -3723,7 +3816,7 @@ class MessageStore:
                                   m.timestamp AS key_timestamp, {_MESSAGE_ROLE_BIAS_SQL} AS key_role
                            FROM {fts_table} fts
                            JOIN messages m ON m.store_id = fts.rowid
-                           WHERE {' AND '.join(where)}
+                           WHERE {' AND '.join(where)}{between}
                            ORDER BY {order_by} LIMIT ? OFFSET ?
                        ), {page_sql}""",
                         [*args, safe_query],
@@ -3825,7 +3918,8 @@ class MessageStore:
                      matching_names: Collection[str] | None = None,
                      _include_excerpt: bool = False, _memory=None, hide_copies: bool = False,
                      hide_copies_same_observed_at: bool = False, _copy_ids=None,
-                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
+                     term_notes: dict | None = None,
+                     _pieces: tuple[list[str], int, int] | None = None) -> List[Dict[str, Any]]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
@@ -3878,10 +3972,10 @@ class MessageStore:
             where.append(f"{event_time} <= ?")
             args.append(time_to)
         like_clauses = []
-        for term in terms:
+        for term in terms if _pieces is None else ():
             like_clauses.append("content LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
-        where.append("(" + " OR ".join(like_clauses) + ")")
+        where.append("(" + (" OR ".join(like_clauses) or "1") + ")")
         if hide_copies:
             k_names, k_name_args = _matching_names_filter(matching_names, "k.")
             copy_clause, copy_args = hidden_copy_clause(
@@ -3893,6 +3987,19 @@ class MessageStore:
                 where.append(copy_clause)
                 args.extend(copy_args)
         base_args = list(args)
+        if _pieces is not None:
+            best = self._best_by_pieces(" AND ".join(where), args, _pieces, limit, sort, term_notes)
+            found = {row[0]: row for row in self._conn.execute(
+                f"SELECT {select_columns} FROM messages WHERE store_id IN (SELECT value FROM json_each(?))", (json.dumps(list(best)),))}
+            if _copy_ids is None and any(_could_be_head_copy(row[3], row[4]) for row in found.values()):
+                raise _HeadCopySearchNeeded(session_id)
+            hits = []
+            for store_id, (score, held) in best.items():
+                snippet, start, end = build_snippet_with_span(found[store_id][4], held)
+                hits.append({**self._row_to_dict(found[store_id]), "search_rank": -score, "snippet": snippet})
+                if _include_excerpt:
+                    hits[-1]["_like_excerpt"] = {"snippet": found[store_id][4][start:end], "content_offset": start}
+            return hits
         normalized_sort = normalize_search_sort(sort)
         results: List[Dict[str, Any]] = []
         collapse_risky_repeats = contains_risky_fts_ascii(query)

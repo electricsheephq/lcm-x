@@ -344,7 +344,7 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
                     exclude_session_ids: Any = None, allow_operators: bool = False,
                     agent_operators: bool = False, stemmed: bool = False,
                     matching_names: Any = None, _include_like_excerpt: bool = False,
-                    _memory: Any = None, *, _trigram_match: str = "",
+                    _memory: Any = None, *, _trigram_match: tuple[str, int, int] | None = None,
                     term_notes: dict | None = None) -> list[dict[str, Any]]:
         if self._fts_usable:
             return super()._search_fts(

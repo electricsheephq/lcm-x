@@ -3983,7 +3983,7 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
                 else:
                     complete = (conn.execute(f"SELECT COUNT(*) FROM {table}_docsize").fetchone()
                                 == conn.execute("SELECT COUNT(*) FROM messages").fetchone())
-                if complete and _stem_metadata(conn, f"{key}_reset") != "1":
+                if complete and _stem_metadata(conn, f"{key}_reset") != "1" and not _fts_missing_triggers(conn, spec):
                     _mark_stem_ready(conn, spec)
                     conn.commit()
                     return

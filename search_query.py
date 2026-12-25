@@ -62,6 +62,7 @@ _TRIGRAM_SCRIPT_RE = re.compile(f"[{TRIGRAM_SCRIPT_RANGES}]")
 # Two characters are a word in Chinese, Japanese and Korean. Two hiragana are nearly always an ending.
 _PAIR_RE = re.compile("(?![\u3040-\u309f]{2})" f"(?=([{_PAIR_RANGES}]{{2}}))")
 _SPACED_WORD_RE = re.compile(f"[A-Za-z0-9{_ARABIC_RANGES}]+")
+SPACED_WORD_END = rf"(?![A-Za-z0-9]|(?=\w)[{_ARABIC_RANGES}])"  # no such letter or digit follows
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _BOOLEAN_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
 _ASCII_CASE_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -440,7 +441,9 @@ def trigram_terms(match: str) -> tuple[list[str], list[str], list[str]]:
     for term in terms:
         text = term.strip('"')
         native = _TRIGRAM_SCRIPT_RE.search(text)
-        if not native and not requires_like_fallback(text, f'"{text}"'):
+        # A quoted phrase of whole words is asked of the word index too, which minds no comma or line break in it.
+        spaced = not native or text != term and all(map(is_spaced_word, text.split()))
+        if spaced and not requires_like_fallback(text, f'"{text}"'):
             words.append(f'"{text}"' if text != term or text in _BOOLEAN_OPERATORS else text)
         if len(text) < 3:
             if len(text) == 2 or native and not is_spaced_word(text):
