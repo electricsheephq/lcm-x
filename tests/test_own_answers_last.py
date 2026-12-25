@@ -388,14 +388,15 @@ NAMES = [None, "", "terminal", "lcm_recall", "lcm_status", "lcm_of", "xlcm_recal
 def test_the_rule_in_sql_and_in_python_is_one(engine):
     opened = json.dumps({"externalized_ref": "a.json", "content": "text"})
     wrapped = json.dumps({"result": opened})  # how Hermes stores an answer that came through MCP
+    served = [f"mcp__{server}__{spec.name}" for spec in TOOL_REGISTRY for server in ("lcm-x", "a_b")]
     rows = [{"role": role, "tool_name": name, "content": text}
-            for name in NAMES for role in ("tool", "assistant", "user") for text in ("text", "", None, opened, wrapped)]
+            for name in [*NAMES, *served] for role in ("tool", "assistant", "user") for text in ("text", "", None, opened, wrapped)]
     for row in rows:
         for prefix in ("", "m."):
             in_sql = engine._store._conn.execute(
                 f"SELECT {_own_answer_sql(prefix)} FROM (SELECT ? AS role, ? AS tool_name, ? AS content) m", tuple(row.values())).fetchone()[0]
             assert in_sql == is_own_answer(row), row
     assert {row["tool_name"] for row in rows if is_own_answer(row)} == {
-        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep"}
+        "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep", *served}
     assert not any(is_own_answer(row) for row in rows if row["content"] in (opened, wrapped))
     assert all(is_own_answer({"role": "tool", "tool_name": spec.name}) for spec in TOOL_REGISTRY)

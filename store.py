@@ -160,7 +160,7 @@ def _own_answer_sql(prefix: str = "") -> str:
     name, names = f"{prefix}tool_name", sorted(_OWN_TOOL_NAMES)
     # Few constants on purpose: with one per tool name, three times in a statement, a search of 350,000 matches took 25 ms more.
     return (f"CASE WHEN {prefix}role IS NOT 'tool' OR {name} IS NULL THEN 0 "
-            f"WHEN instr('|{'|'.join(names)}|', '|' || {name} || '|') = 0 AND NOT ({name} GLOB 'mcp_*' AND EXISTS ("
+            f"WHEN instr('|{'|'.join(names)}|', '|' || {name} || '|') = 0 AND NOT ({name} GLOB 'mcp_*_lcm_*' AND EXISTS ("
             f"SELECT 1 FROM json_each('{json.dumps(names)}') own WHERE {name} GLOB 'mcp_*_' || own.value)) THEN 0 "
             f"ELSE ifnull(instr(substr({prefix}content, 1, 40), '{_OPENED_OUTPUT}'), 0) = 0 END")
 
