@@ -79,6 +79,7 @@ def _ws_equivalent(stored, identity) -> bool:
 
 _IMAGE_PARTS, _SOUND_PARTS = ("image", "image_url", "input_image"), ("audio", "input_audio")
 _IMAGE_HINTS_RE = re.compile(r"\n\n((?:\[Image attached at: [^\n]+\]\n?)+)\Z")
+_MEDIA_MARK_RE = re.compile(r"\[screenshot[\] ]|\[audio omitted|^\[\{")
 _DEFAULT_IMAGE_ASK = "What do you see in this image?"
 
 
@@ -1606,6 +1607,33 @@ class IdentityAnchorMixin:
                     and self._identity_anchor_same_uid(message, row)):
                 return row
         return None
+
+    def _identity_anchor_note_media(self, messages) -> None:
+        """A cold list is first compared with the stored rows in order, and without host ids only that recognises the answers
+        behind a picture: record the picture's saved form before it. The pre-match does the same for a list that goes on."""
+        if not identity_anchor_enabled() or not self._session_id:
+            return
+        asked = {}
+        for message in messages:
+            stamp = _normalize_observed_at(message.get("timestamp"))
+            if message.get("role") == "user" and stamp is not None and _MEDIA_MARK_RE.search(
+                    normalize_content_value(message.get("content")) or ""):
+                asked[stamp] = message
+        try:
+            rows = self._store.find_rows_by_observed_at(
+                str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], sorted(asked))
+            self._load_host_rewrite_overrides(rows)
+            for stamp, message in asked.items():
+                held = [(row, self._stored_row_forms(row)) for row in rows if row.get("observed_at") == stamp]
+                identity = self._message_replay_identity(message, strip_carrier=False)
+                if any(identity in forms for _row, forms in held):
+                    continue
+                if row := self._identity_anchor_media_row(identity, message, held, ()):
+                    with self._ingest_evidence():
+                        self._record_ws_host_rewrite(row, message)
+        except Exception as exc:
+            self._raise_ingest_busy(exc)
+            logger.warning("LCM picture messages could not be compared (%s); storing them as before", type(exc).__name__)
 
     def _identity_anchor_same_uid(self, message, row) -> bool:
         """False only when both sides have host ids and they differ."""

@@ -116,6 +116,22 @@ def test_the_added_text_stays_known_and_kept(tmp_path):
         assert engine._host_rewrite_override_content(engine._store.get_batch([3])[3]) == later
 
 
+def test_the_answers_behind_a_picture_are_stored_once_without_ids(tmp_path):
+    """A host without ids, or ids switched off: Hermes' saved rows have a time that the answers did not have when they came."""
+    answers = [{"role": "assistant", "content": f"answer {n}"} for n in range(6)]
+    first = [*OPENING, row(3, asked("look", 1)), answers[0], row(5, "and now?"), answers[1], row(7, "thanks"), answers[2]]
+    with opened(tmp_path) as engine:
+        turn(engine, [{k: v for k, v in m.items() if k != "message_uid"} for m in first])
+        assert len(stored(engine)) == 8
+    later = [{**m, "timestamp": START + at} for at, m in enumerate(first, 1)]
+    later[2]["content"] = saved("look", 1)
+    for n in (3, 4):
+        later += [row(2 * n + 3, f"question {n}"), {**answers[n], "timestamp": START + 2 * n + 4}]
+        with opened(tmp_path) as engine:
+            turn(engine, [{k: v for k, v in m.items() if k != "message_uid"} for m in later])
+            assert len(stored(engine)) == len(later)
+
+
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):
     with opened(tmp_path) as engine:
         turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
