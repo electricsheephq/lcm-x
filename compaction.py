@@ -1594,6 +1594,7 @@ class CompactionMixin:
                 _compaction_binding_check.reset(binding_scope)
                 if leaf_budget_scope is not None:
                     _leaf_budget_scope.reset(leaf_budget_scope)
+                self._compress_run.covered_rows = None
                 store_id_scope.__exit__(None, None, None)  # #2344: last, even if the cleanup above raises
 
     def _compress_bypassed(self, messages, current_tokens, focus_topic, force):
