@@ -210,26 +210,6 @@ def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None)
         return default
 
 
-def _recall_snippet_window_hits(
-    value: Any, *, warnings: list[str] | None = None, allow_string: bool = True,
-    source: str = "recall_snippet_window_hits", name: str = "recall_snippet_window_hits",
-    max_count: int = 25,
-) -> int:
-    """Validate the opt-in window count; match tools._LCM_RECALL_LIMIT_CAP."""
-    try:
-        if isinstance(value, bool) or not isinstance(value, (int, str) if allow_string else int):
-            raise ValueError
-        count = int(value)
-        if count < 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        if warnings is not None:
-            warnings.append(f"invalid {source}={value!r} ignored; using {name}=0")
-        return 0
-    # Mirrors tools._LCM_RECALL_LIMIT_CAP (25).
-    return min(count, max_count)
-
-
 def _recall_recency_floor(
     value: Any, *, warnings: list[str], allow_string: bool, source: str,
 ) -> float:
