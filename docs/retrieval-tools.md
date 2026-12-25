@@ -275,7 +275,10 @@ not-found error.
 `lcm_expand_query(output='evidence')` uses the same `context_max_tokens` budget,
 recursive DAG traversal, raw-hit deduplication, and pagination metadata as answer
 mode, but returns the serialized blocks under `evidence` before synthesis. This
-path makes no auxiliary LLM call. `output='answer'` remains the default.
+path makes no auxiliary LLM call. `output='answer'` remains the default. Its
+budget also counts the JSON around the text. Matching messages that are too long
+for it are cut or left out from the last one on, and `context_pagination` names
+the first place that is missing.
 
 `lcm_retrieve` is a policy envelope around those existing tools, not another
 answering model. Its controller logic has no provider client; a dispatched

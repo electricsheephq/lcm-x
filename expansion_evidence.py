@@ -717,6 +717,39 @@ def _raw_match_cursor_block(raw_block: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _raw_block_within(blocks: list[dict[str, Any]], raw_block: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+    """Shorten *raw_block* until its JSON fits behind *blocks*; unchanged when it fits, or when no match does.
+
+    It was filled with the text of the matches alone, so matches that use up the budget never fit with the JSON
+    around them. The last ones make room first: earlier answers of our own tools stand there."""
+    if _serialized_context_token_count([*blocks, raw_block]) <= max_tokens:
+        return raw_block
+    messages = list(raw_block["messages"])
+    pagination = {**raw_block["pagination"], "has_more": True}
+
+    def page(kept: int) -> dict[str, Any]:
+        """All matches left, the last one with its first *kept* characters."""
+        last = messages[-1]
+        if kept < len(last["content"]):
+            last = {**last, "content": last["content"][:kept], "content_returned_chars": kept, "content_truncated": True,
+                    "next_content_offset": last["content_offset"] + kept, "has_more": True}
+        return {**raw_block, "messages": [*messages[:-1], last],
+                "pagination": {**pagination, "returned_sources": len(messages)}}
+
+    while messages:
+        fits, most = 0, len(messages[-1]["content"])
+        while fits < most:
+            middle = (fits + most + 1) // 2
+            if _serialized_context_token_count([*blocks, page(middle)]) <= max_tokens:
+                fits = middle
+            else:
+                most = middle - 1
+        if fits:
+            return page(fits)
+        pagination["next_store_id"] = messages.pop()["store_id"]
+    return raw_block
+
+
 def _collect_store_ids_from_context_blocks(blocks: list[dict[str, Any]]) -> set[int]:
     store_ids: set[int] = set()
     for block in blocks:
