@@ -3932,6 +3932,7 @@ class CompactionMixin:
             and config.background_merge_prep_enabled and self._session_id and self._conversation_id)
         if not state.typed_with_prep:
             return False
+        self._last_condensation_suppressed_reason = ""  # that of an earlier pass; this one may ask for no merge at all
         key = str(self._store.db_path), self._conversation_id
         if not leaf_prep.has_cached_leaf(*key):
             return False

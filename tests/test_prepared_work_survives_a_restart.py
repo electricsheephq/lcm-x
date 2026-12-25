@@ -1,5 +1,6 @@
 """#3439: prepared summaries are kept in a small file beside the database, checked at the next start, and used."""
 
+import errno
 import json
 import os
 import sqlite3
@@ -395,8 +396,9 @@ def test_a_chat_whose_turn_ends_stays_until_its_job_waits(prepared, monkeypatch,
     assert key not in prep._cache  # its job is done
 
 
-@pytest.mark.parametrize(("failure", "read_again"), [(OSError("too many open files"), True), (PermissionError("closed"), False)],
-                         ids=["for a moment", "for good"])
+@pytest.mark.parametrize(("failure", "read_again"), [
+    (OSError(errno.EMFILE, "too many open files"), True), (PermissionError(errno.EACCES, "closed"), False),
+    (NotADirectoryError(errno.ENOTDIR, "a file has the name of the folder"), False)], ids=["for a moment", "closed", "no folder"])
 def test_a_file_that_cannot_be_read(prepared, monkeypatch, provider, failure, read_again):
     """For a moment: it is left alone and read at the next turn. For good: it is replaced, or this chat never prepares again."""
     ready, restart = prepared
@@ -433,10 +435,11 @@ def test_what_could_not_be_saved_stays_and_is_saved_later(prepared, monkeypatch)
             del prep._cache[key][-1]
             prep._changed[key] = True
         prep.save_changed()
-        patch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 1)
+        patch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", len(prep._cache[key]))
         with prep._condition:
-            prep._make_room_locked((key[0], "another"))
-        assert key in prep._cache
+            prep._cache[key[0], "another"] = prep._cache[key][:1]  # younger, but its file is up to date
+            prep._make_room_locked((key[0], "a third"))
+        assert list(prep._cache) == [key]
         engine_state = _state(engine)
     prep.save_changed()
     assert len(json.loads(_file(engine).read_text())["leaves"]) == len(engine_state[0]) and not prep._changed
@@ -472,6 +475,35 @@ def test_a_chat_whose_merges_left_the_memory_reads_its_file_again(prepared, unsa
     assert _state(engine) == ([], [] if unsaved else merges)
 
 
+def test_a_disk_that_stays_full_does_not_fill_the_memory(prepared, monkeypatch, caplog):
+    """A chat that can't be saved stays as long as another one can go. It gives way before the limit is broken for good."""
+    ready, _ = prepared
+    engine, _ = ready()
+    prep, key = leaf_prep._LEAF_PREP, (str(engine._store.db_path), "conv")
+    leaves, _ = _state(engine)
+    others = [(key[0], f"chat {number}") for number in range(3)]
+
+    def full(*_args):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 3 * len(leaves))
+    with monkeypatch.context() as patch:
+        patch.setattr(prep_file.os, "replace", full)
+        caplog.clear()
+        prep._jobs[key] = None  # the oldest one's job waits
+        for other in (key, *others):
+            with prep._condition:
+                prep._cache[other] = list(leaves)
+                prep._changed[other] = True
+                prep._make_room_locked(other)
+            prep.save_changed()
+        del prep._jobs[key]
+    assert list(prep._cache) == [key, *others[1:]] and others[0] not in prep._changed
+    assert len([line for line in caplog.messages if "could not keep" in line]) == 1
+    prep.save_changed()
+    assert not prep._changed and not prep._unsaved and prep_file._file(*others[2]).exists()
+
+
 def test_a_file_is_read_after_the_write_that_has_begun(prepared, monkeypatch):
     """A leaf is refused, and the chat leaves the memory while the file still holds the old state."""
     ready, _ = prepared
@@ -480,13 +512,13 @@ def test_a_file_is_read_after_the_write_that_has_begun(prepared, monkeypatch):
     leaves, _ = _state(engine)
     readers = []
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         with prep._condition:  # the mark is gone, the file is not written yet
             prep._make_room_locked((key[0], "another"))
         readers.append(threading.Thread(target=leaf_prep.restore, args=(engine,)))
         readers[0].start()
         readers[0].join(0.5)
-        return save(*args)
+        return save(*args, **kwargs)
 
     monkeypatch.setattr(leaf_prep, "_LEAVES_PER_PROCESS", 1)
     monkeypatch.setattr(prep_file, "save", slow)
