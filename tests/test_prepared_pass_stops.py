@@ -3,7 +3,6 @@
 import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
-from hermes_lcm.dag import SummaryNode
 from tests.test_787_slice1_background_leaf_prep import _crossing_view, _frontier
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
@@ -121,3 +120,40 @@ def test_with_one_prepared_leaf_the_pass_goes_on_to_the_stop_line_only(ready):
     status = engine._last_threshold_full_sweep
     assert status["stop_reason"] == "prepared_leaves_promoted" and status["leaf_passes"] == calls + 1
     assert status["whole_prompt_tokens_after"] <= status["prepared_stop_line_tokens"]
+
+
+def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready):
+    """Three leaves alone leave the prompt above the line; the two merges behind them close the gap."""
+    engine, view, chain, events = ready(leaves=3)
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes[:2])
+    _seed(engine, nodes[4:6])  # not the next one in line
+    _compress(engine, view)
+    assert events[:3] == ["promote"] * 3 and "condense" not in events
+    assert leaf_prep.status()["published_merges"] == 2
+
+
+def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):
+    engine, view, chain, events = ready(leaves=8)
+    publish = leaf_prep.promoted
+
+    def slow(*args):
+        publish(*args)
+        if len(events) == 7:
+            clock.offset = 211
+
+    monkeypatch.setattr(leaf_prep, "promoted", slow)
+    _compress(engine, view)
+    assert events == ["promote"] * 7
+    status = engine._last_threshold_full_sweep
+    assert (status["stop_reason"], status["status"]) == ("time_budget_exhausted", "partial")
+    assert leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine)) == chain[7:]
+
+
+@pytest.mark.parametrize("how", ["force", "topic"])
+def test_the_rule_is_for_automatic_compactions(ready, how):
+    engine, view, chain, events = ready()
+    size = tokens.count_messages_tokens(view)
+    engine.compress(view, current_tokens=size, **({"force": True} if how == "force" else {"focus_topic": "the plan"}))
+    assert "prepared_stop_line_tokens" not in engine._last_threshold_full_sweep
+    assert how == "force" or {"leaf", "condense"} & set(events)
