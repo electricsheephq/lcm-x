@@ -136,7 +136,8 @@ To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBE
 prepares the model, registers it and indexes the store again in the background. Until that is complete, `lcm_recall`
 finds messages by their words only; `lcm_status` (`embeddings.local_index`) and `/lcm status` (`embedding_local_index`)
 show how many are done, without numbers when counting would take too long. The former model's vectors are kept: going back computes only what is new. To go back to the
-shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's. A model
+shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's,
+and `lcm_doctor` then names the settings that use it. A model
 that cannot be loaded changes nothing in the store. If two processes on one store name different models, the one that
 started later wins, and `lcm_recall` in the other finds messages by their words only until its restart.
 Queries use the model's query-specific encoding (distinct from document encoding) so query/passage asymmetry is

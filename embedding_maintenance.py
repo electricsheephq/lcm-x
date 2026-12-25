@@ -200,6 +200,11 @@ def _other_local_model(config: Any, *profiles: Any) -> str:
     return next((profile["model_name"] for profile in present if profile["model_name"] != model), "")
 
 
+def local_model_was_active(db_path: str | Path, config: Any) -> bool:
+    """Was this process's local model the store's at some time in this process? Then another process has replaced it since."""
+    return (database_identity(db_path), _local_model_key(config)) in _LOCAL_ACTIVE
+
+
 def local_model_state(config: Any) -> tuple[str, str] | None:
     """This process's ``(state, reason)`` for the configured local model, or None."""
     key = _local_model_key(config)
@@ -709,13 +714,13 @@ def _run_pass(
     if state is not None and state[0] == "unavailable":
         attempts = _PREPARE_RETRY.get(_local_model_key(config), (0, 0.0))[0]
         return ("model_prepare_exhausted" if attempts >= 6 else "model_unavailable"), None
-    active = (database_identity(db_path), _local_model_key(config))
     other = _other_local_model(config, profile, chunk_profile) if local else ""
     if other and not str(getattr(config, "embedding_model", "") or "").strip():
         # The shipped model is only the default here: it replaces no model that somebody has chosen.
         return f"local_model_kept:{other}", (
-            f"the store's vectors are from {other} and this process names no model; set LCM_EMBEDDING_MODEL to use them")
-    if other and active in _LOCAL_ACTIVE:
+            f"the store's vectors are from {other} and this process names no model; set LCM_EMBEDDING_MODEL "
+            "(with LCM_EMBEDDING_PROVIDER=fastembed) to use them")
+    if other and local_model_was_active(db_path, config):
         # This process's model was the store's until another process put its own there: no back and forth.
         return "auto_register_superseded", (
             f"another process set the store's embedding model to {other}; "
@@ -733,7 +738,8 @@ def _run_pass(
                 "Until that is done, search finds messages by their words only",
                 other, effective_embedding_model(config.embedding_provider, config.embedding_model))
     if local and (profile is None or embedding_provider_id(str(profile["provider"])) == "fastembed"):
-        _LOCAL_ACTIVE.add(active)  # from here on another model in the store is another process's choice
+        # From here on another model in the store is another process's choice.
+        _LOCAL_ACTIVE.add((database_identity(db_path), _local_model_key(config)))
     if breaker is not None and breaker.is_open():
         if cloud_state and "stalled" in cloud_state and not (
             cloud_state.get("rate_limited") or cloud_state.get("retry_uncertain")

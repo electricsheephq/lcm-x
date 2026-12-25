@@ -6383,6 +6383,32 @@ def _lcm_store_has_live_chunk_vectors(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _kept_local_model(engine: "LCMEngine") -> str:
+    """Why the store goes on with another local model than this process's, and what helps; empty when it does not."""
+    from . import command
+    from .embedding_maintenance import _other_local_model, local_model_was_active
+
+    config = engine._config
+    try:
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            other = _other_local_model(config, command._embedding_current_profile(conn), command._chunk_current_profile(conn))
+    except Exception:  # noqa: BLE001 - the readiness line reports an unreadable store
+        return ""
+    if not other:
+        return ""
+    if not str(config.embedding_model or "").strip():
+        # The model alone would switch search by meaning off: it never selects a provider.
+        small = " and LCM_EMBEDDINGS_ENABLED=true (2 or fewer processors)" if default_semantic_cpu_limited(config) else ""
+        return (f"the store's vectors are from the local model {other}, and this process names no model, so they stay and are "
+                f"not used here; set LCM_EMBEDDING_PROVIDER=fastembed and LCM_EMBEDDING_MODEL={other}{small} to use them, or "
+                "name another model there to index the store again with that one, then restart Hermes")
+    if local_model_was_active(engine._store.db_path, config):
+        return (f"the store's vectors are from the local model {other}, which another process set after this one had started "
+                f"with {config.embedding_model}; set LCM_EMBEDDING_MODEL to the same model for every process on this store, "
+                "then restart them")
+    return ""  # the next background pass puts this process's model in its place
+
+
 def _embedding_readiness(engine: "LCMEngine", probe: dict[str, Any]) -> str:
     """#1186 readiness: model present / preparing / unavailable(reason), and summary coverage."""
     from . import command
@@ -6493,6 +6519,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
     if cpu_limited:
         detail.update(cpu_limited=True, effective_cpus=effective_cpus(), cpu_limit_reason=(
             f"semantic recall limited on this host ({effective_cpus():g} effective CPUs); full-text recall is active"))
+    if "readiness" in detail and probe.get("available") and (kept := _kept_local_model(engine)):
+        detail["reason"] = kept
+        return {"check": "embedding_provider_health", "status": "warn", "detail": detail}
     readiness = str(detail.get("readiness", ""))
     if readiness.startswith("model: present;"):
         coverage = readiness.split("coverage: ", 1)[1].split(";", 1)[0].removesuffix(" summaries")
