@@ -54,8 +54,10 @@ KNOWN = {  # step: what is known about it, how the fault looks, what the log say
                               lambda week: f"told for the 19th: {_told(week)}, copied: {week['branch']['copied']}, "
                                            f"the summary of that day was ready: {week['after']['day ready']}"),
     "branch_dates": ("#3809, a named limit of v0.35.0: a copied answer shows the day of the branch as `stored`",
-                     lambda week: set(_plumber_days(week)) == {(life.LAST, "2026-11-16"), (life.SIDE, "2026-11-19")},
-                     lambda week: f"days of the plumber: {_plumber_days(week)}"),
+                     lambda week: set(_plumber_days(week)) == {(life.LAST, "2026-11-16"), (life.SIDE, "2026-11-19")} and not any(
+                         hit.get("event_time") for hit in _plumber(week) if hit.get("session_id") == life.SIDE),
+                     lambda week: f"days of the plumber: {_plumber_days(week)}, "
+                                  f"sent at: {[hit.get('event_time') for hit in _plumber(week)]}"),
     "decision_new_before_old": ("#3951: the search prefers the chat that was closed last here, so an old decision in it stands "
                                 "above the newer one from another chat; both are shown, each with its day",
                                 lambda week: decision_new_value(week) and not decision_new_before_old(week) and decision_dates(week),
@@ -104,9 +106,14 @@ def _told(week: dict[str, Any]) -> str:
     return life.talk_in(json.dumps(week["after"]["answers"]["branch day"]))
 
 
+def _plumber(week: dict[str, Any]) -> list[dict[str, Any]]:
+    """The answer stands in the third chat and as a copy in its branch."""
+    return [hit for hit in _hits(week["after"]["answers"]["plumber"]) if life.PLUMBER in _shown(hit)]
+
+
 def _plumber_days(week: dict[str, Any]) -> list[tuple[str, str]]:
-    """The answer stands in the third chat and as a copy in its branch: for each hit the chat and the day that it gives."""
-    return [(str(hit.get("session_id")), _day(hit)) for hit in _hits(week["after"]["answers"]["plumber"]) if life.PLUMBER in _shown(hit)]
+    """For each hit the chat and the day that it gives."""
+    return [(str(hit.get("session_id")), _day(hit)) for hit in _plumber(week)]
 
 
 def every_turn_is_answered(week: dict[str, Any]) -> bool:
@@ -345,10 +352,12 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
 
 def test_the_branch_steps_tell_right_from_wrong() -> None:
     """Without a Hermes: each step is green for the right answer, and its known fault is seen only in the wrong one. A branch
-    that has lost the older talk, an answer of which only the copy is left, a day without the branch's own talk and an original
-    that has taken the day of its copy are neither repaired nor the known fault."""
-    def week(told: str, *days: str, older: str = "ABDE", chats: tuple[str, ...] = (life.LAST, life.SIDE)) -> dict[str, Any]:
-        hits = [{"snippet": f">>>{life.PLUMBER[:3]}<<<{life.PLUMBER[3:]}", "session_id": chat, "stored": day}
+    that has lost the older talk, an answer of which only the copy is left, a day without the branch's own talk, an original
+    that has taken the day of its copy and a copy that says it was sent on the day of the branch are neither repaired nor the
+    known fault."""
+    def week(told: str, *days: str, older: str = "ABDE", chats: tuple[str, ...] = (life.LAST, life.SIDE),
+             key: str = "stored") -> dict[str, Any]:
+        hits = [{"snippet": f">>>{life.PLUMBER[:3]}<<<{life.PLUMBER[3:]}", "session_id": chat, key: day}
                 for chat, day in zip(chats, days)]
         answers = {"branch day": {"sections": [{"content": told}]}, "plumber": {"hits": hits}}
         return {"branch": {"copied": {"summaries": older, "messages": "E"}, "knows": older + "F"}, "after": {"answers": answers}}
@@ -356,6 +365,8 @@ def test_the_branch_steps_tell_right_from_wrong() -> None:
     right, wrong = week("[E03] [F11]", "2026-11-16", "2026-11-16"), week("[A07] [E03] [F11]", "2026-11-16", "2026-11-19")
     lost, new = week("[E03] [F11]", "2026-11-19", older="", chats=(life.SIDE,)), week("[A07] [E03]", "2026-11-19", "2026-11-16")
     assert not branch_day_is_its_own(week("[E03]"))
+    stamped = week("[E03] [F11]", "2026-11-16", "2026-11-19", key="event_time")
+    assert not branch_dates(stamped) and not KNOWN["branch_dates"][1](stamped)
     assert branch_keeps_the_older_talk(right) and branch_keeps_the_older_talk(wrong) and not branch_keeps_the_older_talk(lost)
     for step in (branch_day_is_its_own, branch_dates):
         fault = KNOWN[step.__name__][1]
