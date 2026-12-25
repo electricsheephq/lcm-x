@@ -1080,6 +1080,8 @@ def test_a_message_stored_during_the_background_check_leaves_no_flag(tmp_path, m
     store, spec, stored = MessageStore(tmp_path / "lcm.db"), build_message_fts_spec(), []
     db_bootstrap.join_background_integrity_scans(timeout=30)
     store.append("s", {"role": "user", "content": "first"})
+    db_bootstrap._record_integrity_checked(store.connection, spec, now=1.0)  # the first open had already set it
+    store.connection.commit()
     real = db_bootstrap.writer_connection
 
     def between(sql):
@@ -1097,7 +1099,7 @@ def test_a_message_stored_during_the_background_check_leaves_no_flag(tmp_path, m
         db_bootstrap.join_background_integrity_scans(timeout=30)
         assert stored and store.get(stored[0])["content"] == "second"
         assert db_bootstrap.load_integrity_failed(store.connection, spec) is None
-        assert db_bootstrap._load_integrity_checked_at(store.connection, spec) is not None  # the check did finish
+        assert db_bootstrap._load_integrity_checked_at(store.connection, spec) > 1.0  # the check did finish, and passed
     finally:
         store.close()
 
