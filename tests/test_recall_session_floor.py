@@ -158,8 +158,10 @@ def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch, inside):
         assert arms['fts'][0]['store_id'] == 7
         assert arms['summary']
         ordered, names, weights = original_fuse(arms, weights)
-        place = lambda sid: 3.5 if inside and sid == 7 else sid  # noqa: E731
-        return sorted(ordered, key=lambda entry: place(entry['hit']['store_id'])), names, weights
+        if inside:  # the scores decide the order again after the fusion: 1, 2, 3, 7, then the other chats
+            for entry in ordered:
+                entry['rrf_score'] = 1 / (3.5 if entry['hit']['store_id'] == 7 else entry['hit']['store_id'])
+        return sorted(ordered, key=lambda entry: entry['hit']['store_id']), names, weights
 
     monkeypatch.setattr(tools, 'fuse_candidates', fuse)
     # Keep the real anchor, floor and delivery.
