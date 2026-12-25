@@ -450,6 +450,7 @@ def test_look_is_no_replay_scaffold_and_no_second_note(plugin, monkeypatch):
 def host_zone(plugin, monkeypatch):
     """Sets the zone in which Hermes tells the agent the date, as a store that is opened empty asks for it."""
     periods = importlib.import_module(f"{plugin[0].__name__}.rollup_periods")
+    monkeypatch.setattr(periods, "_opened_stores", {})  # a new process: pytest may give two tests the same path
 
     def say(name):
         monkeypatch.setattr(periods, "host_zone", lambda config: (name, "Hermes' `timezone`"))
