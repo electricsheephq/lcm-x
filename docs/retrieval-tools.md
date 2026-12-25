@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles. |
+| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and the words of messages no summary covers yet. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -734,11 +734,11 @@ even when the sources still belong to the previous session.
 `lcm_recent` accepts `today`, `yesterday`, `Nd`, `week`, `month`,
 `date:YYYY-MM-DD`, `month:YYYY-MM`, `week:YYYY-Www` (ISO week), and
 `last Nh`. Windows use UTC and an exclusive end. `last Nh` keeps the exact
-rolling interval, with summaries and uncovered-message handles in one section.
+rolling interval, with summaries and uncovered messages in one section.
 Omit `scope` or pass `"conversation"` to read the active conversation.
 
 Composed responses combine ready closed-day rollups with summary sections.
-The open day always uses summary evidence and any uncovered-message handles.
+The open day always uses summary evidence and any uncovered messages.
 When a closed day has summaries in the active session and its rollup is missing
 or stale, the reader can request a background build. The current response uses
 the evidence already available.
@@ -783,6 +783,17 @@ summary leads across the sections and the top-level `leads` list, with extra nod
 IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
 or an uncovered message with `lcm_expand(store_id=...)`. Open omitted summary
 parts through their leads.
+The newest section with uncovered messages (messages that no summary covers yet)
+also gives their words in `messages`, in the order they were sent: a line with the
+date and its time zone, then `#<store_id> HH:MM <role>: <text>`. Tool calls stand by
+name, tool outputs only as a count; open one with `lcm_expand(store_id=...)`.
+Summaries and rollups keep their text; the messages get the room that is left of
+the 20,000 characters. If they don't all fit, each stretch of the day (ended by a
+pause of 30 minutes or after 12 messages) keeps something first, then come the
+person's words, then the answers, then more of each. A gap says how many messages
+it leaves out, a shortened message how many characters. `messages_left_out` and
+`messages_shortened` count both, and `omitted` counts the messages left out. If
+everything stands there, no `load_rest` is given.
 When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls
 with the supplied `session_id`, `time_from` and `time_to`. Page with `next_cursor`
 as `after_store_id` until done. Each call reads a range in one session and may

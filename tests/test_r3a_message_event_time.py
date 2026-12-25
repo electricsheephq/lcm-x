@@ -164,6 +164,7 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "parse_recent_period", lambda period, **_: parse_period(period, now=NOW))
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)  # As before the words of #3280.
     responses = [tools.lcm_recent({"period": period}, engine=engine) for period in PERIODS]
     assert all("error" not in json.loads(raw) for raw in responses), responses
     expected = {

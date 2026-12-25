@@ -1040,6 +1040,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                 enabled, requested_limit, limit, newest, count, deadline,
                             )
                             _recent_load_rest(queries, sections[:limit], event_time_dates)
+                            if not require_summary_leads:
+                                _recent_read_messages(queries, sections[:limit], event_time_dates)
                 except _RecentQueryDeadline:
                     if not days and rollups:
                         return _lead_legacy(legacy_bytes, _recent_incomplete(
@@ -1093,6 +1095,7 @@ class _RecentSection:
     nodes: list[tuple[str, int]]
     uncovered: tuple[tuple[int, float], ...] = ()
     load_rest: dict[str, Any] | None = None
+    said: list[_Said] | None = None
 
 
 def _range(start, end, reason=None):
@@ -1249,6 +1252,157 @@ def _recent_load_rest(conn, sections, event_time_dates):
         return
     for section, hint in zip(targets, hints):
         section.load_rest = hint
+
+
+_PAUSE_SECONDS = 1800  # A longer silence starts a new stretch of the day.
+_STRETCH_MESSAGES = 12  # So does this many messages without one; more on a day with very many.
+_MESSAGE_CUTS = (60, 200, 600, 2000, 20_000)
+
+
+@dataclass
+class _Said:
+    """One message with its words, or a run of tool calls (role "tool")."""
+
+    first: int
+    last: int
+    role: str
+    at: float
+    text: str = ""
+    chars: int = 0
+    tools: dict[str, int] | None = None
+    outputs: int = 0
+
+    def line(self, cut, zone):
+        when = f"{datetime.fromtimestamp(self.at, zone):%H:%M}"
+        if self.role != "tool":
+            more = f" [... {self.chars - cut:,} more characters]" if self.chars > cut else ""
+            return f"#{self.first} {when} {self.role}: {self.text[:cut]}{more}"
+        ids = f"#{self.first}" + (f" to #{self.last}" if self.last != self.first else "")
+        used = ", ".join(name + (f" {count} times" if count > 1 else "") for name, count in self.tools.items())
+        outputs = f"{self.outputs} tool output{'s' * (self.outputs != 1)}" if self.outputs else ""
+        return f"{ids} {when} tools: {'; '.join(filter(None, (used, outputs)))}"
+
+
+def _recent_read_messages(conn, sections, event_time_dates):
+    """Read the words of the newest section that has uncovered messages; without them its handles stay."""
+    section = next((section for section in sections if section.uncovered), None)
+    if section is None:
+        return
+    try:
+        conn.check_deadline()
+        ids = [store_id for store_id, _ in section.uncovered]
+        copies = _tools.known_head_copy_ids(conn.conn, store_ids=ids)
+        stamps = _load_rest_rows(conn, set(ids) - copies, event_time_dates)
+        rows = conn.execute(
+            "SELECT store_id, role, CASE WHEN role = 'tool' THEN '' ELSE substr(content, 1, ?) END, length(content), "
+            "CASE WHEN json_valid(tool_calls) THEN (SELECT json_group_array(CASE WHEN call.type = 'object' THEN "
+            "COALESCE(json_extract(call.value, '$.function.name'), json_extract(call.value, '$.name')) END) "
+            "FROM json_each(tool_calls) call) END FROM json_each(?) source "
+            "CROSS JOIN messages ON messages.store_id = source.value",
+            (_MESSAGE_CUTS[-1], json.dumps(list(stamps))),
+        ).fetchall()
+        conn.check_deadline()
+    except (_RecentQueryDeadline, sqlite3.Error):
+        return
+    said = []
+    for store_id, role, text, chars, calls in sorted(rows, key=lambda row: (stamps[row[0]][1], row[0])):
+        at, names = stamps[store_id][1], json.loads(calls or "[]")
+        if role != "tool" and (text or "").strip():
+            said.append(_Said(store_id, store_id, role, at, text, chars))
+        if role == "tool" or names:
+            if not said or said[-1].role != "tool":
+                said.append(_Said(store_id, store_id, "tool", at, tools={}))
+            run = said[-1]
+            run.last = store_id
+            run.outputs += role == "tool"
+            for name in (str(name or "a tool") for name in names):
+                run.tools[name] = run.tools.get(name, 0) + 1
+    section.said = said
+
+
+def _message_steps(said):
+    """Order the cuts: a few words of each stretch, the person's words, the answers, tool calls, then more of each."""
+    stretches, before = [], None
+    most = max(_STRETCH_MESSAGES, sum(item.role != "tool" for item in said) // 60 + 1)
+    for index, item in enumerate(said):
+        if item.role == "tool":
+            continue
+        if before is None or item.at - before >= _PAUSE_SECONDS or len(stretches[-1]) >= most:
+            stretches.append([])
+        stretches[-1].append(index)
+        before = item.at
+    steps = [((3, 0, index), index, 0) for index, item in enumerate(said) if item.role == "tool"]
+    for number, stretch in enumerate(stretches):
+        # Take the stretches in an order that stays spread over the day wherever the room ends.
+        spread = int(f"{number:016b}"[::-1], 2)
+        for rank, index in enumerate(sorted(stretch, key=lambda index: said[index].role != "user")):
+            chars, answer = said[index].chars, said[index].role != "user"
+            if rank == 0:
+                steps.append(((0, 0, spread), index, _MESSAGE_CUTS[0]))
+            if rank or chars > _MESSAGE_CUTS[0]:
+                steps.append(((1 + answer, rank, spread), index, _MESSAGE_CUTS[1]))
+            steps.extend(((2 * rung + answer, chars, index), index, _MESSAGE_CUTS[rung])
+                         for rung in range(2, len(_MESSAGE_CUTS)) if chars > _MESSAGE_CUTS[rung - 1])
+    return [(index, cut) for _, index, cut in sorted(steps)]
+
+
+def _message_lines(said, cuts, calendar):
+    """Write what the cuts allow, with the date before its first message and a count in each gap."""
+    lines, day, gap = [], None, []
+
+    def close():
+        if gap:
+            messages = sum(item.role != "tool" for item in gap)
+            calls = sum(sum(item.tools.values()) for item in gap if item.tools)
+            counts = [f"{count} {name}{'s' * (count != 1)}" for count, name in
+                      ((messages, "message"), (calls, "tool call")) if count]
+            if counts:
+                lines.append(f"[{' and '.join(counts)} left out]")
+            gap.clear()
+
+    for index, item in enumerate(said):
+        if index not in cuts:
+            gap.append(item)
+            continue
+        close()
+        today = calendar.day(item.at)
+        if today != day:
+            lines.append(f"{today.isoformat()} ({calendar.name})")
+            day = today
+        lines.append(item.line(cuts[index], calendar.zone))
+    close()
+    return lines
+
+
+def _fit_messages(result, field, section, calendar):
+    """Give the uncovered messages the room that the finished answer leaves."""
+    before, said = dict(field), section.said
+    omitted = field["omitted"] - max(0, len(section.uncovered) - _RAW_HANDLES)
+    spoken = [(index, item) for index, item in enumerate(said) if item.role != "tool"]
+    steps = _message_steps(said)
+
+    def write(count):
+        cuts = dict(steps[:count])
+        if sum(min(item.chars, cuts.get(index, 0)) for index, item in spoken) > result["char_limit"]:
+            return False
+        left_out = sum(index not in cuts for index, _ in spoken)
+        shortened = sum(item.chars > cuts.get(index, item.chars) for index, item in spoken)
+        field.update(before, messages=_message_lines(said, cuts, calendar), messages_left_out=left_out,
+                     messages_shortened=shortened, omitted=omitted + left_out)
+        if count == len(steps) and not shortened and "coverage_proof" not in field:
+            field["uncovered"] = {key: value for key, value in before["uncovered"].items()
+                                  if key not in {"reason", "load_rest", "load_rest_more_sessions"}}
+        return len(_encode_recent(result)) <= result["char_limit"]
+
+    if write(len(steps)):
+        return
+    low, high = 0, len(steps) - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if write(middle) else (low, middle - 1)
+    if not low or not write(low):
+        field.clear()
+        field.update(before)
 
 
 def _period_label(kind, start):
@@ -1596,6 +1750,8 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     for field, sec, allocation in zip(fields, sections, _water_fill(needs, budget, today)):
         _fit_content(field, sec.parts, allocation)
 
+    said = [(field, sec) for field, sec in zip(fields, sections) if sec.said]
+
     # Keep main's section mappings intact alongside the fitted day evidence.
     served = {_rollup_identity(field) for field in fields
               if field.get("kind") == "rollup" and field["content"]}
@@ -1609,9 +1765,12 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
         fields = [field for _, field in sorted(dated, key=lambda item: item[0], reverse=True)]
 
     total = len(labels) + len(carried)
+    for field, sec in said:
+        _section_metadata(result, fields, total, False)
+        _fit_messages(result, field, sec, calendar)
     truncated = (
         len(fields) != total or omitted_handles or coalesced or result["coverage"] == "incomplete"
-        or any(field["content_truncated"] or field.get("omitted") for field in fields)
+        or any(field["content_truncated"] or field.get("omitted") or field.get("messages_shortened") for field in fields)
     )
     _section_metadata(result, fields, total, truncated)
     payload = _encode_recent(result)

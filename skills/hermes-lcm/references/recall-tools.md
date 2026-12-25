@@ -174,7 +174,7 @@ period is ready.
 
 Composed responses are newest first. A newly composed section's `source` is `rollup` for a
 ready closed period or `summaries` for summary evidence. The open day and rolling
-hour windows use summaries and uncovered message handles. When a closed day has
+hour windows use summaries and uncovered messages. When a closed day has
 summaries in the active session and its rollup is missing or stale, the reader can
 request a background build; the current response uses the evidence already
 available. Check `coverage` and
@@ -218,6 +218,17 @@ lead's session when present. Leads may also appear in the top-level `leads` list
 `more_node_ids` groups additional handles by
 session. Open uncovered messages with `lcm_expand(store_id=...)`. Open omitted summary
 parts through their leads.
+The newest section with uncovered messages (messages that no summary covers yet)
+also gives their words in `messages`, in the order they were sent: a line with the
+date and its time zone, then `#<store_id> HH:MM <role>: <text>`. Tool calls stand by
+name, tool outputs only as a count; open one with `lcm_expand(store_id=...)`.
+Summaries and rollups keep their text; the messages get the room that is left of
+the 20,000 characters. If they don't all fit, each stretch of the day (ended by a
+pause of 30 minutes or after 12 messages) keeps something first, then come the
+person's words, then the answers, then more of each. A gap says how many messages
+it leaves out, a shortened message how many characters. `messages_left_out` and
+`messages_shortened` count both, and `omitted` counts the messages left out. If
+everything stands there, no `load_rest` is given.
 When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls
 with the supplied `session_id`, `time_from` and `time_to`. Page with `next_cursor`
 as `after_store_id` until done. Each call reads a range in one session and may
