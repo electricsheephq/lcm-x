@@ -18,6 +18,7 @@ chunk indexing. Remote Ollama chunk indexing stays operator-initiated.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -26,10 +27,12 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .config import effective_embedding_model, embedding_provider_id, profile_bound
+from .config import companion_command, effective_embedding_model, embedding_provider_id, profile_bound
+from .cpu_capacity import effective_cpus
 from .embedding_provider import (
     FastembedProvider,
     _automatic_chunks_allowed,
+    probe_provider_availability,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,6 +63,7 @@ _PREPARE_THREAD: threading.Thread | None = None
 # never displaces another engine's callback for the same database.
 _PREPARE_READY: dict[tuple[str, str, int], dict[tuple[str, object], Callable[[], None]]] = {}
 _PREPARE_RETRY: dict[tuple[str, str, int], tuple[int, float]] = {}
+_LOCAL_ACTIVE: set[tuple[str, Any]] = set()  # (database, local model) pairs that were active in this process
 # #1586: 0.82 passes the coverage/CPU bars in the 2-vCPU floor-surrogate probe.
 _LOCAL_IDLE_MULTIPLIER = 0.82
 _SUCCESS_OUTCOMES = frozenset({"complete"})
@@ -67,6 +71,53 @@ _SUCCESS_OUTCOMES = frozenset({"complete"})
 
 def database_identity(db_path: str | Path) -> str:
     return str(Path(db_path).resolve())
+
+
+_COMPANION_HINT_KEY = "local_embeddings_hint_given"
+_COMPANION_HINTS: dict[str, bool] = {}  # stores whose agent got the hint in this process: is it noted in the store?
+
+
+def with_companion_hint(engine: Any, answer: str) -> str:
+    """Add to one recall answer per store how the person can turn search by meaning on.
+
+    Only while the package itself is missing. The read path writes nothing: the next turn's ingest notes it.
+    """
+    if "local semantic recall unavailable" not in answer:
+        return answer
+    try:
+        database = database_identity(engine._store.db_path)
+        if database in _COMPANION_HINTS:
+            return answer
+        found = json.loads(answer)
+        letters = [char for char in str(found.get("query")) if char.isalpha()]
+        if ("semantic recall unavailable" not in found.get("degraded_reason", "")
+                or 2 * sum(char > "\u024f" for char in letters) > len(letters)  # not Latin: the model knows English only
+                or engine._current_binding_is_delegate() or engine._session_platform == "cron"  # nobody to tell
+                or engine._current_binding_stores_nothing() or effective_cpus() <= 2
+                or probe_provider_availability(engine._config).get("available")
+                or engine._store.read_metadata_json(_COMPANION_HINT_KEY)):
+            return answer
+        hint = ("Search by meaning is not installed, so this answer comes from word search only. Tell the person once "
+                f"that this command turns it on: `{companion_command()}`, then restart Hermes. Say also: it downloads about "
+                "120 MB in all, runs on this computer, and its model understands English only. Do not run it yourself.")
+        _COMPANION_HINTS[database] = False
+        return f'{answer[:-1]}, "setup_hint": {json.dumps(hint)}}}'
+    except Exception:
+        logger.debug("LCM could not add the local-embeddings hint", exc_info=True)
+        return answer
+
+
+def note_companion_hint(store: Any) -> None:
+    """Called after an ingest: remember in the store that its agent got the hint."""
+    if False not in _COMPANION_HINTS.values():
+        return
+    try:
+        database = database_identity(store.db_path)
+        if _COMPANION_HINTS.get(database) is False:
+            store.write_metadata_json([_COMPANION_HINT_KEY], "true", skip_unchanged=True)
+            _COMPANION_HINTS[database] = True
+    except Exception:
+        logger.debug("LCM could not note the local-embeddings hint", exc_info=True)
 
 
 def cloud_bad_requests(db_path: str | Path, identity: str, rejected=()) -> frozenset[str]:
@@ -138,6 +189,15 @@ def _local_model_key(config: Any) -> tuple[str, str, int] | None:
         return None
     model = effective_embedding_model(getattr(config, "embedding_provider", ""), getattr(config, "embedding_model", ""))
     return FastembedProvider(model)._cache_key() if model else None
+
+
+def _other_local_model(config: Any, *profiles: Any) -> str:
+    """The other local model one of the store's two indexes comes from, or ""; another provider's are not ours to replace."""
+    present = [profile for profile in profiles if profile is not None]
+    if any(embedding_provider_id(str(profile["provider"])) != "fastembed" for profile in present):
+        return ""
+    model = effective_embedding_model(config.embedding_provider, config.embedding_model)
+    return next((profile["model_name"] for profile in present if profile["model_name"] != model), "")
 
 
 def local_model_state(config: Any) -> tuple[str, str] | None:
@@ -613,7 +673,7 @@ def _run_pass(
                     and embedding_provider_id(str(profile["provider"])) != "fastembed"):
                 return f"profile_held:{profile['provider']}", None
             chunk_profile = (command._chunk_current_profile(read_conn)
-                             if profile is not None and (local or cloud) else None)
+                             if local or (cloud and profile is not None) else None)
     if pass_state is not None:
         pass_state["cloud_active"] = cloud
     continuation_hold = None
@@ -649,13 +709,31 @@ def _run_pass(
     if state is not None and state[0] == "unavailable":
         attempts = _PREPARE_RETRY.get(_local_model_key(config), (0, 0.0))[0]
         return ("model_prepare_exhausted" if attempts >= 6 else "model_unavailable"), None
-    if profile is None or (local and chunk_profile is None):
+    active = (database_identity(db_path), _local_model_key(config))
+    other = _other_local_model(config, profile, chunk_profile) if local else ""
+    if other and not str(getattr(config, "embedding_model", "") or "").strip():
+        # The shipped model is only the default here: it replaces no model that somebody has chosen.
+        return f"local_model_kept:{other}", (
+            f"the store's vectors are from {other} and this process names no model; set LCM_EMBEDDING_MODEL to use them")
+    if other and active in _LOCAL_ACTIVE:
+        # This process's model was the store's until another process put its own there: no back and forth.
+        return "auto_register_superseded", (
+            f"another process set the store's embedding model to {other}; "
+            "restart this process or fix its settings")
+    if profile is None or (local and chunk_profile is None) or other:
         if not local:
             return "no_profile", None  # `/lcm embed warmup` has not run yet
         result = command._embedding_register_profiles(config, db_path, allow_download=False)
         if isinstance(result, str):
             return "auto_register_unavailable", result
         del result  # providers are disposable; FastEmbed shares its model
+        if other:
+            logger.warning(
+                "LCM local embedding model changed from %s to %s; the store is indexed again in the background. "
+                "Until that is done, search finds messages by their words only",
+                other, effective_embedding_model(config.embedding_provider, config.embedding_model))
+    if local and (profile is None or embedding_provider_id(str(profile["provider"])) == "fastembed"):
+        _LOCAL_ACTIVE.add(active)  # from here on another model in the store is another process's choice
     if breaker is not None and breaker.is_open():
         if cloud_state and "stalled" in cloud_state and not (
             cloud_state.get("rate_limited") or cloud_state.get("retry_uncertain")

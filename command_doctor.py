@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from .config import companion_enable_command
+from .config import companion_command
 from .command_status import cover_note_observation
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
 from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
@@ -899,7 +899,8 @@ def render_doctor(facts: DoctorFacts) -> str:
             elif readiness.startswith("model: unavailable("):
                 model_reason = readiness[len("model: unavailable("):].split("); coverage: ", 1)[0]
                 if "FastEmbed is not installed" in model_reason:
-                    lines.append(f"embedding_enable_command: {companion_enable_command()}")
+                    fix = companion_command()
+                    lines.append(f"embedding_{'install' if ' plugins install ' in fix else 'enable'}_command: {fix}")
                 model_reason = model_reason.split(";", 1)[0]
                 readiness = f"Local semantic recall unavailable ({model_reason}); full-text recall is active"
             elif readiness.startswith("model: present;"):
