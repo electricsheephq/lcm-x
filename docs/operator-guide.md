@@ -1667,9 +1667,10 @@ The summary a branch starts with stays in view and goes into the branch's own
 next summary, unless one of your `ignore_message_patterns` matches its text.
 From the branch, `lcm_expand` opens that summary's number, and then the large
 tool results named in the opened messages, up to the message where you branched.
-The answers name the first chat and that message (`branch_point_store_id`). If
-LCM-X stored some of the first chat's messages late, that message can lie a
-little earlier. With the first chat's session id, `lcm_load_session` reads all
+The answers name that message (`branch_point_store_id`) and the session that
+holds the summary: the first chat's, or its next one if you used `/new` there
+since. If LCM-X stored some of the first chat's messages late, that message can
+lie a little earlier. With the first chat's session id, `lcm_load_session` reads all
 of it, later messages included. LCM-X reads Hermes' database at the moment of
 the call, so this also works in branches made before the update. If the first
 chat was deleted in Hermes, or was stored by an LCM-X version that kept no
