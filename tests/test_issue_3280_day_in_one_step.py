@@ -363,3 +363,61 @@ def test_the_last_hours_over_midnight_name_both_dates(reader):
 
     assert messages == ["2026-07-15 (UTC)", f"#{rows[0]} 23:50 user: minute -10",
                         "2026-07-16 (UTC)", f"#{rows[1]} 00:10 user: minute 10"]
+
+
+def carrier(engine, node, words, minute, observed_minute):
+    at, observed = (DAY + timedelta(minutes=m) for m in (minute, observed_minute))
+    copy = append(engine, at, observed, content=(
+        f"[Recent Summary (d0, node {node})]\ncovered message summary\n[Expand for details: node link]" + words))
+    with engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'generated_unproven')", (copy,))
+    return copy
+
+
+def test_a_stored_summary_head_is_taken_off_without_a_search_for_the_original(reader):
+    engine, _ = reader
+    _, node = leaf(engine, DAY)
+    say(engine, 1, "go on with the roof")
+    alone = carrier(engine, node, "\n\nwords that stand nowhere else", 5, 5)
+    again = carrier(engine, node, "\n\ngo on with the roof", 9, 9)
+    carrier(engine, node, "\n\ngo on with the roof", 2, 1)
+    carrier(engine, node, "", 10, 10)
+    glued = carrier(engine, node, " glued to the head", 11, 11)
+    statements = []
+    engine._dag.connection.set_trace_callback(statements.append)
+    try:
+        messages = section(read(engine)[1])["messages"]
+    finally:
+        engine._dag.connection.set_trace_callback(None)
+
+    assert messages[1].endswith("00:01 user: go on with the roof")
+    # The same words at another time are another message, and unknown words are never lost.
+    assert messages[2:4] == [f"#{alone} 00:05 user: words that stand nowhere else",
+                             f"#{again} 00:09 user: go on with the roof"]
+    assert messages[4].startswith(f"#{glued} 00:11 user: [Recent Summary (d0, node {node})]")
+    assert len(messages) == 5
+    # No statement looks for a text in the whole session (650,000 messages in a long chat).
+    assert not [sql for sql in statements if "content=" in sql.replace(" ", "")]
+
+
+def test_a_copy_stored_before_its_original_is_not_shown_twice(reader):
+    engine, _ = reader
+    _, node = leaf(engine, DAY)
+    carrier(engine, node, "\n\nthe next turn", 3, 3)
+    original = say(engine, 3, "the next turn")
+
+    assert section(read(engine)[1])["messages"][1:] == [f"#{original} 00:03 user: the next turn"]
+
+
+def test_the_zone_for_stamps_alone_changes_nothing_in_the_messages(reader):
+    engine, _ = reader
+    for hour in range(24):
+        for turn in range(12):
+            say(engine, 60 * hour + turn, f"{hour}-{turn} " + "word " * 40, "assistant" if turn % 2 else "user")
+    before = read(engine)[0]
+    engine._config.summary_time_zone = "Asia/Tokyo"
+
+    after, result = read(engine)
+
+    assert after == before
+    assert section(result)["messages"][0] == "2026-07-15 (UTC)"

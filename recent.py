@@ -30,6 +30,7 @@ from .day_sources import (
     mixed_day_replays,
     observed_rows_by_day,
 )
+from .head_copy import text_behind_head
 from .lifecycle_state import LifecycleStateStore
 from .rollup_periods import (
     CoverageNode,
@@ -1290,9 +1291,7 @@ def _recent_read_messages(conn, sections, event_time_dates):
         return
     try:
         conn.check_deadline()
-        ids = [store_id for store_id, _ in section.uncovered]
-        copies = _tools.known_head_copy_ids(conn.conn, store_ids=ids)
-        stamps = _load_rest_rows(conn, set(ids) - copies, event_time_dates)
+        stamps = _load_rest_rows(conn, [store_id for store_id, _ in section.uncovered], event_time_dates)
         rows = conn.execute(
             # Cut in Python: SQLite's length and substr stop at a NUL character.
             "SELECT store_id, role, CASE WHEN role = 'tool' THEN '' ELSE content END, "
@@ -1303,12 +1302,22 @@ def _recent_read_messages(conn, sections, event_time_dates):
             (json.dumps(list(stamps)),),
         ).fetchall()
         conn.check_deadline()
+        # The proof of a copy searches the whole chain for its original. Here the head alone is
+        # verified and taken off; the words behind it are left out if they stand in the answer already.
+        behind = {store_id: words for store_id, role, text, calls in rows if not calls and (words := text_behind_head(
+            conn, dict(store_id=store_id, session_id=stamps[store_id][0], role=role, content=text))) is not None}
+        conn.check_deadline()
     except (_RecentQueryDeadline, sqlite3.Error):
         return
     said = []
+    seen = {(stamps[store_id][1], text) for store_id, role, text, _ in rows if role == "user" and store_id not in behind}
     for store_id, role, text, calls in sorted(rows, key=lambda row: (stamps[row[0]][1], row[0])):
         at, names = stamps[store_id][1], json.loads(calls or "[]")
-        text = str(text or "")
+        text = str(behind.get(store_id, text) or "")
+        if store_id in behind:
+            if (at, text) in seen:
+                continue
+            seen.add((at, text))
         if text.strip():
             said.append(_Said(store_id, store_id, role, at, text, len(text)))
         if role == "tool" or names:

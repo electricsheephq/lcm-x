@@ -214,9 +214,9 @@ def _boundary_results(report, *, include_outcomes):
     if include_outcomes:
         arm_fields += ("outcome",)
     cell_fields = (*CELL_KEYS, "reference_limit", "reference_truncated")
-    # A failure names its arms' outcomes; leave them out where outcomes are left out.
+    # A failure names its arms' outcomes, and its rule follows from U's; leave them out where outcomes are left out.
     failures = report["failures"] if include_outcomes else [
-        {key: value for key, value in failure.items() if key not in ("U", "local")} for failure in report["failures"]
+        {key: value for key, value in failure.items() if key not in ("U", "local", "rule")} for failure in report["failures"]
     ]
     return {
         **{field: report[field] for field in ("verdict", "pending", "replay")},
@@ -449,13 +449,14 @@ def test_replay_recent_raw_uses_event_time(report, tmp_path, monkeypatch):
         if cell["shape"] and cell["level"] == "raw" and cell["tool"] == "lcm_recent"
     }
     # The tool reads UTC days and is scored against local-day gold; a local-day
-    # reading is issue #3280. Only the three newest handles are shown (issue #3269).
+    # reading is issue #3280. The answer shows the words of every message it has room for;
+    # tool outputs and empty tool-call rows count only as one of the three newest handles (issue #3269).
     pins = {
-        ("timed", NOVEMBER[0]): (range(9, 25), "wrong", (2, 0)),
-        ("timed", NOVEMBER[1]): (range(25, 41), "wrong", (2, 0)),
+        ("timed", NOVEMBER[0]): (range(9, 25), "wrong", (5, 4)),
+        ("timed", NOVEMBER[1]): (range(25, 41), "wrong", (5, 4)),
         ("timed", NOVEMBER[2]): (range(41, 49), "split", None),
-        ("untimed", NOVEMBER[0]): (range(9, 25, 4), "wrong", (2, 1)),
-        ("untimed", NOVEMBER[1]): (range(25, 41, 4), "wrong", (2, 1)),
+        ("untimed", NOVEMBER[0]): (range(9, 25, 4), "split", (2, 2)),
+        ("untimed", NOVEMBER[1]): (range(25, 41, 4), "split", (2, 2)),
         ("untimed", NOVEMBER[2]): (range(41, 49, 4), "split", None),
     }
     assert set(cells) == {(shape, day, rollups) for shape, day in pins for rollups in (True, False)}
@@ -512,9 +513,12 @@ def test_replay_recent_raw_uses_event_time(report, tmp_path, monkeypatch):
                     uncovered = section["uncovered"]
                     handles = uncovered["store_ids"]
                     assert handles == expected_ids[-3:][::-1], key
-                    assert cells[key]["handles"] == sorted(handles), key
+                    spoken = {store_id for store_id in expected_ids
+                              if rows[store_id]["role"] != "tool" and rows[store_id]["content"]}
+                    assert cells[key]["handles"] == sorted(spoken.union(handles)), key
                     assert uncovered["count"] == len(expected_ids), key
-                    assert section["omitted"] == len(expected_ids) - len(handles), key
+                    # What is shown is not left out.
+                    assert section["omitted"] == section["messages_left_out"] == 0, key
     assert visited == set(pins)
     assert "Replay raw lcm_recent uses event time" in markdown
 
@@ -533,6 +537,18 @@ def test_raw_scoring_and_recent_handles():
     score = score_raw({"results": [{"match": f"Deployed {trap} {other}"}]}, "lcm_grep", rows, {gold}, {trap, other})
     assert score["outcome"] == "wrong"
     assert score_raw({"results": []}, "lcm_grep", rows, {gold}, {trap})["outcome"] == "empty"
+
+
+def test_messages_shown_by_recent_count_by_their_store_id():
+    from bench.instruments.compaction_probe.track_s.boundary.cell import score_raw
+
+    gold, trap = "0123456789ab", "123456789abc"
+    rows = {1: {"content": f"Deployed {gold}"}, 2: {"content": f"Deployed {trap}"}, 3: {"content": "no event"}}
+    shown = ["2026-11-24 (UTC)", "#1 08:00 user: Depl [... 17 more characters]", "[1 message left out]",
+             "#2 08:01 tools: record_build; 1 tool output", f"#3 08:02 assistant: about {trap}\n#2 08:03 user: quoted"]
+    score = score_raw({"sections": [{"messages": shown}]}, "lcm_recent", rows, {gold}, {trap})
+    assert score["handles"] == [1, 3]
+    assert score["returned"] == [gold] and score["outcome"] == "exact"
 
 
 def test_straddling_ids_are_carried():
