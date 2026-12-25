@@ -417,16 +417,21 @@ context-engine path; standalone plugin-registry registration is not required.
 
 ### Update it
 
+Stop Hermes first, every process that uses the profile: one that handles a turn while the files change
+mixes old and new modules. Then check out the release that the
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) marks **Latest**, and start Hermes
+again. `git pull` would follow `main`, the development line, and it fails in a clone that stands on a release.
+
 If you cloned directly into the plugin directory:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 For a profile-specific install:
 
 ```bash
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm-x" && git fetch --tags && git checkout <tag>
 ```
 
 A clone from v0.23.x or earlier still lives at `plugins/hermes-lcm`. Stop
@@ -436,16 +441,16 @@ directory), then make the config change in
 before you start Hermes again:
 
 ```bash
-cd "${HOME}/.hermes/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 # profile-specific:
-cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git pull --ff-only
+cd "${HOME}/.hermes/profiles/myprofile/plugins/hermes-lcm" && git fetch --tags && git checkout <tag>
 ```
 
 If you installed a symlink from a separate checkout, update that checkout and
 rerun the installer (it is idempotent):
 
 ```bash
-git -C /path/to/lcm-x pull --ff-only && /path/to/lcm-x/scripts/install.sh
+git -C /path/to/lcm-x fetch --tags && git -C /path/to/lcm-x checkout <tag> && /path/to/lcm-x/scripts/install.sh
 ```
 
 A catalog install (`hermes plugins install hermes-lcm-x`) updates only through
@@ -497,9 +502,9 @@ manifest name, not the install directory, so a config that enables only
 change the config while Hermes is stopped:
 
 1. **Stop Hermes** (every process that uses this profile).
-2. **Update the code:** `git pull --ff-only` in the existing clone (it may stay
-   at `plugins/hermes-lcm`; see [Update it](#update-it)), or install a new
-   checkout with `scripts/install.sh`.
+2. **Update the code:** `git fetch --tags && git checkout <tag>` in the existing
+   clone (it may stay at `plugins/hermes-lcm`; see [Update it](#update-it)), or
+   install a new checkout with `scripts/install.sh`.
 3. **Config:** in `plugins.enabled`, replace `hermes-lcm` with `hermes-lcm-x`,
    and set `context.engine: lcm-x`:
 
@@ -1249,8 +1254,8 @@ Payload reads also include compression-rotation predecessors; node expansion can
 
 `lcm_grep` accepts
 `session_scope='all'` or `session_scope='session'` as an explicit opt-in for
-bounded archive search over rows already present in `lcm.db` (raw-message hits
-only). Once a session id is known, `lcm_load_session` can enumerate that
+bounded archive search over rows already present in `lcm.db`: raw messages and,
+when no message of another chat holds all the words, saved tool outputs. Once a session id is known, `lcm_load_session` can enumerate that
 session's raw transcript in chronological `store_id` pages without a search
 query. Use Hermes `session_search` for broad cross-session history outside the
 LCM database.
