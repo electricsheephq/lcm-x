@@ -99,6 +99,10 @@ def _env_flag_enabled(name: str, default: bool = False) -> bool:
     return _parse_bool_env(name, default, unknown=False, false_values=())
 
 
+def _slash_command_on() -> bool:
+    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
+
+
 def _disabled_tool_names() -> set[str]:
     """Tools disabled via LCM_DISABLED_TOOLS (comma-separated lcm_* names)."""
     if __package__ in sys.modules:
@@ -509,13 +513,12 @@ def _warn_if_embedding_provider_unavailable(config) -> None:
             "unavailable: %s (provider=%s, model=%s). Semantic retrieval is "
             "degraded to full-text: lcm_recall reports degraded=true and "
             "lcm_grep mode=semantic falls back to FTS. Stored history is intact "
-            "and nothing is lost. Follow the detail's host plugin-manager "
-            "command for the local-embeddings companion, or fix the named "
-            "provider credential. Restart Hermes after companion enable, then "
-            "run `/lcm doctor` to confirm.",
+            "and nothing is lost. Run the command above, or fix the named "
+            "provider credential, and restart Hermes. To confirm, %s.",
             probe.get("detail"),
             probe.get("provider"),
             probe.get("model"),
+            "run `/lcm doctor`" if _slash_command_on() else "have the agent call lcm_doctor",
         )
     except Exception as exc:  # pragma: no cover - defensive; must never break load
         logger.debug("LCM embedding provider startup probe failed: %s", exc)
@@ -843,7 +846,7 @@ def register(ctx):
         )
 
     register_command = getattr(ctx, "register_command", None)
-    slash_enabled = _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
+    slash_enabled = _slash_command_on()
     if callable(register_command) and slash_enabled:
         from .command import handle_lcm_command
 

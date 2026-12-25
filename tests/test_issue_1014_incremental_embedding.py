@@ -306,7 +306,7 @@ def test_1063_c_other_providers_still_require_warmup(
 
 
 WARMUP_1063_READY = (
-    "LCM embedding warmup\nstatus: ready\ndownload: ready (about 130 MB)\n"
+    "LCM embedding warmup\nstatus: ready\ndownload: ready (about 67 MB)\n"
     "provider: fastembed\nmodel: BAAI/bge-small-en-v1.5\ndim: 2\n"
     "chunk_model: BAAI/bge-small-en-v1.5\nchunk_dim: 2\n"
     "chunk_probe: shared summary probe\ndtype: float32\n"
