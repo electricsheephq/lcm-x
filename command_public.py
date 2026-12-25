@@ -37,8 +37,8 @@ _SHARED_LINES = {
 _WHY = ("- survival_fit: applied ", "- survival_fit: attempted ")
 _SHORT = ("This is the short form for chats. The full answer names folders and other chats: type the same command in "
           "Hermes' terminal or desktop app.")
-_LEFT_OUT = ("Left out here, because they read the whole database: SQLite's check of the file, and whether the word index "
-             "matches every message. LCM-X runs the second one by itself in the background.")
+_LEFT_OUT = ("Left out here, because chats would wait for them: SQLite's check of the file, and the full check of the word "
+             "index. Hermes' terminal and desktop app run both.")
 _WHAT_TO_DO = "What to do stands in the full answer: type /lcm doctor in Hermes' terminal or desktop app."
 _NOT_LOADED = "LCM-X is not loaded for this chat yet. Send the agent one message, then type the command again."
 _FAILED = "LCM-X could not answer here. Type the same command in Hermes' terminal or desktop app to see why."
@@ -75,7 +75,8 @@ def answer(raw_args: str | None, platform: str, run: Callable[[], str]) -> str:
         finally:
             WHOLE_STORE_CHECKS.reset(deep)
             _doctor_running.release()
-    if text in (Decision.PROFILE_MISMATCH.value, Decision.OWNERSHIP_UNPROVEN.value):
+    # In a local window a message to the agent cannot cure another profile: there that refusal keeps its own words.
+    if text == Decision.OWNERSHIP_UNPROVEN.value or (text == Decision.PROFILE_MISMATCH.value and not local):
         return _NOT_LOADED
     return text if local else _shared(path, text)
 

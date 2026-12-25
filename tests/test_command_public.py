@@ -15,6 +15,7 @@ import types
 import pytest
 
 from hermes_lcm import command, command_doctor, command_public, db_bootstrap, tools
+from hermes_lcm.command_auth import Decision
 from hermes_lcm.command_router import ROUTES
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.diagnostics import DAMAGED_STORE
@@ -164,6 +165,10 @@ def test_another_profiles_chat_is_refused_in_plain_words(plugin, monkeypatch, en
     ask = handler(plugin, monkeypatch, engine, resolved=False, profile="work")
     for raw in ("status", "map", "doctor"):
         assert ask(raw, platform="telegram") == command_public._NOT_LOADED
+        for window in ("cli", "desktop"):  # a message to the agent would not help there
+            assert ask(raw, platform=window) == Decision.PROFILE_MISMATCH.value
+    for window in ("telegram", "cli"):
+        assert command_public.answer("map", window, lambda: Decision.OWNERSHIP_UNPROVEN.value) == command_public._NOT_LOADED
 
 
 @pytest.mark.parametrize("text", [
