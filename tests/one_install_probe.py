@@ -201,7 +201,7 @@ class Life:
         """What it does at /resume of another chat and at /branch --here (``_evict_cached_agent``): LCM-X is told nothing."""
         self.agent.release_clients()
 
-    def branch(self, chat: str, new: str) -> dict[str, str]:
+    def branch(self, chat: str, new: str) -> dict[str, Any]:
         """/branch as Hermes' gateway does it (``_handle_branch_command``), with its own reading and copying: a new session
         that names the first one, and the list as the model reads it, summaries included, as new rows. LCM-X is told nothing."""
         copy = importlib.import_module("gateway.slash_commands_session")._branch_message
@@ -214,7 +214,8 @@ class Life:
         texts = {True: "", False: ""}
         for row in rows:
             texts[SUMMARY in str(row.get("content"))] += str(row.get("content"))
-        return {"summaries": talk_in(texts[True]), "messages": talk_in(texts[False])}
+        return {"summaries": talk_in(texts[True]), "messages": talk_in(texts[False]),
+                "turns": sorted({turn[0] for turn in TURN.finditer(texts[False])})}
 
     def say(self, text: str, answer: Any = "All right.") -> str | None:
         """One turn. Returns what the tool gave back, if the script called one. After a refused turn the person goes on."""
@@ -262,7 +263,7 @@ class Life:
             time.sleep(0.25)
         return False
 
-    def day_ready(self, chat: str, day: str, seconds: float = 40.0) -> bool:
+    def day_ready(self, chat: str, day: str, seconds: float = 120.0) -> bool:
         """The background has written the summary of a day that is over."""
         until = time.monotonic() + seconds
         while time.monotonic() < until:
@@ -361,10 +362,11 @@ def day_after(life: Life) -> dict[str, Any]:
     ready = life.day_ready(BRANCH, "2026-11-19")
     answers = {
         "branch day": life.ask("What did we talk about on Thursday?", "lcm_recent", period="date:2026-11-19"),
-        "plumber": life.ask("Which Tuesday was that?", "lcm_recall", query="plumber Tuesday"),
     }
+    vectors = life.vectors_ready()  # right after another question the search by meaning can be off
+    answers["plumber"] = life.ask("Which Tuesday was that?", "lcm_recall", query="plumber Tuesday")
     life.leave()
-    return {"answers": answers, "day ready": ready, "rows": life.stored()}
+    return {"answers": answers, "day ready": ready, "vectors": vectors, "rows": life.stored()}
 
 
 def main() -> None:

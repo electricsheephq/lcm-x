@@ -212,7 +212,7 @@ def branch_keeps_the_older_talk(week: dict[str, Any]) -> bool:
 
 def branch_day_is_its_own(week: dict[str, Any]) -> bool:
     """Asked for the day of the branch, LCM-X tells of that day only. A branch that has lost the older talk proves nothing."""
-    return branch_keeps_the_older_talk(week) and bool(_told(week)) and set(_told(week)) <= set("EF")
+    return branch_keeps_the_older_talk(week) and _told(week) == "EF"
 
 
 def branch_dates(week: dict[str, Any]) -> bool:
@@ -222,13 +222,14 @@ def branch_dates(week: dict[str, Any]) -> bool:
 
 def _not_as_said(week: dict[str, Any]) -> list[str]:
     """Turns of the day of the branch that aren't stored once in the chat in which they were said, or stand in another one.
-    Only the first chat's turns may stand once more in its branch: Hermes copies the last ones."""
+    Only those turns of the first chat that Hermes copied may stand once more, in its branch."""
     rows = Counter((chat, content) for chat, role, content in week["after"]["rows"] if role in ("user", "assistant"))
     wrong = []
-    for tag, chat, may_be_in in (("E", life.CHAT, {life.CHAT, life.BRANCH}), ("F", life.BRANCH, {life.BRANCH})):
+    for tag, chat in (("E", life.CHAT), ("F", life.BRANCH)):
         for number in range(week["branch"]["said"][tag]):
             for text in life.talk(tag, number):
                 found = {where: count for (where, said), count in rows.items() if said == text}
+                may_be_in = {chat, life.BRANCH} if text[:5] in week["branch"]["copied"]["turns"] else {chat}
                 if chat not in found or not found.keys() <= may_be_in or set(found.values()) != {1}:
                     wrong.append(f"{text[:5]} {found}")
     return wrong
@@ -338,7 +339,7 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
     answers = {name: wrong for names in STEPS.values() for name in names}
     full = life.talk("A", 40)[0] + life.FIRST
     days = {"answered": 0, "refused": [], "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full,
-            "vectors": True, "copied": {"summaries": "", "messages": ""}, "knows": "", "said": {"E": 1, "F": 1}}
+            "vectors": True, "copied": {"summaries": "", "messages": "", "turns": []}, "knows": "", "said": {"E": 1, "F": 1}}
     assert not step(dict.fromkeys(DAYS, days))
 
 
@@ -354,6 +355,7 @@ def test_the_branch_steps_tell_right_from_wrong() -> None:
 
     right, wrong = week("[E03] [F11]", "2026-11-16", "2026-11-16"), week("[A07] [E03] [F11]", "2026-11-16", "2026-11-19")
     lost, new = week("[E03] [F11]", "2026-11-19", older="", chats=(life.SIDE,)), week("[A07] [E03]", "2026-11-19", "2026-11-16")
+    assert not branch_day_is_its_own(week("[E03]"))
     assert branch_keeps_the_older_talk(right) and branch_keeps_the_older_talk(wrong) and not branch_keeps_the_older_talk(lost)
     for step in (branch_day_is_its_own, branch_dates):
         fault = KNOWN[step.__name__][1]
@@ -369,11 +371,13 @@ def test_talk_of_the_branch_in_another_chat_is_seen() -> None:
     copy = [[life.BRANCH, "user", first[-1][2]]]
 
     def right(*rows: list[str]) -> bool:
-        return branch_talk_stays_in_the_branch({"branch": {"said": {"E": 2, "F": 2}}, "after": {"rows": [*rows]}})
+        return branch_talk_stays_in_the_branch({"branch": {"said": {"E": 2, "F": 2}, "copied": {"turns": ["[E01]"]}},
+                                                "after": {"rows": [*rows]}})
 
     assert right(*first, *branch) and right(*first, *copy, *branch)
     for wrong in ([*first, *copy, *branch, [life.CHAT, "user", branch[0][2]]], [*first, *branch[1:]], [*first, *branch, branch[0]],
-                  [*first[1:], *branch], [*first, *copy, *copy, *branch], [*first, *branch, [life.LAST, "user", first[0][2]]]):
+                  [*first[1:], *branch], [*first, *copy, *copy, *branch], [*first, *branch, [life.LAST, "user", first[0][2]]],
+                  [*first, [life.BRANCH, "user", first[0][2]], *branch]):  # the last one: a turn that Hermes didn't copy
         assert not right(*wrong)
 
 
