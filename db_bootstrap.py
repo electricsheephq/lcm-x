@@ -3698,9 +3698,18 @@ def check_external_content_fts_structure(
     conn: sqlite3.Connection,
     spec: ExternalContentFtsSpec,
 ) -> dict[str, str]:
-    """Check tables, columns and row counts of the index. Reads only: it never takes SQLite's write lock."""
+    """Check tables, columns and row counts of the index. Reads only: it never takes SQLite's write lock.
+
+    The savepoint makes it one snapshot (#3941): a message that another connection stores between counting the
+    messages and counting the index rows is no broken index."""
+    savepoint_sql = quote_sql_identifier(f"lcm_fts_structure_{spec.table_name}")
     try:
-        if _fts_needs_rebuild_structural(conn, spec):
+        conn.execute(f"SAVEPOINT {savepoint_sql}")
+        try:
+            broken = _fts_needs_rebuild_structural(conn, spec)
+        finally:
+            conn.execute(f"RELEASE {savepoint_sql}")
+        if broken:
             return {"status": "fail", "detail": "structural repair needed"}
     except sqlite3.DatabaseError as exc:
         # The structural probe re-raises lock contention rather than reporting it

@@ -15,7 +15,6 @@ from .db_bootstrap import SQLITE_WAL_RESET_ACTION, check_external_content_fts_st
 from .diagnostics import cover_note_opportunity, fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
 from .native_compaction import ADVICE as NATIVE_COMPACTION_ADVICE, status as native_compaction_status
-from .sqlite_util import _sqlite_savepoint
 from .store import _MESSAGE_SELECT_COLUMNS
 
 
@@ -189,13 +188,7 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     dag_conn = engine._dag.connection
 
     whole = WHOLE_STORE_CHECKS.get()
-
-    def index_check(conn, spec):
-        if whole:
-            return command.check_external_content_fts_integrity(conn, spec)
-        with _sqlite_savepoint(conn):  # one snapshot: a message stored between its two counts is no broken index
-            return check_external_content_fts_structure(conn, spec)
-
+    index_check = command.check_external_content_fts_integrity if whole else check_external_content_fts_structure
     probe_errors: dict[str, bool] = {}
     schema_health = command.inspect_lcm_schema_health(store_conn, database_path=str(db_path))
     schema_missing_raw = schema_health.get("missing_tables")
