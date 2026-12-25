@@ -219,13 +219,22 @@ def _in_range(store, session_id, time_from, time_to, event_time=True):
         f"AND (? IS NULL OR {date} <= ?)", (session_id, session_id, time_from, time_from, time_to, time_to))}
 
 
+ALPHA = {"event_time": True, "fts_table": "messages_fts", "match": "alpha"}
+
+
 def _listed(store, *args, event_time=True):
-    found = sm._range_ids_sql(store.connection, *args, event_time=event_time)
+    found = sm._range_ids_sql(store.connection, *args, **{**ALPHA, "event_time": event_time})
     if found is None:
         return None
     return [row[0] for row in store.connection.execute(*found)]
 
 
+@pytest.fixture
+def always_a_list(monkeypatch):
+    monkeypatch.setattr(sm, "_RANK_FIRST_FEW_MATCHES", 0)
+
+
+@pytest.mark.usefixtures("always_a_list")
 @pytest.mark.parametrize("seed", range(12))
 def test_random_stores_and_ranges(tmp_path, monkeypatch, seed):
     """Sent and written times run apart in every way; no list may lack a message of the range."""
@@ -259,6 +268,7 @@ def test_random_stores_and_ranges(tmp_path, monkeypatch, seed):
         store.close()
 
 
+@pytest.mark.usefixtures("always_a_list")
 def test_every_list_holds_the_range(tmp_path, monkeypatch):
     """The new lists one by one: with a start date both, with only an end date the one of both times."""
     pick, statements = random.Random(1), []
@@ -275,7 +285,7 @@ def test_every_list_holds_the_range(tmp_path, monkeypatch):
     try:
         for dates, count in (((T0 + 200, T0 + 300), 2), ((T0 + 200, None), 2), ((None, T0 + 300), 1)):
             statements.clear()
-            sm._range_ids_sql(Reader(), None, *dates, event_time=True)
+            sm._range_ids_sql(Reader(), None, *dates, **ALPHA)
             assert len(statements) == count
             for sql, args in statements:
                 plan = [row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + sql, args)]
@@ -329,6 +339,7 @@ def test_without_one_of_the_indexes_every_statement_stays(tmp_path, monkeypatch,
         store.close()
 
 
+@pytest.mark.usefixtures("always_a_list")
 @pytest.mark.parametrize("anchor", ["1", "0"])
 def test_the_first_turn_with_the_hosts_times_makes_the_index(tmp_path, monkeypatch, anchor):
     """The search only uses the index: neither opening a store nor searching makes it."""
@@ -338,7 +349,7 @@ def test_the_first_turn_with_the_hosts_times_makes_the_index(tmp_path, monkeypat
         engine.on_session_start("s1", platform="cli", conversation_id="c1")
         connection, sent = engine._store.connection, time.time() - 1000
         def found():
-            return sm._range_ids_sql(connection, None, None, sent + 1, event_time=True)
+            return sm._range_ids_sql(connection, None, None, sent + 1, **{**ALPHA, "match": "roof"})
         assert found() is None
         engine._store.search("roof", sort="relevance", time_to=sent)
         assert not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'idx_msg_conversation_observed'").fetchone()
@@ -361,6 +372,7 @@ def test_without_dates_no_statement_is_added(store, monkeypatch):
     assert len(log) == 1
 
 
+@pytest.mark.usefixtures("always_a_list")
 @pytest.mark.parametrize("column", ["session_id", "conversation_id"])
 def test_many_sessions_or_conversations_keep_the_old_way(tmp_path, monkeypatch, column):
     rows = [(f"s{i % 30}" if column == "session_id" else "s", "cli", f"c{i % 30}" if column == "conversation_id" else "c",
@@ -374,11 +386,32 @@ def test_many_sessions_or_conversations_keep_the_old_way(tmp_path, monkeypatch, 
         store.close()
 
 
+@pytest.mark.parametrize("matches", [1_000, 1_001])
+def test_a_word_in_few_messages_needs_no_list(tmp_path, monkeypatch, matches):
+    """The rows of the matches are read then, so no walk over the sessions and no count of the range comes first."""
+    store = _open(tmp_path / "few.db", monkeypatch, _varied(matches) + [
+        ("s", "cli", "c", "user", "gamma", T0 + i, None) for i in range(500)])
+    store._ensure_identity_anchor_schema()
+    log = []
+    try:
+        for dates in ({"time_from": T0 + 100, "time_to": T0 + 600}, {"time_from": T0 + 100}, {"time_to": T0 + 600}):
+            full, actual, tries = _both(store, monkeypatch, "alpha beta", limit=50, **dates)
+            assert actual == full and len(actual) == 50 and tries[0]
+            log.clear()
+            store.connection.set_trace_callback(lambda sql: None if sql.startswith("--") else log.append(sql))
+            store.search("alpha beta", limit=50, sort="relevance", **dates)
+            store.connection.set_trace_callback(None)
+            assert any("RECURSIVE" in sql for sql in log) is (matches > 1_000)
+            assert len(log) == 2 or matches > 1_000
+    finally:
+        store.close()
+
+
 def test_one_session_keeps_its_own_list(store):
     """The index of the sent times does not know the sessions, so its list would hold those of all the others."""
     for start in (T0 + 4_000, None):
         own = sm._written_range_sql(store.connection, "s3", start)
-        assert own and sm._range_ids_sql(store.connection, "s3", start, T0 + 4_100, event_time=True) == own
+        assert own and sm._range_ids_sql(store.connection, "s3", start, T0 + 4_100, **ALPHA) == own
 
 
 def test_store_without_the_session_time_index(tmp_path, monkeypatch):
@@ -446,6 +479,7 @@ def test_interrupt_goes_up_and_nothing_runs_after_it(store, monkeypatch):
     assert len(statements) == 1
 
 
+@pytest.mark.usefixtures("always_a_list")
 @pytest.mark.parametrize("options", [
     {}, {"exclude_session_ids": {"other"}}, {"session_id": "small"}, {"time_from": T0 + 1e6},
     {"time_from": T0 + 100, "time_to": T0 + 130}, {"time_to": T0 + 30}], ids=str)

@@ -269,6 +269,7 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+_RANK_FIRST_FEW_MATCHES = 1_000  # Up to here, reading the row of every match costs less than a list of the range.
 _RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
 
@@ -305,18 +306,31 @@ def _written_range_sql(
 
 
 def _range_ids_sql(
-    conn: sqlite3.Connection, session_id: str | None, time_from: float | None, time_to: float | None, *, event_time: bool,
+    conn: sqlite3.Connection, session_id: str | None, time_from: float | None, time_to: float | None, *,
+    event_time: bool, fts_table: str, match: str,
 ) -> tuple[str, list[Any]] | None:
     """Select every id that ``session_id`` and the dates can pass, from the time indexes alone.
 
     A message's date is its ``observed_at``, or its ``timestamp`` when that is missing or not trusted. So one of the
     two lies in the range. And when the ``timestamp`` counts, ``observed_at`` is not between 2000 and ``time_from``:
     it is missing, older, or later than the write. That second list stays short on the day of an import.
-    The shorter one is taken. ``_written_range_sql`` answers for one session, when both lists are too long, and
-    without idx_msg_conversation_observed, which the first host-stamped turn makes."""
+    The shorter one is taken, and none (None) for a few matches. ``_written_range_sql`` answers for one session, when
+    both lists are too long, and without idx_msg_conversation_observed, which the first host-stamped turn makes."""
     dates = [date for date in (time_from, time_to) if date is not None]
     if session_id is not None or not dates:
         return _written_range_sql(conn, session_id, time_from)
+    try:  # It names both indexes, so without one of them it fails before it reads anything.
+        matches = conn.execute(
+            f"""SELECT count(*) FROM (SELECT 1 FROM {fts_table} WHERE {fts_table} MATCH ? LIMIT ?)
+                WHERE EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_conversation_observed)
+                  AND EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_session_ts)""",
+            (match, _RANK_FIRST_FEW_MATCHES + 1)).fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith("no such index: "):
+            raise
+        return _written_range_sql(conn, session_id, time_from)
+    if matches <= _RANK_FIRST_FEW_MATCHES:
+        return None
 
     def walk(name: str, column: str, index: str) -> str:
         """Every value of ``column``, one index seek each; it ends with NULL."""
@@ -340,14 +354,9 @@ def _range_ids_sql(
         lists.append((
             f"""WITH RECURSIVE {talks} {sent} AND m.observed_at IS NULL
                 UNION ALL {sent} AND m.observed_at < {_EVENT_TIME_FLOOR} UNION ALL {sent} AND m.observed_at >= ?""", [time_from]))
-    try:
-        walked = max(conn.execute(
-            f"WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM talks), (SELECT count(id) FROM sessions)"
-        ).fetchone())
-    except sqlite3.OperationalError as exc:
-        if not str(exc).startswith("no such index: "):
-            raise
-        return _written_range_sql(conn, session_id, time_from)
+    walked = max(conn.execute(
+        f"WITH RECURSIVE {talks}, {sessions} SELECT (SELECT count(id) FROM talks), (SELECT count(id) FROM sessions)"
+    ).fetchone())
     best, longest = None, _RANK_FIRST_RANGE_IDS
     for sql, args in lists if walked <= _RANK_FIRST_RANGE_SESSIONS else ():
         size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)", [*args, longest + 1]).fetchone()[0]
@@ -369,7 +378,7 @@ def _fetch_rank_first_rows(
     One statement, so ranks, filters and texts come from one snapshot."""
     where = " AND ".join(filters) or "1"
     try:
-        written = _range_ids_sql(conn, session_id, time_from, time_to, event_time=event_time)
+        written = _range_ids_sql(conn, session_id, time_from, time_to, event_time=event_time, fts_table=fts_table, match=match)
         written_sql, written_args = written or ("SELECT NULL AS store_id", [])
         # The bounds let FTS5 seek; ``+`` keeps the exact set and the order out of its own query plan.
         in_range = "" if written is None else """
