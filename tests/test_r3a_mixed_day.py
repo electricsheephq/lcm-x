@@ -123,7 +123,7 @@ def test_m6_lists_replay_from_predecessor(reader):
             [f"rotation_predecessor_session:{session}"], json.dumps(predecessor),
         )
     live = append(D2, D2)
-    replay = append(D5, D2, session=OLDEST)
+    replay = append(D5, D2, session=OLDEST, content="synthetic replay body")
     _assert_exact_mixed(json.loads(_payload(engine, WEEK, limit=10)), live, replay)
 
 
@@ -150,7 +150,7 @@ def test_m7_reports_replays_when_the_write_day_is_already_sampled(reader, monkey
     monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 2)
     for _ in range(3):
         append(D2, D2)
-    replay = append(D5, D2)
+    replay = append(D5, D2, content="synthetic replay body")
     section = _section(json.loads(_payload(engine, DATE)))
     assert section["coverage_proof"] == "sampled"
     assert replay in section["uncovered"]["store_ids"]
@@ -158,20 +158,22 @@ def test_m7_reports_replays_when_the_write_day_is_already_sampled(reader, monkey
     assert section["omitted"] == section["uncovered"]["count_at_least"] - 3
 
 
-def test_replay_under_a_selected_node_is_not_listed_twice(reader):
+def test_messages_of_a_shared_summary_are_listed_once_and_its_copy_is_not(reader):
+    """The summary also holds a message stored on another day, so the day shows its messages in its place (#3333)."""
     engine, append = reader
-    summarized = append(D2, D2)
-    live = append(D2, D2)
-    covered_replay = append(D5, D2)
-    uncovered_replay = append(D5 + timedelta(seconds=1), D2)
+    summarized = append(D2, D2, content="synthetic summarized message")
+    live = append(D2 + timedelta(seconds=1), D2 + timedelta(seconds=1))
+    copy = append(D5, D2, content="synthetic summarized message")
+    replay = append(D5 + timedelta(seconds=1), D2)
     engine._dag.add_node(SummaryNode(
         session_id=CURRENT, depth=0, summary="synthetic summary", token_count=4,
-        source_token_count=8, source_ids=[summarized, covered_replay], source_type="messages",
+        source_token_count=8, source_ids=[summarized, copy], source_type="messages",
         created_at=D5.timestamp(), earliest_at=D2.timestamp(), latest_at=D5.timestamp(),
     ))
     result = json.loads(_payload(engine, DATE))
-    _assert_exact_mixed(result, live, uncovered_replay)
-    assert "synthetic summary" in _section(result)["content"]
+    section = _section(result)
+    assert result["coverage"] == "complete" and "synthetic summary" not in section["content"]
+    assert section["uncovered"]["store_ids"] == [replay, live, summarized] and section["uncovered"]["count"] == 3
 
 
 def test_m6_incomplete_chain_leaves_mixed_day_uncertain(reader):
@@ -235,7 +237,7 @@ def test_mixed_day_replay_cutoff_includes_the_tolerance_boundary(reader):
     tolerance = timedelta(seconds=store._EVENT_TIME_LATE_TOLERANCE_S)
     observed = midnight - timedelta(seconds=2)
     append(midnight + tolerance - timedelta(seconds=1), observed)
-    replay = append(midnight + tolerance, observed)
+    replay = append(midnight + tolerance, observed, content="synthetic replay body")
     _assert_exact_mixed(json.loads(_payload(engine, DATE)), live, replay)
 
 

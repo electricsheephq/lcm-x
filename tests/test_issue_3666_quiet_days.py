@@ -360,13 +360,13 @@ def test_results_stored_outside_the_database(world, tmp_path, how):
     assert sorted(home.rglob("*")) == before
 
 
-def test_a_long_result_without_its_saved_file_keeps_the_summary(world):
+def test_a_long_result_without_its_saved_file_stays_beside_the_text(world):
     first = world.quiet()
     world.leaf([world.message(at(MONDAY, 8), "Valve list. " * 2000, "tool", tool_call_id="call-1"),
                 world.message(at(TUESDAY, 9), "Tuesday's words.")], "The other summary.")
-    world.build(MONDAY)
+    assert world.build(MONDAY)["source_node_ids"] == [first]
     request, = world.requests
-    assert "The other summary." in request and "Valve list." not in request
+    assert "The other summary." not in request and "Valve list." not in request
     assert f"[Summary node {first}]" in request and "The boiler was ordered." in request and SPAN not in request
 
 
@@ -411,36 +411,36 @@ def test_a_cover_note_brings_no_messages_in(world):
     assert "The boiler was ordered." in request and "overed" not in request
 
 
-def test_a_day_that_would_have_to_be_cut_is_read_from_its_summaries(world):
+def test_a_day_of_one_shared_summary_is_cut_to_the_size_of_a_first_level_input(world):
     world.config.leaf_chunk_tokens = 400
     world.long_days()
-    world.build(MONDAY)
+    assert world.build(MONDAY)["source_node_ids"] == []  # So lcm_recent names its messages beside the text.
     request, = world.requests
-    assert SPAN in request and "whole UTC range" in request and "word1" not in request
+    assert SPAN not in request and "The boiler was ordered. word0 word1 " in request and count_tokens(request) < 500
 
 
 @pytest.mark.parametrize("room", [0, -1])
-def test_a_day_over_the_size_of_a_first_level_summary_is_read_from_its_summaries(world, room):
+def test_a_day_over_the_size_of_a_first_level_input_is_cut(world, room):
     world.long_days()
     world.build(MONDAY)
     own, = world.requests
-    world.config.leaf_chunk_tokens = count_tokens(own) + room
+    world.config.leaf_chunk_tokens = count_tokens(own.split("\n", 2)[2]) + room
     world.build(MONDAY)
-    assert (SPAN in world.requests[-1]) == (room < 0)
+    assert (world.requests[-1] == own) == (room == 0) and SPAN not in world.requests[-1]
 
 
-@pytest.mark.parametrize("size, room, own", [(5000, 0, True), (5000, -1, False), (0, 9000, False)], ids=["fits", "one over", "unknown"])
-def test_the_messages_behind_a_whole_summary_count_too(world, size, room, own):
-    """A busy day's request is short, because its other summaries are; the day itself is not."""
+@pytest.mark.parametrize("room", [0, -1], ids=["fits", "one over"])
+def test_messages_that_do_not_fit_beside_the_whole_summaries_are_left_out(world, room):
     whole = world.leaf([world.message(at(MONDAY, 5), "Raw early words.")], "The early summary.")
-    world.quiet()
-    with world.dag.connection as conn:
-        conn.execute("UPDATE summary_nodes SET source_token_count = ? WHERE node_id = ?", (size, whole))
-    messages = "[USER]: The boiler was ordered.\n\n[ASSISTANT]: It costs 900 crowns."
-    world.config.leaf_chunk_tokens = size + count_tokens(messages) + room
+    shared = world.quiet()
     world.build(MONDAY)
+    messages = "[USER]: The boiler was ordered.\n\n[ASSISTANT]: It costs 900 crowns."
+    early = "[Summary node " + world.requests.pop().rsplit("[Summary node ", 1)[1]
+    world.config.leaf_chunk_tokens = count_tokens(early) + count_tokens(messages) + room
+    row = world.build(MONDAY)
     request, = world.requests
-    assert "The early summary." in request and (messages in request) == own and (SPAN in request) != own
+    assert early in request and (messages in request) == (room == 0) and SPAN not in request
+    assert row["source_node_ids"] == ([whole, shared] if room == 0 else [whole])
 
 
 def test_only_a_build_prepares_the_messages(world, monkeypatch):
@@ -540,7 +540,7 @@ def test_a_day_with_something_missing_is_asked(world, monkeypatch, missing):
     world.leaf([row, world.message(at(TUESDAY, 9), "Tuesday's words.")], "The other summary.")
     world.host_model(monkeypatch, "usable")
     assert world.build(MONDAY)["summary"].startswith("- The plumber cancelled.") and world.levels == [1]
-    assert ("The other summary." in world.prompts[0]) == (missing == "kept summary") and "was ordered" in world.prompts[0]
+    assert "The other summary." not in world.prompts[0] and "was ordered" in world.prompts[0]
 
 
 @pytest.mark.parametrize("asked", [False, True])
@@ -587,7 +587,15 @@ def test_a_repeated_answer_after_a_question_stays(world, monkeypatch):
     assert world.build(TUESDAY)["summary"].count("[USER]: Yes.") == 2
 
 
-# c. One try with the day's own messages, then exactly what #3818 asks.
+# c. One try with the day's own messages, then its whole summaries alone, as if the messages did not fit (#3333).
+
+EARLY = "The early summary."
+
+
+def busy(world):
+    """Tuesday has a summary of its own, and long messages in one that it shares."""
+    world.leaf([world.message(at(TUESDAY, 5), "Raw early words.")], EARLY)
+    world.long_days(valves(1200))
 
 FAILED = ["timeout", "usage limit", "login", "too long input", "content refused", "empty", "no closing line", "too short", "error"]
 
@@ -597,10 +605,10 @@ FAILED = ["timeout", "usage limit", "login", "too long input", "content refused"
 @pytest.mark.parametrize("failed", [*FAILED, "too long"])
 def test_after_the_extra_try_everything_is_as_without_it(world, monkeypatch, tmp_path, failed, then, by_hand):
     other = World(tmp_path / "other.db", monkeypatch)
-    other.config.leaf_chunk_tokens = 1  # Too long to be read from its own messages: the way of #3818.
+    other.config.leaf_chunk_tokens = 1  # Its messages don't fit beside the summary.
     ends = []
     for one in (world, other):
-        one.long_days(valves(1200))
+        busy(one)
         one.host_model(monkeypatch, lambda level, prompt, model: (
             failed if "valve1199" in prompt else then if isinstance(then, str) else then[level - 1]))
         for _ in range(2):  # Counts from before must stay as they are.
@@ -613,8 +621,9 @@ def test_after_the_extra_try_everything_is_as_without_it(world, monkeypatch, tmp
     other.close()
     (stored, levels, prompts), (stored_2, levels_2, prompts_2) = ends
     assert stored == stored_2
-    assert "valve1199" in prompts[0] and SPAN not in prompts[0]
-    assert (levels, prompts) == ([1, *levels_2], [prompts[0], *prompts_2]) and all(SPAN in prompt for prompt in prompts_2)
+    assert "valve1199" in prompts[0] and SPAN not in "".join(prompts)
+    assert (levels, prompts) == ([1, *levels_2], [prompts[0], *prompts_2])
+    assert all(EARLY in prompt and "valve" not in prompt for prompt in prompts_2)
 
 
 def test_the_extra_try_that_succeeds_is_an_ordinary_success(world, monkeypatch):
@@ -629,12 +638,12 @@ def test_the_extra_try_that_succeeds_is_an_ordinary_success(world, monkeypatch):
 
 def test_the_extra_try_asks_one_model_only(world, monkeypatch):
     world.config.summary_fallback_models = ["second"]
-    world.long_days(valves(1200))
+    busy(world)
     models = []
-    world.host_model(monkeypatch, lambda level, prompt, model: models.append((model, SPAN in prompt)) or (
+    world.host_model(monkeypatch, lambda level, prompt, model: models.append((model, "valve" in prompt)) or (
         "timeout" if model == "stub" else "usable"))
     assert world.attempt(TUESDAY)["status"] == "ready"
-    assert models == [("stub", False), ("stub", True), ("second", True)] and world.circuit() == [{"stub": 1}, {}]
+    assert models == [("stub", True), ("stub", False), ("second", False)] and world.circuit() == [{"stub": 1}, {}]
 
 
 @pytest.mark.parametrize("stop, state", [
@@ -688,7 +697,7 @@ def test_a_turn_allowance_withdrawn_before_the_extra_try(world, monkeypatch):
 
 @pytest.mark.parametrize("answer", ["over the maximum", "only a coverage line", "copy under a coverage line"])
 def test_a_reply_that_cannot_be_stored_leads_to_the_summaries(world, answer):
-    world.long_days(valves(1200))
+    busy(world)
     line = "Coverage: 2026-11-03\n"
     world.config.summary_coverage_line = answer != "over the maximum"
     strip = rollup_builder.strip_leading_coverage_lines
@@ -700,23 +709,24 @@ def test_a_reply_that_cannot_be_stored_leads_to_the_summaries(world, answer):
         assert world.build(TUESDAY)["summary"] == "Dated account."
     finally:
         rollup_builder.strip_leading_coverage_lines = strip
-    assert [SPAN in request for request in world.requests] == [False, True]
+    assert ["valve" in request for request in world.requests] == [True, False]
 
 
 def test_messages_that_cannot_be_read_lead_to_the_summaries(world, monkeypatch, caplog):
-    world.long_days(valves(1200))
+    busy(world)
 
     def broken(*args, **kwargs):
         raise TypeError("odd row")
 
     monkeypatch.setattr(lcm_engine, "_serialize_leaf_input", broken)
-    assert world.build(TUESDAY)["summary"] == "Dated account." and SPAN in world.requests[0] and len(world.requests) == 1
+    assert world.build(TUESDAY)["summary"] == "Dated account." and len(world.requests) == 1
+    assert EARLY in world.requests[0] and SPAN not in world.requests[0]
     assert "own messages not readable" in caplog.text
 
 
 def test_the_usage_record_counts_a_failed_extra_try(world, monkeypatch):
-    world.long_days(valves(1200))
-    world.host_model(monkeypatch, lambda level, prompt, model: "usable" if SPAN in prompt else "empty")
+    busy(world)
+    world.host_model(monkeypatch, lambda level, prompt, model: "empty" if "valve" in prompt else "usable")
     usage = []
     run_rollup_maintenance(world.dag, world.config, SCOPE, seed=[("day", str(TUESDAY))], circuit_breaker=world.breaker, usage=usage)
     assert [(fields["built"], fields["passes"], fields["requests"]) for fields in usage] == [("yes", 2, 2)] * 2

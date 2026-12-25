@@ -41,7 +41,7 @@ class DaySources:
     # The day's messages, and when they were stored, in summaries that also hold the other ones.
     mixed: tuple[tuple[int, float], ...] = ()
     crossing: bool = False  # Some summary of this time holds others, also if none of its messages is the day's.
-    moved: frozenset[int] = frozenset()  # The summaries that hold a message of another day than that of its storing.
+    strays: frozenset[int] = frozenset()  # Those with a message from outside ``span``, or of another day than it was stored.
 
 
 @dataclass(frozen=True)
@@ -333,28 +333,37 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
     return selected, covered, uncertain, result
 
 
-def _split_sources(nodes, roots, selected, result, times, in_day, start, span):
-    """Keep the summaries whose messages all belong to the day, or to the longer span; name the day's in the others."""
+def _split_sources(nodes, roots, selected, result, times, in_day, start, end, span, wide):
+    """Keep the summaries whose messages all belong to the day, or to the ``wide`` span; name the day's in the others."""
     def held(node_id):
         parts = {node_id, *(result[node_id][2] if node_id in result else ())}
         return {source for part in parts if part in nodes and nodes[part].source_type == "messages"
                 for source in nodes[part].source_ids or () if source in times}
 
+    def outside(messages, low, high):
+        return any(not low <= times[source][1] < high for source in messages)
+
     whole, covered, others, mixed = set(), set(), set(), set()
     for node_id in selected:
         messages = held(node_id)
-        others |= messages - in_day
-        mixed |= messages if not messages <= in_day else set()
-        if all(span[0] <= times[source][1] < span[1] for source in messages - in_day):
+        lost = node_id in result and result[node_id][3] and nodes[node_id].source_type != "messages"
+        if lost:  # All that is left of a lost summary; it is shown with its range of time, as before.
+            whole.add(node_id)
+            covered |= messages & in_day
+            continue
+        if not messages <= in_day:
+            others |= messages - in_day
+            mixed |= messages & in_day
+        if not outside(messages - in_day, *(span if wide else (start, end))):
             whole.add(node_id)
             covered |= messages
     leaves = [set(node.source_ids or ()) for node in nodes.values() if node.source_type == "messages"]
-    stored = {source for source, (at, _) in times.items() if start <= at < span[1]}
+    stored = {source for source, (at, _) in times.items() if start <= at < end}
     moved = {source for source, (at, moment) in times.items() if at != moment}
     return whole, covered, dict(
-        other_source_ids=frozenset(others), mixed=tuple((source, times[source][0]) for source in mixed & in_day),
+        other_source_ids=frozenset(others), mixed=tuple((source, times[source][0]) for source in mixed),
         crossing=any(ids & stored and not ids <= in_day for ids in leaves),
-        moved=frozenset(root for root in roots if moved and held(root) & moved))
+        strays=frozenset(root for root in roots if (ids := held(root)) & moved or outside(ids, *span)))
 
 
 def _legacy_span_sources(conn, sessions, start, end, cap):
@@ -376,10 +385,10 @@ def _legacy_span_sources(conn, sessions, start, end, cap):
     return DaySources(tuple(nodes), frozenset(), uncertain=True)
 
 
-def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None) -> DaySources:
+def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=None, wide=False) -> DaySources:
     """Return finest surviving sources and proved message IDs in a UTC interval.
 
-    With ``own`` times only summaries stay whose messages all belong to the day, or to the longer ``span``.
+    With ``own`` times only summaries stay whose messages all belong to the day, or to ``span`` if that is ``wide``.
 
     Bounds are Unix timestamps, start inclusive and end exclusive. The cap
     bounds candidate rows per session. The caller owns the connection and transaction.
@@ -423,7 +432,7 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap, own=None, span=No
     split = {}
     if own is not None:
         selected, covered, split = _split_sources(
-            nodes, roots, selected, result, times, in_day, day_start, span or (day_start, day_end))
+            nodes, roots, selected, result, times, in_day, day_start, day_end, span or (day_start, day_end), wide)
     ordered = sorted((nodes[node_id] for node_id in selected),
                      key=lambda node: (node.latest_at or 0, node.node_id), reverse=True)
     return DaySources(tuple(ordered), frozenset(covered), uncertain or unresolved, **split)

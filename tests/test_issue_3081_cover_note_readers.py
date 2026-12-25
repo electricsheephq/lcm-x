@@ -149,7 +149,7 @@ def test_first_level_note_day_is_uncovered(engine, insert_node):
     scope = instance.current_session_id
     note = insert_node(instance, note=True)
     _, end = UTC_CALENDAR.bounds("day", DAY)
-    assert not rollup_builder._day_due(instance._dag.connection, scope, DAY, end, end + timedelta(hours=2), UTC_CALENDAR)
+    assert not rollup_builder._day_due(instance._dag.connection, instance._config, scope, DAY, end, end + timedelta(hours=2), UTC_CALENDAR)
     view = json.loads(recent.lcm_recent({"period": f"date:{DAY}"}, engine=instance))
     assert view["sections"][0]["uncovered"]["store_ids"] == note.source_ids
 

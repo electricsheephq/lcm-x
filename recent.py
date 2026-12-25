@@ -755,9 +755,9 @@ def _text_messages(conn, config, scope, day, calendar):
 
 
 def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, own,
-                      calendar=UTC_CALENDAR, config=None, span=None):
+                      calendar=UTC_CALENDAR, config=None, span=None, wide=False):
     lo, hi = start.timestamp(), end.timestamp()
-    sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, own=own, span=span)
+    sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT, own=own, span=span, wide=wide)
     if not family_known:
         sources = replace(sources, uncertain=True)
     raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE, own=own)
@@ -1074,8 +1074,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     own = own_times(conn, calendar, str(conversation_id or ""), sessions)
                     first_day, last_day = (calendar.bounds("day", calendar.day(at)) for at in (
                         window.start, window.end - timedelta(microseconds=1)))
-                    window_span = first_day[0].timestamp(), last_day[1].timestamp()
-                    span = window_span if window.subday else None
+                    span = first_day[0].timestamp(), last_day[1].timestamp()
                 write_probes_complete = False
                 try:
                     queries.check_deadline()
@@ -1093,7 +1092,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                             else:
                                 day = _probe_recent_day(
                                     queries, family, max(window.start, start), min(now, end),
-                                    end <= now, enabled, family_known, own, calendar, engine._config, span,
+                                    end <= now, enabled, family_known, own, calendar, engine._config, span, window.subday,
                                 )
                             if mismatch:
                                 day.miss = "time_zone"
@@ -1112,10 +1111,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                                     engine, window, requested_limit, limit, [], "rollups_unavailable", family)
                                 legacy = json.loads(legacy_bytes)
                             # A summary with messages of other days stays out here, too: its own messages stand in.
-                            moved = frozenset().union(*(day.sources.moved for day in days))
-                            legacy_sections = [part for part in legacy["sections"] if part["kind"] == "rollup" or not (
-                                part["node_id"] in moved or part["earliest_at"] < window_span[0]
-                                or part["latest_at"] >= window_span[1])]
+                            strays = frozenset().union(*(day.sources.strays for day in days))
+                            legacy_sections = [part for part in legacy["sections"] if part.get("node_id") not in strays]
                             if len(legacy_sections) < len(legacy["sections"]):
                                 legacy.update(sections=legacy_sections, returned_sections=len(legacy_sections), truncated=True)
                                 legacy_bytes = _encode_recent(legacy)

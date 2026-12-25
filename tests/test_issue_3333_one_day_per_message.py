@@ -122,7 +122,7 @@ def test_everyone_finds_a_message_on_its_one_day(world, case, form, index):
     for day in (MONDAY, TUESDAY, NEXT_MONDAY):
         assert ("third pot" in world.day(day)) == (day == own), day
         result = read(world.engine, label(day))[1]
-        assert bool(result.get("empty_ranges")) == (day != own and form in ("no summary", "summary"))
+        assert (result["sections"] == []) == (day != own and form in ("no summary", "summary"))
         assert result.get("coverage", "complete") == "complete"
     assert world.text("14d").count("third pot") == 1
 
@@ -138,10 +138,9 @@ def test_a_day_text_holds_only_the_day(world):
     monday, = world.parts(MONDAY)
     assert "for four" in monday["content"] and "six" not in monday["content"]
     assert monday["messages"][1].endswith("23:50 user: Make it six.") and monday["messages"][0].startswith("2026-07-06")
-    for period in (WEEK, "month:2026-07"):
-        part, = read(world.engine, period)[1]["sections"]
-        assert "six" not in part["content"].lower() and "Make it six." in "\n".join(part["messages"])
-        assert part["uncovered"]["count"] == 1
+    part, = read(world.engine, WEEK)[1]["sections"]
+    assert part["period_kind"] == "week" and "six" not in part["content"].lower()
+    assert "Make it six." in "\n".join(part["messages"]) and part["uncovered"]["count"] == 1
 
 
 def crossing(world, words=1, whole=False):
@@ -190,6 +189,7 @@ def test_a_day_of_one_shared_summary_still_gets_its_text(world):
 
 def test_a_day_without_a_text_shows_no_shared_summary(world):
     crossing(world, whole=True)
+    world.say(THURSDAY, "In no summary, so the long answer is made of days.")
     for day, own, other in ((MONDAY, "boiler was ordered", "cancelled"), (TUESDAY, "plumber cancelled", "ordered")):
         for period in (label(day), "14d"):
             text = world.day(day, period)
