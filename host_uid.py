@@ -90,8 +90,6 @@ def _joined_new_text(content: str, parts: list) -> str:
     """#2116: ``content`` without the stored texts at its two ends. ``parts``: per joined host row its possible stored
     texts, longest first, None for a row that is not stored. The whole ``content`` where they do not fit."""
     new = [at for at, texts in enumerate(parts) if texts is None]
-    if any(texts and texts[0] for texts in parts[new[0]:new[-1]]):
-        return content  # stored text between two new ones
     rest = f"\n{content}\n"
     for texts, front in [(texts, True) for texts in parts[:new[0]]] + [(texts, False) for texts in parts[:new[-1]:-1]]:
         text = next((text for text in texts if not text or (
@@ -602,9 +600,34 @@ class HostUidShadowMixin:
 
     def _host_uid_part_texts(self, parts) -> list:
         """``_host_uid_texts`` per part of a joined row, None for a part without a stored row. Several ids can name the same
-        stored rows (messages that were stored together): the first says their text, the others nothing."""
+        stored rows (messages that were stored together): the first says their text, the others — and any stored part already
+        spanned between them (#3927) — nothing."""
         ids = [{row["store_id"] for row in part} for part in parts]
-        return [None if not part else [""] if ids[at] in ids[:at] else self._host_uid_texts(part) for at, part in enumerate(parts)]
+        covered = {at for i in range(len(ids)) for j in range(i + 1, len(ids))
+                   if ids[i] & ids[j] for at in range(i + 1, j)}
+        seen: set = set()
+        out = []
+        for at, part in enumerate(parts):
+            if not part:
+                out.append(None)
+            elif at in covered or ids[at] <= seen:
+                out.append([""])
+            else:
+                out.append(self._host_uid_texts(part))
+            seen |= ids[at]
+        return out
+
+    def _host_uid_joined_match(self, message, parts):
+        """A stored row of ``parts`` that proves ``message`` is already stored whole or in parts, else None."""
+        content = message.get("content")
+        if not isinstance(content, str):
+            return None
+        rows = list({row["store_id"]: row for part in parts for row in part}.values())
+        found = [row for row in rows if self._host_uid_says_the_same(message, row)]
+        if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
+            found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
+                content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))]
+        return found[0] if found else None
 
     def _host_uid_joined_known(self, messages, joined, bound, ours) -> dict:
         """#2116: ``{index: a stored row}`` for the assistant rows Hermes joined from other rows of its own that are stored
@@ -613,17 +636,13 @@ class HostUidShadowMixin:
         out, fetched = {}, {}
         self._host_uid_fetch({sid for uids in joined.values() for uid in uids for sid, _kind in bound.get(uid, ())}, fetched)
         for idx, uids in joined.items():
-            message, content = messages[idx], messages[idx].get("content")
-            if not ours.isdisjoint(uids) or not isinstance(content, str):
+            message = messages[idx]
+            if not ours.isdisjoint(uids) or not isinstance(message.get("content"), str):
                 continue
             parts = [[row for sid, _kind in bound.get(uid, ()) if (row := fetched.get(sid))] for uid in uids]
-            rows = list({row["store_id"]: row for part in parts for row in part}.values())
-            found = [row for row in rows if self._host_uid_says_the_same(message, row)]
-            if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
-                found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
-                    content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))]
-            if found:
-                out[idx] = found[0]
+            found = self._host_uid_joined_match(message, parts)
+            if found is not None:
+                out[idx] = found
         return out
 
     def _host_uid_joined_asks(self, messages, joined, bound) -> dict:
