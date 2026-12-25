@@ -93,6 +93,7 @@ $VariableReference = '\$([A-Za-z0-9_-]+)|\$\{([^}]+)\}|%([^%]+)%'
 $ProfileNamePattern = '^[a-z0-9][a-z0-9_-]{0,63}\z'
 $Companion = 'hermes-lcm-x-local-embeddings'
 $CompanionSource = "electricsheephq/lcm-x/companions/$Companion"
+$CompanionCommit = '5f3848c49456db48bdbf11ed42cace5d9d9823cf'  # the same as in config.py
 
 function Exit-Install {
     # install.sh's `echo ... >&2; exit N`: plain stderr lines and an exit code, not an error
@@ -607,7 +608,7 @@ if ($HermesCli) {
     $LcmXRef = Get-CheckoutCommit
     $companionItem = Get-ItemOrNull -Path $CompanionTarget
     if (-not $LcmXRef) {
-        "Cannot pin the optional companion without a Git commit; supply the core's published full commit SHA. Retry: $HermesCommand plugins install $CompanionSource --ref <LCM-X-40-character-SHA>"
+        "This copy has no Git commit to pin the optional companion to. Retry: $HermesCommand plugins install $CompanionSource --ref $CompanionCommit --enable"
     }
     elseif (Test-IsLink $companionItem) {
         "Preserving companion $(Get-LinkNoun -Item $companionItem): $CompanionTarget"
@@ -628,7 +629,7 @@ if ($HermesCli) {
 }
 else {
     "Hermes CLI unavailable; after installing Hermes and checking legacy migration, run: $HermesCommand plugins enable hermes-lcm-x"
-    "Then run: $HermesCommand plugins install $CompanionSource --ref <LCM-X-40-character-SHA>"
+    "Then run: $HermesCommand plugins install $CompanionSource --ref $CompanionCommit --enable"
 }
 "If the companion is disabled, run: $HermesCommand plugins enable $Companion"
 

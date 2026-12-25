@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 from .ingest_policy import embedding_prefix_suffix
 from .runtime_identity import _plugin_metadata, plugin_docs_url
-from .config import companion_enable_command, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound
+from .config import companion_command, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -2410,10 +2410,7 @@ def probe_provider_availability(config: LCMConfig) -> dict[str, Any]:
         if importlib.util.find_spec("fastembed") is None:
             return result(
                 False,
-                "FastEmbed is not installed; install the dependency companion with "
-                "`hermes plugins install electricsheephq/lcm-x/companions/"
-                "hermes-lcm-x-local-embeddings --ref <LCM-X-40-character-SHA>`; "
-                f"if already installed, run `{companion_enable_command()}`. Restart Hermes after enable; "
+                f"FastEmbed is not installed; run `{companion_command()}`, then restart Hermes; "
                 f"see {plugin_docs_url('docs/embeddings-setup.md', _plugin_metadata()['version'])}",
             )
         return result(True, "fastembed is importable")
@@ -2467,7 +2464,7 @@ def probe_provider_availability(config: LCMConfig) -> dict[str, Any]:
 def fastembed_download_size_note(model_id: str) -> str:
     """Return a deliberately approximate, operator-facing download size note."""
     known = {
-        "BAAI/bge-small-en-v1.5": "about 130 MB",
+        "BAAI/bge-small-en-v1.5": "about 67 MB",
         "sentence-transformers/all-MiniLM-L6-v2": "about 90 MB",
     }
     return known.get(model_id, "model-dependent; verify available disk space")

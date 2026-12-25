@@ -291,13 +291,11 @@ def test_missing_dependency_remediation_names_host_companion(monkeypatch):
         embeddings_enabled=True, embedding_provider="fastembed",
         embedding_model="BAAI/bge-small-en-v1.5"))
     assert not probe["available"]
-    assert f"hermes plugins install {SOURCE}" in probe["detail"]
-    assert f"hermes -p default plugins enable {NAME}" in probe["detail"]
+    assert f"hermes -p default plugins install {SOURCE} --ref " in probe["detail"]
 
 
 def test_doctor_action_uses_host_companion():
     from hermes_lcm.diagnostics import doctor_guidance_for_check
 
     guidance = doctor_guidance_for_check({"check": "embedding_provider_health", "status": "warn"})
-    assert f"hermes plugins install {SOURCE}" in guidance["operator_action"]
-    assert f"hermes -p default plugins enable {NAME}" in guidance["operator_action"]
+    assert f"hermes -p default plugins install {SOURCE} --ref " in guidance["operator_action"]

@@ -1390,12 +1390,15 @@ class CompactionMixin:
                         return restored
                 return None
 
+            drop_steps = (not force and not bypass_cooldown
+                          and self._count_pass_over_threshold(current_tokens, budget.leaves or budget.progress))
+
             def fit(candidate, **kwargs):
                 return self._survival_fit(messages, candidate, current_tokens,
                     summary_failure=budget.summary_failure if not self._survival_fit_reason else "",
                     fit_cause=self._last_compression_noop_reason if not self._survival_fit_reason else "",
                     **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown or attempt is not None,
-                                             attempt=attempt,
+                                             attempt=attempt, drop_steps=drop_steps,
                                              automatic=not force and not self._compress_forced_overflow
                                              and self._last_compression_status != "error"), **kwargs)
 

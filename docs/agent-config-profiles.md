@@ -154,7 +154,7 @@ export LCM_TEMPORAL_ROLLUPS_ENABLED=true
 
 export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=fastembed       # in-process ONNX, CPU-friendly
-# Default model downloads ~90–130 MB once at warmup (bge-small / MiniLM class)
+# Default model (bge-small) downloads 67 MB once at warmup
 
 # Or, if you run Ollama on a verified loopback endpoint:
 # export LCM_EMBEDDING_PROVIDER=ollama

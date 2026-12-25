@@ -149,7 +149,7 @@ from .runtime_identity import (
     _plugin_metadata,
 )
 from .embedding_maintenance import (
-    retire_local_model_prepare, run_incremental_embedding_pass,
+    note_companion_hint, retire_local_model_prepare, run_incremental_embedding_pass, with_companion_hint,
 )
 from .rollup_builder import (
     initialize_rollup_invalidation_outbox,
@@ -2417,6 +2417,8 @@ class LCMEngine(
             return
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         self.last_prompt_tokens = prompt_tokens
+        if 0 < prompt_tokens < (self.threshold_tokens or 0):
+            self._passes_over_threshold = 0  # #3448: below it no pass is needed
         # With a shared engine, a side channel's main-path response can fill this, as with the flags below.
         pending = self._pending_after_pass_prompt
         if pending is not None and prompt_tokens > 0:
@@ -3179,11 +3181,17 @@ class LCMEngine(
         except Exception:
             logger.debug("LCM background leaf preparation enqueue failed", exc_info=True)
 
+    def note_turn_started(self) -> None:
+        """#3448: the host counts its compactions per turn. A turn that ended in an error reached no turn-end call."""
+        if not self._bypasses_lcm_context_management():
+            self._passes_over_threshold = 0
+
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
         bypassed auxiliary/stateless call); cheap, fail-soft host notification."""
         try:
             if not self._bypasses_lcm_context_management():
+                self._passes_over_threshold = 0
                 self._turn_start_defer_mid_turn_id = None
                 self._end_turn_start_defer_episode()
             if (self._sweep_budget_hold_turn_paced and (strike := self._hung_summary_strike) is not None
@@ -3537,6 +3545,7 @@ class LCMEngine(
                 leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
             # Stopped turns can skip post_llm_call and stopped-tail ingest.
             if not self._bypasses_lcm_context_management():
+                self._passes_over_threshold = 0
                 self._turn_start_defer_mid_turn_id = None
                 self._end_turn_start_defer_episode()
             super().on_turn_complete(messages, usage=usage, **meta)
@@ -3780,6 +3789,7 @@ class LCMEngine(
                 )
                 self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
                 self._record_ingest_success()
+                note_companion_hint(self._store)
                 self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
                 logger.debug(
                     "Per-turn ingest OK: session=%s msgs=%d cursor=%d",
@@ -6078,6 +6088,7 @@ class LCMEngine(
         if boundary_reason != "compression" or (
                 kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
             self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
+            self._passes_over_threshold = 0
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,
@@ -7414,6 +7425,8 @@ class LCMEngine(
                     self._ensure_storage()
                 with recall_timing:
                     result = handler(tool_args, engine=self, **tool_kwargs)
+                if name == "lcm_recall" and "summary_event_time" not in tool_kwargs:
+                    result = with_companion_hint(self, result)
             except StoreOwnerRefused as exc:
                 return json.dumps({"error": str(exc)})
             except sqlite3.DatabaseError as exc:
