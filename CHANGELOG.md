@@ -12,6 +12,10 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
   the full one. All other `/lcm` commands stay locked until
   `LCM_ENABLE_SLASH_COMMAND=1`, which works as before. `LCM_ENABLE_SLASH_COMMAND=0` takes `/lcm` away. `/lcm doctor`
   now also answers in a chat whose agent Hermes has not started yet.
+- New for everybody: a summary that `lcm_recall` finds says when its messages were written (`event_time_start`,
+  `event_time_end`), not only when LCM-X stored them. That matters for chats that are older than the install: LCM-X
+  stores them all on one day. `recall_summary_event_time` is on by default now;
+  `LCM_RECALL_SUMMARY_EVENT_TIME=false` leaves the two fields out (#2351).
 
 ## v0.34.1 (ONNX Runtime's usage reports are switched off)
 

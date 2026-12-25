@@ -1,4 +1,4 @@
-"""Opt-in summary event-time span (LCM_RECALL_SUMMARY_EVENT_TIME): read path only."""
+"""Summary event-time span (LCM_RECALL_SUMMARY_EVENT_TIME, on by default): read path only."""
 from __future__ import annotations
 
 import ast
@@ -62,6 +62,7 @@ def inject(e, monkeypatch):
 @pytest.fixture
 def engine(recall_engine, monkeypatch):
     recall_engine._config.embeddings_enabled = False
+    setattr(recall_engine._config, FLAG, False)  # each test switches it on where it needs it
     inject(recall_engine, monkeypatch)
     return recall_engine
 
@@ -101,7 +102,6 @@ def test_flag_off_is_byte_identical(engine, monkeypatch, detail, strict):
     e._config = SimpleNamespace(**{k: v for k, v in vars(real_config).items() if k != FLAG})
     unset = tools.lcm_recall(args, engine=e)
     e._config = real_config
-    assert getattr(e._config, FLAG) is False
     assert tools.lcm_recall(args, engine=e) == unset
     setattr(e._config, FLAG, True)
     assert tools.lcm_recall(args, engine=e, summary_event_time=False) == unset
@@ -380,6 +380,7 @@ def test_nonstrict_answer_ready_edge(engine):
 
 def _internal_fixture(e, monkeypatch):
     e._config.recall_reference_strict = False
+    setattr(e._config, FLAG, False)
     n = node(e, [msg(e, "needle dated", 1_600_000_000)], sid="other")
     inject(e, monkeypatch)
     e.injected = [summary_entry(e, n)]
@@ -478,14 +479,14 @@ def clean_env(monkeypatch):
 
 
 @pytest.mark.parametrize("env,yaml_value,expected,warns", [
-    (None, None, False, False),
+    (None, None, True, False),
     ("true", None, True, False),
     (" ON ", None, True, False),
-    ("garbage", None, False, True),
+    ("garbage", None, True, True),
     (None, True, True, False),
     (None, "yes", True, False),
     (None, False, False, False),
-    (None, "maybe", False, True),
+    (None, "maybe", True, True),
     ("false", True, False, False),   # the environment wins
     ("1", False, True, False),
 ])
@@ -504,8 +505,8 @@ def test_config_env_yaml_precedence(clean_env, monkeypatch, env, yaml_value, exp
 
 
 def test_config_default_and_constructor():
-    assert getattr(LCMConfig(), FLAG) is False
-    assert getattr(LCMConfig(**{FLAG: True}), FLAG) is True
+    assert getattr(LCMConfig(), FLAG) is True
+    assert getattr(LCMConfig(**{FLAG: False}), FLAG) is False
 
 
 def test_no_preset_reaches_the_flag():
@@ -586,6 +587,7 @@ def identity_payloads(e, monkeypatch, **overrides):
     monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
     monkeypatch.setattr(tools.time, "time", lambda: 1700000000)
     e._config.embeddings_enabled = False
+    setattr(e._config, FLAG, False)
     inject(e, monkeypatch)
     s1, s2 = msg(e, "needle first", 1_600_000_100), msg(e, "needle second", 1_600_000_500)
     s3, s4 = msg(e, "needle untimed", sid="s2"), msg(e, "needle other", 1_600_000_900, sid="s2")
@@ -607,7 +609,6 @@ def test_flag_off_matches_main_golden(recall_engine, monkeypatch):
     golden = json.loads(GOLDEN.read_text())
     assert set(golden) == set(IDENTITY_CASES)
     payloads = identity_payloads(recall_engine, monkeypatch)
-    assert getattr(recall_engine._config, FLAG) is False
     for name in IDENTITY_CASES:
         assert payloads[name] == golden[name], name
     # The fixture exercises every surface: summaries, the shared-store_id edge and a lead.

@@ -67,10 +67,10 @@ Their corresponding `LCM_` environment keys take precedence. Invalid values keep
 the declared default and report a configuration warning. Aged `0` uses the first-sight
 value; an aged value above first-sight is capped at first-sight when used.
 
-`lcm.recall_summary_event_time` (default `false`) gives `lcm_recall` summary hits
+`lcm.recall_summary_event_time` (default `true`) gives `lcm_recall` summary hits
 `event_time_start`/`event_time_end` from their sources' host times;
 `LCM_RECALL_SUMMARY_EVENT_TIME` takes precedence, and an invalid YAML value keeps
-`false` with a configuration warning.
+`true` with a configuration warning.
 
 Local embeddings are on by default, with provider `fastembed`. The configured
 model remains empty; only fastembed supplies the effective default
@@ -299,7 +299,7 @@ The manifest continues to declare all 16 tools.
   out of time or an incomplete chain leaves an otherwise empty day uncertain.
   Set `false` to use stored time for the three tools' date filters and to check
   only the current conversation family, by stored time, for by-day coverage.
-  With the switch off, the opt-in summary event-time display
+  With the switch off, the summary event-time display
   (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host
   observed times, while a time-bounded search uses stored time. So a summary can
   show a day that a search bounded to that day does not return.
@@ -478,7 +478,7 @@ without changing its behavior until removal.
 | `LCM_RECALL_DELIVERY_UNIT` | `str` | `"hits"` | `"hits"`, `"session"` | — |
 | `LCM_RECALL_DELIVERY_ORDER` | `str` | `"score"` | `"score"`, `"time"` | — |
 | `LCM_RECALL_HIDE_COPIES` | `str` | `"off"` | `"off"`, `"all"` | — |
-| `LCM_RECALL_SUMMARY_EVENT_TIME` | `bool` | `false` | — | — |
+| `LCM_RECALL_SUMMARY_EVENT_TIME` | `bool` | `true` | — | — |
 | `LCM_RECALL_ADJACENT_REPLY` | `bool` | `false` | — | — |
 | `LCM_RECALL_SNIPPET_WINDOW_HITS` | `int` | `0` | — | — |
 | `LCM_RECALL_EXTRA_ENTRIES` | `int` | `0` | — | — |
