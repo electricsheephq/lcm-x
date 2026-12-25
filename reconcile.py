@@ -1483,8 +1483,9 @@ class ReconcileMixin:
                     if not raw.startswith("[Externalized tool output:") and not _may_hold_media(raw):
                         continue
                     if (held := memo[3].get((row["store_id"], raw))) is None:
-                        # Without the aliases: a row that only names a mark must not look for itself here.
-                        identity = self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False, **target)
+                        # Without this lookup: a row that only names a mark must not look for itself here.
+                        identity = ReconcileMixin._message_replay_identity_uncached(
+                            self, row, stored_row=True, allow_pruned_tool_alias=False, find_tool_media=False, **target)
                         saved, mark, _hash = identity[1].rpartition(_TOOL_MEDIA_HASH)
                         held = (identity, {saved, re.sub(r"\[screenshot detail=\w+\]", "[screenshot]", saved)} if mark else ())
                         if mark or "[Externalized " not in identity[1]:  # not a file that is away this time
@@ -1579,7 +1580,7 @@ class ReconcileMixin:
     def _message_replay_identity_uncached(
         self, msg: Dict[str, Any], *, stored_row: bool = False, with_host_rewrite: bool = False,
         strip_carrier: bool = True, allow_pruned_tool_alias: bool = True, store=None, hermes_home=None,
-        session_id=None, conversation_id=None,
+        session_id=None, conversation_id=None, find_tool_media: bool = True,
     ) -> tuple[str, str, str, str, str]:
         role = str(msg.get("role") or "unknown")
         content = normalize_content_value(msg.get("content")) or ""
@@ -1594,7 +1595,7 @@ class ReconcileMixin:
             return pruned
         media = (self._saved_tool_media_identity(msg, content, stored_row=stored_row,
                     **(dict(store=store, hermes_home=hermes_home, session_id=session_id, conversation_id=conversation_id) if store is not None else {}))
-                 if allow_pruned_tool_alias and role == "tool" and any(mark in content for mark in _TOOL_MEDIA_MARKS) else None)
+                 if find_tool_media and role == "tool" and any(mark in content for mark in _TOOL_MEDIA_MARKS) else None)
         if media is not None:  # #3907: and the saved text of a tool's picture is the row that holds the picture
             return media
         strip_payload = False

@@ -3,11 +3,13 @@ between two of them and its memory note out of what a person or the agent wrote;
 back as text. The row in the store stays the one row for it."""
 import json
 import sys
+from copy import deepcopy
 from types import ModuleType
 
 import pytest
 
-from hermes_lcm import host_uid_emit, reconcile
+from hermes_lcm import engine as lcm_engine, host_uid_emit, reconcile
+from hermes_lcm.config import LCMConfig
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_2989_picture_message_once import ANSWER, OPENING, opened, picture, row, saved, stored, turn
 
@@ -278,3 +280,39 @@ def test_a_fingerprint_hides_no_missing_bytes(tmp_path):
         for hole in ("[LCM sensitive redaction: name=password_assignment; len=8]", "[Externalized LCM ingest payload: ref=gone.json]"):
             result = shot(5, "call_1", [{"type": "text", "text": "Screenshot"}, {"type": "image_url", "image_url": {"url": hole}}])
             assert hole in engine._message_replay_identity(result)[1]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same engine", "after a restart"])
+def test_the_newest_tool_picture_keeps_its_row_through_a_compaction(tmp_path, monkeypatch, restart):
+    """Hermes never clears the newest two tool results, so LCM-X reads those literally. Their picture still becomes text."""
+    def talk(at):
+        return [row(at, f"question {at} " + "pad " * 60), row(at + 1, f"answer {at} " + "pad " * 60, "assistant")]
+
+    def start():
+        config = LCMConfig(database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False, fresh_tail_count=8, leaf_chunk_tokens=1)
+        engine = lcm_engine.LCMEngine(config=config, hermes_home=str(tmp_path))
+        engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
+        return engine
+
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **_: ("Earlier turns.\nExpand for details about: turns", 1))
+    messages = [*OPENING, *(m for n in range(10) for m in talk(10 + 2 * n)), row(40, "look"), shot_call(41, "c1"),
+                shot(42, "c1", [{"type": "text", "text": "Screenshot"}, picture(1)]), row(43, "a cat", "assistant"), *talk(44)]
+    engine = start()
+    try:
+        turn(engine, messages)
+        shown = [{**m, "content": "Screenshot\n[screenshot]"} if m.get("role") == "tool" else dict(m)
+                 for m in engine.compress(deepcopy(messages), force=True)]
+        assert any(m.get("role") == "tool" for m in shown) and len(shown) < len(messages)
+        if restart:
+            engine.shutdown()
+            engine = start()
+        count = len(stored(engine))
+        for n in range(4):
+            shown += talk(100 + 2 * n)
+            turn(engine, shown)
+        assert len(stored(engine)) == count + 8
+        listed = deepcopy(shown)
+        ids = engine._get_store_id_map_for_messages(listed)
+        assert [m["role"] for m in listed[1:] if id(m) not in ids] == []
+    finally:
+        engine.shutdown()
