@@ -49,7 +49,7 @@ from .readonly_store import (
     probe_capabilities,
     store_uuid_for,
 )
-from .rollup_periods import RollupCalendar
+from .rollup_periods import RollupCalendar, unopened_calendar
 from .vector_store import _VECTOR_BYTEORDER, EmbeddingIdentity, VectorStore
 
 logger = logging.getLogger(__name__)
@@ -189,13 +189,14 @@ def disabled_tool_names(environ: MutableMapping[str, str] | None = None) -> set[
     return {part.strip() for part in raw.split(",") if part.strip()}
 
 
-def tool_definitions(disabled: set[str], config: LCMConfig | None = None) -> list[dict[str, Any]]:
+def tool_definitions(disabled: set[str], config: LCMConfig | None = None,
+                     calendar: RollupCalendar | None = None) -> list[dict[str, Any]]:
     selected = list(READER_TOOLS.values())
     if getattr(config, "recall_delivery_unit", "hits") == "session":
         from .recall_session import session_schema
         selected = [session_schema(s) for s in selected]
     selected = schemas.recall_guidance_schemas(selected, getattr(config, "recall_guidance", "v1"))
-    selected = schemas.local_day_schemas(selected, RollupCalendar.from_config(config))
+    selected = schemas.local_day_schemas(selected, calendar or RollupCalendar.from_config(config))
     return [{"name": name, "description": schema.get("description", "") + READER_NOTE,
              "inputSchema": schema.get("parameters") or {"type": "object", "properties": {}},
              "annotations": {"readOnlyHint": True}}  # every reader tool only reads the store
@@ -530,7 +531,8 @@ def handle(reader: StoreReader, request: Any) -> dict[str, Any] | None:
             "serverInfo": {"name": SERVER_NAME, "version": _plugin_version()},
         }
     elif method == "tools/list":
-        result = {"tools": tool_definitions(reader.disabled, reader.config)}
+        result = {"tools": tool_definitions(reader.disabled, reader.config,
+                                            unopened_calendar(reader.store_path, reader.config, opens=False))}
     elif method == "tools/call":
         text, is_error = reader.call(params.get("name"), params.get("arguments"))
         result = {"content": [{"type": "text", "text": text}], "isError": is_error}
@@ -623,8 +625,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         hermes_home = str(Path(options.hermes_home).expanduser().resolve())
         days_from = os.environ.pop("LCMX_DAYS_FROM", None) or None
+        days_zone = os.environ.pop("LCMX_DAYS_ZONE", None) or "off"
         profile_keys = apply_profile_environment(hermes_home, days_from=days_from)
         config = LCMConfig.from_env()
+        if days_from is not None and config.local_days is None:
+            # A replica counts in the caller's own days, never in those of the store it serves.
+            config.local_days = days_zone != "off"
+            if config.local_days:
+                config.summary_time_zone = config._checked_summary_zone(days_zone, [])
         reader = StoreReader(options.store, hermes_home, config=config)
         start_warmup(reader)
         logger.info(

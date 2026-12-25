@@ -144,6 +144,15 @@ def rollup_clock(monkeypatch):
     return clock
 
 
+@pytest.fixture(autouse=True)
+def _new_stores_count_in_utc(monkeypatch):
+    """#3280: a new store takes the time zone of Hermes or of this machine. Tests must not depend on who runs them;
+    test_issue_3280_own_day.py puts the real ``host_zone`` back."""
+    from hermes_lcm import rollup_periods
+
+    monkeypatch.setattr(rollup_periods, "host_zone", lambda config: ("UTC", "this machine"))
+
+
 @pytest.fixture
 def older_rollup_store(monkeypatch):
     """Treat every store as one that had rollup tables before new stores began to build from first-level summaries."""

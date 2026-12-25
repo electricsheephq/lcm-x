@@ -89,7 +89,7 @@ from . import expand_tools as _expand_tools
 from .presets import preset_status_payload
 from . import recent as _recent
 from .retrieval_context import RetrievalContext
-from .rollup_periods import RollupCalendar
+from .rollup_periods import engine_calendar
 from .summary_prefix import COVER_NOTE_PREFIX, is_cover_note
 from .retrieval_core import (
     _hit_identity,
@@ -386,9 +386,9 @@ def _parse_optional_timestamp(value: Any, name: str) -> tuple[float | None, str 
 
 
 def _parse_search_time_bounds(
-    args: Dict[str, Any], config: Any,
+    args: Dict[str, Any], engine: Any,
 ) -> tuple[float | None, float | None, str | None, str | None]:
-    calendar = RollupCalendar.from_config(config)
+    calendar = engine_calendar(engine)
     zone = None
     bounds = []
     for name in ("time_from", "time_to"):
@@ -1536,7 +1536,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return json.dumps({"error": role_error})
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     summary_filter_active = role is not None or conversation_id is not None
@@ -2591,7 +2591,7 @@ def _lcm_grep_semantic(
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return {"error": role_error}
-    time_from, time_to, _, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, _, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return {"error": time_error}
 
@@ -5485,7 +5485,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if not query:
         return json.dumps({"error": "No query provided"})
 
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     time_window = (

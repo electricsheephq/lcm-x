@@ -1819,7 +1819,7 @@ class LCMConfig:
     rollup_lookback_days: int = 90
     summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
     rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
-    local_days: bool = False
+    local_days: bool | None = None  # None: the days of the store's own zone, where it keeps one
     cover_notes_enabled: bool = False
     survival_fit_notice: str = "chat"  # #3432: "log" keeps the survival fit's one-time warning out of the chat
 
@@ -2205,7 +2205,10 @@ class LCMConfig:
                     "Until then it behaves as before."
                 )
 
+        given_zone = c.summary_time_zone if lcm_env_get("LCM_SUMMARY_TIME_ZONE") is not None else None
         c.summary_time_zone = c._checked_summary_zone(c.summary_time_zone, config_source_warnings)
+        if c.summary_time_zone == given_zone:  # Tells a UTC somebody set from the default and from a wrong name.
+            _record("summary_time_zone", "env:LCM_SUMMARY_TIME_ZONE")
         sender_platform_source = None
         warning_count = len(config_source_warnings)
         if "LCM_SUMMARY_SENDER_PLATFORMS" in env:

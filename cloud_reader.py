@@ -199,6 +199,13 @@ def forgotten(database):
     return ids, forgotten_digest(ids)
 
 
+def own_days(database):
+    """The caller's own time zone, for the readers of the other stores, or 'off'."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        row = conn.execute("SELECT value FROM metadata WHERE key = 'local_day_zone'").fetchone()
+    return row[0] if row and row[0] != 'UTC' else 'off'
+
+
 def forgotten_digest(ids):
     return hashlib.sha256(b''.join(x + b'\n' for x in sorted({s.encode('utf-8') for s in ids}))).hexdigest()
 
@@ -212,7 +219,7 @@ def removed_sha256(copy_folder):
 
 
 class Child:
-    def __init__(self, argv, budget, folder=None, *, days_from=None):
+    def __init__(self, argv, budget, folder=None, *, days_from=None, days_zone='off'):
         self.fd = None
         self.process = None
         self.guard = threading.Lock()
@@ -229,7 +236,7 @@ class Child:
             env = os.environ.copy()
             env.pop('LCMX_DAYS_FROM', None)
             if days_from is not None:
-                env['LCMX_DAYS_FROM'] = days_from
+                env['LCMX_DAYS_FROM'], env['LCMX_DAYS_ZONE'] = days_from, days_zone
             self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=subprocess.DEVNULL, close_fds=True, env=env)
         except Exception:
@@ -355,7 +362,7 @@ class Replica:
             self.status = 'ok' if self.child else 'warming'
             return
         self.pending = Child(reader_args(self.argv, folder), self.budget, folder,
-                             days_from=self.argv[self.argv.index('--hermes-home') + 1])
+                             days_from=self.argv[self.argv.index('--hermes-home') + 1], days_zone=digests[-1])
         self.target, self.target_folder, self.target_digests = generation, folder, digests
         self.probe = Future()
         child, probe = self.pending, self.probe
@@ -453,6 +460,7 @@ class Merger:
         root = self.home / 'cloud' / 'replicas'
         if not root.exists():
             return
+        days_zone = own_days(self.database)
         for copy_folder in sorted(root.iterdir()):
             if not COPY.fullmatch(copy_folder.name) or copy_folder.is_symlink() or not copy_folder.is_dir():
                 continue
@@ -475,7 +483,7 @@ class Merger:
                         or (pointer.get('forgotten_sha256'), pointer.get('removed_sha256')) != digests):
                     raise ValueError('stale view')
                 if self.enabled_tools is not None:
-                    replica.refresh(copy_folder / name, pointer['generation'], digests)
+                    replica.refresh(copy_folder / name, pointer['generation'], (*digests, days_zone))
             except Exception:
                 replica.close()
                 replica.child = replica.pending = replica.probe = None

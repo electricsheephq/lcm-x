@@ -20,7 +20,7 @@ from .day_sources import day_coverage, day_sources, first_level_day_sources
 from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
-from .rollup_periods import UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage
+from .rollup_periods import UTC_CALENDAR, RollupCalendar, CoverageNode, canonical_frontier, load_source_lineage, store_calendar
 from .rollup_store import (
     CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore, read_rollup_retry,
 )
@@ -218,9 +218,9 @@ def _defer_level3(store: RollupStore, token: RollupBuildToken, kind: str, exc: R
                    exc, token.rollup_id, kind, exc.source_tokens)
 
 
-def initialize_rollup_invalidation_outbox(dag: SummaryDAG) -> None:
-    """Enable mutation triggers before the feature can publish summary nodes."""
-    store = RollupStore(dag.db_path)
+def initialize_rollup_invalidation_outbox(dag: SummaryDAG, config: LCMConfig | None = None) -> None:
+    """Enable mutation triggers before the feature can publish summary nodes; note a new store's own time zone."""
+    store = RollupStore(dag.db_path, opening_config=config)
     store.close()
 
 
@@ -1611,7 +1611,7 @@ def run_rollup_maintenance(
             return True
 
         # The one place a pass turns the configuration into its calendar.
-        calendar = RollupCalendar.from_config(config)
+        calendar = store_calendar(connection, config)
         store = RollupStore(dag.db_path, calendar, moves_zone=not continuation or bool(seed))
         config = store.resolve_first_level(config)
         noted = store.reconcile_calendar()
