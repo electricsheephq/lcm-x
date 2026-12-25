@@ -28,7 +28,9 @@ _ORIGINALS = [entry for owner in (*_MODULES, *_CLASSES) for entry in _named(owne
 
 
 def _replaced():
-    return {i: space.get(name) for i, (space, _, name, value) in enumerate(_ORIGINALS) if space.get(name) is not value}
+    now = {i: space.get(name) for i, (space, _, name, value) in enumerate(_ORIGINALS) if space.get(name) is not value}
+    # diag_1753_capture.py wraps a whole test from outside its fixtures and undoes that itself.
+    return {i: value for i, value in now.items() if getattr(value, "_diag_1753_original", None) is not _ORIGINALS[i][3]}
 
 
 def _engines():
@@ -45,13 +47,12 @@ def nothing_left_behind(file):
     for registry, key, engine in _engines():
         if not any(known() is engine for known in engines):
             registry.pop(key, None)
-    now, left = _replaced(), []
-    for i in sorted(now.keys() | before.keys()):
-        _, owner, name, value = _ORIGINALS[i]
-        value = before.get(i, value)
-        if now.get(i, _ORIGINALS[i][3]) is not value:
+    left = []
+    for i, value in _replaced().items():
+        if before.get(i) is not value:
+            _, owner, name, original = _ORIGINALS[i]
             left.append(f"{owner.__module__}.{owner.__qualname__}.{name}" if isinstance(owner, type) else f"{owner.__name__}.{name}")
-            setattr(owner, name, value)
+            setattr(owner, name, before.get(i, original))
     if left:
         pytest.fail(f"{file} left replaced: {', '.join(left)}. A test must undo its replacement; one with monkeypatch of "
                     "something that conftest.py also replaces puts conftest.py's stand-in back.", pytrace=False)
