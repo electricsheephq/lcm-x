@@ -102,10 +102,33 @@ def reply_the_summary_holds(chat):
     return lambda: None
 
 
+def stopped_call_stored_again(chat, words=None):
+    """A stopped tool call that a restart stores a second time: no summary takes the copy in. Its notice comes without an id."""
+    result = called(chat, UNKNOWN)
+    call = next(row for row in reversed(chat.stored) if row["role"] == "assistant")
+    db = chat.engine._store._conn
+    names = ", ".join(row[1] for row in db.execute("PRAGMA table_info(messages)") if row[1] != "store_id")
+    copy = db.execute(f"INSERT INTO messages ({names}) SELECT {names} FROM messages WHERE store_id = ?", (call["store_id"],)).lastrowid
+    if words:
+        db.execute("UPDATE messages SET content = ? WHERE store_id = ?", (words, copy))
+    db.commit()
+    chat.say("assistant")
+
+    def load():
+        for node in chat.leaves:
+            assert copy not in node.source_ids or words
+        _forget(chat, copy)
+        chat.rows[next(at for at, row in enumerate(chat.rows) if row is result)] = {
+            name: value for name, value in result.items() if name != "message_uid"}
+    return load
+
+
 FORMS = {"order": [sent_into_a_turn], "stopped tool": [stopped_tool], "order and stopped tool": [sent_into_a_turn, stopped_tool],
          "order and picture": [picture, sent_into_a_turn], "order and no reply": [reply_that_never_came, sent_into_a_turn],
          "joined questions": [deliveries_and_a_question], "order and joined questions": [sent_into_a_turn, deliveries_and_a_question],
-         "reply under the summary": [reply_the_summary_holds]}
+         "reply under the summary": [reply_the_summary_holds],
+         "stopped call stored again": [stopped_call_stored_again],
+         "order and stopped call stored again": [stopped_call_stored_again, sent_into_a_turn]}
 
 
 def compacted(chat):
@@ -175,3 +198,34 @@ def test_words_that_are_not_a_notice_stay_in_the_list(chat, stored, words):
     chat.go_on()
     assert not chat.missing()
     assert any(row["content"] == words for row in chat.rows) or any(row["content"] == words for row in chat.stored)
+
+
+def test_a_second_row_with_other_words_stops_it(chat):
+    """Only a copy, word for word, may stay without a summary. Any other row that the list does not show keeps the list as it is."""
+    chat = chat(2)
+    load = stopped_call_stored_again(chat, "[m906] Something else.")
+    chat.turn()
+    chat.dropped_compaction("stop")
+    load()
+    chat.engine.shutdown()
+    chat.open()
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert not chat.missing()
+
+
+def test_the_same_plain_words_said_again_stop_it(chat):
+    """A restart stores only a tool call and its result again. The same plain words can be a message of their own."""
+    chat = chat(3)
+    chat.rows[2]["content"] = chat.rows[0]["content"]
+    first, again = (chat.stored[at]["store_id"] for at in (0, 2))
+    db = chat.engine._store._conn
+    db.execute("UPDATE messages SET content = (SELECT content FROM messages WHERE store_id = ?) WHERE store_id = ?", (first, again))
+    db.commit()
+    chat.dropped_compaction("stop")
+    _forget(chat, again)
+    assert any(first in node.source_ids for node in chat.leaves)
+    del chat.rows[2:4], chat.sent[2:4]
+    before, after, _reason = chat.go_on()
+    assert after == before
+    assert not chat.missing()
