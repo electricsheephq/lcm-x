@@ -929,10 +929,11 @@ def _accepts_seed(function):
 def _request_recent_seeds(engine, scope, days, calendar=UTC_CALENDAR, waiting=()):
     seed = tuple(
         ("day", calendar.day(day.start).isoformat()) for day in days
-        if (day.miss in {"absent", "stale", "failed", "time_zone"} or calendar.day(day.start).isoformat() in waiting)
+        if day.miss in {"absent", "stale", "failed", "time_zone"}
         and not day.sources.uncertain
         and any(node.session_id == scope for node in day.sources.nodes)
-    )[:_MAX_SEEDS]
+    )
+    seed = tuple(dict.fromkeys((*waiting, *seed)))[:_MAX_SEEDS]
     if not seed:
         return
     try:
@@ -1020,9 +1021,11 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                     rollups, reason = _snapshot_legacy_rollups(store, window, scope, family, enabled)
                 waiting = ()
                 if engine._config.temporal_rollups_enabled and not window.subday and stored_day_move(conn) is not None:
-                    # A busy day has no other sign (its miss is "sampled") that a question should bring its new text.
-                    waiting = {row[0] for row in _optional_select(
-                        conn, "SELECT period_start FROM lcm_rollups WHERE scope=? AND source_fingerprint GLOB 'waits:*'", (scope,)) or ()}
+                    # Ask for them all: a busy day, or one the read has no time for, has no other sign that it needs a text.
+                    waiting = _optional_select(
+                        conn, "SELECT period_kind, period_start FROM lcm_rollups WHERE scope=? AND source_fingerprint GLOB 'waits:*' "
+                        "AND period_start BETWEEN ? AND ? ORDER BY period_start DESC LIMIT ?",
+                        (scope, *(calendar.day(edge).isoformat() for edge in (window.start, window.end - timedelta(microseconds=1))), _MAX_SEEDS)) or ()
                     rollups = _text_before_the_move(conn, store, window, scope, family) if rollups == [] else rollups
                 if require_summary_leads and rollups:
                     rollups, reason = [], "rollups_without_summary_leads"

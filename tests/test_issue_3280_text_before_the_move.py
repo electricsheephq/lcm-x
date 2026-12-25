@@ -29,6 +29,19 @@ def test_a_busy_old_day_keeps_its_old_text_and_is_written_when_asked_for(older):
     assert not h.seeds
 
 
+def test_a_question_asks_for_every_waiting_day_even_if_the_read_ends_early(older):  # noqa: F811
+    h = older(120)
+    h.update()
+    h.settle()
+    h.patch.setattr(days.recent, "MAX_DAY_PROBES", 2)
+    h.recent("month:2026-03")
+    seeds = h.seeds.pop()
+    assert len(seeds) == 16 and seeds[0] == ("day", "2026-03-31") and seeds[-1] == ("day", "2026-03-16")
+    h.run(seed=seeds)
+    h.recent("month:2026-03")
+    assert h.seeds.pop()[0] == ("day", "2026-03-15")
+
+
 def test_with_rollups_off_a_moved_store_shows_no_old_text(older):  # noqa: F811
     h = older(12)
     h.update()
