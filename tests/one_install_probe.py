@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _datetime
+import functools
 import importlib
 import importlib.machinery
 import json
@@ -132,7 +133,7 @@ def talk(tag: str, number: int) -> tuple[str, str]:
 class Life:
     def __init__(self, home: Path) -> None:
         self.home, self.sent, self.compactions = home, [], []
-        self.answered, self.refused = 0, []
+        self.answered, self.refused, self.largest = 0, [], 0
         self.answer: Any = None  # what the script says next: a text, or a tool call and then a text
         fake = importlib.import_module("bench.instruments.reliability.fake_provider")
         self.nonce = fake.NONCE
@@ -161,7 +162,7 @@ class Life:
         return {"content": f'<lcm-summary nonce="{nonce[1]}">\n{body}\n</lcm-summary>' if nonce else body}
 
     def reply(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        self.sent = messages
+        self.sent, self.largest = messages, max(self.largest, size(messages))
         if isinstance(self.answer, dict) and messages[-1]["role"] != "tool":
             return {"tool_calls": [{"id": f"call_{len(messages)}_{time.time_ns()}", "name": self.answer["name"],
                                     "arguments": json.dumps(self.answer["args"])}]}
@@ -183,6 +184,7 @@ class Life:
             f"Hermes did not load LCM-X but {engine.name}: it leaves out a plugin that takes more than 10 seconds to load")
         compress = engine.compress
 
+        @functools.wraps(compress)  # Hermes hands over only the arguments that it sees in the signature
         def counted(*args: Any, **kwargs: Any) -> Any:
             before = list(args[0] if args else kwargs["messages"])
             result = compress(*args, **kwargs)
@@ -386,7 +388,7 @@ def main() -> None:
     try:
         result = {"first": first_day, "second": second_day, "last": last_day, "branch": branch_day, "after": day_after}[day](life)
         out.write_text(json.dumps({**result, "compactions": life.compactions, "answered": life.answered,
-                                    "refused": life.refused}), encoding="utf-8")
+                                    "refused": life.refused, "largest": life.largest}), encoding="utf-8")
     finally:
         life.provider.stop()
 

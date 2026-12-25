@@ -117,8 +117,9 @@ def _plumber_days(week: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def every_turn_is_answered(week: dict[str, Any]) -> bool:
-    """No turn is refused because the chat no longer fits the window of the model."""
-    return all(week[day]["answered"] and not week[day]["refused"] for day in DAYS)
+    """No turn is refused because the chat no longer fits the window of the model, and the messages of no request were larger than
+    that window: the made-up model would answer them all the same."""
+    return all(week[day]["answered"] and not week[day]["refused"] and 0 < week[day]["largest"] <= life.WINDOW for day in DAYS)
 
 
 def compacted(week: dict[str, Any]) -> bool:
@@ -169,9 +170,14 @@ def fact_by_its_words(week: dict[str, Any]) -> bool:
     return any(life.FIRST in _shown(hit) and "fts" in hit.get("arms", ()) for hit in _hits(week["last"]["answers"]["words"]))
 
 
+def _not_by_words(week: dict[str, Any]) -> bool:
+    """The search by words ran, and it does not find the fact. One that broke off would prove nothing."""
+    answer = week["last"]["answers"]["meaning by words"]
+    return "results" in answer and "error" not in answer and _place(answer, life.VET) is None
+
+
 def fact_in_other_words(week: dict[str, Any]) -> bool:
-    answers = week["last"]["answers"]
-    return _place(answers["meaning"], life.VET) is not None and _place(answers["meaning by words"], life.VET) is None
+    return _place(week["last"]["answers"]["meaning"], life.VET) is not None and _not_by_words(week)
 
 
 def fact_in_other_words_later(week: dict[str, Any]) -> bool:
@@ -179,7 +185,7 @@ def fact_in_other_words_later(week: dict[str, Any]) -> bool:
     answers = week["last"]["answers"]
     found = _place(answers.get("meaning later"), life.VET) is not None
     assert found or week["last"]["vectors"], f"the background did not read every message in 120 s: this says nothing about the search\n{REPEAT}"
-    return found and _place(answers["meaning by words"], life.VET) is None
+    return found and _not_by_words(week)
 
 
 def decision_new_value(week: dict[str, Any]) -> bool:
@@ -303,7 +309,8 @@ def _what_happened(root: Path, days: dict[str, Any]) -> str:
     log = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
     lines = ["(chat, status, reason, turns answered, messages and tokens before, messages and tokens after)"]
     for day, found in days.items():
-        lines += [f"{day}: {found['answered']} turns answered, {len(found['refused'])} refused {found['refused'][:3]}"]
+        lines += [f"{day}: {found['answered']} turns answered, {len(found['refused'])} refused {found['refused'][:3]}, "
+                  f"largest request {found['largest']} tokens"]
         lines += [f"  {key}: {found[key]}" for key in ("copied", "knows", "said", "day ready") if key in found]
         lines += [f"  {compaction}" for compaction in found["compactions"][:40]]
     return "\n".join([*lines, "LOG", *(line[:400] for line in log[:120])])
@@ -345,7 +352,7 @@ def test_a_week_without_answers_passes_no_step(step: Any) -> None:
     wrong = {"hits": [{"snippet": "Something else was said.", "event_time": "2026-11-13T09:00:00Z"}]}
     answers = {name: wrong for names in STEPS.values() for name in names}
     full = life.talk("A", 40)[0] + life.FIRST
-    days = {"answered": 0, "refused": [], "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full,
+    days = {"answered": 0, "refused": [], "largest": 1, "compactions": [], "answers": answers, "rows": [], "new_chat": full, "back": full,
             "vectors": True, "copied": {"summaries": "", "messages": "", "turns": []}, "knows": "", "said": {"E": 1, "F": 1}}
     assert not step(dict.fromkeys(DAYS, days))
 
@@ -426,8 +433,19 @@ def test_a_swapped_answer_a_lock_and_a_missing_day_are_told_apart() -> None:
         test_step(days, decision_new_before_old)
 
 
+def test_a_search_that_broke_off_and_a_request_over_the_window_are_seen() -> None:
+    """Without a Hermes: a search by words that broke off is no proof that only the one by meaning finds the fact."""
+    found = {"hits": [{"snippet": life.VET}]}
+    for by_words, right in (({"results": []}, True), ({"results": [{"snippet": life.VET}]}, False),
+                            ({"error": "search failed"}, False), ({"error": "search failed", "results": []}, False), ({"not json": "x"}, False)):
+        week = {"last": {"answers": {"meaning": found, "meaning later": found, "meaning by words": by_words}, "vectors": True}}
+        assert fact_in_other_words(week) is right and fact_in_other_words_later(week) is right
+    for largest, right in ((life.WINDOW, True), (life.WINDOW + 1, False), (0, False)):
+        assert every_turn_is_answered(dict.fromkeys(DAYS, {"answered": 1, "refused": [], "largest": largest})) is right
+
+
 def test_a_day_that_broke_off_is_named() -> None:
-    days = Week(first={"answered": 1, "refused": [], "compactions": []})
+    days = Week(first={"answered": 1, "refused": [], "largest": 1, "compactions": []})
     days.broke_off = "the day 'second' broke off: reason"
     for step in (every_turn_is_answered, compacted, new_chat_is_empty, branch_dates):
         with pytest.raises(AssertionError, match="the day 'second' broke off: reason"):
