@@ -1,6 +1,7 @@
 """#3907: two more texts that Hermes changes after they were stored. When it loads a chat it takes its memory tags, the text
 between two of them and its memory note out of what a person or the agent wrote; and a picture that a tool returned comes
 back as text. The row in the store stays the one row for it."""
+import json
 import sys
 from types import ModuleType
 
@@ -117,6 +118,38 @@ def shot_call(at, *ids):
         {"id": i, "type": "function", "function": {"name": "look_at_screen", "arguments": "{}"}} for i in ids]}
 
 
+def test_a_joined_message_behind_one_with_the_tag_finds_its_row(tmp_path):
+    """A lone tag takes no words of the next message: the joined text stands for its row as long as Hermes marks it."""
+    joined = {**row(3, f"{TEXTS['one tag']}\n\nand the dog?"), "_merged_turn_prefix": TEXTS["one tag"]}
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, TEXTS["one tag"]))
+        turn(engine, OPENING, joined, row(6, "a dog", "assistant"))
+        count = len(stored(engine))
+        messages = turn(engine, OPENING, joined, row(6, "a dog", "assistant"), row(7, "bye"))
+        assert len(stored(engine)) == count + 1
+        assert sum("and the dog?" in content for content in stored(engine)) == 1
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert ids.get(id(messages[2])) is not None
+
+
+def test_a_picture_is_read_once_for_its_saved_text(tmp_path, monkeypatch):
+    """100 pictures from a tool in the list: the next writes read no picture file again."""
+    first = [*OPENING]
+    for n in range(100):
+        first += [shot_call(10 + 3 * n, f"c{n}"), shot(11 + 3 * n, f"c{n}", [{"type": "text", "text": "Screenshot"}, picture(n)])]
+    later = [{**m, "content": "Screenshot\n[screenshot]"} if m["role"] == "tool" else m for m in first]
+    with opened(tmp_path) as engine:
+        turn(engine, first, row(900, "done", "assistant"))
+        turn(engine, later, row(900, "done", "assistant"), row(901, "and now?"))
+        messages = turn(engine, later, row(900, "done", "assistant"), row(901, "and now?"), row(902, "fine", "assistant"))
+        reads, load = [], reconcile.load_externalized_payload
+        monkeypatch.setattr(reconcile, "load_externalized_payload", lambda *a, **k: reads.append(a) or load(*a, **k))
+        for message in messages:
+            engine._message_replay_identity(message)
+        assert not reads
+        assert sum(len(identity[1]) for identity, _forms in engine._saved_tool_media_rows[3].values()) < 100_000
+
+
 @pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
 @pytest.mark.parametrize("size", [40, 30_000])
 def test_a_picture_from_a_tool_is_one_row(tmp_path, size, restart):
@@ -195,6 +228,22 @@ def test_one_call_id_for_two_pictures_with_the_same_words(tmp_path, later):
             assert engine._get_store_id_map_for_messages(messages).get(id(messages[3])) != 5
 
 
+@pytest.mark.parametrize("result", [
+    json.dumps({"output": "x.py: return '[screenshot]'\n" + "words " * 800, "exit_code": 0}),
+    "a line of its own:\n[screenshot]\n" + "words " * 800, "a line of its own:\n[screenshot]\n" + "words " * 9_000,
+], ids=["JSON", "text", "text stored as a note"])
+def test_a_result_that_names_the_mark_does_not_look_for_itself(tmp_path, monkeypatch, result):
+    first = [*OPENING, row(3, "search"), shot_call(4, "call_1"), shot(5, "call_1", result), row(6, "found", "assistant")]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+        looks, find = [], engine._store.find_session_tool_rows
+        monkeypatch.setattr(engine._store, "find_session_tool_rows", lambda *a, **k: looks.append(a) or find(*a, **k))
+        messages = turn(engine, first, row(7, "and now?"))
+        assert len(looks) <= 5
+        assert len(stored(engine)) == 7
+        assert engine._get_store_id_map_for_messages(messages).get(id(messages[4])) == 5
+
+
 def test_another_picture_first_seen_as_saved_text_is_stored(tmp_path, id_mode):
     """As above, but LCM-X was away while the second picture was new. Hermes' ids or times tell them apart."""
     first = [*OPENING, row(3, "look at the screen"), shot_call(4, "call_0"),
@@ -205,3 +254,8 @@ def test_another_picture_first_seen_as_saved_text_is_stored(tmp_path, id_mode):
     with opened(tmp_path) as engine:
         turn(engine, first[-1:], *second)
         assert len(stored(engine)) == 10
+    with opened(tmp_path) as engine:  # and that row is found again
+        messages = turn(engine, first[-1:], *second, row(11, "bye"))
+        assert len(stored(engine)) == 11
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(message)) for message in messages] == [6, 7, 8, 9, 10, 11]
