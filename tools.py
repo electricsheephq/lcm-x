@@ -121,7 +121,7 @@ from .retrieval_core import (
 )
 from .search_query import (
     AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
-    extract_quoted_phrases, normalize_search_sort, recall_content_terms,
+    normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
 from .sidecar_ingest import sidecar_session_id
@@ -607,7 +607,6 @@ _LCM_RECALL_VALID_INCLUDE = frozenset({"all", "summaries", "verbatim"})
 # budget; hybrid recall reserves the remainder for provider resolution, vector
 # arms, hydration, fusion, and optional reranking.
 _LCM_RECALL_FTS_MAX_BUDGET_FRACTION = 0.25
-_LCM_RECALL_EXACT_RERUN_TIME_SHARE = 0.5
 # Disclosure for a capped FTS expiry. Removed again when the arm is re-run (#265).
 _LCM_RECALL_FTS_CAPPED_REASON = "full-text arm capped to preserve semantic recall budget"
 # The vector-corpus preflight guards the budget split above, so its own scan
@@ -5573,12 +5572,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     served_fts_index = "plain"
     # -- FTS arm (the default-on value: works with embeddings disabled) --
-    def _run_fts_arm(fallback: bool = False, *, optional_rerun: bool = False) -> None:
+    def _run_fts_arm(fallback: bool = False) -> None:
         nonlocal timed_out, served_fts_index, fts_capped_expiry
         fts_deadline = deadline
-        if optional_rerun:
-            start = time.monotonic()
-            fts_deadline = min(deadline, start + (deadline - start) * _LCM_RECALL_EXACT_RERUN_TIME_SHARE)
         fts_sub_budget_applied = False
         configured_provider = provider_override or str(
             getattr(engine._config, "embedding_provider", "") or ""
@@ -5635,11 +5631,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 degraded_reasons.append("full-text rerun skipped: workers busy")
             else:
                 degraded_reasons.append("full-text arm skipped: workers busy")
-            return
-        if optional_rerun and fts_error is not None and fts_error.get("timeout"):
-            coverage["fts"] = "none"
-            timing.fts_runs.append("expired")
-            degraded_reasons.append("full-text rerun expired")
             return
         if fallback and fts_capped_expiry:
             degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
@@ -5934,28 +5925,15 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         timing.record("chunk", arm_started)
 
     # -- Retry capped FTS once within the request deadline if the semantic arms
-    # returned no hits (#265). With exact reruns enabled, identifier and quoted
-    # queries can also retry with semantic hits in hand. Per-turn recall (proactive
-    # recall and the pre-answer evidence hook) opts out of that extension so it
-    # keeps the original per-turn behavior.
-    # The optional rerun uses at most half the remaining time, so delivery keeps the rest.
+    # returned no hits (#265).
     fts_rerun = (
         fts_capped_expiry
         and not arm_hits.get("summary")
         and not arm_hits.get("chunk")
         and time.monotonic() < deadline
     )
-    exact_rerun = (
-        fts_capped_expiry
-        and not fts_rerun
-        and kwargs.get("exact_rerun", True)
-        and getattr(engine._config, "recall_exact_rerun_enabled", False)
-        and (is_identifier_shaped_query(query) or bool(extract_quoted_phrases(query)))
-        and time.monotonic() < deadline
-    )
-    if fts_rerun or exact_rerun:
-        fts_rerun = True
-        _run_fts_arm(fallback=True, optional_rerun=exact_rerun)
+    if fts_rerun:
+        _run_fts_arm(fallback=True)
 
     # What each search did, not which reason it left: some cuts leave none. A
     # requested search counts as cut off unless it returned or could not start.

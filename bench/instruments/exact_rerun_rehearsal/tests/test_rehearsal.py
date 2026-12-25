@@ -38,7 +38,6 @@ def tiny(tmp_path_factory):
     (True, False, False, ["capped"]),
     (True, True, False, ["capped", "ok"]),
     (False, True, False, ["ok"]),
-    (True, True, True, ["capped", "ok"]),
 ])
 def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, enabled, busy, expected):
     from bench.instruments.exact_rerun_rehearsal import recall
@@ -81,7 +80,7 @@ def test_host_trigger_and_delivered_target(tiny, tmp_path, monkeypatch, cut, ena
                                   "on" if enabled else "off", 1)
         assert row["cut"] == cut
         assert row["fts_runs"] == expected
-        assert bool(row["target_ranks"]) == (not cut or enabled)
+        assert bool(row["target_ranks"]) == (not cut)
         assert (read.SEMANTIC_BUSY in row["reasons"]) == busy
         if not busy:
             assert row["coverage"]["summary"] == "full"

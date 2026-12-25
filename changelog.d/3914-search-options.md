@@ -6,3 +6,6 @@
   shown to help. The argument `min_sessions` of a single call works as before.
 - Removed: `LCM_RECALL_SESSION_HINTS` (a ready call beside each hit for reading around it). It was never measured.
   `expand_hint` opens the hit, and `lcm_load_session` with `anchor_store_id` reads around it.
+- Removed: `LCM_RECALL_EXACT_RERUN_ENABLED` (a second full-text try for names and quoted words when the first was cut
+  short but the search by meaning had hits). It stayed off because no store showed that it helps. `incomplete` at the
+  top of an answer says when a search was cut, and the model can ask again.
