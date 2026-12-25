@@ -234,25 +234,6 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
     assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
 
 
-def test_recall_delivery_event_window(engine, monkeypatch):
-    engine._config.recall_adjacent_reply = True
-    _append(engine, monkeypatch, SESSION, "earlier note", D2, D1)
-    seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D2)
-    neighbor = _append(engine, monkeypatch, SESSION, "completed inspection", D5, D2, role="assistant")
-    _append(engine, monkeypatch, SESSION, "later note", D5, D3)
-    raw = _date_tool(engine, "recall", _bounds(D2), detail="answer_ready")
-    assert _ids(raw, "recall") == {seed, neighbor}
-
-
-def test_recall_delivery_uses_write_time_for_late_observation(engine, monkeypatch):
-    engine._config.recall_adjacent_reply = True
-    late = D5 + timedelta(seconds=301)
-    seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D5)
-    reply = _append(engine, monkeypatch, SESSION, "completed inspection", D5, late, role="assistant")
-    raw = _date_tool(engine, "recall", _bounds(D5), detail="answer_ready")
-    assert _ids(raw, "recall") == {seed, reply}
-
-
 @pytest.mark.parametrize("method", ("fts", "like"))
 def test_copy_suppression_event_window(engine, monkeypatch, method):
     messages = engine._store

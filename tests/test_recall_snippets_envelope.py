@@ -261,7 +261,6 @@ def test_optional_event_time_marker_never_evicts_a_hit(reason):
 def test_fitting_refreshes_provenance_to_a_fixed_point():
     d = make_delivery((1300,) * 12)
     kwargs = dict(session_floor_info=dict(requested=12, achieved=12, promoted=0, delivered=None),
-                  adjacent_reply=[dict(source_store_id=1, store_id=12)],
                   fts_anchor_info=dict(fired=True, position=12, delivered=None),
                   arm_order=["chunk", "fts"], arm_weights=[1.0, 1.0],
                   arm_hits={"fts": [d.entries[-1]["hit"]]})
@@ -272,7 +271,6 @@ def test_fitting_refreshes_provenance_to_a_fixed_point():
     assert result["total_results"] == len(result["hits"]) == 11
     assert result["provenance"]["session_floor"]["delivered"] == 11
     assert result["provenance"]["fts_anchor"]["delivered"] is False
-    assert "adjacent_reply" not in result["provenance"]
     assert result["response_cap_truncated"] is True
 
 

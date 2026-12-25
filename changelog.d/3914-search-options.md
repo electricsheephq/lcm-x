@@ -18,3 +18,5 @@
 - Removed: `LCM_EMBEDDING_BINARY_PRESCREEN` (sign bits beside full-size vectors, for a faster but approximate search by
   meaning). An index that was built with it stays in use and nothing is embedded again. For a small, fast index there
   is `LCM_EMBEDDING_STORAGE_DTYPE=int8`.
+- Removed: `LCM_RECALL_ADJACENT_REPLY` (the stored answer placed behind the best hit and behind hits that are questions).
+  @@ADJ@@ To read what came after a message, use `lcm_load_session` with `anchor_store_id`.

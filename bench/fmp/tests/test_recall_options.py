@@ -73,7 +73,7 @@ def cli(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("option,expected", [
     ("recall_scan_max_rows=2", 2),
-    ("recall_adjacent_reply=YES", True), ("recall_fts_anchor=off", False),
+    ("recall_summary_event_time=YES", True), ("recall_fts_anchor=off", False),
     ("recall_scan_budget_s=0.25", 0.25),
     ("recall_arm_weights=fts=0.25,chunk=0", {"fts": 0.25, "summary": 1.0, "chunk": 0.0}),
 ])
@@ -87,7 +87,7 @@ def test_recall_option_parsing(cli, option, expected):
 
 @pytest.mark.parametrize("option", [
     "recall_missing=1", "fresh_tail_count=1", "recall_scan_max_rows=bad",
-    "recall_later_statements=2", "recall_adjacent_reply=maybe", "recall_scan_rows=bad",
+    "recall_later_statements=2", "recall_summary_event_time=maybe", "recall_scan_rows=bad",
     "recall_delivery_order=time", "recall_arm_weights=fts=bad", "recall_scan_rows=",
     "recall_scan_max_rows", "recall_query_timeout_s=bad",
     "recall_query_timeout_s=nan", "recall_scan_budget_s=inf", "recall_delivery_unit=session",
@@ -168,12 +168,12 @@ def test_recall_option_judge_matches_and_cli_error(cli, monkeypatch, capsys):
 @pytest.mark.parametrize("cross_commit", [False, True])
 def test_recall_option_score_axis(tmp_path, cross_commit):
     paths = [arm(tmp_path, f"{i}-{j}", commit, [bool(j)], harness_tree_sha256="same",
-                 **({"recall_options": {"recall_scan_max_rows": 2, "recall_adjacent_reply": True}} if j else {}))
+                 **({"recall_options": {"recall_scan_max_rows": 2, "recall_summary_event_time": True}} if j else {}))
              for i, commit in enumerate(COMMITS if cross_commit else COMMITS[:1]) for j in range(2)]
     report = score.score(paths, tmp_path / "score", pair_across_commits=cross_commit)
     assert len(report["arms"]) == len(paths)
     assert len(report["paired"]) == (2 if cross_commit else 1)
-    assert sum("/opt:recall_adjacent_reply=true,recall_scan_max_rows=2" in name
+    assert sum("/opt:recall_scan_max_rows=2,recall_summary_event_time=true" in name
                for name in report["arms"]) == len(paths) // 2
     assert "recall_options" in score.IDENTITY
     manifest = paths[1] / "run-manifest.json"
