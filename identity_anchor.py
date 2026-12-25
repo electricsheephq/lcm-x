@@ -127,9 +127,15 @@ def _host_media_forms(content: str) -> list:
 
 def _host_media_grown(stored: str, shown: str) -> bool:
     """``shown`` is the picture or sound message ``stored`` with text parts more at its end: Hermes adds there what a memory
-    or a plugin says for this turn (``_append_multimodal_context``). To plain text it adds that in a field LCM never stores."""
-    if not (stored.startswith("[{") and shown.startswith("[{") and _host_media_forms(stored)):
+    or a plugin says for this turn (``_append_multimodal_context``). To plain text it adds that in a field LCM never stores.
+    In the saved text such a part follows the last mark on the next line; a blank line there means that Hermes joined another
+    message of the person to this one, and that is new."""
+    forms = _host_media_forms(stored)
+    if not forms:
         return False
+    if not shown.startswith("[{"):
+        return any(isinstance(form, str) and form.endswith("]") and shown.startswith(form + "\n")
+                   and shown[len(form) + 1:len(form) + 2].strip() for form in forms)
     old, new = json.loads(stored), json.loads(shown)
     return len(new) > len(old) and new[:len(old)] == old and all(
         isinstance(part, dict) and part.get("type") == "text" for part in new[len(old):])

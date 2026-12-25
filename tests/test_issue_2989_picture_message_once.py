@@ -116,6 +116,35 @@ def test_the_added_text_stays_known_and_kept(tmp_path):
         assert engine._host_rewrite_override_content(engine._store.get_batch([3])[3]) == later
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+def test_the_added_text_in_the_saved_form_is_no_new_message(tmp_path, restart):
+    """The picture was stored before the text was added, and the list first shows it as saved text."""
+    first = [*OPENING, row(3, asked("look", 1)), ANSWER]
+    later = [*OPENING, row(3, saved("look", 1) + "\nRemembered: two cats."), ANSWER]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+        before = stored(engine)
+        if not restart:
+            turn(engine, later, row(5, "and now?"))
+    with opened(tmp_path) as engine:
+        messages = turn(engine, later, row(5, "and now?"))
+        assert stored(engine) == [*before, "and now?"]
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+def test_a_message_that_hermes_joined_to_a_picture_is_not_lost(tmp_path, restart):
+    """A turn that failed leaves no answer: Hermes joins the next message to the picture's text with a blank line."""
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)))
+        if not restart:
+            turn(engine, OPENING, row(3, saved("look", 1) + "\n\nand the dog?"), row(6, "a dog", "assistant"))
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, saved("look", 1) + "\n\nand the dog?"), row(6, "a dog", "assistant"))
+        assert sum("and the dog?" in content for content in stored(engine)) == 1
+
+
 def test_the_answers_behind_a_picture_are_stored_once_without_ids(tmp_path):
     """A host without ids, or ids switched off: Hermes' saved rows have a time that the answers did not have when they came."""
     answers = [{"role": "assistant", "content": f"answer {n}"} for n in range(6)]
@@ -149,7 +178,7 @@ def test_two_pictures_with_the_same_words_stay_two(tmp_path):
     "other words": row(3, saved("look here", 1)),
     "another picture": row(3, saved("look", 2)),
     "a picture less": row(3, "look\n\n[Image attached at: /m/1.png]"),
-    "more words behind it": row(3, saved("look", 1) + "\nand another thing"),
+    "more words behind it": row(3, saved("look", 1) + "\n\nand another thing"),
     "another time": row(3.5, saved("look", 1), uid="uid-0003b"),
 }.items(), ids=lambda value: value if isinstance(value, str) else "")
 def test_any_other_difference_is_stored(tmp_path, name, later):
