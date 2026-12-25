@@ -283,7 +283,8 @@ def test_step(week: dict[str, Any], step: Any) -> None:
         places = {text: _place(week["last"]["answers"]["decision"], said) for text, said in (("new", life.NEW), ("old", life.OLD))}
         seen.insert(0, told := f"told for the 19th: {_told(week)}, days of the plumber: {_plumber_days(week)}, "
                                f"{week['branch']['copied']}, places of the decision: {places}")
-        assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN; {told}\n{REPEAT}"
+        assert not works, (f"{name} works now. Was that the aim of this change? Then take it out of KNOWN and lower MOST_KNOWN. If not, "
+                           f"something else has changed the answer, such as a search page in the wrong order; {told}\n{REPEAT}")
         assert fault(week), "\n".join([f"{name} fails, but not as known ({issue})", *seen])
         pytest.xfail(f"{issue}; {told}")
     assert works, "\n".join([f"{name}: {step.__doc__ or ''}", *seen])
