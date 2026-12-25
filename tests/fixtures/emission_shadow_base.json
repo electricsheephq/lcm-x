@@ -212,6 +212,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -633,6 +637,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -880,6 +888,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -1119,6 +1131,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -1483,6 +1499,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -1757,6 +1777,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -2171,6 +2195,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -2434,6 +2462,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -2671,6 +2703,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3048,6 +3084,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3442,6 +3482,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3839,6 +3883,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -4234,6 +4282,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -4471,6 +4523,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -4833,6 +4889,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -5079,6 +5139,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -5442,6 +5506,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -5889,6 +5957,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -6211,6 +6283,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -6620,6 +6696,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -6982,6 +7062,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -7226,6 +7310,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -7649,6 +7737,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -7896,6 +7988,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -8135,6 +8231,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -8499,6 +8599,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -8773,6 +8877,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -9187,6 +9295,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -9450,6 +9562,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -9687,6 +9803,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -10064,6 +10184,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -10458,6 +10582,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -10855,6 +10983,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11250,6 +11382,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11487,6 +11623,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -11849,6 +11989,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -12095,6 +12239,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -12486,6 +12634,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -12933,6 +13085,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -13255,6 +13411,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -13664,6 +13824,10 @@
           "1"
         ],
         [
+          "local_day_zone",
+          "UTC"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -14024,6 +14188,10 @@
         [
           "rollup_first_level_store",
           "1"
+        ],
+        [
+          "local_day_zone",
+          "UTC"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",

@@ -90,7 +90,7 @@ from . import expand_tools as _expand_tools
 from .presets import preset_status_payload
 from . import recent as _recent
 from .retrieval_context import RetrievalContext
-from .rollup_periods import RollupCalendar
+from .rollup_periods import UTC_CALENDAR, RollupCalendar, engine_calendar
 from .summary_prefix import COVER_NOTE_PREFIX, is_cover_note
 from .retrieval_core import (
     _hit_identity,
@@ -413,9 +413,9 @@ def _parse_optional_timestamp(value: Any, name: str) -> tuple[float | None, str 
 
 
 def _parse_search_time_bounds(
-    args: Dict[str, Any], config: Any,
+    args: Dict[str, Any], engine: Any,
 ) -> tuple[float | None, float | None, str | None, str | None]:
-    calendar = RollupCalendar.from_config(config)
+    calendar = engine_calendar(engine)
     zone = None
     bounds = []
     for name in ("time_from", "time_to"):
@@ -1566,7 +1566,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return json.dumps({"error": role_error})
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     summary_filter_active = role is not None or conversation_id is not None
@@ -2646,7 +2646,7 @@ def _lcm_grep_semantic(
     role, role_error = _parse_grep_role(args.get("role"))
     if role_error:
         return {"error": role_error}
-    time_from, time_to, _, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, _, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return {"error": time_error}
 
@@ -3999,21 +3999,27 @@ def _lcm_recall_event_time(stored: dict[str, Any] | None) -> dict[str, str]:
     return fields
 
 
-def _lcm_recall_stored_date(row: dict[str, Any]) -> dict[str, str]:
-    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's."""
+def _lcm_recall_stored_date(row: dict[str, Any], calendar: RollupCalendar = UTC_CALENDAR) -> dict[str, str]:
+    """The day LCM stored a hit that shows no event date: an old value without any date reads as today's.
+
+    It is a day of ``calendar``, as a plain date in ``time_from`` and ``time_to`` is.
+    """
     stored = _normalize_observed_at(row.get("timestamp"))
     # Before 2000: an import takes any number as a time, and a machine without a clock starts in 1970.
     if stored is None or stored < 946_684_800 or any(key in row for key in recall_delivery._EVENT_TIME_KEYS):
         return {}
-    return {"stored": datetime.fromtimestamp(stored, tz=timezone.utc).strftime("%Y-%m-%d")}
+    try:
+        return {"stored": calendar.day(stored).isoformat()}
+    except OverflowError:  # The last hours of year 9999: east of UTC they have no date any more.
+        return {}
 
 
-def _lcm_recall_with_stored_dates(encoded: str, *, ensure_ascii: bool) -> str:
+def _lcm_recall_with_stored_dates(encoded: str, calendar: RollupCalendar = UTC_CALENDAR, *, ensure_ascii: bool) -> str:
     """Add the stored dates to a finished answer, best hit first, while it has room; no hit ever leaves for them."""
     response = json.loads(encoded)
     room = (_LCM_RECALL_RESPONSE_CHAR_CAP - len(encoded)) // len(', "stored": "2026-07-03"')
     for hit in response["hits"]:
-        if room > 0 and (stored := _lcm_recall_stored_date(hit)):
+        if room > 0 and (stored := _lcm_recall_stored_date(hit, calendar)):
             hit.update(stored)
             room -= 1
     return json.dumps(response, ensure_ascii=ensure_ascii)
@@ -5707,7 +5713,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     if not query:
         return json.dumps({"error": "No query provided"})
 
-    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, getattr(engine, "_config", None))
+    time_from, time_to, time_zone, time_error = _parse_search_time_bounds(args, engine)
     if time_error:
         return json.dumps({"error": time_error})
     time_window = (
@@ -6377,7 +6383,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
             allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
             event_time_fields=_lcm_recall_event_time,
-            stored_date=_lcm_recall_stored_date if dispatch_timings is not None else None,
+            stored_date=partial(_lcm_recall_stored_date, calendar=engine_calendar(engine))
+            if dispatch_timings is not None else None,
             occurrence=include_occurrence_time,
             summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
@@ -6462,7 +6469,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         encoded = json.dumps(response, ensure_ascii=detail == "snippets")
         result = encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
     if dispatch_timings is not None:
-        result = _lcm_recall_with_stored_dates(result, ensure_ascii=detail == "snippets")
+        result = _lcm_recall_with_stored_dates(result, engine_calendar(engine), ensure_ascii=detail == "snippets")
     return result
 
 

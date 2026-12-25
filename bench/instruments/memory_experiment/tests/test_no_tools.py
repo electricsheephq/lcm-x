@@ -296,6 +296,7 @@ def test_the_list_of_the_products_own_fields_is_whole():
     """Every field name of the product that ends like a hint or a note is one S looks at, or a known other."""
     others = {"rebuild_hint", "setup_hint",                   # name a command of the person's, no tool
               "closing_hint", "no_hint",                      # reasons of a refused summary, never an answer's field
+              "time_zone_note",                               # says which zone can't be loaded, names no tool
               "add_note", "supersede_note", "overflow_note"}  # two operations on entities and a kind of message
     found = {name for path in PRODUCT.glob("*.py") for name in re.findall(
         r"""["'](\w+_(?:hint|note)|load_rest)["']""", path.read_text(encoding="utf-8"))}
