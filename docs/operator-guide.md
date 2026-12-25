@@ -855,7 +855,7 @@ It takes the first of these that it finds:
 `/lcm rollups` shows the zone and where it comes from, for example ``days: Asia/Bangkok (from Hermes' `timezone`)``.
 
 **To change it,** set `timezone` in Hermes' `config.yaml`, for example `timezone: Asia/Bangkok`, and restart Hermes.
-The store takes the new zone when Hermes opens it, once per start. All processes that use the store then count in the
+If you have set `LCM_SUMMARY_TIME_ZONE`, change that instead, because it goes first. The store takes the new zone when Hermes opens it, once per start. All processes that use the store then count in the
 new days, also those that still run with the old setting. A new zone costs about one model call for each day, week and
 month with content, because the rollups are built again. A zone that LCM-X only found on the machine never changes the
 store: a laptop that travels keeps its days. For UTC days set `LCM_LOCAL_DAYS=false`.
