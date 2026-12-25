@@ -129,7 +129,7 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
 _OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
-_OPENED_OUTPUT = '{"externalized_ref":'  # how an answer begins that opens a saved output
+_OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
@@ -151,7 +151,7 @@ def is_own_answer(row: Mapping[str, Any]) -> bool:
     name = row.get("tool_name") or ""
     return row.get("role", "tool") == "tool" and (
         name in _OWN_TOOL_NAMES or name.startswith("mcp_") and any(name[4:].endswith(f"_{own}") for own in _OWN_TOOL_NAMES)
-    ) and not (row.get("content") or "").startswith(_OPENED_OUTPUT)
+    ) and _OPENED_OUTPUT not in (row.get("content") or "")[:40]
 
 
 def _own_answer_sql(prefix: str = "") -> str:
@@ -162,7 +162,7 @@ def _own_answer_sql(prefix: str = "") -> str:
     return (f"CASE WHEN {prefix}role IS NOT 'tool' OR {name} IS NULL THEN 0 "
             f"WHEN NOT ({name} IN ({', '.join(repr(own) for own in names)}) "
             f"OR {name} GLOB 'mcp_*' AND ({' OR '.join(served + own + chr(39) for own in names)})) THEN 0 "
-            f"ELSE substr({prefix}content, 1, {len(_OPENED_OUTPUT)}) IS NOT '{_OPENED_OUTPUT}' END")
+            f"ELSE ifnull(instr(substr({prefix}content, 1, 40), '{_OPENED_OUTPUT}'), 0) = 0 END")
 
 
 def _message_event_time_trusted_sql(prefix: str = "") -> str:

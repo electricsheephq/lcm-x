@@ -182,6 +182,13 @@ def _combined_result_sort_key(result: dict[str, Any], sort: str) -> tuple:
         return (own, rank_tier, -sort_timestamp, type_bias, role_bias, rank_value, 0.0, float("inf"))
     return (own, rank_tier, -sort_timestamp, type_bias, 0, rank_value, 0.0, role_bias)
 
+
+def _found_every_word(answer: str, operands: list[str]) -> bool:
+    """Whether an own answer holds the words in what it found, not only in the question it repeats."""
+    found = re.sub(r'query\\*": \\*".*?\\*"[,}]', "", answer).casefold()
+    return all(word.strip('"*').casefold() in found for word in operands)
+
+
 def _require_engine(kwargs: Dict[str, Any]) -> "LCMEngine | None":
     engine = kwargs.get("engine")
     return engine if engine is not None else None
@@ -1619,6 +1626,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     )
                     if role is None and is_own_answer(hit):
                         results[-1]["tool_name"] = hit["tool_name"]
+                        if args.get("_payload_any_term_stash"):
+                            results[-1]["_found"] = _found_every_word(hit.get("content") or "", agent_grep_operands(query)[2])
                     if args.get("mode") == "recall":
                         if "_like_excerpt" in hit:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
@@ -2987,6 +2996,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         # An own answer repeats the question it was asked, so it can hold every word when no message does.
         first_hits = payload.get("results") or []
         only_own = bool(first_hits) and is_own_answer(first_hits[0])  # they stand last
+        kept = [hit for hit in first_hits if hit.pop("_found", False)][:1]
         if (
             (payload.get("total_results") == 0 or only_own) and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
@@ -3025,9 +3035,10 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                     retried_payload["results"] = sorted(
                         retried_payload["results"] + hits, key=is_own_answer)[:retried_payload["limit"]]
             page = retried_payload.get("results")
-            if only_own and isinstance(page, list) and retried_payload["limit"] > 1 and not any(map(is_own_answer, page)):
-                # The best row with every word keeps the last place: what it was copied from may be out of this search's reach.
-                page[retried_payload["limit"] - 1:] = first_hits[:1]
+            if only_own and kept and isinstance(page, list) and retried_payload["limit"] > 1 and (
+                    kept[0]["store_id"] not in {hit.get("store_id") for hit in page}):
+                # The answer that found every word keeps the last place: its source may be out of this search's reach.
+                page[retried_payload["limit"] - 1:] = kept
                 retried_payload["total_results"] = max(retried_payload["total_results"], len(page))
             payload = retried_payload
             payload["query"] = query

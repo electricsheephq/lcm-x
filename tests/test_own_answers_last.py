@@ -188,6 +188,13 @@ def test_the_only_row_with_every_word_keeps_the_last_place_when_it_is_an_own_ans
     hits = ask(engine, "lcm_grep", "spare key shed")
     assert len(hits) == 10 and {hit["store_id"] for hit in hits[:9]} <= set(others) and hits[9]["store_id"] in own
     assert ask(engine, "lcm_grep", "spare key shed", limit=1)[0]["store_id"] in others
+    for _ in range(12):  # answers that only repeat the question do not take that place
+        engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "content": json.dumps(
+            {"query": "spare key shed", "results": [{"snippet": "key number 3"}]})})
+    crowd(engine, 5, "key")
+    for sort in ("relevance", "hybrid", None):
+        hits = ask(engine, "lcm_grep", "spare key shed", limit=20, **({"sort": sort} if sort else {}))
+        assert set(own) & {hit["store_id"] for hit in hits} and not any("_found" in hit for hit in hits)
 
 
 @pytest.mark.parametrize("name", ["lcm_expand", "mcp__lcm-x__lcm_expand"])
@@ -199,11 +206,25 @@ def test_an_opened_saved_output_is_found_like_the_output_itself(engine, name):
     ref = extract_externalized_ref(engine._store.get(stub)["content"])
     opened = engine.handle_tool_call("lcm_expand", {"externalized_ref": ref, "max_tokens": 400, "content_offset": 83_500})
     assert "zirconium valve failed" in opened
-    only = engine._store.append("now", {"role": "tool", "tool_name": name, "tool_call_id": "call_2", "content": opened})
+    only = engine._store.append("now", {"role": "tool", "tool_name": name, "tool_call_id": "call_2",
+                                        "content": opened if name == "lcm_expand" else json.dumps({"result": opened})})
     engine._store.append_batch("now", [{"role": "user", "content": f"The valve number {number}."} for number in range(12)])
     crowd(engine, 2, "zirconium valve failed")
     for tool in ("lcm_grep", "lcm_recall"):
         assert ask(engine, tool, "zirconium valve failed")[0]["store_id"] == only
+
+
+def test_the_kept_place_survives_the_same_question_asked_again_and_again(engine):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    engine._store.append_batch("now", [{"role": "user", "content": f"The valve number {number}."} for number in range(12)])
+    engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "content": json.dumps(
+        {"query": "error", "results": [{"type": "externalized", "snippet": "error: zirconium valve failed"}]})})
+    for number in range(9):  # with ten newer answers to the same question the first try's page ends before it
+        answer = engine.handle_tool_call("lcm_grep", {"query": "zirconium valve", **({"sort": "recency"} if number % 2 else {})})
+        results = json.loads(answer)["results"]
+        assert len(results) == 10 and "valve" in results[0]["snippet"], number
+        assert "zirconium" in engine._store.get(results[-1]["store_id"])["content"], number
+        engine._store.append("now", {"role": "tool", "tool_name": "lcm_grep", "content": answer})
 
 
 def test_an_id_that_only_an_own_answer_holds_is_searched_in_its_words(engine):
@@ -361,8 +382,9 @@ NAMES = [None, "", "terminal", "lcm_recall", "lcm_status", "lcm_of", "xlcm_recal
 
 def test_the_rule_in_sql_and_in_python_is_one(engine):
     opened = json.dumps({"externalized_ref": "a.json", "content": "text"})
+    wrapped = json.dumps({"result": opened})  # how Hermes stores an answer that came through MCP
     rows = [{"role": role, "tool_name": name, "content": text}
-            for name in NAMES for role in ("tool", "assistant", "user") for text in ("text", "", None, opened)]
+            for name in NAMES for role in ("tool", "assistant", "user") for text in ("text", "", None, opened, wrapped)]
     for row in rows:
         for prefix in ("", "m."):
             in_sql = engine._store._conn.execute(
@@ -370,5 +392,5 @@ def test_the_rule_in_sql_and_in_python_is_one(engine):
             assert in_sql == is_own_answer(row), row
     assert {row["tool_name"] for row in rows if is_own_answer(row)} == {
         "lcm_recall", "lcm_status", "mcp__lcm__lcm_recall", "mcp_lcm_lcm_grep", "mcp__lcm-x__lcm_expand", "mcp__lcm_grep"}
-    assert not any(is_own_answer(row) for row in rows if row["content"] == opened)
+    assert not any(is_own_answer(row) for row in rows if row["content"] in (opened, wrapped))
     assert all(is_own_answer({"role": "tool", "tool_name": spec.name}) for spec in TOOL_REGISTRY)
