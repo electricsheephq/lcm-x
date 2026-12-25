@@ -332,11 +332,42 @@ def test_a_narrow_range_is_scanned_and_misses_nothing(many, monkeypatch, narrow)
     store, found = many._store, lambda text: [hit["store_id"] for hit in many._store.search(**{**QUESTION, "query": text, "limit": 50}, **narrow)]
     if "session_id" in narrow:
         assert found("小明 OR 大阪") == [502, 503]  # both words before one
+        assert found("PR OR 辞") == [505]
         assert found("PR OR 小") == [505, 504, 502] and store._last_fts_index == "plain"  # PRINT is another word
     else:
         assert 501 in found("小明 OR 辞职") and found("小明 OR 辞职")[0] == 501
         assert store.search(**{**QUESTION, "query": "辞职"}, **narrow)[0]["snippet"] == "小明辞职了，下周走"
         assert len(found("小明")) == {490.0: 12, 495.0: 6}[narrow["time_from"] - 1_750_000_000]
+
+
+def test_the_range_of_a_question_is_counted_with_both_its_ends(many):
+    late = {"time_from": 1_750_000_490.0}
+    assert many._store._trigram_range(**late) == (491, 501, 11)
+    assert many._store._trigram_range(**late, time_to=1_750_000_495.0) == (491, 496, 6)
+    assert many._store._trigram_range(session_id="earlier")[2] == 501 and many._store._trigram_range()[2] == float("inf")
+
+
+def test_the_index_is_asked_between_the_ends_of_the_range(many, monkeypatch):
+    monkeypatch.setattr("hermes_lcm.store._SCAN_LOOKS", 0)
+    statements = []
+    many._store.connection.set_trace_callback(statements.append)
+    assert many._store.search("小明 OR 了0", allow_operators=True, stemmed=True, sort="relevance", time_from=1_750_000_490.0)
+    asked = [sql for sql in statements if "MATCH" in sql and "messages_fts_tri fts" in sql]
+    assert asked and all("BETWEEN 491 AND 501" in sql for sql in asked)
+
+
+def test_the_scan_ranks_a_rare_word_before_common_ones(engine):
+    fill(engine._store, "大阪", *["天气"] * 5)
+    hits = engine._store.search("大阪 OR 天气", session_id="earlier", allow_operators=True, stemmed=True, sort="relevance")
+    assert engine._store._last_fts_index == "plain" and [hit["store_id"] for hit in hits][:2] == [1, 6]
+
+
+def test_recall_gives_the_scan_its_time_limit(many, monkeypatch):
+    seen, real = [], MessageStore._scan_for_pieces
+    monkeypatch.setattr(MessageStore, "_scan_for_pieces",
+                        lambda store, *a, **k: seen.append(store.search_deadline - boot.time.monotonic()) or real(store, *a, **k))
+    assert json.loads(many.handle_tool_call("lcm_recall", {"query": "小明", "time_from": "2025-06-15T15:14:00Z"}))["hits"]
+    assert len(seen) == 1 and 0 < seen[0] <= 8
 
 
 def test_the_scan_reads_its_messages_in_packed_pages(many, monkeypatch):
