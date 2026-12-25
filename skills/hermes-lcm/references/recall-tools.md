@@ -229,8 +229,8 @@ there is room, then the person's words, the answers, and more of each. A gap say
 how much it leaves out, a shortened message how many characters.
 `messages_left_out` and `messages_shortened` count both, and `omitted` counts the
 messages left out. If everything stands there, no `load_rest` is given. If the
-section has a `coverage_proof`, not all messages were read: the first line says so,
-and there is no `messages_left_out`.
+section has a `coverage_proof`, perhaps not all messages were read: the first line
+says so, there is no `messages_left_out`, and `omitted` doesn't count what is missing.
 When `uncovered.load_rest` is present, follow its named `lcm_load_session` calls
 with the supplied `session_id`, `time_from` and `time_to`. Page with `next_cursor`
 as `after_store_id` until done. Each call reads a range in one session and may
