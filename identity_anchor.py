@@ -1627,6 +1627,8 @@ class IdentityAnchorMixin:
             if message.get("role") == "user" and stamp is not None and _MEDIA_MARK_RE.search(
                     normalize_content_value(message.get("content")) or ""):
                 asked[stamp] = message
+        if not asked:
+            return
         try:
             rows = self._store.find_rows_by_observed_at(
                 str(self._conversation_id or ""), [str(self._session_id), *self._identity_anchor_chain()], sorted(asked))
@@ -1642,24 +1644,22 @@ class IdentityAnchorMixin:
             self._raise_ingest_busy(exc)
             logger.warning("LCM picture messages could not be compared (%s); storing them as before", type(exc).__name__)
 
-    def _identity_anchor_same_uid(self, message, row, store=None, *, own_row=None) -> bool:
-        """False only when both sides have host ids and they differ. ``own_row``: ``message`` is that stored row itself."""
+    def _identity_anchor_same_uid(self, message, row) -> bool:
+        """False only when both sides have host ids and they differ."""
         from .config import host_message_uid_mode
         from .host_uid import _valid_uid
 
         uid = message.get("message_uid")
-        if host_message_uid_mode() == "off" or own_row is None and not _valid_uid(uid):
+        if not _valid_uid(uid) or host_message_uid_mode() == "off":
             return True
         try:
             lineage, _problem = self._host_uid_lineage_key()
-            bound = (self._store if store is None else store).host_uid_uids_of_stores(
-                lineage, [row["store_id"], *([] if own_row is None else [own_row])]) if lineage is not None else {}
+            bound = self._store.host_uid_uids_of_stores(lineage, [row["store_id"]]) if lineage is not None else {}
         except Exception as exc:
             self._raise_ingest_busy(exc)
             logger.warning("LCM picture message: its ids could not be read (%s); storing it as before", type(exc).__name__)
             return False
-        own, theirs = {uid} if own_row is None else bound.get(int(own_row)), bound.get(int(row["store_id"]))
-        return not own or not theirs or bool(own & theirs)
+        return uid in bound.get(int(row["store_id"]), {uid})
 
     def _identity_anchor_carrier_group(self, message, consumed) -> Optional[list]:
         """D-D plan (ii): H1 merged LCM's DAG-verified carrier (R8) with user rows: the remainder's one exact

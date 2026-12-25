@@ -60,8 +60,8 @@ def test_every_later_form_is_known(tmp_path):
 
 
 def test_hermes_cuts_what_the_other_test_says(tmp_path):
-    """The stand-in of ``test_issue_3907_tag_and_tool_picture_once`` does with its texts what Hermes does."""
-    from tests.test_issue_3907_tag_and_tool_picture_once import TEXTS, _sanitize
+    """The stand-in of ``test_issue_3907_memory_tag_once`` does with its texts what Hermes does."""
+    from tests.test_issue_3907_memory_tag_once import TEXTS, _sanitize
 
     python, src = HERMES
     completed = subprocess.run(

@@ -212,3 +212,16 @@ def test_the_picture_stays_stored_and_the_list_unchanged(tmp_path):
 @pytest.mark.parametrize("content", ["", "look", "[1, 2]", "[{", '[{"type": "text", "text": "a list, no picture"}]', '[{"type": ["image"]}]'])
 def test_a_message_without_pictures_has_no_other_form(content):
     assert _host_media_forms(content) == []
+
+
+@pytest.mark.parametrize("later_id, finds", [("uid-0003", True), ("uid-other", False), (None, True)],
+                         ids=["the same id", "another id", "no id"])
+def test_hermes_id_decides_before_the_form_of_a_picture(tmp_path, id_mode, later_id, finds):
+    """The later form of a picture stands for its row only where Hermes' id does not say otherwise. With ids off nobody asks it."""
+    later = {k: v for k, v in {**row(3, saved("look", 1)), "message_uid": later_id}.items() if v is not None}
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)), ANSWER)
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, later, ANSWER, row(5, "and now?"))
+        assert (saved("look", 1) not in stored(engine)) == (finds or id_mode == "off")
+        assert "and now?" in stored(engine)

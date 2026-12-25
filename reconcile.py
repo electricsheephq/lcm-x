@@ -649,13 +649,13 @@ def _strip_volatile_host_scaffolding(content: str) -> str:
     return content
 
 
-_HOST_LOAD_CUT_RE = re.compile(r"memory-context|is recalled memory context,", re.IGNORECASE)
+_HOST_CUT_RE = re.compile(r"memory-context|is recalled memory context,", re.IGNORECASE)
 
 
-def _host_loaded_text(content: str) -> str:
+def _host_cut_text(content: str) -> str:
     """The words of a user or assistant row as Hermes hands them back from its database: without its memory tags, the text
     between two of them and its memory note (#3907). Hermes' own function, so both sides of a comparison are cut alike."""
-    if not _HOST_LOAD_CUT_RE.search(content):
+    if not _HOST_CUT_RE.search(content):
         return content
     try:
         from session_rules.turns import sanitize_context
@@ -672,46 +672,12 @@ def _host_shown_text(role: str, content: str, head: Any = None) -> str:
     content = _strip_volatile_host_scaffolding(content)
     if role not in ("user", "assistant"):
         return content
-    cut = _host_loaded_text(content)
+    cut = _host_cut_text(content)
     if cut != content and isinstance(head, str) and content.startswith(head):
-        apart = _host_loaded_text(head) + _host_loaded_text(content[len(head):])
+        apart = _host_cut_text(head) + _host_cut_text(content[len(head):])
         if "".join(cut.split()) != "".join(apart.split()):
             return content
     return cut
-
-
-_SAVED_TOOL_MEDIA_ROWS = 2_048
-_TOOL_MEDIA_HASH = "\n[LCM tool media "
-# Hermes writes each mark on a line of its own; a result that quotes one in its text or in JSON has none.
-_TOOL_MEDIA_LINE_RE = re.compile(r"^\[(?:screenshot(?: detail=\w+)?|audio omitted:[^\]\n]*)\]$", re.MULTILINE)
-_TOOL_MEDIA_MARKS = ("[screenshot", "[audio omitted:")
-
-
-def _host_saved_tool_text(content: str) -> str:
-    """A tool result in text parts, as the text Hermes saves for it (#3907)."""
-    if not content.startswith(('[{"text"', '[{"type"')):
-        return content
-    try:
-        parts = json.loads(content)
-    except (ValueError, RecursionError):
-        return content
-    if all(isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str) for part in parts):
-        return "\n".join(part["text"] for part in parts) or content
-    return content
-
-
-def _may_hold_media(content: str) -> bool:
-    return content.startswith(("[{", "{")) and any(kind in content for kind in ('"image', '"input_', '"audio'))
-
-
-def _host_saved_tool_media(content: str) -> tuple[str, ...]:
-    """The texts Hermes saves for a tool result with a picture or a sound, () for any other result."""
-    if not _may_hold_media(content):
-        return ()
-    from .host_uid import _hermes_durable_image_text
-    from .identity_anchor import _host_media_forms
-
-    return (*(form for form in _host_media_forms(content)[:1]), *_hermes_durable_image_text(content))
 
 
 # Replay identities of rows that read no state are remembered, live and stored (#2856). The gate's kinds name
@@ -731,7 +697,6 @@ _REPLAY_IDENTITY_MEMO_GATE = (
     ("externalized", _EXTERNALIZED_REF_HEADS),
     ("ingest_placeholder", (_EXTERNALIZED_PLACEHOLDER_PREFIX,)),
     ("summary", (_SUMMARY_EXPAND_MARKER,)),
-    ("tool_media", _TOOL_MEDIA_MARKS),
     ("host_cut", ("memory-context", "is recalled memory context,")),
 )
 _REPLAY_IDENTITY_MEMO_MAX_ENTRIES = 65_536
@@ -1445,62 +1410,6 @@ class ReconcileMixin:
         candidates = [row for row in candidates if row[3]] or candidates
         return candidates[0][2] if len({row[2] for row in candidates}) == 1 else None
 
-    def _saved_tool_media_identity(self, msg: Dict[str, Any], content: str, *, stored_row: bool = False, store=None,
-                                   hermes_home=None, session_id=None, conversation_id=None) -> Optional[tuple]:
-        """#3907: the replay identity of the stored tool row whose picture or sound Hermes now shows as ``content``, else None.
-
-        As for a host-pruned row above: only this session's rows with its tool_call_id and a compatible tool name, only one
-        replay identity among those whose saved text this is, and never a row that Hermes knows under other ids only. Two
-        different pictures under one id keep the text its own identity. A new picture is never compared by its text, so it
-        cannot be taken for an older one with the same words. A copy of the text that an older release stored
-        (``stored_row``) is decided on the rows before it."""
-        target = {} if store is None else dict(store=store, hermes_home=hermes_home, session_id=session_id, conversation_id=conversation_id)
-        call_id, store = str(msg.get("tool_call_id") or ""), getattr(self, "_store", None) if store is None else store
-        session = getattr(self, "_session_id", None) if session_id is None else session_id
-        if not call_id or store is None or not session or not _TOOL_MEDIA_LINE_RE.search(content):
-            return None
-        conversation = str((msg.get("conversation_id") if stored_row else getattr(
-            self, "_conversation_id", None) if conversation_id is None else conversation_id) or "").strip()
-        tool_name = str(msg.get("tool_name") or msg.get("name") or "")
-        try:
-            before = int(msg["store_id"]) if stored_row else None
-            if stored_row and str(msg.get("session_id") or "") != session:
-                return None
-            # The rows are looked up again after any write; what a row holds is read once (its picture may be a large file).
-            generation = store.write_generation()
-            memo = None if target else getattr(self, "_saved_tool_media_rows", None)
-            if memo is None or memo[0] is not store:
-                memo = [store, generation, {}, {}]
-                if not target:
-                    self._saved_tool_media_rows = memo
-            if memo[1] != generation:
-                memo[1], memo[2] = generation, {}
-            key = (session, conversation, call_id, tool_name)
-            if key not in memo[2]:
-                rows = []
-                for row in store.find_session_tool_rows(session, call_id, conversation_id=conversation, tool_name=tool_name):
-                    raw = str(row.get("content") or "")
-                    if not raw.startswith("[Externalized tool output:") and not _may_hold_media(raw):
-                        continue
-                    if (held := memo[3].get((row["store_id"], raw))) is None:
-                        # Without this lookup: a row that only names a mark must not look for itself here.
-                        identity = ReconcileMixin._message_replay_identity_uncached(
-                            self, row, stored_row=True, allow_pruned_tool_alias=False, find_tool_media=False, **target)
-                        saved, mark, _hash = identity[1].rpartition(_TOOL_MEDIA_HASH)
-                        held = (identity, {saved, re.sub(r"\[screenshot detail=\w+\]", "[screenshot]", saved)} if mark else ())
-                        if mark or "[Externalized " not in identity[1]:  # not a file that is away this time
-                            memo[3][row["store_id"], raw] = held if mark else (None, ())
-                        if len(memo[3]) > _SAVED_TOOL_MEDIA_ROWS:  # FIFO-bounded
-                            del memo[3][next(iter(memo[3]))]
-                    rows.append((int(row["store_id"]), *held))
-                memo[2][key] = rows
-            found = {identity for store_id, identity, forms in memo[2][key]
-                     if content in forms and (before is None or store_id < before)
-                     and self._identity_anchor_same_uid(msg, {"store_id": store_id}, store, own_row=before)}
-        except Exception:  # an unreadable store proves nothing: the row keeps its own identity
-            return None
-        return found.pop() if len(found) == 1 else None
-
     def _message_replay_identity(
         self, msg: Dict[str, Any], *, stored_row: bool = False, with_host_rewrite: bool = False,
         strip_carrier: bool = True, allow_pruned_tool_alias: bool = True, store=None, hermes_home=None,
@@ -1580,7 +1489,7 @@ class ReconcileMixin:
     def _message_replay_identity_uncached(
         self, msg: Dict[str, Any], *, stored_row: bool = False, with_host_rewrite: bool = False,
         strip_carrier: bool = True, allow_pruned_tool_alias: bool = True, store=None, hermes_home=None,
-        session_id=None, conversation_id=None, find_tool_media: bool = True,
+        session_id=None, conversation_id=None,
     ) -> tuple[str, str, str, str, str]:
         role = str(msg.get("role") or "unknown")
         content = normalize_content_value(msg.get("content")) or ""
@@ -1593,11 +1502,6 @@ class ReconcileMixin:
                   if allow_pruned_tool_alias and content == _HERMES_PRUNED_TOOL_PLACEHOLDER else None)
         if pruned is not None:  # #773: likewise a host-pruned tool row (or its stored copy) is the row it cleared
             return pruned
-        media = (self._saved_tool_media_identity(msg, content, stored_row=stored_row,
-                    **(dict(store=store, hermes_home=hermes_home, session_id=session_id, conversation_id=conversation_id) if store is not None else {}))
-                 if find_tool_media and role == "tool" and any(mark in content for mark in _TOOL_MEDIA_MARKS) else None)
-        if media is not None:  # #3907: and the saved text of a tool's picture is the row that holds the picture
-            return media
         strip_payload = False
         # Opt-in: only occurrence/position-bound consumers read the override (#498).
         if stored_row and with_host_rewrite and role == "user":
@@ -1794,13 +1698,6 @@ class ReconcileMixin:
                     **(dict(store=store, session_id=session_id) if store is not None else {}))
             if quoted:
                 break
-        if role == "tool":
-            content = _host_saved_tool_text(content)
-            # Its fingerprint: the bytes decide, and the identity stays short. None where the bytes are not known in full (a
-            # secret taken out, a file that is away): what stands there instead must stay visible to the checks for it.
-            if ((saved := _host_saved_tool_media(content)) and _EXTERNALIZED_PLACEHOLDER_PREFIX not in content
-                    and not _has_lossy_sensitive_redaction(content)):
-                content = f"{saved[0]}{_TOOL_MEDIA_HASH}{hashlib.sha256(content.encode('utf-8', 'surrogatepass')).hexdigest()}]"
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
@@ -4664,10 +4561,10 @@ class ReconcileMixin:
             if incoming == stored:
                 continue
             role, content, call_id, _, name = incoming
-            shown, kept = (normalize_content_value(side.get("content")) or "" for side in (message, row))
             if (role != "tool" or not call_id or incoming[:4] != stored[:4] or bool(name) == bool(stored[4])
                     or content == _HERMES_PRUNED_TOOL_PLACEHOLDER
-                    or shown != kept or content != shown and _TOOL_MEDIA_HASH not in content):
+                    or content != (normalize_content_value(message.get("content")) or "")
+                    or content != (normalize_content_value(row.get("content")) or "")):
                 return False
             explicit = message if name else row
             if str(explicit.get("tool_name") or explicit.get("name") or "") != (name or stored[4]):
