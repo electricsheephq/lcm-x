@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import tools
+from hermes_lcm import schemas, tools
 from tests.test_issue_2225_reader_payload_search import Archive, payload_hits
 
 FACT = "relay pressure threshold tripped at quellenburg station"
@@ -323,3 +323,13 @@ def test_a_caller_cannot_set_the_private_switch(archive):
     archive.store.append("another", {"role": "tool", "tool_name": "lcm_grep", "tool_call_id": "c1",
                                      "content": json.dumps({"query": ASK, "results": ["x " * 7000]})})
     assert payload_hits(grep(archive, content_scope="externalized", _skip_own_answers=True))
+
+
+def test_a_model_that_writes_out_every_declared_default_finds_it_too(archive):
+    ref, _content = archive.save("old", output())
+    properties = schemas.LCM_GREP["parameters"]["properties"]
+    declared = {name: spec["default"] for name, spec in properties.items() if "default" in spec}
+    assert len(declared) > 3
+    result = grep(archive, **{**declared, "session_scope": "all"})
+    assert [hit["ref"] for hit in payload_hits(result)] == [ref]
+    assert not payload_hits(grep(archive, content_scope="history")), "asking for the history alone still reads no file"

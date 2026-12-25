@@ -1249,8 +1249,8 @@ Payload reads also include compression-rotation predecessors; node expansion can
 
 `lcm_grep` accepts
 `session_scope='all'` or `session_scope='session'` as an explicit opt-in for
-bounded archive search over rows already present in `lcm.db` (raw-message hits
-only). Once a session id is known, `lcm_load_session` can enumerate that
+bounded archive search over rows already present in `lcm.db`: raw messages and,
+when no message of another chat holds all the words, saved tool outputs. Once a session id is known, `lcm_load_session` can enumerate that
 session's raw transcript in chronological `store_id` pages without a search
 query. Use Hermes `session_search` for broad cross-session history outside the
 LCM database.

@@ -513,8 +513,7 @@ def test_reader_schema_advertises_its_own_content_scope(archive):
     scope = grep["inputSchema"]["properties"]["content_scope"]
     assert "default" not in scope and "session_scope 'all' or 'session'" in scope["description"]
     assert "active session" not in grep["inputSchema"]["properties"]["externalized_refs"]["description"]
-    # Hermes' own schema object is unchanged.
-    assert schemas.LCM_GREP["parameters"]["properties"]["content_scope"]["default"] == "history"
+    # Hermes' own schema object keeps its own text.
     assert "of the chats in session_scope" in schemas.LCM_GREP["parameters"]["properties"]["content_scope"]["description"]
 
 

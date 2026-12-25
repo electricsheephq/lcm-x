@@ -75,13 +75,13 @@ LCM_GREP = {
                 "type": "string",
                 "enum": ["history", "externalized", "both"],
                 "description": (
-                    "Content stores to search. 'history' (default) preserves current raw-message and summary behavior. "
+                    "Content stores to search. 'history' searches only messages and summaries. "
                     "'externalized' searches only saved tool outputs (externalized payloads) of the chats in session_scope; "
                     "with 'current' only those of the active chat, not of its sub-agents (use 'session' with their session_id). "
                     "'both' searches history and those payloads. Left out, a full_text search with session_scope='all' or 'session' "
-                    "searches the payloads too when no message of another chat holds all the words."
+                    "searches the payloads too when no message of another chat holds all the words; "
+                    "any other search without it searches only the history."
                 ),
-                "default": "history",
             },
             "externalized_refs": {
                 "type": "array",
