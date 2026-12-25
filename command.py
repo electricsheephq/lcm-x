@@ -2097,7 +2097,7 @@ def _rollups_status_text(engine) -> str:
         lines.append(
             f"note: these rollups are days of {status['time_zone']}; the configured zone is "
             f"{status['time_zone_configured']}"
-            + ("" if "automatic_builds" in status else "; the next maintenance pass rebuilds them")
+            + ("" if "automatic_builds" in status or engine_calendar(engine).unknown else "; the next maintenance pass rebuilds them")
         )
     if status["enabled"] and getattr(engine._config, "local_days", False) is None:
         lines.append(_own_days_line(engine))

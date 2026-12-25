@@ -632,7 +632,8 @@ def test_a_zone_this_machine_does_not_know_is_answered_in_utc_and_moves_nothing(
     assert "ready" not in _rollups_rebuild_text(["day", "2026-06-02"], h.engine())
     assert (_rows(h), _metadata(h.path)) == before and len(h.calls) == calls
     assert waiting and h.store.has_pending_invalidations()
-    assert "does not know Mars/Base" in _rollups_status_text(h.engine())
+    text = _rollups_status_text(h.engine())
+    assert "does not know Mars/Base" in text and "rebuilds them" not in text
 
 
 def test_an_older_release_and_back_again_costs_one_round_each_way(own):
