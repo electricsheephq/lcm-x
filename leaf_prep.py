@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional
 
 from . import prep_file, tokens
 from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
-from .dag import SummaryNode
+from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from .db_bootstrap import select_conversation_range
 from .externalize import _is_standalone_externalized_placeholder
 from .fresh_tail import resolve_fresh_tail_boundary, tool_group_safe_end
@@ -681,11 +681,11 @@ class _LeafPrep:
                     self._note_refused(key)
             return chain
 
-    def peek_leaf_chain(self, job: _Job) -> tuple[PreparedLeaf, ...]:
-        """Read the reachable chain without refreshing or pruning the cache."""
+    def peek_leaf_chain(self, job: _Job, frontier: Optional[int] = None) -> tuple[PreparedLeaf, ...]:
+        """Read the chain reachable from ``frontier``, or the job's, without refreshing or pruning the cache."""
         with self._condition:
             by_start = {leaf.start_frontier: leaf for leaf in self._cache.get(job.key, ())}
-            chain, cursor = [], job.frontier
+            chain, cursor = [], job.frontier if frontier is None else frontier
             while cursor in by_start:
                 leaf = by_start[cursor]
                 chain.append(leaf)
@@ -760,6 +760,10 @@ class _LeafPrep:
                         "prepared_merges",
                         "published_merges",
                         "dropped_merges",
+                        "late_leaf_kept",
+                        "late_leaf_dropped",
+                        "late_merge_kept",
+                        "late_merge_dropped",
                     )
                 },
                 "rejected": {
@@ -864,19 +868,46 @@ class _LeafPrep:
                     if self._generations.get(job.db_path, 0) == job.generation:
                         self._jobs.setdefault(job.key, job)
 
-    def _current(self, job: _Job, conn: sqlite3.Connection) -> bool:
-        """The job's binding and frontier still hold, and no shutdown/rebind intervened."""
+    def _frontier_now(self, job: _Job, conn: sqlite3.Connection) -> Optional[int]:
+        """The chat's frontier; None once the job's binding is gone or a shutdown/rebind intervened."""
         if self.generation(job.db_path) != job.generation:
-            return False
+            return None
         row = conn.execute(
             "SELECT current_session_id, current_frontier_store_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
             (job.conversation_id,),
         ).fetchone()
-        return (
-            row is not None
-            and str(row[0] or "") == job.session_id
-            and int(row[1] or 0) == job.frontier
-        )
+        return int(row[1] or 0) if row is not None and str(row[0] or "") == job.session_id else None
+
+    def _current(self, job: _Job, conn: sqlite3.Connection) -> bool:
+        """The job's binding and frontier still hold, and no shutdown/rebind intervened."""
+        return self._frontier_now(job, conn) == job.frontier
+
+    def _still_fits(self, job: _Job, work: PreparedLeaf | PreparedMerge, conn: sqlite3.Connection) -> bool:
+        """#3439: a compaction moved the frontier while ``work`` was being made. It is paid for, so it is kept if it still
+        fits: a leaf that starts where the ready leaves end, a merge whose sources all stand and are in no other merge.
+        Text, order, model and settings are checked where every prepared leaf and merge is checked, before its use."""
+        frontier, kind, reason = self._frontier_now(job, conn), "leaf", ""
+        if isinstance(work, PreparedMerge):
+            kind = "merge"
+        if frontier is None:
+            reason = "chat_closed_or_changed"
+        elif kind == "merge":
+            if work.level == 3:
+                reason = "last_resort_text"
+            else:
+                try:
+                    SummaryDAG.validate_condensation_sources(conn, SummaryNode(
+                        session_id=job.session_id, depth=work.source_depth + 1, source_ids=list(work.source_ids)), 0)
+                except CondensationPublicationRejected as exc:
+                    reason = exc.reason
+        else:
+            chain = self.peek_leaf_chain(job, frontier)
+            if work.start_frontier != (chain[-1].covered_end if chain else frontier):
+                reason = "compaction_went_past"
+        self._count(f"late_{kind}_{'dropped' if reason else 'kept'}")
+        logger.info("LCM background %s preparation ended after a compaction: conversation=%s outcome=%s",
+                    kind, job.conversation_id, reason or "kept")
+        return not reason
 
     def _guard(self, job: _Job):
         config = job.config
@@ -1046,7 +1077,8 @@ class _LeafPrep:
                 return
             finally:
                 self._call_slot.release()
-            if not self._current(job, conn):
+            merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
+            if not self._current(job, conn) and not self._still_fits(job, merge, conn):
                 return
             if level == 3:
                 with self._condition:
@@ -1060,7 +1092,6 @@ class _LeafPrep:
                     if job.key not in self._merge_recency:
                         self._touch_merge_state_locked(job.key)
                 continue
-            merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
             if self.cache_merge(job.db_path, job.conversation_id, job.generation, merge, _merges_kept(config)):
                 self._count("prepared_merges")
                 self.save_changed()
@@ -1438,11 +1469,14 @@ class _LeafPrep:
                 summary_tokens=count_tokens(result.summary),
                 **annotations,
             )
-            if not self._current(job, conn):
-                return  # D-9: the binding or frontier moved while the call ran
+            late = not self._current(job, conn)  # D-9: the binding or frontier moved while the call ran
+            if late and not self._still_fits(job, leaf, conn):
+                return
             if not self._cache_leaf(job, leaf):
                 return
             self.save_changed()
+            if late:
+                return  # this job's picture of the chat is old; the next turn's job goes on behind the leaf
             for message in result.chunk:
                 saved_tools.pop(id(message), None)
             chain.append(leaf)

@@ -130,6 +130,14 @@ up to eight merges instead of four, and plans behind a group that still waits
 for a leaf, so deeper merges are prepared too. A sweep that used no prepared
 leaf, a forced one and one with a focus topic work as before.
 
+A compaction can run while the worker waits for the model. What is finished
+then is kept if it still fits (`_still_fits`): a leaf that starts exactly where
+the ready leaves end, or at the frontier when none is ready; a merge whose
+sources all stand and are in no other merge. The session and the database
+generation must be the same as at the start of the job. Text, order, model and
+settings are checked before use, as for every prepared leaf and merge. The job
+then ends, and the next turn's job starts from the new frontier.
+
 ### Between turns
 
 ```mermaid
