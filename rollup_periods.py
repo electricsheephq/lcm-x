@@ -385,7 +385,7 @@ def stored_day_zone(connection) -> str | None:
 def _machine_zone() -> str:
     """The name of the zone this process's clock runs in, or an empty string."""
     now = datetime.now(timezone.utc)
-    for read in (lambda: os.environ["TZ"], lambda: os.readlink("/etc/localtime").partition("zoneinfo/")[2]):
+    for read in (lambda: os.environ["TZ"].removeprefix(":"), lambda: os.readlink("/etc/localtime").partition("zoneinfo/")[2]):
         with suppress(Exception):
             name = read()
             if now.astimezone(ZoneInfo(name)).utcoffset() == now.astimezone().utcoffset():
@@ -396,7 +396,7 @@ def _machine_zone() -> str:
 def host_zone(config) -> tuple[str, str]:
     """The zone of Hermes' clock and its source; only the sources in ``SET_ZONE_SOURCES`` were set by somebody."""
     name, source = getattr(config, "summary_time_zone", "UTC"), SET_ZONE_SOURCES[0]
-    if name == "UTC" and lcm_env_get("LCM_SUMMARY_TIME_ZONE") != "UTC":  # Not set, or a wrong name.
+    if name == "UTC" and lcm_env_get("LCM_SUMMARY_TIME_ZONE", "").strip() != "UTC":  # Not set, or a wrong name.
         name = None
         with suppress(Exception):  # Hermes is not there, or an older one.
             import hermes_time

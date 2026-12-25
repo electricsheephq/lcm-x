@@ -99,6 +99,7 @@ def _say(engine, text="Notebook entry.", stamp=None):
     (TYO, BKK, NYC, (TYO, "LCM_SUMMARY_TIME_ZONE")),
     ("UTC", BKK, NYC, ("UTC", "LCM_SUMMARY_TIME_ZONE")),
     (" ", BKK, NYC, (BKK, HERMES)),
+    (" UTC ", BKK, NYC, ("UTC", "LCM_SUMMARY_TIME_ZONE")),
     (None, BKK, NYC, (BKK, HERMES)),
     ("Mars/Base", BKK, NYC, (BKK, HERMES)),
     (None, "Etc/UTC", NYC, ("UTC", HERMES)),
@@ -136,6 +137,7 @@ def test_without_hermes_the_machine_decides(host, monkeypatch, module):
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="the process clock follows TZ only with tzset")
 @pytest.mark.parametrize(("tz", "link", "expected"), [
     (NYC, "/usr/share/zoneinfo/Asia/Bangkok", NYC),                        # TZ is a name
+    (":" + NYC, None, NYC),                                                # the same, as POSIX allows it
     ("<+07>-7", "/var/db/timezone/zoneinfo/Asia/Bangkok", BKK),            # TZ is none; the link fits the clock
     ("<+07>-7", "../usr/share/zoneinfo/Asia/Tokyo", ""),                   # the link does not fit the clock
     ("<+07>-7", "/etc/some-file", ""), ("<+07>-7", None, ""),              # no name, no link
