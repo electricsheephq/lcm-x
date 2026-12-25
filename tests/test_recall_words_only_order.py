@@ -140,11 +140,15 @@ def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(fro
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 9_999)  # the answer prints it: keep four digits
     args = {"query": QUESTION, "detail": detail}
     plain = tools.lcm_recall(args, engine=frozen)
-    full = len(frozen.handle_tool_call("lcm_recall", args))
+
+    def counted(answer):  # snippets count a \uXXXX code for a letter that is sent as itself
+        return len(json.dumps(json.loads(answer), ensure_ascii=detail == "snippets"))
+
+    full = counted(frozen.handle_tool_call("lcm_recall", args))
     for cap in (full, full - 1, full - 100, len(plain)):
         monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
         own = frozen.handle_tool_call("lcm_recall", args)
-        assert len(own) <= cap and own.count('"stored"') == 8 - (full - cap + 23) // 24
+        assert len(own) <= counted(own) <= cap and own.count('"stored"') == 8 - (full - cap + 23) // 24
         assert json.loads(bare(own))["hits"] == json.loads(plain)["hits"]
 
 
@@ -308,3 +312,10 @@ def test_settings_a_person_set_still_win(engine):
     here = [next(hit["score"] for hit in own_call(engine, scope_bias=bias)["hits"] if hit["session_id"] == "now")
             for bias in (0.0, 1.0)]
     assert here[1] == pytest.approx(2 * here[0], abs=2e-6)
+
+
+def test_a_hit_that_shows_its_event_date_takes_no_room_from_the_next(monkeypatch):
+    encoded = json.dumps({"hits": [{"timestamp": 1.0e9, "event_time": "2001-09-01T00:00:00Z"}, {"timestamp": 1.0e9}, {"timestamp": 1.0e9}]})
+    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(encoded) + 24)
+    hits = json.loads(tools._lcm_recall_with_stored_dates(encoded, ensure_ascii=True))["hits"]
+    assert ["stored" in hit for hit in hits] == [False, True, False]

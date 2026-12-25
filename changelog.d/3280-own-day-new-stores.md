@@ -11,5 +11,4 @@
   laptop that travels does not change its store.
 - Changed: Stores that exist already, or that something else fills before Hermes opens them, count in UTC days (#3280),
   unless they hold no messages and never had rollups on. `LCM_LOCAL_DAYS=true` or `false` means the same as before on
-  every store. `/lcm rollups` has one more line that says how to use your own days there. In v0.36.0 these stores are
-  to follow by themselves.
+  every store. `/lcm rollups` has one more line that says how to use your own days there.
