@@ -1043,8 +1043,14 @@ def effective_embedding_model(provider: str, configured_model: str) -> str:
     )
 
 
-def companion_enable_command() -> str:
-    """Match install.sh's explicit root/profile target, including profile-shaped homes."""
+LOCAL_EMBEDDINGS_COMPANION = "hermes-lcm-x-local-embeddings"
+# Every printed command installs the companion from this commit. It need not be LCM-X's own commit: the host fetches
+# exactly the one named, and only the companion's folder. tests/test_companion_command.py says when to move it.
+LOCAL_EMBEDDINGS_COMPANION_COMMIT = "5f3848c49456db48bdbf11ed42cace5d9d9823cf"
+
+
+def _companion_target() -> tuple[Path, str]:
+    """The install root and profile a companion command must name, including profile-shaped homes."""
     # A routed chat names its own profile: one gateway can serve several (Hermes too strips and expands the value).
     # Without routing, Hermes' own resolver knows the home in use, a bound profile before the launch variable.
     env = lcm_env()  # a routed chat's view is read-only; the process environment is not
@@ -1053,11 +1059,42 @@ def companion_enable_command() -> str:
     profile = lcm_env_get("HERMES_PROFILE") or "default"
     if home.parent.name == "profiles":
         profile, home = home.name, home.parent.parent
+    return home, profile
+
+
+def companion_enable_command() -> str:
+    """Match install.sh's explicit root/profile target."""
+    home, profile = _companion_target()
     if os.name == "nt":
         ps_home = str(home).replace("'", "''")
         ps_profile = str(profile).replace("'", "''")
-        return f"$env:HERMES_HOME='{ps_home}'; hermes -p '{ps_profile}' plugins enable hermes-lcm-x-local-embeddings"
-    return f"HERMES_HOME={shlex.quote(str(home))} hermes -p {shlex.quote(profile)} plugins enable hermes-lcm-x-local-embeddings"
+        return f"$env:HERMES_HOME='{ps_home}'; hermes -p '{ps_profile}' plugins enable {LOCAL_EMBEDDINGS_COMPANION}"
+    return f"HERMES_HOME={shlex.quote(str(home))} hermes -p {shlex.quote(profile)} plugins enable {LOCAL_EMBEDDINGS_COMPANION}"
+
+
+def companion_command() -> str:
+    """The one command that brings the local-embeddings package to this home, ready to paste.
+
+    Install the companion, or enable the copy that is already there. A home that plain ``hermes`` reaches is not named.
+    """
+    home, profile = _companion_target()
+    profile_home = home if profile == "default" else home / "profiles" / profile
+    enable = companion_enable_command()
+    if os.path.lexists(profile_home / "plugins" / LOCAL_EMBEDDINGS_COMPANION):
+        return enable
+    prefix = enable.removesuffix(f" plugins enable {LOCAL_EMBEDDINGS_COMPANION}")
+    if os.name == "nt":
+        usual = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "hermes"
+    else:
+        usual = Path.home() / ".hermes"
+    if home == usual:
+        try:  # `hermes profile use` leaves a profile that plain `hermes` follows
+            followed = (home / "active_profile").read_text(encoding="utf-8-sig").strip() or "default"
+        except (OSError, UnicodeDecodeError):
+            followed = "default"
+        prefix = "hermes" if profile == followed == "default" else f"hermes -p {profile}"
+    return (f"{prefix} plugins install electricsheephq/lcm-x/companions/{LOCAL_EMBEDDINGS_COMPANION} "
+            f"--ref {LOCAL_EMBEDDINGS_COMPANION_COMMIT} --enable")
 
 
 _ENV_CHOICES = {
@@ -1390,7 +1427,8 @@ class LCMConfig:
     critical_budget_pressure_ratio: float = 0.0
     # Run one bounded synchronous sweep after threshold pressure is reached.
     threshold_full_sweep_enabled: bool = True
-    # Target frontier-summary size after a sweep (0 = one leaf budget, capped at a quarter of the compaction threshold).
+    # Target frontier-summary size after a sweep (0 = one leaf budget, capped at a quarter of the compaction threshold;
+    # less when a large fixed load leaves too little room for it and the fresh tail, #2854).
     summary_prefix_target_tokens: int = 0
     # #605: from compress() entry, after the first stored leaf or condensed node no summariser call starts unless it is expected
     # to end by this many seconds (0 = no soft target; at most the hard bound).

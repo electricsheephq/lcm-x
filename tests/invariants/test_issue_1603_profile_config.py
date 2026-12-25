@@ -355,6 +355,8 @@ def test_environment_read_inventory():
         ("config.py", "from_env"): "identity check to distinguish routed snapshot from process mapping",
         ("config.py", "_load_hermes_config_yaml_for_env"):
             "identity check to distinguish routed snapshot from process mapping",
+        ("config.py", "companion_command"):
+            "LOCALAPPDATA: where Windows keeps Hermes' usual home, not profile configuration",
         ("config.py", "containment_base_dir"): "LCM_HERMES_BASE_DIR: operator containment root stays process-wide",
         ("embedding_provider.py", "__init__"): "FASTEMBED_CACHE_PATH: process-wide model download cache",
         ("embedding_provider.py", "_ort_reports_allowed"):
