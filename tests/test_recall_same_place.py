@@ -74,11 +74,11 @@ def order(*entries, **options):
     return [(found["hit"]["session_id"], round(found["_final_score"], 4)) for found in ranked]
 
 
-def test_an_older_preferred_hit_falls_right_behind_the_best_newer_one_and_no_further():
-    hits = entry("here", 0.030, 6), entry("a", 0.034, 3), entry("b", 0.033, 2), entry("c", 0.040, 9)
-    assert [chat for chat, _ in order(*hits)] == ["here", "c", "a", "b"]  # as it was: 1.5 lifts it above everything
-    behind = order(*hits, same_place={"a", "b", "c"})
-    assert [chat for chat, _ in behind] == ["c", "a", "here", "b"]
+def test_an_older_preferred_hit_stands_behind_every_newer_one_that_is_higher_by_itself_and_no_lower():
+    hits = entry("here", 0.030, 6), entry("a", 0.034, 3), entry("b", 0.033, 2), entry("c", 0.040, 9), entry("d", 0.020, 1)
+    assert [chat for chat, _ in order(*hits)] == ["here", "c", "a", "b", "d"]  # as it was: 1.5 lifts it above everything
+    behind = order(*hits, same_place={"a", "b", "c", "d"})
+    assert [chat for chat, _ in behind] == ["c", "a", "b", "here", "d"]
     assert order(*hits, same_place={"c"}) == order(*hits)  # c is older: nothing to put right
 
 

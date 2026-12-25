@@ -6298,7 +6298,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     same_place: set[str] = set()
     try:  # /new, /resume and a reset begin another chat in the same messenger place.
         elsewhere = {str(entry["hit"].get("session_id") or "") for entry in ordered} - scope_session_ids
-        if scope_bias and elsewhere:
+        if scope_bias and elsewhere and time.monotonic() < deadline:
             same_place = engine._store.sessions_in_conversation(engine.current_conversation_id, elsewhere)
     except Exception as exc:
         logger.debug("LCM conversation scope read failed: %s", exc)

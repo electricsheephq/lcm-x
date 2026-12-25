@@ -1095,9 +1095,9 @@ def apply_prior(
         if same_place and (is_current or hit.get("session_id") in same_place):
             (preferred if is_current else others).append((entry, _seconds(stamp), rank_score * recency))
     for entry, stamp, plain in preferred:
-        newer = max((score for _, later, score in others if later > stamp and score > plain), default=None)
+        newer = min((score for _, later, score in others if later > stamp and score > plain), default=None)
         if newer is not None and entry["_final_score"] >= newer:
-            entry["_final_score"] = math.nextafter(newer, 0.0)  # right behind the best of them, no further
+            entry["_final_score"] = math.nextafter(newer, 0.0)  # behind all of them, never lower than without the preference
     ordered.sort(
         key=lambda entry: (
             -float(entry["_final_score"]),
