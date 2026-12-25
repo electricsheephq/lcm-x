@@ -199,7 +199,8 @@ def test_a_file_does_not_cost_the_messages_of_the_wider_retry(archive, limit, fi
         archive.store.append("another", {"role": "user", "content": f"the relay number {index} at quellenburg"})
     before = grep(archive, content_scope="history", limit=limit)["results"]
     result = grep(archive, limit=limit)
-    assert result["retried"] == "any_term" and result["total_results"] == 10
+    # files alone hold every word as typed, so nothing on such a page comes from the wider search
+    assert result.get("retried") == ("any_term" if messages else None) and result["total_results"] == 10
     assert [hit["type"] for hit in result["results"]] == ["externalized"] * files + ["message"] * messages
     assert result["results"][files:] == before[:messages]
 
