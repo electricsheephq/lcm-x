@@ -11,7 +11,8 @@ import pytest
 from hermes_lcm import host_uid_emit
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.identity_anchor import _host_media_forms
+from hermes_lcm.identity_anchor import _host_media_forms, _host_media_grown
+from hermes_lcm.reconcile import _PRESERVED_TODO_CONTEXT_PREFIX, _TODO_CLOSING_LINE
 from tests.test_host_uid_shadow import _state_db
 
 pytestmark = pytest.mark.issue(2989)
@@ -131,6 +132,30 @@ def test_the_added_text_in_the_saved_form_is_no_new_message(tmp_path, restart):
         assert stored(engine) == [*before, "and now?"]
         ids = engine._get_store_id_map_for_messages(messages)
         assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
+def test_a_task_list_that_hermes_adds_to_a_picture_message(tmp_path, restart):
+    """A compaction that starts with the picture message adds the open task list to it, as one part more."""
+    tasks = f"{_PRESERVED_TODO_CONTEXT_PREFIX}\n- [>] 1. look at the lamp (in_progress)\n{_TODO_CLOSING_LINE}"
+    folded = row(3, [*asked("look", 1), {"type": "text", "text": tasks}])
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)))
+        if not restart:
+            turn(engine, OPENING, folded, ANSWER)
+    with opened(tmp_path) as engine:
+        messages = turn(engine, OPENING, folded, ANSWER, row(5, "and now?"))
+        assert stored(engine)[3:] == ["two cats", "and now?"]
+        ids = engine._get_store_id_map_for_messages(messages)
+        assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5]
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, f"{saved('look', 1)}\n{tasks}"), ANSWER, row(5, "and now?"), row(6, "a dog", "assistant"))
+        assert stored(engine)[3:] == ["two cats", "and now?", "a dog"]
+
+
+@pytest.mark.parametrize("shown", ["[{", '[{"text": "look', '[{"text": "look"}] and more', '[{"a":' * 100_000], ids=["head", "cut", "more", "deep"])
+def test_parts_that_cannot_be_read_are_no_known_message(shown):
+    assert _host_media_grown(json.dumps(asked("look", 1)), shown) is False
 
 
 @pytest.mark.parametrize("marked", [False, True], ids=["from the database", "joined in memory"])

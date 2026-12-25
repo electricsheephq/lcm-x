@@ -122,10 +122,11 @@ def test_without_hermes_function_nothing_is_cut(monkeypatch, function):
     assert reconcile._host_cut_text(TEXTS["two tags"]) == TEXTS["two tags"]
 
 
+@pytest.mark.parametrize("note", ["", f"{reconcile._MODEL_SWITCH_NOTIFICATION_PREFIX} to another one.]\n\n"], ids=["", "behind Hermes' note"])
 @pytest.mark.parametrize("new", [f"{OPEN}new words{CLOSE}", f"and it ends with {CLOSE}"])
-def test_a_joined_message_between_two_tags_is_not_lost(tmp_path, new):
+def test_a_joined_message_between_two_tags_is_not_lost(tmp_path, new, note):
     """Hermes joins the next message to one without an answer, and marks it. The tags may then stand around the new words."""
-    head = "look" if new.startswith(OPEN) else TEXTS["one tag"]
+    head = note + ("look" if new.startswith(OPEN) else TEXTS["one tag"])
     joined = {**row(3, f"{head}\n\n{new}"), "_merged_turn_prefix": head}
     with opened(tmp_path) as engine:
         turn(engine, OPENING, row(3, head))

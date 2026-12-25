@@ -136,7 +136,10 @@ def _host_media_grown(stored: str, shown: str) -> bool:
     if not shown.startswith("[{"):
         return any(isinstance(form, str) and form.endswith("]") and shown.startswith(form + "\n")
                    and shown[len(form) + 1:].strip() and "\n\n" not in shown[len(form):] for form in forms)
-    old, new = json.loads(stored), json.loads(shown)
+    try:
+        old, new = json.loads(stored), json.loads(shown)
+    except (ValueError, RecursionError):  # its text was cut for the comparison: nothing is known about the rest
+        return False
     return len(new) > len(old) and new[:len(old)] == old and all(
         isinstance(part, dict) and part.get("type") == "text" for part in new[len(old):])
 
@@ -1604,13 +1607,16 @@ class IdentityAnchorMixin:
             return None
         from .reconcile import _proof_user_identity
 
+        # In parts also uncut: Hermes adds its task list as one part more, and joins no message of the person to parts.
+        raw = normalize_content_value(message.get("content")) or ""
+        views = {identity[1], raw} if raw.startswith("[{") else {identity[1]}
         for row, forms in rows:
             if row.get("role") != "user" or int(row["store_id"]) in consumed:
                 continue
             shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": form}, strip_carrier=False))
                      for stored in forms for form in _host_media_forms(stored[1])}
             if ((_proof_user_identity(identity) in shown or not message.get("_merged_turn_prefix") and any(
-                    _host_media_grown(stored[1], identity[1]) for stored in forms))
+                    _host_media_grown(stored[1], view) for stored in forms for view in views))
                     and self._identity_anchor_same_uid(message, row)):
                 return row
         return None

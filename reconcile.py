@@ -672,7 +672,7 @@ def _host_shown_text(role: str, content: str, head: Any = None) -> str:
     if role not in ("user", "assistant"):
         return content
     cut = _host_cut_text(content)
-    if cut != content and isinstance(head, str) and content.startswith(head):
+    if cut != content and isinstance(head, str) and content.startswith(head := _strip_volatile_host_scaffolding(head)):
         apart = _host_cut_text(head) + _host_cut_text(content[len(head):])
         if "".join(cut.split()) != "".join(apart.split()):
             return content
@@ -1685,8 +1685,8 @@ class ReconcileMixin:
             )
             if payload is not None and isinstance(payload.get("content"), str):
                 content = payload["content"].strip() if strip_payload else payload["content"]
-                if role in ("user", "assistant"):  # cut like the other side (#3907)
-                    content = _host_cut_text(content)
+                if role in ("user", "assistant"):  # without Hermes' additions, like the other side (#3907)
+                    content = _host_shown_text(role, content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
