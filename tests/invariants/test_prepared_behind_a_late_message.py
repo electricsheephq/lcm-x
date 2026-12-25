@@ -300,8 +300,10 @@ def test_our_own_summary_stored_as_a_message(tmp_path, monkeypatch, provider, _i
         engine.shutdown()
 
 
-def test_both_lists_keep_the_same_order(tmp_path, provider, _isolated, caplog, monkeypatch):  # noqa: F811
-    """The pass counts tokens on a second list. After a stored summary both hold the same messages at the same places."""
+@pytest.mark.parametrize("used", [True, False])
+def test_both_lists_keep_the_same_order(tmp_path, provider, _isolated, caplog, monkeypatch, used):  # noqa: F811
+    """The pass counts tokens on a second list. After a stored summary both hold the same messages at the same places,
+    also when the prepared one is refused after the messages were moved."""
     engine, view, _late = _chat(tmp_path, "front")
     cls, seen = type(engine), []
     advance = cls._advance_after_leaf
@@ -312,10 +314,51 @@ def test_both_lists_keep_the_same_order(tmp_path, provider, _isolated, caplog, m
         return out
 
     monkeypatch.setattr(cls, "_advance_after_leaf", look)
+    if not used:
+        monkeypatch.setattr(cls, "_prepared_chunk_consumption", lambda *_a, **_k: None)
     try:
         _turn_end(engine, view)
         _compact(engine, view, caplog)
-        assert _isolated.counters["promoted"] >= 1 and seen and all(seen)
+        assert (_isolated.counters["promoted"] >= 1) == used and seen and all(seen)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_an_older_copy_that_is_not_shown(tmp_path, monkeypatch, provider, _isolated, caplog, mode):  # noqa: F811
+    """The list shows "continue" once, far behind the prepared rows, and an equal row that is not shown lies among them.
+    The message is not taken for that row: it leaves the list only when its own row is under a summary."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    turns = _messages("w", 420)
+    for at in (36, 300):
+        turns[at] = {key: value for key, value in turns[at].items() if key != "message_uid"} | {"content": "continue"}
+    late = _message("user", "late", 20)
+    engine, view, _late = _chat(tmp_path, "front", stored=[*turns[:120], late, *turns[120:]],
+                                view=[late, *turns[:36], *turns[37:]])
+    try:
+        _turn_end(engine, view)
+        result, _refused = _compact(engine, view, caplog)
+        rows = [row["store_id"] for row in _rows(engine) if row["content"] == "continue"]
+        assert len(rows) == 2
+        shown = sum("continue" in str(m["content"]) for m in result)
+        assert rows[1] in _covered(engine) or shown == 1
+    finally:
+        engine.shutdown()
+
+
+def test_the_host_id_says_which_of_two_equal_texts_is_late(tmp_path, monkeypatch, provider, _isolated, caplog):  # noqa: F811
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    turns = _messages("w", 420)
+    turns[36] = {**turns[36], "content": "continue"}
+    late = {**_message("user", "late", 20), "content": "continue"}
+    engine, view, _late = _chat(tmp_path, "front", stored=[*turns[:320], late, *turns[320:]], view=[late, *turns])
+    try:
+        _turn_end(engine, view)
+        result, refused = _compact(engine, view, caplog)
+        assert not refused, refused
+        rows = [row["store_id"] for row in _rows(engine) if row["content"] == "continue"]
+        assert [i in _covered(engine) for i in rows] == [True, False]
+        assert result[0]["content"].endswith("\n\ncontinue")  # the late one waits, joined to our summary
     finally:
         engine.shutdown()
 

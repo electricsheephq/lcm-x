@@ -6020,26 +6020,25 @@ class CompactionMixin:
         them, where it stands once the leaf is stored. It stays in the list until a leaf reaches its row. None when that
         changes nothing."""
         start, tail = leaf.leading_anchor_count, leaf.fresh_tail_start
-        if leaf.candidate_start != start or state.window_reset is not None and state.window_reset.masked:
-            return None
         if state.placed_rows is None:
             working = state.working_messages[start:]
             state.placed_rows = *self._rows_in_any_order(working), working
         rows, early, _working = state.placed_rows
         candidate, last = state.working_messages[start:tail], prepared.covered_store_ids[-1]
         end = 1 + max((i for i, m in enumerate(candidate) if prepared.start_frontier < rows.get(id(m), 0) <= last), default=-1)
-        late, inside, row = [], [], 0
+        late, inside = [], []
         for i, message in enumerate(candidate[:end]):
-            found = rows.get(id(message)) or 0
-            if found > last:
+            row = rows.get(id(message))
+            if row is None or id(message) in early:  # not sure which row is its own
+                return None
+            if row > last:
                 late.append(i)
-            else:  # a message without a row goes with the one in front of it
-                row = found or row
+            else:
                 inside.append((row, i))
         calls = {_tool_call_id(call) for i in late for call in candidate[i].get("tool_calls") or ()}
         results = {str(candidate[i].get("tool_call_id") or "").strip() for i in late if candidate[i].get("role") == "tool"}
         order = [i for _row, i in sorted(inside)] + late
-        if calls != results or order == list(range(end)) or any(id(message) in early for message in candidate[:end]):
+        if calls != results or order == list(range(end)):
             return None
         state.late_moved = working, _pressure = tuple(
             [*messages[:start], *(messages[start + i] for i in order), *messages[start + end:]]
