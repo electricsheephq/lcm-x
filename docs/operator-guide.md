@@ -859,7 +859,7 @@ It takes the first of these that it finds:
 4. UTC. This is the case on servers that run in UTC, and on Windows and in some containers, where the machine's zone
    has no usable name.
 
-`/lcm rollups` shows the zone and where it comes from, for example ``days: Asia/Bangkok (from Hermes' `timezone`)``.
+`/lcm rollups` (it needs `LCM_ENABLE_SLASH_COMMAND=1`) shows the zone and where it comes from, for example ``days: Asia/Bangkok (from Hermes' `timezone`)``.
 
 **To change it,** set `timezone` in Hermes' `config.yaml`, for example `timezone: Asia/Bangkok`. If you have set
 `LCM_SUMMARY_TIME_ZONE`, change that instead, because it goes first. Then restart everything of Hermes that runs with
