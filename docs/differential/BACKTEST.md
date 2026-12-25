@@ -35,6 +35,20 @@ Keep the v0.31.5 pin for the regression test. The default sample keeps its own b
 
 Seeded assembly passed in all runs. The cases use a stub summariser and a scripted clock.
 
+## 32K history is summarised (#1247, 2026-12-25)
+
+One accepted delta against v0.28.0: `D1247_32K_HISTORY_IS_SUMMARISED`, only for `i1139_small_window_32k` and only while the
+candidate leaves no message uncovered. The case has 40 turns with nine tool calls each, about 20,000 tokens a turn.
+
+| Tree | Compactions | Summary calls | Uncovered at the end |
+|---|---:|---:|---:|
+| v0.28.0 | 49 | 3 | 734 |
+| Candidate | 78 | 128 (71 for messages, 57 merges) | 0 |
+
+v0.28.0 stopped summarising after the second turn. A call that summarises messages reads 17,730 tokens in the median.
+The 40K, 48K and 64K cases make the same number of compactions and calls as before (165, 198 and 58 calls).
+`LCM_DIFFERENTIAL=1 python -m tests.differential.run --layers public --cases 0 --only i1139_small_window_32k --out differential-results/32k`
+
 ## Repinned to v0.28.0 (2026-10-19)
 
 The default is `DEFAULT_BASELINE = "v0.28.0"`, pinned to
@@ -332,8 +346,8 @@ and `large_output_active_replay_stubbing_enabled=True`. Explicit case overrides 
 C1 counts non-system stored rows absent from the final live view and from all DAG message-source coverage.
 Unique synthetic row sentinels identify live rows; summary-source IDs are not message IDs.
 C1 is red only when candidate exceeds GA by more than two rows. This measures summary coverage, not store loss.
-The absolute `i1247_*` strict xfail requires zero uncovered rows on the 32K i1139 shape and catches only
-`SummaryCoverageGap`; a driver error or unrelated assertion cannot satisfy it.
+The absolute `i1247_*` test requires zero uncovered rows on the 32K i1139 shape. It was a strict xfail until the
+candidate summarised that history (see "32K history is summarised").
 
 Corrected receipts and the table below supersede the original public triage and acceptance results retained
 under the historical sections. Historical rows used the bare GA defaults and the old static objective probe.

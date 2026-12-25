@@ -226,7 +226,11 @@ def test_operator_rotate_frontier_without_summary_is_not_resumed(tmp_path, monke
 
 def test_positive_control_same_harness_resumes(tmp_path, monkeypatch):
     """The control harness itself can see a resume: the unmodified replay resumes."""
+    refusals, remember = [], LCMEngine._remember_stuck_window_refusal
+    monkeypatch.setattr(LCMEngine, "_remember_stuck_window_refusal",
+                        lambda self, state: (refusals.append(1), remember(self, state))[1])
     fixed = _control_run(tmp_path / "fixed", monkeypatch, lambda engine, replay: None, resume=True)
+    assert refusals == [1]  # resumed, only the fresh tail behind it: the pass still ends in the lineage refusal
     today = _control_run(tmp_path / "today", monkeypatch, lambda engine, replay: None, resume=False)
     assert fixed["resumed"] == [110]
     assert (fixed["status"], fixed["calls"], fixed["rows"], fixed["duplicates"]) == ("compacted", 1, 142, 0)
