@@ -111,9 +111,11 @@ def test_an_old_chat_closed_last_does_not_look_new_either(engine):
     assert ask_in(engine, "today", closed_last="garden")[0] == "party"
 
 
-def test_without_a_known_time_nothing_changes(engine):
+@pytest.mark.parametrize("why", ["not given", "later than it was stored", "switched off"])
+def test_without_a_sent_time_to_trust_nothing_changes(engine, why):
     say(engine, "garden", MILL, 6)
-    say(engine, "party", LAKE, 3, sent=None)
+    say(engine, "party", LAKE, 3, sent={"not given": None, "later than it was stored": 1}.get(why, "then"))
+    engine._config.event_time_dates = why != "switched off"
     assert ask_in(engine, "today", closed_last="garden") == ["garden", "party"]
 
 
