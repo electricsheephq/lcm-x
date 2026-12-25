@@ -263,7 +263,7 @@ def test_step(week: dict[str, Any], step: Any) -> None:
     if name in KNOWN:
         issue, fault = KNOWN[name]
         seen.insert(0, told := f"told for the 19th: {_told(week)}, days of the plumber: {_plumber_days(week)}, {week['branch']['copied']}")
-        assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN"
+        assert not works, f"{name} works now: take it out of KNOWN and lower MOST_KNOWN; {told}"
         assert fault(week), "\n".join([f"{name} fails, but not as known ({issue})", *seen])
         pytest.xfail(f"{issue}; {told}")
     assert works, "\n".join([name, *seen])
