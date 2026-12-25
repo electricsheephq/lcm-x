@@ -247,6 +247,27 @@ left out. All plugins together have 8,000 characters for such sections, and Herm
 leaves out a section that doesn't fit any more and writes a warning to its log. With
 `look` LCM-X's section has about 1,700 characters instead of 500.
 
+### Questions about a day
+
+In a store that counts in [local days](operator-guide.md#local-days), LCM-X's section of the system prompt ends with
+one more sentence: "When the question is about a day or a stretch of time (today so far, yesterday, last week, since
+Monday), call lcm_recent first: the messages you see can be from several days." It needs no setting and costs about 180
+characters in each prompt. With `look` it stands behind that paragraph.
+
+Measured on a made-up month with one model (Sonnet 5.6): 132 questions about days, and how many answers told a thing
+of another day.
+
+| | without the sentence | with it |
+|---|---|---|
+| UTC days | 51 | 57 |
+| local days | 18 | 5 |
+
+So a store in UTC days doesn't get the sentence. On 548 replies in ordinary made-up chats it did no harm. Real chats
+and other models haven't been measured.
+
+It is left out when `LCM_DISABLED_TOOLS` names `lcm_recent`. A chat keeps the text it began with until Hermes builds
+its system prompt again, for example at a compaction.
+
 ### Retrieval contract
 
 Default scopes differ per tool (see the table in the README's Retrieval contract): most tools
