@@ -863,8 +863,8 @@ be recovered in deterministic pages.
 
 ### Searching externalized payloads
 
-Externalized-payload search is opt-in so the default `lcm_grep` cost and result
-shape remain unchanged:
+A tool output over the externalization threshold is stored as a file, and its message holds only a reference. In the
+current chat, `lcm_grep` searches these files when `content_scope` asks for it:
 
 ```text
 lcm_grep(query="distinctive error", content_scope="externalized")
@@ -875,23 +875,32 @@ lcm_grep(
 )
 ```
 
-Version 1 is deliberately narrow:
+Over other chats (`session_scope="all"` or `"session"`), a full-text `lcm_grep` without `content_scope` also searches
+the files, unless a message of another chat holds all the words. The current chat does not count, because it holds the
+question itself, and earlier answers of LCM's own tools do not count either, neither as messages nor as saved files. Files that hold all the words come first in
+the answer: they fill the places that messages leave free, and take at most three places from the messages. A search that finds such a message reads
+no file; to search both then, pass `content_scope="both"`. `content_scope="history"` never reads the files.
 
-- it performs case-insensitive literal matching inside payload content; history
-  keeps its existing FTS5 query behavior
-- it searches only payloads whose stored session id exactly matches the active
-  session, so every returned ref remains recoverable with `lcm_expand`
-- it scans at most 256 files and the first 512,000 encoded content-field bytes
-  per file, and caps externalized result material at 64,000 response characters
-- a result includes the ref, tool-call id, bounded snippet, line and byte
-  position, original content byte/character sizes, and `scan_truncated`
+- A file matches the query as typed or all its terms in any order; quoted phrases and uppercase OR are honoured.
+- A result includes the ref, tool-call id, chat, bounded snippet, line and byte position, original content
+  byte/character sizes, and `scan_truncated`. Open it with `lcm_expand(externalized_ref=..., session_id=...)`.
+- Results from files are capped at 64,000 response characters.
+- `role`, `source`, `conversation_id` and time filters skip the files, because files do not carry these values.
 - `externalized_refs` is optional, and an empty list is the same as omitting it;
-  explicit invalid, missing, symlinked, or foreign-session refs are rejected
+  explicit invalid, missing, symlinked, or out-of-scope refs are rejected
   rather than silently widened
 
-Cross-session externalized search remains unsupported. Search the historical
-row first, load the intended session, or recover a known current-session ref
-directly with `lcm_expand`.
+| | current chat | `all` or `session` |
+|---|---|---|
+| which files | the active chat's, at most 256 | up to 4,096, newest first, only of chats in this store and scope, inside the profile |
+| how much of a file | the first 512,000 bytes of the content as stored | the first 16 MiB of the file |
+| time | no limit of its own | 0.5 seconds per search |
+| when something was left out | `externalized_scan` and `scan_truncated` | `partial` with `payloads_searched`, `payloads_total` and `reasons` (`time_cap`, `prefix`, `discovery_cap`, `response_cap`, `unreadable`, `containment`) |
+
+Very large files can exceed the 0.5 seconds, because parsing a file is not interrupted. To search older files after a
+`time_cap`, name the chat (`session_scope="session"`; the files its messages name are read first), or name files in
+`externalized_refs`. The read-only reader has its own limits,
+described in the [Claude Code adapter guide](claude-code-adapter.md).
 
 ### lossless-claw/OpenClaw import utility
 

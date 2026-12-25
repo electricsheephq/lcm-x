@@ -118,12 +118,13 @@ class World:
         call = escalation._call_llm_for_summary
         self.real_model(monkeypatch, None)
         monkeypatch.setattr(escalation, "_call_llm_for_summary", call)
-        self.levels, self.answer_as = [], answer
+        self.levels, self.reserved, self.answer_as = [], [], answer
 
-        def call_llm(messages, model="", **_):
+        def call_llm(messages, model="", max_tokens=0, **_):
             level, prompt, kind = 2 if "Compress" in messages[0]["content"] else 1, messages[1]["content"], self.answer_as
             prompt = re.sub("(lcm-untrusted-transcript-)[0-9a-f]+", r"\1", prompt)  # A new one for each request.
             self.levels.append(level)
+            self.reserved.append(max_tokens)
             self.prompts.append(prompt)
             if not isinstance(kind, str):
                 kind = kind(level, prompt, model) if callable(kind) else kind[level - 1]
@@ -755,6 +756,36 @@ def test_the_older_way_still_refuses_an_answer_that_is_not_shorter(world, monkey
     assert world.build(MONDAY, circuit_breaker=world.breaker)["summary"] == text and len(world.prompts) == 2
     week = world.build(MONDAY, build=build_week, circuit_breaker=world.breaker)
     assert week["summary"] == text and len(world.prompts) == 4 and world.circuit()[1] == {"stub": 4}
+
+
+# e. The second form of a week or month reserves less for its answer, so that long days fit into a small window.
+
+def test_a_week_of_long_days_fits_into_a_small_window(world, monkeypatch):
+    text = week_of(world, 1900)
+    assert 32_768 - 20_000 < count_tokens(text) < 32_768 - 8_000 - 2_000  # Too long before; now with room to spare.
+    world.host_model(monkeypatch, lambda level, prompt, model: "too long input" if (
+        count_tokens(prompt) + world.reserved[-1] > 32_768) else "usable")
+    row = world.attempt(MONDAY, build=build_week)
+    assert world.reserved == [40_000, 8_000] and row["status"] == "ready"
+
+
+@pytest.mark.parametrize("first_level, maximum, ratio, reserved", [
+    (True, 20_000, 0.5, [40_000, 8_000]), (True, 20_000, 0.1, [40_000, 4_000]),
+    (True, 5_000, 0.5, [10_000, 5_000]),  # A small maximum of its own is not made smaller still.
+    (False, 20_000, 0.5, [40_000, 20_000])])
+def test_what_the_two_forms_of_a_week_reserve(world, monkeypatch, first_level, maximum, ratio, reserved):
+    world.config.rollup_from_first_level, world.config.l2_budget_ratio = first_level, ratio
+    world.config.rollup_aggregate_max_tokens = maximum
+    week_of(world, 400)
+    world.host_model(monkeypatch, "too long input")
+    world.attempt(MONDAY, build=build_week)
+    assert world.reserved == reserved
+
+
+def test_the_second_form_of_a_day_stays_as_it_was(world, monkeypatch):
+    world.long_days()
+    world.host_model(monkeypatch, "too long input")
+    assert world.attempt(MONDAY) is None and world.reserved == [10_000, 10_000, 5_000]
 
 
 # Two chats that an earlier version of this change left without texts.
