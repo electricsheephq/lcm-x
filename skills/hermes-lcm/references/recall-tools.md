@@ -91,6 +91,8 @@ Use as low-level drill-down after a known handle:
 - `node_id` expands a current-session summary with source pagination;
 - `store_id` recovers one raw message and works across LCM sessions;
 - `externalized_ref` opens a payload of the current session, or of a session it replaced at a compression-boundary rotation, with content pagination; use `lcm_expand(externalized_ref=..., session_id=...)` to select another session under the same ownership/rotation checks, bounded by `max_tokens` and paged by `content_offset`.
+- In a chat made with `/branch`, a `node_id` or `externalized_ref` without `session_id` also opens what belongs to the chat it was branched from, up to the branching point. The answer names the session that holds it now (`session_id`) and that point (`branch_point_store_id`). With Hermes' `compression.in_place: false` that can be a later session of the first chat. `/new` in the first chat changes nothing here. If nothing opens, the error names the first chat's session and, if it is known, the point (not for an excluded chat): read it with `lcm_load_session(session_id=...)`.
+- A call that names a `session_id` or `store_id` works as in any chat and also opens messages after the branching point. If it reads the first chat, `branch_point_store_id` says which messages the branch has seen; the later ones were said there afterwards; `null` means that the point can't be told. `branch_point_error` means that this could not be checked now.
 
 Explicit-session reads require the payload directory (`large_output_externalization_path`, or its
 default) and each ref's resolved payload file to stay inside this Hermes home and outside its
@@ -153,6 +155,7 @@ Use after a session ID is known. It enumerates raw rows in chronological `store_
 - Continue with `after_store_id` from `next_cursor`.
 - Increase `max_content_chars` only within its hard bound.
 - Recover a truncated individual row with `lcm_expand(store_id=..., content_offset=...)`.
+- From a branch, a page of the chat it was branched from also carries `branch_point_store_id` (see `lcm_expand`).
 - Set `include_exact_ref=true` when transcript rows will feed exact evidence or computation.
 
 Use Hermes `session_search` for host-tracked sessions that are not present in `lcm.db`.

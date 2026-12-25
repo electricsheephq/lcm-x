@@ -1677,9 +1677,19 @@ branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
 
 The summary a branch starts with stays in view and goes into the branch's own
-next summary, unless one of your `ignore_message_patterns` matches its text. It
-still belongs to the first chat: `lcm_expand` cannot open its number from the
-branch.
+next summary, unless one of your `ignore_message_patterns` matches its text.
+From the branch, `lcm_expand` opens that summary's number, and then the large
+tool results named in the opened messages, up to the message where you branched.
+The answers name that message (`branch_point_store_id`) and the session that
+holds the summary: the first chat's, or a later one of that chat if a compaction
+started a new session there (`compression.in_place: false`). `/new` in the first
+chat changes nothing for the branch. If LCM-X stored some of the first chat's
+messages late, that message can lie a little earlier. With the first chat's
+session id, `lcm_load_session` reads all of it, later messages included. LCM-X
+reads Hermes' database at the moment of the call, so this also works in branches
+made before the update. If the first chat was deleted in Hermes, or was stored
+by an LCM-X version that kept no message times, the answer only names the first
+chat; `lcm_load_session` still reads it.
 
 With Hermes' `compression.in_place: false` (the default is `true`), every
 compaction starts a new session, and the same happens there: messages that
