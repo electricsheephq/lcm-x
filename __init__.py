@@ -99,6 +99,10 @@ def _env_flag_enabled(name: str, default: bool = False) -> bool:
     return _parse_bool_env(name, default, unknown=False, false_values=())
 
 
+def _slash_command_on() -> bool:
+    return _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
+
+
 def _disabled_tool_names() -> set[str]:
     """Tools disabled via LCM_DISABLED_TOOLS (comma-separated lcm_* names)."""
     if __package__ in sys.modules:
@@ -509,13 +513,12 @@ def _warn_if_embedding_provider_unavailable(config) -> None:
             "unavailable: %s (provider=%s, model=%s). Semantic retrieval is "
             "degraded to full-text: lcm_recall reports degraded=true and "
             "lcm_grep mode=semantic falls back to FTS. Stored history is intact "
-            "and nothing is lost. Follow the detail's host plugin-manager "
-            "command for the local-embeddings companion, or fix the named "
-            "provider credential. Restart Hermes after companion enable, then "
-            "run `/lcm doctor` to confirm.",
+            "and nothing is lost. Run the command above, or fix the named "
+            "provider credential, and restart Hermes. To confirm, %s.",
             probe.get("detail"),
             probe.get("provider"),
             probe.get("model"),
+            "run `/lcm doctor`" if _slash_command_on() else "have the agent call lcm_doctor",
         )
     except Exception as exc:  # pragma: no cover - defensive; must never break load
         logger.debug("LCM embedding provider startup probe failed: %s", exc)
@@ -765,6 +768,7 @@ def register(ctx):
                     or ""
                 )
                 def prepare(active_engine):
+                    getattr(active_engine, "note_turn_started", lambda: None)()
                     create_pending(active_engine, payload)
                     return _pre_llm_context(active_engine, payload)
 
@@ -842,7 +846,7 @@ def register(ctx):
         )
 
     register_command = getattr(ctx, "register_command", None)
-    slash_enabled = _env_flag_enabled("LCM_ENABLE_SLASH_COMMAND", default=False)
+    slash_enabled = _slash_command_on()
     if callable(register_command) and slash_enabled:
         from .command import handle_lcm_command
 
@@ -870,11 +874,11 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
-        from .embedding_maintenance import _cloud_embedding_catchup_active
+        from .embedding_maintenance import turn_catchup_ready
 
-        def _cloud_turn_catchup_ready(active_engine):
+        def _turn_catchup_ready(active_engine):
             try:
-                return _cloud_embedding_catchup_active(active_engine._config, lambda: active_engine._store.connection)
+                return turn_catchup_ready(active_engine._config, lambda: active_engine._store.connection)
             except Exception:
                 return False
 
@@ -914,7 +918,7 @@ def register(ctx):
                         logger.debug("LCM post_llm_call turn-complete notification error: %s", exc)
                 turn_ingest = getattr(active_engine, "_last_ingest_attribution", None)
                 if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
-                        and _cloud_turn_catchup_ready(active_engine)):
+                        and _turn_catchup_ready(active_engine)):
                     active_engine._schedule_embedding_maintenance()
                 # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
@@ -937,7 +941,7 @@ def register(ctx):
                     stored = store_child(session_id, history, platform=platform, outcome=outcome, **flags)
                     try:
                         if (isinstance(stored, int) and stored > 0
-                                and _cloud_turn_catchup_ready(active_engine)):
+                                and _turn_catchup_ready(active_engine)):
                             active_engine._schedule_embedding_maintenance()
                     except Exception:
                         logger.debug("LCM could not schedule delegated-child embedding maintenance", exc_info=True)

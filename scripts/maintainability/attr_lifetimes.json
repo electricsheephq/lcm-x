@@ -7,6 +7,10 @@
     "lifetime": "session",
     "why": "Cleared on a new foreground pass, session reset, conversation change, or profile rebind."
   },
+  "_passes_over_threshold": {
+    "lifetime": "conversation",
+    "why": "Counts passes of one host turn that stored no summary over the threshold; cleared below it, at both ends of a turn and for another chat."
+  },
   "_recovery_streak": {
     "lifetime": "conversation",
     "why": "Counts automatic retries for one request across compression boundaries."

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import sqlite3
+import time
+from types import SimpleNamespace
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
@@ -288,13 +290,54 @@ def _embedding_backlog_label(
     return f"{pending} ({', '.join(parts)})" if parts else str(pending)
 
 
+def local_index_note(engine: Any, conn: sqlite3.Connection, chunk_profile: Any) -> str:
+    """What a person waits for while the local model's index is incomplete or cannot be used; empty once it answers."""
+    from . import command, tools
+    from .embedding_maintenance import local_model_state
+    from .embedding_provider import effective_embedding_model, embedding_provider_id
+
+    config = engine._config
+    if not getattr(config, "embeddings_enabled", False) or embedding_provider_id(str(config.embedding_provider)) != "fastembed":
+        return ""
+    model = effective_embedding_model(config.embedding_provider, config.embedding_model)
+    state = local_model_state(config)
+    if state is not None and state[0] == "unavailable":
+        what = f"model {model} cannot be used ({state[1]}); stored vectors are kept"
+    elif chunk_profile is None or embedding_provider_id(str(chunk_profile["provider"])) != "fastembed":
+        return ""
+    elif chunk_profile["model_name"] != model:
+        what = f"the store's vectors are from {chunk_profile['model_name']}, this process " + (
+            f"is set to {model}" if str(config.embedding_model or "").strip() else "names no model; set LCM_EMBEDDING_MODEL")
+    else:
+        provider = SimpleNamespace(provider_id="fastembed", model_id=model, identity_revision_suffix="")
+        waiting = [task for task in ("chunk", "summary") if tools._recall_catchup_reason(engine, provider, task)]
+        if not waiting:
+            return ""
+        what = f"the {'messages' if 'chunk' in waiting else 'summaries'} are being indexed with {model}"
+        roles = "" if command.normalize_content_policy(getattr(config, "embedding_content_policy", "")) == "full" else (
+            "lower(trim(role)) IN ('user', 'assistant') AND ")
+        deadline = time.monotonic() + 0.5
+        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        try:
+            if "chunk" in waiting:
+                done = conn.execute("SELECT COUNT(DISTINCT store_id) FROM lcm_chunk_meta WHERE identity_hash = ?",
+                                    (chunk_profile["identity_hash"],)).fetchone()[0]
+                total = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {roles}trim(COALESCE(content, '')) != ''").fetchone()[0]
+                what = f"about {done} of {max(done, total)} messages indexed with {model}"
+        except sqlite3.Error:
+            pass  # too slow to count on this store: the sentence stands without numbers
+        finally:
+            conn.set_progress_handler(None, 0)
+    return f"{what}; meanwhile lcm_recall finds messages by their words only"
+
+
 def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
     """Unembedded backlog per corpus and the last incremental pass (#1014)."""
     from . import command
 
     db_path = engine._store.db_path
     backlog = {"summaries": "(no profile)", "chunks": "(no profile)"}
-    cloud_lines = []
+    setup_lines = []
 
     try:
         conn = command._embedding_read_connection(db_path)
@@ -313,11 +356,16 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
                 identity = str(chunk_profile["identity_hash"])
                 backlog["chunks"] = _embedding_backlog_label(conn, identity, command._chunk_backlog_estimate(conn, identity, policy))
             try:
+                if note := local_index_note(engine, conn, chunk_profile):
+                    setup_lines.append(f"embedding_local_index: {note}")
+            except Exception:
+                logger.debug("Local embedding index check failed", exc_info=True)
+            try:
                 from .embedding_maintenance import cloud_embedding_status
 
                 cloud_status = cloud_embedding_status(engine._config, db_path, conn, (profile, chunk_profile))
                 if cloud_status:
-                    cloud_lines.append(f"embedding_cloud_setup: {cloud_status}")
+                    setup_lines.append(f"embedding_cloud_setup: {cloud_status}")
             except Exception:
                 logger.debug("Cloud embedding status check failed", exc_info=True)
         finally:
@@ -334,5 +382,5 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
         f"embedding_backlog_chunks: {backlog['chunks']}",
         f"embedding_incremental_last_pass: {last_text}",
         f"embedding_incremental_failures: {failures}",
-        *cloud_lines,
+        *setup_lines,
     ]
