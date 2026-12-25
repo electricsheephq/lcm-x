@@ -874,8 +874,8 @@ takes its zone in the same order, and from then on it [builds a day from the day
 summaries](#first-level-stores). Messages and summaries are not touched; only the rollups are written again.
 
 - `lcm_recent` answers in your days from the first question on. Until a day has its new text, the answer comes from the
-  day's summaries. A finished week or month keeps its old text until then, headed by the hours it covers. So does a
-  single day whose summaries are too long for one answer. Such an old text can hold a few hours of the day next to it.
+  day's summaries. A finished week or month keeps its old text until then, headed by the hours it was written for. So does a
+  very busy day, of whose summaries only a small part fits into one answer. Such an old text can tell of the days around it.
 - By itself the move writes at most 45 days, weeks and months in the whole store, about the last five weeks of one
   chat, with one model call for most of them. It starts with the busiest chat of the last week, and each chat is
   written once it is open. An older day is written after somebody has asked for it; one question asks for up to 16 days.

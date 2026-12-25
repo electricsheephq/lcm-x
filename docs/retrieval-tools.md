@@ -745,8 +745,8 @@ When a closed day has summaries in the active session and its rollup is missing
 or stale, the reader can request a background build. The current response uses
 the evidence already available.
 A store that [moves to its own days](operator-guide.md#existing-stores) keeps the old text of a finished week or month
-until the new one is written, and of a finished day whose summaries are too long for one answer. That text starts with the
-hours it covers.
+until the new one is written, and of a finished day of whose summaries only a small part fits into one answer. That text
+starts with the hours it was written for and can tell of the days around it.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty days, with the open day checked up to now.
 The reader checks the conversation family by stored time first, then checks the

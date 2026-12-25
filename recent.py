@@ -700,8 +700,8 @@ def _snapshot_legacy_rollups(store, window, scope, family, enabled):
 def _text_before_the_move(conn, store, window, scope, family):
     """The text a store had for this period before it moved to its own days, until the new one is written.
 
-    It names the hours it covers, as a summary that runs over midnight does. A single day has one only if its summaries
-    are too long for the answer: they hold the right hours, and the old text some of another day.
+    It names the hours it was written for. A single day has one only if the answer would lose most of its summaries:
+    they hold the right hours, and an old text can tell much of other days.
     """
     calendar, start = window.calendar, window.calendar.day(window.start)
     if (not (calendar.enabled and calendar.noted)
@@ -710,7 +710,7 @@ def _text_before_the_move(conn, store, window, scope, family):
     if window.rollup_kind == "day" and (window.end != calendar.bounds("day", start)[1] or conn.execute(
         "SELECT COALESCE(SUM(LENGTH(summary)), 0) FROM summary_nodes WHERE session_id=? AND depth=0 AND latest_at>=? "
         "AND earliest_at<?", (scope, window.start.timestamp(), window.end.timestamp()),
-    ).fetchone()[0] < _tools._LCM_RECENT_MAX_RESPONSE_CHARS):
+    ).fetchone()[0] < 3 * _tools._LCM_RECENT_MAX_RESPONSE_CHARS):
         return []
     row = conn.execute(f"SELECT {', '.join(_ROLLUP_COLUMNS)}, COALESCE(source_fingerprint, '') FROM lcm_rollups "
                        "WHERE scope=? AND period_kind=? AND period_start=? AND summary IS NOT NULL",
@@ -725,7 +725,7 @@ def _text_before_the_move(conn, store, window, scope, family):
     elif old["status"] != "ready":
         return []
     first, end = (_recent_iso(edge) for edge in RollupCalendar(zone).bounds(window.rollup_kind, start))
-    return [dict(old, status="stale", summary=f"[{first} to {end}, written before the days moved to {calendar.name}]\n"
+    return [dict(old, status="stale", summary=f"[{first} to {end}, written before the days moved to {calendar.name}; can tell of days around it]\n"
                                               f"{old['summary']}")]
 
 

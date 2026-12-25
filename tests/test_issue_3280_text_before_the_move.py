@@ -13,14 +13,14 @@ def test_a_busy_old_day_keeps_its_old_text_and_is_written_when_asked_for(older):
     """More messages than a read can check: such a day is never "stale" for the reader, only "sampled"."""
     h = older(60)
     day, noon = "2026-04-20", days._ts(date(2026, 4, 20), 5)
-    h.leaf(noon, "Busy hour. " * 2_500, stamps=[noon + n / 10 for n in range(1, 4_200)])
+    h.leaf(noon, "Busy hour. " * 6_000, stamps=[noon + n / 10 for n in range(1, 4_200)])
     h.settle()
     h.update()
     h.settle()
     h.calls.clear()
     answer = h.recent(f"date:{day}")
     text = json.dumps(answer)
-    assert "[2026-04-20T00:00:00Z to 2026-04-21T00:00:00Z, written before the days moved to Asia/Bangkok]\\nAccount of UTC." in text
+    assert "[2026-04-20T00:00:00Z to 2026-04-21T00:00:00Z, written before the days moved to Asia/Bangkok; can tell of days around it]\\nAccount of UTC." in text
     assert answer["window"]["start"] == "2026-04-19T17:00:00Z" and h.seeds == [(("day", day),)]
     h.run(seed=h.seeds.pop())
     assert len(h.calls) == 1 and set(h.served([f"date:{day}"])) == {BKK}
@@ -39,7 +39,7 @@ def test_with_rollups_off_a_moved_store_shows_no_old_text(older):  # noqa: F811
 def test_a_week_keeps_its_old_text_with_its_hours_until_the_new_one_is_there(older):  # noqa: F811
     h = older(12)
     h.update()
-    named = "[2026-06-01T00:00:00Z to 2026-06-08T00:00:00Z, written before the days moved to Asia/Bangkok]\\nAccount of UTC."
+    named = "[2026-06-01T00:00:00Z to 2026-06-08T00:00:00Z, written before the days moved to Asia/Bangkok; can tell of days around it]\\nAccount of UTC."
 
     def shown(period):
         text = json.dumps(h.recent(period))
