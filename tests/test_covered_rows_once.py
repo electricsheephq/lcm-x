@@ -95,7 +95,7 @@ def test_an_uncommitted_summary_leaves_no_trace(engine):
     assert engine._store_complete_node_covered(ASKED) == {3, 6} == _today(engine, ASKED)
 
 
-@pytest.mark.parametrize("source_ids", ["[4, 5,]", "[4.0, 5]", '["4", 5]', '{"a": 4}', "[-1, 4]", "[4, 99999999999]"])
+@pytest.mark.parametrize("source_ids", ["[4, 5,]", "[4.0, 5]", '["4", 5]', '{"a": 4}', "[-2, 4]", "[4, 99999999999]"])
 def test_unusual_source_ids_are_asked_in_the_store(engine, source_ids):
     _raw(engine, "INSERT INTO summary_nodes (session_id, depth, summary, token_count, source_token_count, source_ids, "
                  "source_type, created_at) VALUES ('third', 0, 's', 1, 1, ?, 'messages', 1.0)", source_ids)
