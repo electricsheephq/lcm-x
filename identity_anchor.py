@@ -124,6 +124,16 @@ def _host_media_forms(content: str) -> list:
     return forms
 
 
+def _host_media_grown(stored: str, shown: str) -> bool:
+    """``shown`` is the picture or sound message ``stored`` with text parts more at its end: Hermes adds there what a memory
+    or a plugin says for this turn (``_append_multimodal_context``). To plain text it adds that in a field LCM never stores."""
+    if not (stored.startswith("[{") and shown.startswith("[{") and _host_media_forms(stored)):
+        return False
+    old, new = json.loads(stored), json.loads(shown)
+    return len(new) > len(old) and new[:len(old)] == old and all(
+        isinstance(part, dict) and part.get("type") == "text" for part in new[len(old):])
+
+
 _HOST_REWRITE_PRESENCE_ROWS = 10_000
 
 
@@ -1581,7 +1591,8 @@ class IdentityAnchorMixin:
 
     def _identity_anchor_media_row(self, identity, message, rows, consumed) -> Optional[dict]:
         """The unconsumed user row at the SAME host stamp that holds this message's pictures or sound: nothing differs but the
-        marks Hermes puts in their place. Never a row that Hermes knows under other ids only."""
+        marks Hermes puts in their place, or the text it added behind them for the turn. The view's form is recorded whole
+        (``_record_ws_host_rewrite``). Never a row that Hermes knows under other ids only."""
         if identity[0] != "user" or not identity[1].strip():
             return None
         from .reconcile import _proof_user_identity
@@ -1591,7 +1602,8 @@ class IdentityAnchorMixin:
                 continue
             shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": form}, strip_carrier=False))
                      for stored in forms for form in _host_media_forms(stored[1])}
-            if _proof_user_identity(identity) in shown and self._identity_anchor_same_uid(message, row):
+            if ((_proof_user_identity(identity) in shown or any(_host_media_grown(stored[1], identity[1]) for stored in forms))
+                    and self._identity_anchor_same_uid(message, row)):
                 return row
         return None
 

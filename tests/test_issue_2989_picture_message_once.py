@@ -76,6 +76,7 @@ FORMS = {
     "picture first, with a detail": ([{"type": "image_url", "image_url": {**picture(1)["image_url"], "detail": "low"}}, asked("look", 1)[0]],
                                      "[screenshot detail=low]\nlook\n\n[Image attached at: /m/1.png]"),
     "sound": (SOUND, "listen\n\n[Audio attached at: /m/1.wav | 3 s]\n[audio omitted: not kept in saved history]"),
+    "with what a memory added": (asked("look", 1), [*asked("look", 1), {"type": "text", "text": "Remembered: two cats."}]),
     "desktop, later in the turn": (asked("look", 1), [{"type": "text", "text": "look\n@image:/m/1.png"}, picture(1)]),
     "desktop, after a restart": (asked("look", 1), "look\n@image:/m/1.png\n[screenshot]"),
     "desktop, no words": (asked("What do you see in this image?", 1), "@image:/m/1.png\n[screenshot]"),
@@ -101,6 +102,18 @@ def test_the_later_form_is_the_same_row(tmp_path, form, restart):
         # The list's message stands for the first row, so a summary covers it there.
         ids = engine._get_store_id_map_for_messages(messages)
         assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5, 6]
+
+
+def test_the_added_text_stays_known_and_kept(tmp_path):
+    """The three rows of #2989: at the arrival, with the text a memory added, and as saved text one turn later."""
+    grown = [*asked("look", 1), {"type": "text", "text": "Remembered: two cats."}]
+    later = "look\n\n[Image attached at: /m/1.png]\n[screenshot]\nRemembered: two cats."
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, asked("look", 1)))
+        turn(engine, OPENING, row(3, grown), ANSWER)
+        turn(engine, [*OPENING, row(3, later), ANSWER], row(5, "and now?"))
+        assert len(stored(engine)) == 5
+        assert engine._host_rewrite_override_content(engine._store.get_batch([3])[3]) == later
 
 
 def test_two_pictures_with_the_same_words_stay_two(tmp_path):
