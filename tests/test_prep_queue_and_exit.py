@@ -30,7 +30,7 @@ def test_the_queue_keeps_the_newest_64_chats_and_counts_the_dropped(monkeypatch)
     def enqueue(chat):
         job = SimpleNamespace(
             db_path="db", conversation_id=chat, key=("db", chat), generation=0, merge_plan=(),
-            context=contextvars.copy_context(),
+            context=contextvars.copy_context(), early=False, gave_way=False,
         )
         assert prep.enqueue(job)
 

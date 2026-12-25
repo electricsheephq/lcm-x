@@ -217,8 +217,14 @@ do not use up the first summary call, which starts without the time estimate che
 
 With merge preparation off, an oversized prefix still gets foreground
 condensation before foreground leaves, after any ready chain promoted by the
-sweep. Prepared leaves live in memory only. When the cache is empty, the next
-turn above the preparation line prepares the chain again. Preparation does not
+sweep. Prepared leaves and merges live in memory. A small file per chat beside
+the database (`prep_file.py`) carries them over a restart: it is written whole
+after each change. `leaf_prep.restore` reads it while nothing is in memory: once
+after a start, and again after any engine on this database has ended, because
+that empties the memory for all its chats. It looks at the session start, at a
+turn end and at the start of a compaction, and drops what no longer matches the
+frontier, the messages or the summary settings. When the cache is empty, the next turn above the
+preparation line prepares the chain again. Preparation does not
 run for a window whose preparation line is at or below 30% of the window.
 
 | Log line | Meaning |
