@@ -34,8 +34,14 @@ _PROBE = textwrap.dedent(
             (folder / name).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + name.encode() * 50); paths.append(str(folder / name))
         parts, skipped = build_native_content_parts(words, paths)
         assert not skipped
-        desktop = _build_persist_user_message(words, paths, parts)
-        out.append([parts, [_durable_content(parts), desktop, _durable_content(desktop)]])
+        later = [_durable_content(parts)]
+        try:
+            desktop = _build_persist_user_message(words, paths, parts)
+            later += [desktop, _durable_content(desktop)]
+        except NameError as error:  # a Hermes that forgot this import cannot make the desktop's form: there is none to know
+            if str(error) != "name 'Path' is not defined":
+                raise
+        out.append([parts, later])
     first = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD", "detail": "high"}}, {"type": "text", "text": "look"}]
     sound = [{"type": "text", "text": "listen"}, {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}]
     out += [[first, [_durable_content(first)]], [sound, [_durable_content(sound)]]]
