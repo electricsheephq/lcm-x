@@ -6,4 +6,5 @@
   costs a call and has to save turns. LCM-X goes by the largest size they had in a compaction of the chat, so one very long
   turn, also a long run of tool calls, can bring the old limit back. The agent sees less detail of the oldest turns; every
   message stays stored and can be looked up. The fixed part is what the host counts beyond the messages, so a chat whose
-  messages the host counts much higher than LCM-X can get the lower limit too. `LCM_SUMMARY_PREFIX_TARGET_TOKENS` and `LCM_SUMMARY_PREFIX_TARGET_RATIO` keep their meaning.
+  messages the host counts much higher than LCM-X can get the lower limit too. `LCM_SUMMARY_PREFIX_TARGET_TOKENS`
+  and `LCM_SUMMARY_PREFIX_TARGET_RATIO` keep their meaning.

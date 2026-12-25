@@ -12705,8 +12705,8 @@ class LCMEngine(
 
     def _largest_fresh_tail_tokens(self, messages=None) -> tuple[int, int]:
         """#2854: the largest fresh tail this chat's compactions met and the largest size of a turn (tokens of a tail
-        divided by the person's messages in it), 0 before the first. The size of the newest messages changes from turn to turn; with the largest one
-        the summary target does not go back and forth with it."""
+        divided by the person's messages in it), 0 before the first. The size of the newest messages changes from turn to
+        turn; with the largest one the summary target does not go back and forth with it."""
         chat, tail, turn = getattr(self, "_largest_fresh_tail", ("", 0, 0))
         tail, turn = (tail, turn) if chat == self._conversation_id else (0, 0)
         if messages:
