@@ -347,7 +347,7 @@ this provider reactivates existing vectors without re-backfilling.
 Semantic and hybrid requests use one absolute deadline beginning at `lcm_grep` entry. It includes
 provider resolution, query embedding, optional NumPy import, bounded KNN, result hydration, any FTS
 fallback, both hybrid arms, and fusion. A semantic failure can degrade to full-text with
-`degraded_to_fts`; the fallback uses separate read-only SQLite connections with progress
+`degraded_to_fts`; a session without any summary yet gives full-text hits with a `note` instead. The fallback uses separate read-only SQLite connections with progress
 interruption. If hybrid already computed FTS results before its semantic arm times out, it may
 return that existing payload without starting new I/O. If no usable result exists when time runs
 out, the request returns an explicit `timeout` error and starts no later fallback/arm. Provider
