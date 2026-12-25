@@ -47,7 +47,6 @@ from .emission_projection import (
     _project_emitted_occurrences as _project_emitted_occurrences,
 )
 from .externalize import (
-    _is_standalone_externalized_placeholder,
     extract_externalized_ref,
     externalized_tool_result_has_persisted_output_marker,
     find_externalized_tool_result_content_for_call,
@@ -1677,27 +1676,17 @@ class ReconcileMixin:
             )
             tool_calls = self._restore_ingest_payload_placeholders_in_value(tool_calls, session_id=session_id,
                 **(dict(hermes_home=hermes_home) if hermes_home is not None else {}))
-        for _ in range(2):  # the text behind a note may quote another note: it is read as in a row that holds it whole
-            ref = extract_externalized_ref(content)
-            if not ref or "quarantined_assistant_output" in content:
-                break
-            quoted = not _is_standalone_externalized_placeholder(content)
+        ref = extract_externalized_ref(content)
+        if ref and "quarantined_assistant_output" not in content:
             payload = load_externalized_payload(
                 ref,
                 config=self._config,
                 hermes_home=self._hermes_home if hermes_home is None else hermes_home,
             )
-            if payload is None or not isinstance(payload.get("content"), str):
-                break
-            # The text behind a note is compared like the text itself (#3907).
-            content = _host_shown_text(role, payload["content"].strip() if strip_payload else payload["content"])
-            # A longer result is stored as a note itself: its row has no such block to compare.
-            if not stored_row and len(content) <= int(getattr(self._config, "large_output_externalization_threshold_chars", 0) or 0):
-                content = self._strip_out_of_band_blocks_for_identity(
-                    content, stored_row=False, tool_call_id=str(msg.get("tool_call_id") or ""),
-                    **(dict(store=store, session_id=session_id) if store is not None else {}))
-            if quoted:
-                break
+            if payload is not None and isinstance(payload.get("content"), str):
+                content = payload["content"].strip() if strip_payload else payload["content"]
+                if role in ("user", "assistant"):  # cut like the other side (#3907)
+                    content = _host_cut_text(content)
         tool_calls_identity = self._stable_tool_calls_identity(tool_calls)
         # WHICH TOOL RAN is part of a tool row's identity. A tool result
         # carries no ``tool_calls``, so without the name the only distinguishing
