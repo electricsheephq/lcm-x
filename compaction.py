@@ -6168,11 +6168,12 @@ class CompactionMixin:
 
 
     def _skip_unprojected_summary_head(self, head: dict) -> bool:
-        """Recognize a durable engine summary for this pass's candidate selection."""
+        """Recognize a durable engine summary for this pass's candidate selection. The emission mark may be missing or older
+        than the block (a later pass added a summary): the checks below read the whole block."""
         registry = self._compress_occurrences
         entry, identity = (registry or {}).get(id(head), (None, None))
         uid, content = head.get("message_uid"), head.get("content")
-        if (entry is None or entry.generated_span is not None or identity is None
+        if (entry is None or identity is None
                 or not isinstance(uid, str) or not uid
                 or head.get("role") != "user"
                 or any(head.get(key) for key in (
@@ -6202,6 +6203,8 @@ class CompactionMixin:
             end, nodes = self._verified_lcm_summary_prefix(content)
             if end != len(content):
                 return False
+        if entry.generated_span is not None and len(set(nodes)) != len(nodes):
+            return False  # behind the marked part a summary stands a second time: somebody quotes it
         covered = self._dag.coverage_end(
             nodes, conversation_id=self._conversation_id, session_id=self._session_id,
         )
