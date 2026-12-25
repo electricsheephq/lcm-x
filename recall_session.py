@@ -389,7 +389,7 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             conn.close()
         live_reads.close()
     if summary_event_time is not None and delivery["summary_leads"]:
-        # Lead span (one read; atomic on failure). Leads are popped
+        # Opt-in lead span (one read; atomic on failure). Leads are popped
         # before any evidence group, so these fields never displace evidence.
         spans, reason = summary_event_time(
             [int(lead["node_id"]) for lead in delivery["summary_leads"]], deadline=deadline)

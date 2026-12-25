@@ -21,7 +21,7 @@ from .search_query import recall_content_terms
 from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at
 
 # Optional time fields the response cap strips before it drops a hit. The
-# summary span keys appear only with ``read_summary_event_time`` (on by default).
+# summary span keys appear only with ``read_summary_event_time`` (opt-in).
 _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
 
@@ -337,7 +337,7 @@ def deliver_recall(
         if event_time_unavailable_reason is not None:
             event_time_rows.clear()
             event_time_unread_ids = set(event_time_ids)
-    # Summary span: one batched read of the deliverable summary nodes.
+    # Opt-in summary span: one batched read of the deliverable summary nodes.
     # A failed read omits the span from every summary hit (atomic).
     summary_event_time: dict[int, dict[str, str]] = {}
     summary_event_time_unavailable: str | None = None

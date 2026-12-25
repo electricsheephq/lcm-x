@@ -1660,10 +1660,10 @@ class LCMConfig:
     recall_delivery_unit: str = "hits"
     recall_delivery_order: str = "score"
     recall_hide_copies: str = "off"
-    # Model-called lcm_recall summary hits carry event_time_start/end, the
-    # MIN/MAX host observed_at over all their source messages (never write
-    # time; #2351). False is the way back: responses without the two fields.
-    recall_summary_event_time: bool = True
+    # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
+    # the MIN/MAX host observed_at over all their source messages (never write
+    # time). Default-off keeps every response byte-identical.
+    recall_summary_event_time: bool = False
     recall_adjacent_reply: bool = False
     recall_snippet_window_hits: int = 0
     recall_extra_entries: int = 0
@@ -2306,7 +2306,7 @@ class LCMConfig:
                 _record("recall_summary_event_time", source)
             else:
                 _record("recall_summary_event_time", "default",
-                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using true")
+                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using false")
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = lcm_env_get("LCM_SENSITIVE_PATTERNS")

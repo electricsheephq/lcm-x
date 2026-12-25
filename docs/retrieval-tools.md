@@ -143,12 +143,12 @@ recall, pre-answer retrieval and evidence wrappers. Defaults preserve existing
 output and schemas. Agentic FMP runs must set these keys through `--recall-option`;
 FMP constructs its config explicitly and ignores environment overrides.
 
-Model-called `lcm_recall` summary hits, and session-delivery summary leads, carry the span of
-their events. To leave it out, set `recall_summary_event_time: false` (or
-`LCM_RECALL_SUMMARY_EVENT_TIME=false`, which wins over the YAML key):
+Set `recall_summary_event_time: true` (or `LCM_RECALL_SUMMARY_EVENT_TIME=true`,
+which wins over the YAML key) to give model-called `lcm_recall` summary hits, and
+session-delivery summary leads, the span of their events:
 
 ```bash
-hermes config set lcm.recall_summary_event_time false
+hermes config set lcm.recall_summary_event_time true
 ```
 
 `event_time_start` and `event_time_end` are the earliest and latest host
