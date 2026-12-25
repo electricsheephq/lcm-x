@@ -35,8 +35,12 @@ Summarizer = Callable[..., tuple[str, int]]
 _FAILED_ROLLUP_BACKOFF = timedelta(seconds=30)
 _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
-# One summary call of a week or month built from first-level days; two of them fit into a build's claim.
+# One summary call of a week or month; two of them fit into a build's claim.
 _AGGREGATE_CALL_SECONDS = 600.0
+# One of a day; three of them fit, and a first-level day can make three.
+_DAY_CALL_SECONDS = 300.0
+# The outcomes of a request that no model answered.
+_NO_ANSWER = {escalation.SummaryOutcomeKind.FAILURE.name, escalation.SummaryOutcomeKind.CONFIG_ERROR.name}
 # The second, shorter form of such a week or month asks for at most this many tokens and reserves twice as many.
 _AGGREGATE_SECOND_FORM_TOKENS = 4_000
 # A period's own text up to this size is stored without a call, as a small first-level source is (#605).
@@ -442,16 +446,17 @@ def _summary_controls(config: LCMConfig) -> dict[str, object]:
 
 
 def _call_seconds(kind: str, config: LCMConfig) -> float:
-    """The limit of one summary call: first-level weeks and months get more time, unless a limit was set.
+    """The limit of one summary call: more than a compaction's 120 s, because no reply waits for it, unless one was set.
 
-    Exactly 120 s in the profile is not a choice: older Hermes versions saved that default into it. ``config`` is the
-    one resolved for the store. The limit stays out of ``_summary_controls``, whose values decide whether a parked or
-    waiting row is tried again.
+    A slow model can't finish a busy day or a week in 120 s, and every failure pauses it for the other texts as well.
+    Exactly 120 s in the profile is not a choice: older Hermes versions saved that default into it. The limit stays out
+    of ``_summary_controls``, whose values decide whether a parked or waiting row is tried again.
     """
     default = (config.summary_timeout_ms == LCMConfig.summary_timeout_ms and config.config_sources.get(
         "summary_timeout_ms", "default") in ("default", "config_yaml:auxiliary.compression.timeout"))
-    longer = kind != "day" and config.rollup_from_first_level and default
-    return _AGGREGATE_CALL_SECONDS if longer else config.summary_timeout_ms / 1000.0
+    if not default:
+        return config.summary_timeout_ms / 1000.0
+    return _DAY_CALL_SECONDS if kind == "day" else _AGGREGATE_CALL_SECONDS
 
 
 def longest_build_seconds(kind: str, config: LCMConfig) -> float:
@@ -1566,7 +1571,7 @@ def run_rollup_maintenance(
         if type(count) is int and count > 0:
             turn_key = (str(Path(dag.db_path).resolve()), str(scope))
         remaining_at_start = spend_guard.remaining() if spend_guard is not None else float("inf")
-        made_progress = noted = rebuilding = False
+        made_progress = noted = rebuilding = unanswered = False
 
         def within_budget() -> bool:
             return (monotonic() - started_at) * 1000 < budget_ms
@@ -1591,6 +1596,10 @@ def run_rollup_maintenance(
 
         def request_follow_up() -> None:
             if turn_key is not None or not (after_compaction or rebuilding) or on_catchup_remaining is None or store.zone_lost:
+                return
+            # No model answered the newest build, so the next compaction asks again. The pause of a route does not
+            # end these passes: with several models one pause is over before the last model gives up.
+            if unanswered:
                 return
             if spend_guard is not None and remaining_at_start != float("inf"):
                 remaining = spend_guard.remaining()
@@ -1729,7 +1738,7 @@ def run_rollup_maintenance(
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
             nonlocal summarization_started, stepped_aside
-            nonlocal level, passes, requests, input_tokens_est, output_tokens_est
+            nonlocal level, passes, requests, failures, input_tokens_est, output_tokens_est
             if one_slot():
                 stepped_aside = True
                 raise _OneSlot
@@ -1772,6 +1781,7 @@ def run_rollup_maintenance(
                     call_requests = accepted
                     if before is not None:
                         call_requests += len(outcomes) - before
+                        failures += sum(name in _NO_ANSWER for _, _, name in outcomes[before:])
                     requests += call_requests
                     source_tokens = kwargs.get("source_tokens")
                     if isinstance(source_tokens, int):
@@ -1813,7 +1823,7 @@ def run_rollup_maintenance(
             if first:
                 catchup_remaining.discard((kind, start))
             summarization_started = False
-            level = passes = requests = input_tokens_est = output_tokens_est = 0
+            level = passes = requests = failures = input_tokens_est = output_tokens_est = 0
             build_started_at = None
             try:
                 build_started_at = monotonic()
@@ -1834,6 +1844,7 @@ def run_rollup_maintenance(
             )
             # Restores advance catch-up without using a summarization slot.
             made_progress |= result is not None or summarization_started
+            unanswered = requests > 0 and failures == requests
             if summarization_started:
                 builds_started += 1
                 elapsed_ms = 0

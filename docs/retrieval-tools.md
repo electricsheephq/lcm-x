@@ -38,7 +38,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | Tool | Use |
 |------|-----|
 | `lcm_grep` | Search current-session raw messages and summaries. `mode='full_text'` is the byte-compatible default; `mode='semantic'` searches embedded summaries; `mode='hybrid'` combines full-text and semantic ranks with RRF. Set `exclude_current_session=true` or pass `exclude_session_ids` to remove sessions before candidate caps, fusion, and final ranking. Opt into `content_scope='externalized'` or `'both'` for bounded literal search over recoverable payload prefixes owned by the active session. Opt into `session_scope='all'` or `session_scope='session'` (with `session_id`) for bounded archive recovery over rows already present in `lcm.db`, including externally backfilled rows that may carry source strings such as `openclaw-lcm:*`; broader scopes return raw-message hits only in full-text mode and cannot search externalized payloads. Raw-message filters `role`, `time_from`, `time_to`, `source`, and `conversation_id` are pushed into the full-text query; when any is supplied, externalized payload results are omitted, and summary hits are omitted for the role/conversation filters so the filter contract stays exact; with `time_from`/`time_to`, current-scope full-text search also returns summaries whose covered span overlaps the window (inclusive at both ends). Use `session_search` for earlier separate sessions or broad cross-session recall. |
-| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_current_conversation) × recency_boost(half_life=30d, floor 0.5)`. `scope_bias` (0..1, default 0.5) and recency are ranking BOOSTS, never filters. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior, as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. Summary hits do not carry the fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
+| `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_current_conversation) × recency_boost(half_life=30d, floor 0.5)`. `scope_bias` (0..1, default 0.5) and recency are ranking BOOSTS, never filters. Messages of this chat that the model still has word for word in its context go behind all other hits the search fetched (each search fetches 50 at the default `limit`); their scores stay the same. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior (it can lift messages of the context again), as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) preserve the incoming order. If the privacy residual detector refuses a candidate, the rerank stage also keeps that order and sends no rerank request (`provenance.rerank`: `skipped: privacy-withheld candidate (N of M)`, #3122). Other rerank privacy-policy errors propagate. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid policies, refused queries, and dispatch-time errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. Summary hits do not carry the fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
 | `lcm_query_state` | Query the feature-flagged same-DB V4 assertion sidecar by canonical subject, optional predicate/kind/scope/speaker, and optional as-of boundary. Returns typed lifecycle state with exact message store IDs, character spans, hashes, and quotes. It preserves unresolved conflicts and never treats recency alone as supersession. |
 | `lcm_compute` | Execute a question-derived, provider-neutral date/count/sum/difference/order/latest-state operation over exact raw spans or assertion IDs. Values, units, labels, keys, dates, operand order, completeness, and final wording are validated; unsupported or ambiguous inputs return an evidence-only fallback. |
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
@@ -492,7 +492,9 @@ This setting makes no answer-quality or host-context-fit guarantee.
 the ranked window. When two or more arms ran and fusion pushed the full-text
 arm's position-1 message past `limit`, that one message moves into the window at
 the start of the 10th distinct session (the window's last slot when it holds
-fewer distinct sessions than that), so at most one session leaves the window. The move is
+fewer distinct sessions than that), so at most one session leaves the window.
+A message of this chat that the model still has word for word in its context is
+passed over: the next best full-text match takes the place. The move is
 order-only: the hit keeps its own `score`, so a relevance floor on `score`
 still applies to it. It is inert with a single
 arm, so embeddings-off (full-text only) output is unchanged, and inert when
@@ -856,8 +858,8 @@ be recovered in deterministic pages.
 
 ### Searching externalized payloads
 
-Externalized-payload search is opt-in so the default `lcm_grep` cost and result
-shape remain unchanged:
+A tool output over the externalization threshold is stored as a file, and its message holds only a reference. In the
+current chat, `lcm_grep` searches these files when `content_scope` asks for it:
 
 ```text
 lcm_grep(query="distinctive error", content_scope="externalized")
@@ -868,23 +870,32 @@ lcm_grep(
 )
 ```
 
-Version 1 is deliberately narrow:
+Over other chats (`session_scope="all"` or `"session"`), a full-text `lcm_grep` without `content_scope` also searches
+the files, unless a message of another chat holds all the words. The current chat does not count, because it holds the
+question itself, and earlier answers of LCM's own tools do not count either, neither as messages nor as saved files. Files that hold all the words come first in
+the answer: they fill the places that messages leave free, and take at most three places from the messages. A search that finds such a message reads
+no file; to search both then, pass `content_scope="both"`. `content_scope="history"` never reads the files.
 
-- it performs case-insensitive literal matching inside payload content; history
-  keeps its existing FTS5 query behavior
-- it searches only payloads whose stored session id exactly matches the active
-  session, so every returned ref remains recoverable with `lcm_expand`
-- it scans at most 256 files and the first 512,000 encoded content-field bytes
-  per file, and caps externalized result material at 64,000 response characters
-- a result includes the ref, tool-call id, bounded snippet, line and byte
-  position, original content byte/character sizes, and `scan_truncated`
+- A file matches the query as typed or all its terms in any order; quoted phrases and uppercase OR are honoured.
+- A result includes the ref, tool-call id, chat, bounded snippet, line and byte position, original content
+  byte/character sizes, and `scan_truncated`. Open it with `lcm_expand(externalized_ref=..., session_id=...)`.
+- Results from files are capped at 64,000 response characters.
+- `role`, `source`, `conversation_id` and time filters skip the files, because files do not carry these values.
 - `externalized_refs` is optional, and an empty list is the same as omitting it;
-  explicit invalid, missing, symlinked, or foreign-session refs are rejected
+  explicit invalid, missing, symlinked, or out-of-scope refs are rejected
   rather than silently widened
 
-Cross-session externalized search remains unsupported. Search the historical
-row first, load the intended session, or recover a known current-session ref
-directly with `lcm_expand`.
+| | current chat | `all` or `session` |
+|---|---|---|
+| which files | the active chat's, at most 256 | up to 4,096, newest first, only of chats in this store and scope, inside the profile |
+| how much of a file | the first 512,000 bytes of the content as stored | the first 16 MiB of the file |
+| time | no limit of its own | 0.5 seconds per search |
+| when something was left out | `externalized_scan` and `scan_truncated` | `partial` with `payloads_searched`, `payloads_total` and `reasons` (`time_cap`, `prefix`, `discovery_cap`, `response_cap`, `unreadable`, `containment`) |
+
+Very large files can exceed the 0.5 seconds, because parsing a file is not interrupted. To search older files after a
+`time_cap`, name the chat (`session_scope="session"`; the files its messages name are read first), or name files in
+`externalized_refs`. The read-only reader has its own limits,
+described in the [Claude Code adapter guide](claude-code-adapter.md).
 
 ### lossless-claw/OpenClaw import utility
 

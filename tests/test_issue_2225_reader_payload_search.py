@@ -228,14 +228,6 @@ def test_reader_description_mentions_payloads_and_partial():
     assert "partial" in definition["description"]
 
 
-@pytest.mark.parametrize("scope,args", [("all", {}), ("session", {"session_id": "saved"})])
-def test_nonreader_cross_session_refusal_is_byte_identical(archive, scope, args):
-    engine = SimpleNamespace(_config=archive.config, _hermes_home=str(archive.home),
-                             _store=archive.store, _dag=archive.dag, current_session_id="saved")
-    assert tools.lcm_grep({"query": TOKEN, "content_scope": "both", "session_scope": scope, **args},
-                          engine=engine) == '{"error": "Externalized payload search supports session_scope=current only"}'
-
-
 def test_nonreader_default_is_byte_identical_history_only(archive):
     archive.save()
     engine = SimpleNamespace(_config=archive.config, _hermes_home=str(archive.home),
@@ -523,7 +515,7 @@ def test_reader_schema_advertises_its_own_content_scope(archive):
     assert "active session" not in grep["inputSchema"]["properties"]["externalized_refs"]["description"]
     # Hermes' own schema object is unchanged.
     assert schemas.LCM_GREP["parameters"]["properties"]["content_scope"]["default"] == "history"
-    assert "session_scope='current' only" in schemas.LCM_GREP["parameters"]["properties"]["content_scope"]["description"]
+    assert "of the chats in session_scope" in schemas.LCM_GREP["parameters"]["properties"]["content_scope"]["description"]
 
 
 def test_a_confirmed_out_of_scope_ref_still_errors_at_the_budget_boundary(archive, monkeypatch):
