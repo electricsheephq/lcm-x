@@ -18,6 +18,8 @@ ONCE = {
     "recall_exact_rerun_enabled": "true",
     "recall_delivery_unit": "session",
     "recall_delivery_order": "time",
+    "rerank_window_limit": "3",
+    "rerank_margin": "0.5",
     # next
 }
 

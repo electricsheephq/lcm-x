@@ -468,8 +468,8 @@ without changing its behavior until removal.
 | `LCM_EMBEDDINGS_ENABLED` | `bool` | `true` | — | — |
 | `LCM_RERANK_ENABLED` | `bool` | `false` | — | — |
 | `LCM_RERANK_MODEL` | `str` | `"rerank-2.5-lite"` | — | — |
-| `LCM_RERANK_WINDOW_LIMIT` | `int` | `0` | — | — |
-| `LCM_RERANK_MARGIN` | `float` | `0.0` | — | — |
+| `LCM_RERANK_WINDOW_LIMIT` | `int` | `0` | — | Removed v0.36.0; ignored |
+| `LCM_RERANK_MARGIN` | `float` | `0.0` | — | Removed v0.36.0; ignored |
 | `LCM_RECALL_SCAN_ROWS` | `int` | `25000` | — | — |
 | `LCM_RECALL_SCAN_MAX_ROWS` | `int` | `0` | — | — |
 | `LCM_RECALL_SCAN_BUDGET_S` | `float` | `0.0` | — | — |

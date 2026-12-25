@@ -338,8 +338,8 @@ The recall-time configuration allowlist is derived from `tools.py`'s
 `_lcm_recall_rerank` (the delivery module uses their passed values):
 `recall_scan_max_rows`, `recall_scan_budget_s`, `recall_scan_rows`,
 `recall_reference_strict`, `recall_query_timeout_s`, `recall_arm_weights`,
-`recall_fts_anchor`, `rerank_window_limit`, `rerank_enabled`, `rerank_model`,
-`rerank_margin`, `embeddings_enabled`. These and the harness-only `recall_depth`
+`recall_fts_anchor`, `rerank_enabled`, `rerank_model`,
+`embeddings_enabled`. These and the harness-only `recall_depth`
 are the only override keys. Ingestion-only `leaf_chunk_tokens`,
 `extraction_enabled`, `assertion_extraction_enabled`, unknown keys, and
 embedding identity/privacy settings are refused with a clear error: a frozen

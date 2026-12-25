@@ -210,7 +210,7 @@ def test_adjacent_reply_keeps_its_snippet(ranked):
 
 def test_reranker_documents_stay_unchanged():
     d = make_delivery()
-    config = SimpleNamespace(rerank_enabled=True, rerank_margin=0)
+    config = SimpleNamespace(rerank_enabled=True)
     provider = SimpleNamespace(provider_id="voyage", rerank=Mock(return_value=[(i, 1.0) for i in range(7)]))
     kwargs = dict(window=7, deadline=float("inf"), config=config)
     # Exercise the real rerank document builder with privacy dispatch replaced

@@ -2745,8 +2745,6 @@ def evaluate_question(
     top_k: int = 10,
     use_rerank: bool = False,
     recall_rerank: bool = False,
-    recall_rerank_window: int = 0,
-    recall_rerank_margin: float = 0.0,
     db_template: Path | None = None,
     embedding_batch_size: int | None = None,
     include_rankings: bool = False,
@@ -2839,8 +2837,6 @@ def evaluate_question(
         embedding_provider=summary_name,
         embedding_model=model,
         rerank_enabled=recall_rerank,
-        rerank_window_limit=recall_rerank_window,
-        rerank_margin=recall_rerank_margin,
         # Keep the benchmark corpus lossless and use the default cloud revision.
         sensitive_patterns_enabled=False,
         embedding_privacy_enabled=None,
@@ -3478,8 +3474,6 @@ def _checkpoint_header(
     model: str,
     rerank: bool,
     recall_rerank: bool = False,
-    recall_rerank_window: int = 0,
-    recall_rerank_margin: float = 0.0,
     embeddings_enabled: bool,
     dataset_label: str,
     direct_source_sha256: str | None,
@@ -3498,7 +3492,7 @@ def _checkpoint_header(
         "chunk_model": chunk_model,
         "rerank": rerank,
         "recall_rerank": recall_rerank,
-        "recall_rerank_window": recall_rerank_window,
+        "recall_rerank_window": 0,
         "embeddings_enabled": embeddings_enabled,
         "embedding_privacy_revision": privacy_revision,
         "fts_order": "relevance",
@@ -3510,8 +3504,8 @@ def _checkpoint_header(
         bindings["source_sha256"] = direct_source_sha256
     if manifest_sha256 is not None:
         bindings["manifest_sha256"] = manifest_sha256
-    if recall_rerank or recall_rerank_margin != 0.0:
-        bindings["recall_rerank_margin"] = recall_rerank_margin
+    if recall_rerank:
+        bindings["recall_rerank_margin"] = 0.0
     return {_CHECKPOINT_HEADER_KEY: bindings}
 
 
@@ -3521,8 +3515,6 @@ def _candidate_dump_header(
     model: str,
     rerank: bool,
     recall_rerank: bool = False,
-    recall_rerank_window: int = 0,
-    recall_rerank_margin: float = 0.0,
     embeddings_enabled: bool,
     dataset_label: str,
     direct_source_sha256: str | None,
@@ -3549,12 +3541,12 @@ def _candidate_dump_header(
         "embedding_privacy_revision": privacy_revision,
         "rerank": rerank,
         "recall_rerank": recall_rerank,
-        "recall_rerank_window": recall_rerank_window,
+        "recall_rerank_window": 0,
         "top_k": top_k,
         "fts_order": "relevance",
     }
-    if recall_rerank or recall_rerank_margin != 0.0:
-        bindings["recall_rerank_margin"] = recall_rerank_margin
+    if recall_rerank:
+        bindings["recall_rerank_margin"] = 0.0
     return {_DUMP_HEADER_KEY: bindings}
 
 
@@ -4294,8 +4286,6 @@ def run_harness(
     shipped_default: bool = False,
     use_rerank: bool = False,
     recall_rerank: bool = False,
-    recall_rerank_window: int = 0,
-    recall_rerank_margin: float = 0.0,
     reuse_db_template: bool = True,
     question_count: int | None = None,
     dataset_label: str = "s",
@@ -4357,8 +4347,6 @@ def run_harness(
         model=model,
         rerank=use_rerank,
         recall_rerank=recall_rerank,
-        recall_rerank_window=recall_rerank_window,
-        recall_rerank_margin=recall_rerank_margin,
         embeddings_enabled=embeddings_enabled,
         dataset_label=dataset_label,
         direct_source_sha256=direct_source_sha256,
@@ -4371,8 +4359,6 @@ def run_harness(
         model=model,
         rerank=use_rerank,
         recall_rerank=recall_rerank,
-        recall_rerank_window=recall_rerank_window,
-        recall_rerank_margin=recall_rerank_margin,
         embeddings_enabled=embeddings_enabled,
         dataset_label=dataset_label,
         direct_source_sha256=direct_source_sha256,
@@ -4610,8 +4596,6 @@ def run_harness(
                         **({"embeddings_enabled_explicit": False} if shipped_default else {}),
                         use_rerank=use_rerank,
                         recall_rerank=recall_rerank,
-                        recall_rerank_window=recall_rerank_window,
-                        recall_rerank_margin=recall_rerank_margin,
                         db_template=db_template,
                         embedding_batch_size=effective_embedding_batch_size,
                         include_rankings=dump_candidates_path is not None,
