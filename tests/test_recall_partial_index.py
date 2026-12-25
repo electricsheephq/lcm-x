@@ -198,6 +198,39 @@ def test_what_another_chat_said_a_moment_ago_stays_on_the_page(engine):
     assert len(before) == 3 and len(page) == 8 and [i for i in page if i in before] == sorted(before[:2], key=page.index)
 
 
+def best_word_hit_low_on_the_page(engine, near, others=1):
+    """An old message with the most words of the question and no vector close to it stands behind ``near`` other hits."""
+    [best] = say(engine, "older", "At how many degrees, how many degrees, does it fire?", age_days=100)
+    say(engine, "older", *(f"{SAME_MEANING} Day {number}." for number in range(others)), age_days=1)
+    say(engine, "older", *(f"The kiln did fire, day {number}." for number in range(near - others)), age_days=1)
+    index(engine)
+    return best
+
+
+@pytest.mark.parametrize("session", ["other", "now"])
+def test_a_waiting_message_does_not_take_the_place_of_the_best_word_hit(engine, session):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    best = best_word_hit_low_on_the_page(engine, 7)
+    assert shown(ask(engine))[7] == best
+    [waiting] = say(engine, session, "The kiln is cold.")
+    say(engine, "third", "Nothing about it.")  # rows of the running turn alone would not count as missing
+    record(engine, remaining=True)
+    assert {best, waiting} <= set(words_only(engine))
+    page = shown(ask(engine))
+    assert len(page) == 8 and {best, waiting} <= set(page)
+
+
+@pytest.mark.parametrize("near", [5, 12, 20])
+def test_the_best_word_hit_is_on_a_page_of_any_size(engine, near):
+    engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    history(engine, 40)  # more indexed than missing
+    best = best_word_hit_low_on_the_page(engine, near)
+    for session in ("other", "now"):
+        say(engine, session, *(f"The kiln is cold, {number}." for number in range(12)))
+    record(engine, remaining=True)
+    assert [limit for limit in range(4, 26) if best not in shown(ask(engine, limit=limit))] == []
+
+
 def test_from_201_missing_messages_on_the_word_page_stands(engine):
     history(engine, 200)
     say(engine, "recent", *(f"The kiln did fire, day {number}." for number in range(20)), age_days=1)
