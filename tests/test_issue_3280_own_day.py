@@ -162,7 +162,28 @@ def test_an_empty_store_notes_its_zone_with_its_tables(host, opened, tmp_path):
     path = tmp_path / "home" / "lcm.db"
     opened(path)
     noted = _metadata(path)
-    assert noted[NOTE] == BKK and noted["rollup_first_level_store"] == "1" and "rollup_time_zone" not in noted
+    assert noted[NOTE] == noted["rollup_time_zone"] == BKK and noted["rollup_first_level_store"] == "1"
+    host.process(machine="")
+    opened(path.with_name("utc.db"))
+    noted = _metadata(path.with_name("utc.db"))
+    assert noted[NOTE] == "UTC" and "rollup_time_zone" not in noted
+
+
+def test_a_new_store_says_its_zone_before_the_first_pass(host, opened, tmp_path, caplog):
+    host.process(hermes=BKK)
+    engine = opened()
+    engine._schedule_rollup_maintenance = lambda *args, **kwargs: None
+    engine.on_session_start("s", conversation_id="c", platform="cli", hermes_home=str(tmp_path / "home"))
+    text = _rollups_status_text(engine).splitlines()
+    assert text[4:6] == [f"time_zone: {BKK}", f"days: {BKK} (from Hermes' `timezone`)"]
+    status = json.loads(engine.handle_tool_call("lcm_inspect", {}))["temporal_rollups"]
+    assert status["time_zone"] == BKK and "time_zone_configured" not in status
+    today = json.loads(engine.handle_tool_call("lcm_recent", {"period": "today"}))
+    assert today["time_zone"] == BKK and today["fallback_reason"] == "rollups_unavailable"
+    _say(engine)
+    with caplog.at_level(logging.INFO, logger=rollup_store.logger.name):
+        rollup_builder.run_rollup_maintenance(engine._dag, engine._config, "s")
+    assert not caplog.records
 
 
 def test_the_zone_is_noted_before_the_tables(host, tmp_path, monkeypatch):
@@ -524,6 +545,7 @@ def test_a_pass_under_way_never_moves_the_store_back(own, host, opened, moved):
 
 def test_a_zone_that_changes_between_the_check_and_the_move_wins(own, host):
     h = own(BKK)
+    h.local(NYC)
     store = RollupStore(h.path, store_calendar(h.dag.connection, h.config))
     begin = store._write_transaction
 
@@ -533,7 +555,7 @@ def test_a_zone_that_changes_between_the_check_and_the_move_wins(own, host):
 
     store._write_transaction = slow_start
     store.reconcile_calendar()
-    assert store.zone_lost and stored_rollup_zone(h.dag.connection) is None
+    assert store.zone_lost and stored_rollup_zone(h.dag.connection) == BKK
     store.close()
 
 

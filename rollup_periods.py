@@ -419,7 +419,9 @@ def note_day_zone(connection, config, path, *, new: bool) -> None:
     noted = stored_day_zone(connection)
     zone = _own_zone(noted, config, path, new=new)
     if zone != noted:
-        connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", (LOCAL_DAY_ZONE_KEY, zone))
+        # An empty store has nothing to move: its rollups count as built for its zone. No note there means UTC.
+        for key in (LOCAL_DAY_ZONE_KEY, *([ROLLUP_ZONE_KEY] if not noted and zone != "UTC" else ())):
+            connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", (key, zone))
     _opened_stores.add(os.path.realpath(path))
 
 
