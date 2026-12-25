@@ -957,6 +957,7 @@ LCM_RECENT = {
         "The open day uses summaries. Where messages are in no summary yet, the newest such section gives "
         "their own words in `messages` (store id, time, role; tool calls by name, tool outputs as a count) "
         "as far as they fit; messages_left_out and messages_shortened count what did not. "
+        "Open one message or tool output with lcm_expand(store_id=...). "
         "Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
         "Coverage reports probe completeness, and ranges identify verified empty days or days without a "

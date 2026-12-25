@@ -8,7 +8,8 @@ import pytest
 
 from hermes_lcm import recent, tools
 from hermes_lcm.dag import SummaryNode
-from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, append, follow, read, section
+from hermes_lcm.schemas import LCM_RECENT
+from tests.test_issue_3688_recent_rest import CONVERSATION, CURRENT, DAY, FINALIZED, NOW, append, follow, leaf, read, section
 from tests.test_issue_3688_recent_rest import reader as handles_only_reader  # noqa: F401
 
 PERIOD = "date:2026-07-15"
@@ -21,11 +22,11 @@ def reader(handles_only_reader, monkeypatch):  # noqa: F811
     return handles_only_reader
 
 
-def say(engine, minute, text, role="user", **more):
+def say(engine, minute, text, role="user", session=CURRENT, **more):
     at = DAY + timedelta(minutes=minute)
     with patch("hermes_lcm.store.time.time", return_value=at.timestamp()):
         return engine._store.append(
-            CURRENT, {"role": role, "content": text, "timestamp": at.timestamp(), **more}, conversation_id=CONVERSATION)
+            session, {"role": role, "content": text, "timestamp": at.timestamp(), **more}, conversation_id=CONVERSATION)
 
 
 def call(name, arguments="{}"):
@@ -209,5 +210,156 @@ def test_a_day_that_was_not_read_to_the_end_still_names_the_call(reader, monkeyp
     day = section(read(engine)[1])
 
     assert day["coverage_proof"] == "sampled"
+    assert day["messages"][0] == "[earlier messages of this period were not read]"
+    assert "messages_left_out" not in day
     assert "message 29" in day["messages"][-1]
     assert day["uncovered"]["load_rest"][0]["partial"] is True
+
+
+def test_words_behind_a_nul_character_are_kept(reader):
+    engine, _ = reader
+    row = say(engine, 0, "placeholder")
+    with engine._store._write_lock:
+        engine._store._conn.execute(
+            "UPDATE messages SET content = ? WHERE store_id = ?", ("before\x00behind " + "x" * 30_000, row))
+        engine._store._conn.commit()
+
+    day = section(read(engine)[1])
+
+    line = day["messages"][-1]
+    assert "before\x00behind" in line
+    assert line.endswith(" more characters]")
+    assert day["messages_shortened"] == 1
+
+
+def test_the_text_of_tool_outputs_is_not_read(reader):
+    engine, _ = reader
+    say(engine, 0, "run it")
+    say(engine, 1, "x" * 1000, "tool", tool_call_id="call-1")
+    statements = []
+    engine._dag.connection.set_trace_callback(statements.append)
+    try:
+        read(engine)
+    finally:
+        engine._dag.connection.set_trace_callback(None)
+
+    reading = [sql for sql in statements if "json_valid(tool_calls)" in sql]
+    assert len(reading) == 1
+    assert "length(content)" not in reading[0]
+
+
+def test_tool_outputs_left_out_are_named_and_make_the_answer_truncated(reader):
+    engine, _ = reader
+    for number in range(100):
+        say(engine, 2 * number, f"message {number} ".ljust(140, "x"))
+        say(engine, 2 * number + 1, "output", "tool", tool_call_id=f"call-{number}")
+
+    result = read(engine)[1]
+
+    day = section(result)
+    assert (day["messages_left_out"], day["messages_shortened"]) == (0, 0)
+    gaps = [line for line in day["messages"] if line.endswith(" left out]")]
+    shown = [line for line in day["messages"] if line.endswith("tools: 1 tool output")]
+    assert gaps and set(gaps) == {"[1 tool output left out]"}
+    assert len(gaps) + len(shown) == 100
+    assert "load_rest" in day["uncovered"]
+    assert result["truncated"] is True
+
+
+def test_the_description_names_the_way_to_a_tool_output(reader):
+    engine, _ = reader
+    say(engine, 0, "run it")
+    say(engine, 1, "", "assistant", tool_calls=[call("terminal")])
+    output = say(engine, 2, "what the command printed", "tool", tool_call_id="call-terminal")
+
+    day = section(read(engine)[1])
+
+    assert f"to #{output} 00:01 tools: terminal; 1 tool output" in day["messages"][-1]
+    assert "Open one message or tool output with lcm_expand(store_id=...)." in LCM_RECENT["description"]
+    assert "what the command printed" in tools.lcm_expand({"store_id": output}, engine=engine)
+
+
+@pytest.mark.parametrize("letters", ["paste ", "ข้อความยาว", "長い文章です。"])
+def test_a_long_paste_fills_the_room(reader, letters):
+    engine, _ = reader
+    say(engine, 0, "look at this")
+    say(engine, 1, (letters * 25_000)[:25_000])
+
+    payload, result = read(engine)
+
+    line = section(result)["messages"][-1]
+    text = line.split(" user: ", 1)[1].split(" [... ")[0]
+    assert text == (letters * 25_000)[:15_000]
+    assert line.endswith(" [... 10,000 more characters]")
+    assert len(payload) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS
+
+
+def test_a_full_day_in_thai_stays_under_the_limit(reader):
+    engine, _ = reader
+    for number in range(200):
+        say(engine, number, f"{number} " + 'วันนี้เราคุยเรื่อง "หลังคา"\n' * 8, "assistant" if number % 2 else "user")
+
+    payload, result = read(engine)
+
+    assert 19_000 < len(payload) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS
+    assert section(result)["messages_left_out"] > 0
+
+
+def test_a_summary_copy_is_not_shown_twice(reader):
+    engine, _ = reader
+    _, node = leaf(engine, DAY)
+    observed = DAY + timedelta(seconds=1)
+    append(engine, observed, content="original next turn")
+    copy = append(engine, DAY + timedelta(seconds=2), observed, content=(
+        f"[Recent Summary (d0, node {node})]\ncovered message summary\n[Expand for details: node link]\n\noriginal next turn"))
+    with engine._store.connection as conn:
+        conn.execute("INSERT INTO message_relations(store_id,kind) VALUES (?,'generated_unproven')", (copy,))
+
+    day = section(read(engine)[1])
+
+    assert "\n".join(day["messages"]).count("original next turn") == 1
+    assert day["content"] == "covered message summary"
+
+
+def test_messages_of_several_sessions_stand_in_the_order_they_were_sent(reader):
+    engine, _ = reader
+    say(engine, 1, "first, before the chat was continued", session=FINALIZED)
+    say(engine, 3, "third")
+    say(engine, 2, "second", "assistant", session=FINALIZED)
+
+    messages = section(read(engine)[1])["messages"]
+
+    assert [line.split(": ")[1].split(",")[0] for line in messages[1:]] == ["first", "second", "third"]
+
+
+def test_times_are_those_of_the_persons_own_zone(reader):
+    engine, _ = reader
+    engine._config.local_days, engine._config.summary_time_zone = True, "Asia/Bangkok"
+    with engine._store.connection as conn:
+        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES ('rollup_time_zone','Asia/Bangkok')")
+    row = say(engine, -60, "late in UTC, morning here")
+
+    messages = section(read(engine)[1])["messages"]
+
+    assert messages == ["2026-07-15 (Asia/Bangkok)", f"#{row} 06:00 user: late in UTC, morning here"]
+
+
+def test_a_replayed_message_stands_at_the_time_it_was_sent(reader):
+    engine, _ = reader
+    later = say(engine, 120, "said at two")
+    replayed = append(engine, DAY + timedelta(days=1, hours=1), DAY + timedelta(hours=1), content="said at one")
+
+    messages = section(read(engine)[1])["messages"]
+
+    assert messages == ["2026-07-15 (UTC)", f"#{replayed} 01:00 user: said at one", f"#{later} 02:00 user: said at two"]
+
+
+def test_the_last_hours_over_midnight_name_both_dates(reader):
+    engine, _ = reader
+    midnight = NOW.replace(hour=0)
+    rows = [append(engine, midnight + timedelta(minutes=minute), content=f"minute {minute}") for minute in (-10, 10)]
+
+    messages = section(read(engine, "last 20h")[1], "last 20h")["messages"]
+
+    assert messages == ["2026-07-15 (UTC)", f"#{rows[0]} 23:50 user: minute -10",
+                        "2026-07-16 (UTC)", f"#{rows[1]} 00:10 user: minute 10"]
