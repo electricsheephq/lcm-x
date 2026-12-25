@@ -768,6 +768,11 @@ row counts as a replay of a day when its trusted host time falls in that day
 and it was stored at least five minutes (300 seconds) after the day ended.
 The reader lists these rows as uncovered handles with their stored timestamps
 unless a summary for that day already represents them.
+A stored text can be made of the day's own messages instead of whole summaries.
+Beside such a text of a day, week or month, the reader also lists a replay that
+was stored after its end, even if a summary holds it. A mere copy is left out there:
+an earlier row that the day it was sent on holds in a summary or lists has the same
+chat, sending time, role, text and tool fields.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
 midnight and stored at least five minutes after midnight (a long turn) is
@@ -817,7 +822,9 @@ Sessions that the sample did not show may also be missing.
 Complete legacy answers
 keep their original bytes. A composed answer also carries, unchanged, every rollup
 section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
-unless it serves the same rollup itself.
+unless it serves the same rollup itself. The one exception to both is a replay
+listed beside a stored text: it adds `uncovered` to that section, and a full
+answer then shortens the text.
 
 ```json
 {"period": "today"}

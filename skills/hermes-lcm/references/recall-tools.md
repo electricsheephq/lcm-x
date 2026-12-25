@@ -190,6 +190,11 @@ counts as a replay of a day when its trusted host time falls in that day and
 it was stored at least five minutes (300 seconds) after the day ended.
 The reader lists these rows as handles with their stored timestamps unless a
 summary for that day already represents them.
+A stored text can be made of the day's own messages instead of whole summaries.
+Beside such a text of a day, week or month, the reader also lists a replay that
+was stored after its end, even if a summary holds it. A mere copy is left out there:
+an earlier row that the day it was sent on holds in a summary or lists has the same
+chat, sending time, role, text and tool fields.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
 midnight and stored at least five minutes after midnight (a long turn) is
@@ -209,7 +214,9 @@ A complete legacy response retains its bytes.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
 `period_kind` and `period_start` instead of `period` and `source`). When a
 composed section serves the same ready rollup, for example with an uncovered tail,
-it serves that rollup once.
+it serves that rollup once. A replay listed beside a stored text is the one
+exception to both: it adds `uncovered` to that section, and a full answer shortens
+the text.
 With more than eight runs, a range list gives their count and first and last dates.
 `limit` is the maximum number of returned sections. `more_days` lists older periods
 with content, and `total_sections` includes them.

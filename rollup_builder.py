@@ -699,7 +699,11 @@ def _own_day_text(dag, config, scope, sources, hermes_home):
         whole = chosen.format("(SELECT source_ids FROM summary_nodes WHERE node_id = ?)")
         answered = {str(row[0]).strip() for row in connection.execute(
             f"SELECT tool_call_id {whole}AND role = 'tool' AND tool_call_id IS NOT NULL", (node,))}
-        return [row for row in map(_decode_row, rows) if has_own_words(row)], answered
+        rows = [row for row in map(_decode_row, rows) if has_own_words(row)]
+        # Hermes can join a user message it kept to the next one; the joined row then holds both.
+        twice = [one["role"] == after["role"] == "user" and str(after["content"]).startswith(
+            f"{str(one['content']).rstrip()}\n\n") for one, after in zip(rows, rows[1:])]
+        return [row for row, again in zip(rows, [*twice, False]) if not again], answered
 
     def has_own_words(row):
         """Cut an LCM summary that the host merged in front of a user message, as compaction does."""
