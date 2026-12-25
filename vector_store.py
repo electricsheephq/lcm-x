@@ -153,6 +153,10 @@ _TWO_READERS_BYTES = 128 * 2**20
 _PIECE_RESERVE_S = 1.2
 # The last bits of a matrix product depend on the rows that share it: by less than this.
 _SCORE_MARGIN = 1e-6
+# With a start or end date the best vectors are looked up in order of rank until enough lie in the
+# range, but no more than this many: then the range is so narrow that a list of it costs less.
+_DATED_LOOKUPS = 12_000
+_LOOKUP_STEP = 1_000
 _SOURCE_LINEAGE_WORK_LIMIT = 4096
 
 
@@ -2078,7 +2082,9 @@ class VectorStore:
         self, load, deadline, *, probe, conversation_ids, identity, chunk=False, is_empty=not_,
     ):
         if probe is None and conversation_ids is None:
-            return self._read_with_deadline(load, deadline), None
+            candidates = self._read_with_deadline(load, deadline)
+            return candidates, (
+                self._unbackfilled_knn_result(None, deadline, chunk=chunk) if is_empty(candidates) else None)
 
         def read(reader):
             # Keep the empty-result probes on the snapshot that produced the
@@ -2120,30 +2126,32 @@ class VectorStore:
             cache, identity, lambda: self._load_binary_with_deadline(load, deadline),
             cacheable=cacheable, deadline=deadline,
         )
+        if loaded[1].shape[0] == 0:
+            return loaded, self._unbackfilled_knn_result(None, deadline, chunk=chunk)
         return loaded, None
 
     def _empty_knn_result(
         self, conversation_ids, *, chunk=False, probe_window=None, identity=None,
     ) -> KNNResult:
-        if conversation_ids is not None:
-            table = "messages" if chunk else "summary_nodes"
-            predicate = ""
-            args = [json.dumps([str(value) for value in conversation_ids])]
-            if chunk and "content" in self._table_columns(table):
+        if probe_window is not None and probe_window(self):
+            return KNNResult(coverage="full", reason="no_candidates_in_window")
+        table = "messages" if chunk else "summary_nodes"
+        predicate, scope, args = "", "1", []  # no session filter: the whole store
+        columns = self._table_columns(table)
+        if columns:
+            if conversation_ids is not None:
+                scope = "session_id IN (SELECT value FROM json_each(?))"
+                args = [json.dumps([str(value) for value in conversation_ids])]
+            if chunk and "content" in columns:
                 # Match the chunker's check. Any role can be chunked in full mode.
                 predicate = "AND trim(content, ?) <> ''"
                 args.append(_BLANK)
-            elif not chunk and "suppressed_at" in self._table_columns(table):
+            elif not chunk and "suppressed_at" in columns:
                 predicate = "AND suppressed_at IS NULL"
-            row = self._conn.execute(
-                f"SELECT 1 FROM {table} WHERE session_id IN (SELECT value FROM json_each(?)) "
-                f"{predicate} LIMIT 1", args,
-            ).fetchone()
+            row = self._conn.execute(f"SELECT 1 FROM {table} WHERE {scope} {predicate} LIMIT 1", args).fetchone()
             if row is None:
                 reason = "no_messages_in_scope" if chunk else "no_summaries_in_scope"
                 return KNNResult(coverage="full", reason=reason)
-        if probe_window is not None and probe_window(self):
-            return KNNResult(coverage="full", reason="no_candidates_in_window")
         if conversation_ids is None:
             return KNNResult(coverage="none")
         if identity is not None:
@@ -2161,8 +2169,6 @@ class VectorStore:
         return KNNResult(coverage="none", reason="vectors_missing_in_scope")
 
     def _unbackfilled_knn_result(self, conversation_ids, deadline, *, chunk=False) -> KNNResult:
-        if conversation_ids is None:
-            return KNNResult(coverage="none")
         try:
             return self._read_with_deadline(
                 lambda reader: reader._empty_knn_result(conversation_ids, chunk=chunk), deadline,
@@ -2542,25 +2548,29 @@ class VectorStore:
 
     def _search_whole_corpus(
         self, numpy: Any, identity: str, dim: int, query: Sequence[float], k: int,
-        *, chunk: bool, deadline: float | None,
+        *, chunk: bool, deadline: float | None, dates: tuple[float | None, float | None] | None = None,
     ) -> KNNResult | None:
-        """Unfiltered search without a candidate list; None: the row-by-row path answers (and names the coverage)."""
-        found = self._search_in_pieces(numpy, identity, dim, query, k, chunk=chunk, deadline=deadline)
+        """Search without a candidate list; None: the path with a list answers (and names the coverage)."""
+        found = self._search_in_pieces(numpy, identity, dim, query, k, chunk=chunk, deadline=deadline, dates=dates)
         if found is None:
             return None
         ranked, scanned, stopped = found
         if stopped:
             return KNNResult(ranked, coverage="bounded", scanned=scanned)
-        return KNNResult(ranked, coverage="full") if ranked else None
+        return KNNResult(ranked, coverage="full") if ranked or dates is not None else None
 
     def _search_in_pieces(
         self, numpy: Any, identity: str, dim: int, query: Sequence[float], k: int,
         *, chunk: bool, deadline: float | None, ids: Sequence[str] | None = None,
+        dates: tuple[float | None, float | None] | None = None,
     ) -> tuple[list[tuple[str, float, str]], int, bool] | None:
         """``_scan_ranked`` over ``ids``, or over every stored vector, with one fetched row per piece.
 
+        ``dates`` keeps the chunks of messages between the two, and reads only the rows that can hold them.
+
         None when a piece could not be read: a damaged vector, a value too big, no memory.
-        The caller then scans row by row within the same deadline.
+        The caller then scans row by row within the same deadline. Also None when a list of
+        the chunks between ``dates`` costs less: a small store, or few chunks far apart.
         """
         remaining = 5.0 if deadline is None else deadline - _monotonic()
         if remaining <= 0:
@@ -2572,6 +2582,7 @@ class VectorStore:
         pending: deque[tuple[str, tuple[Any, ...]]] = deque()
         # Row numbers and scores as bytes: numpy gives up Python's lock for each array it joins.
         scored: list[tuple[bytes, bytes]] = []
+        written: list[int] | None = None  # The rows written since the start date, when they are few.
 
         def connect() -> tuple[sqlite3.Connection, Any]:
             conn = sqlite3.connect(
@@ -2605,6 +2616,9 @@ class VectorStore:
 
         everyone = SimpleNamespace(interrupt=lambda: [conn.interrupt() for conn in tuple(connections)])
         try:
+            # A file this small needs no look inside.
+            if dates is not None and self.db_path.stat().st_size <= _TWO_READERS_BYTES:
+                return None
             with _interrupt_read_on_deadline(everyone, stop_at):
                 first, version = connect()
                 if ids is None:
@@ -2612,6 +2626,26 @@ class VectorStore:
                     low, high = first.execute(
                         f"SELECT (SELECT min(rowid) FROM {table}), (SELECT max(rowid) FROM {table})").fetchone()
                     rows = 0 if low is None else high - low + 1
+                    if dates is not None:
+                        few = _TWO_READERS_BYTES // (dim * 4)
+                        # Those of an older model and archived ones do not count, although they are read past.
+                        if rows <= few or first.execute(
+                            """SELECT count(*) FROM (SELECT 1 FROM lcm_chunk_meta
+                                WHERE identity_hash = ? AND archived = 0 LIMIT ?)""", (identity, few + 1),
+                        ).fetchone()[0] <= few:
+                            return None
+                        recent = self._recent_messages_sql(first, dates[0])
+                        if recent is not None:
+                            low, high, inside = first.execute(
+                                f"""SELECT min(v.rowid), max(v.rowid), json_group_array(v.rowid) FROM ({recent[0]}) r
+                                    CROSS JOIN lcm_chunk_meta m ON m.store_id = r.store_id
+                                    CROSS JOIN lcm_chunk_vectors v
+                                        ON v.chunk_id = m.chunk_id AND v.identity_hash = m.identity_hash
+                                    WHERE m.identity_hash = ?""", (*recent[1], identity)).fetchone()
+                            written = json.loads(inside)
+                            rows = high - low + 1 if written else 0
+                            if rows > 16 * len(written) or not written:
+                                return None
                 else:
                     rows = len(ids)
                 piece_bytes, reader_count = _reading_plan(rows * dim * 4, effective_cpus())
@@ -2660,8 +2694,10 @@ class VectorStore:
             if not scored:
                 return [], scanned, stopped
             with _interrupt_read_on_deadline(first, deadline):
-                return self._rank_pieces(
-                    numpy, first, identity, dim, query, k, scored, piece_rows, chunk=chunk), scanned, stopped
+                ranked, all_checked = self._rank_pieces(
+                    numpy, first, identity, dim, query, k, scored, piece_rows, chunk=chunk, dates=dates,
+                    written=written, stop_at=stop_at, deadline=deadline)
+                return ranked, scanned, stopped or not all_checked
         except (sqlite3.Error, MemoryError, ValueError, RuntimeError, OSError) as exc:
             if _is_interrupt(exc):
                 return [], sum(len(rowids) for rowids, _scores in scored) // 8, True
@@ -2693,14 +2729,17 @@ class VectorStore:
     def _rank_pieces(
         self, numpy: Any, conn: sqlite3.Connection, identity: str, dim: int, query: Sequence[float], k: int,
         scored: Sequence[tuple[bytes, bytes]], piece_rows: int, *, chunk: bool,
-    ) -> list[tuple[str, float, str]]:
-        """Best ``k`` rows that may be shown, scored again one by one.
+        dates: tuple[float | None, float | None] | None = None,
+        written: list[int] | None = None, stop_at: float | None = None, deadline: float | None = None,
+    ) -> tuple[list[tuple[str, float, str]], bool]:
+        """Best ``k`` rows that may be shown, scored again one by one; False: the time ended before all were checked.
 
         Only the best rows are looked up in the tables that say whether a source is archived,
         deleted or suppressed. The second score does not depend on the piece a vector came in,
         so equal vectors tie and the newest comes first.
         """
         shown = "m.archived = 0"
+        bounds: list[float] = []
         if chunk:
             head = "json_array(v.rowid, v.chunk_id, 'chunk')"
             source = """json_each(?) t CROSS JOIN lcm_chunk_vectors v ON v.rowid = t.value
@@ -2709,6 +2748,13 @@ class VectorStore:
                 WHERE v.identity_hash = ? AND """
             listed = """lcm_chunk_meta m JOIN messages s ON s.store_id = m.store_id
                 CROSS JOIN lcm_chunk_vectors v ON v.chunk_id = m.chunk_id AND v.identity_hash = m.identity_hash"""
+            if dates is not None:
+                event_time = _message_event_time_sql(
+                    "s.", enabled=self._event_time_dates, has_observed_at="observed_at" in self._table_columns("messages"))
+                for sign, bound in zip((">=", "<="), dates):
+                    if bound is not None:
+                        shown += f" AND {event_time} {sign} ?"
+                        bounds.append(float(bound))
         else:
             # "+": else SQLite may walk every row of the identity for each vector.
             head = "json_array(v.rowid, v.embedded_id, m.embedded_kind)"
@@ -2724,29 +2770,80 @@ class VectorStore:
         scores = numpy.frombuffer(b"".join(part[1] for part in scored), dtype=numpy.float32)
         exact_query = numpy.asarray(query, dtype=numpy.float64)
         take = first_look = max(4 * k, 200)
+        all_checked = True
+        passed: list[int] = []  # Rows looked up and found between the dates.
+        scoring_end: float | None = None
+
+        def list_shown() -> list[int]:
+            return json.loads(conn.execute(
+                f"SELECT json_group_array(v.rowid) FROM {listed} WHERE m.identity_hash = ? AND {shown}",
+                (identity, *bounds)).fetchone()[0])
+
+        def keep(may_show: list[int]) -> tuple[Any, Any]:
+            kept = numpy.isin(rowids, numpy.asarray(may_show, dtype=numpy.int64))
+            return rowids[kept], scores[kept]
+
+        if written is not None:
+            rowids, scores = keep(written)
+        if dates is not None and take < len(scores):
+            # Few of the best may lie in the range: how far down is the k-th that does?
+            lookups = len(scores) if written is not None else min(_DATED_LOOKUPS, len(scores))
+            top = numpy.argpartition(scores, len(scores) - lookups)[len(scores) - lookups:]
+            top = rowids[top[numpy.argsort(-scores[top])]].tolist()
+            place, enough, all_checked = 0, False, False
+            # In steps, up to the last quarter of the reserve: those found so far are still the best ones.
+            late = None if deadline is None or stop_at is None else (stop_at + 3 * deadline) / 4
+            scoring_end = None if deadline is None or late is None else (late + deadline) / 2
+            try:
+                with _interrupt_read_on_deadline(conn, late):
+                    while place < lookups and not enough and (late is None or _monotonic() < late):
+                        found, last = conn.execute(
+                            f"""SELECT json_group_array(id), max(place) FROM (
+                                SELECT v.rowid AS id, t.key AS place FROM {source}{shown} LIMIT ?)""",
+                            (json.dumps(top[place:place + _LOOKUP_STEP]), identity, *bounds, k - len(passed))).fetchone()
+                        passed += json.loads(found)
+                        if len(passed) == k:
+                            take, enough = place + last + 1, True
+                        place = min(place + _LOOKUP_STEP, lookups)
+                all_checked = enough or place == len(scores)
+                if not all_checked and place == lookups and (stop_at is None or _monotonic() < stop_at):
+                    with _interrupt_read_on_deadline(conn, stop_at):
+                        passed, all_checked = list_shown(), True
+            except sqlite3.Error as exc:
+                if not _is_interrupt(exc):
+                    raise
+            if not enough:
+                rowids, scores = keep(passed)
         while True:
             everything = take >= len(scores)
             edge = -numpy.inf if everything else numpy.partition(scores, len(scores) - take)[len(scores) - take]
             near = rowids[scores >= edge - _SCORE_MARGIN].tolist()
             best: list[tuple[int, str, float, str]] = []
-            for start in range(0, len(near), piece_rows):
-                heads, vectors = self._read_piece(
-                    numpy, conn, head, source + shown, (json.dumps(near[start:start + piece_rows]), identity), dim)
-                exact = (vectors.astype(numpy.float64) * exact_query).sum(axis=1)
-                best.extend((int(row[0]), str(row[1]), float(score), str(row[2])) for row, score in zip(heads, exact))
+            try:
+                with _interrupt_read_on_deadline(conn, scoring_end):
+                    for start in range(0, len(near), piece_rows):
+                        heads, vectors = self._read_piece(
+                            numpy, conn, head, source + shown,
+                            (json.dumps(near[start:start + piece_rows]), identity, *bounds), dim)
+                        exact = (vectors.astype(numpy.float64) * exact_query).sum(axis=1)
+                        best.extend((int(row[0]), str(row[1]), float(score), str(row[2])) for row, score in zip(heads, exact))
+            except sqlite3.Error as exc:
+                if scoring_end is None or not _is_interrupt(exc):
+                    raise
+                # No time for all of them. The rest goes to the best ``k`` known to lie between the dates.
+                rowids, scores = keep(passed)
+                first_k = numpy.lexsort((-rowids, -scores))[:k]
+                rowids, scores, all_checked, scoring_end = rowids[first_k], scores[first_k], False, None
+                continue
             inside = set(rowids[scores >= edge].tolist())
             if everything or sum(row[0] in inside for row in best) >= k:
                 best.sort(key=self._rank_key)
-                return [(ident, score, kind) for _rowid, ident, score, kind in best[:k]]
+                return [(ident, score, kind) for _rowid, ident, score, kind in best[:k]], all_checked
             if take == first_look:  # Many are hidden: one wider look costs less than the list below.
                 take *= 8
                 continue
             # Nearly all are hidden: ask once which rows may be shown, and leave out the others.
-            may_show = json.loads(conn.execute(
-                f"SELECT json_group_array(v.rowid) FROM {listed} WHERE m.identity_hash = ? AND {shown}", (identity,)
-            ).fetchone()[0])
-            kept = numpy.isin(rowids, numpy.asarray(may_show, dtype=numpy.int64))
-            rowids, scores = rowids[kept], scores[kept]
+            rowids, scores = keep(list_shown())
 
     def _scan_limits(
         self, *, full_scan: bool, scan_max_rows: int
@@ -3070,6 +3167,17 @@ class VectorStore:
             )
         """)
 
+    @staticmethod
+    def _recent_messages_sql(conn: sqlite3.Connection, since: float | None) -> tuple[str, list[Any]] | None:
+        """``_written_range_sql`` when ``since`` lies in the newest quarter; else it saves nothing."""
+        # The message three quarters down the table is older.
+        if since is None or not conn.execute(
+            "SELECT (SELECT timestamp FROM messages WHERE store_id >= (SELECT max(store_id) * 3 / 4 FROM messages) "
+            "ORDER BY store_id LIMIT 1) < ?", (float(since),)
+        ).fetchone()[0]:
+            return None
+        return _written_range_sql(conn, None, float(since))
+
     def _bounded_chunk_candidate_ids(
         self,
         identity_hash: str,
@@ -3133,13 +3241,7 @@ class VectorStore:
         args.append(int(limit))
         chunk_source = """lcm_chunk_meta cm
                 JOIN messages m ON m.store_id = cm.store_id"""
-        recent = None
-        # Worth it for the newest quarter only: the message three quarters down the table is older.
-        if one_row and since is not None and self._conn.execute(
-            "SELECT (SELECT timestamp FROM messages WHERE store_id >= (SELECT max(store_id) * 3 / 4 FROM messages) "
-            "ORDER BY store_id LIMIT 1) < ?", (float(since),)
-        ).fetchone()[0]:
-            recent = _written_range_sql(self._conn, None, float(since))
+        recent = self._recent_messages_sql(self._conn, since) if one_row else None
         if recent is not None:  # The messages written since then lead to their chunks.
             chunk_source = f"""({recent[0]}) recent
                 CROSS JOIN lcm_chunk_meta cm ON cm.store_id = recent.store_id
@@ -3392,11 +3494,15 @@ class VectorStore:
             and not self._scan_bounds_requested(scan_max_rows, scan_budget_s)
             and self._reads_pieces(numpy, dtype)
         )
-        if in_pieces and message_columns and unfiltered:
-            whole = self._search_whole_corpus(numpy, identity, dim, query, k, chunk=True, deadline=deadline)
-            if whole is not None:
+        nothing_in_range = False
+        by_date = time_filtered and conversation_ids is None and source is None and not hide_copies
+        if in_pieces and message_columns and (unfiltered or by_date):
+            whole = self._search_whole_corpus(
+                numpy, identity, dim, query, k, chunk=True, deadline=deadline, dates=(since, until) if by_date else None)
+            nothing_in_range = by_date and whole is not None and not whole and whole.coverage == "full"
+            if whole is not None and not nothing_in_range:
                 return whole
-            in_pieces = False
+            in_pieces = by_date
 
         # Two-stage full-corpus path when this chunk identity's sign-bit prescreen
         # is a COMPLETE mirror of its vectors (FIX 1 — a partial binary corpus
@@ -3472,7 +3578,7 @@ class VectorStore:
             )
         try:
             probed_ids, empty_result = self._read_candidate_window(
-                lambda reader: find_candidates(
+                lambda reader: [] if nothing_in_range else find_candidates(
                     reader, since, until, limit=probe_limit, **({"one_row": True} if in_pieces else {})),
                 scan_deadline,
                 probe=probe,

@@ -1282,7 +1282,8 @@ then stand under it, as they can in the older way, if:
   whose size is not recorded, or whose messages would have to be cut, counts as longer.
 - The request with its own messages brings no usable answer. LCM-X makes one such
   request, to the first available model only, and then asks from the summaries in the
-  same build. If a fallback model has to answer, the day comes from the summaries.
+  same build. So a fallback model normally gets the summaries. While the first model is
+  paused after failures, the next one gets that one request with the messages.
 - A long tool result has lost its saved file. Then only that summary keeps its text.
 
 A day written from its summaries stays so until something makes it stale or you rebuild
@@ -1304,12 +1305,10 @@ period waits and is tried again. The extra request counts as a call for the spen
 if it was the last one allowed, the period waits for a later pass, and a long catch-up in
 which many extra requests fail takes more passes. Day texts can also get longer this way.
 If those of a week are then too long for the window of your summary model, the week waits
-until one of its days or your settings change. With a summary model whose window is only
-32,768 tokens and about 12,000 to 24,000 tokens of conversation a day, some weeks are
-therefore not written. Choose a summary model with a larger window there; in our tests with
-made-up chats, 64,000 tokens were enough. If the texts take longer than the week's time
-limit, the week is tried again at growing intervals, at last once a day. Its month waits
-with it.
+until one of its days or your settings change. In our tests with made-up chats a window of
+32,768 tokens was enough; if the day texts of a week come to more than about 24,000 tokens
+together, it is not. If the texts take longer than the week's time limit, the week is tried
+again at growing intervals, at last once a day. Its month waits with it.
 
 Days that were built before this change stay as they are until something makes them
 stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
@@ -1326,7 +1325,13 @@ unless `LCM_SUMMARY_TIMEOUT_MS` or Hermes' `auxiliary.compression.timeout` is se
 then that limit applies to all of them. Exactly 120 in the Hermes profile counts as
 not set, because older Hermes versions often saved that default into it. To keep 120
 seconds for all calls, set `LCM_SUMMARY_TIMEOUT_MS=120000`. A build makes a second
-call when the first one fails, and each fallback model adds two more. A day built from
+call when the first one fails, and each fallback model adds two more. The second call
+asks for a shorter text. For a week or month built from first-level summaries that is at
+most 4,000 tokens, whatever `LCM_L2_BUDGET_RATIO` says, with at most 8,000 reserved for
+the answer (12,000 with prompt version 2). This leaves the days more room in a model with
+a small window, for example 32,768 tokens. A week or month that an earlier release parked
+for its size is not tried again until one of its days or your settings change, or you
+rebuild it. A day built from
 first-level summaries can make one more before these, with its own messages.
 
 So a build takes minutes, sometimes much longer. With one summary model, and every
@@ -1662,6 +1667,11 @@ After `/branch` in a messaging chat, older messages that had already left the
 chat without a summary stay out of the branch's view, and a search in the
 branch does not find them unless it covers other sessions too
 ([#3809](https://github.com/electricsheephq/lcm-x/issues/3809)).
+
+The summary a branch starts with stays in view and goes into the branch's own
+next summary, unless one of your `ignore_message_patterns` matches its text. It
+still belongs to the first chat: `lcm_expand` cannot open its number from the
+branch.
 
 With Hermes' `compression.in_place: false` (the default is `true`), every
 compaction starts a new session, and the same happens there: messages that

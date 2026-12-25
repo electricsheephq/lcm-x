@@ -195,6 +195,8 @@ step. This is configuration, not a model-visible tool argument.
 
 All `detail="snippets"` responses enforce the 64,000-character `response_char_cap` on the whole serialized JSON, including the query echo, envelope, provenance and JSON escaping. This applies with snippet windows off or on, after skipped window reads, and with extras. Full hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true`; otherwise that key is absent. On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits, and the time-order marker is included only if it fits without evicting a hit; snippets fall back to score order if it does not fit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; stored rows are never changed.
 
+A message hit found by word search starts from the piece SQLite's search picks: about 40 words, with `>>>` and `<<<` around the matches. When that piece already holds the whole message, recall shows it as it is. Otherwise, with `detail="snippets"`, recall shows up to 300 characters of the message around that piece, as plain text without marks, so a message of at most 300 characters is always whole. If the message itself holds such marks near the match, the marked piece stays. `lcm_grep` and the short text of `detail="answer_ready"` hits keep SQLite's piece. A hit found by meaning shows the start of its matched chunk.
+
 `recall_snippet_window_hits` (env `LCM_RECALL_SNIPPET_WINDOW_HITS`, YAML `lcm.recall_snippet_window_hits`) is off by default (`0`). Set N (clamped to 25) to give the first N selected message-excerpt hits in `detail="snippets"`, from chunk (vector) or keyword search, windows of up to 2,400 characters centred on the matched chunk, else the keyword match, else the query match; shorter messages come back whole. Each window carries `snippet_window` offsets, lengths and truncation metadata. Summary hits, adjacent replies and hits without hydrated content keep their existing snippets. Ranking and selection are unchanged. Larger snippets can mean fewer hits fit under `response_char_cap`; the response then sets `response_cap_truncated: true`. A skipped window read keeps the original snippets and reports `snippet_window_skipped` (`deadline` or `read_error`). Proactive recall ignores this setting. `answer_ready` and `delivery_unit="session"` are unchanged. Invalid values (including bools and negatives) warn and use `0`; environment overrides YAML.
 
 - `recall_later_statements` (env `LCM_RECALL_LATER_STATEMENTS`, YAML `lcm.recall_later_statements`; environment overrides YAML) defaults to `0`, preserving recall output and tool schemas. Integers clamp to 0..5; negative or invalid values warn and use 0. After final selection, the first N eligible message hits get one bounded FTS follow-up using their subject terms, with at most one later stored row placed after its source (chronological with time ordering). Scope and exclusions remain in force; candidates already in the window, normalized copies, older/equal rows, and rows after the call’s wall clock are skipped. Compare observed times, or write times only when both observations are absent; failed time reads skip expansion. Adjacent replies and already-seen delta refs are not sources. A child needs an exact ref the caller has not seen in delta mode, and a citable ref in reference-strict mode. Children ship with their source, do not count against the per-session limit, and in a full window displace the last plain hit to the undelivered tail, never a linked source, another child, or the FTS-anchored hit. Children hydrate around their own match with their own allowance, so the expanded count can exceed the expanded-hit limit; `response_char_cap` still applies. Links `later_statement_of` and `has_later_statements` name store IDs; a lexical match does not claim replacement. `provenance.later_statements` reports `requested`, `searched`, `found`, `delivered`, `displaced`, and `ms`; failure discards expansion and adds `later_statements_unavailable` (`deadline` or `read_error`). Internal recall and session delivery skip it. Not a tool argument; no stored rows change.
@@ -364,7 +366,10 @@ The same deadline covers provider resolution, query embedding, optional NumPy
 import, bounded KNN, result hydration, FTS fallback, both hybrid arms, and
 fusion. A disabled/missing provider or transient semantic failure degrades to
 the existing full-text result when one is available, adding
-`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. Fallback
+`degraded_to_fts: true`, `degraded_reason`, and `coverage: 'none'`. A session without any
+summary yet is no failure: the answer holds full-text hits, with `degraded_to_fts: false`,
+`coverage: 'full'` and a `note` that says so. In both cases only the first full-text search runs,
+without the second try with any of the words that `mode='full_text'` makes when nothing holds all of them. Fallback
 uses independent read-only SQLite connections with progress interruption. If
 the absolute deadline is exhausted before a usable result exists, the tool
 returns an explicit `timeout` error and does not start another fallback or
@@ -859,8 +864,8 @@ be recovered in deterministic pages.
 
 ### Searching externalized payloads
 
-Externalized-payload search is opt-in so the default `lcm_grep` cost and result
-shape remain unchanged:
+A tool output over the externalization threshold is stored as a file, and its message holds only a reference. In the
+current chat, `lcm_grep` searches these files when `content_scope` asks for it:
 
 ```text
 lcm_grep(query="distinctive error", content_scope="externalized")
@@ -871,23 +876,32 @@ lcm_grep(
 )
 ```
 
-Version 1 is deliberately narrow:
+Over other chats (`session_scope="all"` or `"session"`), a full-text `lcm_grep` without `content_scope` also searches
+the files, unless a message of another chat holds all the words. The current chat does not count, because it holds the
+question itself, and earlier answers of LCM's own tools do not count either, neither as messages nor as saved files. Files that hold all the words come first in
+the answer: they fill the places that messages leave free, and take at most three places from the messages. A search that finds such a message reads
+no file; to search both then, pass `content_scope="both"`. `content_scope="history"` never reads the files.
 
-- it performs case-insensitive literal matching inside payload content; history
-  keeps its existing FTS5 query behavior
-- it searches only payloads whose stored session id exactly matches the active
-  session, so every returned ref remains recoverable with `lcm_expand`
-- it scans at most 256 files and the first 512,000 encoded content-field bytes
-  per file, and caps externalized result material at 64,000 response characters
-- a result includes the ref, tool-call id, bounded snippet, line and byte
-  position, original content byte/character sizes, and `scan_truncated`
+- A file matches the query as typed or all its terms in any order; quoted phrases and uppercase OR are honoured.
+- A result includes the ref, tool-call id, chat, bounded snippet, line and byte position, original content
+  byte/character sizes, and `scan_truncated`. Open it with `lcm_expand(externalized_ref=..., session_id=...)`.
+- Results from files are capped at 64,000 response characters.
+- `role`, `source`, `conversation_id` and time filters skip the files, because files do not carry these values.
 - `externalized_refs` is optional, and an empty list is the same as omitting it;
-  explicit invalid, missing, symlinked, or foreign-session refs are rejected
+  explicit invalid, missing, symlinked, or out-of-scope refs are rejected
   rather than silently widened
 
-Cross-session externalized search remains unsupported. Search the historical
-row first, load the intended session, or recover a known current-session ref
-directly with `lcm_expand`.
+| | current chat | `all` or `session` |
+|---|---|---|
+| which files | the active chat's, at most 256 | up to 4,096, newest first, only of chats in this store and scope, inside the profile |
+| how much of a file | the first 512,000 bytes of the content as stored | the first 16 MiB of the file |
+| time | no limit of its own | 0.5 seconds per search |
+| when something was left out | `externalized_scan` and `scan_truncated` | `partial` with `payloads_searched`, `payloads_total` and `reasons` (`time_cap`, `prefix`, `discovery_cap`, `response_cap`, `unreadable`, `containment`) |
+
+Very large files can exceed the 0.5 seconds, because parsing a file is not interrupted. To search older files after a
+`time_cap`, name the chat (`session_scope="session"`; the files its messages name are read first), or name files in
+`externalized_refs`. The read-only reader has its own limits,
+described in the [Claude Code adapter guide](claude-code-adapter.md).
 
 ### lossless-claw/OpenClaw import utility
 

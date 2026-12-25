@@ -81,6 +81,21 @@ def load_cli():
 
 import pytest  # noqa: E402
 
+from tests.leftover_guard import nothing_left_behind  # noqa: E402
+
+
+# pytest sets up the fixtures of this file in the order of their names, so these two come first and end last.
+@pytest.fixture(autouse=True, scope="module")
+def _a_file_leaves_nothing_replaced(request):
+    with nothing_left_behind(request.node.path.name):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _a_test_leaves_nothing_replaced(request):
+    with nothing_left_behind(request.node.path.name):
+        yield
+
 
 def _real_host_environment_changes(before, after):
     """Report host-control leaks without exposing environment values."""

@@ -49,9 +49,13 @@ logger = logging.getLogger(__name__)
 
 _UID_COPY_SOURCES = ContextVar("_UID_COPY_SOURCES", default=None)
 _UID_DROP_INPUT = ContextVar("_UID_DROP_INPUT", default=None)
+# What a compaction pass has read of the summaries' rows, per store: (highest node id, nodes up to it, one mark per
+# store id). A value is replaced as a whole, never changed in place. None outside a pass.
+_COVERED_ROWS = ContextVar("_COVERED_ROWS", default=None)
 _SCAN_LIMIT = 2000  # owned rows per source page; a larger eligible backlog drains over later passes
 _SCAN_EXTEND = 4  # a first tool group open at the cap is re-read once with this many times the page
 _COPY_WINDOW = 8000  # store ids before the scanned prefix; a lookup miss leaves the row summarized
+_COVERAGE_MARKS = 1 << 26  # a store id past this (a byte each) is asked in the store instead
 _CONTIGUITY = "leaf input cannot form a contiguous stored prefix"
 # What Python's str.strip() takes off, as legacy padded conversation ids need it.
 _OWNER_WHITESPACE = "".join(char for char in map(chr, range(0x3001)) if char.isspace())
@@ -271,12 +275,53 @@ class StoreCompleteMixin:
         """Rows an existing message-sourced summary (any session) already covers: never reclaimed."""
         if not store_ids:
             return set()
-        found = self._store.connection.execute(
+        conn, known = self._store.connection, _COVERED_ROWS.get()
+        # Not with an open transaction: an uncommitted node can be rolled back and its id given out again.
+        if known is not None and not conn.in_transaction:
+            try:
+                marks = self._store_complete_coverage_marks(conn, known)
+                return {sid for sid in map(int, store_ids) if 0 <= sid < len(marks) and marks[sid]}
+            except (ValueError, TypeError, MemoryError, RecursionError):
+                logger.debug("LCM coverage marks: unusual source ids; asking the store", exc_info=True)
+        found = conn.execute(
             "SELECT DISTINCT source.value FROM summary_nodes AS node, json_each(node.source_ids) AS source "
             "WHERE node.source_type = 'messages' AND source.value IN (SELECT value FROM json_each(?))",
             (str(sorted(store_ids)),),
         ).fetchall()
         return {int(row[0]) for row in found}
+
+    def _store_complete_coverage_marks(self, conn, known) -> bytearray:
+        """One mark per store id under a message-sourced summary, as the store is now. The statement in
+        ``_store_complete_node_covered`` unpacks every summary of the store at each question; a pass unpacks
+        them once and then only newer ones. Node ids are never given out twice and a node's sources never
+        change, so the same number of nodes up to the highest known one means the same nodes. Any other
+        number (a deletion, here or in another process) reads them all again. Count and newer nodes come from
+        one statement, so from one state of the store."""
+        top, count, marks = known.get(self._store) or (0, 0, bytearray())
+        while True:
+            # The unary plus counts over the small index instead of the table with the summary texts.
+            rows = conn.execute(
+                "SELECT 0, COUNT(*), NULL FROM summary_nodes WHERE +node_id <= :top UNION ALL "
+                "SELECT node_id, source_type = 'messages', source_ids FROM summary_nodes WHERE node_id > :top", {"top": top},
+            ).fetchall()
+            if sum(row[1] for row in rows if not row[0]) == count:
+                break
+            if not top:
+                raise ValueError("summary node ids below 1")
+            top, count, marks = 0, 0, bytearray()
+        nodes = [row for row in rows if row[0]]
+        if nodes:
+            marks = marks.copy()
+            for _, from_messages, source_ids in nodes:
+                ids = json.loads(source_ids) if from_messages else ()
+                if ids:
+                    if min(ids) < 0 or max(ids) >= _COVERAGE_MARKS:
+                        raise ValueError("store id out of range")
+                    marks.extend(bytes(max(0, max(ids) + 1 - len(marks))))
+                    for sid in ids:
+                        marks[sid] = 1
+            known[self._store] = max(row[0] for row in nodes), count + len(nodes), marks
+        return marks
 
     def _drop_uid_covered_live_rows(self, messages):
         if not uid_recognition_enabled(self):
