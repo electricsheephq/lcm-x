@@ -158,7 +158,7 @@ flowchart TD
   G -->|no| WAIT["Stop; the next turn tries again"]
   G -->|yes| SUM["One summary call, result kept in memory"]
   SUM -->|"more to cover"| SL
-  SUM -->|"covered, or 16 leaves"| RDY["Prepared chain ready for the next pass"]
+  SUM -->|"covered, or 32 leaves"| RDY["Prepared chain ready for the next pass"]
 ```
 
 - **Preparation due:** preparation is on, no turn is in flight, no ignore

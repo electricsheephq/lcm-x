@@ -1,10 +1,12 @@
 """A typed /compress without a topic takes the prepared leaves down to the depth target, also under the trigger."""
 
+import json
 import threading
 
 import pytest
 
 from hermes_lcm import leaf_prep, tokens
+from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from tests.test_787_slice1_background_leaf_prep import CHUNK, SUMMARY, WINDOW, _turn_end, _view
@@ -281,3 +283,53 @@ def test_room_from_the_trigger_to_a_low_target(sweep):
     engine = sweep(leaves=64, **{**ON, "depth_target_ratio": 0.1})
     _turn_end(engine, _chat(engine, 1.6), tokens_now=5 * WINDOW)
     assert leaf_prep.status()["cached_leaves"] == 32
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["", "a restart in the quiet time"])
+@pytest.mark.parametrize("window", [200_000, 1_000_000])
+def test_from_a_quiet_pause_to_the_next_question(tmp_path, monkeypatch, provider, clock, window, restart):
+    """Shipped settings with both preparations and a depth target. A chat grows to 60 % of its window, five minutes pass, the
+    person types /compress: no call. The next question finds a detail of what is a summary now."""
+    config = LCMConfig(database_path=str(tmp_path / "lcm.db"), background_leaf_prep_enabled=True, background_merge_prep_enabled=True,
+                       depth_target_ratio=0.33, proactive_recall_enabled=False, embeddings_enabled=False)
+    in_front = []
+
+    def answer(_prompt):
+        if threading.current_thread().name != "lcm-leaf-prep":
+            in_front.append(1)
+        return SUMMARY
+
+    def start():
+        engine = LCMEngine(config=config)
+        engine.on_session_start("S", platform="telegram", context_length=window, conversation_id="conv")
+        return engine
+
+    provider.result = answer
+    engine, view = start(), [{"role": "system", "content": "system prompt"}]
+    engines, filler = [engine], " alpha beta gamma delta epsilon" * (window // 500)
+    try:
+        while tokens.count_messages_tokens(view) < 0.6 * window:
+            number = len(view) // 2
+            detail = " The gate code is heron-4711." if number == 3 else ""
+            view = view + [{"role": "user", "content": f"[T{number}] user turn.{detail}", "timestamp": float(number + 1)},
+                           {"role": "assistant", "content": f"reply to T{number}{filler}", "timestamp": float(number + 1)}]
+            _turn_end(engine, view)
+            clock.offset += 120
+        clock.offset += 300
+        if restart:
+            engine.shutdown()
+            monkeypatch.setattr(leaf_prep, "_LEAF_PREP", leaf_prep._LeafPrep())
+            engine = start()
+            engines.append(engine)
+        assert "heron-4711" in json.dumps(view)
+        before = tokens.count_messages_tokens(view)
+        view = _compress(engine, view, force=True)
+        assert not in_front and tokens.count_messages_tokens(view) <= 0.33 * window + 24_000 < before
+        assert "heron-4711" not in json.dumps(view)
+        question = view + [{"role": "user", "content": "What was the code of the gate?"}]
+        engine.ingest(question)
+        found = json.loads(engine.handle_tool_call("lcm_grep", {"query": "gate code"}, messages=question))
+        assert "heron-4711" in json.dumps(found) and not in_front
+    finally:
+        for engine in engines:
+            engine.shutdown()
