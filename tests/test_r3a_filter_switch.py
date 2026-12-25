@@ -19,7 +19,7 @@ from hermes_lcm.readonly_store import ReadOnlyVectorStore
 from tests.harness import engine_context, pin_char_counter
 from tests.test_lcm_recall import MockProvider, _seed_summary_vectors
 from tests.test_r3a_message_event_time import D1, D2, D3, D5, NOW, OTHER, QUERY, SESSION
-from tests.test_r3a_message_event_time import _add_summary, _append, _bounds
+from tests.test_r3a_message_event_time import _add_summary, _append, _bounds, without_own_answer_key
 
 
 @contextmanager
@@ -174,6 +174,7 @@ def _assert_event_time_sql(actual, *, enabled):
 def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     actual = _observe(tmp_path, monkeypatch, live, enabled)
     _assert_event_time_sql(actual, enabled=enabled is not False)
+    actual = {cell: (raw, [without_own_answer_key(statement) for statement in sql]) for cell, (raw, sql) in actual.items()}
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
         key = ("off" if enabled is False else "on", "live" if live else "replay", kind)
@@ -185,7 +186,7 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 # main's later SQL (head-copy probes, read snapshots, adjacent-reply columns).
 # The SQL was re-pinned after main moved, for the word search that ranks first (#3003), and for full scans that
 # read in pieces (#2748). Without those two and the fixed join order of a summary's dated messages, all eight
-# pins from before still match.
+# pins from before still match. The sort key for answers of LCM-X's own tools is taken out before the comparison.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
     ("off", "replay", "sql"): "5d2eee082d639ae7b07c7ebd62647644863009de0f10068e37e725036334417a",
@@ -235,7 +236,7 @@ def test_summary_publication_keeps_event_span_with_date_switch_off(tmp_path, mon
 def test_filter_helper_calls_are_explicit():
     expected = {
         "dag.py": 3, "recall_session.py": 1, "recent.py": 1, "retrieval_core.py": 1,
-        "store.py": 6, "tools.py": 2, "vector_store.py": 2,
+        "store.py": 6, "tools.py": 2, "vector_store.py": 3,
     }
     calls = {}
     for path in Path(store.__file__).parent.glob("*.py"):

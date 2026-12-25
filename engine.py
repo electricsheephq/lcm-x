@@ -149,7 +149,7 @@ from .runtime_identity import (
     _plugin_metadata,
 )
 from .embedding_maintenance import (
-    retire_local_model_prepare, run_incremental_embedding_pass,
+    note_companion_hint, retire_local_model_prepare, run_incremental_embedding_pass, with_companion_hint,
 )
 from .rollup_builder import (
     initialize_rollup_invalidation_outbox,
@@ -1364,6 +1364,7 @@ class LCMEngine(
         self._session_owner_backoff: tuple[str, str, str, frozenset[int]] | None = None
         self._session_owner_warning_keys: set[tuple[str, str]] = set()
         self._survival_overhead_observation = None  # #1012 F4: (bound conversation key, largest overhead)
+        self._largest_fresh_tail = ("", 0, 0)  # #2854: (conversation id, tokens, tokens a turn)
         self._survival_pass_observed = False  # #1107: this compress() recorded the host's figure for its own list
         self._last_survival_fit: Optional[Dict[str, Any]] = None
         self._survival_fit_pending_warning: Optional[tuple[str, str]] = None  # (conversation key, text)
@@ -1870,6 +1871,7 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        self._largest_fresh_tail = ("", 0, 0)
         self._pending_after_pass_prompt = None
         self.__dict__.pop("_retained_stop_backoffs", None)  # #2815: retained-stop holds never cross homes
         self.emit_automatic_compaction_status = False
@@ -2418,6 +2420,8 @@ class LCMEngine(
             return
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         self.last_prompt_tokens = prompt_tokens
+        if 0 < prompt_tokens < (self.threshold_tokens or 0):
+            self._passes_over_threshold = 0  # #3448: below it no pass is needed
         # With a shared engine, a side channel's main-path response can fill this, as with the flags below.
         pending = self._pending_after_pass_prompt
         if pending is not None and prompt_tokens > 0:
@@ -3180,11 +3184,17 @@ class LCMEngine(
         except Exception:
             logger.debug("LCM background leaf preparation enqueue failed", exc_info=True)
 
+    def note_turn_started(self) -> None:
+        """#3448: the host counts its compactions per turn. A turn that ended in an error reached no turn-end call."""
+        if not self._bypasses_lcm_context_management():
+            self._passes_over_threshold = 0
+
     def note_turn_complete(self) -> None:
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
         bypassed auxiliary/stateless call); cheap, fail-soft host notification."""
         try:
             if not self._bypasses_lcm_context_management():
+                self._passes_over_threshold = 0
                 self._turn_start_defer_mid_turn_id = None
                 self._end_turn_start_defer_episode()
             if (self._sweep_budget_hold_turn_paced and (strike := self._hung_summary_strike) is not None
@@ -3538,6 +3548,7 @@ class LCMEngine(
                 leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
             # Stopped turns can skip post_llm_call and stopped-tail ingest.
             if not self._bypasses_lcm_context_management():
+                self._passes_over_threshold = 0
                 self._turn_start_defer_mid_turn_id = None
                 self._end_turn_start_defer_episode()
             super().on_turn_complete(messages, usage=usage, **meta)
@@ -3781,6 +3792,7 @@ class LCMEngine(
                 )
                 self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
                 self._record_ingest_success()
+                note_companion_hint(self._store)
                 self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
                 logger.debug(
                     "Per-turn ingest OK: session=%s msgs=%d cursor=%d",
@@ -6079,6 +6091,7 @@ class LCMEngine(
         if boundary_reason != "compression" or (
                 kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
             self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
+            self._passes_over_threshold = 0
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,
@@ -7400,6 +7413,8 @@ class LCMEngine(
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
                 "require_summary_leads", "exact_rerun",
             }}
+            if name == "lcm_recall" and messages and not native_compaction.holds_item(messages):
+                tool_kwargs["live_messages"] = messages
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
             recall_timing = (
@@ -7413,6 +7428,8 @@ class LCMEngine(
                     self._ensure_storage()
                 with recall_timing:
                     result = handler(tool_args, engine=self, **tool_kwargs)
+                if name == "lcm_recall" and "summary_event_time" not in tool_kwargs:
+                    result = with_companion_hint(self, result)
             except StoreOwnerRefused as exc:
                 return json.dumps({"error": str(exc)})
             except sqlite3.DatabaseError as exc:
@@ -12700,7 +12717,20 @@ class LCMEngine(
                 return nodes[: min(fanin, len(nodes))]
         return []
 
-    def _summary_sweep_target_tokens(self) -> int:
+    def _largest_fresh_tail_tokens(self, messages=None) -> tuple[int, int]:
+        """#2854: the largest fresh tail this chat's compactions met and the largest size of a turn (tokens of a tail
+        divided by the person's messages in it), 0 before the first. The size of the newest messages changes from turn to
+        turn; with the largest one the summary target does not go back and forth with it."""
+        chat, tail, turn = getattr(self, "_largest_fresh_tail", ("", 0, 0))
+        tail, turn = (tail, turn) if chat == self._conversation_id else (0, 0)
+        if messages:
+            fresh = self._fresh_tail_boundary(messages)
+            asked = sum(row.get("role") == "user" for row in messages[fresh.start:])
+            tail, turn = max(tail, fresh.tokens), max(turn, fresh.tokens // max(1, asked))
+            self._largest_fresh_tail = (self._conversation_id, tail, turn)
+        return tail, turn
+
+    def _summary_sweep_target_tokens(self, messages=None) -> int:
         target = int(self._config.summary_prefix_target_tokens)
         if target <= 0:
             if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
@@ -12710,6 +12740,16 @@ class LCMEngine(
                 if self.threshold_tokens > 0:
                     # Keep a small window's summary prefix from filling the threshold (rc3).
                     target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
+                    # #2854: a fixed load (system prompt, tools) over half the threshold can leave less room than these
+                    # summaries and the fresh tail need. A quarter of that room, at least a twelfth of the threshold, is
+                    # the target then, but only if the tail and two more turns fit beside it: a compaction can cost a merge
+                    # then, and pays for it only by the turns that need none.
+                    seen = getattr(self, "_survival_overhead_observation", None)
+                    if seen and seen[0] == self._conversation_id and self.threshold_tokens // 2 < seen[1]:
+                        room, (tail, turn) = self.threshold_tokens - seen[1], self._largest_fresh_tail_tokens(messages)
+                        less = max(int(room * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE), self.threshold_tokens // 12)
+                        if tail and tail + less + 2 * turn <= room < tail + target:
+                            target = less
         return max(1, target)
 
     def _run_threshold_sweep_condensation(

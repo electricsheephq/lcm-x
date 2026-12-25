@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from collections import Counter
 from contextlib import ExitStack, closing
 from itertools import product
@@ -201,6 +202,11 @@ def observe(cell, path, patch):
     if failure:
         clock = FakeClock()
         patch.setattr(embedding_maintenance, "time", SimpleNamespace(monotonic=clock.now, time=embedding_maintenance.time.time))
+    else:
+        # A pass stops after one second. On a slow machine that adds passes to the recorded list, so the clock runs slowly here.
+        slow = SimpleNamespace(**{**vars(time), "monotonic": lambda: time.monotonic() / 50})
+        patch.setattr(embedding_maintenance, "time", slow)
+        patch.setattr(command, "time", slow)
 
     def note_request(documents=()):
         requests[corpus] += 1
@@ -358,6 +364,16 @@ def test_install_shape(cell, tmp_path, monkeypatch, base_records):
     provider, profiles, setting, event = cell
     actual = observe(cell, tmp_path, monkeypatch)
     base = base_records[cell_id(cell)]
+    if provider == "fastembed" and setting == "on" and event in {"turn-write", "child-conflict"}:
+        # A turn's messages get their vectors from the local model now, not only at the next bind or compaction.
+        assert base["event_enqueues"] == 0 and base["chunk_vectors"] == []
+        assert actual["event_enqueues"] == 1
+        assert actual["child_return"] == base["child_return"]
+        assert actual["summary_vectors"] == 1
+        assert actual["chunk_vectors"] == actual["expected_chunks"] != []
+        assert actual["drained_backlog"] is False or profiles in {"none", "summary"}
+        assert not any(observed["failures"] for observed in actual["passes"])
+        return
     cloud_on = provider in CLOUD_PROVIDERS and setting == "on"
     if not cloud_on or event == "turn-empty":
         if cloud_on:

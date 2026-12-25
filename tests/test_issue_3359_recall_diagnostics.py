@@ -1,6 +1,7 @@
 """Recall and embedding-readiness receipts on synthetic stores (#3359)."""
 
 import json
+import re
 import logging
 import sqlite3
 from contextlib import closing
@@ -239,7 +240,7 @@ def test_recall_timing_writer_failure_preserves_handler_outcome(
             assert caught.value is failure
         else:
             args = {"query": QUERY}
-            expected = tools.lcm_recall(args, engine=engine)
+            expected = tools._lcm_recall_with_stored_dates(tools.lcm_recall(args, engine=engine), ensure_ascii=True)
             assert engine.handle_tool_call("lcm_recall", args) == expected
     assert tools._recall_dispatch_timing.get() is None
     record, = (r for r in caplog.records if r.message == "LCM recall timing log failed")
@@ -427,7 +428,10 @@ def test_status_isolates_non_sqlite_embedding_errors(status_engine, monkeypatch,
 
     raw = tools.lcm_status({}, engine=engine)
     assert json.loads(raw)["embeddings"] == expected
-    assert raw.rsplit(', "embeddings": ', 1)[0] == healthy.rsplit(', "embeddings": ', 1)[0]
+    # The git facts come from a subprocess with a time limit, so one of the two answers can miss them.
+    rest, healthy_rest = (re.sub(r'("plugin_git_\w+": )(?:null|true|false|"[^"]*")', r"\1null", text.rsplit(', "embeddings": ', 1)[0])
+                          for text in (raw, healthy))
+    assert rest == healthy_rest
 
 
 @pytest.mark.parametrize(("remaining", "reason"), [

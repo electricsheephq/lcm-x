@@ -190,7 +190,7 @@ class Qualification:
 
     def probe(self, home: Path, mode: str) -> dict:
         python, arguments = self.python, []
-        if self.pm and mode in {"import", "fts"}:
+        if self.pm and mode in {"import", "fts", "hint"}:
             # Read selection through the exact bootstrap interpreter; launch
             # product behavior in the actual committed generation, never a
             # foreign venv carrying only the prep environment's dependencies.
@@ -235,24 +235,28 @@ class Qualification:
         self.run(home, ["git", "clone", "--quiet", "--no-hardlinks", str(REPO), str(self.fixture)])
         self.run(home, ["git", "-C", str(self.fixture), "checkout", "-b", "qualification-update"])
 
+    def install_core(self, home: Path) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        # This public host source type permits a deterministic local Git
+        # upstream for the subsequent real unattended-update transaction.
+        # S1-C.3 allows scanner-off for this core native install only.
+        # Restore before EVERY companion install, including decline cells.
+        assert os.environ.get("GITHUB_ACTIONS") == "true", "install scan exception: hosted CI only"
+        assert home.resolve().is_relative_to(self.scratch.resolve()), "synthetic home only"
+        (home / "config.yaml").write_text("plugins:\n  scan_on_install: false\n")
+        try:
+            self.cli(home, "plugins", "install", self.fixture.as_uri(), tty=True)
+        finally:
+            self.run(home, [str(self.python), "-c",
+                            "from hermes_cli.config import load_config, save_config; "
+                            "c=load_config(); c.setdefault('plugins', {})['scan_on_install']=True; save_config(c)"])
+
     def install(self, home: Path, route: str, *, tty: bool = True, decline: bool = False) -> str:
         home.mkdir(parents=True, exist_ok=True)
         if route == "installer":
             text = self.run(home, ["bash", str(REPO / "scripts/install.sh")], tty=tty, decline=decline)
         else:
-            # This public host source type permits a deterministic local Git
-            # upstream for the subsequent real unattended-update transaction.
-            # S1-C.3 allows scanner-off for this core native install only.
-            # Restore before EVERY companion install, including decline cells.
-            assert os.environ.get("GITHUB_ACTIONS") == "true", "install scan exception: hosted CI only"
-            assert home.resolve().is_relative_to(self.scratch.resolve()), "synthetic home only"
-            (home / "config.yaml").write_text("plugins:\n  scan_on_install: false\n")
-            try:
-                self.cli(home, "plugins", "install", self.fixture.as_uri(), tty=True)
-            finally:
-                self.run(home, [str(self.python), "-c",
-                                "from hermes_cli.config import load_config, save_config; "
-                                "c=load_config(); c.setdefault('plugins', {})['scan_on_install']=True; save_config(c)"])
+            self.install_core(home)
             scanned = self.run(home, [str(self.python), str(PROBE), "scan",
                                      str(self.fixture / "companions" / COMPANION)])
             scan = json.loads(scanned.strip().splitlines()[-1])
@@ -267,6 +271,23 @@ class Qualification:
         assert (home / "plugins" / COMPANION / "plugin.yaml").is_file()
         assert not (home / "plugins" / COMPANION).is_symlink()
         return text
+
+    def printed_command(self) -> None:
+        """Cell g: a person installs LCM-X, reads the command it gives the agent, and runs exactly that."""
+        home = self.scratch / "native-home" / ".hermes"  # Hermes' usual place, so that the command names no home
+        self.install_core(home)
+        first = self.probe(home, "hint")
+        assert first["setup_hint"], ("no hint; with 2 or fewer processors that is by design", os.cpu_count(), first)
+        command = first["setup_hint"].split("`")[1]
+        assert command.startswith("hermes plugins install ") and command.endswith(" --enable"), first
+        again = self.probe(home, "hint")  # a new process, like every command-line chat
+        assert again["setup_hint"] is None and again["degraded"], again
+        # As in a person's terminal: Hermes finds the home by itself.
+        text = self.run(home, ["env", "-u", "HERMES_HOME", "bash", "-c", command], tty=True)
+        assert "Prepare these with Hermes through PM now?" in text, text
+        result = self.probe(home, "import")
+        assert result["companion_enabled"] and not result["companion_error"] and result["fastembed_imported"], result
+        self.record("g", printed_command=command, before=first, **result)
 
     def fresh_routes(self) -> Path:
         home = self.scratch / self.route
@@ -475,6 +496,8 @@ class Qualification:
         # Prove missing-provider behavior before any home consents to the
         # carrier; shared host selections must not pre-populate fastembed.
         self.decline_routes()
+        if self.pm and self.route == "native":
+            self.printed_command()
         native = self.fresh_routes()
         if self.pm and self.route == "installer":
             self.profile_installer(native)

@@ -10,6 +10,13 @@ _INCOMPLETE_DESCRIPTION = (
     "If it is cut off again, tell the person what was not searched."
 )
 
+SAVED_OUTPUTS_DESCRIPTION = (
+    "Large tool outputs are saved as separate files (externalized payloads): "
+    "a full-text search with session_scope='all' or 'session' looks into them by itself when no message of another chat "
+    "holds all the words; content_scope='externalized' or 'both' asks for them in any scope. `partial` says how many "
+    "of them were searched when time ran out. "
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -19,8 +26,9 @@ LCM_GREP = {
         "over rows already present in lcm.db, including externally backfilled rows that may carry source strings "
         "such as openclaw-lcm:* . In broader scopes only raw-message hits are returned; cross-session summary "
         "node expansion is intentionally deferred. Use lcm_expand(store_id=...) on a cross-session message hit "
-        "to drill into its full content. Set content_scope='externalized' or 'both' to opt into bounded, active-session "
-        "search over recoverable payload sidecars. For Hermes-tracked session history outside the LCM database, use session_search. "
+        "to drill into its full content. "
+        + SAVED_OUTPUTS_DESCRIPTION +
+        "For Hermes-tracked session history outside the LCM database, use session_search. "
         "For open-ended cross-conversation recall ('have we ever discussed…'), prefer lcm_recall."
         + _INCOMPLETE_DESCRIPTION
     ),
@@ -68,8 +76,10 @@ LCM_GREP = {
                 "enum": ["history", "externalized", "both"],
                 "description": (
                     "Content stores to search. 'history' (default) preserves current raw-message and summary behavior. "
-                    "'externalized' searches only bounded externalized-payload prefixes owned by the active session. "
-                    "'both' searches history and those payloads. Externalized search supports session_scope='current' only."
+                    "'externalized' searches only saved tool outputs (externalized payloads) of the chats in session_scope; "
+                    "with 'current' only those of the active chat, not of its sub-agents (use 'session' with their session_id). "
+                    "'both' searches history and those payloads. Left out, a full_text search with session_scope='all' or 'session' "
+                    "searches the payloads too when no message of another chat holds all the words."
                 ),
                 "default": "history",
             },
@@ -79,7 +89,7 @@ LCM_GREP = {
                 "maxItems": 256,
                 "description": (
                     "Optional externalized ref filenames to search. Valid only with content_scope='externalized' or 'both'. "
-                    "Every ref must be a regular payload owned by the active session."
+                    "Every ref must be a regular payload of a chat in session_scope (with 'current': of the active chat)."
                 ),
             },
             "session_scope": {
@@ -167,8 +177,10 @@ LCM_RECALL = {
         "recency, and relatedness to the current conversation, each with an expand_hint handle to the "
         "original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get "
         "lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). "
+        "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
         "Not for retrieving exact/verbatim text within a known time range — "
-        "use lcm_grep(mode='full_text') for that. Not for full transcripts — after locating the right "
+        "use lcm_grep(mode='full_text') for that. It does not search large tool outputs saved as files; "
+        "lcm_grep(session_scope='all') does. Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft "
         "ranking boosts, not filters; explicit session exclusions are hard filters. "
         "Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or "

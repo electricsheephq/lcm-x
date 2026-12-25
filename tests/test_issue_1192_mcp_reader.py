@@ -7,6 +7,7 @@ Every fixture is a v5 store built in ``tmp_path`` through the real write API.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import io
@@ -443,7 +444,9 @@ def test_t2_outputs_equal_a_normal_engine_byte_for_byte(fx, monkeypatch):
             if any_session:
                 engine._reader_any_session = True
             try:
-                normal = getattr(lcm_tools, name)(normal_args, engine=engine)
+                # Hermes sets the same mark around the model's own lcm_recall (engine.handle_tool_call).
+                with lcm_tools._log_dispatched_recall_timing() if name == "lcm_recall" else contextlib.nullcontext():
+                    normal = getattr(lcm_tools, name)(normal_args, engine=engine)
             finally:
                 if any_session:
                     del engine._reader_any_session
@@ -1189,7 +1192,10 @@ def test_t9_tools_list_honours_disabled_tools_and_production_schemas(monkeypatch
                 k: v for k, v in production["parameters"].items() if k != "properties"}
         else:
             assert definition["inputSchema"] == production["parameters"]
-        assert definition["description"] == production["description"] + mcp_reader.READER_NOTE
+        # #3661: Hermes' own rule for saved outputs is no rule of the reader, whose note and content_scope state its own.
+        shared = production["description"].replace(schemas.SAVED_OUTPUTS_DESCRIPTION, "")
+        assert (shared != production["description"]) is (definition["name"] == "lcm_grep")
+        assert definition["description"] == shared + mcp_reader.READER_NOTE
         assert definition["annotations"] == {"readOnlyHint": True}  # #2180
     assert [d["name"] for d in mcp_reader.tool_definitions({"lcm_grep", "lcm_recall"})] == [
         "lcm_expand", "lcm_load_session", "lcm_describe"]

@@ -19,6 +19,7 @@ from tests.test_issue_1116_stub_first_exit_commit_proof import (
     stub_first_result,
 )
 from tests.test_refused_compaction_rollback import _drain_session_end_maintenance
+from tests.old_joined_row import old_joined_rows  # noqa: F401  (a fixture, asked for by name)
 
 
 @pytest.fixture(params=["unset", "on", "off"])
@@ -74,6 +75,7 @@ def _contents(rows):
     return [(row["role"], row["content"]) for row in rows]
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 @pytest.mark.parametrize("flushed", [False, True], ids=["direct", "flushed"])
 def test_stub_exit_replay_stores_only_new_turn(committed_stub_exit, flushed, caplog):
     host, flush = committed_stub_exit
@@ -109,6 +111,7 @@ def test_stub_exit_replay_stores_only_new_turn(committed_stub_exit, flushed, cap
     assert _rows(host) == after
 
 
+@pytest.mark.usefixtures("old_joined_rows")
 def test_stub_exit_replay_stores_a_different_head(committed_stub_exit):
     host, flush = committed_stub_exit
     before = _rows(host)

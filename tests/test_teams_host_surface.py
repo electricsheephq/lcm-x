@@ -96,6 +96,9 @@ HOST_ONLY = {
     # #597: turn-end notification clears only this engine's in-memory progress
     # refusal hold; it reads no store and grants no access.
     "note_turn_complete",
+    # #3448: turn-start notification clears only this engine's in-memory count
+    # of compactions over the threshold; it reads no store and grants no access.
+    "note_turn_started",
     # #1623: the host owns this object; ingest uses only its existing bound
     # context under a lease. No binding from metadata or model-facing caller.
     "on_turn_complete",

@@ -9,7 +9,7 @@ apply their own limits.
 flowchart TD
   subgraph WP["Whole prompt the model receives"]
     L1["1. Fixed load: system prompt, tool schemas, injected files (host-owned, re-sent on every request)"]
-    L2["2. Summary block (LCM-X; summary-prefix budget: LCM_SUMMARY_PREFIX_TARGET_TOKENS when positive, else a share of the window when LCM_SUMMARY_PREFIX_TARGET_RATIO is set, else one leaf budget capped at a quarter of the trigger)"]
+    L2["2. Summary block (LCM-X; summary-prefix budget: LCM_SUMMARY_PREFIX_TARGET_TOKENS when positive, else a share of the window when LCM_SUMMARY_PREFIX_TARGET_RATIO is set, else one leaf budget capped at a quarter of the trigger, or, when the fixed load takes over half of the trigger and the rest is too small for this budget and the fresh tail, at a quarter of the rest and at least a twelfth of the trigger, if the fresh tail and two more turns fit beside that)"]
     L3["3. Raw rows and the protected fresh tail"]
   end
   ING["Turn end: ingest stores the new rows"] --> HG{"Host gate, counter A: host prompt figure >= trigger share of the window?"}
