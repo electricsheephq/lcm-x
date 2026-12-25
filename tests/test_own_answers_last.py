@@ -157,6 +157,9 @@ def test_own_answers_come_when_nothing_else_does_and_when_asked_for(engine, quer
         assert {hit["store_id"] for hit in ask(engine, tool, query)} == set(own)
     loaded = json.loads(engine.handle_tool_call("lcm_load_session", {"session_id": "now"}))
     assert set(own) <= {row["store_id"] for row in loaded["messages"]}
+    engine._store.append("now", {"role": "tool", "tool_name": "terminal", "content": f"terminal: {text}"})
+    newer = crowd(engine, 300, text)  # more than one fetch holds
+    assert [hit["store_id"] for hit in ask(engine, "lcm_grep", query, role="tool")] == newer[:-11:-1]
 
 
 def test_a_question_an_own_answer_repeats_is_still_asked_with_any_of_its_words(engine):
@@ -168,6 +171,9 @@ def test_a_question_an_own_answer_repeats_is_still_asked_with_any_of_its_words(e
     after = json.loads(engine.handle_tool_call("lcm_grep", {"query": question}))
     assert before["retried"] == after["retried"] == "any_term"
     assert before["results"] == after["results"][:1] and len(after["results"]) == 2
+    all_words = engine._store.append("now", {"role": "user", "content": question})
+    enough = json.loads(engine.handle_tool_call("lcm_grep", {"query": question}))
+    assert [hit["store_id"] for hit in enough["results"]][0] == all_words and "retried" not in enough
 
 
 def test_an_id_that_only_an_own_answer_holds_is_searched_in_its_words(engine):
@@ -199,16 +205,31 @@ def test_a_summary_stands_before_an_own_answer_in_lcm_grep(recall_engine, sort):
     assert hits[0].get("node_id") == node and len(hits) == 10
 
 
+def test_an_own_answer_does_not_take_the_first_place_from_a_summary_with_sort_hybrid(recall_engine):  # noqa: F811
+    """A summary that holds the question better than every message goes first, also when an own answer repeats the question."""
+    message = recall_engine._store.append(CURRENT, {"role": "user", "content": "The kiln stood there."})
+    node = add_summary(recall_engine, "The kiln has an old lid.", [message])
+
+    def first():
+        return json.loads(tools.lcm_grep({"query": 'kiln OR "old lid"', "sort": "hybrid"}, engine=recall_engine))["results"][0]
+
+    assert first().get("node_id") == node
+    crowd(recall_engine, 1, "kiln, old lid", CURRENT)
+    assert first().get("node_id") == node
+
+
 def test_a_summary_and_a_message_stand_before_own_answers_in_hybrid_mode(recall_engine, monkeypatch):  # noqa: F811
     by_meaning(monkeypatch)
     source = recall_engine._store.append(CURRENT, {"role": "user", "content": "The oven in the shed."})
     node = add_summary(recall_engine, "The oven.", [source])
-    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
+    others = [add_summary(recall_engine, f"The stove {number}.", [source]) for number in range(3)]
+    _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0]), *((other, [0.5, 0.5]) for other in others)])
     message = recall_engine._store.append(CURRENT, {"role": "user", "content": "kiln " + "and many other words " * 30})
     crowd(recall_engine, 12, "kiln", CURRENT)
     answer = json.loads(tools.lcm_grep({"query": "kiln", "mode": "hybrid"}, engine=recall_engine))
     assert answer["degraded_to_fts"] is False
     assert {(hit.get("node_id"), hit.get("store_id")) for hit in answer["results"][:2]} == {(node, None), (None, message)}
+    assert {hit.get("node_id") for hit in answer["results"][2:5]} == set(others)
 
 
 def test_summaries_and_messages_found_by_meaning_stand_before_own_answers(recall_engine, monkeypatch):  # noqa: F811
@@ -239,12 +260,13 @@ def test_own_answers_found_by_words_go_last_when_the_names_cannot_be_read(engine
 
 def test_own_answers_do_not_stand_behind_the_window_but_the_window_before_them(engine):
     engine.on_session_start("now", conversation_id="now", context_length=200_000)
+    crowd(engine, 2, FACT["en"], "older")
     older = engine._store.append("older", {"role": "user", "content": FACT["en"] + ", as said before."})
     messages = talk(engine, [FACT["en"]], ASKED["en"][:3])
     found = ask(engine, "lcm_recall", "key shed", messages)
     contents = [engine._store.get(hit["store_id"]) for hit in found]
     assert found[0]["store_id"] == older and contents[1]["content"] == FACT["en"]
-    assert [row["tool_name"] for row in contents[2:]] == ["lcm_recall"] * 3
+    assert [row["tool_name"] for row in contents[2:]] == ["lcm_recall"] * 5
 
 
 def test_a_saved_output_of_another_tool_stands_before_own_answers(archive):  # noqa: F811
@@ -258,6 +280,23 @@ def test_a_saved_output_of_another_tool_stands_before_own_answers(archive):  # n
         assert result["results"][0].get("ref") == ref and len(result["results"]) == 10, result
     result = archive.grep(content_scope="externalized", session_scope="all")
     assert [hit.get("tool_name") for hit in payload_hits(result)] == [None, "lcm_load_session"]
+
+
+def test_saved_outputs_of_the_first_try_stay_and_own_ones_go_last(archive):  # noqa: F811
+    def saved(session, words, **fields):
+        archive.store.append(session, {"role": "tool", "tool_call_id": f"call-{session}",
+                                       "content": "padding " * 1700 + words, **fields})
+    own = {"tool_name": "lcm_load_session"}
+    saved("own-all", f"{TOKEN} gamma", **own)  # the only text with both words
+    result = archive.call(query=f"{TOKEN} gamma")
+    assert result["retried"] == "any_term" and [hit["tool_name"] for hit in payload_hits(result)] == ["lcm_load_session"]
+    saved("own-two", f"{TOKEN} gamma", **own)
+    saved("other-one", "gamma")
+    archive.store.append("asked", {"role": "tool", "tool_name": "lcm_grep", "content": TOKEN})
+    message = archive.store.append("asked", {"role": "user", "content": f"{TOKEN} is here."})
+    result = archive.call(query=f"{TOKEN} gamma delta")["results"]
+    assert result[0]["store_id"] == message and result[1]["session_id"] == "other-one"
+    assert [hit.get("tool_name") for hit in result] == [None, None, "lcm_grep", "lcm_load_session", "lcm_load_session"]
 
 
 def test_lcm_memory_counts_every_mention_when_own_answers_fill_its_window(engine):
