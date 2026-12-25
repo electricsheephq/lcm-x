@@ -11855,6 +11855,14 @@ class LCMEngine(
             **({"stamps": stamps} if stamps is not None else {}),
         )
 
+    def _text_prepared_from(self, stored: Dict[str, Any]) -> Optional[str]:
+        """The text background preparation reads for this stored row; None when it can't read it."""
+        try:
+            return normalize_content_value(restore_saved_media(
+                dict(stored), config=self._config, hermes_home=self._hermes_home, session_id=self._session_id)["content"])
+        except LeafPrepUnavailable:
+            return None
+
     # -- Internal: tool-pair sanitization ------------------------------------
 
     @staticmethod
