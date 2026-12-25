@@ -181,11 +181,12 @@ def test_half_a_switch_is_finished_by_the_next_pass(store, monkeypatch):
     assert recall(store)["provenance"]["coverage"]["chunk"] == "full"
 
 
-def test_a_process_that_names_no_model_replaces_none(store, monkeypatch):
+def test_a_process_that_names_no_model_replaces_none(store, monkeypatch, caplog):
     use(store, SECOND)
     run(store)
     process(monkeypatch)
     use(store, "")
-    assert run(store) == f"profile_held:{SECOND}"
+    assert run(store) == f"local_model_kept:{SECOND}"
+    assert len([r for r in caplog.records if r.levelname == "WARNING" and "names no model" in r.getMessage()]) == 1
     assert "names no model; set LCM_EMBEDDING_MODEL" in index_line(store)[0]
     assert active(store) == {SECOND}

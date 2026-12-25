@@ -645,7 +645,10 @@ def _run_pass(
     active = (database_identity(db_path), _local_model_key(config))
     changed = local and _local_model_changed(config, profile, chunk_profile)
     if changed and not str(getattr(config, "embedding_model", "") or "").strip():
-        return f"profile_held:{profile['model_name']}", None  # no model is named here: the shipped one replaces none
+        # The shipped model is only the default here: it replaces no model that somebody has chosen.
+        kept = profile["model_name"]
+        return f"local_model_kept:{kept}", (
+            f"the store's vectors are from {kept} and this process names no model; set LCM_EMBEDDING_MODEL to use them")
     if changed and active in _LOCAL_ACTIVE:
         # This process's model was the store's until another process put its own there: no back and forth.
         return "auto_register_superseded", (
