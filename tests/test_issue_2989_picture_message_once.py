@@ -133,15 +133,19 @@ def test_the_added_text_in_the_saved_form_is_no_new_message(tmp_path, restart):
         assert [ids.get(id(m)) for m in messages] == [1, 2, 3, 4, 5]
 
 
+@pytest.mark.parametrize("marked", [False, True], ids=["from the database", "joined in memory"])
+@pytest.mark.parametrize("added", ["", "\nRemembered: two cats."])
 @pytest.mark.parametrize("restart", [False, True], ids=["next turn", "after a restart"])
-def test_a_message_that_hermes_joined_to_a_picture_is_not_lost(tmp_path, restart):
+def test_a_message_that_hermes_joined_to_a_picture_is_not_lost(tmp_path, restart, added, marked):
     """A turn that failed leaves no answer: Hermes joins the next message to the picture's text with a blank line."""
+    head = saved("look", 1) + added
+    joined = {**row(3, head + "\n\nand the dog?"), **({"_merged_turn_prefix": head} if marked else {})}
     with opened(tmp_path) as engine:
         turn(engine, OPENING, row(3, asked("look", 1)))
         if not restart:
-            turn(engine, OPENING, row(3, saved("look", 1) + "\n\nand the dog?"), row(6, "a dog", "assistant"))
+            turn(engine, OPENING, joined, row(6, "a dog", "assistant"))
     with opened(tmp_path) as engine:
-        turn(engine, OPENING, row(3, saved("look", 1) + "\n\nand the dog?"), row(6, "a dog", "assistant"))
+        turn(engine, OPENING, joined, row(6, "a dog", "assistant"))
         assert sum("and the dog?" in content for content in stored(engine)) == 1
 
 

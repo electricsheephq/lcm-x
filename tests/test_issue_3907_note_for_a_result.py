@@ -70,8 +70,9 @@ def test_the_note_of_another_result_is_not_this_one(tmp_path):
         assert engine._get_store_id_map_for_messages(shown).get(id(other)) is None
 
 
+@pytest.mark.parametrize("inner", [False, True], ids=["a note", "a note of a result that quotes a note"])
 @pytest.mark.parametrize("size", [9_500, 30_000])
-def test_a_result_that_quotes_the_note_of_another(tmp_path, size):
+def test_a_result_that_quotes_the_note_of_another(tmp_path, size, inner):
     def pair(at, call_id, text):
         return [{**row(at, "", "assistant"), "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
                 {**row(at + 1, text, "tool"), "tool_call_id": call_id, "tool_name": "read_file"}]
@@ -83,6 +84,9 @@ def test_a_result_that_quotes_the_note_of_another(tmp_path, size):
     with opened(tmp_path) as engine:
         turn(engine, first)
         quote = note(engine, first[-1])["content"]
+        if inner:
+            other = {**row(5, "two " + WORDS[:20_000] + quote, "tool"), "tool_call_id": "call_9", "tool_name": "read_file"}
+            quote = note(engine, other)["content"]
         first += [*pair(6, "call_2", f"{WORDS[:size]}\nfound: {quote}"), row(8, "done", "assistant")]
         turn(engine, first)
         turn(engine, first, row(9, "and now?"))

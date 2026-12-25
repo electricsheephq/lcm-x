@@ -128,14 +128,14 @@ def _host_media_forms(content: str) -> list:
 def _host_media_grown(stored: str, shown: str) -> bool:
     """``shown`` is the picture or sound message ``stored`` with text parts more at its end: Hermes adds there what a memory
     or a plugin says for this turn (``_append_multimodal_context``). To plain text it adds that in a field LCM never stores.
-    In the saved text such a part follows the last mark on the next line; a blank line there means that Hermes joined another
-    message of the person to this one, and that is new."""
+    In the saved text such a part follows the last mark on the next line. A blank line anywhere behind the mark can mean that
+    Hermes joined another message of the person to this one: that is new and gets a row."""
     forms = _host_media_forms(stored)
     if not forms:
         return False
     if not shown.startswith("[{"):
         return any(isinstance(form, str) and form.endswith("]") and shown.startswith(form + "\n")
-                   and shown[len(form) + 1:len(form) + 2].strip() for form in forms)
+                   and shown[len(form) + 1:].strip() and "\n\n" not in shown[len(form):] for form in forms)
     old, new = json.loads(stored), json.loads(shown)
     return len(new) > len(old) and new[:len(old)] == old and all(
         isinstance(part, dict) and part.get("type") == "text" for part in new[len(old):])
@@ -1442,7 +1442,7 @@ class IdentityAnchorMixin:
         if len(donors) != 1:
             return
         row = donors[0]
-        head = {**message, "content": marker[:-2] if r34 else marker}
+        head = {**message, "content": marker[:-2] if r34 else marker, "_merged_turn_prefix": None}
         live, stored = self._message_replay_identity(head, strip_carrier=False), self._message_replay_identity(row, stored_row=True)
         if _lossy(live) or _lossy(stored) or _proof_user_identity(live) != _proof_user_identity(stored):
             return
@@ -1609,7 +1609,8 @@ class IdentityAnchorMixin:
                 continue
             shown = {_proof_user_identity(self._message_replay_identity({"role": "user", "content": form}, strip_carrier=False))
                      for stored in forms for form in _host_media_forms(stored[1])}
-            if ((_proof_user_identity(identity) in shown or any(_host_media_grown(stored[1], identity[1]) for stored in forms))
+            if ((_proof_user_identity(identity) in shown or not message.get("_merged_turn_prefix") and any(
+                    _host_media_grown(stored[1], identity[1]) for stored in forms))
                     and self._identity_anchor_same_uid(message, row)):
                 return row
         return None

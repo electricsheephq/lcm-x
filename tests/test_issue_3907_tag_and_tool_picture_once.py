@@ -84,9 +84,28 @@ def test_a_message_that_is_only_a_tag_and_a_tool_result_keep_their_text(tmp_path
         assert engine._message_replay_identity(result)[1] == result["content"]
 
 
-def test_without_hermes_nothing_is_cut(monkeypatch):
-    monkeypatch.setitem(sys.modules, "session_rules.turns", None)
+def _fails(_text):
+    raise TypeError("another Hermes")
+
+
+@pytest.mark.parametrize("function", [None, _fails, lambda text: None], ids=["no Hermes", "it fails", "another answer"])
+def test_without_hermes_function_nothing_is_cut(monkeypatch, function):
+    if function is None:
+        monkeypatch.setitem(sys.modules, "session_rules.turns", None)
+    else:
+        monkeypatch.setattr(sys.modules["session_rules.turns"], "sanitize_context", function)
     assert reconcile._host_loaded_text(TEXTS["two tags"]) == TEXTS["two tags"]
+
+
+@pytest.mark.parametrize("new", [f"{OPEN}new words{CLOSE}", f"and it ends with {CLOSE}"])
+def test_a_joined_message_between_two_tags_is_not_lost(tmp_path, new):
+    """Hermes joins the next message to one without an answer, and marks it. The tags may then stand around the new words."""
+    head = "look" if new.startswith(OPEN) else TEXTS["one tag"]
+    joined = {**row(3, f"{head}\n\n{new}"), "_merged_turn_prefix": head}
+    with opened(tmp_path) as engine:
+        turn(engine, OPENING, row(3, head))
+        turn(engine, OPENING, joined, row(6, "a dog", "assistant"))
+        assert any(new in content for content in stored(engine))
 
 
 def shot(at, call_id, content):
@@ -155,3 +174,34 @@ def test_a_tag_in_the_words_of_a_picture(tmp_path):
         turn(engine, OPENING, row(3, sent), ANSWER)
         turn(engine, [*OPENING, loaded(row(3, saved(words, 1))), ANSWER], row(5, "and now?"))
         assert len(stored(engine)) == 5
+
+
+@pytest.mark.parametrize("later", ["the picture", "its saved text"])
+def test_one_call_id_for_two_pictures_with_the_same_words(tmp_path, later):
+    """A local model may count its calls from 0 again. The first picture has left the list; the second is new."""
+    parts = [[{"type": "text", "text": "Screenshot"}, picture(n)] for n in (1, 2)]
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "call_0"), shot(5, "call_0", parts[0]), row(6, "a cat", "assistant")]
+    second = [row(7, "look again"), shot_call(8, "call_0"), shot(9, "call_0", parts[1]), row(10, "a dog", "assistant")]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+    with opened(tmp_path) as engine:
+        messages = turn(engine, first[-1:], *second)
+        assert len(stored(engine)) == 10
+        if later == "the picture":
+            ids = engine._get_store_id_map_for_messages(messages)
+            assert ids.get(id(messages[3])) == 9
+        else:  # two pictures have this text: without Hermes' id nothing says which one it is, and nothing is lost
+            messages = turn(engine, first[-1:], second[0], second[1], shot(9, "call_0", "Screenshot\n[screenshot]"), second[3])
+            assert engine._get_store_id_map_for_messages(messages).get(id(messages[3])) != 5
+
+
+def test_another_picture_first_seen_as_saved_text_is_stored(tmp_path, id_mode):
+    """As above, but LCM-X was away while the second picture was new. Hermes' ids or times tell them apart."""
+    first = [*OPENING, row(3, "look at the screen"), shot_call(4, "call_0"),
+             shot(5, "call_0", [{"type": "text", "text": "Screenshot"}, picture(1)]), row(6, "a cat", "assistant")]
+    second = [row(7, "look again"), shot_call(8, "call_0"), shot(9, "call_0", "Screenshot\n[screenshot]"), row(10, "a dog", "assistant")]
+    with opened(tmp_path) as engine:
+        turn(engine, first)
+    with opened(tmp_path) as engine:
+        turn(engine, first[-1:], *second)
+        assert len(stored(engine)) == 10
