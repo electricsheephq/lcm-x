@@ -179,8 +179,9 @@ def test_local_profiles_share_one_model_per_key(make_engine, monkeypatch, tmp_pa
 def test_uncertainty_retry_is_fastembed_only(make_engine, monkeypatch):
     """The legacy retry policy still applies with cloud catch-up off."""
     calls = []
-    monkeypatch.setattr(command, "_embedding_current_profile", lambda _conn: {"identity_hash": "fixture"})
-    monkeypatch.setattr(command, "_chunk_current_profile", lambda _conn: {"identity_hash": "fixture"})
+    profile = {"identity_hash": "fixture", "provider": "fastembed", "model_name": "fixture-local"}
+    monkeypatch.setattr(command, "_embedding_current_profile", lambda _conn: profile)
+    monkeypatch.setattr(command, "_chunk_current_profile", lambda _conn: profile)
     monkeypatch.setattr(providers, "probe_provider_availability", lambda _c: {"available": True})
 
     def backfill(config, _db, **kwargs):

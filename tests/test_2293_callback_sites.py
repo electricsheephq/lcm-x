@@ -27,6 +27,8 @@ ALLOWLIST = (
     ('cloud_view.py', 'connect', 'create_function', "view builder's own private connection; metadata_hit reads no engine state"),
     ('command.py', '_embedding_pending_rows', 'create_function', 'the connection _register_summary_has_text registers on (VectorStore.connection or _embedding_read_connection, each opened independently of MessageStore); a frozenset membership test for summaries deferred in this catch-up chain'),
     ('command.py', '_register_summary_has_text', 'create_function', 'VectorStore.connection or _embedding_read_connection; each opens a connection independently of MessageStore'),
+    ('command_status.py', 'local_index_note', 'set_progress_handler', 'read-only conn from command._embedding_read_connection, given by both callers; separate from MessageStore._conn; a deadline for the two counts'),
+    ('command_status.py', 'local_index_note', 'set_progress_handler', 'clears that deadline on the same read-only connection'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe under docs/process/evidence; sets a trace callback on the MessageStore connection by design, to measure its statements'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe on held._dag._conn, the separate DAG connection'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe on held._lifecycle._conn, the separate lifecycle connection'),
